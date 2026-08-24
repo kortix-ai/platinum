@@ -1152,6 +1152,7 @@ func main() {
 	// deliberately best-effort and command delivery remains available while it
 	// catches up.
 	go func() { defer guard("sharedVolumeRecovery"); recoverSharedVolumes() }()
+	go func() { defer guard("sharedVolumeCleanupDebt"); sharedVolumeCleanupDebtLoop(ctx) }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
 	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
@@ -1876,6 +1877,11 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // heartbeat reconciliation path to drain orphans left over from races between
 // host-agent restarts and sandbox deletes.
 func reapStaleVM(sandboxID string) {
+	// Serialize with the attach publication edge for the same reason as
+	// teardownVM: a stale reaper must either see the new attachment in v or
+	// prevent it from starting before it removes the VM registry entry.
+	sharedVolumeTeardownMu.Lock()
+	defer sharedVolumeTeardownMu.Unlock()
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
@@ -1896,8 +1902,6 @@ func reapStaleVM(sandboxID string) {
 			// double-released the ordinary case.
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
-			} else if p.ipOct != 0 {
-				releaseIP(p.ipOct)
 			}
 			return // forceKillWedgedCHFromDisk drains persisted shared mounts on confirmed death
 		}
@@ -2504,7 +2508,10 @@ func handle(ctx context.Context, c hostCommand) {
 		//   12:29:17  the live clone reads vms/<id>/snap/config.json -> gone
 		//
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
-			removeSandboxLocalArtifacts(p.SandboxID)
+			if err := removeSandboxLocalArtifacts(p.SandboxID); err != nil {
+				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
+				break
+			}
 		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
@@ -3551,8 +3558,17 @@ func handle(ctx context.Context, c hostCommand) {
 			// Attachments persist independently of a stopped sandbox. Recreate the
 			// dedicated S3-FUSE/virtio-fs path before reporting this start complete;
 			// metadata contains no credentials and each replay uses host config.
-			recoverSharedVolumesForSandbox(p.SandboxID)
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			if recoveryErr := recoverSharedVolumesForSandbox(p.SandboxID); recoveryErr != nil {
+				// Do not report a restored VM as healthy when its requested shared
+				// attachment remains dirty/unknown. Keep the disk for a retry and
+				// preserve cleanup metadata rather than serving a stale virtio-fs
+				// session or silently omitting user storage.
+				stopVMKeepDisk(p.SandboxID)
+				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			} else {
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			}
 		}
 
 	case "sandbox.resize_boot":
@@ -5019,6 +5035,8 @@ func scrubDataLostMarker(err error) string {
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
 func releaseDeadVM(sandboxID, who string, epoch uint64) {
+	sharedVolumeTeardownMu.Lock()
+	defer sharedVolumeTeardownMu.Unlock()
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
 	// The vms map is keyed by sandbox id, which a stop→start reuses for a BRAND
@@ -5852,6 +5870,11 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 // Map deletion happens BEFORE the kill so a concurrent op can't find the
 // half-destroyed entry and try to act on it.
 func teardownVM(sandboxID string, keepDisk bool) {
+	// An attach holds the read side from guest hotplug through atomic registry
+	// publication. Take the writer before removing vms[sandboxID], so teardown
+	// cannot miss a just-created rclone/virtiofsd pair in that small window.
+	sharedVolumeTeardownMu.Lock()
+	defer sharedVolumeTeardownMu.Unlock()
 	// Credentials go first, unconditionally and before the early return: a
 	// sandbox that is no longer in vms[] is a sandbox nothing on this host is
 	// entitled to hold a credential for, and the "not in the map" path is
@@ -5931,9 +5954,9 @@ func stopVMKeepDisk(sandboxID string) { teardownVM(sandboxID, true) }
 //
 // Idempotent: RemoveAll / Remove on a missing path is a no-op, so at-least-once
 // redelivery of sandbox.delete is safe. Every path is strictly id-scoped.
-func removeSandboxLocalArtifacts(sandboxID string) {
+func removeSandboxLocalArtifacts(sandboxID string) error {
 	if sandboxID == "" || strings.ContainsAny(sandboxID, "/\\") {
-		return
+		return nil
 	}
 	// snap-upload: the reflink clone a stop-snapshot upload reads from. It lives
 	// outside the jaildir on purpose (see snapUploadStagingDir), so reaping vms/
@@ -5953,13 +5976,19 @@ func removeSandboxLocalArtifacts(sandboxID string) {
 	// Shared-volume metadata is local plumbing, not volume data. The CP owns
 	// its S3 tombstone/reaper; deleting a sandbox must merely stop this host
 	// from trying to remount its former attachments after an agent restart.
-	removeSharedVolumeMetadataForSandbox(sandboxID)
+	if err := removeSharedVolumeMetadataForSandbox(sandboxID); err != nil {
+		// Keep the delete command retryable. The attachment directory contains a
+		// root-only rclone config/cache whose durability drain failed; reporting
+		// deleted here would terminalize the CP row and strand that debt forever.
+		return fmt.Errorf("shared-volume cleanup pending: %w", err)
+	}
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			log.Printf("[host-agent] sandbox.delete %s: remove %s/%s.tar.zst failed: %v", sandboxID, tarDir, sandboxID, err)
 		}
 	}
+	return nil
 }
 
 // ───────────────────────── Helpers ─────────────────────────

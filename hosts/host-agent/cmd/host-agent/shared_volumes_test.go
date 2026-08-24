@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSharedVolumeDrainDoesNotTerminateBeforeFlush(t *testing.T) {
@@ -35,6 +38,150 @@ func TestSharedVolumeDrainDoesNotTerminateBeforeFlush(t *testing.T) {
 	}
 	if got, want := strings.Join(calls, ","), "flush,stop,unmount"; got != want {
 		t.Fatalf("durable drain order=%q want=%q", got, want)
+	}
+}
+
+func TestSharedVolumeDrainLifecycleNeverSignalsWaitedChild(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeMount(")
+	for _, want := range []string{"if m.drained", "m.draining = true", "m.drained = true"} {
+		if !strings.Contains(fn, want) {
+			t.Fatalf("attachment drain lifecycle lost %q", want)
+		}
+	}
+	unmount := funcBody(t, srcOf(t, "shared_volumes.go"), "func unmountSharedVolumeHostAfterFlush(")
+	if !strings.Contains(unmount, "m.FuseCmd = nil") || !strings.Contains(unmount, "m.FusePID, m.FuseStart = 0, 0") {
+		t.Fatal("rclone Cmd/identity must be cleared after its sole Wait")
+	}
+	supervisor := funcBody(t, srcOf(t, "shared_volumes.go"), "func superviseSharedVolumeVirtiofsd(")
+	if !strings.Contains(supervisor, "m.VirtiofsCmd = nil") {
+		t.Fatal("virtiofs supervisor must clear the completed Cmd before lifecycle teardown can see it")
+	}
+	signal := funcBody(t, srcOf(t, "shared_volumes.go"), "func signalRecordedSharedVolumeProcessGroup(")
+	if !strings.Contains(signal, "sharedVolumeRecordedProcessAlive") || !strings.Contains(signal, "syscall.Kill(-pid, sig)") {
+		t.Fatal("raw shared-volume PGID signals must verify PID start ticks first")
+	}
+}
+
+func TestSharedVolumePersistsPartialAttachCleanupDebtBeforeChildren(t *testing.T) {
+	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolume(")
+	meta := strings.Index(attach, "persist shared-volume assembling metadata")
+	owner := strings.Index(attach, "publishSharedVolume(m)")
+	rclone := strings.Index(attach, "startSharedVolumeFuse(")
+	if meta < 0 || owner < 0 || rclone < 0 || meta > rclone || owner > rclone {
+		t.Fatal("partial shared attach must persist cleanup_required metadata and owner before rclone starts")
+	}
+	for _, want := range []string{"m.deviceMayExist = true", "m.guestMountMayExist = true", "rollbackSharedVolumeAttach"} {
+		if !strings.Contains(attach, want) {
+			t.Fatalf("partial attach cleanup debt lost %q", want)
+		}
+	}
+	recovery := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverSharedVolumesForSandbox(")
+	if !strings.Contains(recovery, "meta.CleanupRequired") || !strings.Contains(recovery, "recovery attach cleanup debt") {
+		t.Fatal("recovery must drain assembling attachment debt instead of replaying it as a mount")
+	}
+}
+
+func TestSharedVolumeRcloneDrainWaitsForVFSQueueAndFailsOnUploadError(t *testing.T) {
+	original := sharedVolumeRCStatsFn
+	t.Cleanup(func() { sharedVolumeRCStatsFn = original })
+	stats := func(queued, inProgress, errored int64) sharedVolumeVFSStats {
+		return sharedVolumeVFSStats{DiskCache: &struct {
+			ErroredFiles      int64 `json:"erroredFiles"`
+			UploadsInProgress int64 `json:"uploadsInProgress"`
+			UploadsQueued     int64 `json:"uploadsQueued"`
+		}{ErroredFiles: errored, UploadsInProgress: inProgress, UploadsQueued: queued}}
+	}
+	calls := 0
+	sharedVolumeRCStatsFn = func(_ context.Context, addr string) (sharedVolumeVFSStats, error) {
+		if addr != "127.0.0.1:43123" {
+			t.Fatalf("unexpected RC endpoint %q", addr)
+		}
+		calls++
+		if calls == 1 {
+			return stats(1, 0, 0), nil // the old syncfs path would incorrectly pass here
+		}
+		return stats(0, 0, 0), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := waitForSharedVolumeRcloneDrain(ctx, "att_drain", "127.0.0.1:43123"); err != nil {
+		t.Fatal(err)
+	}
+	if calls < 2 {
+		t.Fatalf("drain returned before queued upload reached zero (calls=%d)", calls)
+	}
+	sharedVolumeRCStatsFn = func(context.Context, string) (sharedVolumeVFSStats, error) { return stats(0, 0, 1), nil }
+	if err := waitForSharedVolumeRcloneDrain(ctx, "att_drain", "127.0.0.1:43123"); err == nil || !strings.Contains(err.Error(), "errored") {
+		t.Fatalf("errored VFS file did not fail closed: %v", err)
+	}
+}
+
+func TestSharedVolumeMetadataRetainsPerAttachmentRCEndpoint(t *testing.T) {
+	writer := funcBody(t, srcOf(t, "shared_volumes.go"), "func writeSharedVolumeMeta(")
+	if !strings.Contains(writer, "RCAddr: m.RCAddr") {
+		t.Fatal("shared-volume metadata must retain the rclone RC endpoint across agent restart")
+	}
+	restored := funcBody(t, srcOf(t, "shared_volumes.go"), "func sharedVolumeMountFromMeta(")
+	if !strings.Contains(restored, "RCAddr: meta.RCAddr") {
+		t.Fatal("recovery must restore the persisted per-attachment rclone RC endpoint")
+	}
+}
+
+func TestSharedVolumeMissingMountWithCacheFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	m := &sharedVolumeMount{AttachmentID: "att_dirty", HostMount: filepath.Join(dir, "mount")}
+	if err := os.MkdirAll(sharedVolumeCacheDir(m.HostMount), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedVolumeCacheDir(m.HostMount), "unknown-writeback"), []byte("dirty"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := flushSharedVolumeHost(m); err == nil || !strings.Contains(err.Error(), "cache") {
+		t.Fatalf("missing mount with local cache passed as clean: %v", err)
+	}
+}
+
+func TestSharedVolumeActiveOwnerIsEpochScoped(t *testing.T) {
+	m := &sharedVolumeMount{AttachmentID: "att_epoch", SandboxID: "sbx_epoch", Epoch: 7}
+	owner := sharedVolumeOwner{mount: m, sandboxID: m.SandboxID, epoch: m.Epoch}
+	if !activeSharedVolumeOwns(owner, "sbx_epoch", 7) {
+		t.Fatal("current owner was not recognized")
+	}
+	if activeSharedVolumeOwns(owner, "sbx_epoch", 8) {
+		t.Fatal("old attachment owner incorrectly covers replacement VM epoch")
+	}
+}
+
+func TestSharedVolumeRecoveryTreatsRemovedHotplugAsIdempotent(t *testing.T) {
+	for _, output := range []string{"device ptsv-abc not found", "No such device", "unknown device id"} {
+		if !sharedVolumeFSDeviceAlreadyAbsent(output) {
+			t.Fatalf("removed hotplug output %q was not idempotent", output)
+		}
+	}
+	if sharedVolumeFSDeviceAlreadyAbsent("permission denied") {
+		t.Fatal("real remove-device error was hidden")
+	}
+}
+
+func TestSharedVolumeRejectsCASNamespaceOverlap(t *testing.T) {
+	for key, value := range map[string]string{
+		"PT_VOLUME_S3_ENDPOINT":   "http://127.0.0.1:9000",
+		"PT_VOLUME_S3_REGION":     "us-east-1",
+		"PT_VOLUME_S3_BUCKET":     "shared-bucket",
+		"PT_VOLUME_S3_PREFIX":     "cas/volumes",
+		"PT_VOLUME_S3_ACCESS_KEY": "access",
+		"PT_VOLUME_S3_SECRET_KEY": "secret",
+		"PT_S3_BUCKET":            "shared-bucket",
+		"PT_S3_PREFIX":            "cas",
+	} {
+		t.Setenv(key, value)
+	}
+	if _, err := sharedVolumeConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "overlaps CAS") {
+		t.Fatalf("CAS/volume namespace overlap was accepted: %v", err)
+	}
+	t.Setenv("PT_VOLUME_S3_PREFIX", "tenant-volumes")
+	if _, err := sharedVolumeConfigFromEnv(); err != nil {
+		t.Fatalf("disjoint same-bucket namespace rejected: %v", err)
 	}
 }
 
@@ -129,7 +276,7 @@ func TestSharedVolumeFuseArgsUseBoundDataRootCache(t *testing.T) {
 	cacheDir := sharedVolumeCacheDir(hostMount)
 	args := sharedVolumeFuseArgs(
 		sharedVolumeConfig{Bucket: "volume-bucket"},
-		"isolated/orgs/org_1/volumes/vol_1/data", hostMount, "/root-only/rclone.conf", cacheDir, true,
+		"isolated/orgs/org_1/volumes/vol_1/data", hostMount, "/root-only/rclone.conf", cacheDir, "127.0.0.1:43123", true,
 	)
 	if got, want := cacheDir, "/var/platinum/data/shared-volumes/attachments/att_1/cache"; got != want {
 		t.Fatalf("cache directory=%q want %q", got, want)
@@ -142,6 +289,9 @@ func TestSharedVolumeFuseArgsUseBoundDataRootCache(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(args, "\x00"), "--read-only") {
 		t.Fatal("read-only attachment did not pass rclone's enforced read-only option")
+	}
+	if got := sharedVolumeArgValue(args, "--rc-addr"); got != "127.0.0.1:43123" {
+		t.Fatalf("rclone RC endpoint=%q want per-attachment loopback", got)
 	}
 }
 
@@ -162,11 +312,13 @@ func TestSharedVolumeCHDeviceIDIsExplicitAndStable(t *testing.T) {
 func TestSharedVolumeVirtiofsSupervisorMatchesDurableShareContract(t *testing.T) {
 	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func superviseSharedVolumeVirtiofsd(")
 	for _, want := range []string{
-		"cmd.Wait()",                           // exactly one supervisor owns reaping after publish
+		"cmd.Wait()",                           // exactly one supervisor owns reaping from start
+		"case <-m.published:",                  // no attach publication/Wait race
 		"v.sharedVolumes[m.AttachmentID] == m", // attachment + epoch liveness fence
 		"v.epoch == m.Epoch",
 		"startSharedVolumeVirtiofsd(",
-		"m.SocketPath", // CH reconnects to the same socket path
+		"m.SocketPath",                      // CH reconnects to the same socket path
+		"remediateSharedVolumeGuestSession", // reconnect alone does not heal a guest mount
 		"maxRespawns   = 5",
 	} {
 		if !strings.Contains(fn, want) {
@@ -176,6 +328,70 @@ func TestSharedVolumeVirtiofsSupervisorMatchesDurableShareContract(t *testing.T)
 	stop := funcBody(t, srcOf(t, "shared_volumes.go"), "func stopSharedVolumeVirtiofsd(")
 	if !strings.Contains(stop, "<-m.virtiofsDone") || strings.Contains(stop, "cmd.Wait()") {
 		t.Fatal("teardown must wait for the supervisor to reap virtiofsd, not race a second Wait")
+	}
+}
+
+func TestSharedVolumePauseQuiescesBeforeSnapshotAndReattachesOnFailure(t *testing.T) {
+	pause := funcBody(t, srcOf(t, "pause.go"), "func pauseAndSave(")
+	quiesce := strings.Index(pause, "quiesceSharedVolumesForPause(sandboxID, v)")
+	pauseCH := strings.Index(pause, "chRemote(30*time.Second, \"pause\")")
+	if quiesce < 0 || pauseCH < 0 || quiesce > pauseCH {
+		t.Fatal("pause must quiesce shared virtio-fs before Cloud Hypervisor snapshots it")
+	}
+	if !strings.Contains(pause, "reattachQuiescedSharedVolumes") || !strings.Contains(pause, "restoreQuiescedVolumes") {
+		t.Fatal("pause/snapshot failure must reattach quiesced shared-volume metadata")
+	}
+	shared := funcBody(t, srcOf(t, "shared_volumes.go"), "func quiesceSharedVolumesForPause(")
+	if !strings.Contains(shared, "detachSharedVolumeMount(m, true)") || !strings.Contains(shared, "unregisterSharedVolume(m)") {
+		t.Fatal("pause quiesce must detach guest + CH device while retaining attachment metadata")
+	}
+	sanitize := strings.Index(pause, "sanitizeSharedVolumeSnapshotConfig(filepath.Join(snapDir, \"config.json\"))")
+	meta := strings.Index(pause, "stopSnapMeta{")
+	if sanitize < 0 || meta < 0 || sanitize > meta {
+		t.Fatal("stop snapshot must sanitize shared fs config before publishing stop metadata")
+	}
+}
+
+func TestPatchSnapshotConfigDropsSharedVolumeDeviceInsteadOfRebindingIt(t *testing.T) {
+	cfg := []byte(`{"fs":[{"id":"pt-share","tag":"pt-share","socket":"/old/virtiofs.sock"},{"id":"ptsv-deadbeef","tag":"ptsv-deadbeef","socket":"/old/shared-volume-ptsv-deadbeef.sock"}],"memory":{"mergeable":true}}`)
+	patched, err := patchSnapshotConfig(cfg, "", "", "", "", "", "/new/virtiofs.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(patched, &got); err != nil {
+		t.Fatal(err)
+	}
+	fs, ok := got["fs"].([]any)
+	if !ok || len(fs) != 1 {
+		t.Fatalf("shared-volume fs device survived snapshot patch: %s", patched)
+	}
+	device, ok := fs[0].(map[string]any)
+	if !ok || device["tag"] != "pt-share" || device["socket"] != "/new/virtiofs.sock" {
+		t.Fatalf("generic fs device was not the sole rewritten entry: %#v", fs)
+	}
+}
+
+func TestSharedVolumeUsesChrootVirtiofsdWithoutObjectStoreXattrs(t *testing.T) {
+	shared := funcBody(t, srcOf(t, "cgroup.go"), "func launchSharedVolumeVirtiofsd(")
+	if !strings.Contains(shared, `"chroot", false, false`) {
+		t.Fatal("shared virtiofsd must chroot and drop xattr/posix ACL passthrough")
+	}
+	start := funcBody(t, srcOf(t, "shared_volumes.go"), "func startSharedVolumeVirtiofsd(")
+	if !strings.Contains(start, "launchSharedVolumeVirtiofsd(") {
+		t.Fatal("shared mount did not select the constrained virtiofsd launcher")
+	}
+}
+
+func TestSharedVolumeWedgeReapReleasesIPExactlyOnce(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "main.go"), "func reapStaleVM(")
+	i := strings.Index(fn, "forceKillWedgedCHFromDisk(sandboxID)")
+	if i < 0 {
+		t.Fatal("reapStaleVM no longer calls the verified wedge killer")
+	}
+	segment := fn[i:]
+	if strings.Contains(segment, "releaseIP(p.ipOct)") {
+		t.Fatal("reapStaleVM double-releases an IP already owned by forceKillWedgedCHFromDisk")
 	}
 }
 
@@ -198,11 +414,25 @@ func TestSharedVolumeDeathAndWedgePathsUseOneDrain(t *testing.T) {
 
 func TestSharedVolumeDeletePreservesUndrainedMountState(t *testing.T) {
 	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func removeSharedVolumeMetadataForSandbox(")
-	active := strings.Index(fn, "sharedVolumeActive.Load")
+	active := strings.Index(fn, "claimSharedVolumePending")
+	intent := strings.Index(fn, "markSharedVolumeCleanupRequired(stale)")
 	drain := strings.Index(fn, "detachSharedVolumeMount(stale, false)")
 	remove := strings.Index(fn, "os.RemoveAll")
-	if active < 0 || drain < 0 || remove < 0 || active > remove || drain > remove {
+	if active < 0 || intent < 0 || drain < 0 || remove < 0 || active > intent || intent > drain || drain > remove {
 		t.Fatal("delete must preserve active/undrained mount state until its durable drain succeeds")
+	}
+}
+
+func TestSharedVolumeExplicitDetachPersistsCleanupDebtBeforeDrain(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolume(")
+	intent := strings.Index(fn, "markSharedVolumeCleanupRequired(m)")
+	drain := strings.Index(fn, "detachSharedVolumeMount(m, true)")
+	if intent < 0 || drain < 0 || intent > drain {
+		t.Fatal("explicit detach must persist cleanup debt before unmount/drain")
+	}
+	debt := funcBody(t, srcOf(t, "shared_volumes.go"), "func markSharedVolumeCleanupRequired(")
+	if !strings.Contains(debt, "m.cleanupRequired = true") || !strings.Contains(debt, "writeSharedVolumeMeta(m)") {
+		t.Fatal("cleanup debt marker must be durable, not in-memory only")
 	}
 }
 

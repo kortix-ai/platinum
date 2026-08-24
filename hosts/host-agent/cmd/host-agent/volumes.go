@@ -21,7 +21,37 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
+
+// validateGuestMountPath is shared by local virtio-blk and object-backed
+// virtio-fs attachments. Host commands eventually interpolate this path into a
+// guest shell script, so accepting lexical traversal or control spellings is
+// not harmless even when filepath.Clean would later normalize it.
+func validateGuestMountPath(p string) error {
+	if p == "" || !utf8.ValidString(p) || norm.NFC.String(p) != p || !strings.HasPrefix(p, "/") || p == "/" || strings.HasSuffix(p, "/") || strings.ContainsAny(p, "\\%\x00\r\n\t ") {
+		return fmt.Errorf("mount_path must be a normalized absolute guest path")
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("mount_path must not contain control characters")
+		}
+	}
+	for _, segment := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return fmt.Errorf("mount_path must not contain empty or traversal segments")
+		}
+	}
+	for _, blocked := range []string{"/bin", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr", "/var"} {
+		if p == blocked || strings.HasPrefix(p, blocked+"/") {
+			return fmt.Errorf("mount_path targets protected guest directory %s", blocked)
+		}
+	}
+	return nil
+}
 
 func createVolume(volumeID string, sizeGb int) (string, error) {
 	dir := filepath.Join(dataRoot, "volumes")
@@ -67,6 +97,9 @@ func listGuestVdaLetters(sandboxID string) (map[string]bool, error) {
 // which /dev/vd? the new device gets, so we diff the listing before/after.
 // Returns the assigned guest device path (e.g. /dev/vdb).
 func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, error) {
+	if err := validateGuestMountPath(mountPath); err != nil {
+		return "", err
+	}
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -206,6 +239,9 @@ func asString(v any) string {
 }
 
 func detachVolume(sandboxID, volumeID, mountPath, devicePath string) error {
+	if err := validateGuestMountPath(mountPath); err != nil {
+		return err
+	}
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()

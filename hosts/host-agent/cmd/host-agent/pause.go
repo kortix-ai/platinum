@@ -713,6 +713,29 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start", token)
 	}
 
+	// A stop snapshot must not capture a live shared virtio-fs device. Its
+	// vhost-user peer is a host process, so restoring that frozen session later
+	// yields a stale socket/EIO even if a new daemon happens to bind the path.
+	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
+	// hotplug device before CH pauses. Metadata survives for clean post-resume
+	// attach; any pause/snapshot failure below reattaches before returning.
+	sharedVolumeSnapshotMu.Lock()
+	snapshotVolumeFenceHeld := true
+	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
+		sharedVolumeSnapshotMu.Unlock()
+		reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed")
+		return err
+	}
+	restoreQuiescedVolumes := true
+	defer func() {
+		if snapshotVolumeFenceHeld {
+			sharedVolumeSnapshotMu.Unlock()
+		}
+		if restoreQuiescedVolumes {
+			reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete")
+		}
+	}()
+
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil {
 		return err
@@ -749,6 +772,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 		// so the sandbox isn't destroyed — the missing stop-snap just means a
 		// later /start fails cleanly rather than the VM leaking forever.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
+		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
+		sharedVolumeSnapshotMu.Unlock()
+		snapshotVolumeFenceHeld = false
 		stopVMKeepDisk(sandboxID)
 		// Say so. The VM is down and the disk is intact, but there is no
 		// snapshot, so this sandbox CANNOT resume — and until now nothing told
@@ -764,6 +790,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 		// the VM is wedged in a paused state: force it down rather than strand it.
 		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
+			restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
+			sharedVolumeSnapshotMu.Unlock()
+			snapshotVolumeFenceHeld = false
 			stopVMKeepDisk(sandboxID)
 			if perr := postStoppedWithoutSnapshot(sandboxID, "the snapshot failed and the VM could not be resumed, so it was torn down without one"); perr != nil {
 				log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
@@ -772,10 +801,28 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
 	}
+	// Quiesce already made a new snapshot fs-free. Strip a shared device from a
+	// historical/ambiguous config as a final defense: patchSnapshotConfig must
+	// never rewrite its socket to the generic share daemon on a later clone or
+	// restore. If this durable config rewrite fails, resume the live VM and
+	// return an explicit error instead of leaving a stale FUSE session captured
+	// in something callers could treat as a usable stop snapshot.
+	if _, err := sanitizeSharedVolumeSnapshotConfig(filepath.Join(snapDir, "config.json")); err != nil {
+		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+			log.Printf("[host-agent] sandbox %s: shared-volume snapshot config sanitize and resume failed: %v", sandboxID, rerr)
+		}
+		return fmt.Errorf("sanitize shared-volume snapshot config: %w", err)
+	}
 
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		// Keep the guest runnable so the deferred shared-volume reattach can
+		// establish a fresh session; returning while CH stays paused would make
+		// that recovery hang behind a frozen guest.
+		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+			log.Printf("[host-agent] sandbox %s: stop metadata write failed and resume failed: %v", sandboxID, rerr)
+		}
 		return err
 	}
 
@@ -785,6 +832,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
+	restoreQuiescedVolumes = false // clean snapshot; metadata replays on next start
+	sharedVolumeSnapshotMu.Unlock()
+	snapshotVolumeFenceHeld = false
 	stopVMKeepDisk(sandboxID)
 	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
 	// whose prefault CONFIRMED full residency) — the new stop-snap is

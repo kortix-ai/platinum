@@ -367,13 +367,31 @@ func verifyLaunchScopeAccepted() error {
 // Fallback identical to launchCH: no systemd-run / slice not loaded → bare exec so
 // dev boxes and un-provisioned hosts still work (just without the CPU shield).
 func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
+	return launchVirtiofsdWithPolicy(sandboxID, cpu, ramMb, sockPath, shareDir, "none", true, true)
+}
+
+// launchSharedVolumeVirtiofsd exports an object-backed attachment rather than
+// the host's generic share. It can safely chroot to that single attachment
+// directory and does not need POSIX ACL or xattr passthrough (neither maps onto
+// object-store semantics). This reduces the host filesystem surface visible to
+// a compromised guest while retaining the same protected supervisor/cgroup
+// contract as launchVirtiofsd.
+func launchSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
+	return launchVirtiofsdWithPolicy(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false)
+}
+
+func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool) *exec.Cmd {
 	vfsdArgs := []string{
 		"--socket-path", sockPath,
 		"--shared-dir", shareDir,
-		"--sandbox", "none",
+		"--sandbox", sandbox,
 		"--cache", "auto",
-		"--xattr",
-		"--posix-acl",
+	}
+	if xattr {
+		vfsdArgs = append(vfsdArgs, "--xattr")
+	}
+	if posixACL {
+		vfsdArgs = append(vfsdArgs, "--posix-acl")
 	}
 	if !useSystemdRun() {
 		return exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
