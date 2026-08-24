@@ -720,9 +720,139 @@
           "state"
         ]
       },
+      "VolumeCreateResponse": {
+        "type": "object",
+        "description": "Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "local",
+              "shared"
+            ]
+          },
+          "size_gb": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "mount_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attachment_id": {
+            "type": "string"
+          },
+          "attached_to": {
+            "type": "string"
+          },
+          "device_path": {
+            "type": "string"
+          },
+          "auto_attach": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type",
+          "size_gb",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "VolumeLocalAttachResponse": {
+        "type": "object",
+        "description": "Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "attachment_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "mount_path": {
+            "type": "string"
+          },
+          "device_path": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "VolumeLocalDetachResponse": {
+        "type": "object",
+        "description": "Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "attachment_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "VolumeRenameResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "local",
+              "shared"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type"
+        ],
+        "additionalProperties": false
+      },
       "VolumeSnapshot": {
         "type": "object",
-        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshot capture returns 409 until the host can prove a detached offline ext4 capture.",
+        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment.",
         "properties": {
           "id": {
             "type": "string"
@@ -1921,7 +2051,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Volume"
+                  "$ref": "#/components/schemas/VolumeRenameResponse"
                 }
               }
             }
@@ -2104,6 +2234,17 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "Raw file bytes. Stream this request body; do not buffer large uploads in client memory."
+              }
+            }
+          }
+        },
         "security": [
           {
             "bearerAuth": []
@@ -2167,6 +2308,16 @@
         ],
         "responses": {
           "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSnapshot"
+                }
+              }
+            }
+          },
+          "202": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -3429,9 +3580,7 @@
                     "description": "Local Volume only: pin the backing disk to this host."
                   }
                 },
-                "required": [
-                  "name"
-                ],
+                "description": "Name is required for Shared Volumes. Legacy Local Volume clients may omit it and receive a deterministic immutable-id-derived name.",
                 "additionalProperties": false
               }
             }
@@ -3448,12 +3597,47 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Volume"
+                  "$ref": "#/components/schemas/VolumeCreateResponse"
                 }
               }
             }
           },
           "207": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeCreateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/by-name": {
+      "get": {
+        "operationId": "getV1VolumesByname",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -3537,7 +3721,7 @@
           "200": {
             "description": "OK",
             "content": {
-              "application/json": {
+              "application/octet-stream": {
                 "schema": {
                   "type": "string",
                   "format": "binary",
@@ -3589,6 +3773,13 @@
                     "path": {
                       "type": "string"
                     },
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "file",
+                        "directory"
+                      ]
+                    },
                     "size_bytes": {
                       "type": "integer",
                       "minimum": 0
@@ -3611,6 +3802,7 @@
                   },
                   "required": [
                     "path",
+                    "type",
                     "size_bytes",
                     "last_modified"
                   ]
@@ -3680,6 +3872,16 @@
         ],
         "responses": {
           "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSnapshot"
+                }
+              }
+            }
+          },
+          "202": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -4507,7 +4709,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeAttachment"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeAttachment"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VolumeLocalAttachResponse"
+                    }
+                  ]
                 }
               }
             }
@@ -4517,7 +4726,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeAttachment"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeAttachment"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VolumeLocalAttachResponse"
+                    }
+                  ]
                 }
               }
             }
@@ -4570,7 +4786,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeAttachment"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeAttachment"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VolumeLocalDetachResponse"
+                    }
+                  ]
                 }
               }
             }
@@ -4580,7 +4803,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeAttachment"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeAttachment"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VolumeLocalDetachResponse"
+                    }
+                  ]
                 }
               }
             }
@@ -4800,9 +5030,9 @@
                   "operation": {
                     "type": "string",
                     "enum": [
-                      "upload",
                       "download"
-                    ]
+                    ],
+                    "default": "download"
                   },
                   "expires_in": {
                     "type": "integer",
@@ -4843,7 +5073,6 @@
                     "operation": {
                       "type": "string",
                       "enum": [
-                        "upload",
                         "download"
                       ]
                     },
@@ -4910,6 +5139,16 @@
         ],
         "responses": {
           "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSnapshot"
+                }
+              }
+            }
+          },
+          "202": {
             "description": "OK",
             "content": {
               "application/json": {

@@ -388,6 +388,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/by-name": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesByname"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/attachments": {
         parameters: {
             query?: never;
@@ -931,7 +947,45 @@ export interface components {
             created_at?: string;
             deleted_at?: string | null;
         };
-        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshot capture returns 409 until the host can prove a detached offline ext4 capture. */
+        /** @description Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume. */
+        VolumeCreateResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            size_gb: number;
+            state: string;
+            mount_path?: string | null;
+            host_id?: string | null;
+            attachment_id?: string;
+            attached_to?: string;
+            device_path?: string;
+            auto_attach?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record. */
+        VolumeLocalAttachResponse: {
+            id: string;
+            attachment_id?: string;
+            sandbox_id?: string;
+            mount_path?: string;
+            device_path?: string;
+            state?: string;
+        };
+        /** @description Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id. */
+        VolumeLocalDetachResponse: {
+            id: string;
+            attachment_id?: string;
+            state: string;
+        };
+        VolumeRenameResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+        };
+        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment. */
         VolumeSnapshot: {
             id: string;
             volume_id: string;
@@ -1570,7 +1624,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeRenameResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -1630,7 +1684,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
         responses: {
             /** @description OK */
             201: {
@@ -1708,6 +1766,15 @@ export interface operations {
         responses: {
             /** @description OK */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2417,7 +2484,7 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
                     /**
                      * @default local
                      * @enum {string}
@@ -2441,11 +2508,40 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeCreateResponse"];
                 };
             };
             /** @description OK */
             207: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesByname: {
+        parameters: {
+            query: {
+                name: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2510,7 +2606,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": string;
+                    "application/octet-stream": string;
                 };
             };
             /** @description Unauthorized */
@@ -2543,6 +2639,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         path: string;
+                        /** @enum {string} */
+                        type: "file" | "directory";
                         size_bytes: number;
                         etag?: string | null;
                         content_type?: string | null;
@@ -2601,6 +2699,15 @@ export interface operations {
         responses: {
             /** @description OK */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3109,7 +3216,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeAttachment"];
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalAttachResponse"];
                 };
             };
             /** @description OK */
@@ -3118,7 +3225,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeAttachment"];
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalAttachResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -3154,7 +3261,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeAttachment"];
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalDetachResponse"];
                 };
             };
             /** @description OK */
@@ -3163,7 +3270,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeAttachment"];
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalDetachResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -3303,8 +3410,11 @@ export interface operations {
             content: {
                 "application/json": {
                     path: string;
-                    /** @enum {string} */
-                    operation: "upload" | "download";
+                    /**
+                     * @default download
+                     * @enum {string}
+                     */
+                    operation: "download";
                     /** @default 900 */
                     expires_in?: number;
                     content_type?: string;
@@ -3321,7 +3431,7 @@ export interface operations {
                     "application/json": {
                         path: string;
                         /** @enum {string} */
-                        operation: "upload" | "download";
+                        operation: "download";
                         /** Format: uri */
                         url: string;
                         expires_in: number;
@@ -3355,6 +3465,15 @@ export interface operations {
         responses: {
             /** @description OK */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };

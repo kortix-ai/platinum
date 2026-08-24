@@ -19,7 +19,9 @@ Volumes are feature-gated per org. Manage them in the [dashboard](https://platin
 
 - Local Volumes attach to one sandbox at a time and only on their pinned host.
 - Shared Volumes can attach to multiple sandboxes and hosts. Every attachment has its own mount path, optional confined `subpath`, and `rw` or `ro` mode.
-- Concurrent Shared writes to the same file are last-writer-wins at object granularity. Cross-file operations are not transactional; visibility and durability depend on the object-FUSE cache. Use a single writer per path.
+- Concurrent Shared writes to the same file are last-writer-wins at whole-object granularity. There is no locking or cross-file transaction. Cross-sandbox visibility follows the short directory-cache window rather than kernel-coherent shared memory; use one writer per path.
+- `close()` is acknowledged through the host write cache before the object is necessarily durable in S3. Clean stop/detach drains and verifies the cache; an abrupt host loss can lose that window. This is not database storage.
+- The S3 mount has no real symlinks, hard links, device nodes, advisory locks, or transactional rename. Workloads such as `npm install` that rely on symlinks are unsupported on Shared Volumes.
 - Sandbox snapshots/backups retain attachment metadata, not volume contents. Use explicit volume snapshots for volume data.
 
 ## Create a volume
@@ -29,10 +31,10 @@ Volumes are feature-gated per org. Manage them in the [dashboard](https://platin
 | `name` | string | — | Required, unique case-insensitively per organization. Rename does not move data. |
 | `type` | `local` \| `shared` | `local` | Choose behavior above. Shared is private beta per organization. |
 | `size_gb` | int 1–500 | `1` | Local allocation size. For Shared it is an observable private-beta soft limit: direct uploads are admitted against it, but mounted writes are not yet a billing-grade hard quota. |
-| `mount_path` | string | `/mnt/data` | Mount point inside the sandbox |
-| `sandbox_id` | string | — | Place the volume on that sandbox's host; auto-attach if the sandbox runs |
+| `mount_path` | string | `/mnt/data` | Local Volume default mount point. Shared paths belong to attachments. |
+| `sandbox_id` | string | — | Local only: place the volume on that sandbox's host and auto-attach if it runs. |
 
-The call is synchronous. It returns when the disk is ready. If create fails, the API removes the volume. There is nothing to poll or clean up.
+Local creation is synchronous and returns when the sparse ext4 disk is ready. Shared creation records the isolated S3 namespace immediately; objects are created only when files are written.
 
 A new volume returns in state `available`. Pass a `sandbox_id` for a running sandbox and it returns `attached`. Omit `sandbox_id` and the API picks the host.
 
@@ -59,12 +61,19 @@ curl -sS -X POST "$PT_API_URL/v1/volumes" \
 
 ## Attach at sandbox create
 
-Pass `volume_ids` at create. The scheduler places the sandbox on the volumes' host. Each volume mounts at its own `mount_path` during boot.
+Use `volumes` for explicit Local or Shared attachments. One sandbox can mount several mixed volume types at distinct paths. Each descriptor carries its own mount path, Shared subpath, and access mode. `volume_ids` remains only as the backward-compatible Local Volume shorthand; a Shared id in `volume_ids` is rejected instead of being silently treated as a block disk.
 
 ```ts
-const vol = await client.volumes.create({ size_gb: 10 });
+const local = await client.volumes.create({ name: "database", type: "local", size_gb: 10 });
+const shared = await client.volumes.create({ name: "project-data", type: "shared", size_gb: 20 });
 const sbx = await client.sandboxes.create(
-  { template: "pt-base", volume_ids: [vol.id as string] },
+  {
+    template: "pt-base",
+    volumes: [
+      { volume_id: local.id, mount_path: "/mnt/database", mode: "rw" },
+      { volume_id: shared.id, mount_path: "/mnt/project", subpath: "users/alice", mode: "rw" },
+    ],
+  },
   { waitForRunning: true },
 );
 ```
@@ -78,11 +87,13 @@ const snapshot = await client.volumes.snapshots.create("vol_…");
 await client.volumes.snapshots.restore("vol_…", snapshot.id);
 ```
 
-Shared restore is quiesced but S3 has no multi-object atomic rename: an error is returned if the copy fails, never a fake success. Local Volume snapshots and restores currently return `409 local_snapshot_offline_capture_required` rather than pretending a live sparse ext4 file was captured safely; they require a detached, offline host capture primitive.
+Shared restore is quiesced but S3 has no multi-object atomic rename: an error is returned if the copy fails, never a fake success. Each generation manifest records every object, size, and ETag; restore verifies the complete generation before replacing live data. Per-attempt fencing stops a stale control-plane worker from publishing or clearing a newer operation. On buckets without Object Lock this is application-enforced immutability, not provider WORM storage.
+
+Local snapshots require the volume to be detached. The host proves no process holds the stable backing inode, runs read-only `e2fsck`, captures an atomic reflink beneath `volume-snapshots/<volume-id>/<snapshot-id>/`, and verifies the captured ext4 image before marking it ready. Restore uses the same offline checks and atomically replaces the stable backing path. A host filesystem without reflink support returns an explicit failure.
 
 ## Shared Volume file API and quota boundary
 
-Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
+Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
 
 ```ts
 // Byte-like bodies infer the length. A ReadableStream needs the known byte count
@@ -108,31 +119,24 @@ pt volume files upload vol_… ./train.jsonl --path datasets/train.jsonl
 pt volume files download vol_… datasets/train.jsonl ./train-copy.jsonl
 ```
 
-Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Use the streaming upload API for now.
-```python
-vol = client.volumes.create(size_gb=10)
-sbx = client.sandboxes.create(template="pt-base", volume_ids=[vol["id"]], wait_for_running=True)
-```
-```bash
-# no CLI flag — use: pt api POST /v1/sandboxes -d '{"template":"pt-base","volume_ids":["vol_…"]}'
-```
-```curl
-curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
-  -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"template": "pt-base", "volume_ids": ["vol_…"]}'
-```
+Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Upload larger datasets through a mounted Shared Volume until a quota-aware multipart upload API ships.
 
 ## Attach to a running sandbox
 
-The sandbox must run on the volume's host. Attach returns when the volume is mounted.
+Local attach requires a running sandbox on the volume's pinned host. Shared attach may target any eligible host and may mount the same volume concurrently into multiple sandboxes. The request returns `200` when the host completed promptly or `202` while the durable attachment command continues.
 
 Attachments survive `stop` and `start`. The volume comes back mounted. When you delete the sandbox, the volume returns to `available` with data intact. A failed start also releases the volume.
 
 ```ts
-await client.volumes.attach("vol_…", "sbx_01K…", { mountPath: "/mnt/cache" });
+await client.volumes.attach("vol_…", "sbx_01K…", {
+  mountPath: "/mnt/project",
+  subpath: "users/alice",
+  mode: "ro",
+});
 ```
 ```python
-client.volumes.attach("vol_…", "sbx_01K…", mount_path="/mnt/cache")
+client.volumes.attach("vol_…", "sbx_01K…", mount_path="/mnt/project",
+                      subpath="users/alice", mode="ro")
 ```
 ```bash
 pt volume attach vol_… --sandbox sbx_01K… --mount-path /mnt/cache
@@ -187,7 +191,7 @@ curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/detach" \
 
 ## Delete
 
-Delete removes the data for good. The record stays for `include_deleted` listings, but the data is not recoverable. Delete fails while the volume is attached — detach first. Delete explicit snapshots before deleting a Shared Volume; snapshot generations are not part of sandbox backups.
+Delete removes the data for good. The record stays for `include_deleted` listings, but the data is not recoverable. Delete fails while the volume is attached — detach first. Local snapshots must be deleted explicitly before deleting their Local Volume. Shared Volume deletion tombstones first, then the bounded reaper removes both live data and snapshot generations; snapshot generations are never part of sandbox backups.
 
 ```ts
 await client.volumes.delete("vol_…");

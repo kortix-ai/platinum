@@ -259,6 +259,62 @@ class Volume(BaseModel):
     deleted_at: str | None = None
 
 
+class VolumeCreateResponse(BaseModel):
+    """
+    Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type1
+    size_gb: int
+    state: str
+    mount_path: str | None = None
+    host_id: str | None = None
+    attachment_id: str | None = None
+    attached_to: str | None = None
+    device_path: str | None = None
+    auto_attach: dict[str, Any] | None = None
+
+
+class VolumeLocalAttachResponse(BaseModel):
+    """
+    Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    attachment_id: str | None = None
+    sandbox_id: str | None = None
+    mount_path: str | None = None
+    device_path: str | None = None
+    state: str | None = None
+
+
+class VolumeLocalDetachResponse(BaseModel):
+    """
+    Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    attachment_id: str | None = None
+    state: str
+
+
+class VolumeRenameResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type1
+
+
 class State2(Enum):
     creating = 'creating'
     ready = 'ready'
@@ -269,7 +325,7 @@ class State2(Enum):
 
 class VolumeSnapshot(BaseModel):
     """
-    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshot capture returns 409 until the host can prove a detached offline ext4 capture.
+    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment.
     """
     id: str
     volume_id: str
@@ -283,7 +339,7 @@ class VolumeSnapshot(BaseModel):
     completed_at: str | None = None
 
 
-class Type3(Enum):
+class Type5(Enum):
     file = 'file'
     directory = 'directory'
 
@@ -291,7 +347,7 @@ class Type3(Enum):
 class SharedVolumeFileEntry(BaseModel):
     path: str
     name: str
-    type: Type3
+    type: Type5
     size_bytes: conint(ge=0) | None = None
     etag: str | None = None
     last_modified: str | None = None
