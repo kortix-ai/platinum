@@ -55,6 +55,8 @@ import { openSharedVolumeStorage } from './sharedVolumeStorage';
 import {
   dispatchPendingSharedVolumeAttachments,
   moveSharedVolumeAttachmentsToHost,
+  SHARED_ATTACHMENT_REPLAY_ERROR,
+  SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT,
   sharedVolumeAttachmentManifest,
 } from './sharedVolumeAttachmentDispatch';
 
@@ -596,6 +598,39 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
  * the host payload makes recovery independent of the original HTTP worker.
  */
 export async function reconcileSharedVolumeAttachments(): Promise<void> {
+  // Rolling repair for rows written by the pre-replay state machine. Those
+  // rows advertised `attached` plus this exact error after a failed start, so
+  // neither terminal-command reconciliation nor the pending dispatcher could
+  // ever see them. Keep the repair exact, host-fenced, and bounded so unrelated
+  // attachment errors and one tenant's large attachment set cannot monopolize
+  // the fleet reconciliation cycle.
+  const repairedReplay = await db.execute(sql`
+    WITH repair AS (
+      SELECT a.id
+        FROM ${volumeAttachments} a
+        JOIN ${volumes} v ON v.id = a.volume_id
+        JOIN ${sandboxes} s ON s.id = a.sandbox_id
+       WHERE a.state = 'attached'
+         AND a.error = ${SHARED_ATTACHMENT_REPLAY_ERROR}
+         AND a.detached_at IS NULL
+         AND a.host_id IS NOT NULL
+         AND a.host_id = s.host_id
+         AND s.deleted_at IS NULL
+         AND v.type = 'shared'
+         AND v.deleted_at IS NULL
+       ORDER BY a.updated_at ASC, a.id ASC
+       LIMIT ${SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT}
+       FOR UPDATE OF a SKIP LOCKED
+    )
+    UPDATE ${volumeAttachments} a
+       SET state = 'pending',
+           attached_at = NULL,
+           operation_command_id = NULL,
+           updated_at = NOW()
+      FROM repair
+     WHERE a.id = repair.id
+    RETURNING a.id
+  `);
   const attached = await db.execute(sql`
     UPDATE ${volumeAttachments} a
        SET state = 'attached',
@@ -725,7 +760,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
       }
     });
   }
-  const reconciledTotal = total + localTerminal.length;
+  const reconciledTotal = total + localTerminal.length + (repairedReplay as any[]).length;
   if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
 
   // A lifecycle completion is only the fast handoff. CP restarts, command

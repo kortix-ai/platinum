@@ -35,7 +35,11 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
-import { dispatchPendingSharedVolumeAttachments } from '../sharedVolumeAttachmentDispatch';
+import {
+  dispatchPendingSharedVolumeAttachments,
+  rearmAttachedSharedVolumeAttachments,
+  SHARED_ATTACHMENT_REPLAY_ERROR,
+} from '../sharedVolumeAttachmentDispatch';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -2568,14 +2572,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  AND detached_at IS NULL
                  AND (${u.state === 'deleted'} OR state = 'pending')
             `);
-          } else if (u.state === 'failed-start') {
-            await tx.update(volumeAttachments).set({
-              error: 'sandbox start failed; attachment retained for replay',
-              updatedAt: new Date(),
-            }).where(and(
-              eq(volumeAttachments.sandboxId, u.sandboxId),
-              isNull(volumeAttachments.detachedAt),
-            ));
+          } else if (u.state === 'failed-start' && origCmd) {
+            // `attached` described the previous CH graph.  A failed start can
+            // clean up the host's partial attachment metadata before a later
+            // retry succeeds, so leaving the CP row attached makes it invisible
+            // to the pending-only dispatcher forever.  Stable attachment ids
+            // survive; only the operation generation is rearmed.
+            //
+            // Fence on both the attachment and sandbox's CURRENT host. A late
+            // source-host completion after relocation must not disturb the
+            // target's attachment generation. Local and in-flight detach/hot-
+            // attach rows are deliberately outside this Shared+attached update.
+            await rearmAttachedSharedVolumeAttachments(tx, {
+              sandboxId: u.sandboxId,
+              hostId,
+              createdBefore: origCmd.createdAt,
+              error: SHARED_ATTACHMENT_REPLAY_ERROR,
+            });
           }
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. Any host-reported
@@ -2631,6 +2644,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       'sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup',
       'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
     ]);
+    const rebuildVolumeGraphOps = new Set([
+      'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
+      'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
+    ]);
     if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
         && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
       try {
@@ -2651,6 +2668,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // device; force it back through the attach command.
             true,
           );
+        }
+        if (rebuildVolumeGraphOps.has(origCmd.op)) {
+          // The lifecycle command has replaced/restored the CH device graph.
+          // Host metadata is an optimisation, not attachment authority: rearm
+          // only attachments that pre-date this command, on the host that still
+          // owns both the sandbox and attachment. A concurrent post-admission
+          // hot attach therefore remains untouched.
+          await db.transaction((tx) => rearmAttachedSharedVolumeAttachments(tx, {
+            sandboxId: origCmd.sandboxId!,
+            hostId,
+            createdBefore: origCmd.createdAt,
+            error: null,
+          }));
         }
         await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId);
       } catch (error: any) {

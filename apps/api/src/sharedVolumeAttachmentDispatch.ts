@@ -14,6 +14,8 @@ import { wakeHost } from './commandWake';
 import { sharedVolumeEnabledOrgIds } from './config';
 
 export const SHARED_ATTACHMENT_DISPATCH_LIMIT = 64;
+export const SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT = 64;
+export const SHARED_ATTACHMENT_REPLAY_ERROR = 'sandbox start failed; attachment retained for replay';
 
 type PendingAttachment = {
   id: string;
@@ -25,6 +27,50 @@ type PendingAttachment = {
   mode: 'rw' | 'ro';
   org_id: string;
 };
+
+/**
+ * Turn the Shared attachments that belonged to a lifecycle command's previous
+ * VM graph back into durable replay work.
+ *
+ * Both host predicates are load-bearing.  A late completion from a source host
+ * must not rearm an attachment after the sandbox and its stable attachment id
+ * have moved to a replacement host.  createdBefore is the lifecycle command's
+ * admission time, which excludes a hot attachment created after that command
+ * began but before its completion callback finished.
+ */
+export async function rearmAttachedSharedVolumeAttachments(
+  tx: any,
+  options: {
+    sandboxId: string;
+    hostId: string;
+    createdBefore: Date;
+    error: string | null;
+  },
+): Promise<string[]> {
+  const createdBefore = options.createdBefore.toISOString();
+  const rows = await tx.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'pending',
+           attached_at = NULL,
+           operation_command_id = NULL,
+           error = ${options.error},
+           updated_at = NOW()
+      FROM ${volumes} v, ${sandboxes} s
+     WHERE a.volume_id = v.id
+       AND a.sandbox_id = s.id
+       AND a.sandbox_id = ${options.sandboxId}
+       AND a.host_id = ${options.hostId}
+       AND s.host_id = ${options.hostId}
+       AND a.created_at <= ${createdBefore}::timestamptz
+       AND a.state = 'attached'
+       AND a.detached_at IS NULL
+       AND s.deleted_at IS NULL
+       AND v.type = 'shared'
+       AND v.deleted_at IS NULL
+    RETURNING a.id
+  `) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
 
 /**
  * Enqueue at most one unfinished attach command for each pending attachment.

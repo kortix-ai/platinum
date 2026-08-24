@@ -869,6 +869,170 @@ func TestSharedVolumeFuseArgsUseBoundDataRootCache(t *testing.T) {
 	if got := sharedVolumeArgValue(args, "--rc-addr"); got != "127.0.0.1:43123" {
 		t.Fatalf("rclone RC endpoint=%q want per-attachment loopback", got)
 	}
+	if !slices.Contains(args, "--rc-no-auth") {
+		t.Fatal("loopback-only rclone RC endpoint cannot serve durability/identity probes without --rc-no-auth")
+	}
+}
+
+func TestSharedVolumeMountIdentityUsesKernelCommandMount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mountinfo")
+	target := "/var/platinum/data/shared-volumes/attachments/att_1/mount"
+	source := "platinum-volume:bucket/prefix/orgs/org_1/volumes/vol_1/data"
+	contents := "34 22 0:31 / / rw,relatime - ext4 /dev/md1 rw\n" +
+		"441 34 0:57 / " + target + " rw,nosuid,nodev,relatime - fuse.rclone " + source + " rw,user_id=0,group_id=0\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fstype, gotSource, err := sharedVolumeMountIdentityFrom(path, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fstype != "fuse.rclone" || gotSource != source {
+		t.Fatalf("identity=(%q,%q) want=(%q,%q)", fstype, gotSource, "fuse.rclone", source)
+	}
+	if _, _, err := sharedVolumeMountIdentityFrom(path, target+"-other"); err == nil {
+		t.Fatal("missing mount unexpectedly acquired an identity")
+	}
+}
+
+func TestSharedVolumeMountStateDistinguishesConfirmedAbsenceFromReadFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(path, []byte("34 22 0:31 / / rw,relatime - ext4 /dev/md1 rw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, present, err := sharedVolumeMountStateFrom(path, "/missing")
+	if err != nil || present {
+		t.Fatalf("confirmed absent mount = present:%v err:%v, want false,nil", present, err)
+	}
+	_, _, _, err = sharedVolumeMountStateFrom(path+"-missing", "/missing")
+	if err == nil {
+		t.Fatal("unreadable mountinfo was treated as an absent mount")
+	}
+}
+
+func TestSharedVolumeFUSEMountMatchRequiresExactFreshIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mountinfo")
+	target := "/var/platinum/data/shared-volumes/attachments/att_1/mount"
+	want := "platinum-volume:bucket/prefix/orgs/org_1/volumes/vol_1/data"
+	if err := os.WriteFile(path, []byte("34 22 0:31 / / rw,relatime - ext4 /dev/md1 rw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if matched, err := sharedVolumeFUSEMountMatchesFrom(path, target, want); err != nil || matched {
+		t.Fatalf("absent mount matched=%v err=%v, want false,nil", matched, err)
+	}
+	contents := "441 34 0:57 / " + target + " rw,nosuid,nodev,relatime - fuse.rclone " + want + " rw,user_id=0,group_id=0\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if matched, err := sharedVolumeFUSEMountMatchesFrom(path, target, want); err != nil || !matched {
+		t.Fatalf("exact mount matched=%v err=%v, want true,nil", matched, err)
+	}
+	if matched, err := sharedVolumeFUSEMountMatchesFrom(path, target, want+"-other"); err == nil || matched {
+		t.Fatalf("wrong source matched=%v err=%v, want false,error", matched, err)
+	}
+}
+
+func TestSharedVolumeVirtiofsdDisablesItsSecondCacheOnly(t *testing.T) {
+	shared := launchSharedVolumeVirtiofsd("sbx_1", 1, 512, "/jail/shared.sock", "/attachment/mount")
+	if err := setSharedVolumeVirtiofsdCacheNever(shared); err != nil {
+		t.Fatal(err)
+	}
+	cacheValue := ""
+	for i := 0; i+1 < len(shared.Args); i++ {
+		if shared.Args[i] == "--cache" {
+			cacheValue = shared.Args[i+1]
+			break
+		}
+	}
+	if cacheValue != "never" {
+		t.Fatalf("shared virtiofsd cache=%q want never; args=%q", cacheValue, shared.Args)
+	}
+	legacy := launchVirtiofsd("sbx_1", 1, 512, "/jail/generic.sock", "/jail/share")
+	legacyCache := ""
+	for i := 0; i+1 < len(legacy.Args); i++ {
+		if legacy.Args[i] == "--cache" {
+			legacyCache = legacy.Args[i+1]
+			break
+		}
+	}
+	if legacyCache != "auto" {
+		t.Fatalf("generic virtiofsd cache=%q want unchanged auto", legacyCache)
+	}
+}
+
+func TestSharedVolumeDisconnectFenceSuppressesOnlyIntentionalRemoval(t *testing.T) {
+	m := &sharedVolumeMount{virtiofsStop: make(chan struct{})}
+	if sharedVolumeStopping(m) {
+		t.Fatal("fresh supervisor unexpectedly stopping")
+	}
+	markSharedVolumeVirtiofsdDisconnecting(m)
+	if !sharedVolumeStopping(m) {
+		t.Fatal("remove-device disconnect was not fenced from supervisor recovery")
+	}
+	restoreSharedVolumeVirtiofsdSupervision(m)
+	if sharedVolumeStopping(m) {
+		t.Fatal("rollback did not restore supervisor recovery semantics")
+	}
+	close(m.virtiofsStop)
+	if !sharedVolumeStopping(m) {
+		t.Fatal("explicit daemon stop no longer fences supervisor recovery")
+	}
+}
+
+func TestSharedVolumeFencesVirtiofsdBeforeEveryGuestLiveDeviceRemoval(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	detach := funcBody(t, src, "func detachSharedVolumeMountLocked(")
+	firstRemove := strings.Index(detach, "chRemoveSharedFS(apiSock, m)")
+	if firstRemove < 0 || strings.LastIndex(detach[:firstRemove], "markSharedVolumeVirtiofsdDisconnecting(m)") < 0 {
+		t.Fatal("guest-live detach can remove-device before fencing its virtiofsd supervisor")
+	}
+	restore := funcBody(t, src, "func restoreSharedVolumeAfterFailedPauseLocked(")
+	staleRemove := strings.Index(restore, "chRemoveSharedFS(apiSock, m)")
+	if staleRemove < 0 || strings.LastIndex(restore[:staleRemove], "markSharedVolumeVirtiofsdDisconnecting(m)") < 0 {
+		t.Fatal("rollback stale-device removal can race an unexpected virtiofsd remediation")
+	}
+	if !strings.Contains(restore, "restoreSharedVolumeVirtiofsdSupervision(m)") || !strings.Contains(restore, "restartSharedVolumeVirtiofsdForRollbackLocked(m, cpu, ramMb)") {
+		t.Fatal("rollback did not restore a fresh supervised virtiofsd generation")
+	}
+}
+
+func TestMountSharedVolumeInGuestRetriesPCIProbeWithoutTouchingFusePath(t *testing.T) {
+	calls := 0
+	sleeps := 0
+	execFn := func(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
+		calls++
+		if sandboxID != "sbx_1" || timeout != 15*time.Second || len(cmd) != 3 {
+			t.Fatalf("unexpected guest exec: sandbox=%q cmd=%v timeout=%s", sandboxID, cmd, timeout)
+		}
+		if !strings.Contains(cmd[2], "/proc/mounts") || strings.Contains(cmd[2], "mountpoint") || strings.Contains(cmd[2], "stat ") {
+			t.Fatalf("mount readiness command touches the FUSE path: %q", cmd[2])
+		}
+		if !strings.Contains(cmd[2], "mount -t virtiofs -o ro 'tag_1' '/mnt/data'") {
+			t.Fatalf("read-only mount command missing: %q", cmd[2])
+		}
+		if calls < 3 {
+			return map[string]any{"exit_code": 32, "stderr": "tag not ready"}, nil
+		}
+		return map[string]any{"exit_code": 0}, nil
+	}
+	if err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { sleeps++ }, "sbx_1", "/mnt/data", "tag_1", "ro", 5); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 || sleeps != 2 {
+		t.Fatalf("calls=%d sleeps=%d want calls=3 sleeps=2", calls, sleeps)
+	}
+}
+
+func TestMountSharedVolumeInGuestDoesNotRetryTransportTimeout(t *testing.T) {
+	calls := 0
+	execFn := func(string, []string, time.Duration) (any, error) {
+		calls++
+		return nil, context.DeadlineExceeded
+	}
+	err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { t.Fatal("unexpected retry sleep") }, "sbx_1", "/mnt/data", "tag_1", "rw", 25)
+	if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+		t.Fatalf("err=%v calls=%d want deadline error after one call", err, calls)
+	}
 }
 
 func TestSharedVolumeCHDeviceIDIsExplicitAndStable(t *testing.T) {

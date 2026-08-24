@@ -85,6 +85,49 @@ ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
 virtiofsd --version | head -1
 
+# Ubuntu 24.04 confines the setuid fusermount3 helper with AppArmor.  Its stock
+# profile permits FUSE mounts below $HOME, /mnt, /media and /tmp only; Platinum's
+# Shared Volume mount boundary lives below DATA_ROOT.  Without this narrow rule
+# rclone starts and its loopback RC endpoint comes up, but every attachment then
+# fails `fusermount: mount failed: Permission denied` while the host still reports
+# ready.  Extend the package profile through its supported local include, keeping
+# any operator-owned rules outside our managed markers intact.
+DATA_ROOT="${DATA_ROOT:-/var/platinum/data}"
+case "$DATA_ROOT" in
+  /*) ;;
+  *) echo "FATAL: DATA_ROOT must be absolute for the fusermount3 AppArmor rule" >&2; exit 1 ;;
+esac
+if [[ ! "$DATA_ROOT" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  echo "FATAL: DATA_ROOT contains characters unsafe for an AppArmor path rule" >&2
+  exit 1
+fi
+case "$DATA_ROOT/" in
+  *'//'*|*'/../'*|*'/./'*)
+    echo "FATAL: DATA_ROOT contains an AppArmor-unsafe path segment" >&2; exit 1 ;;
+esac
+if [ -f /etc/apparmor.d/fusermount3 ] && command -v apparmor_parser >/dev/null 2>&1; then
+  install -d -m 0755 /etc/apparmor.d/local
+  FUSE_LOCAL=/etc/apparmor.d/local/fusermount3
+  FUSE_TMP=$(mktemp)
+  if [ -f "$FUSE_LOCAL" ]; then
+    awk '
+      $0 == "# BEGIN PLATINUM SHARED VOLUMES" { managed=1; next }
+      $0 == "# END PLATINUM SHARED VOLUMES" { managed=0; next }
+      !managed { print }
+    ' "$FUSE_LOCAL" > "$FUSE_TMP"
+  fi
+  cat >> "$FUSE_TMP" <<EOF
+# BEGIN PLATINUM SHARED VOLUMES
+# Managed by host-install.sh. Scope is the per-attachment rclone boundary only.
+mount fstype=@{fuse_types} options=(nosuid,nodev) options in (ro,rw,noatime,dirsync,nodiratime,noexec,sync) -> ${DATA_ROOT}/shared-volumes/attachments/**/mount/,
+umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/,
+# END PLATINUM SHARED VOLUMES
+EOF
+  install -m 0644 "$FUSE_TMP" "$FUSE_LOCAL"
+  rm -f "$FUSE_TMP"
+  apparmor_parser -r /etc/apparmor.d/fusermount3
+fi
+
 # Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
 # COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
 # beginning `FROM nginx:1.27-alpine` — i.e. most Dockerfiles anyone writes — dies

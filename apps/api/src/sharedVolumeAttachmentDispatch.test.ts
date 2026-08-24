@@ -22,6 +22,21 @@ test('pending Shared attachments have a bounded, host-live reconciler dispatcher
   expect(reconciler).toContain('await dispatchPendingSharedVolumeAttachments()');
 });
 
+test('lifecycle replay is Shared-only, stable-id, host-fenced, and legacy repair is bounded', () => {
+  expect(dispatcher).toContain('export async function rearmAttachedSharedVolumeAttachments');
+  expect(dispatcher).toContain("a.state = 'attached'");
+  expect(dispatcher).toContain("v.type = 'shared'");
+  expect(dispatcher).toContain('a.host_id = ${options.hostId}');
+  expect(dispatcher).toContain('s.host_id = ${options.hostId}');
+  expect(dispatcher).toContain('const createdBefore = options.createdBefore.toISOString()');
+  expect(dispatcher).toContain('a.created_at <= ${createdBefore}::timestamptz');
+  expect(dispatcher).toContain('operation_command_id = NULL');
+  expect(dispatcher).not.toContain('SET id =');
+  expect(reconciler).toContain('SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT');
+  expect(reconciler).toContain('SHARED_ATTACHMENT_REPLAY_ERROR');
+  expect(reconciler).toContain('FOR UPDATE OF a SKIP LOCKED');
+});
+
 test('every automatic backup recovery path preserves Shared attachment generations', () => {
   for (const fn of ['restorePhantomReaped', 'reconcileRestoringFailures', 'restoreLostStopSnap']) {
     const start = reconciler.indexOf(`function ${fn}`);

@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -94,6 +95,13 @@ type sharedVolumeMount struct {
 	virtiofsDone     chan struct{}
 	virtiofsStopOnce sync.Once
 	virtiofsProcMu   sync.Mutex
+	// virtiofsDisconnecting fences the expected vhost-user disconnect caused by
+	// remove-device.  That disconnect is not a transport failure: the guest has
+	// already been unmounted and teardown is deliberately taking the device
+	// away.  Without this edge the supervisor races removal, respawns a fresh
+	// daemon, and may schedule a guest remount while detach is still draining.
+	// Protected by virtiofsProcMu.
+	virtiofsDisconnecting bool
 
 	// Every adopted rclone process gets a fresh generation and done channel.
 	// Exactly one goroutine owns Wait for that generation; replacement recovery
@@ -555,7 +563,11 @@ func prepareSharedVolumeCacheQuota(hostMount string, allowLegacyCache bool) erro
 
 func teardownSharedVolumeCacheQuota(hostMount string) error {
 	cacheDir := sharedVolumeCacheDir(hostMount)
-	if fstype, err := mountFstype(cacheDir); err == nil && fstype != "" {
+	_, _, mounted, err := sharedVolumeMountState(cacheDir)
+	if err != nil {
+		return fmt.Errorf("inspect shared-volume cache mount before cleanup: %w", err)
+	}
+	if mounted {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		out, unmountErr := exec.CommandContext(ctx, "umount", cacheDir).CombinedOutput()
 		timedOut := ctx.Err() == context.DeadlineExceeded
@@ -566,6 +578,9 @@ func teardownSharedVolumeCacheQuota(hostMount string) error {
 		if unmountErr != nil {
 			return fmt.Errorf("unmount shared-volume cache quota: %w: %s", unmountErr, strings.TrimSpace(string(out)))
 		}
+	}
+	if err := requireSharedVolumeMountAbsent(cacheDir, "removing shared-volume cache"); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(cacheDir); err != nil {
 		return fmt.Errorf("remove shared-volume cache directory: %w", err)
@@ -779,7 +794,12 @@ func sharedVolumeFuseArgs(c sharedVolumeConfig, source, hostMount, configPath, c
 		"--cache-dir", cacheDir,
 		"--vfs-cache-mode", "writes", "--vfs-cache-max-size", sharedVolumeVFSCacheMaxSize,
 		"--vfs-write-back", "1s", "--dir-cache-time", "1s", "--poll-interval", "0", "--umask", "077",
-		"--rc", "--rc-addr", rcAddr}
+		// rclone protects mount/listmounts and the VFS durability endpoints even
+		// on loopback. There is no guest route to host 127.0.0.1 and sandbox hosts
+		// are not a multi-user surface, so a random per-attachment loopback port is
+		// the narrower boundary than putting an RC password in argv or persisting
+		// another credential beside attachment recovery metadata.
+		"--rc", "--rc-addr", rcAddr, "--rc-no-auth"}
 	if readOnly {
 		args = append(args, "--read-only")
 	}
@@ -802,6 +822,13 @@ func reserveSharedVolumeRCAddr() (string, func(), error) {
 func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, hostMount, configPath string, readOnly, allowLegacyCache bool) error {
 	if m == nil {
 		return fmt.Errorf("shared-volume FUSE start has no attachment owner")
+	}
+	// Never mount over an inherited or unknown filesystem.  A second rclone
+	// writer can make an otherwise clean cache look durable while serving a
+	// different prefix, so new/recovery attach must have a kernel-confirmed
+	// empty target before it starts a child.
+	if err := requireSharedVolumeMountAbsent(hostMount, "starting rclone"); err != nil {
+		return err
 	}
 	backend := strings.TrimSpace(os.Getenv("PT_VOLUME_FUSE_BINARY"))
 	if backend == "" {
@@ -843,10 +870,18 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 	// of deleting its config/cache as though no process had ever been spawned.
 	process := adoptSharedVolumeFuseProcess(m, cmd, rcAddr)
 	deadline := time.Now().Add(sharedVolumeMountTimeout)
+	wantSource := "platinum-volume:" + c.Bucket + "/" + source
 
 waitForMount:
 	for time.Now().Before(deadline) {
-		if mounted, _ := mountFstype(hostMount); mounted != "" {
+		mounted, mountErr := sharedVolumeFUSEMountMatches(hostMount, wantSource)
+		if mountErr != nil {
+			if err := stopSharedVolumeFuse(m); err != nil {
+				return fmt.Errorf("inspect newly started shared-volume FUSE mount: %v; child retained for cleanup retry: %w", mountErr, err)
+			}
+			return fmt.Errorf("inspect newly started shared-volume FUSE mount: %w", mountErr)
+		}
+		if mounted {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_, rcErr := sharedVolumeRCStats(ctx, rcAddr)
 			cancel()
@@ -869,6 +904,9 @@ waitForMount:
 
 func startSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, hostMount, socketPath, logDir string) (*exec.Cmd, error) {
 	cmd := launchSharedVolumeVirtiofsd(sandboxID, cpu, ramMb, socketPath, hostMount)
+	if err := setSharedVolumeVirtiofsdCacheNever(cmd); err != nil {
+		return nil, err
+	}
 	cmd.Env = sharedVolumeProcessEnv()
 	lg := openLogShared(logDir, filepath.Base(socketPath)+".log")
 	cmd.Stdout, cmd.Stderr = lg, lg
@@ -886,6 +924,28 @@ func startSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, hostMount, soc
 	}
 	killVirtiofsd(cmd)
 	return nil, fmt.Errorf("shared-volume virtiofsd socket never appeared")
+}
+
+// The backing rclone FUSE already owns caching and write-back.  A second
+// virtiofsd page cache can retain stale object bytes across a concurrent
+// writer, while providing no durability benefit.  Keep this policy local to
+// Shared Volumes: the legacy generic share retains its measured --cache=auto
+// behavior and is deliberately not changed here.
+func setSharedVolumeVirtiofsdCacheNever(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return fmt.Errorf("shared-volume virtiofsd command is nil")
+	}
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] != "--cache" {
+			continue
+		}
+		if cmd.Args[i+1] != "auto" {
+			return fmt.Errorf("shared-volume virtiofsd has unexpected cache policy %q", cmd.Args[i+1])
+		}
+		cmd.Args[i+1] = "never"
+		return nil
+	}
+	return fmt.Errorf("shared-volume virtiofsd command has no cache policy")
 }
 
 var sharedVolumeVirtiofsIdentityForPublication = sharedVolumeCmdIdentity
@@ -1181,6 +1241,90 @@ func sharedVolumeRCStats(ctx context.Context, addr string) (sharedVolumeVFSStats
 
 var sharedVolumeRCStatsFn = sharedVolumeRCStats
 
+var errSharedVolumeMountAbsent = errors.New("shared-volume mount is absent")
+
+// sharedVolumeMountIdentityFrom reads the kernel's authoritative identity for
+// the topmost mount at target. rclone's mount/listmounts RC method lists mounts
+// created through the RC API only; it deliberately returns an empty list for
+// the primary `rclone mount ...` command used here, so it cannot prove this
+// attachment. Linux mountinfo does: after the mandatory separator post[0] is
+// the filesystem type and post[1] is the mount source.
+func sharedVolumeMountIdentityFrom(path, target string) (fstype, source string, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace
+	for _, line := range strings.Split(string(b), "\n") {
+		sep := strings.Index(line, " - ")
+		if sep < 0 {
+			continue
+		}
+		pre := strings.Fields(line[:sep])
+		post := strings.Fields(line[sep+3:])
+		if len(pre) < 5 || len(post) < 2 || unescape(pre[4]) != target {
+			continue
+		}
+		fstype, source = post[0], unescape(post[1]) // last match is the visible topmost mount
+	}
+	if fstype == "" {
+		return "", "", fmt.Errorf("%w: %s in %s", errSharedVolumeMountAbsent, target, path)
+	}
+	return fstype, source, nil
+}
+
+func sharedVolumeMountIdentity(target string) (fstype, source string, err error) {
+	return sharedVolumeMountIdentityFrom("/proc/self/mountinfo", target)
+}
+
+// sharedVolumeMountState makes the critical distinction between a kernel-
+// confirmed absent mount and an inability to inspect mountinfo.  Cleanup may
+// proceed only on the former; treating a mountinfo read failure as absence can
+// remove a live FUSE cache beneath rclone.
+func sharedVolumeMountStateFrom(path, target string) (fstype, source string, present bool, err error) {
+	fstype, source, err = sharedVolumeMountIdentityFrom(path, target)
+	if errors.Is(err, errSharedVolumeMountAbsent) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return fstype, source, true, nil
+}
+
+func sharedVolumeMountState(target string) (fstype, source string, present bool, err error) {
+	return sharedVolumeMountStateFrom("/proc/self/mountinfo", target)
+}
+
+func requireSharedVolumeMountAbsent(target, phase string) error {
+	fstype, source, present, err := sharedVolumeMountState(target)
+	if err != nil {
+		return fmt.Errorf("inspect shared-volume mount before %s: %w", phase, err)
+	}
+	if present {
+		return fmt.Errorf("shared-volume mount %s is still occupied by %s from %s before %s", target, fstype, source, phase)
+	}
+	return nil
+}
+
+func sharedVolumeFUSEMountMatchesFrom(path, target, wantSource string) (bool, error) {
+	fstype, source, present, err := sharedVolumeMountStateFrom(path, target)
+	if err != nil {
+		return false, err
+	}
+	if !present {
+		return false, nil
+	}
+	if fstype != "fuse.rclone" || source != wantSource {
+		return false, fmt.Errorf("shared-volume mount %s is %s from %s, want fuse.rclone from %s", target, fstype, source, wantSource)
+	}
+	return true, nil
+}
+
+func sharedVolumeFUSEMountMatches(target, wantSource string) (bool, error) {
+	return sharedVolumeFUSEMountMatchesFrom("/proc/self/mountinfo", target, wantSource)
+}
+
 // verifySharedVolumeRCIdentity proves that the loopback endpoint belongs to
 // this exact rclone PID and owns this exact mount/source. A stale port reused
 // by another local service must never be accepted as a durability barrier.
@@ -1202,15 +1346,6 @@ func verifySharedVolumeRCProcessIdentity(ctx context.Context, m *sharedVolumeMou
 	if pidReply.PID != process.pid || !sharedVolumeRecordedProcessAlive(process.pid, process.start) {
 		return fmt.Errorf("rclone RC identity pid=%d does not match attachment pid=%d", pidReply.PID, process.pid)
 	}
-	var mounts struct {
-		MountPoints []struct {
-			Fs         string `json:"Fs"`
-			MountPoint string `json:"MountPoint"`
-		} `json:"mountPoints"`
-	}
-	if err := sharedVolumeRCCall(ctx, process.rcAddr, "/mount/listmounts", &mounts); err != nil {
-		return fmt.Errorf("read rclone RC mount identity: %w", err)
-	}
 	c, err := sharedVolumeConfigFromEnv()
 	if err != nil {
 		return err
@@ -1219,18 +1354,20 @@ func verifySharedVolumeRCProcessIdentity(ctx context.Context, m *sharedVolumeMou
 		m.Source = sharedVolumeSource(c, m.OrgID, m.VolumeID, m.Subpath)
 	}
 	wantFS := "platinum-volume:" + c.Bucket + "/" + m.Source
-	for _, mount := range mounts.MountPoints {
-		if mount.MountPoint == m.HostMount && mount.Fs == wantFS {
-			m.fuseProcMu.Lock()
-			current := sharedVolumeFuseProcessMatchesLocked(m, process)
-			m.fuseProcMu.Unlock()
-			if !current {
-				return fmt.Errorf("rclone process generation changed during RC identity verification")
-			}
-			return nil
-		}
+	fstype, source, err := sharedVolumeMountIdentity(m.HostMount)
+	if err != nil {
+		return fmt.Errorf("read rclone kernel mount identity: %w", err)
 	}
-	return fmt.Errorf("rclone RC mount identity does not contain %s from %s", m.HostMount, wantFS)
+	if fstype != "fuse.rclone" || source != wantFS {
+		return fmt.Errorf("rclone kernel mount identity at %s is %s from %s, want fuse.rclone from %s", m.HostMount, fstype, source, wantFS)
+	}
+	m.fuseProcMu.Lock()
+	current := sharedVolumeFuseProcessMatchesLocked(m, process)
+	m.fuseProcMu.Unlock()
+	if !current {
+		return fmt.Errorf("rclone process generation changed during RC identity verification")
+	}
+	return nil
 }
 
 func sharedVolumeCacheHasEntries(m *sharedVolumeMount) (bool, error) {
@@ -1308,7 +1445,11 @@ func flushSharedVolumeHost(m *sharedVolumeMount) error {
 	if m == nil || m.HostMount == "" {
 		return fmt.Errorf("shared-volume host flush has no mount identity")
 	}
-	if fstype, err := mountFstype(m.HostMount); err != nil || fstype == "" {
+	_, _, mounted, err := sharedVolumeMountState(m.HostMount)
+	if err != nil {
+		return fmt.Errorf("shared-volume attachment %s cannot inspect host mount state: %w", m.AttachmentID, err)
+	}
+	if !mounted {
 		dirty, cacheErr := sharedVolumeCacheRetained(m)
 		if cacheErr != nil || dirty {
 			if cacheErr != nil {
@@ -1338,9 +1479,11 @@ func flushSharedVolumeHost(m *sharedVolumeMount) error {
 const sharedVolumeRcloneAbortedPhase = "rclone-aborted-before-publication"
 
 func detachAbortedSharedVolumeFuseMount(hostMount string) error {
-	if fstype, err := mountFstype(hostMount); err != nil {
+	_, _, mounted, err := sharedVolumeMountState(hostMount)
+	if err != nil {
 		return fmt.Errorf("inspect unpublished shared-volume FUSE mount: %w", err)
-	} else if fstype == "" {
+	}
+	if !mounted {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1358,6 +1501,9 @@ func detachAbortedSharedVolumeFuseMount(hostMount string) error {
 	}
 	if unmountErr != nil {
 		return fmt.Errorf("detach unpublished shared-volume FUSE mount: %w: %s", unmountErr, strings.TrimSpace(string(out)))
+	}
+	if err := requireSharedVolumeMountAbsent(hostMount, "finishing unpublished rclone cleanup"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1434,7 +1580,11 @@ func recoverMissingSharedVolumeFuseForDrain(m *sharedVolumeMount) error {
 	if m == nil || m.HostMount == "" {
 		return fmt.Errorf("shared-volume recovery has no host mount identity")
 	}
-	if fstype, err := mountFstype(m.HostMount); err == nil && fstype != "" {
+	_, _, mounted, err := sharedVolumeMountState(m.HostMount)
+	if err != nil {
+		return fmt.Errorf("inspect retained shared-volume mount: %w", err)
+	}
+	if mounted {
 		if m.cleanupPhase != sharedVolumeRcloneAbortedPhase {
 			return nil
 		}
@@ -1493,7 +1643,11 @@ func unmountSharedVolumeHostAfterFlush(m *sharedVolumeMount) error {
 	// Do not use lazy unmount here. By this point guest/CH writers are gone and
 	// rclone RC has acknowledged the VFS upload queue, so a regular bounded
 	// unmount is the correct proof that the FUSE connection has been released.
-	if fstype, err := mountFstype(m.HostMount); err == nil && fstype != "" {
+	_, _, mounted, err := sharedVolumeMountState(m.HostMount)
+	if err != nil {
+		return fmt.Errorf("inspect shared-volume host mount before unmount: %w", err)
+	}
+	if mounted {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var out []byte
@@ -1509,6 +1663,9 @@ func unmountSharedVolumeHostAfterFlush(m *sharedVolumeMount) error {
 		if unmountErr != nil {
 			return fmt.Errorf("shared-volume host unmount: %w: %s", unmountErr, strings.TrimSpace(string(out)))
 		}
+	}
+	if err := requireSharedVolumeMountAbsent(m.HostMount, "stopping rclone"); err != nil {
+		return err
 	}
 	if err := stopSharedVolumeFuse(m); err != nil {
 		return err
@@ -1556,15 +1713,49 @@ func stopUnsupervisedSharedVirtiofsd(cmd *exec.Cmd) error {
 }
 
 func sharedVolumeStopping(m *sharedVolumeMount) bool {
-	if m == nil || m.virtiofsStop == nil {
+	if m == nil {
 		return false
 	}
-	select {
-	case <-m.virtiofsStop:
+	m.virtiofsProcMu.Lock()
+	disconnecting := m.virtiofsDisconnecting
+	m.virtiofsProcMu.Unlock()
+	if disconnecting {
 		return true
-	default:
-		return false
 	}
+	if m.virtiofsStop != nil {
+		select {
+		case <-m.virtiofsStop:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// markSharedVolumeVirtiofsdDisconnecting suppresses the supervisor's recovery
+// reaction to the expected client disconnect caused by CH remove-device.  It
+// must be called before remove-device, while the guest is already unmounted.
+func markSharedVolumeVirtiofsdDisconnecting(m *sharedVolumeMount) {
+	if m == nil {
+		return
+	}
+	m.virtiofsProcMu.Lock()
+	m.virtiofsDisconnecting = true
+	m.virtiofsProcMu.Unlock()
+}
+
+// restoreSharedVolumeVirtiofsdSupervision clears a detach fence on the only
+// rollback path that returns a guest mount to service. If the daemon exited
+// while the fence was active, the existing rollback restart path observes the
+// dead process and creates a fresh supervisor; if it did not exit, its current
+// supervisor remains live and simply resumes normal recovery semantics.
+func restoreSharedVolumeVirtiofsdSupervision(m *sharedVolumeMount) {
+	if m == nil {
+		return
+	}
+	m.virtiofsProcMu.Lock()
+	m.virtiofsDisconnecting = false
+	m.virtiofsProcMu.Unlock()
 }
 
 // superviseSharedVolumeVirtiofsd matches the established generic-share
@@ -1673,6 +1864,9 @@ func startSharedVolumeVirtiofsdSupervisor(m *sharedVolumeMount, cpu, ramMb int) 
 	if m == nil || m.VirtiofsCmd == nil || m.virtiofsDone != nil {
 		return
 	}
+	m.virtiofsProcMu.Lock()
+	m.virtiofsDisconnecting = false
+	m.virtiofsProcMu.Unlock()
 	m.virtiofsStop = make(chan struct{})
 	m.virtiofsDone = make(chan struct{})
 	m.published = make(chan struct{})
@@ -1813,9 +2007,10 @@ func discardFailedSharedVolumeAttach(m *sharedVolumeMount) error {
 	}
 	process := snapshotSharedVolumeFuseProcess(m)
 	if process.cmd == nil && process.pid == 0 {
-		if fstype, err := mountFstype(m.HostMount); err != nil {
+		_, _, mounted, err := sharedVolumeMountState(m.HostMount)
+		if err != nil {
 			return fmt.Errorf("inspect failed-attach FUSE mount: %w", err)
-		} else if fstype != "" {
+		} else if mounted {
 			if m.cleanupPhase != sharedVolumeRcloneAbortedPhase {
 				return fmt.Errorf("failed shared-volume attach has an unowned FUSE mount without a reaped-child proof; preserving it for recovery")
 			}
@@ -1888,6 +2083,43 @@ func sharedMountPathInUse(sandboxID, mountPath string) (bool, error) {
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+// mountSharedVolumeInGuest waits for the hot-plugged virtio-fs PCI device to
+// finish probing before treating the attachment as published. Cloud
+// Hypervisor's add-fs returns once the PCI device is advertised, slightly
+// before the guest driver is guaranteed to accept the tag. A single immediate
+// mount therefore fails intermittently with exit 32. The /proc/mounts guard is
+// intentionally metadata-only: stat(2), mountpoint(1), or any path lookup can
+// block forever against a degraded FUSE session.
+func mountSharedVolumeInGuest(sandboxID, mountPath, tag, mode string) error {
+	return mountSharedVolumeInGuestWith(guestExec, time.Sleep, sandboxID, mountPath, tag, mode, 25)
+}
+
+func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (any, error), sleepFn func(time.Duration), sandboxID, mountPath, tag, mode string, attempts int) error {
+	mountCommand := "mount -t virtiofs " + shellQuote(tag) + " " + shellQuote(mountPath)
+	if mode == "ro" {
+		mountCommand = "mount -t virtiofs -o ro " + shellQuote(tag) + " " + shellQuote(mountPath)
+	}
+	needle := " " + mountPath + " virtiofs "
+	script := "mkdir -p -- " + shellQuote(mountPath) + " && (grep -F -- " + shellQuote(needle) + " /proc/mounts >/dev/null || " + mountCommand + ")"
+	var last map[string]any
+	for attempt := 0; attempt < attempts; attempt++ {
+		r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
+		if err != nil {
+			// A transport timeout can mean mount(2) is stuck in an uninterruptible
+			// FUSE wait. Never pile up additional guest processes on that path.
+			return fmt.Errorf("guest shared-volume mount: %w", err)
+		}
+		last, _ = r.(map[string]any)
+		if exitCodeOf(last) == 0 {
+			return nil
+		}
+		if attempt+1 < attempts {
+			sleepFn(200 * time.Millisecond)
+		}
+	}
+	return fmt.Errorf("guest shared-volume mount failed after %d attempts (exit=%d): stdout=%q stderr=%q error=%q", attempts, exitCodeOf(last), asString(last["stdout"]), asString(last["stderr"]), asString(last["error"]))
+}
 
 // attachSharedVolume owns the normal admission path.  The attachment-ID lock
 // is deliberately acquired before any registry state is inspected: explicit
@@ -2061,21 +2293,9 @@ func attachSharedVolumeLocked(attachmentID, volumeID, orgID, sandboxID, mountPat
 		rollbackSharedVolumeAttach(m, "guest mount intent persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume guest mount intent: %w", err)
 	}
-	script := "mkdir -p -- " + shellQuote(mountPath) + " && mount -t virtiofs " + shellQuote(m.Tag) + " " + shellQuote(mountPath)
-	if mode == "ro" {
-		script = "mkdir -p -- " + shellQuote(mountPath) + " && mount -t virtiofs -o ro " + shellQuote(m.Tag) + " " + shellQuote(mountPath)
-	}
-	r, err := guestExec(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
-	mountOK := false
-	if rm, ok := r.(map[string]any); ok {
-		mountOK = exitCodeOf(rm) == 0
-	}
-	if err != nil || !mountOK {
+	if err := mountSharedVolumeInGuest(sandboxID, mountPath, m.Tag, mode); err != nil {
 		rollbackSharedVolumeAttach(m, "guest mount rollback")
-		if err != nil {
-			return nil, fmt.Errorf("guest shared-volume mount: %w", err)
-		}
-		return nil, fmt.Errorf("guest shared-volume mount failed")
+		return nil, err
 	}
 	if sharedVolumeShutdownStarted() {
 		rollbackSharedVolumeAttach(m, "shutdown post-guest rollback")
@@ -2208,6 +2428,10 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 		if err := writeSharedVolumeMeta(m); err != nil {
 			return fmt.Errorf("persist shared-volume guest-unmounted state: %w", err)
 		}
+		// remove-device closes the vhost-user client. Tell the supervisor this
+		// is teardown before that close so it never mistakes it for a transport
+		// outage and races a respawn/remount against this drain.
+		markSharedVolumeVirtiofsdDisconnecting(m)
 		if err := chRemoveSharedFS(apiSock, m); err != nil {
 			return fmt.Errorf("shared-volume remove-fs: %w", err)
 		}
@@ -2230,6 +2454,7 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 		if apiSock == "" {
 			return fmt.Errorf("shared-volume attachment %s device cleanup lost original VM epoch", m.AttachmentID)
 		}
+		markSharedVolumeVirtiofsdDisconnecting(m)
 		if err := chRemoveSharedFS(apiSock, m); err != nil {
 			return fmt.Errorf("shared-volume remove-fs: %w", err)
 		}
@@ -2332,6 +2557,10 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 	if !m.guestDetached {
 		return nil
 	}
+	// A detach fence suppresses expected remove-device disconnect recovery. The
+	// caller is now rolling that detach back, so restore normal supervisor
+	// semantics before deciding whether its daemon must be recreated.
+	restoreSharedVolumeVirtiofsdSupervision(m)
 	fail := func(operation string, cause error) error {
 		m.cleanupPhase = "pause-rollback-failed"
 		if metaErr := writeSharedVolumeMeta(m); metaErr != nil {
@@ -2354,7 +2583,11 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 	if apiSock == "" {
 		return fail("lost VM ownership", fmt.Errorf("original sandbox epoch is not live"))
 	}
-	if fstype, err := mountFstype(m.HostMount); err != nil || fstype == "" {
+	_, _, mounted, err := sharedVolumeMountState(m.HostMount)
+	if err != nil {
+		return fail("live rclone check", fmt.Errorf("cannot inspect rclone mount: %w", err))
+	}
+	if !mounted {
 		return fail("live rclone check", fmt.Errorf("no rclone mount"))
 	}
 	identityCtx, identityCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2394,10 +2627,21 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 				return nil
 			}
 		}
+		markSharedVolumeVirtiofsdDisconnecting(m)
 		if err := chRemoveSharedFS(apiSock, m); err != nil {
 			return fail("remove stale device", err)
 		}
 		m.deviceMayExist = false
+	}
+	// CH has either just dropped the old client or a prior remove reply was
+	// ambiguous. Start a known-fresh single-client virtiofsd before re-adding;
+	// otherwise an old daemon can exit asynchronously after add-fs and leave the
+	// replacement guest mount attached to a dead transport.
+	if err := stopSharedVolumeVirtiofsd(m); err != nil {
+		return fail("stop stale virtiofsd", err)
+	}
+	if err := restartSharedVolumeVirtiofsdForRollbackLocked(m, cpu, ramMb); err != nil {
+		return fail("restart virtiofsd", err)
 	}
 	m.deviceMayExist = true
 	m.guestMountMayExist = true

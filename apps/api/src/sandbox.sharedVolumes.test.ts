@@ -46,7 +46,18 @@ test('failed sandbox creation releases pending Shared attachment uniqueness leas
   expect(rollback).toContain('UPDATE ${volumeAttachments}');
   expect(rollback).toContain("initial sandbox creation failed before volume attachment completed");
   expect(rollback).toContain('detached_at = NOW()');
-  expect(rollback).toContain('sandbox start failed; attachment retained for replay');
+  expect(rollback).toContain('rearmAttachedSharedVolumeAttachments(tx');
+  expect(rollback).toContain('SHARED_ATTACHMENT_REPLAY_ERROR');
+});
+
+test('successful CH-graph lifecycle completions rearm only their prior Shared generation', () => {
+  expect(hosts).toContain('const rebuildVolumeGraphOps = new Set([');
+  for (const op of ['sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive']) {
+    expect(hosts).toContain(`'${op}'`);
+  }
+  expect(hosts).toContain('rebuildVolumeGraphOps.has(origCmd.op)');
+  expect(hosts).toContain('createdBefore: origCmd.createdAt');
+  expect(hosts).toContain('await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId)');
 });
 
 test('shared attachment listing is available independently of legacy attached_to', () => {

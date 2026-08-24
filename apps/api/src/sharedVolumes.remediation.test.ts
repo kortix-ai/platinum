@@ -18,6 +18,7 @@ const migration58 = readFileSync(join(import.meta.dir, '../drizzle/migrations/00
 const migration59 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0059_volume_attachment_command_fencing.sql'), 'utf8');
 const attachmentDispatch = src('sharedVolumeAttachmentDispatch.ts');
 const installer = src('server.ts');
+const hostInstaller = readFileSync(join(import.meta.dir, '../../../infra/scripts/host-install.sh'), 'utf8');
 const reconciler = src('reconciler.ts');
 
 test('shared host commands have interactive policies and an explicit no-TAP class', () => {
@@ -96,6 +97,14 @@ test('the generated host env carries the dedicated credentials but gate checks b
   for (const key of ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY', 'PT_VOLUME_S3_PREFIX']) {
     expect(installer).toContain(key);
   }
+});
+
+test('host provisioning permits only the Shared Volume FUSE mount boundary through AppArmor', () => {
+  expect(hostInstaller).toContain('/etc/apparmor.d/local/fusermount3');
+  expect(hostInstaller).toContain('${DATA_ROOT}/shared-volumes/attachments/**/mount/');
+  expect(hostInstaller).toContain('mount fstype=@{fuse_types} options=(nosuid,nodev)');
+  expect(hostInstaller).toContain('umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/');
+  expect(hostInstaller).toContain('apparmor_parser -r /etc/apparmor.d/fusermount3');
 });
 
 test('snapshot generations carry durable operation identity and crash recovery', () => {
