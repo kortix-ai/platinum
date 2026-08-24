@@ -83,6 +83,20 @@ export const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
 // it fails loudly instead.
 export const DEDUP_REFRESH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const MAX_SWEEP_DURATION_MS = 12 * 60 * 60 * 1000;
+export const SWEEP_DURATION_ABORT = 'maximum safe sweep duration exceeded';
+
+/**
+ * The LastModified revalidation is only sound while a run finishes inside the
+ * blind-window budget documented above. This used to be a tested constant but
+ * not an enforced deadline, which allowed a live process to renew its lease for
+ * more than a day and keep moving chunks after the safety argument had expired.
+ */
+export function sweepDurationAbort(startedAt: number, now: number = Date.now()): string | undefined {
+  const elapsed = now - startedAt;
+  if (elapsed < MAX_SWEEP_DURATION_MS) return undefined;
+  return `${SWEEP_DURATION_ABORT}: ${Math.floor(elapsed / 60_000)}m >= ${
+    Math.floor(MAX_SWEEP_DURATION_MS / 60_000)}m; stopping before any more objects are moved`;
+}
 // Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
 // request rate; 64-wide tripped "You're being rate limited!" on the initial
 // 320k-object cleanup. 24-wide stays under the throttle while still draining a
@@ -1152,6 +1166,12 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
   for (let i = 0; i < manifests.length; i++) {
+    const durationStop = sweepDurationAbort(t0);
+    if (durationStop) {
+      return { ...base, liveManifests: manifests.length,
+        reason: `${durationStop}; stopped after ${i} of ${manifests.length} manifests, nothing deleted`,
+        ms: Date.now() - t0 };
+    }
     const m = manifests[i]!;
     // Every 100 manifests: ~54 cgroup reads across the whole phase, against a
     // phase that issues 5,390 network GETs. The cost is not measurable and the
@@ -1221,6 +1241,12 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   let token: string | undefined;
   try {
     do {
+      const durationStop = sweepDurationAbort(t0);
+      if (durationStop) {
+        return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+          reason: `${durationStop}; stopped after ${scanned} objects listed, nothing deleted`,
+          ms: Date.now() - t0 };
+      }
       // Phase 3 runs for hours (prod: ~4.8 h over 4.98 M objects) at flat rss,
       // so this is not guarding its own growth — it is guarding against the
       // sweep still being here, holding its lease, while the REST of the CP
@@ -1339,7 +1365,11 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     };
     const res = await quarantineInBatches({
       keys: orphanKeys, sizes: orphanSizes,
-      gate: fleetCanReadQuarantine,
+      gate: async () => {
+        const durationStop = sweepDurationAbort(t0);
+        if (durationStop) return { ok: false, reason: durationStop };
+        return fleetCanReadQuarantine();
+      },
       revalidate,
       move: (key, size, idx) => quarantineChunk(defClient, key, size, trashPrefix, cfg,
         orphanMtimes[idx] ?? null),
@@ -1347,6 +1377,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     freed = res.moved;
     skippedRelive = res.skippedRelive;
     gateStop = res.stoppedBy;
+    const durationStop = gateStop?.startsWith(SWEEP_DURATION_ABORT) ?? false;
     // Approximate freed bytes from orphan average (per-object size already summed).
     bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
     // Refused before moving anything: nothing happened, so it is an abort with a
@@ -1358,7 +1389,8 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
         orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
         otherBuckets: [...otherBuckets],
-        reason: `quarantine gate closed: ${gateStop}`, ms: Date.now() - t0,
+        reason: durationStop ? gateStop : `quarantine gate closed: ${gateStop}`,
+        ms: Date.now() - t0,
       };
     }
   }
@@ -1390,10 +1422,18 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // but the fleet regressed under it, and that is the same thing an operator has
   // to go fix. Reported here because the ran=true path never reaches reportAbort.
   if (gateStop) {
-    capabilityLost('cas.gc.gated',
-      `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
-      + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
-      { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    if (gateStop.startsWith(SWEEP_DURATION_ABORT)) {
+      capabilityLost('cas.gc.duration',
+        `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${orphanKeys.length} moved): `
+        + `${gateStop}. A run beyond this deadline outlives the LastModified refresh safety budget; investigate `
+        + 'bucket LIST latency or backlog before increasing any limit.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else {
+      capabilityLost('cas.gc.gated',
+        `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
+        + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    }
   }
   return result;
 }
