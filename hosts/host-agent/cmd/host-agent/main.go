@@ -49,7 +49,10 @@ import (
 // rolling upgrade — the only CP-side signal of what code a host is running.
 var agentVersion = "dev"
 
-const chBinary = "/usr/local/bin/cloud-hypervisor"
+const (
+	chBinary              = "/usr/local/bin/cloud-hypervisor"
+	periodicCasGCInterval = 6 * time.Hour
+)
 
 var (
 	cpURL      = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
@@ -1052,7 +1055,7 @@ func main() {
 			// running it 4x/day trims the standing inventory by up to 18h of
 			// churn for negligible cost. The fresh-skip stays 24h — cadence
 			// decides how soon ELIGIBLE chunks are collected, not eligibility.
-			if s3Client != nil && time.Since(lastCasGC) > 6*time.Hour {
+			if s3Client != nil && time.Since(lastCasGC) > periodicCasGCInterval {
 				lastCasGC = time.Now()
 				if err := casGC(false); err != nil {
 					log.Printf("[cas-gc] periodic run failed (retries next cycle): %v", err)
