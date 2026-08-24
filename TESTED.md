@@ -161,6 +161,9 @@ SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-constructio
 
 | Date | Area | What | Method | How | Result | By |
 |---|---|---|---|---|---|---|
+| 2026-08-24 | shared-volumes | real KVM golden flow: direct upload/list/download; rw guest mount and guest-to-API visibility; ro and concurrent multi-attach; traversal rejection; host-agent restart replay; detach/reattach; stop/start persistence; attached-delete guard; asynchronous delete/reaper; mount/process cleanup | e2e-local | isolated local CP/database + disposable Scaleway object prefix + designated Linux/KVM host; volume `vol_01M0S75N2Y0MDRY1NZXMGTJ6XD`, sandboxes `sbx_01M0S9HXMK2QFAMQT8MNE8KJSB` and `sbx_01M0S9D9E38FGG303H1XVXT401` | PASS — bytes remained visible across API, guests, replay, and lifecycle; delete refused while attached and cleanup converged after detach | codex-clanker |
+| 2026-08-24 | shared-volumes | focused control-plane and replay regression suites | unit | focused API suites (79 assertions) plus attachment replay suites (16 assertions) | PASS 95/95 | codex-clanker |
+| 2026-08-24 | host-agent/shared-volumes | Shared Volume host tests execute on Linux and candidate host-agent builds/vets for linux/amd64 | unit + build | Linux `go test` Shared Volume packages; `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...` and build | PASS | codex-clanker |
 | 2026-06-12 | api | full unit suite: routes, scheduler, billing, reconciler, rate-limit, templates, UI guards | unit | `cd apps/api && bun test` | PASS 119/124 (5 skip = DB-gated) | kubet-clanker |
 | 2026-06-12 | host-agent | CAS codec/manifest/integration + CPU-family detection | unit | `cd hosts/host-agent && go test ./...` | PASS | kubet-clanker |
 | 2026-06-12 | host-agent | linux cross-compile incl. `cmd/` | build | `GOOS=linux GOARCH=amd64 go build ./...` | PASS (darwin `cmd/` fails on `Stat_t.Atim` — expected) | kubet-clanker |
