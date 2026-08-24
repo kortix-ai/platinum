@@ -1,21 +1,26 @@
 -- Coalesce the host-wide, idempotent CAS sweep without coalescing any other op.
 --
--- Existing incidents may have left more than one live row per host. Keep the
--- oldest live row (its command id and retry history remain authoritative) and
--- remove only redundant pending/in_progress cas.gc queue rows. host_commands is
--- a queue, not the audit log; terminal rows are intentionally retained.
+-- Existing incidents may have left more than one live row per host. Keep an
+-- already-running row when there is one, otherwise the oldest pending row.
+-- Finalize redundant rows instead of deleting them: host_commands is also the
+-- command history, and a late completion from a host must remain an idempotent
+-- duplicate rather than referring to a missing row.
 WITH ranked AS (
   SELECT id,
          row_number() OVER (
            PARTITION BY host_id
-           ORDER BY created_at ASC, id ASC
+           ORDER BY CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END,
+                    created_at ASC, id ASC
          ) AS n
     FROM host_commands
    WHERE op = 'cas.gc'
      AND status IN ('pending', 'in_progress')
 )
-DELETE FROM host_commands c
- USING ranked r
+UPDATE host_commands c
+   SET status = 'done',
+       finished_at = COALESCE(c.finished_at, NOW()),
+       error_message = COALESCE(c.error_message, 'coalesced duplicate cas.gc command during migration')
+  FROM ranked r
  WHERE c.id = r.id
    AND r.n > 1;
 
