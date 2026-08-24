@@ -255,7 +255,20 @@ for (let i = 0; i < envs.length; i++) {
     continue;
   }
   if (configured.length === volumeKeys.length) {
-    volumeNamespaces.push(`${envs[i].PT_VOLUME_S3_ENDPOINT}/${envs[i].PT_VOLUME_S3_BUCKET}/${envs[i].PT_VOLUME_S3_PREFIX}`);
+    const volumePrefix = String(envs[i].PT_VOLUME_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
+    const casPrefix = String(envs[i].PT_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!volumePrefix) errors.push(`${names[i]}.PT_VOLUME_S3_PREFIX must be nonempty`);
+    const sameStore = envs[i].PT_VOLUME_S3_ENDPOINT === envs[i].PT_S3_ENDPOINT
+      && envs[i].PT_VOLUME_S3_BUCKET === envs[i].PT_S3_BUCKET;
+    const overlapsCas = volumePrefix && casPrefix && (
+      volumePrefix === casPrefix
+      || volumePrefix.startsWith(`${casPrefix}/`)
+      || casPrefix.startsWith(`${volumePrefix}/`)
+    );
+    if (sameStore && overlapsCas) {
+      errors.push(`${names[i]}.PT_VOLUME_S3_PREFIX must not equal, contain, or be contained by PT_S3_PREFIX in the same bucket`);
+    }
+    volumeNamespaces.push(`${envs[i].PT_VOLUME_S3_ENDPOINT}/${envs[i].PT_VOLUME_S3_BUCKET}/${volumePrefix}`);
   }
 }
 if (volumeNamespaces.length !== 0 && volumeNamespaces.length !== envs.length) {

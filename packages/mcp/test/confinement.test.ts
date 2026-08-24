@@ -60,7 +60,7 @@ describe('T2 confinement', () => {
   });
 
   it('T2.2 every id-taking tool rejects a foreign id pre-SDK (parameterized)', async () => {
-    for (const tool of SANDBOX_BOUND_TOOLS) {
+    for (const tool of SANDBOX_BOUND_TOOLS.filter((name) => name !== 'volume_attach' && name !== 'volume_detach')) {
       const m = routeMock([]); // any SDK call throws "no route"
       const { client, close } = await connectServer(pt(m.fetch), { confinedSandboxId: A, permissions: ALL_PERMISSIONS });
       const res = await callTool(client, tool, FOREIGN_CALLS[tool]);
@@ -126,9 +126,11 @@ describe('T2 confinement', () => {
     expect(names).toContain('sandbox_revoke_exposure');
     expect(names).toContain('sandbox_set_egress');
     expect(names).not.toContain('secret_delete'); // revokes bindings org-wide → escapes the scope
-    // Volume attach/detach are sandbox-bound and remain confined; all other
-    // volume tools are excluded because they are org-wide capabilities.
-    expect(names.length).toBe(22);
+    // Mounting an org volume imports data/capability into the sandbox, so even
+    // attach/detach are operator-owned and absent under hard confinement.
+    expect(names).not.toContain('volume_attach');
+    expect(names).not.toContain('volume_detach');
+    expect(names.length).toBe(20);
     await close();
   });
 

@@ -16,7 +16,11 @@ const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'tem
   'volume_list', 'volume_get', 'volume_attachments', 'volume_files_list', 'volume_file_stat'];
 const EXEC = ['run_command', 'run_code'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
-  'volume_file_mkdir', 'volume_file_delete', 'volume_file_copy', 'volume_file_move', 'volume_file_presign'];
+  'volume_file_mkdir', 'volume_file_delete', 'volume_file_copy', 'volume_file_move'];
+// Presign is operation-sensitive: download requires read, upload requires
+// write. It is registered when either grant exists and the handler enforces
+// which operation that grant permits.
+const TRANSFER = ['volume_file_presign'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
@@ -27,7 +31,7 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch)); // no opts → DEFAULT_PERMISSIONS
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE].sort());
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...TRANSFER].sort());
     for (const t of MANAGE) expect(names).not.toContain(t);
     await close();
   });
@@ -45,8 +49,8 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE].sort());
-    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + MANAGE.length);
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...TRANSFER, ...MANAGE].sort());
+    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + TRANSFER.length + MANAGE.length);
     await close();
   });
 
@@ -59,7 +63,7 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['read'] });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ].sort()); // only the read group
+    expect(names).toEqual([...READ, ...TRANSFER].sort()); // read plus download-presign
     await close();
   });
 

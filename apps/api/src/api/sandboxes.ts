@@ -2184,6 +2184,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             return false;
           }
           if (subpath || mode !== 'rw') { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'Local Volumes do not support subpath or read-only create-time attachments' }; return false; }
+          try { validateGuestMountPath(mountPath); }
+          catch (error) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: error instanceof Error ? error.message : 'invalid mount path' }; return false; }
           if (!v.backingPath || v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return false; }
           if (claimedMountPaths.has(mountPath)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${mountPath} is already claimed by another volume` }; return false; }
           if (v.hostId) volHosts.add(v.hostId);
@@ -2436,6 +2438,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (localVolumeIds.length > 0) {
         await tx.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
           .where(inArray(volumes.id, localVolumeIds));
+        await tx.insert(volumeAttachments).values(vols.map((attachment) => ({
+          id: `vatt_${ulid()}`,
+          volumeId: attachment.id,
+          sandboxId: sbxId,
+          hostId: placement.hostId,
+          mountPath: attachment.mountPath,
+          subpath: '',
+          mode: 'rw',
+          state: 'attached',
+          attachedAt: new Date(),
+        })));
       }
       if (sharedVolumePlans.length > 0) {
         await tx.insert(volumeAttachments).values(sharedVolumePlans.map((attachment) => ({

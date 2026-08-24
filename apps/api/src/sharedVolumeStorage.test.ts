@@ -32,6 +32,21 @@ describe('Shared Volume S3 namespace', () => {
     });
     expect(fromEnv).toMatchObject({ bucket: 'volume-bucket', endpoint: 'http://minio.local:9000', prefix: 'isolated/prefix' });
   });
+
+  test('requires a nonempty namespace and refuses overlap with CAS in a shared bucket', () => {
+    const base = {
+      PT_VOLUME_S3_BUCKET: 'one-bucket',
+      PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_ACCESS_KEY: 'a',
+      PT_VOLUME_S3_SECRET_KEY: 'b',
+      PT_S3_BUCKET: 'one-bucket',
+      PT_S3_PREFIX: 'local',
+    };
+    expect(sharedVolumeS3Cfg(base)).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'local/volumes' })).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'shared-volumes' }))
+      .toMatchObject({ prefix: 'shared-volumes' });
+  });
 });
 
 describe('Shared Volume path confinement', () => {

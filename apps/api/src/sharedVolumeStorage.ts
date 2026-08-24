@@ -47,6 +47,7 @@ export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = proc
   }
 
   const rawPrefix = env.PT_VOLUME_S3_PREFIX?.trim() ?? '';
+  if (!rawPrefix) return null;
   // Prefix is operator configuration, but constrain it too: an accidental
   // "../chunks" must not turn an independent bucket into a CAS namespace.
   const prefix = rawPrefix.replace(/^\/+|\/+$/g, '');
@@ -55,6 +56,14 @@ export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = proc
   } catch {
     return null;
   }
+  // Sharing a physical bucket is supported, but sharing or nesting the CAS
+  // namespace is not. A prefix boundary is the only thing preventing the CAS
+  // sweeper/lifecycle rules from ever seeing customer volume objects.
+  const casBucket = env.PT_S3_BUCKET?.trim();
+  const casPrefix = (env.PT_S3_PREFIX?.trim() ?? '').replace(/^\/+|\/+$/g, '');
+  if (casBucket === bucket && casPrefix && (
+    prefix === casPrefix || prefix.startsWith(`${casPrefix}/`) || casPrefix.startsWith(`${prefix}/`)
+  )) return null;
   return { bucket, endpoint: endpoint.replace(/\/+$/, ''), region: env.PT_VOLUME_S3_REGION?.trim() || 'us-east-1', access, secret: accessSecret, prefix };
 }
 

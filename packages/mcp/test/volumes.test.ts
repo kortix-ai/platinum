@@ -28,11 +28,34 @@ describe('Shared Volume tools', () => {
     await close();
   });
 
-  it('registers only sandbox-bound attach/detach volume capabilities in a confined session', async () => {
+  it('registers no volume capabilities in a confined session', async () => {
     const mock = routeMock([]);
     const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS, confinedSandboxId: 'sbx_only' });
     const names = (await client.listTools()).tools.map((tool) => tool.name);
-    expect(names.filter((name) => name.startsWith('volume_')).sort()).toEqual(['volume_attach', 'volume_detach']);
+    expect(names.filter((name) => name.startsWith('volume_')).sort()).toEqual([]);
     await close();
+  });
+
+  it('rejects traversal-shaped volume ids before the SDK builds a route', async () => {
+    const mock = routeMock([]);
+    const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+    const result = await callTool(client, 'volume_get', { volume_id: '../sandboxes' });
+    expect(result.isError).toBe(true);
+    expect(mock.calls).toHaveLength(0);
+    await close();
+  });
+
+  it('splits download and upload presigns across read and write permission grants', async () => {
+    const downloadMock = routeMock([{ method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'x', operation: 'download', url: 'https://signed.example/get', expires_in: 60 } }) }]);
+    const read = await connectServer(pt(downloadMock.fetch), { permissions: ['read'] });
+    expect((await callTool(read.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'download', expires_in: 60 })).isError).toBeFalsy();
+    expect((await callTool(read.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'upload', expires_in: 60 })).isError).toBe(true);
+    await read.close();
+
+    const uploadMock = routeMock([{ method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'x', operation: 'upload', url: 'https://signed.example/put', expires_in: 60 } }) }]);
+    const write = await connectServer(pt(uploadMock.fetch), { permissions: ['write'] });
+    expect((await callTool(write.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'upload', expires_in: 60 })).isError).toBeFalsy();
+    expect((await callTool(write.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'download', expires_in: 60 })).isError).toBe(true);
+    await write.close();
   });
 });

@@ -48,3 +48,11 @@ test('shared attachment listing is available independently of legacy attached_to
   expect(list).toContain('include_detached');
   expect(list).toContain('sharedVolumesEnabled(v.orgId');
 });
+
+test('Local and Shared attachments reserve one cross-type mount namespace', () => {
+  expect(volumes).toContain('localCollision');
+  expect(volumes).toContain("state: 'pending'");
+  expect(volumes).toContain('await tx.insert(volumeAttachments).values({');
+  expect(sandboxes).toContain('await tx.insert(volumeAttachments).values(vols.map');
+  expect(sandboxes).toContain('validateGuestMountPath(mountPath)');
+});

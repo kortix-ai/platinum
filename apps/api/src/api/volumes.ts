@@ -84,6 +84,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id, name: body.name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
     }
 
+    try { validateGuestMountPath(body.mount_path); }
+    catch (error) { return sharedFileError(c, error); }
+
     // Resolve target host: explicit host_id > sandbox_id's host > scheduler pick.
     // Either explicit id must belong to this org (admin bypasses).
     let host: { id: string } | undefined;
@@ -157,7 +160,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: body.mount_path },
         });
         const aCmd = await waitForCommand(attachCmdId, 30_000);
-        const baseResp = { id, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
+        const baseResp = { id, name: body.name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
         if (!aCmd) return c.json({ ...baseResp, state: 'available', auto_attach: { ok: false, error_code: 'ATTACH_TIMEOUT', detail: 'attach did not complete within 30s' } }, 207);
         if (aCmd.status === 'failed') return c.json({ ...baseResp, state: 'available', auto_attach: { ok: false, error_code: 'ATTACH_FAILED', detail: aCmd.errorMessage ?? 'unknown' } }, 207);
         const aResult = (aCmd.result ?? {}) as any;
@@ -172,13 +175,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Sandbox provided but not eligible (deleted, wrong host, not running).
       // Volume is still created; caller can use /attach when ready.
       return c.json({
-        id, size_gb: body.size_gb, state: 'available',
+        id, name: body.name, type: 'local', size_gb: body.size_gb, state: 'available',
         mount_path: body.mount_path, host_id: host.id,
         auto_attach: { ok: false, error_code: 'SANDBOX_NOT_ELIGIBLE',
           detail: sbx ? `sandbox state=${sbx.state} host=${sbx.hostId} (expected running on ${host.id})` : 'sandbox not found' },
       }, 207);
     }
-    return c.json({ id, size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
+    return c.json({ id, name: body.name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
   })
 
   .get('/', async (c) => {
@@ -201,8 +204,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
-    if (v.type !== 'shared') return c.json({ error: 'attachments are only independent resources for Shared Volumes' }, 409);
-    if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    if (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
     const includeDetached = c.req.query('include_detached') === 'true';
     const rows = await db.select().from(volumeAttachments).where(and(
       eq(volumeAttachments.volumeId, v.id),
@@ -412,6 +414,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            FOR UPDATE
         `) as Array<{ id: string; deleted_at: Date | null }>;
         if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
+        const localCollision = await tx.select({ id: volumes.id }).from(volumes).where(and(
+          eq(volumes.attachedTo, sharedSbx.id),
+          eq(volumes.mountPath, sharedBody.mount_path),
+          sqlExpr`${volumes.deletedAt} is null`,
+        )).limit(1);
+        if (localCollision.length > 0) return 'collision' as const;
         try {
           await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sharedSbx.hostId, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' });
           return 'ok' as const;
@@ -447,6 +455,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (v.state !== 'available') return c.json({ error: 'volume not available', state: v.state, attached_to: v.attachedTo }, 409);
     if (!v.backingPath) return c.json({ error: 'volume has no backing file (was create successful?)' }, 409);
 
+    try { validateGuestMountPath(body.mount_path); }
+    catch (error) { return sharedFileError(c, error); }
+
     const [sbx] = await db.select().from(sandboxes).where(and(
       eq(sandboxes.id, body.sandbox_id),
       orgScope(auth, sandboxes),
@@ -457,14 +468,55 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'volume on different host', volume_host: v.hostId, sandbox_host: sbx.hostId }, 409);
     }
 
+    const attachmentId = `vatt_${ulid()}`;
+    const admitted = await db.transaction(async (tx) => {
+      const locked = await tx.execute(sqlExpr`
+        SELECT id, state, deleted_at
+          FROM ${volumes}
+         WHERE id = ${v.id}
+         FOR UPDATE
+      `) as Array<{ id: string; state: string; deleted_at: Date | null }>;
+      if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
+      if (locked[0].state !== 'available') return 'unavailable' as const;
+      const legacyCollision = await tx.select({ id: volumes.id }).from(volumes).where(and(
+        eq(volumes.attachedTo, sbx.id),
+        eq(volumes.mountPath, body.mount_path),
+        sqlExpr`${volumes.id} <> ${v.id}`,
+        sqlExpr`${volumes.deletedAt} is null`,
+      )).limit(1);
+      if (legacyCollision.length > 0) return 'collision' as const;
+      try {
+        await tx.insert(volumeAttachments).values({
+          id: attachmentId,
+          volumeId: v.id,
+          sandboxId: sbx.id,
+          hostId: sbx.hostId,
+          mountPath: body.mount_path,
+          subpath: '',
+          mode: 'rw',
+          state: 'pending',
+        });
+      } catch (error: any) {
+        if (error?.code === '23505') return 'collision' as const;
+        throw error;
+      }
+      return 'ok' as const;
+    });
+    if (admitted === 'deleted') return c.json({ error: 'volume not found' }, 404);
+    if (admitted === 'unavailable') return c.json({ error: 'volume not available' }, 409);
+    if (admitted === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
+
     const cmdId = await enqueueHostCommand({
       hostId: v.hostId!, sandboxId: body.sandbox_id, op: 'volume.attach',
       payload: { sandboxId: body.sandbox_id, volumeId: v.id, backingPath: v.backingPath, mountPath: body.mount_path },
     });
     // Synchronously wait for the attach (~1s typical: ch-remote + guest mount).
     const cmd = await waitForCommand(cmdId, 30_000);
-    if (!cmd) return c.json({ error: 'attach timed out (host agent not responding)' }, 504);
-    if (cmd.status === 'failed') return c.json({ error: 'attach failed', detail: cmd.errorMessage }, 500);
+    if (!cmd) return c.json({ id: v.id, attachment_id: attachmentId, state: 'pending' }, 202);
+    if (cmd.status === 'failed') {
+      await db.update(volumeAttachments).set({ state: 'failed', error: cmd.errorMessage ?? 'attach failed', detachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
+      return c.json({ error: 'attach failed', detail: cmd.errorMessage }, 500);
+    }
     const r = (cmd.result ?? {}) as any;
     await db.update(volumes).set({
       state: 'attached', attachedTo: body.sandbox_id,
@@ -472,8 +524,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       attachedAt: new Date(),
       mountPath: body.mount_path,
     }).where(eq(volumes.id, v.id));
+    await db.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
     await audit(auth, 'volume.attach', v.id, c);
-    return c.json({ id: v.id, sandbox_id: body.sandbox_id, mount_path: body.mount_path, device_path: r.device_path });
+    return c.json({ id: v.id, attachment_id: attachmentId, sandbox_id: body.sandbox_id, mount_path: body.mount_path, device_path: r.device_path });
   })
 
   .post('/:id/detach', async (c) => {
@@ -500,17 +553,28 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
 
+    const [localAttachment] = await db.select().from(volumeAttachments).where(and(
+      eq(volumeAttachments.volumeId, v.id),
+      eq(volumeAttachments.sandboxId, v.attachedTo),
+      sqlExpr`${volumeAttachments.detachedAt} is null`,
+    )).limit(1);
+    if (localAttachment) await db.update(volumeAttachments).set({ state: 'detaching', updatedAt: new Date() }).where(eq(volumeAttachments.id, localAttachment.id));
+
     const cmdId = await enqueueHostCommand({
       hostId: v.hostId!, sandboxId: v.attachedTo, op: 'volume.detach',
       payload: { sandboxId: v.attachedTo, volumeId: v.id, mountPath: v.mountPath ?? '/mnt/data', devicePath: v.attachedDevicePath ?? '' },
     });
     const cmd = await waitForCommand(cmdId, 30_000);
-    if (!cmd) return c.json({ error: 'detach timed out' }, 504);
-    if (cmd.status === 'failed') return c.json({ error: 'detach failed', detail: cmd.errorMessage }, 500);
+    if (!cmd) return c.json({ id: v.id, attachment_id: localAttachment?.id ?? null, state: 'detaching' }, 202);
+    if (cmd.status === 'failed') {
+      if (localAttachment) await db.update(volumeAttachments).set({ state: 'attached', error: cmd.errorMessage ?? 'detach failed', updatedAt: new Date() }).where(eq(volumeAttachments.id, localAttachment.id));
+      return c.json({ error: 'detach failed', detail: cmd.errorMessage }, 500);
+    }
     await db.update(volumes).set({
       state: 'available', attachedTo: null,
       attachedDevicePath: null, attachedAt: null,
     }).where(eq(volumes.id, v.id));
+    if (localAttachment) await db.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, localAttachment.id));
     await audit(auth, 'volume.detach', v.id, c);
     return c.json({ id: v.id, state: 'available' });
   })
