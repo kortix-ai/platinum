@@ -1,0 +1,155 @@
+// Durable Shared Volume attachment handoff.
+//
+// Attachment rows are the control-plane authority.  Lifecycle completion is
+// merely a fast path: if it is lost, this bounded dispatcher notices a pending
+// row on a live running sandbox and delivers the same stable attachment id.
+// Keeping this outside the HTTP route modules also lets host-loss recovery and
+// migration move an attachment without minting a second mount-path lease.
+
+import { db } from './db/client';
+import { hostCommands, sandboxes, volumeAttachments, volumes } from './db/schema';
+import { and, inArray, isNull, sql } from 'drizzle-orm';
+import { enqueueHostCommand } from './hostCommandPolicy';
+import { wakeHost } from './commandWake';
+import { sharedVolumesEnabled } from './config';
+
+export const SHARED_ATTACHMENT_DISPATCH_LIMIT = 64;
+
+type PendingAttachment = {
+  id: string;
+  volume_id: string;
+  sandbox_id: string;
+  host_id: string;
+  mount_path: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+  org_id: string;
+};
+
+/**
+ * Enqueue at most one unfinished attach command for each pending attachment.
+ * A command is scoped to the attachment's *current* host: after relocation a
+ * late command on the source must never suppress delivery to the target.
+ */
+export async function dispatchPendingSharedVolumeAttachments(options: {
+  hostId?: string;
+  sandboxId?: string;
+  limit?: number;
+} = {}): Promise<number> {
+  const limit = Math.max(1, Math.min(options.limit ?? SHARED_ATTACHMENT_DISPATCH_LIMIT, SHARED_ATTACHMENT_DISPATCH_LIMIT));
+  const wake = new Set<string>();
+  const queued = await db.transaction(async (tx) => {
+    const rows = await tx.execute(sql`
+      SELECT a.id, a.volume_id, a.sandbox_id, a.host_id, a.mount_path, a.subpath,
+             a.mode, v.org_id
+        FROM ${volumeAttachments} a
+        JOIN ${volumes} v ON v.id = a.volume_id
+        JOIN ${sandboxes} s ON s.id = a.sandbox_id
+        JOIN hosts h ON h.id = a.host_id
+       WHERE a.state = 'pending'
+         AND a.detached_at IS NULL
+         AND a.host_id IS NOT NULL
+         AND v.type = 'shared'
+         AND v.deleted_at IS NULL
+         AND s.host_id = a.host_id
+         AND s.state = 'running'
+         AND s.deleted_at IS NULL
+         AND h.state = 'ready'
+         AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
+         AND (${options.hostId ?? null}::text IS NULL OR a.host_id = ${options.hostId ?? null})
+         AND (${options.sandboxId ?? null}::text IS NULL OR a.sandbox_id = ${options.sandboxId ?? null})
+       ORDER BY a.created_at ASC
+       LIMIT ${limit}
+       FOR UPDATE OF a SKIP LOCKED
+    `) as PendingAttachment[];
+    let count = 0;
+    for (const row of rows) {
+      // Private beta gating applies to reconciled delivery too. Disabling the
+      // feature cannot leave a background worker mounting new shares.
+      if (!sharedVolumesEnabled(row.org_id, false)) continue;
+      const existing = await tx.execute(sql`
+        SELECT id FROM ${hostCommands}
+         WHERE op = 'volume.shared_attach'
+           AND host_id = ${row.host_id}
+           AND payload->>'attachmentId' = ${row.id}
+           AND finished_at IS NULL
+         LIMIT 1
+      `) as Array<{ id: string }>;
+      if (existing.length) continue;
+      await enqueueHostCommand({
+        hostId: row.host_id,
+        sandboxId: row.sandbox_id,
+        op: 'volume.shared_attach',
+        payload: {
+          attachmentId: row.id,
+          volumeId: row.volume_id,
+          organizationId: row.org_id,
+          sandboxId: row.sandbox_id,
+          mountPath: row.mount_path,
+          subpath: row.subpath,
+          mode: row.mode,
+        },
+      }, tx);
+      wake.add(row.host_id);
+      count++;
+    }
+    return count;
+  });
+  for (const hostId of wake) wakeHost(hostId);
+  return queued;
+}
+
+/**
+ * Move the desired Shared mounts with a sandbox host move while retaining
+ * their stable identities. Call inside the same transaction that changes the
+ * sandbox host_id. The target receives a fresh attach; any late source command
+ * cannot transition this target-owned row (the reconciler matches host_id).
+ */
+export async function moveSharedVolumeAttachmentsToHost(
+  tx: any,
+  sandboxId: string,
+  targetHostId: string,
+): Promise<string[]> {
+  const rows = await tx.execute(sql`
+    SELECT a.id
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v ON v.id = a.volume_id
+     WHERE a.sandbox_id = ${sandboxId}
+       AND a.detached_at IS NULL
+       AND a.state IN ('pending', 'attached')
+       AND v.type = 'shared'
+       AND v.deleted_at IS NULL
+     FOR UPDATE OF a
+  `) as Array<{ id: string }>;
+  if (!rows.length) return [];
+  const ids = rows.map((row) => row.id);
+  await tx.update(volumeAttachments).set({
+    hostId: targetHostId,
+    state: 'pending',
+    attachedAt: null,
+    error: null,
+    updatedAt: new Date(),
+  }).where(and(inArray(volumeAttachments.id, ids), isNull(volumeAttachments.detachedAt)));
+  return ids;
+}
+
+export async function sharedVolumeAttachmentManifest(tx: any, sandboxId: string) {
+  const rows = await tx.execute(sql`
+    SELECT a.volume_id, a.mount_path, a.subpath, a.mode
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v ON v.id = a.volume_id
+     WHERE a.sandbox_id = ${sandboxId}
+       AND a.detached_at IS NULL
+       AND v.type = 'shared'
+       AND v.deleted_at IS NULL
+     ORDER BY a.mount_path ASC, a.volume_id ASC
+     FOR UPDATE OF a
+  `) as Array<{ volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro' }>;
+  return rows.map((row) => ({
+    volumeId: row.volume_id,
+    type: 'shared' as const,
+    mountPath: row.mount_path,
+    subpath: row.subpath,
+    mode: row.mode,
+  }));
+}

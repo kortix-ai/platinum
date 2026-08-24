@@ -52,6 +52,11 @@ import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
 import { openSharedVolumeStorage } from './sharedVolumeStorage';
+import {
+  dispatchPendingSharedVolumeAttachments,
+  moveSharedVolumeAttachmentsToHost,
+  sharedVolumeAttachmentManifest,
+} from './sharedVolumeAttachmentDispatch';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -589,6 +594,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
            error = NULL
       FROM ${hostCommands} c
      WHERE a.id = c.payload->>'attachmentId'
+       AND a.host_id = c.host_id
        AND a.state = 'pending'
        AND a.detached_at IS NULL
        AND c.op = 'volume.shared_attach'
@@ -603,6 +609,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
            updated_at = NOW()
       FROM ${hostCommands} c
      WHERE a.id = c.payload->>'attachmentId'
+       AND a.host_id = c.host_id
        AND a.state = 'pending'
        AND a.detached_at IS NULL
        AND c.op = 'volume.shared_attach'
@@ -614,6 +621,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
        SET state = 'detached', detached_at = NOW(), updated_at = NOW(), error = NULL
       FROM ${hostCommands} c
      WHERE a.id = c.payload->>'attachmentId'
+       AND a.host_id = c.host_id
        AND a.state = 'detaching'
        AND a.detached_at IS NULL
        AND c.op = 'volume.shared_detach'
@@ -627,6 +635,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
            updated_at = NOW()
       FROM ${hostCommands} c
      WHERE a.id = c.payload->>'attachmentId'
+       AND a.host_id = c.host_id
        AND a.state = 'detaching'
        AND a.detached_at IS NULL
        AND c.op = 'volume.shared_detach'
@@ -694,6 +703,13 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
   }
   const reconciledTotal = total + localTerminal.length;
   if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
+
+  // A lifecycle completion is only the fast handoff. CP restarts, command
+  // completion retries and a host move can all leave a valid desired row with
+  // no command. Dispatch a bounded batch every cycle; row locks plus host-local
+  // unfinished-command dedupe keep this idempotent across blue/green overlap.
+  const dispatched = await dispatchPendingSharedVolumeAttachments();
+  if (dispatched) console.log(`[reconciler] dispatched ${dispatched} pending shared-volume attachment(s)`);
 }
 
 /**
@@ -1458,27 +1474,49 @@ async function cycle(): Promise<void> {
       const { templates: tpl } = await import('./db/schema');
       const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
       if (!tplRow) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
         continue;
       }
-      // Release the old host's capacity FIRST (it's never coming back).
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      await db.update(sandboxes).set({
-        prevHostId: row.host_id,
-        hostId: sched.hostId,
-        vsockCid: sched.vsockCid,
-        internalIp: null,
-        state: 'restoring',
-        errorMessage: null,
-      }).where(eq(sandboxes.id, sbxId));
-      await enqueueHostCommand({
-        hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-        payload: {
-          sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-          cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-          kernelPath: (tplRow as any).kernelPath,
-        },
+      // Retarget the sandbox, its stable Shared attachment identities, and the
+      // restore command as one commit. A host-loss recovery cannot otherwise
+      // restore a guest on the target while attachment rows still point at the
+      // lost host (or duplicate them after the completion arrives).
+      const claimed = await db.transaction(async (tx) => {
+        const [locked] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
+        if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        const volumeAttachmentManifest = await sharedVolumeAttachmentManifest(tx, sbxId);
+        await tx.update(sandboxes).set({
+          prevHostId: row.host_id,
+          hostId: sched.hostId,
+          vsockCid: sched.vsockCid,
+          internalIp: null,
+          state: 'restoring',
+          errorMessage: null,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
+          },
+        }, tx);
+        return true;
       });
+      if (!claimed) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        continue;
+      }
+      // The previous host is past its loss grace, so release only after the
+      // target claim committed. The target reservation belongs to the restore.
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      wakeHost(sched.hostId);
       console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
     } else {
       // NO deletedAt. Marking it failed-start releases the capacity, which is

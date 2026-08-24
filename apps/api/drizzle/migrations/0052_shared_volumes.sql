@@ -13,9 +13,9 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  -- The sentinel is the column default below.  New API callers validate a
-  -- real name; only a legacy writer can arrive without one.
-  IF NEW.name IS NULL OR NEW.name = '__legacy_volume_name__' THEN
+  -- PostgreSQL fires BEFORE INSERT triggers before enforcing NOT NULL, so an
+  -- omitted legacy field arrives as NULL and needs no user-visible sentinel.
+  IF NEW.name IS NULL THEN
     NEW.name := 'local-' || NEW.id;
   END IF;
   RETURN NEW;
@@ -35,9 +35,6 @@ UPDATE "volumes"
 SET "name" = 'local-' || "id"
 WHERE "name" IS NULL;
 
--- The trigger turns this into local-<id> for legacy inserts.  Keeping an
--- explicit default means an older binary keeps working through a rollback.
-ALTER TABLE "volumes" ALTER COLUMN "name" SET DEFAULT '__legacy_volume_name__';
 ALTER TABLE "volumes" ADD CONSTRAINT "volumes_type_ck" CHECK ("type" IN ('local', 'shared'));
 CREATE UNIQUE INDEX "volumes_org_live_name_ci_uq"
   ON "volumes" ("org_id", lower("name"))

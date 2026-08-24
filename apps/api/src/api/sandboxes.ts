@@ -64,6 +64,7 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import { validateGuestMountPath } from './volumes';
 import { SharedVolumePathError, openSharedVolumeStorage, validateRelativePath } from '../sharedVolumeStorage';
+import { moveSharedVolumeAttachmentsToHost } from '../sharedVolumeAttachmentDispatch';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
@@ -4926,7 +4927,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               state: 'stopped', command_id: fetchCmd,
             }, 503);
           }
-          await db.update(sandboxes).set({ hostId: sched.hostId, errorMessage: null }).where(eq(sandboxes.id, id));
+          // The target is now authoritative for every live Shared attachment,
+          // in the same transaction as the sandbox host move.  Keep stable ids:
+          // a stale source completion cannot mark a target-owned row attached,
+          // and the eventual start completion re-dispatches the target mount.
+          await db.transaction(async (tx) => {
+            const [lockedMove] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state })
+              .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+            if (!lockedMove || lockedMove.hostId !== sbx.hostId || lockedMove.state !== 'starting') {
+              throw new Error('sandbox relocation claim changed before host handoff');
+            }
+            await moveSharedVolumeAttachmentsToHost(tx, id, sched.hostId);
+            await tx.update(sandboxes).set({ hostId: sched.hostId, errorMessage: null }).where(eq(sandboxes.id, id));
+          });
           reservedTarget = null; // the sandbox now owns schedule()'s booking
           invalidateSbx(id);
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `

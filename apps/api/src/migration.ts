@@ -19,6 +19,7 @@ import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -500,8 +501,17 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     );
   }
 
-  // Flip the host_id pointer.
-  await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  // Flip the host pointer and re-home desired Shared mounts together.  The
+  // attachment id stays stable across the VM generation; the target start
+  // completion dispatches it, while a late source command is ignored by the
+  // host-id-correlated attachment reconciler.
+  await db.transaction(async (tx) => {
+    const [locked] = await tx.select({ hostId: sandboxes.hostId })
+      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
+    if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
+    await moveSharedVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
+    await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  });
   flipped = true;
 
   // Step 4: start on target if it was running before. If the sandbox
@@ -536,7 +546,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // restart it on the source so the migration is a true no-op; only if that
     // ALSO fails do we settle on 'stopped' (still /start-recoverable).
     if (flipped) {
-      await db.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+      await db.transaction(async (tx) => {
+        await moveSharedVolumeAttachmentsToHost(tx, sandboxId, src.id);
+        await tx.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId));
+      }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }
     let recovered = false;

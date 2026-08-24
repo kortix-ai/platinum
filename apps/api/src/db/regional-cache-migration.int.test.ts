@@ -76,7 +76,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       enrollmentPlan: boolean;
       regionalCacheEnabled: boolean;
       lifecycleClaimedAt: boolean;
-      volumeNameLegacyDefault: boolean;
+      volumeNameHasDefault: boolean;
       volumeNameNotNull: boolean;
     }[]>`
       select
@@ -112,7 +112,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
            where a.attrelid = 'volumes'::regclass
              and a.attname = 'name'
              and pg_get_expr(d.adbin, d.adrelid) like '%__legacy_volume_name__%'
-        ) as "volumeNameLegacyDefault",
+        ) as "volumeNameHasDefault",
         (select attnotnull
            from pg_attribute
           where attrelid = 'volumes'::regclass and attname = 'name') as "volumeNameNotNull"`;
@@ -127,7 +127,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       enrollmentPlan: true,
       regionalCacheEnabled: true,
       lifecycleClaimedAt: true,
-      volumeNameLegacyDefault: true,
+      volumeNameHasDefault: false,
       volumeNameNotNull: true,
     });
 
@@ -142,6 +142,13 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       RETURNING name
     `;
     expect(legacy?.name).toBe('local-vol_legacy_volume_migration');
+
+    const [sentinel] = await sql<{ name: string }[]>`
+      INSERT INTO volumes (id, org_id, name, size_gb, state)
+      VALUES ('vol_user_named_sentinel', 'org_legacy_volume_migration', '__legacy_volume_name__', 1, 'available')
+      RETURNING name
+    `;
+    expect(sentinel?.name).toBe('__legacy_volume_name__');
   } finally {
     await sql.end();
   }
@@ -152,7 +159,7 @@ test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old d
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787545000000);
+  expect(finalMigration.folderMillis).toBe(1787547000000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

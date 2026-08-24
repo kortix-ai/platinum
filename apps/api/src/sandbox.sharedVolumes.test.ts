@@ -11,6 +11,7 @@ const src = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8');
 const sandboxes = src('api/sandboxes.ts');
 const hosts = src('api/hosts.ts');
 const volumes = src('api/volumes.ts');
+const dispatcher = src('sharedVolumeAttachmentDispatch.ts');
 
 test('native create accepts explicit volume attachments while legacy ids remain local-only', () => {
   expect(sandboxes).toContain('volumes: z.array(z.object({');
@@ -35,8 +36,9 @@ test('explicit attachments are admitted transactionally and Shared mounts wait f
   expect(hosts).toContain("replayVolumeOps.has(origCmd.op) && body.status === 'done'");
   expect(hosts).not.toContain("state: 'failed',\n          error: 'shared volume attach dispatch failed; retry the attachment'");
   expect(hosts).toContain("body.sandboxStateUpdate?.state === 'running'");
-  expect(hosts).toContain("op: 'volume.shared_attach'");
-  expect(hosts).toContain('organizationId: row.org_id');
+  expect(hosts).toContain('dispatchPendingSharedVolumeAttachments({ hostId, sandboxId })');
+  expect(dispatcher).toContain("op: 'volume.shared_attach'");
+  expect(dispatcher).toContain('organizationId: row.org_id');
 });
 
 test('failed sandbox creation releases pending Shared attachment uniqueness leases', () => {

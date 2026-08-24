@@ -13,6 +13,7 @@ const sandboxesRoute = src('api/sandboxes.ts');
 const migration52 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0052_shared_volumes.sql'), 'utf8');
 const migration53 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0053_volume_name_not_null.sql'), 'utf8');
 const migration56 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0056_volume_snapshot_operations.sql'), 'utf8');
+const migration57 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0057_volume_name_default_cleanup.sql'), 'utf8');
 const installer = src('server.ts');
 const reconciler = src('reconciler.ts');
 
@@ -25,9 +26,11 @@ test('shared host commands have interactive policies and an explicit no-TAP clas
 
 test('the name migration preserves the old writer during the expand window', () => {
   expect(migration52).toContain("CREATE TRIGGER volumes_legacy_name_default");
-  expect(migration52).toContain("ALTER COLUMN \"name\" SET DEFAULT '__legacy_volume_name__'");
+  expect(migration52).not.toContain('__legacy_volume_name__');
   expect(migration52).not.toContain('ALTER COLUMN "name" SET NOT NULL');
   expect(migration53).toContain('ALTER COLUMN "name" SET NOT NULL');
+  expect(migration57).toContain('ALTER COLUMN "name" DROP DEFAULT');
+  expect(migration57).toContain('IF NEW.name IS NULL THEN');
 });
 
 test('only a definitive shared attach failure releases the mount-path uniqueness reservation', () => {

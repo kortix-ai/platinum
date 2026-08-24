@@ -3162,6 +3162,10 @@ func handle(ctx context.Context, c hostCommand) {
 			RamMb      int    `json:"ramMb"`
 			Gpus       int    `json:"gpus"`
 			KernelPath string `json:"kernelPath"`
+			// The control plane retains attachment identities across a recovery.
+			// Drain any matching host-local metadata before cold-booting so a
+			// previous VM generation cannot later resurrect a duplicate mount.
+			SupersededAttachmentIDs []string `json:"supersededAttachmentIds,omitempty"`
 			// Cold boot via startVM → a brand-new TAP, usually on a DIFFERENT
 			// host (this is the host-loss failover path), so there is no chain
 			// anywhere to inherit. Replayed by the control plane.
@@ -3314,6 +3318,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
 		stopVM(p.SandboxID) // safe even if not running
+		if err := cleanupSupersededSharedVolumeAttachments(p.SandboxID, p.SupersededAttachmentIDs); err != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: retire superseded shared-volume attachments: %v", err)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, nil, p.Egress)
 		if err != nil {
 			_ = os.RemoveAll(stageDir)

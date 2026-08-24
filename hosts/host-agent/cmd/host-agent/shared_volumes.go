@@ -95,11 +95,12 @@ type sharedVolumeMount struct {
 	virtiofsStopOnce sync.Once
 	virtiofsProcMu   sync.Mutex
 
-	// Exactly one goroutine owns rclone's Wait. Cleanup retries signal the
-	// recorded child and wait on fuseDone; they never race a second Cmd.Wait.
-	fuseProcMu   sync.Mutex
-	fuseDone     chan struct{}
-	fuseWaitOnce sync.Once
+	// Every adopted rclone process gets a fresh generation and done channel.
+	// Exactly one goroutine owns Wait for that generation; replacement recovery
+	// must never inherit the previous child's already-closed completion signal.
+	fuseProcMu     sync.Mutex
+	fuseDone       chan struct{}
+	fuseGeneration uint64
 
 	// publish is closed while vmsMu is held, at the same time as this mount is
 	// placed in both live.sharedVolumes and sharedVolumeActive. The supervisor
@@ -116,6 +117,25 @@ type sharedVolumeMount struct {
 	cleanupPhase       string
 	deviceMayExist     bool
 	guestMountMayExist bool
+}
+
+// sharedVolumeFuseProcess is an immutable snapshot of one adopted rclone
+// generation. cmd and done are process-specific even if the kernel later reuses
+// the same PID. Stop and Wait use the complete tuple so an old waiter can never
+// clear (or make teardown skip) a replacement process.
+type sharedVolumeFuseProcess struct {
+	generation uint64
+	cmd        *exec.Cmd
+	pid        int
+	start      uint64
+	done       chan struct{}
+	rcAddr     string
+}
+
+type sharedVolumeVirtiofsProcess struct {
+	cmd   *exec.Cmd
+	pid   int
+	start uint64
 }
 
 // sharedVolumeAttachmentMeta is deliberately credential-free. It survives an
@@ -528,6 +548,9 @@ func writeSharedVolumeMeta(m *sharedVolumeMount) error {
 	if m == nil || m.AttachmentID == "" {
 		return fmt.Errorf("shared-volume metadata has no attachment identity")
 	}
+	// Lifecycle fields are written only while the mount is unpublished or while
+	// its caller owns cleanupMu. The async virtiofs supervisor uses the narrower
+	// process-only writer below instead of reading those fields concurrently.
 	// cleanupMu protects a single in-memory mount, but a reboot recovery record
 	// and a live supervisor can briefly represent the same attachment with
 	// different structs. Serialize the temp-file+rename transaction by ID so a
@@ -535,18 +558,49 @@ func writeSharedVolumeMeta(m *sharedVolumeMount) error {
 	lock := sharedVolumeMetadataLock(m.AttachmentID)
 	lock.Lock()
 	defer lock.Unlock()
+	// Metadata serialization is the outer lock. Snapshotting the rclone tuple
+	// here prevents a completed waiter's PID clear from racing this read, while
+	// ensuring an adopter's later metadata write is ordered after this one.
+	fuse := snapshotSharedVolumeFuseProcess(m)
+	virtiofs := snapshotSharedVolumeVirtiofsProcess(m)
 	meta := sharedVolumeAttachmentMeta{
 		AttachmentID: m.AttachmentID, VolumeID: m.VolumeID, OrgID: m.OrgID,
 		SandboxID: m.SandboxID, MountPath: m.MountPath, Subpath: m.Subpath, Mode: m.Mode,
-		FusePID: m.FusePID, FuseStart: m.FuseStart, VirtiofsPID: m.VirtiofsPID, VirtiofsStart: m.VirtiofsStart,
-		RCAddr: m.RCAddr, CleanupPhase: m.cleanupPhase,
+		FusePID: fuse.pid, FuseStart: fuse.start, VirtiofsPID: virtiofs.pid, VirtiofsStart: virtiofs.start,
+		RCAddr: fuse.rcAddr, CleanupPhase: m.cleanupPhase,
 		CleanupRequired: m.cleanupRequired, DeviceMayExist: m.deviceMayExist, GuestMountMayExist: m.guestMountMayExist,
 	}
+	return persistSharedVolumeMetaLocked(meta)
+}
+
+// writeSharedVolumeVirtiofsProcessMeta is used by the async supervisor. It
+// updates only its process identity in the last serialized lifecycle record,
+// so it never races cleanupMu-owned attachment state or resurrects an older
+// cleanup phase while detach is in progress.
+func writeSharedVolumeVirtiofsProcessMeta(m *sharedVolumeMount) error {
+	if m == nil || m.AttachmentID == "" {
+		return fmt.Errorf("shared-volume metadata has no attachment identity")
+	}
+	lock := sharedVolumeMetadataLock(m.AttachmentID)
+	lock.Lock()
+	defer lock.Unlock()
+	meta, err := readSharedVolumeMeta(sharedVolumeMetaPath(m.AttachmentID))
+	if err != nil {
+		return err
+	}
+	virtiofs := snapshotSharedVolumeVirtiofsProcess(m)
+	meta.VirtiofsPID, meta.VirtiofsStart = virtiofs.pid, virtiofs.start
+	return persistSharedVolumeMetaLocked(meta)
+}
+
+// persistSharedVolumeMetaLocked commits one fully assembled attachment record.
+// The caller must hold sharedVolumeMetadataLock(meta.AttachmentID).
+func persistSharedVolumeMetaLocked(meta sharedVolumeAttachmentMeta) error {
 	b, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	p := sharedVolumeMetaPath(m.AttachmentID)
+	p := sharedVolumeMetaPath(meta.AttachmentID)
 	tmp := p + ".new"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -744,12 +798,10 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 	// mount readiness. A failed readiness probe may leave a SIGKILL-resistant
 	// child alive; retaining it on m lets rollback preserve cleanup debt instead
 	// of deleting its config/cache as though no process had ever been spawned.
-	m.fuseProcMu.Lock()
-	m.FuseCmd, m.RCAddr = cmd, rcAddr
-	m.FusePID, m.FuseStart = sharedVolumeCmdIdentity(cmd)
-	m.fuseProcMu.Unlock()
-	startSharedVolumeFuseWaiter(m)
+	process := adoptSharedVolumeFuseProcess(m, cmd, rcAddr)
 	deadline := time.Now().Add(sharedVolumeMountTimeout)
+
+waitForMount:
 	for time.Now().Before(deadline) {
 		if mounted, _ := mountFstype(hostMount); mounted != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -759,10 +811,12 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 				return nil
 			}
 		}
-		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
-			break
+		select {
+		case <-process.done:
+			break waitForMount
+		default:
+			time.Sleep(50 * time.Millisecond)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 	if err := stopSharedVolumeFuse(m); err != nil {
 		return fmt.Errorf("shared-volume FUSE mount and RC endpoint did not become ready within %s; child retained for cleanup retry: %w", sharedVolumeMountTimeout, err)
@@ -862,68 +916,132 @@ func signalRecordedSharedVolumeProcessGroup(pid int, start uint64, sig syscall.S
 	return true
 }
 
-// startSharedVolumeFuseWaiter installs the sole Wait owner for a successful
-// rclone mount. It must run before any path can roll the attach back: an
-// unkillable rclone leaves this goroutine waiting, but a retry only waits on
-// fuseDone and can never call Cmd.Wait a second time.
-func startSharedVolumeFuseWaiter(m *sharedVolumeMount) {
-	if m == nil || m.FuseCmd == nil || m.FuseCmd.Process == nil {
-		return
+func snapshotSharedVolumeFuseProcess(m *sharedVolumeMount) sharedVolumeFuseProcess {
+	if m == nil {
+		return sharedVolumeFuseProcess{}
 	}
 	m.fuseProcMu.Lock()
-	if m.fuseDone == nil {
-		m.fuseDone = make(chan struct{})
+	defer m.fuseProcMu.Unlock()
+	return sharedVolumeFuseProcess{
+		generation: m.fuseGeneration,
+		cmd:        m.FuseCmd,
+		pid:        m.FusePID,
+		start:      m.FuseStart,
+		done:       m.fuseDone,
+		rcAddr:     m.RCAddr,
 	}
-	cmd := m.FuseCmd
-	done := m.fuseDone
+}
+
+func snapshotSharedVolumeVirtiofsProcess(m *sharedVolumeMount) sharedVolumeVirtiofsProcess {
+	if m == nil {
+		return sharedVolumeVirtiofsProcess{}
+	}
+	m.virtiofsProcMu.Lock()
+	defer m.virtiofsProcMu.Unlock()
+	return sharedVolumeVirtiofsProcess{cmd: m.VirtiofsCmd, pid: m.VirtiofsPID, start: m.VirtiofsStart}
+}
+
+func sharedVolumeFuseProcessMatchesLocked(m *sharedVolumeMount, process sharedVolumeFuseProcess) bool {
+	return m.fuseGeneration == process.generation &&
+		m.FuseCmd == process.cmd &&
+		m.FusePID == process.pid &&
+		m.FuseStart == process.start &&
+		m.fuseDone == process.done
+}
+
+// adoptSharedVolumeFuseProcess gives every successful Cmd.Start a distinct
+// lifecycle. It installs the sole Wait owner before returning, so callers can
+// immediately probe or roll back without racing a second Wait or inheriting a
+// prior generation's closed done channel.
+func adoptSharedVolumeFuseProcess(m *sharedVolumeMount, cmd *exec.Cmd, rcAddr string) sharedVolumeFuseProcess {
+	if m == nil || cmd == nil || cmd.Process == nil {
+		return sharedVolumeFuseProcess{}
+	}
+	pid, start := sharedVolumeCmdIdentity(cmd)
+	done := make(chan struct{})
+	m.fuseProcMu.Lock()
+	m.fuseGeneration++
+	process := sharedVolumeFuseProcess{
+		generation: m.fuseGeneration,
+		cmd:        cmd,
+		pid:        pid,
+		start:      start,
+		done:       done,
+		rcAddr:     rcAddr,
+	}
+	m.FuseCmd, m.RCAddr = cmd, rcAddr
+	m.FusePID, m.FuseStart = pid, start
+	m.fuseDone = done
 	m.fuseProcMu.Unlock()
-	m.fuseWaitOnce.Do(func() {
-		go func() {
-			_ = cmd.Wait() // sole Wait owner for this adopted rclone child
-			m.fuseProcMu.Lock()
-			if m.FuseCmd == cmd {
-				m.FuseCmd = nil
-				m.FusePID, m.FuseStart = 0, 0
-			}
-			m.fuseProcMu.Unlock()
-			close(done)
-		}()
-	})
+	startSharedVolumeFuseWaiter(m, process)
+	return process
+}
+
+// startSharedVolumeFuseWaiter installs the sole Wait owner for one adopted
+// rclone generation. An old waiter may finish after recovery has adopted a
+// replacement; the complete process tuple prevents it from clearing the new
+// child or closing the replacement's completion signal.
+func startSharedVolumeFuseWaiter(m *sharedVolumeMount, process sharedVolumeFuseProcess) {
+	if m == nil || process.cmd == nil || process.cmd.Process == nil || process.done == nil {
+		return
+	}
+	go func() {
+		_ = process.cmd.Wait() // sole Wait owner for this adopted rclone child
+		m.fuseProcMu.Lock()
+		if sharedVolumeFuseProcessMatchesLocked(m, process) {
+			m.FuseCmd = nil
+			m.FusePID, m.FuseStart = 0, 0
+			m.fuseDone = nil
+			m.RCAddr = ""
+		}
+		m.fuseProcMu.Unlock()
+		close(process.done)
+	}()
 }
 
 func stopSharedVolumeFuse(m *sharedVolumeMount) error {
 	if m == nil {
 		return nil
 	}
-	m.fuseProcMu.Lock()
-	cmd := m.FuseCmd
-	pid, start := m.FusePID, m.FuseStart
-	done := m.fuseDone
-	m.fuseProcMu.Unlock()
-	if cmd == nil || done == nil {
-		if err := stopRecordedSharedVolumeProcess(pid, start); err != nil {
-			return err
+	for {
+		process := snapshotSharedVolumeFuseProcess(m)
+		if process.cmd == nil || process.done == nil {
+			if err := stopRecordedSharedVolumeProcess(process.pid, process.start); err != nil {
+				return err
+			}
+			m.fuseProcMu.Lock()
+			if sharedVolumeFuseProcessMatchesLocked(m, process) {
+				m.FusePID, m.FuseStart = 0, 0
+				m.RCAddr = ""
+			}
+			replaced := m.fuseGeneration != process.generation && (m.FuseCmd != nil || m.FusePID != 0)
+			m.fuseProcMu.Unlock()
+			if replaced {
+				continue
+			}
+			return nil
 		}
-		m.fuseProcMu.Lock()
-		m.FusePID, m.FuseStart = 0, 0
-		m.fuseProcMu.Unlock()
-		return nil
-	}
-	if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM) && cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-	}
-	select {
-	case <-done:
-		return nil
-	case <-time.After(2 * time.Second):
-		if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL) && cmd.Process != nil {
-			_ = cmd.Process.Signal(syscall.SIGKILL)
+		if !signalRecordedSharedVolumeProcessGroup(process.pid, process.start, syscall.SIGTERM) && process.cmd.Process != nil {
+			_ = process.cmd.Process.Signal(syscall.SIGTERM)
 		}
 		select {
-		case <-done:
-			return nil
+		case <-process.done:
 		case <-time.After(2 * time.Second):
-			return fmt.Errorf("shared-volume rclone pid=%d survived SIGKILL for 2s; sole waiter retained", cmd.Process.Pid)
+			if !signalRecordedSharedVolumeProcessGroup(process.pid, process.start, syscall.SIGKILL) && process.cmd.Process != nil {
+				_ = process.cmd.Process.Signal(syscall.SIGKILL)
+			}
+			select {
+			case <-process.done:
+			case <-time.After(2 * time.Second):
+				return fmt.Errorf("shared-volume rclone pid=%d survived SIGKILL for 2s; sole waiter retained", process.cmd.Process.Pid)
+			}
+		}
+
+		m.fuseProcMu.Lock()
+		replaced := m.fuseGeneration != process.generation && (m.FuseCmd != nil || m.FusePID != 0)
+		m.fuseProcMu.Unlock()
+		if !replaced {
+			return nil
 		}
 	}
 }
@@ -1007,17 +1125,22 @@ var sharedVolumeRCStatsFn = sharedVolumeRCStats
 // this exact rclone PID and owns this exact mount/source. A stale port reused
 // by another local service must never be accepted as a durability barrier.
 func verifySharedVolumeRCIdentity(ctx context.Context, m *sharedVolumeMount) error {
-	if m == nil || m.FusePID <= 0 || m.FuseStart == 0 {
+	process := snapshotSharedVolumeFuseProcess(m)
+	return verifySharedVolumeRCProcessIdentity(ctx, m, process)
+}
+
+func verifySharedVolumeRCProcessIdentity(ctx context.Context, m *sharedVolumeMount, process sharedVolumeFuseProcess) error {
+	if process.pid <= 0 || process.start == 0 || process.rcAddr == "" {
 		return fmt.Errorf("shared-volume rclone identity is incomplete")
 	}
 	var pidReply struct {
 		PID int `json:"pid"`
 	}
-	if err := sharedVolumeRCCall(ctx, m.RCAddr, "/core/pid", &pidReply); err != nil {
+	if err := sharedVolumeRCCall(ctx, process.rcAddr, "/core/pid", &pidReply); err != nil {
 		return fmt.Errorf("read rclone RC pid: %w", err)
 	}
-	if pidReply.PID != m.FusePID || !sharedVolumeRecordedProcessAlive(m.FusePID, m.FuseStart) {
-		return fmt.Errorf("rclone RC identity pid=%d does not match attachment pid=%d", pidReply.PID, m.FusePID)
+	if pidReply.PID != process.pid || !sharedVolumeRecordedProcessAlive(process.pid, process.start) {
+		return fmt.Errorf("rclone RC identity pid=%d does not match attachment pid=%d", pidReply.PID, process.pid)
 	}
 	var mounts struct {
 		MountPoints []struct {
@@ -1025,7 +1148,7 @@ func verifySharedVolumeRCIdentity(ctx context.Context, m *sharedVolumeMount) err
 			MountPoint string `json:"MountPoint"`
 		} `json:"mountPoints"`
 	}
-	if err := sharedVolumeRCCall(ctx, m.RCAddr, "/mount/listmounts", &mounts); err != nil {
+	if err := sharedVolumeRCCall(ctx, process.rcAddr, "/mount/listmounts", &mounts); err != nil {
 		return fmt.Errorf("read rclone RC mount identity: %w", err)
 	}
 	c, err := sharedVolumeConfigFromEnv()
@@ -1038,6 +1161,12 @@ func verifySharedVolumeRCIdentity(ctx context.Context, m *sharedVolumeMount) err
 	wantFS := "platinum-volume:" + c.Bucket + "/" + m.Source
 	for _, mount := range mounts.MountPoints {
 		if mount.MountPoint == m.HostMount && mount.Fs == wantFS {
+			m.fuseProcMu.Lock()
+			current := sharedVolumeFuseProcessMatchesLocked(m, process)
+			m.fuseProcMu.Unlock()
+			if !current {
+				return fmt.Errorf("rclone process generation changed during RC identity verification")
+			}
 			return nil
 		}
 	}
@@ -1131,10 +1260,11 @@ func flushSharedVolumeHost(m *sharedVolumeMount) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sharedVolumeFlushTimeout)
 	defer cancel()
-	if err := verifySharedVolumeRCIdentity(ctx, m); err != nil {
+	process := snapshotSharedVolumeFuseProcess(m)
+	if err := verifySharedVolumeRCProcessIdentity(ctx, m, process); err != nil {
 		return fmt.Errorf("shared-volume attachment %s RC identity: %w", m.AttachmentID, err)
 	}
-	return waitForSharedVolumeRcloneDrain(ctx, m.AttachmentID, m.RCAddr)
+	return waitForSharedVolumeRcloneDrain(ctx, m.AttachmentID, process.rcAddr)
 }
 
 // recoverMissingSharedVolumeFuseForDrain recreates only the host rclone mount
@@ -1157,7 +1287,8 @@ func recoverMissingSharedVolumeFuseForDrain(m *sharedVolumeMount) error {
 	if !dirty {
 		return nil
 	}
-	if sharedVolumeRecordedProcessAlive(m.FusePID, m.FuseStart) {
+	inherited := snapshotSharedVolumeFuseProcess(m)
+	if sharedVolumeRecordedProcessAlive(inherited.pid, inherited.start) {
 		return fmt.Errorf("shared-volume attachment %s has a live inherited rclone but no mount; refusing a second writer", m.AttachmentID)
 	}
 	c, err := sharedVolumeConfigFromEnv()
@@ -1175,10 +1306,8 @@ func recoverMissingSharedVolumeFuseForDrain(m *sharedVolumeMount) error {
 	if err := startSharedVolumeFuse(m, c, m.Source, m.HostMount, m.ConfigPath, m.Mode == "ro", true); err != nil {
 		return fmt.Errorf("start recovery rclone against retained cache: %w", err)
 	}
-	m.fuseProcMu.Lock()
-	m.FusePID, m.FuseStart = sharedVolumeCmdIdentity(m.FuseCmd)
-	m.fuseProcMu.Unlock()
-	if m.FusePID <= 0 || m.FuseStart == 0 {
+	process := snapshotSharedVolumeFuseProcess(m)
+	if process.pid <= 0 || process.start == 0 {
 		return fmt.Errorf("recovery rclone process identity is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1361,7 +1490,7 @@ func superviseSharedVolumeVirtiofsd(m *sharedVolumeMount, cpu, ramMb int) {
 			_ = stopUnsupervisedSharedVirtiofsd(newCmd)
 			return
 		}
-		if err := writeSharedVolumeMeta(m); err != nil {
+		if err := writeSharedVolumeVirtiofsProcessMeta(m); err != nil {
 			log.Printf("[host-agent] shared-volume attachment %s: persist respawned virtiofsd identity: %v", m.AttachmentID, err)
 		}
 		m.degradeOnce.Do(func() {
@@ -1516,7 +1645,8 @@ func discardFailedSharedVolumeAttach(m *sharedVolumeMount) error {
 	if m == nil {
 		return nil
 	}
-	if m.FuseCmd == nil && m.FusePID == 0 {
+	process := snapshotSharedVolumeFuseProcess(m)
+	if process.cmd == nil && process.pid == 0 {
 		_ = stopSharedVolumeVirtiofsd(m)
 		if err := teardownSharedVolumeCacheQuota(m.HostMount); err != nil {
 			return fmt.Errorf("remove unmounted shared-volume cache quota: %w", err)
@@ -1689,10 +1819,8 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		rollbackSharedVolumeAttach(m, "shutdown attach rollback")
 		return nil, fmt.Errorf("host-agent is shutting down; shared-volume attachment %s was not published", attachmentID)
 	}
-	m.fuseProcMu.Lock()
-	m.FusePID, m.FuseStart = sharedVolumeCmdIdentity(m.FuseCmd)
-	m.fuseProcMu.Unlock()
-	if m.FusePID <= 0 || m.FuseStart == 0 {
+	process := snapshotSharedVolumeFuseProcess(m)
+	if process.pid <= 0 || process.start == 0 {
 		rollbackSharedVolumeAttach(m, "rclone identity unavailable rollback")
 		return nil, fmt.Errorf("shared-volume rclone process identity is unavailable; refusing publication")
 	}
@@ -1708,16 +1836,21 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		rollbackSharedVolumeAttach(m, "rclone identity persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume rclone identity: %w", err)
 	}
-	m.VirtiofsCmd, err = startSharedVolumeVirtiofsd(sandboxID, cpu, ramMb, hostMount, socketPath, base)
+	virtiofsCmd, err := startSharedVolumeVirtiofsd(sandboxID, cpu, ramMb, hostMount, socketPath, base)
 	if err != nil {
 		rollbackSharedVolumeAttach(m, "virtiofsd start rollback")
 		return nil, err
 	}
-	m.VirtiofsPID, m.VirtiofsStart = sharedVolumeCmdIdentity(m.VirtiofsCmd)
+	virtiofsPID, virtiofsStart := sharedVolumeCmdIdentity(virtiofsCmd)
+	m.virtiofsProcMu.Lock()
+	m.VirtiofsCmd = virtiofsCmd
+	m.VirtiofsPID, m.VirtiofsStart = virtiofsPID, virtiofsStart
+	m.virtiofsProcMu.Unlock()
 	// Install the sole Wait owner before rejecting an unavailable identity: the
 	// rollback can signal and await it without ever racing Cmd.Wait.
 	startSharedVolumeVirtiofsdSupervisor(m, cpu, ramMb)
-	if m.VirtiofsPID <= 0 || m.VirtiofsStart == 0 {
+	virtiofs := snapshotSharedVolumeVirtiofsProcess(m)
+	if virtiofs.pid <= 0 || virtiofs.start == 0 {
 		rollbackSharedVolumeAttach(m, "virtiofsd identity unavailable rollback")
 		return nil, fmt.Errorf("shared-volume virtiofsd process identity is unavailable; refusing publication")
 	}

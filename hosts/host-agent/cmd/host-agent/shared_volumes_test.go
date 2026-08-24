@@ -5,11 +5,72 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestSharedVolumeFuseProcessHelper(t *testing.T) {
+	if os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_HELPER") != "1" {
+		return
+	}
+	if os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_MODE") == "exit" {
+		os.Exit(0)
+	}
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	if ready := os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_READY"); ready != "" {
+		if err := os.WriteFile(ready, []byte("ready"), 0o600); err != nil {
+			os.Exit(2)
+		}
+	}
+	<-signals
+	if received := os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_SIGNALLED"); received != "" {
+		if err := os.WriteFile(received, []byte("signalled"), 0o600); err != nil {
+			os.Exit(3)
+		}
+	}
+	for {
+		if _, err := os.Stat(os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_RELEASE")); err == nil {
+			os.Exit(0)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func startSharedVolumeFuseTestChild(t *testing.T, mode, ready, signalled, release string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSharedVolumeFuseProcessHelper$")
+	cmd.Env = append(os.Environ(),
+		"PT_TEST_SHARED_VOLUME_FUSE_HELPER=1",
+		"PT_TEST_SHARED_VOLUME_FUSE_MODE="+mode,
+		"PT_TEST_SHARED_VOLUME_FUSE_READY="+ready,
+		"PT_TEST_SHARED_VOLUME_FUSE_SIGNALLED="+signalled,
+		"PT_TEST_SHARED_VOLUME_FUSE_RELEASE="+release,
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start shared-volume FUSE test child: %v", err)
+	}
+	return cmd
+}
+
+func waitForSharedVolumeFuseTestFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for helper marker %s", filepath.Base(path))
+}
 
 func TestSharedVolumeDrainDoesNotTerminateBeforeFlush(t *testing.T) {
 	m := &sharedVolumeMount{AttachmentID: "att_drain"}
@@ -42,7 +103,7 @@ func TestSharedVolumeDrainDoesNotTerminateBeforeFlush(t *testing.T) {
 }
 
 func TestSharedVolumeDrainLifecycleNeverSignalsWaitedChild(t *testing.T) {
-	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeMount(")
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeMountLocked(")
 	for _, want := range []string{"if m.drained", "m.draining = true", "m.drained = true"} {
 		if !strings.Contains(fn, want) {
 			t.Fatalf("attachment drain lifecycle lost %q", want)
@@ -65,31 +126,180 @@ func TestSharedVolumeDrainLifecycleNeverSignalsWaitedChild(t *testing.T) {
 func TestSharedVolumeRcloneHasOneWaitOwnerFromProcessStart(t *testing.T) {
 	src := srcOf(t, "shared_volumes.go")
 	start := funcBody(t, src, "func startSharedVolumeFuse(")
-	adopt := strings.Index(start, "m.FuseCmd, m.RCAddr = cmd, rcAddr")
-	waiter := strings.Index(start, "startSharedVolumeFuseWaiter(m)")
+	adopt := strings.Index(start, "process := adoptSharedVolumeFuseProcess(m, cmd, rcAddr)")
 	probe := strings.Index(start, "deadline := time.Now().Add(sharedVolumeMountTimeout)")
-	if adopt < 0 || waiter < 0 || probe < 0 || adopt > waiter || waiter > probe {
+	if adopt < 0 || probe < 0 || adopt > probe {
 		t.Fatal("rclone must be attached to its mount record and sole waiter before readiness can fail")
 	}
 	if strings.Contains(start, "cmd.Wait()") {
 		t.Fatal("readiness retry must not create a second rclone Wait owner")
 	}
+	owner := funcBody(t, src, "func adoptSharedVolumeFuseProcess(")
+	if !strings.Contains(owner, "m.fuseGeneration++") || !strings.Contains(owner, "done := make(chan struct{})") || !strings.Contains(owner, "startSharedVolumeFuseWaiter(m, process)") {
+		t.Fatal("every adopted rclone generation must receive a fresh done channel and sole Wait owner")
+	}
+	if strings.Contains(src, "fuseWaitOnce") {
+		t.Fatal("mount-lifetime sync.Once would prevent a replacement rclone from receiving a Wait owner")
+	}
 	wait := funcBody(t, src, "func startSharedVolumeFuseWaiter(")
-	if strings.Count(wait, "cmd.Wait()") != 1 || !strings.Contains(wait, "close(done)") {
+	if strings.Count(wait, "process.cmd.Wait()") != 1 || !strings.Contains(wait, "close(process.done)") || !strings.Contains(wait, "sharedVolumeFuseProcessMatchesLocked(m, process)") {
 		t.Fatal("adopted rclone must have exactly one done-channel Wait owner")
 	}
 	stop := funcBody(t, src, "func stopSharedVolumeFuse(")
-	if strings.Contains(stop, "cmd.Wait()") || !strings.Contains(stop, "case <-done:") {
+	if strings.Contains(stop, ".Wait()") || !strings.Contains(stop, "case <-process.done:") {
 		t.Fatal("rclone cleanup retries must await fuseDone instead of calling Wait again")
+	}
+}
+
+func TestSharedVolumeFuseReplacementGetsFreshWaitOwner(t *testing.T) {
+	m := &sharedVolumeMount{}
+	firstCmd := startSharedVolumeFuseTestChild(t, "exit", "", "", "")
+	first := adoptSharedVolumeFuseProcess(m, firstCmd, "127.0.0.1:1")
+	select {
+	case <-first.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first rclone generation was not reaped")
+	}
+	if firstCmd.ProcessState == nil || !firstCmd.ProcessState.Exited() {
+		t.Fatal("first rclone generation did not exit through its Wait owner")
+	}
+
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	signalled := filepath.Join(dir, "signalled")
+	release := filepath.Join(dir, "release")
+	secondCmd := startSharedVolumeFuseTestChild(t, "wait", ready, signalled, release)
+	second := adoptSharedVolumeFuseProcess(m, secondCmd, "127.0.0.1:2")
+	t.Cleanup(func() {
+		if secondCmd.Process != nil {
+			_ = secondCmd.Process.Kill()
+		}
+		select {
+		case <-second.done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	if second.generation <= first.generation {
+		t.Fatalf("replacement generation=%d want greater than %d", second.generation, first.generation)
+	}
+	if second.done == first.done {
+		t.Fatal("replacement inherited the first rclone generation's done channel")
+	}
+	waitForSharedVolumeFuseTestFile(t, ready)
+
+	stopResult := make(chan error, 1)
+	go func() { stopResult <- stopSharedVolumeFuse(m) }()
+	waitForSharedVolumeFuseTestFile(t, signalled)
+	select {
+	case err := <-stopResult:
+		t.Fatalf("stop returned before the replacement child exited: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stopResult:
+		if err != nil {
+			t.Fatalf("stop replacement rclone generation: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not wait for and reap the replacement rclone generation")
+	}
+	select {
+	case <-second.done:
+	default:
+		t.Fatal("replacement Wait owner did not close its generation-specific done channel")
+	}
+	if secondCmd.ProcessState == nil || !secondCmd.ProcessState.Exited() {
+		t.Fatal("replacement rclone generation was not reaped")
+	}
+	current := snapshotSharedVolumeFuseProcess(m)
+	if current.generation != second.generation || current.cmd != nil || current.pid != 0 || current.start != 0 || current.done != nil {
+		t.Fatalf("replacement waiter left stale process ownership: %+v", current)
+	}
+	if err := stopSharedVolumeFuse(m); err != nil {
+		t.Fatalf("idempotent second stop: %v", err)
+	}
+}
+
+func TestSharedVolumeOldFuseWaiterCannotClearReplacement(t *testing.T) {
+	dir := t.TempDir()
+	firstReady := filepath.Join(dir, "first-ready")
+	firstSignalled := filepath.Join(dir, "first-signalled")
+	firstRelease := filepath.Join(dir, "first-release")
+	secondReady := filepath.Join(dir, "second-ready")
+	secondSignalled := filepath.Join(dir, "second-signalled")
+	secondRelease := filepath.Join(dir, "second-release")
+
+	m := &sharedVolumeMount{}
+	firstCmd := startSharedVolumeFuseTestChild(t, "wait", firstReady, firstSignalled, firstRelease)
+	first := adoptSharedVolumeFuseProcess(m, firstCmd, "127.0.0.1:1")
+	waitForSharedVolumeFuseTestFile(t, firstReady)
+	secondCmd := startSharedVolumeFuseTestChild(t, "wait", secondReady, secondSignalled, secondRelease)
+	second := adoptSharedVolumeFuseProcess(m, secondCmd, "127.0.0.1:2")
+	waitForSharedVolumeFuseTestFile(t, secondReady)
+	t.Cleanup(func() {
+		if firstCmd.Process != nil {
+			_ = firstCmd.Process.Kill()
+		}
+		if secondCmd.Process != nil {
+			_ = secondCmd.Process.Kill()
+		}
+		select {
+		case <-first.done:
+		case <-time.After(5 * time.Second):
+		}
+		select {
+		case <-second.done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	if err := firstCmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal old rclone generation: %v", err)
+	}
+	waitForSharedVolumeFuseTestFile(t, firstSignalled)
+	if err := os.WriteFile(firstRelease, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old rclone generation was not reaped")
+	}
+	current := snapshotSharedVolumeFuseProcess(m)
+	if current.generation != second.generation || current.cmd != second.cmd || current.pid != second.pid || current.start != second.start || current.done != second.done {
+		t.Fatalf("old waiter cleared replacement ownership: current=%+v replacement=%+v", current, second)
+	}
+	select {
+	case <-second.done:
+		t.Fatal("old waiter closed the replacement completion channel")
+	default:
+	}
+
+	stopResult := make(chan error, 1)
+	go func() { stopResult <- stopSharedVolumeFuse(m) }()
+	waitForSharedVolumeFuseTestFile(t, secondSignalled)
+	if err := os.WriteFile(secondRelease, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stopResult:
+		if err != nil {
+			t.Fatalf("stop replacement after old waiter exit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement rclone generation was not reaped")
 	}
 }
 
 func TestSharedVolumeRejectsUnverifiableChildrenBeforePublication(t *testing.T) {
 	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolume(")
 	for _, want := range []string{
-		"m.FusePID <= 0 || m.FuseStart == 0",
+		"process.pid <= 0 || process.start == 0",
 		"rclone process identity is unavailable; refusing publication",
-		"m.VirtiofsPID <= 0 || m.VirtiofsStart == 0",
+		"virtiofs.pid <= 0 || virtiofs.start == 0",
 		"virtiofsd process identity is unavailable; refusing publication",
 		"rollbackSharedVolumeAttach",
 	} {
@@ -161,11 +371,11 @@ func TestSharedVolumeRcloneDrainWaitsForVFSQueueAndFailsOnUploadError(t *testing
 
 func TestSharedVolumeMetadataRetainsPerAttachmentRCEndpoint(t *testing.T) {
 	writer := funcBody(t, srcOf(t, "shared_volumes.go"), "func writeSharedVolumeMeta(")
-	if !strings.Contains(writer, "RCAddr: m.RCAddr") {
+	if !strings.Contains(writer, "RCAddr: fuse.rcAddr") || !strings.Contains(writer, "snapshotSharedVolumeFuseProcess(m)") {
 		t.Fatal("shared-volume metadata must retain the rclone RC endpoint across agent restart")
 	}
 	restored := funcBody(t, srcOf(t, "shared_volumes.go"), "func sharedVolumeMountFromMeta(")
-	if !strings.Contains(restored, "RCAddr: meta.RCAddr") {
+	if !strings.Contains(restored, "RCAddr:") || !strings.Contains(restored, "meta.RCAddr") {
 		t.Fatal("recovery must restore the persisted per-attachment rclone RC endpoint")
 	}
 }
@@ -610,11 +820,22 @@ func TestSharedVolumeRestoreSupersessionDrainsBeforeReplacementBoot(t *testing.T
 }
 
 func TestSharedVolumeMetadataCommitIsAttachmentSerialized(t *testing.T) {
-	writer := funcBody(t, srcOf(t, "shared_volumes.go"), "func writeSharedVolumeMeta(")
-	for _, want := range []string{"sharedVolumeMetadataLock", "lock.Lock()", "f.Sync()", "os.Rename", "dir.Sync()"} {
+	src := srcOf(t, "shared_volumes.go")
+	writer := funcBody(t, src, "func writeSharedVolumeMeta(")
+	for _, want := range []string{"sharedVolumeMetadataLock", "lock.Lock()", "snapshotSharedVolumeFuseProcess", "snapshotSharedVolumeVirtiofsProcess", "persistSharedVolumeMetaLocked"} {
 		if !strings.Contains(writer, want) {
 			t.Fatalf("metadata commit lost serialization/durability step %q", want)
 		}
+	}
+	persist := funcBody(t, src, "func persistSharedVolumeMetaLocked(")
+	for _, want := range []string{"f.Sync()", "os.Rename", "dir.Sync()"} {
+		if !strings.Contains(persist, want) {
+			t.Fatalf("metadata commit lost durability step %q", want)
+		}
+	}
+	supervisor := funcBody(t, src, "func superviseSharedVolumeVirtiofsd(")
+	if !strings.Contains(supervisor, "writeSharedVolumeVirtiofsProcessMeta(m)") || strings.Contains(supervisor, "writeSharedVolumeMeta(m)") {
+		t.Fatal("async virtiofs supervisor must not read cleanupMu-owned lifecycle fields")
 	}
 }
 

@@ -35,6 +35,7 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import { dispatchPendingSharedVolumeAttachments } from '../sharedVolumeAttachmentDispatch';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -594,57 +595,7 @@ async function replaySharedAttachmentsFromManifest(
  * a completion retry cannot enqueue a duplicate mount.
  */
 async function enqueueCreateTimeSharedAttachments(hostId: string, sandboxId: string): Promise<number> {
-  const queued = await db.transaction(async (tx) => {
-    const rows = await tx.execute(sql`
-      SELECT a.id, a.volume_id, a.sandbox_id, a.mount_path, a.subpath, a.mode,
-             v.org_id
-        FROM ${volumeAttachments} a
-        JOIN ${volumes} v ON v.id = a.volume_id
-        JOIN ${sandboxes} s ON s.id = a.sandbox_id
-       WHERE a.sandbox_id = ${sandboxId}
-         AND a.host_id = ${hostId}
-         AND a.state = 'pending'
-         AND a.detached_at IS NULL
-         AND v.type = 'shared'
-         AND v.deleted_at IS NULL
-         AND s.host_id = ${hostId}
-         AND s.state = 'running'
-         AND s.deleted_at IS NULL
-       FOR UPDATE OF a
-    `) as Array<{
-      id: string; volume_id: string; sandbox_id: string; mount_path: string;
-      subpath: string; mode: 'rw' | 'ro'; org_id: string;
-    }>;
-    let count = 0;
-    for (const row of rows) {
-      const existing = await tx.execute(sql`
-        SELECT id FROM ${hostCommands}
-         WHERE op = 'volume.shared_attach'
-           AND payload->>'attachmentId' = ${row.id}
-           AND finished_at IS NULL
-         LIMIT 1
-      `) as Array<{ id: string }>;
-      if (existing.length) continue;
-      await enqueueHostCommand({
-        hostId,
-        sandboxId,
-        op: 'volume.shared_attach',
-        payload: {
-          attachmentId: row.id,
-          volumeId: row.volume_id,
-          organizationId: row.org_id,
-          sandboxId: row.sandbox_id,
-          mountPath: row.mount_path,
-          subpath: row.subpath,
-          mode: row.mode,
-        },
-      }, tx);
-      count++;
-    }
-    return count;
-  });
-  if (queued) wakeHost(hostId);
-  return queued;
+  return dispatchPendingSharedVolumeAttachments({ hostId, sandboxId });
 }
 
 // Heartbeat template-warm candidates, cached per region for 60s. This query
