@@ -2065,6 +2065,12 @@ let bootOpenApiJSON: string | null = null;
 // their flag is off — a disabled feature is invisible, not merely 404.
 const hiddenApiPrefixes = (): string[] => [
   ...(cfgBool(K.VOLUMES_ENABLED) ? [] : ['/v1/volumes']),
+  // The Local endpoints remain available under the master gate. Direct object
+  // file operations exist only for Shared Volumes and disappear from the
+  // generated contract when the global private-beta gate is off.
+  ...(!cfgBool(K.SHARED_VOLUMES_ENABLED) && cfgBool(K.VOLUMES_ENABLED)
+    ? ['/v1/volumes/{id}/files']
+    : []),
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
@@ -2078,7 +2084,7 @@ app.get('/openapi.json', async (c) => {
   }
   const f = Bun.file(OPENAPI_PATH);
   if (await f.exists()) return new Response(await f.text(), { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
-  return c.json(generateOpenApi(app, hiddenApiPrefixes()), 200, { 'cache-control': 'public, max-age=60' });
+  return c.json(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED) }), 200, { 'cache-control': 'public, max-age=60' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
@@ -2666,7 +2672,7 @@ const server = Bun.serve({
 if (import.meta.main) {
   try {
     const { writeFileSync } = await import('node:fs');
-    bootOpenApiJSON = JSON.stringify(generateOpenApi(app, hiddenApiPrefixes()), null, 2);
+    bootOpenApiJSON = JSON.stringify(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED) }), null, 2);
     writeFileSync(OPENAPI_PATH, bootOpenApiJSON);
     console.log('[openapi] generated', OPENAPI_PATH);
   } catch (e: any) { console.warn('[openapi] write failed:', e?.message ?? e); }

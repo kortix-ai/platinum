@@ -115,7 +115,46 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
   return out;
 }
 
-export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<string, unknown> {
+export interface OpenApiFeatureOptions {
+  /** Global private-beta gate. Per-org authorization is still enforced at runtime. */
+  sharedVolumes?: boolean;
+}
+
+function requestBodyFor(key: string, features: OpenApiFeatureOptions): Record<string, unknown> | undefined {
+  const registered = REQUEST_BODIES[key];
+  if (!registered || features.sharedVolumes !== false) return registered;
+  // The Local product remains public under the master volumes gate. When the
+  // Shared private-beta gate is globally off, keep the mixed endpoints but do
+  // not advertise Shared-only enum values or attachment fields in their schema.
+  const body = structuredClone(registered) as any;
+  if (key === 'POST /v1/volumes') {
+    body.properties.type.enum = ['local'];
+  } else if (key === 'POST /v1/volumes/{id}/attach') {
+    delete body.properties.subpath;
+    delete body.properties.mode;
+  } else if (key === 'POST /v1/volumes/{id}/detach') {
+    // Local detach uses the volume's compatibility projection and accepts no
+    // required selector body. Retain the object so generated clients can still
+    // send `{}` without inheriting Shared's sandbox/mount selector contract.
+    body.properties = {};
+  } else if (key === 'POST /v1/sandboxes') {
+    const item = body.properties?.volumes?.items;
+    if (item?.properties?.subpath) item.properties.subpath = { type: 'string', enum: [''], default: '' };
+    if (item?.properties?.mode) item.properties.mode = { type: 'string', enum: ['rw'], default: 'rw' };
+  }
+  return body;
+}
+
+function componentsFor(features: OpenApiFeatureOptions): Record<string, unknown> {
+  if (features.sharedVolumes !== false) return COMPONENTS;
+  const schemas = structuredClone(COMPONENTS) as any;
+  const request = schemas.VolumeAttachmentRequest;
+  if (request?.properties?.subpath) request.properties.subpath = { type: 'string', enum: [''], default: '', description: 'Local Volumes do not support subpaths.' };
+  if (request?.properties?.mode) request.properties.mode = { type: 'string', enum: ['rw'], default: 'rw', description: 'Local Volumes are read/write.' };
+  return schemas;
+}
+
+export function generateOpenApi(app: Hono<any>, hidden: string[] = [], features: OpenApiFeatureOptions = {}): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
   for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
@@ -123,7 +162,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     const secured = path.startsWith('/v1') || path.startsWith('/internal');
     const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
     const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? [])];
-    const reqBody = REQUEST_BODIES[key];
+    const reqBody = requestBodyFor(key, features);
     // Responses: typed from the registry when present, else the generic 200.
     const registered = RESPONSES[key];
     const responses: Record<string, unknown> = {};
@@ -154,7 +193,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     security: [{ bearerAuth: [] }],
     components: {
       securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
-      schemas: COMPONENTS,
+      schemas: componentsFor(features),
     },
     paths: sortedPaths,
   };

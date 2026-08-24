@@ -134,3 +134,27 @@ test('registry overlay degrades gracefully: unregistered op keeps generic 200 + 
   expect(fsx.requestBody).toBeUndefined();
   expect(fsx.responses['200']).toEqual({ description: 'OK' });
 });
+
+test('Shared Volume operations and schema disappear when the global beta gate is off', () => {
+  const volumes = new Hono()
+    .post('/', (c) => c.text('create'))
+    .post('/:id/attach', (c) => c.text('attach'))
+    .post('/:id/detach', (c) => c.text('detach'))
+    .get('/:id/files', (c) => c.text('list'))
+    .put('/:id/files', (c) => c.text('upload'))
+    .post('/:id/files/presign', (c) => c.text('presign'));
+  const app = new Hono()
+    .post('/v1/sandboxes', (c) => c.text('create'))
+    .route('/v1/volumes', volumes);
+  const s = generateOpenApi(app, ['/v1/volumes/{id}/files'], { sharedVolumes: false }) as any;
+
+  expect(s.paths['/v1/volumes/{id}/files']).toBeUndefined();
+  expect(s.paths['/v1/volumes/{id}/files/presign']).toBeUndefined();
+  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
+  expect(create.properties.type.enum).toEqual(['local']);
+  const attach = s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema;
+  expect(attach.properties.subpath).toBeUndefined();
+  expect(attach.properties.mode).toBeUndefined();
+  expect(s.components.schemas.VolumeAttachmentRequest.properties.mode.enum).toEqual(['rw']);
+  expect(s.components.schemas.VolumeAttachmentRequest.properties.subpath.enum).toEqual(['']);
+});
