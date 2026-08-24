@@ -37,11 +37,16 @@ const get = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}`), ctx.output)),
 });
+const getByName = defineCommand({
+  meta: { name: 'get-by-name', description: 'Show a volume by exact case-insensitive name.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get('/v1/volumes/by-name', { name: args.name }), ctx.output)),
+});
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a named Local or Shared Volume.' },
   args: {
     ...GLOBAL_ARGS,
-    name: { type: 'string', required: true, description: 'Unique name within the organization' },
+    name: { type: 'string', description: 'Required for Shared Volumes; Local defaults to a deterministic legacy name' },
     type: { type: 'string', default: 'local', description: 'local or shared' },
     size: { type: 'string', required: true, description: 'Size in GB (1-500)' },
     'mount-path': { type: 'string', description: 'Guest mount path (default /mnt/data)' },
@@ -49,7 +54,8 @@ const create = defineCommand({
     host: { type: 'string', description: 'Pin to this host id instead' },
   },
   run: handler(async (ctx, args) => {
-    const body: Record<string, unknown> = { name: args.name, type: args.type, size_gb: Number(args.size) };
+    const body: Record<string, unknown> = { type: args.type, size_gb: Number(args.size) };
+    if (args.name) body.name = args.name;
     if (args['mount-path']) body.mount_path = args['mount-path'];
     if (args.sandbox) body.sandbox_id = args.sandbox;
     if (args.host) body.host_id = args.host;
@@ -107,12 +113,12 @@ const snapshotsList = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/snapshots`), ctx.output)),
 });
 const snapshotsCreate = defineCommand({
-  meta: { name: 'create', description: 'Create a quiesced Shared Volume snapshot. Local capture is fail-closed until offline host support exists.' },
+  meta: { name: 'create', description: 'Create a volume snapshot. Shared writers and Local attachments must be detached.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/snapshots`, {}), ctx.output)),
 });
 const snapshotsRestore = defineCommand({
-  meta: { name: 'restore', description: 'Restore a quiesced Shared Volume snapshot.' },
+  meta: { name: 'restore', description: 'Restore an explicit Shared or offline Local Volume snapshot.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/snapshots/${args.snapshot}/restore`, {}), ctx.output)),
 });
@@ -159,10 +165,10 @@ const filesMove = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/move`, { source_path: args.source, destination_path: args.destination }), ctx.output)),
 });
 const filesPresign = defineCommand({
-  meta: { name: 'presign', description: 'Create a short-lived, path-bound S3 transfer URL.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, operation: { type: 'string', required: true, description: 'upload or download' }, 'expires-in': { type: 'string' }, 'content-type': { type: 'string' } },
+  meta: { name: 'presign', description: 'Create a short-lived, path-bound download URL.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, 'expires-in': { type: 'string' }, 'content-type': { type: 'string' } },
   run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/presign`, {
-    path: args.path, operation: args.operation,
+    path: args.path, operation: 'download',
     ...(args['expires-in'] ? { expires_in: Number(args['expires-in']) } : {}),
     ...(args['content-type'] ? { content_type: args['content-type'] } : {}),
   }), ctx.output)),
@@ -197,5 +203,5 @@ const files = defineCommand({
 
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, create, rename, attach, detach, attachments, snapshots, files, rm, delete: rm },
+  subCommands: { list, ls: list, get, 'get-by-name': getByName, create, rename, attach, detach, attachments, snapshots, files, rm, delete: rm },
 });

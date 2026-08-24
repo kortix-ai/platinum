@@ -55,7 +55,8 @@ export interface VolumeAttachmentSpec {
 
 export interface VolumeCreateSpec {
   /** User-visible, organization-unique name. Renaming never moves data. */
-  name: string;
+  /** Required for Shared Volumes; optional legacy Local callers receive a deterministic name. */
+  name?: string;
   type?: VolumeType;
   size_gb?: number;
   /** Local Volume default mount path; Shared Volumes set it per attachment. */
@@ -1198,6 +1199,9 @@ export class Platinum {
       this.request('GET', '/v1/volumes', undefined, { query: { include_deleted: opts?.includeDeleted ? 'true' : undefined } }),
     get: async (id: string): Promise<Volume> =>
       this.request('GET', `/v1/volumes/${id}`),
+    /** Case-insensitive exact lookup; unlike list(), this is not capped at 200 rows. */
+    getByName: async (name: string): Promise<Volume> =>
+      this.request('GET', '/v1/volumes/by-name', undefined, { query: { name } }),
     /** Rename without moving the Local backing file or Shared object prefix. */
     rename: async (id: string, name: string): Promise<Volume> =>
       this.request('PATCH', `/v1/volumes/${id}`, { name }),
@@ -1221,8 +1225,8 @@ export class Platinum {
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
       }),
     /** Explicit snapshots are separate from sandbox snapshots. Shared creates
-     * an immutable generation only when no rw attachment is live. Local
-     * returns a typed 409 until offline host capture exists. */
+     * an immutable S3 generation while writers are detached. Local performs an
+     * offline, verified reflink capture and therefore requires detachment. */
     snapshots: {
       create: async (id: string): Promise<VolumeSnapshot> =>
         this.request('POST', `/v1/volumes/${id}/snapshots`, {}),
@@ -1267,9 +1271,9 @@ export class Platinum {
       /** Object-store move is copy+delete; it is explicitly non-atomic. */
       move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
         this.request('POST', `/v1/volumes/${id}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
-      presign: async (id: string, spec: { path: string; operation: 'upload' | 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'upload' | 'download'; url: string; expires_in: number }> =>
+      presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> =>
         this.request('POST', `/v1/volumes/${id}/files/presign`, {
-          path: spec.path, operation: spec.operation,
+          path: spec.path, operation: 'download',
           ...(spec.expiresIn !== undefined ? { expires_in: spec.expiresIn } : {}),
           ...(spec.contentType !== undefined ? { content_type: spec.contentType } : {}),
         }),

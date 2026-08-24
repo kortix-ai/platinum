@@ -6860,7 +6860,7 @@ function Volumes({ api, me, authedAt }) {
                   ? `${fmtBytes(v.usageBytes ?? v.usage_bytes ?? 0)} / ${v.sizeGb ?? v.size_gb} GiB`
                   : `${v.sizeGb ?? v.size_gb} GiB`),
               h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' },
-                v.type === 'shared' ? (v.activeAttachmentCount ?? v.active_attachment_count ?? '—') : ((v.attachedTo ?? v.attached_to) ? '1' : '0')),
+                v.type === 'shared' ? (v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count ?? '—') : ((v.attachedTo ?? v.attached_to) ? '1' : '0')),
               h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[180px]' },
                 v.type === 'shared' ? 'portable · S3' : ((v.hostId ?? v.host_id ?? '—').slice(0, 22))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
@@ -6870,7 +6870,10 @@ function Volumes({ api, me, authedAt }) {
                 v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'details'),
                 h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
                 !['attached', 'deleting', 'deleted'].includes(v.state)
-                  && (v.type !== 'shared' || Number(v.activeAttachmentCount ?? v.active_attachment_count ?? 0) === 0)
+                  // Missing attachment telemetry must fail closed: the API also
+                  // rejects deletion, but the UI should not offer a destructive
+                  // action while it cannot prove the Shared Volume is unused.
+                  && (v.type !== 'shared' || Number(v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count ?? 1) === 0)
                   && h('button', { onClick: () => del(v), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
               ),
             )),
@@ -6882,6 +6885,7 @@ function Volumes({ api, me, authedAt }) {
     createOpen && h(VolumeCreateModal, {
       api, sbxs, sharedEnabled,
       onClose: () => setCreateOpen(false),
+      onPartial: refresh,
       onDone:  () => { setCreateOpen(false); refresh(); loadSbxs(); },
     }),
   );
@@ -6891,7 +6895,7 @@ function Volumes({ api, me, authedAt }) {
 // The previous inline form created the volume on some random host and
 // then attach would dead-end if your sandboxes were elsewhere. This flow
 // asks for the sandbox upfront so the volume lands where it's needed.
-function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onDone }) {
+function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDone }) {
   const [sbxId, setSbxId] = useState(sbxs[0]?.id ?? '');
   const [size, setSize] = useState(1);
   const [name, setName] = useState('');
@@ -6900,21 +6904,37 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onDone }) {
   const [subpath, setSubpath] = useState('');
   const [mode, setMode] = useState('rw');
   const [busy, setBusy] = useState(false);
+  const [createdVolume, setCreatedVolume] = useState(null);
+  const [partialError, setPartialError] = useState('');
   const submit = async () => {
     if (!name.trim()) { toast.error('volume name is required'); return; }
     setBusy(true);
     try {
-      const body = { name: name.trim(), type, size_gb: Number(size), ...(type === 'local' ? { mount_path: mount } : {}) };
-      if (sbxId && type === 'local') body.sandbox_id = sbxId;
-      const r = await api.post('/v1/volumes', body);
+      const r = createdVolume ?? await api.post('/v1/volumes', {
+        name: name.trim(), type, size_gb: Number(size), ...(type === 'local' ? { mount_path: mount } : {}),
+        ...(sbxId && type === 'local' ? { sandbox_id: sbxId } : {}),
+      });
       if (sbxId && type === 'shared') {
-        const attached = await api.post(`/v1/volumes/${r.id}/attach`, { sandbox_id: sbxId, mount_path: mount, subpath, mode });
-        toast.success(attached?.state === 'pending' ? `Shared Volume created · attach queued for ${mount}` : `Shared Volume created · attached at ${mount}`);
+        try {
+          const attached = await api.post(`/v1/volumes/${r.id}/attach`, { sandbox_id: sbxId, mount_path: mount, subpath, mode });
+          toast.success(createdVolume
+            ? (attached?.state === 'pending' ? `attach queued for ${mount}` : `attached at ${mount}`)
+            : (attached?.state === 'pending' ? `Shared Volume created · attach queued for ${mount}` : `Shared Volume created · attached at ${mount}`));
+        } catch (e) {
+          const message = String(e?.message || e || 'attach failed');
+          setCreatedVolume(r);
+          setPartialError(`Volume ${r.name || r.id} was created, but attaching it to ${sbxId} failed: ${message}. The volume is visible in the table; fix the sandbox or mount path and retry, or close this drawer and attach it later.`);
+          onPartial?.();
+          toast.error('volume created; attach failed — retry or attach it from the table');
+          return;
+        }
       } else if (r.state === 'attached') toast.success(`Local Volume created · attached at ${mount}`);
       else if (r.warning) toast.success(`volume created (${r.warning})`);
       else toast.success(`${type === 'shared' ? 'Shared' : 'Local'} Volume created`);
+      setCreatedVolume(null); setPartialError('');
       onDone();
-    } catch { /* toasted */ } finally { setBusy(false); }
+    } catch (e) { toast.error(String(e?.message || e || 'volume creation failed')); }
+    finally { setBusy(false); }
   };
   return h(Drawer, {
     title: 'New volume',
@@ -6923,10 +6943,14 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onDone }) {
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
       h('button', { className: 'btn-primary', onClick: submit, disabled: busy },
-        busy ? (sbxId ? 'creating + attaching…' : 'creating…') : (sbxId ? 'Create + attach' : 'Create')),
+        busy ? (sbxId ? (createdVolume ? 'retrying attach…' : 'creating + attaching…') : 'creating…') : (sbxId ? (createdVolume ? 'Retry attach' : 'Create + attach') : 'Create')),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
+      partialError && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-200 text-[12px] px-3 py-3 leading-relaxed' },
+        h('div', { className: 'font-medium text-amber-100 mb-1' }, 'Created, but not attached'),
+        h('div', null, partialError),
+        h('div', { className: 'text-amber-300/80 mt-2' }, 'The created volume remains durable and actionable; retry below after correcting the target, or close this drawer to use the table actions.')),
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Name'),
         h('input', { value: name, onChange: e => setName(e.target.value), className: 'input', placeholder: 'project-data', maxLength: 128, autoFocus: true }),

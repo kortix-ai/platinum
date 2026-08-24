@@ -11,7 +11,14 @@
 // graceful-degradation contract as SUMMARIES) — a static overlay, so this stays
 // DB-free and needs no @hono/zod-openapi route migration.
 import type { Hono } from 'hono';
-import { COMPONENTS, REQUEST_BODIES, RESPONSES, QUERY_PARAMS } from './registry';
+import {
+  COMPONENTS,
+  REQUEST_BODIES,
+  REQUEST_MEDIA_TYPES,
+  RESPONSE_MEDIA_TYPES,
+  RESPONSES,
+  QUERY_PARAMS,
+} from './registry';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -168,7 +175,8 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = [], features:
     const responses: Record<string, unknown> = {};
     if (registered) {
       for (const [status, schema] of Object.entries(registered)) {
-        responses[status] = { description: 'OK', content: { 'application/json': { schema } } };
+        const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
+        responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
       }
     } else {
       responses['200'] = { description: 'OK' };
@@ -179,7 +187,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = [], features:
       summary: SUMMARIES[key] ?? key,
       operationId: operationId(method, path),
       ...(parameters.length ? { parameters } : {}),
-      ...(reqBody ? { requestBody: { content: { 'application/json': { schema: reqBody } } } } : {}),
+      ...(reqBody ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: reqBody } } } } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
       responses,
     };

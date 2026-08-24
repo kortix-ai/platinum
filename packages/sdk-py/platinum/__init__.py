@@ -29,7 +29,7 @@ import json as _json
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast
 
 import httpx
 
@@ -546,7 +546,7 @@ class _Volumes:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, name: str, *, type: str = "local", size_gb: Optional[int] = None,
+    def create(self, name: Optional[str] = None, *, type: str = "local", size_gb: Optional[int] = None,
                mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
                host_id: Optional[str] = None) -> dict[str, Any]:
         """Create a named Local or Shared Volume.
@@ -565,6 +565,10 @@ class _Volumes:
 
     def get(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}"))
+
+    def get_by_name(self, name: str) -> dict[str, Any]:
+        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
 
     def rename(self, volume_id: str, name: str) -> dict[str, Any]:
         """Rename without moving the backing disk or Shared Volume objects."""
@@ -594,7 +598,7 @@ class _Volumes:
         """Create an explicit volume snapshot.
 
         Shared snapshots require no active read/write attachments. Local
-        snapshots fail with ConflictError until offline host capture exists.
+        snapshots use an offline verified capture and require detachment.
         """
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={}))
 
@@ -671,7 +675,7 @@ class _Volumes:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/move",
                                json={"source_path": source_path, "destination_path": destination_path}))
 
-    def presign(self, volume_id: str, path: str, operation: str, *, expires_in: Optional[int] = None,
+    def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
                 content_type: Optional[str] = None) -> dict[str, Any]:
         """Return a short-lived path-bound Shared Volume download URL.
 
@@ -679,7 +683,7 @@ class _Volumes:
         they bypass snapshot write barriers and direct upload quota admission.
         """
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
-                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
+                               json=_compact({"path": path, "operation": "download", "expires_in": expires_in,
                                               "content_type": content_type})))
 
 

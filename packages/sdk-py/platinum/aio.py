@@ -19,7 +19,7 @@ import asyncio
 import json as _json
 import os
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union, cast
 
 import httpx
 
@@ -473,7 +473,7 @@ class _AsyncVolumes:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str, *, type: str = "local", size_gb: Optional[int] = None,
+    async def create(self, name: Optional[str] = None, *, type: str = "local", size_gb: Optional[int] = None,
                      mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
                      host_id: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
@@ -486,6 +486,10 @@ class _AsyncVolumes:
 
     async def get(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{volume_id}"))
+
+    async def get_by_name(self, name: str) -> dict[str, Any]:
+        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
 
     async def rename(self, volume_id: str, name: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
@@ -579,10 +583,10 @@ class _AsyncVolumes:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/move",
                                      json={"source_path": source_path, "destination_path": destination_path}))
 
-    async def presign(self, volume_id: str, path: str, operation: str, *, expires_in: Optional[int] = None,
+    async def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
                       content_type: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
-                                     json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
+                               json=_compact({"path": path, "operation": "download", "expires_in": expires_in,
                                                     "content_type": content_type})))
 
 

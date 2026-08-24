@@ -1,0 +1,40 @@
+import { expect, test } from 'bun:test';
+import {
+  publicSharedVolumeFileEntry,
+  publicSharedVolumeFileStat,
+  publicVolume,
+  publicVolumeAttachment,
+} from './volumeApiModels';
+
+test('Volume API models use canonical snake_case and never expose backing paths', () => {
+  const body = publicVolume({
+    id: 'vol_1', name: 'project-data', type: 'shared', sizeGb: 20, state: 'available',
+    hostId: null, mountPath: '/mnt/project', activeAttachmentCount: 2,
+    backingPath: '/var/platinum/data/volumes/secret.ext4', attachedTo: 'sbx_legacy',
+    usageBytes: 42, objectCount: 3, usageUpdatedAt: new Date('2026-08-24T00:00:00Z'),
+    createdAt: new Date('2026-08-23T00:00:00Z'), deletedAt: null,
+  });
+  expect(body).toEqual({
+    id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available',
+    host_id: null, mount_path: '/mnt/project', attachment_count: 2, attachments: [],
+    usage_bytes: 42, object_count: 3, usage_updated_at: '2026-08-24T00:00:00.000Z',
+    created_at: '2026-08-23T00:00:00.000Z', deleted_at: null,
+  });
+  expect(body).not.toHaveProperty('backingPath');
+  expect(body).not.toHaveProperty('sizeGb');
+});
+
+test('attachment and direct file models match documented response fields', () => {
+  expect(publicVolumeAttachment({
+    id: 'att_1', volumeId: 'vol_1', sandboxId: 'sbx_1', hostId: 'host_1',
+    mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro', state: 'attached',
+    error: null, attachedAt: new Date('2026-08-24T00:00:00Z'), detachedAt: null,
+    createdAt: new Date('2026-08-23T00:00:00Z'), updatedAt: new Date('2026-08-24T00:00:00Z'),
+  })).toMatchObject({ volume_id: 'vol_1', sandbox_id: 'sbx_1', host_id: 'host_1', mount_path: '/mnt/project', attached_at: '2026-08-24T00:00:00.000Z' });
+
+  expect(publicSharedVolumeFileEntry({ path: 'weights/model.bin', type: 'file', size: 7, etag: 'etag', lastModified: '2026-08-24T00:00:00Z' }))
+    .toEqual({ path: 'weights/model.bin', name: 'model.bin', type: 'file', size_bytes: 7, etag: 'etag', last_modified: '2026-08-24T00:00:00Z' });
+  expect(publicSharedVolumeFileStat('weights/model.bin', {
+    size: 7, etag: 'etag', type: 'application/octet-stream', lastModified: new Date('2026-08-24T00:00:00Z'),
+  })).toEqual({ path: 'weights/model.bin', type: 'file', size_bytes: 7, etag: 'etag', content_type: 'application/octet-stream', last_modified: '2026-08-24T00:00:00.000Z' });
+});

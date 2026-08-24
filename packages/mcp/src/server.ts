@@ -974,6 +974,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      volume_ids: z.array(volumeIdSchema).max(16).optional().describe('Legacy Local Volume ids to attach at their default paths. Use volumes for mixed Local/Shared attachments.'),
+      volumes: z.array(z.object({
+        volume_id: volumeIdSchema,
+        mount_path: z.string().min(1).max(255),
+        subpath: z.string().max(1024).optional(),
+        mode: z.enum(['rw', 'ro']).default('rw'),
+      })).max(16).optional().describe('Explicit Local/Shared attachments. May mix types; each mount path is independent.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -1012,6 +1019,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         template: a.template, name: a.name, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
+        volume_ids: a.volume_ids,
+        volumes: a.volumes,
         ...LIFECYCLE[a.type],
         secrets: a.secrets,
       }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
@@ -1101,7 +1110,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   if (canVolumeRegister('read')) server.registerTool('volume_snapshots_list', {
-    title: 'List volume snapshots', description: 'List explicit immutable snapshots for a volume. Shared snapshots are S3 generations; unsupported Local capture fails explicitly on create.',
+    title: 'List volume snapshots', description: 'List explicit snapshots for a volume. Shared snapshots are immutable S3 generations; Local snapshots are offline verified reflinks.',
     inputSchema: { volume_id: volumeIdSchema },
     outputSchema: { snapshots: z.array(z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough()) },
     annotations: { readOnlyHint: true, idempotentHint: true },
@@ -1111,7 +1120,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_create', {
-    title: 'Create volume snapshot', description: 'Create an explicit volume snapshot. Shared Volume writers must be quiesced; Local capture currently returns an explicit unsupported error.',
+    title: 'Create volume snapshot', description: 'Create an explicit volume snapshot. Shared Volume writers and Local Volume attachments must be detached.',
     inputSchema: { volume_id: volumeIdSchema },
     outputSchema: { snapshot: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -1121,7 +1130,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_snapshot_restore', {
-    title: 'Restore volume snapshot', description: 'Replace current Shared Volume data from an immutable generation. Multi-object restore is not atomic and requires writers to be detached.',
+    title: 'Restore volume snapshot', description: 'Restore an offline Local snapshot or replace detached Shared Volume data from an immutable generation. Shared multi-object restore is not atomic.',
     inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
     outputSchema: { result: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
     annotations: { destructiveHint: true, openWorldHint: true },
@@ -1148,6 +1157,32 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ name, type, size_gb }) => {
     try { const volume = await client.volumes.create({ name, type, size_gb }); return { content: [text(`created ${type} volume ${volume.name} (${volume.id})`)], structuredContent: { volume } }; }
     catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_rename', {
+    title: 'Rename volume',
+    description: 'Rename a Local or Shared Volume without moving its backing disk or object-storage prefix.',
+    inputSchema: { volume_id: volumeIdSchema, name: z.string().trim().min(1).max(128) },
+    outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string() }).passthrough() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, name }) => {
+    try {
+      const volume = await client.volumes.rename(volume_id, name);
+      return { content: [text(`renamed volume ${volume_id} to ${volume.name}`)], structuredContent: { volume } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_delete', {
+    title: 'Delete volume',
+    description: 'Delete a Local or Shared Volume. Shared data is tombstoned first and reaped asynchronously; active attachments are rejected.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { volume: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id }) => {
+    try {
+      const volume = await client.volumes.delete(volume_id);
+      return { content: [text(`deletion queued for volume ${volume_id} (${volume.state})`)], structuredContent: { volume } };
+    } catch (e) { return errResult(e); }
   });
 
   if (canRegister('manage', 'volume_attach')) server.registerTool('volume_attach', {
@@ -1209,6 +1244,81 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ volume_id, path }) => {
     try { const result = await client.volumes.files.mkdir(volume_id, path); return { content: [text(`created directory ${result.path}`)], structuredContent: result }; }
     catch (e) { return errResult(e); }
+  });
+
+  const VOLUME_FILE_MAX = 5 * 1024 * 1024;
+  const VOLUME_FILE_B64_MAX_CHARS = Math.ceil(VOLUME_FILE_MAX / 3) * 4;
+  async function readVolumeResponse(response: Response, maxBytes: number): Promise<Uint8Array> {
+    const advertised = response.headers.get('content-length');
+    if (advertised && /^\d+$/.test(advertised) && Number(advertised) > maxBytes) {
+      await response.body?.cancel();
+      throw new Error(`download is ${advertised} bytes; MCP downloads are capped at ${maxBytes} bytes`);
+    }
+    if (!response.body) return new Uint8Array();
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        total += next.value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`download exceeds the MCP ${maxBytes}-byte limit; use volume_file_presign for large files`);
+        }
+        chunks.push(next.value);
+      }
+    } finally { reader.releaseLock(); }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
+  }
+
+  if (canVolumeRegister('write')) server.registerTool('volume_file_upload', {
+    title: 'Upload Shared Volume file',
+    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use volume_file_presign or the SDK/CLI streaming upload for larger files.',
+    inputSchema: {
+      volume_id: volumeIdSchema,
+      path: z.string().min(1).max(1024),
+      content: z.string().max(7_100_000),
+      encoding: z.enum(['utf8', 'base64']).default('utf8'),
+      content_type: z.string().max(255).optional(),
+    },
+    outputSchema: { path: z.string(), size_bytes: z.number().int() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, path, content, encoding, content_type }) => {
+    try {
+      let body: string | Uint8Array = content;
+      if (encoding === 'base64') {
+        if (content.length > VOLUME_FILE_B64_MAX_CHARS || !/^[A-Za-z0-9+/]*={0,2}$/.test(content) || content.length % 4 !== 0) {
+          return errText('content is not valid base64 within the 5 MB MCP upload limit');
+        }
+        body = new Uint8Array(Buffer.from(content, 'base64'));
+      }
+      if (body instanceof Uint8Array && body.byteLength > VOLUME_FILE_MAX) return errText('decoded content exceeds the 5 MB MCP upload limit');
+      if (typeof body === 'string' && new TextEncoder().encode(body).byteLength > VOLUME_FILE_MAX) return errText('UTF-8 content exceeds the 5 MB MCP upload limit');
+      const result = await client.volumes.files.upload(volume_id, path, body, { contentType: content_type });
+      return { content: [text(`uploaded ${result.path} (${result.size_bytes} bytes) `)], structuredContent: result };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_file_download', {
+    title: 'Download Shared Volume file',
+    description: 'Download a small Shared Volume file directly into the MCP result. Responses are capped at 5 MB; use volume_file_presign for large files.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), encoding: z.enum(['utf8', 'base64']).default('utf8') },
+    outputSchema: { path: z.string(), content: z.string(), encoding: z.string(), size_bytes: z.number().int() },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ volume_id, path, encoding }) => {
+    try {
+      const response = await client.volumes.files.download(volume_id, path);
+      const bytes = await readVolumeResponse(response, VOLUME_FILE_MAX);
+      const content = encoding === 'base64'
+        ? Buffer.from(bytes).toString('base64')
+        : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      return { content: [text(`downloaded ${path} (${bytes.byteLength} bytes)`), text(content)], structuredContent: { path, content, encoding, size_bytes: bytes.byteLength } };
+    } catch (e) { return errResult(e); }
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_delete', {

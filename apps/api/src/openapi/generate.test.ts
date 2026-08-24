@@ -7,6 +7,7 @@
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { generateOpenApi, routeCoverage, liveOps } from './generate';
+import { RESPONSES } from './registry';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -157,4 +158,27 @@ test('Shared Volume operations and schema disappear when the global beta gate is
   expect(attach.properties.mode).toBeUndefined();
   expect(s.components.schemas.VolumeAttachmentRequest.properties.mode.enum).toEqual(['rw']);
   expect(s.components.schemas.VolumeAttachmentRequest.properties.subpath.enum).toEqual(['']);
+});
+
+test('Local Volume snapshot operations advertise their asynchronous response', () => {
+  for (const operation of [
+    'POST /v1/volumes/{id}/snapshots',
+    'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore',
+    'DELETE /v1/volumes/{id}/snapshots/{snapshotId}',
+  ]) {
+    expect(RESPONSES[operation]?.['202']).toBeDefined();
+  }
+});
+
+test('Shared Volume direct files declare streamed binary media, not JSON', () => {
+  const volumes = new Hono()
+    .put('/:id/files', (c) => c.text('uploaded'))
+    .get('/:id/files/download', (c) => c.text('bytes'));
+  const spec = generateOpenApi(new Hono().route('/v1/volumes', volumes)) as any;
+  const upload = spec.paths['/v1/volumes/{id}/files'].put;
+  expect(upload.requestBody.content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
+  expect(upload.requestBody.content['application/json']).toBeUndefined();
+  const download = spec.paths['/v1/volumes/{id}/files/download'].get;
+  expect(download.responses['200'].content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
+  expect(download.responses['200'].content['application/json']).toBeUndefined();
 });
