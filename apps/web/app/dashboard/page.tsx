@@ -2186,6 +2186,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       onClose: () => setDetailFor(null),
       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
       onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del, act,
+      volumesEnabled: !!me?.features?.volumesEnabled,
+      onVolumesChanged: refresh,
     }),
   );
 }
@@ -2327,7 +2329,93 @@ function ResizeRow({ api, s, running }) {
   );
 }
 
-function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
+function SandboxVolumesPanel({ api, sandbox, running, onChanged }) {
+  const [attachments, setAttachments] = useState(null);
+  const [volumeNames, setVolumeNames] = useState({});
+  const [err, setErr] = useState('');
+  const [busyId, setBusyId] = useState(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [detail, volumes] = await Promise.all([
+        api.get(`/v1/sandboxes/${sandbox.id}`, { quiet: true }),
+        api.get('/v1/volumes', { quiet: true }).catch(() => []),
+      ]);
+      setAttachments(Array.isArray(detail?.volume_attachments) ? detail.volume_attachments : []);
+      setVolumeNames(Object.fromEntries((volumes || []).map(volume => [volume.id, volume.name || volume.id])));
+      setErr('');
+    } catch (e) {
+      setAttachments([]);
+      setErr(String(e?.message || e));
+    }
+  }, [api, sandbox.id]);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const detach = async (attachment) => {
+    const volumeId = attachment.volume_id;
+    const name = volumeNames[volumeId] || volumeId;
+    if (!await confirm({
+      title: `Detach ${name}?`,
+      subtitle: attachment.mount_path,
+      body: 'Pending writes are flushed before the mount is removed. The volume and all of its data are preserved and can be attached again later.',
+      confirmLabel: 'Detach',
+    })) return;
+    setBusyId(volumeId + ':' + attachment.mount_path);
+    try {
+      await api.post(`/v1/volumes/${volumeId}/detach`, attachment.type === 'shared'
+        ? { sandbox_id: sandbox.id, mount_path: attachment.mount_path }
+        : {});
+      toast.success(`detached ${name}`);
+      await refresh();
+      await onChanged?.();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return h('div', { className: 'flex-1 min-h-0 overflow-y-auto p-5' },
+    h('div', { className: 'flex items-start justify-between gap-4 mb-4' },
+      h('div', null,
+        h('div', { className: 'text-zinc-200 text-[13px]' }, 'Mounted volumes'),
+        h('div', { className: 'text-zinc-600 text-[11px] mt-0.5' }, 'Detach a mount without deleting its volume or data.'),
+      ),
+      h('button', { className: 'btn-ghost text-[11px]', onClick: refresh }, 'Refresh'),
+    ),
+    !running && h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 text-amber-300 text-[12px] px-3 py-2 mb-4' },
+      'Start the sandbox before detaching a volume.'),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
+    attachments == null
+      ? h('div', { className: 'space-y-2' }, h(SkelCard), h(SkelCard))
+      : attachments.length === 0
+        ? h(EmptyState, { art: EaArt.cube(), title: 'No volumes attached.', hint: 'Attach one from the Volumes page or when creating a sandbox.' })
+        : h('div', { className: 'space-y-2' }, attachments.map(attachment => {
+            const volumeId = attachment.volume_id;
+            const name = volumeNames[volumeId] || volumeId;
+            const key = volumeId + ':' + attachment.mount_path;
+            const shared = attachment.type === 'shared';
+            return h('div', { key, className: 'frame px-3 py-3 flex items-center justify-between gap-4' },
+              h('div', { className: 'min-w-0' },
+                h('div', { className: 'flex items-center gap-2 min-w-0' },
+                  h('span', { className: 'text-zinc-200 text-[13px] truncate', title: name }, name),
+                  h('span', { className: 'badge shrink-0 ' + (shared ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-400') }, shared ? 'Shared' : 'Local'),
+                  h('span', { className: 'badge shrink-0 ' + ((attachment.mode || 'rw') === 'ro' ? 'border-amber-800 text-amber-300' : 'border-emerald-800 text-emerald-300') }, (attachment.mode || 'rw').toUpperCase()),
+                ),
+                h('div', { className: 'font-mono text-zinc-500 text-[11px] mt-1 truncate', title: attachment.mount_path }, attachment.mount_path),
+                attachment.subpath && h('div', { className: 'text-zinc-600 text-[10px] mt-0.5 truncate', title: attachment.subpath }, 'subpath · ' + attachment.subpath),
+              ),
+              h('button', {
+                className: 'btn-secondary text-[12px] shrink-0',
+                disabled: !running || busyId != null,
+                onClick: () => detach(attachment),
+                title: running ? `Detach ${name} from this sandbox` : 'Start the sandbox before detaching',
+              }, busyId === key ? 'detaching…' : 'Detach'),
+            );
+          })),
+  );
+}
+
+function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act, volumesEnabled, onVolumesChanged }) {
   // Right-pane view. On mobile the panel is ONE column and the details column
   // joins the same tab set as 'overview' — so `null` means "whatever this
   // viewport's default is", resolved below without a layout-flashing effect.
@@ -2443,6 +2531,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   const TABS = [
     mobile ? { id: 'overview', label: 'Overview' } : null,
     { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
+    volumesEnabled ? { id: 'volumes', label: 'Volumes' } : null,
     { id: 'ports', label: 'Network' }, { id: 'snapshots', label: 'Snapshots' },
     { id: 'settings', label: 'Settings' },
   ].filter(Boolean);
@@ -2485,6 +2574,8 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       ? details
       : tab === 'settings'
         ? settingsPanel
+        : tab === 'volumes'
+          ? h(SandboxVolumesPanel, { api, sandbox: s, running, onChanged: onVolumesChanged })
         : !running
           ? notRunning
           : tab === 'files'
