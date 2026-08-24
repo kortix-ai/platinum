@@ -26,6 +26,7 @@ describe('Shared Volume S3 namespace', () => {
       PT_S3_ENDPOINT: 'cas.example',
       PT_VOLUME_S3_BUCKET: 'volume-bucket',
       PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_REGION: 'us-east-1',
       PT_VOLUME_S3_ACCESS_KEY: 'a',
       PT_VOLUME_S3_SECRET_KEY: 'b',
       PT_VOLUME_S3_PREFIX: '/isolated/prefix/',
@@ -37,6 +38,7 @@ describe('Shared Volume S3 namespace', () => {
     const base = {
       PT_VOLUME_S3_BUCKET: 'one-bucket',
       PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_REGION: 'us-east-1',
       PT_VOLUME_S3_ACCESS_KEY: 'a',
       PT_VOLUME_S3_SECRET_KEY: 'b',
       PT_S3_BUCKET: 'one-bucket',
@@ -47,6 +49,16 @@ describe('Shared Volume S3 namespace', () => {
     expect(sharedVolumeS3Cfg({ ...base, PT_S3_PREFIX: '', PT_VOLUME_S3_PREFIX: 'shared-volumes' })).toBeNull();
     expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'shared-volumes' }))
       .toMatchObject({ prefix: 'shared-volumes' });
+  });
+
+  test('requires an explicit signing region so direct APIs match the host mount plane', () => {
+    expect(sharedVolumeS3Cfg({
+      PT_VOLUME_S3_BUCKET: 'volume-bucket',
+      PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_ACCESS_KEY: 'a',
+      PT_VOLUME_S3_SECRET_KEY: 'b',
+      PT_VOLUME_S3_PREFIX: 'isolated',
+    })).toBeNull();
   });
 });
 

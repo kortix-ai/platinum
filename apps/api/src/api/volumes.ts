@@ -9,7 +9,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes } from '../db/schema';
 import { audit as writeAudit } from '../audit';
-import { eq, and, sql as sqlExpr, desc, isNull, getTableColumns } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
@@ -266,7 +266,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
       )`,
     }).from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
-    return c.json(rows);
+    // A Shared Volume private-beta grant is per owning organization. This is
+    // intentionally applied after the org-scoped lookup rather than relying on
+    // a request-role bypass: an administrator listing multiple organizations
+    // must not discover or operate a beta-off org's Shared Volume surface.
+    return c.json(rows.filter((row) => row.type !== 'shared' || sharedVolumesEnabled(row.orgId, auth.role === 'admin')));
   })
 
   // Shared Volumes have many concurrent attachment records. Expose the active
@@ -295,7 +299,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
-    if (!v) return c.json({ error: 'not found' }, 404);
+    if (!v || v.deletedAt || (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin'))) {
+      return c.json({ error: 'not found' }, 404);
+    }
     return c.json(v);
   })
 

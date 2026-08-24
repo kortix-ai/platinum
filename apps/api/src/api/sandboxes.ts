@@ -1249,6 +1249,12 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
     );
   }
   if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
+  // This is not an admin-bypassable request feature. The dispatcher is the
+  // durable attachment executor, so admitting a row for a beta-off org would
+  // strand it pending forever. Keep the check before placement/capacity work.
+  if (!sharedVolumesEnabled(orgId, false)) {
+    throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
+  }
   const rows = await db.select().from(volumes).where(and(
     inArray(volumes.id, [...new Set(shared.map((entry) => entry.volumeId))]),
     eq(volumes.orgId, orgId),
@@ -1276,6 +1282,11 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
     );
   }
   if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
+  // Recheck under the volume-row lock. A flag change between preflight and the
+  // child transaction must roll the child/capacity admission back atomically.
+  if (!sharedVolumesEnabled(orgId, false)) {
+    throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
+  }
   const ids = [...new Set(shared.map((entry) => entry.volumeId))];
   const rows = await tx.select({ id: volumes.id }).from(volumes).where(and(
     inArray(volumes.id, ids),

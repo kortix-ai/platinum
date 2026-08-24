@@ -102,6 +102,183 @@ func TestSharedVolumeDrainDoesNotTerminateBeforeFlush(t *testing.T) {
 	}
 }
 
+func newSharedVolumeOwnedFuseTestMount(t *testing.T, attachmentID string) (*sharedVolumeMount, *exec.Cmd) {
+	t.Helper()
+	oldDataRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = oldDataRoot })
+	base := sharedVolumeAttachmentDir(attachmentID)
+	if err := os.MkdirAll(filepath.Join(base, "mount"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(base, "release")
+	if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(base, "ready")
+	cmd := startSharedVolumeFuseTestChild(t, "wait", ready, filepath.Join(base, "signalled"), release)
+	waitForSharedVolumeFuseTestFile(t, ready)
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+	return &sharedVolumeMount{
+		AttachmentID: attachmentID,
+		VolumeID:     "vol_identity_test",
+		OrgID:        "org_identity_test",
+		SandboxID:    "sbx_identity_test",
+		MountPath:    "/mnt/project",
+		Mode:         "rw",
+		HostMount:    filepath.Join(base, "mount"),
+		ConfigPath:   filepath.Join(base, "rclone.conf"),
+		cleanupPhase: "recovery-rclone-starting",
+	}, cmd
+}
+
+func TestSharedVolumeUnpublishableFuseIdentityReapsOwnedChild(t *testing.T) {
+	m, cmd := newSharedVolumeOwnedFuseTestMount(t, "att_missing_identity")
+	done := make(chan struct{})
+	process := sharedVolumeFuseProcess{generation: 1, cmd: cmd, done: done, rcAddr: "127.0.0.1:1"}
+	m.fuseGeneration = process.generation
+	m.FuseCmd, m.fuseDone, m.RCAddr = cmd, done, process.rcAddr
+	startSharedVolumeFuseWaiter(m, process)
+
+	err := validateOwnedSharedVolumeFuseForPublication(m)
+	if err == nil || !strings.Contains(err.Error(), "process identity is unavailable") {
+		t.Fatalf("identity validation error=%v, want unavailable identity", err)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("owned rclone child was not reaped after identity validation failed")
+	}
+	meta, err := readSharedVolumeMeta(sharedVolumeMetaPath(m.AttachmentID))
+	if err != nil {
+		t.Fatalf("read reaped identity metadata: %v", err)
+	}
+	if meta.FusePID != 0 || meta.FuseStart != 0 || meta.RCAddr != "" {
+		t.Fatalf("reaped identity persisted as pid=%d start=%d rc=%q", meta.FusePID, meta.FuseStart, meta.RCAddr)
+	}
+}
+
+func TestSharedVolumeUnverifiedRCIdentityReapsOwnedChild(t *testing.T) {
+	m, cmd := newSharedVolumeOwnedFuseTestMount(t, "att_bad_rc_identity")
+	process := adoptSharedVolumeFuseProcess(m, cmd, "127.0.0.1:1")
+	if process.pid <= 0 || process.start == 0 {
+		t.Fatal("test child did not expose a stable process identity")
+	}
+	oldVerify := verifySharedVolumeRCForPublication
+	verifySharedVolumeRCForPublication = func(context.Context, *sharedVolumeMount, sharedVolumeFuseProcess) error {
+		return errors.New("wrong RC owner")
+	}
+	t.Cleanup(func() { verifySharedVolumeRCForPublication = oldVerify })
+
+	err := validateOwnedSharedVolumeFuseForPublication(m)
+	if err == nil || !strings.Contains(err.Error(), "wrong RC owner") {
+		t.Fatalf("RC validation error=%v, want injected identity failure", err)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("owned rclone child was not reaped after RC identity validation failed")
+	}
+}
+
+func TestSharedVolumeUnpublishableVirtiofsIdentityReapsOwnedChild(t *testing.T) {
+	base := t.TempDir()
+	release := filepath.Join(base, "release")
+	if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(base, "ready")
+	cmd := startSharedVolumeFuseTestChild(t, "wait", ready, filepath.Join(base, "signalled"), release)
+	waitForSharedVolumeFuseTestFile(t, ready)
+	oldIdentity := sharedVolumeVirtiofsIdentityForPublication
+	sharedVolumeVirtiofsIdentityForPublication = func(*exec.Cmd) (int, uint64) { return 0, 0 }
+	t.Cleanup(func() {
+		sharedVolumeVirtiofsIdentityForPublication = oldIdentity
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+
+	if _, _, err := verifiedSharedVolumeVirtiofsIdentity(cmd); err == nil || !strings.Contains(err.Error(), "child was reaped") {
+		t.Fatalf("virtiofs identity validation error=%v, want reaped failure", err)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("unpublishable virtiofsd child was not reaped")
+	}
+}
+
+func TestSharedVolumeAllVirtiofsPublicationPathsValidateIdentity(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	for name := range map[string]bool{
+		"func superviseSharedVolumeVirtiofsd(":                true,
+		"func attachSharedVolumeLocked(":                      true,
+		"func restartSharedVolumeVirtiofsdForRollbackLocked(": true,
+	} {
+		if fn := funcBody(t, src, name); !strings.Contains(fn, "verifiedSharedVolumeVirtiofsIdentity(") {
+			t.Fatalf("%s can publish a virtiofsd child without validating its process identity", name)
+		}
+	}
+}
+
+func TestSharedVolumeDetachWaitsForAttachmentLifecycleLockBeforeRegistryLookup(t *testing.T) {
+	attachmentID := "att_detach_lifecycle_gate"
+	lock := sharedVolumeAttachmentLock(attachmentID)
+	lock.Lock()
+	result := make(chan error, 1)
+	go func() {
+		result <- detachSharedVolume(attachmentID, "sbx_detach_lifecycle_gate", "/mnt/project")
+	}()
+	select {
+	case err := <-result:
+		lock.Unlock()
+		t.Fatalf("detach inspected the registry before taking the lifecycle lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		// Expected: the nil-VM lookup is intentionally behind the attachment lock.
+	}
+	lock.Unlock()
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "not running") {
+			t.Fatalf("detach after lifecycle lock release error=%v, want not-running lookup", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("detach did not resume after lifecycle lock release")
+	}
+}
+
+func TestSharedVolumeRemediationRefusesCleanupTombstoneGeneration(t *testing.T) {
+	const sandboxID = "sbx_remediation_generation"
+	m := &sharedVolumeMount{AttachmentID: "att_remediation_generation", SandboxID: sandboxID, Epoch: 41}
+	vmsMu.Lock()
+	saved := vms
+	vms = map[string]*vmEntry{sandboxID: {epoch: m.Epoch, sharedVolumes: map[string]*sharedVolumeMount{m.AttachmentID: m}}}
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		vms = saved
+		vmsMu.Unlock()
+	})
+	if !sharedVolumeCurrentAndAttachedLocked(m) {
+		t.Fatal("live attachment generation was not recognized")
+	}
+	m.cleanupMu.Lock()
+	m.cleanupRequired = true // explicit detach persists this before touching guest state.
+	m.cleanupMu.Unlock()
+	if sharedVolumeCurrentAndAttachedLocked(m) {
+		t.Fatal("supervisor remediation would recreate an explicitly-detaching generation")
+	}
+}
+
+func TestSharedVolumeExplicitDetachFaultRollsBackBeforeReportingFailure(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeLocked(")
+	failure := strings.Index(fn, "if err := detachSharedVolumeMountLocked(m, true); err != nil {")
+	rollback := strings.Index(fn, "restoreSharedVolumeAfterFailedPauseLocked(m)")
+	report := strings.Index(fn, "reportSharedVolumeCleanupError(m, \"explicit detach\", err)")
+	if failure < 0 || rollback < failure || report < rollback {
+		t.Fatal("explicit detach can report a failed VFS drain after removing the guest without first attempting the serialized guest rollback")
+	}
+}
+
 func TestSharedVolumeDrainLifecycleNeverSignalsWaitedChild(t *testing.T) {
 	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeMountLocked(")
 	for _, want := range []string{"if m.drained", "m.draining = true", "m.drained = true"} {
@@ -295,12 +472,10 @@ func TestSharedVolumeOldFuseWaiterCannotClearReplacement(t *testing.T) {
 }
 
 func TestSharedVolumeRejectsUnverifiableChildrenBeforePublication(t *testing.T) {
-	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolume(")
+	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolumeLocked(")
 	for _, want := range []string{
-		"process.pid <= 0 || process.start == 0",
-		"rclone process identity is unavailable; refusing publication",
-		"virtiofs.pid <= 0 || virtiofs.start == 0",
-		"virtiofsd process identity is unavailable; refusing publication",
+		"validateOwnedSharedVolumeFuseForPublication(m)",
+		"verifiedSharedVolumeVirtiofsIdentity(virtiofsCmd)",
 		"rollbackSharedVolumeAttach",
 	} {
 		if !strings.Contains(attach, want) {
@@ -308,15 +483,15 @@ func TestSharedVolumeRejectsUnverifiableChildrenBeforePublication(t *testing.T) 
 		}
 	}
 	publication := strings.Index(attach, "live.sharedVolumes[attachmentID] = m")
-	virtioIdentity := strings.Index(attach, "virtiofsd process identity is unavailable; refusing publication")
-	rcloneIdentity := strings.Index(attach, "rclone process identity is unavailable; refusing publication")
+	virtioIdentity := strings.Index(attach, "verifiedSharedVolumeVirtiofsIdentity(virtiofsCmd)")
+	rcloneIdentity := strings.Index(attach, "validateOwnedSharedVolumeFuseForPublication(m)")
 	if publication < 0 || virtioIdentity < 0 || rcloneIdentity < 0 || virtioIdentity > publication || rcloneIdentity > publication {
 		t.Fatal("an unverifiable rclone or virtiofsd child can reach shared-volume publication")
 	}
 }
 
 func TestSharedVolumePersistsPartialAttachCleanupDebtBeforeChildren(t *testing.T) {
-	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolume(")
+	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolumeLocked(")
 	meta := strings.Index(attach, "persist shared-volume assembling metadata")
 	owner := strings.Index(attach, "publishSharedVolume(m)")
 	rclone := strings.Index(attach, "startSharedVolumeFuse(")
@@ -407,7 +582,7 @@ func TestSharedVolumeUnmountedCacheImageIsRecoveryDebt(t *testing.T) {
 		t.Fatalf("unmounted cache image was incorrectly treated as clean: retained=%v err=%v", retained, err)
 	}
 	recover := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverMissingSharedVolumeFuseForDrain(")
-	for _, want := range []string{"sharedVolumeCacheRetained(m)", "startSharedVolumeFuse(m,", "verifySharedVolumeRCIdentity", "recovery-rclone-ready"} {
+	for _, want := range []string{"sharedVolumeCacheRetained(m)", "startSharedVolumeFuse(m,", "validateOwnedSharedVolumeFuseForPublication", "recovery-rclone-ready"} {
 		if !strings.Contains(recover, want) {
 			t.Fatalf("retained cache recovery lost %q", want)
 		}
@@ -441,6 +616,57 @@ func TestSharedVolumeCacheAdmissionReservesHardQuotaAndFreeFloor(t *testing.T) {
 	releaseSharedVolumeCacheBudget("att_quota_one")
 	if err := reserveSharedVolumeCacheBudget("att_quota_two"); err != nil {
 		t.Fatalf("released quota was not reusable: %v", err)
+	}
+}
+
+func TestSharedVolumeCacheReservationRestartSkipsCleanStoppedMetadata(t *testing.T) {
+	oldDataRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = oldDataRoot })
+
+	sharedVolumeCacheQuotaMu.Lock()
+	oldReservations := sharedVolumeCacheReservations
+	oldInitialized := sharedVolumeCacheReservationsInitialized
+	sharedVolumeCacheReservations = map[string]bool{}
+	sharedVolumeCacheReservationsInitialized = false
+	sharedVolumeCacheQuotaMu.Unlock()
+	t.Cleanup(func() {
+		sharedVolumeCacheQuotaMu.Lock()
+		sharedVolumeCacheReservations = oldReservations
+		sharedVolumeCacheReservationsInitialized = oldInitialized
+		sharedVolumeCacheQuotaMu.Unlock()
+	})
+
+	cleanID := "att_clean_stopped"
+	cleanDir := sharedVolumeAttachmentDir(cleanID)
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A stopped attachment intentionally retains this metadata for the next VM
+	// start, but successful quiesce removed its loopback cache allocation.
+	if err := os.WriteFile(filepath.Join(cleanDir, "attachment.json"), []byte(`{"attachment_id":"att_clean_stopped"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	allocatedID := "att_cache_allocated"
+	allocatedMount := filepath.Join(sharedVolumeAttachmentDir(allocatedID), "mount")
+	if err := os.MkdirAll(filepath.Dir(allocatedMount), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedVolumeCacheImage(allocatedMount), []byte("quota-image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sharedVolumeCacheQuotaMu.Lock()
+	initializeSharedVolumeCacheReservationsLocked()
+	_, cleanReserved := sharedVolumeCacheReservations[cleanID]
+	_, allocatedReserved := sharedVolumeCacheReservations[allocatedID]
+	sharedVolumeCacheQuotaMu.Unlock()
+	if cleanReserved {
+		t.Fatal("clean stopped attachment metadata consumed a new 10GiB cache reservation after restart")
+	}
+	if !allocatedReserved {
+		t.Fatal("existing cache image was not reserved after restart")
 	}
 }
 
@@ -701,7 +927,7 @@ func TestSharedVolumePausePartialQuiesceRestoresOrPersistsDegradedState(t *testi
 	if strings.Contains(errBranch, "unregisterSharedVolume") || !strings.Contains(errBranch, "Keep a partially-detached mount registered") {
 		t.Fatal("partial pause detach unregisters its only live rollback backend")
 	}
-	restore := funcBody(t, src, "func restoreSharedVolumeAfterFailedPause(")
+	restore := funcBody(t, src, "func restoreSharedVolumeAfterFailedPauseLocked(")
 	for _, want := range []string{"verifySharedVolumeRCIdentity", "add-fs", "mount -t virtiofs", "pause-rollback-failed", "remains guest-detached and degraded"} {
 		if !strings.Contains(restore, want) {
 			t.Fatalf("pause rollback lacks restore/degraded-state guarantee %q", want)
@@ -852,9 +1078,9 @@ func TestSharedVolumeTeardownWriterOnlyCoversRegistryRemoval(t *testing.T) {
 }
 
 func TestSharedVolumeExplicitDetachPersistsCleanupDebtBeforeDrain(t *testing.T) {
-	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolume(")
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeLocked(")
 	intent := strings.Index(fn, "markSharedVolumeCleanupRequired(m)")
-	drain := strings.Index(fn, "detachSharedVolumeMount(m, true)")
+	drain := strings.Index(fn, "detachSharedVolumeMountLocked(m, true)")
 	if intent < 0 || drain < 0 || intent > drain {
 		t.Fatal("explicit detach must persist cleanup debt before unmount/drain")
 	}

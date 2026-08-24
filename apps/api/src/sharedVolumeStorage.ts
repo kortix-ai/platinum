@@ -33,9 +33,12 @@ export class SharedVolumeNotFoundError extends Error {
 export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = process.env): SharedVolumeS3Cfg | null {
   const bucket = env.PT_VOLUME_S3_BUCKET?.trim();
   const endpointRaw = env.PT_VOLUME_S3_ENDPOINT?.trim();
+  const region = env.PT_VOLUME_S3_REGION?.trim();
   const access = env.PT_VOLUME_S3_ACCESS_KEY;
   const accessSecret = env.PT_VOLUME_S3_SECRET_KEY; // gitleaks:allow -- env lookup, never a credential value
-  if (!bucket || !endpointRaw || !access || !accessSecret) return null;
+  // The host agent has always required this. Defaulting the CP to us-east-1
+  // could make direct APIs sign a different scope from the mounted volume.
+  if (!bucket || !endpointRaw || !region || !access || !accessSecret) return null;
 
   const endpoint = endpointRaw.includes('://') ? endpointRaw : `https://${endpointRaw}`;
   try {
@@ -64,7 +67,7 @@ export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = proc
   if (casBucket === bucket && (
     !casPrefix || prefix === casPrefix || prefix.startsWith(`${casPrefix}/`) || casPrefix.startsWith(`${prefix}/`)
   )) return null;
-  return { bucket, endpoint: endpoint.replace(/\/+$/, ''), region: env.PT_VOLUME_S3_REGION?.trim() || 'us-east-1', access, secret: accessSecret, prefix };
+  return { bucket, endpoint: endpoint.replace(/\/+$/, ''), region, access, secret: accessSecret, prefix };
 }
 
 /**
