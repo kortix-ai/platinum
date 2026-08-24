@@ -2313,6 +2313,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // retaining that marker would cause a later stop/start to migrate for a
         // conflict that no longer exists. host_events remains the audit history.
         if (u.state === 'running') upd.errorMessage = null;
+        if (u.state === 'running' && origCmd?.op === 'sandbox.create') {
+          // Local disks in sandbox.create are mounted before the host reports
+          // running. Publish their attachment row and the legacy single-attach
+          // projection together with that causal completion, never at request
+          // admission time.
+          await tx.execute(sql`
+            UPDATE ${volumeAttachments} a
+               SET state = 'attached',
+                   attached_at = COALESCE(a.attached_at, NOW()),
+                   updated_at = NOW(),
+                   error = NULL
+              FROM ${volumes} v
+             WHERE a.volume_id = v.id
+               AND a.sandbox_id = ${u.sandboxId}
+               AND a.state = 'pending'
+               AND a.detached_at IS NULL
+               AND v.type = 'local'
+          `);
+          await tx.update(volumes).set({ state: 'attached', attachedAt: new Date() }).where(and(
+            eq(volumes.attachedTo, u.sandboxId),
+            eq(volumes.type, 'local'),
+          ));
+        }
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && u.snapCaptureToken) {
           // The async S3 publisher presents this exact command id. It is the
           // stop epoch: a late upload from an earlier stop cannot replace the
@@ -2447,23 +2470,35 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             }
           }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
-          // On delete OR failed-start: detach any attached volumes.
-          if (u.state === 'deleted' || u.state === 'failed-start') {
+          // A deleted VM has no future replay target. An INITIAL create that
+          // never ran must also release the volume leases admitted with that
+          // create. A failed start/resume is different: failed-start remains a
+          // recoverable lifecycle state in this API, so its desired Local and
+          // Shared attachments must survive for the retry.
+          const failedInitialCreate = u.state === 'failed-start' && origCmd?.op === 'sandbox.create';
+          if (u.state === 'deleted' || failedInitialCreate) {
             await tx.update(volumes).set({ attachedTo: null, state: 'available' })
               .where(eq(volumes.attachedTo, u.sandboxId));
-            // Create-time Shared attachments were admitted with the sandbox but
-            // cannot be mounted until the guest reaches running. A failed boot
-            // must release their active uniqueness leases too; otherwise a
-            // retry at the same mount path is permanently blocked by a pending
-            // row for a VM that never existed.
+            // Every live attachment lease must become terminal with the VM.
+            // Restricting this to pending rows left create-time Local rows as
+            // active ghosts after failed boot/deletion, permanently blocking
+            // reuse of their mount path.
+            await tx.execute(sql`
+              UPDATE ${volumeAttachments}
+                 SET state = ${u.state === 'deleted' ? 'detached' : 'failed'},
+                     error = ${u.state === 'deleted' ? null : 'initial sandbox creation failed before volume attachment completed'},
+                     detached_at = NOW(),
+                     updated_at = NOW()
+               WHERE sandbox_id = ${u.sandboxId}
+                 AND detached_at IS NULL
+                 AND (${u.state === 'deleted'} OR state = 'pending')
+            `);
+          } else if (u.state === 'failed-start') {
             await tx.update(volumeAttachments).set({
-              state: 'failed',
-              error: 'sandbox failed before shared volume attachment completed',
-              detachedAt: new Date(),
+              error: 'sandbox start failed; attachment retained for replay',
               updatedAt: new Date(),
             }).where(and(
               eq(volumeAttachments.sandboxId, u.sandboxId),
-              eq(volumeAttachments.state, 'pending'),
               isNull(volumeAttachments.detachedAt),
             ));
           }

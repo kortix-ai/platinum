@@ -44,7 +44,7 @@ test('admin access retains the volume owner namespace on both CP-to-host and dir
 
 test('shared delete tombstones only after checking attachment rows, never queues a null host', () => {
   const start = volumesRoute.indexOf("if (v.type === 'shared')", volumesRoute.indexOf(".delete('/:id'"));
-  const sharedDelete = volumesRoute.slice(start, volumesRoute.indexOf('if (v.attachedTo)', start));
+  const sharedDelete = volumesRoute.slice(start, volumesRoute.indexOf('const localDelete', start));
   expect(sharedDelete).toContain('volumeAttachments');
   expect(sharedDelete).toContain('deletion_started_at = NOW()');
   expect(sharedDelete).toContain("state: 'deleting'");

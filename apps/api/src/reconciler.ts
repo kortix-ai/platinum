@@ -626,7 +626,66 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
     RETURNING a.id
   `);
   const total = (attached as any[]).length + (failedAttach as any[]).length + (detached as any[]).length + (failedDetach as any[]).length;
-  if (total) console.log(`[reconciler] reconciled ${total} shared volume attachment(s)`);
+  // Local hot-attach/detach uses the same persisted attachment id. The HTTP
+  // request may return 202 before the host completes, so the reconciler must
+  // converge both the history row and the legacy Local Volume projection or a
+  // late success can leave a mounted disk looking available (and deletable).
+  const localTerminal = await db.execute(sql`
+    SELECT a.id AS attachment_id,
+           a.volume_id,
+           a.sandbox_id,
+           a.state AS attachment_state,
+           c.op,
+           c.status,
+           c.error_message,
+           c.result
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v ON v.id = a.volume_id AND v.type = 'local'
+      JOIN ${hostCommands} c ON c.payload->>'attachmentId' = a.id
+     WHERE a.detached_at IS NULL
+       AND a.state IN ('pending', 'detaching')
+       AND c.op IN ('volume.attach', 'volume.detach')
+       AND c.status IN ('done', 'failed')
+     ORDER BY c.finished_at ASC
+     LIMIT 200
+  `) as Array<{
+    attachment_id: string;
+    volume_id: string;
+    sandbox_id: string;
+    attachment_state: string;
+    op: string;
+    status: string;
+    error_message: string | null;
+    result: Record<string, unknown> | null;
+  }>;
+  for (const row of localTerminal) {
+    await db.transaction(async (tx) => {
+      if (row.op === 'volume.attach' && row.attachment_state === 'pending') {
+        if (row.status === 'done') {
+          await tx.update(volumes).set({
+            state: 'attached',
+            attachedTo: row.sandbox_id,
+            attachedDevicePath: typeof row.result?.device_path === 'string' ? row.result.device_path : null,
+            attachedAt: new Date(),
+          }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'attaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.state, 'pending')));
+        } else {
+          await tx.update(volumes).set({ state: 'available', attachedTo: null, attachedDevicePath: null, attachedAt: null }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'attaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'failed', error: row.error_message ?? 'local attach failed', detachedAt: new Date(), updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.state, 'pending')));
+        }
+      } else if (row.op === 'volume.detach' && row.attachment_state === 'detaching') {
+        if (row.status === 'done') {
+          await tx.update(volumes).set({ state: 'available', attachedTo: null, attachedDevicePath: null, attachedAt: null }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'detaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.state, 'detaching')));
+        } else {
+          await tx.update(volumes).set({ state: 'attached' }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'detaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'attached', error: row.error_message ?? 'local detach failed', updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.state, 'detaching')));
+        }
+      }
+    });
+  }
+  const reconciledTotal = total + localTerminal.length;
+  if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
 }
 
 export function startReconciler(): void {

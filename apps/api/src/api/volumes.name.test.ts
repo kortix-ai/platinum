@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { validateVolumeName } from './volumes';
+import { validateGuestMountPath, validateVolumeName } from './volumes';
 
 test('volume names accept normalized Unicode and trim outer whitespace', () => {
   expect(validateVolumeName('  project-data  ')).toBe('project-data');
@@ -14,4 +14,25 @@ test('volume names reject empty, oversized, malformed, non-normalized, and contr
     'bad\u0000name',
     'bad\ud800name',
   ]) expect(() => validateVolumeName(value)).toThrow();
+});
+
+test('guest mount paths reject traversal, aliases, malformed Unicode and protected targets', () => {
+  expect(() => validateGuestMountPath('/mnt/project')).not.toThrow();
+  expect(() => validateGuestMountPath('/data/モデル')).not.toThrow();
+  for (const value of [
+    '/mnt/../etc',
+    '/mnt/./project',
+    '/mnt/project/',
+    '/mnt//project',
+    '/etc',
+    '/usr/local/share',
+    '/mnt/%2e%2e/etc',
+    '/mnt\\project',
+    '/mnt/line\nbreak',
+    '/mnt/has space',
+    '/mnt/has\uFFFDreplacement',
+    `/${String.fromCharCode(0xd800)}`,
+    'mnt/project',
+    '/',
+  ]) expect(() => validateGuestMountPath(value)).toThrow();
 });

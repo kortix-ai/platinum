@@ -2436,7 +2436,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
 
       if (localVolumeIds.length > 0) {
-        await tx.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
+        // Reserve each Local Volume before the host command is visible. The
+        // boot has not succeeded yet, so both the compatibility projection and
+        // attachment history remain explicitly in-flight until the host reports
+        // `running` (or the failure path terminalizes them).
+        await tx.update(volumes).set({ attachedTo: sbxId, state: 'attaching' })
           .where(inArray(volumes.id, localVolumeIds));
         await tx.insert(volumeAttachments).values(vols.map((attachment) => ({
           id: `vatt_${ulid()}`,
@@ -2446,8 +2450,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           mountPath: attachment.mountPath,
           subpath: '',
           mode: 'rw',
-          state: 'attached',
-          attachedAt: new Date(),
+          state: 'pending',
         })));
       }
       if (sharedVolumePlans.length > 0) {

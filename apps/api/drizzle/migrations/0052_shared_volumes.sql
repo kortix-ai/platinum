@@ -61,6 +61,36 @@ CREATE TABLE "volume_attachments" (
   CONSTRAINT "volume_attachments_state_ck" CHECK ("state" IN ('pending', 'attached', 'detaching', 'detached', 'failed'))
 );
 
+-- Preserve the currently attached Local Volume projection as first-class
+-- attachment history.  The row_number fallback makes a previously-invalid
+-- same-sandbox/same-path collision observable without aborting the expand
+-- migration: the oldest attachment remains active; later conflicts are
+-- terminal evidence and the legacy volumes row remains untouched.
+WITH legacy AS (
+  SELECT v.*,
+         row_number() OVER (
+           PARTITION BY v.attached_to, COALESCE(v.mount_path, '/mnt/data')
+           ORDER BY COALESCE(v.attached_at, v.created_at), v.id
+         ) AS mount_rank
+    FROM "volumes" v
+   WHERE v.type = 'local'
+     AND v.attached_to IS NOT NULL
+     AND v.deleted_at IS NULL
+)
+INSERT INTO "volume_attachments" (
+  id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state,
+  error, created_at, attached_at, detached_at, updated_at
+)
+SELECT 'vatt_legacy_' || md5(id || ':' || attached_to || ':' || COALESCE(mount_path, '/mnt/data')),
+       id, attached_to, host_id, COALESCE(mount_path, '/mnt/data'), '', 'rw',
+       CASE WHEN mount_rank = 1 THEN 'attached' ELSE 'failed' END,
+       CASE WHEN mount_rank = 1 THEN NULL ELSE 'legacy mount-path collision detected during migration' END,
+       COALESCE(attached_at, created_at),
+       CASE WHEN mount_rank = 1 THEN COALESCE(attached_at, created_at) ELSE NULL END,
+       CASE WHEN mount_rank = 1 THEN NULL ELSE now() END,
+       now()
+  FROM legacy;
+
 CREATE UNIQUE INDEX "volume_attachments_active_volume_sandbox_mount_uq"
   ON "volume_attachments" ("volume_id", "sandbox_id", "mount_path")
   WHERE "detached_at" IS NULL;

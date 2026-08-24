@@ -36,10 +36,11 @@ test('explicit attachments are admitted transactionally and Shared mounts wait f
 });
 
 test('failed sandbox creation releases pending Shared attachment uniqueness leases', () => {
-  const rollback = hosts.slice(hosts.indexOf("if (u.state === 'deleted' || u.state === 'failed-start')"));
-  expect(rollback).toContain('tx.update(volumeAttachments).set({');
-  expect(rollback).toContain("state: 'failed'");
-  expect(rollback).toContain('detachedAt: new Date()');
+  const rollback = hosts.slice(hosts.indexOf('const failedInitialCreate'));
+  expect(rollback).toContain('UPDATE ${volumeAttachments}');
+  expect(rollback).toContain("initial sandbox creation failed before volume attachment completed");
+  expect(rollback).toContain('detached_at = NOW()');
+  expect(rollback).toContain('sandbox start failed; attachment retained for replay');
 });
 
 test('shared attachment listing is available independently of legacy attached_to', () => {
