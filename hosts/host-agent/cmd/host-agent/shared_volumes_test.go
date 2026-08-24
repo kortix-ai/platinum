@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -811,10 +812,22 @@ func TestSharedVolumeConfigNeverLeaksIntoChildEnvironment(t *testing.T) {
 	t.Setenv("PT_VOLUME_S3_ACCESS_KEY", "only-in-config")
 	t.Setenv("PT_VOLUME_S3_SECRET_KEY", "never-in-child")
 	t.Setenv("PT_VOLUME_S3_ENDPOINT", "http://minio.local")
-	for _, entry := range sharedVolumeProcessEnv() {
-		if strings.HasPrefix(entry, "PT_VOLUME_S3_") {
-			t.Fatalf("FUSE child inherited shared-volume setting %q", entry)
+	t.Setenv("PT_S3_SECRET_KEY", "cas-secret")
+	t.Setenv("ADMIN_TOKEN", "control-plane-secret")
+	t.Setenv("PT_VSOCK_RPC_TOKEN", "guest-rpc-secret")
+	t.Setenv("UNRELATED_PROVIDER_CREDENTIAL", "provider-secret")
+	t.Setenv("PATH", "/usr/bin")
+	got := sharedVolumeProcessEnv()
+	for _, entry := range got {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR":
+		default:
+			t.Fatalf("FUSE child inherited non-allowlisted host setting %q", entry)
 		}
+	}
+	if !slices.Contains(got, "PATH=/usr/bin") {
+		t.Fatalf("FUSE child lost the minimal executable path: %#v", got)
 	}
 }
 

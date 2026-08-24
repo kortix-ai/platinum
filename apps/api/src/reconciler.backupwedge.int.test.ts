@@ -330,7 +330,10 @@ dbTest('MUTANT: a throwing backup enqueue must not abort the rest of the cycle',
   // abort capacity reconciliation, drains and GC every 30 s instead.
   const src = code(readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8'));
   const loop = src.slice(src.indexOf('const backupRows = await claimDueBackups();'));
-  const body = loop.slice(0, 900);
+  // Bound the assertion to this loop semantically. Attachment-manifest capture
+  // adds queries before enqueue and must not make the safety guard depend on a
+  // magic character count.
+  const body = loop.slice(0, loop.indexOf('// 4) Capacity reconciliation'));
   expect(body).toMatch(/try\s*\{[^]*enqueueHostCommand/);
   expect(body).toMatch(/catch/);
 });

@@ -752,17 +752,24 @@ func writeSharedVolumeRcloneConfig(path string, c sharedVolumeConfig) error {
 	return os.WriteFile(path, []byte(body), 0o600)
 }
 
-// sharedVolumeProcessEnv prevents either the S3 client or virtiofsd process
-// from inheriting the host's long-lived shared-volume credentials. rclone gets
-// exactly the root-only config file above; virtiofsd needs neither credentials
-// nor endpoint information at all.
+// sharedVolumeProcessEnv gives storage children a deliberately tiny ambient
+// environment. The host agent commonly carries control-plane, CAS, vsock, and
+// provider credentials in its systemd EnvironmentFiles; filtering only the
+// Shared Volume keys would needlessly hand all of those secrets to rclone and
+// virtiofsd. rclone receives its one required credential through the root-only
+// config file above. The remaining variables cover executable lookup, locale,
+// time zone, temporary files, and custom TLS trust stores only.
 func sharedVolumeProcessEnv() []string {
-	env := make([]string, 0, len(os.Environ()))
+	allowed := map[string]bool{
+		"PATH": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+		"TZ": true, "TMPDIR": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+	}
+	env := make([]string, 0, len(allowed))
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "PT_VOLUME_S3_") {
-			continue
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && allowed[key] {
+			env = append(env, entry)
 		}
-		env = append(env, entry)
 	}
 	return env
 }

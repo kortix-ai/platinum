@@ -63,6 +63,7 @@ process.env.PT_S3_ACCESS_KEY = 'k';
 process.env.PT_S3_SECRET_KEY = 's';
 
 const { sandboxesRoute } = await import('./api/sandboxes');
+const { K, cfgJson, loadConfig, resetConfig, setConfig } = await import('./config');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const P = process.pid;
@@ -71,6 +72,7 @@ const VOLUME_PREFIX = `vol_tombstone_${P}_`;
 const HOST_DEAD = `host_tombstone_${P}_dead`;
 const HOST_LIVE = `host_tombstone_${P}_live`;
 let ORG_A = '', ORG_B = '', TPL = '';
+const originalConfig = new Map<string, { present: boolean; value: unknown }>();
 
 // The caller. Role 'org' — NOT 'admin': orgScope() resolves to `true` for the
 // bare ADMIN_TOKEN super-admin, which would make every cross-tenant assertion
@@ -143,6 +145,19 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET state = 'lost' WHERE id <> ${HOST_LIVE} AND state NOT IN ('lost','gone')`;
   ORG_A = await makeOrg(pg, { id: `org_tombstone_${P}_a` });
   ORG_B = await makeOrg(pg, { id: `org_tombstone_${P}_b` });
+  // This file exercises a real Shared Volume restore path. The private-beta
+  // dispatcher intentionally refuses orgs without an explicit grant, so make
+  // the test org eligible and restore the shared local DB config in afterAll.
+  await loadConfig();
+  for (const key of [K.VOLUMES_ENABLED, K.SHARED_VOLUMES_ENABLED, K.ORG_OVERRIDES]) {
+    const rows = await pg`SELECT value FROM app_config WHERE key = ${key}` as any[];
+    originalConfig.set(key, rows.length ? { present: true, value: rows[0].value } : { present: false, value: null });
+  }
+  await setConfig(K.VOLUMES_ENABLED, true, 'restoreTombstoned.int.test');
+  await setConfig(K.SHARED_VOLUMES_ENABLED, true, 'restoreTombstoned.int.test');
+  const overrides = { ...(cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {}) };
+  overrides[ORG_A] = { ...(overrides[ORG_A] || {}), volumes: true, sharedVolumes: true };
+  await setConfig(K.ORG_OVERRIDES, overrides, 'restoreTombstoned.int.test');
   await makeCreditAccount(pg, ORG_A, 10_000_000);
   await makeCreditAccount(pg, ORG_B, 10_000_000);
   TPL = await makeTemplate(pg, { id: `tpl_tombstone_${P}` });
@@ -159,6 +174,10 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id IN (${HOST_DEAD}, ${HOST_LIVE})`;
   for (const o of [ORG_A, ORG_B]) if (o) await cleanupOrg(pg, o).catch((e) => console.warn('[cleanup]', e?.message));
+  for (const [key, original] of originalConfig) {
+    if (original.present) await setConfig(key, original.value, 'restoreTombstoned.int.test.restore');
+    else await resetConfig(key, 'restoreTombstoned.int.test.restore');
+  }
   await pg.end();
 });
 
