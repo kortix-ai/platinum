@@ -139,8 +139,13 @@ test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', 
   expect(archSeg.includes('deleted_at IS NULL'), 'auto-archive must filter deleted_at IS NULL').toBe(true);
   expect(archSeg.includes("state = 'stopped'"), 'this is the auto-archive query').toBe(true);
 
-  const del = RECON.indexOf("SET deleted_at = NOW(), state = 'deleted'\n     WHERE state = 'archived'");
+  // auto-delete: same treatment, for the same reason auto-archive above got it.
+  // This sweep is now per-host bounded too, so its eligibility predicates moved
+  // into a CTE and the SET no longer sits adjacent to the WHERE. Key on
+  // `auto_delete_days > 0` — the predicate that uniquely marks the query.
+  const del = RECON.indexOf('auto_delete_days > 0');
   expect(del, 'auto-delete UPDATE must exist').toBeGreaterThan(-1);
-  const delSeg = RECON.slice(del, del + 600);
+  const delSeg = RECON.slice(del - 400, del + 600);
   expect(delSeg.includes('deleted_at IS NULL'), 'auto-delete must filter deleted_at IS NULL (no double-stamp)').toBe(true);
+  expect(delSeg.includes("state = 'archived'"), 'this is the auto-delete query').toBe(true);
 });
