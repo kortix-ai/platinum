@@ -149,6 +149,10 @@ export const DESTROY_SITES = {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'The Local Volume snapshot command reconciler tombstones only the named offline snapshot generation after its exact host command succeeds.',
   },
+  'shared-volume-parent-reap-snapshots': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'The Shared Volume reaper tombstones child snapshot rows only after the user-tombstoned parent volume namespace has been confirmed empty in object storage.',
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',

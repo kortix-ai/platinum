@@ -560,6 +560,9 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
             // Provider deletion is the quota-release point. Keep snapshot rows
             // charged until the volume namespace is confirmed empty, then make
             // the snapshot tombstones and parent completion atomic.
+            // DESTROY(shared-volume-parent-reap-snapshots): the owning volume is
+            // already user-tombstoned and removeVolumePage just proved its
+            // complete provider namespace (live data plus generations) empty.
             await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(and(
               eq(volumeSnapshots.volumeId, volume.id),
               sql`${volumeSnapshots.deletedAt} IS NULL`,
