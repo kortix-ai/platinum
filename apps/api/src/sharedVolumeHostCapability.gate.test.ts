@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const src = (path: string) => readFileSync(join(import.meta.dir, path), 'utf8');
-const migration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0060_shared_volume_host_capability.sql'), 'utf8');
-const storageBindingMigration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0061_shared_volume_storage_binding.sql'), 'utf8');
+const migration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0061_shared_volume_host_capability.sql'), 'utf8');
+const storageBindingMigration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0062_shared_volume_storage_binding.sql'), 'utf8');
 const hostsRoute = src('api/hosts.ts');
 const scheduler = src('scheduler.ts');
 const sandboxes = src('api/sandboxes.ts');
