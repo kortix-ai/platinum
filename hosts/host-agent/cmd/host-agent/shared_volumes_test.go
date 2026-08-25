@@ -969,30 +969,63 @@ func TestSharedVolumeGuestMountIDFence(t *testing.T) {
 	if _, _, err := sharedVolumeGuestMountIDWith(malformedFn, "sbx_test", "/mnt/shared"); err == nil {
 		t.Fatal("malformed guest mount identity was accepted")
 	}
+
+	deviceFn := func(_ string, cmd []string, _ time.Duration) (any, error) {
+		if got := strings.Join(cmd, " "); !strings.Contains(got, "stat -Lc '%d'") || !strings.Contains(got, "/mnt/shared") {
+			t.Fatalf("device identity probe=%q", got)
+		}
+		return map[string]any{"stdout": "42\n", "stderr": "", "exit_code": 0}, nil
+	}
+	if deviceID, err := sharedVolumeGuestMountDeviceIDWith(deviceFn, "sbx_test", "/mnt/shared"); err != nil || deviceID != "42" {
+		t.Fatalf("device identity=(%q,%v), want (42,nil)", deviceID, err)
+	}
+	if _, err := sharedVolumeGuestMountDeviceIDWith(func(_ string, _ []string, _ time.Duration) (any, error) {
+		return map[string]any{"stdout": "42 nope\n", "stderr": "", "exit_code": 0}, nil
+	}, "sbx_test", "/mnt/shared"); err == nil {
+		t.Fatal("malformed guest device identity was accepted")
+	}
 }
 
-func TestSharedVolumeOpenFileDrainUsesGuestMountIdentity(t *testing.T) {
+func TestSharedVolumeOpenFileDrainUsesGuestDeviceIdentityAcrossNamespaces(t *testing.T) {
 	execFn := func(_ string, cmd []string, timeout time.Duration) (any, error) {
 		script := strings.Join(cmd, " ")
-		for _, want := range []string{"/proc/[0-9]*/fdinfo/[0-9]*", "/proc/self/ns/mnt", "/proc/$pid/ns/mnt", "mnt_id:", "481", "65536"} {
+		for _, want := range []string{"/proc/[0-9]*/fd/[0-9]*", "stat -Lc '%d'", "device_id='42'", "mount_id='481'", "-L \"$fd\"", "65536"} {
 			if !strings.Contains(script, want) {
 				t.Fatalf("guest fd fence missing %q: %s", want, script)
 			}
+		}
+		if strings.Contains(script, "/proc/self/ns/mnt") || strings.Contains(script, "same_namespace") {
+			t.Fatalf("guest fd fence still excludes child mount namespaces: %s", script)
 		}
 		if timeout < time.Second {
 			t.Fatalf("guest fd fence timeout=%s", timeout)
 		}
 		return map[string]any{"stdout": "", "stderr": "", "exit_code": 0}, nil
 	}
-	if err := waitForSharedVolumeGuestOpenFilesWith(execFn, "sbx_test", "481", time.Second); err != nil {
+	if err := waitForSharedVolumeGuestOpenFilesWith(execFn, "sbx_test", "481", "42", time.Second); err != nil {
 		t.Fatal(err)
 	}
 
 	busyFn := func(_ string, _ []string, _ time.Duration) (any, error) {
 		return map[string]any{"stdout": "", "stderr": "guest still has open shared-volume file descriptors", "exit_code": 75}, nil
 	}
-	if err := waitForSharedVolumeGuestOpenFilesWith(busyFn, "sbx_test", "481", time.Second); err == nil {
+	if err := waitForSharedVolumeGuestOpenFilesWith(busyFn, "sbx_test", "481", "42", time.Second); err == nil {
 		t.Fatal("open guest descriptor did not fail closed")
+	}
+}
+
+func TestSharedVolumeDeviceFenceIsPersistedBeforeGuestUnmount(t *testing.T) {
+	detach := funcBody(t, srcOf(t, "shared_volumes.go"), "func detachSharedVolumeMountLocked(")
+	capture := strings.Index(detach, "sharedVolumeGuestMountDeviceID(m.SandboxID, m.MountPath)")
+	persist := strings.Index(detach, "persist shared-volume guest mount/device identity")
+	unmount := strings.Index(detach, "guestDrain :=")
+	wait := strings.Index(detach, "waitForSharedVolumeGuestOpenFiles(m.SandboxID, m.guestMountID, m.guestDeviceID")
+	if capture < 0 || persist < capture || unmount < persist || wait < unmount {
+		t.Fatal("shared-volume detach does not persist the filesystem device fence before umount and use it before remove-device")
+	}
+	meta := srcOf(t, "shared_volumes.go")
+	if !strings.Contains(meta, "GuestDeviceID") || !strings.Contains(meta, "guest_device_id") {
+		t.Fatal("shared-volume device identity is not persisted for crash recovery")
 	}
 }
 

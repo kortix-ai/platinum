@@ -16,6 +16,7 @@ import {
   SHARED_ATTACHMENT_REPLAY_ERROR,
 } from '../sharedVolumeAttachmentDispatch';
 import { hostsRoute } from './hosts';
+import { policyFor } from '../hostCommandPolicy';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -174,6 +175,33 @@ dbTest('successful graph rebuild rearms prior Shared rows but not a concurrent h
   expect(byId.get(priorId)).toMatchObject({ state: 'pending', attached_at: null, operation_command_id: null });
   expect(byId.get(concurrentId)?.state).toBe('attached');
   expect(byId.get(concurrentId)?.attached_at).not.toBeNull();
+});
+
+dbTest('shared command visibility outlives the 60 second HTTP wait', async () => {
+  const sandboxId = await sandbox(hostA);
+  for (const op of ['volume.shared_attach', 'volume.shared_detach'] as const) {
+    const commandId = unique(`cmd_visibility_${op.replaceAll('.', '_')}`);
+    const visibilityTimeoutS = policyFor(op).visibilityTimeoutS;
+    expect(visibilityTimeoutS).toBeGreaterThan(60);
+    await pg!`
+      INSERT INTO host_commands
+        (id, host_id, sandbox_id, op, payload, status, created_at, picked_at,
+         visibility_timeout_s, max_attempts)
+      VALUES (${commandId}, ${hostA}, ${sandboxId}, ${op}, '{}'::jsonb,
+              'in_progress', NOW() - INTERVAL '61 seconds',
+              NOW() - INTERVAL '61 seconds', ${visibilityTimeoutS}, 1)`;
+    const reaped = await pg!`
+      UPDATE host_commands
+         SET status = 'failed', finished_at = NOW()
+       WHERE id = ${commandId}
+         AND status = 'in_progress'
+         AND COALESCE(picked_at, created_at)
+             < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
+      RETURNING id`;
+    expect(reaped).toHaveLength(0);
+    const [row] = await pg!`SELECT status FROM host_commands WHERE id = ${commandId}`;
+    expect(row.status).toBe('in_progress');
+  }
 });
 
 dbTest('late source-host failed start finalizes only its command and cannot alter the relocated sandbox', async () => {

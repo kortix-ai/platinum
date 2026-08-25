@@ -85,8 +85,16 @@ const POLICIES: Record<string, OpPolicy> = {
   // Shared attach/detach hot-plug a running guest through the same command
   // queue. Do not let them fall back to the 30-minute background default:
   // the route waits synchronously and must converge with the queue reaper.
-  'volume.shared_attach':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
-	'volume.shared_detach':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
+  // The HTTP attach/detach routes still return 202 after their short inline
+  // wait. These are HOST execution leases, not request deadlines. Attach can
+  // serially spend 30s preparing a subpath, 15s mounting rclone, 10s waiting
+  // for the guest, and 15s hot-plugging. Detach can spend 15s on guest umount,
+  // 30s fencing open files, 15s removing the CH device, and 30s draining VFS.
+  // Keep enough headroom that the reconciler never calls valid storage work
+  // failed while the host is still completing it. maxAttempts stays one:
+  // replay uses the stable attachment generation after definitive failure.
+  'volume.shared_attach':         { visibilityTimeoutS: 600, maxAttempts: 1 },
+  'volume.shared_detach':         { visibilityTimeoutS: 240, maxAttempts: 1 },
 
   // ── background / heavy ops (user is NOT waiting) ────────────────
   // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under

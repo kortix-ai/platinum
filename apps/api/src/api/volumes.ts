@@ -13,7 +13,7 @@ import { eq, and, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
-import { openSharedVolumeStorage, SharedVolumeNotFoundError, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
+import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
 import { sharedVolumesEnabled, sharedVolumeLimits } from '../config';
 import {
   admitSharedSnapshot,
@@ -1737,6 +1737,9 @@ function sharedFileError(c: any, error: unknown): Response {
   if (limited) return c.json(limited.body, limited.status as any);
   if (error instanceof SharedVolumeNotFoundError) {
     return c.json({ error: error.message }, 404);
+  }
+  if (error instanceof SharedVolumeDirectoryTooLargeError) {
+    return c.json({ error: error.message, code: 'shared_directory_delete_too_large', max_objects: error.maxObjects }, 409);
   }
   if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
     return c.json({ error: error.message }, 400);

@@ -29,6 +29,15 @@ export class SharedVolumeNotFoundError extends Error {
   }
 }
 
+export class SharedVolumeDirectoryTooLargeError extends Error {
+  constructor(public readonly maxObjects: number) {
+    super(`recursive directory deletion is limited to ${maxObjects} objects per request; delete a smaller subtree or use a mounted Shared Volume`);
+    this.name = 'SharedVolumeDirectoryTooLargeError';
+  }
+}
+
+export const SHARED_VOLUME_DIRECTORY_DELETE_MAX_OBJECTS = 10_000;
+
 /** Read only the dedicated shared-volume configuration plane. */
 export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = process.env): SharedVolumeS3Cfg | null {
   const bucket = env.PT_VOLUME_S3_BUCKET?.trim();
@@ -472,19 +481,31 @@ export class SharedVolumeStorage {
     return this.parseList(await response.text(), prefix);
   }
 
-  /** Delete a logical directory recursively; caller may surface partial errors. */
-  async removeDirectory(path: string): Promise<number> {
+  /**
+   * Delete a logical directory recursively, but never let an HTTP request turn
+   * into an unbounded S3 sweep. The complete keyset is enumerated read-only
+   * before the first delete, so crossing the cap returns an explicit error with
+   * zero partial mutation. Volume tombstone deletion has its own asynchronous,
+   * bounded reaper and is intentionally not routed through this method.
+   */
+  async removeDirectory(path: string, maxObjects = SHARED_VOLUME_DIRECTORY_DELETE_MAX_OBJECTS): Promise<number> {
+    if (!Number.isInteger(maxObjects) || maxObjects < 1) throw new Error('invalid recursive directory delete limit');
     const clean = validateRelativePath(path);
     const prefix = `${this.root}/${clean}/`;
-    let removed = 0;
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     while (true) {
-      const page = await this.listRecursive(prefix, undefined);
-      const keys = page.keys.filter((key) => key.startsWith(prefix));
-      await deleteBounded(keys, (key) => this.client.file(key).delete());
-      removed += keys.length;
+      const page = await this.listRecursive(prefix, cursor, Math.min(1000, maxObjects + 1 - keys.length));
+      keys.push(...page.keys.filter((key) => key.startsWith(prefix)));
+      if (keys.length > maxObjects) throw new SharedVolumeDirectoryTooLargeError(maxObjects);
       if (!page.nextCursor) break;
+      if (seenCursors.has(page.nextCursor)) throw new Error('object list returned a repeated continuation token');
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
     }
-    return removed;
+    await deleteBounded(keys, (key) => this.client.file(key).delete());
+    return keys.length;
   }
 
   /**

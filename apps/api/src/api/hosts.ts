@@ -2305,6 +2305,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
+    const rebuildVolumeGraphOps = new Set([
+      'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
+      'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
+    ]);
     await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
@@ -2659,6 +2663,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         await tx.update(sandboxes).set(upd).where(updWhere);
+        const rearmSharedGraph = sandboxStateUpdatePlacementOwned
+          && !!origCmd
+          && rebuildVolumeGraphOps.has(origCmd.op)
+          && body.status === 'done'
+          && body.sandboxStateUpdate?.state === 'running'
+          && !!origCmd.sandboxId;
+        if (rearmSharedGraph) {
+          // A successful start/restore replaces the CH device graph. Commit
+          // that fact and its durable Shared-mount replay work atomically: a
+          // CP crash after publishing `running` must leave pending rows that
+          // the reconciler can dispatch, never `attached` rows for devices the
+          // new graph does not contain. The helper independently fences both
+          // the sandbox and attachment to this host and excludes attachments
+          // created after the lifecycle command was admitted.
+          await rearmAttachedSharedVolumeAttachments(tx, {
+            sandboxId: origCmd!.sandboxId!,
+            hostId,
+            createdBefore: origCmd!.createdAt,
+            error: null,
+          });
+        }
         const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         webhookSbxRow = sbxRow as any;
       }
@@ -2673,10 +2698,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const replayVolumeOps = new Set([
       'sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup',
       'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
-    ]);
-    const rebuildVolumeGraphOps = new Set([
-      'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
-      'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
     ]);
     if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
         && sandboxStateUpdatePlacementOwned
@@ -2699,19 +2720,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // device; force it back through the attach command.
             true,
           );
-        }
-        if (rebuildVolumeGraphOps.has(origCmd.op)) {
-          // The lifecycle command has replaced/restored the CH device graph.
-          // Host metadata is an optimisation, not attachment authority: rearm
-          // only attachments that pre-date this command, on the host that still
-          // owns both the sandbox and attachment. A concurrent post-admission
-          // hot attach therefore remains untouched.
-          await db.transaction((tx) => rearmAttachedSharedVolumeAttachments(tx, {
-            sandboxId: origCmd.sandboxId!,
-            hostId,
-            createdBefore: origCmd.createdAt,
-            error: null,
-          }));
         }
         await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId);
       } catch (error: any) {

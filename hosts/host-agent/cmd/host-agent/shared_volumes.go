@@ -136,6 +136,7 @@ type sharedVolumeMount struct {
 	publishOnce        sync.Once
 	guestDetached      bool // protected by cleanupMu
 	guestMountID       string
+	guestDeviceID      string
 	draining           bool // protected by cleanupMu
 	drained            bool // protected by cleanupMu; no process signal/Wait after true
 	degradeOnce        sync.Once
@@ -186,6 +187,7 @@ type sharedVolumeAttachmentMeta struct {
 	GuestMountMayExist bool   `json:"guest_mount_may_exist,omitempty"`
 	GuestDetached      bool   `json:"guest_detached,omitempty"`
 	GuestMountID       string `json:"guest_mount_id,omitempty"`
+	GuestDeviceID      string `json:"guest_device_id,omitempty"`
 }
 
 var sharedVolumeMu sync.Mutex
@@ -640,7 +642,7 @@ func writeSharedVolumeMeta(m *sharedVolumeMount) error {
 		FusePID: fuse.pid, FuseStart: fuse.start, VirtiofsPID: virtiofs.pid, VirtiofsStart: virtiofs.start,
 		RCAddr: fuse.rcAddr, CleanupPhase: m.cleanupPhase,
 		CleanupRequired: m.cleanupRequired, DeviceMayExist: m.deviceMayExist, GuestMountMayExist: m.guestMountMayExist,
-		GuestDetached: m.guestDetached, GuestMountID: m.guestMountID,
+		GuestDetached: m.guestDetached, GuestMountID: m.guestMountID, GuestDeviceID: m.guestDeviceID,
 	}
 	return persistSharedVolumeMetaLocked(meta)
 }
@@ -725,6 +727,9 @@ func readSharedVolumeMeta(path string) (sharedVolumeAttachmentMeta, error) {
 	}
 	if m.GuestMountID != "" && !validSharedVolumeGuestMountID(m.GuestMountID) {
 		return sharedVolumeAttachmentMeta{}, fmt.Errorf("invalid guest mount identity")
+	}
+	if m.GuestDeviceID != "" && !validSharedVolumeGuestDeviceID(m.GuestDeviceID) {
+		return sharedVolumeAttachmentMeta{}, fmt.Errorf("invalid guest shared-volume device identity")
 	}
 	for _, p := range []struct {
 		name  string
@@ -2132,6 +2137,10 @@ func validSharedVolumeGuestMountID(id string) bool {
 	return true
 }
 
+func validSharedVolumeGuestDeviceID(id string) bool {
+	return validSharedVolumeGuestMountID(id)
+}
+
 // sharedVolumeGuestMountID captures the kernel mount identity before umount.
 // Paths are insufficient after an unlink or rename; fdinfo's mnt_id remains
 // stable for every duplicated/inherited descriptor until the final close.
@@ -2167,40 +2176,64 @@ func sharedVolumeGuestMountIDWith(execFn func(string, []string, time.Duration) (
 	return id, true, nil
 }
 
-func waitForSharedVolumeGuestOpenFiles(sandboxID, mountID string, timeout time.Duration) error {
-	return waitForSharedVolumeGuestOpenFilesWith(guestExec, sandboxID, mountID, timeout)
+// sharedVolumeGuestMountDeviceID captures st_dev while the virtio-fs mount is
+// live. Unlike mnt_id it is stable for the same filesystem through bind mounts
+// and child mount namespaces, so every guest FD can be checked after parent
+// namespace umount without trusting a path or namespace-local mount identity.
+func sharedVolumeGuestMountDeviceID(sandboxID, mountPath string) (string, error) {
+	return sharedVolumeGuestMountDeviceIDWith(guestExec, sandboxID, mountPath)
 }
 
-func waitForSharedVolumeGuestOpenFilesWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountID string, timeout time.Duration) error {
-	if !validSharedVolumeGuestMountID(mountID) {
+func sharedVolumeGuestMountDeviceIDWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (string, error) {
+	if err := validateSharedMountPath(mountPath); err != nil {
+		return "", err
+	}
+	script := "device_id=$(stat -Lc '%d' -- " + shellQuote(mountPath) + ") || exit 71; printf '%s\\n' \"$device_id\""
+	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 5*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("capture guest shared-volume device identity: %w", err)
+	}
+	rm, ok := r.(map[string]any)
+	if !ok || exitCodeOf(rm) != 0 {
+		return "", fmt.Errorf("capture guest shared-volume device identity failed (exit=%d): %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"])))
+	}
+	deviceID := strings.TrimSpace(asString(rm["stdout"]))
+	if !validSharedVolumeGuestDeviceID(deviceID) {
+		return "", fmt.Errorf("guest returned malformed shared-volume device identity %q", deviceID)
+	}
+	return deviceID, nil
+}
+
+func waitForSharedVolumeGuestOpenFiles(sandboxID, mountID, deviceID string, timeout time.Duration) error {
+	return waitForSharedVolumeGuestOpenFilesWith(guestExec, sandboxID, mountID, deviceID, timeout)
+}
+
+func waitForSharedVolumeGuestOpenFilesWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountID, deviceID string, timeout time.Duration) error {
+	if !validSharedVolumeGuestMountID(mountID) || !validSharedVolumeGuestDeviceID(deviceID) {
 		return fmt.Errorf("invalid guest shared-volume mount identity")
 	}
 	if timeout <= 0 {
 		return fmt.Errorf("invalid guest shared-volume open-file drain timeout")
 	}
-	// Inspect kernel fdinfo rather than file paths: this catches renamed,
-	// unlinked, inherited, and duplicated descriptors. A normal umount has
-	// already stopped new path lookups. Races with exiting processes disappear
-	// between -e and grep and are harmless; persistent read errors, an excessive
-	// descriptor count, and timeout all fail closed while the backend is alive.
+	// Scan every guest process, irrespective of mount namespace. st_dev is
+	// captured before umount and is shared by inherited/bind-mounted views of the
+	// same virtio-fs filesystem. `-L` examines the proc fd symlink itself, so a
+	// close race is harmless while a still-live but unreadable descriptor fails
+	// closed before the backend can be disconnected.
 	iterations := int(timeout / (250 * time.Millisecond))
 	if iterations < 1 {
 		iterations = 1
 	}
-	script := "target=" + shellQuote(mountID) + "; iteration=0; " +
-		"namespace=$(readlink /proc/self/ns/mnt) || { echo 'cannot read guest mount namespace' >&2; exit 74; }; " +
+	script := "mount_id=" + shellQuote(mountID) + "; device_id=" + shellQuote(deviceID) + "; iteration=0; " +
 		"while [ \"$iteration\" -lt " + fmt.Sprintf("%d", iterations) + " ]; do " +
-		"busy=0; scanned=0; last_pid=''; same_namespace=0; " +
-		"for info in /proc/[0-9]*/fdinfo/[0-9]*; do " +
-		"[ -e \"$info\" ] || continue; pid=${info#/proc/}; pid=${pid%%/*}; " +
-		"if [ \"$pid\" != \"$last_pid\" ]; then last_pid=$pid; proc_namespace=$(readlink \"/proc/$pid/ns/mnt\" 2>/dev/null); ns_rc=$?; " +
-		"if [ \"$ns_rc\" -ne 0 ]; then if [ -e \"/proc/$pid\" ]; then echo 'guest mount namespace became unreadable' >&2; exit 74; fi; same_namespace=0; " +
-		"elif [ \"$proc_namespace\" = \"$namespace\" ]; then same_namespace=1; else same_namespace=0; fi; fi; " +
-		"[ \"$same_namespace\" -eq 1 ] || continue; scanned=$((scanned + 1)); " +
+		"busy=0; scanned=0; " +
+		"for fd in /proc/[0-9]*/fd/[0-9]*; do " +
+		"[ -L \"$fd\" ] || continue; scanned=$((scanned + 1)); " +
 		"if [ \"$scanned\" -gt 65536 ]; then echo 'guest fdinfo scan limit exceeded' >&2; exit 72; fi; " +
-		"grep -Eq \"^mnt_id:[[:space:]]+$target[[:space:]]*$\" \"$info\" 2>/dev/null; rc=$?; " +
-		"if [ \"$rc\" -eq 0 ]; then busy=1; break; fi; " +
-		"if [ \"$rc\" -gt 1 ] && [ -e \"$info\" ]; then echo 'guest fdinfo became unreadable' >&2; exit 73; fi; " +
+		"fd_device=$(stat -Lc '%d' -- \"$fd\" 2>/dev/null); rc=$?; " +
+		"if [ \"$rc\" -ne 0 ]; then if [ -L \"$fd\" ]; then echo 'guest fd became unreadable' >&2; exit 73; fi; continue; fi; " +
+		"case \"$fd_device\" in *[!0-9]*|'') echo 'guest fd returned malformed device identity' >&2; exit 80;; esac; " +
+		"if [ \"$fd_device\" = \"$device_id\" ]; then busy=1; break; fi; " +
 		"done; " +
 		"if [ \"$busy\" -eq 0 ]; then exit 0; fi; " +
 		"iteration=$((iteration + 1)); sleep 0.25; done; " +
@@ -2553,15 +2586,23 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 			if m.guestMountID != "" && m.guestMountID != mountID {
 				return fmt.Errorf("guest shared-volume mount identity changed from %s to %s; refusing ambiguous detach", m.guestMountID, mountID)
 			}
+			deviceID, err := sharedVolumeGuestMountDeviceID(m.SandboxID, m.MountPath)
+			if err != nil {
+				return err
+			}
+			if m.guestDeviceID != "" && m.guestDeviceID != deviceID {
+				return fmt.Errorf("guest shared-volume device identity changed from %s to %s; refusing ambiguous detach", m.guestDeviceID, deviceID)
+			}
 			m.guestMountID = mountID
+			m.guestDeviceID = deviceID
 			m.cleanupPhase = "guest-unmount-fenced"
 			if err := writeSharedVolumeMeta(m); err != nil {
-				return fmt.Errorf("persist shared-volume guest mount identity: %w", err)
+				return fmt.Errorf("persist shared-volume guest mount/device identity: %w", err)
 			}
-		} else if m.guestMountID == "" {
-			// Without the pre-unmount mount ID there is no safe way to prove that
+		} else if m.guestMountID == "" || m.guestDeviceID == "" {
+			// Without the pre-unmount mount/device identity there is no safe way to prove that
 			// an already-detached guest descriptor has finished writing.
-			return fmt.Errorf("guest shared-volume mount is absent without a persisted mount identity; preserving backend")
+			return fmt.Errorf("guest shared-volume mount is absent without persisted mount/device identity; preserving backend")
 		}
 		// A normal (not lazy) guest unmount is the fence between a running guest
 		// and the host FUSE cache.  If it fails, leave every backend alive and
@@ -2595,13 +2636,14 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 	}
 	if guestLive && m.deviceMayExist {
 		if m.guestDetached {
-			if !validSharedVolumeGuestMountID(m.guestMountID) {
-				return fmt.Errorf("detached guest shared-volume has no valid mount identity; preserving backend")
+			if !validSharedVolumeGuestMountID(m.guestMountID) || !validSharedVolumeGuestDeviceID(m.guestDeviceID) {
+				return fmt.Errorf("detached guest shared-volume has no valid mount/device identity; preserving backend")
 			}
 			// umount prevents new opens, but existing descriptors remain writable.
-			// Wait on their kernel mount identity before disconnecting virtio-fs;
+			// Wait on their kernel filesystem device identity across every guest mount
+			// namespace before disconnecting virtio-fs;
 			// the rclone queue drain below then proves final bytes reached S3.
-			if err := waitForSharedVolumeGuestOpenFiles(m.SandboxID, m.guestMountID, sharedVolumeOpenFileDrainTimeout); err != nil {
+			if err := waitForSharedVolumeGuestOpenFiles(m.SandboxID, m.guestMountID, m.guestDeviceID, sharedVolumeOpenFileDrainTimeout); err != nil {
 				return fmt.Errorf("wait for guest open files before shared-volume detach: %w", err)
 			}
 		}
@@ -2786,6 +2828,7 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 			if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) == 0 {
 				m.guestDetached = false
 				m.guestMountID = ""
+				m.guestDeviceID = ""
 				m.guestMountMayExist = true
 				m.cleanupRequired = false
 				m.cleanupPhase = "attached"
@@ -2833,6 +2876,7 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 	}
 	m.guestDetached = false
 	m.guestMountID = ""
+	m.guestDeviceID = ""
 	m.guestMountMayExist = true
 	m.cleanupRequired = false
 	m.cleanupPhase = "attached"
@@ -3326,7 +3370,7 @@ func sharedVolumeMountFromMeta(meta sharedVolumeAttachmentMeta, attachmentDir, j
 		cleanupRequired: meta.CleanupRequired, cleanupPhase: meta.CleanupPhase,
 		deviceMayExist: meta.DeviceMayExist, guestMountMayExist: meta.GuestMountMayExist,
 		guestDetached: meta.GuestDetached || meta.CleanupPhase == "guest-unmounted" || meta.CleanupPhase == "device-removed",
-		guestMountID:  meta.GuestMountID,
+		guestMountID:  meta.GuestMountID, guestDeviceID: meta.GuestDeviceID,
 	}
 }
 

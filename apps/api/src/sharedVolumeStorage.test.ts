@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  SharedVolumeDirectoryTooLargeError,
   SharedVolumePathError,
   SharedVolumeStorage,
   sharedVolumeDataPrefix,
@@ -130,7 +131,7 @@ describe('Shared Volume destructive reaping', () => {
     expect(removed.sort()).toEqual([`${prefix}a`, `${prefix}b`]);
   });
 
-  test('directory deletion restarts listing after each destructive page', async () => {
+  test('directory deletion paginates read-only before its first mutation', async () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
     const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
     const cursors: Array<string | undefined> = [];
@@ -143,7 +144,21 @@ describe('Shared Volume destructive reaping', () => {
     (storage as any).client = { file: () => ({ delete: async () => {} }) };
 
     await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
-    expect(cursors).toEqual([undefined, undefined]);
+    expect(cursors).toEqual([undefined, 'invalid-after-delete']);
+  });
+
+  test('oversized directory deletion fails before deleting any object', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
+    const removed: string[] = [];
+    (storage as any).listRecursive = async () => ({
+      keys: [`${prefix}a`, `${prefix}b`],
+      nextCursor: undefined,
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeDirectory('datasets', 1)).rejects.toBeInstanceOf(SharedVolumeDirectoryTooLargeError);
+    expect(removed).toEqual([]);
   });
 
   test('list hides the internal marker when listing inside an empty directory', () => {
