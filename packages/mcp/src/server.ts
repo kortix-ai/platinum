@@ -1291,7 +1291,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_upload', {
     title: 'Upload Shared Volume file',
-    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use volume_file_presign or the SDK/CLI streaming upload for larger files.',
+    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use the SDK/CLI streaming upload up to the control-plane limit or a mounted volume for larger files. Upload presigns are disabled during private beta.',
     inputSchema: {
       volume_id: volumeIdSchema,
       path: z.string().min(1).max(1024),
@@ -1335,7 +1335,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_delete', {
-    title: 'Delete Shared Volume file', description: 'Irreversibly delete a Shared Volume file or recursive directory.',
+    title: 'Delete Shared Volume file', description: 'Irreversibly delete a Shared Volume file or recursive directory. Recursive API deletion is atomic-at-admission and capped at 10,000 objects; larger trees must be removed in smaller subtrees or through a mounted volume.',
     inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), recursive: z.boolean().default(false) },
     outputSchema: { path: z.string(), deleted: z.number(), recursive: z.boolean() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, path, recursive }) => {
