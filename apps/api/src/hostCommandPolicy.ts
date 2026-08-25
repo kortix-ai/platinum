@@ -86,7 +86,7 @@ const POLICIES: Record<string, OpPolicy> = {
   // queue. Do not let them fall back to the 30-minute background default:
   // the route waits synchronously and must converge with the queue reaper.
   'volume.shared_attach':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'volume.shared_detach':         { visibilityTimeoutS: 60,  maxAttempts: 2 },
+	'volume.shared_detach':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
 
   // ── background / heavy ops (user is NOT waiting) ────────────────
   // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under

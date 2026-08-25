@@ -10,7 +10,11 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { SHARED_ATTACHMENT_REPLAY_ERROR } from '../sharedVolumeAttachmentDispatch';
+import { db } from '../db/client';
+import {
+  repairLegacySharedVolumeReplayAttachments,
+  SHARED_ATTACHMENT_REPLAY_ERROR,
+} from '../sharedVolumeAttachmentDispatch';
 import { hostsRoute } from './hosts';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -254,4 +258,27 @@ dbTest('late source-host delete finalizes only its command and cannot tombstone 
                                disk_allocated_gb = 0, gpu_allocated = 0
                WHERE id = ${hostB}`;
   }
+});
+
+dbTest('bounded legacy repair rearms only the exact phantom marker', async () => {
+  const sandboxId = await sandbox(hostA);
+  await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${sandboxId}`;
+  const before = new Date(Date.now() - 60_000);
+  const phantomId = await volume('shared', sandboxId, hostA, '/mnt/phantom', before);
+  const unrelatedId = await volume('shared', sandboxId, hostA, '/mnt/unrelated', before);
+  await pg!`UPDATE volume_attachments SET error = ${SHARED_ATTACHMENT_REPLAY_ERROR} WHERE id = ${phantomId}`;
+  await pg!`UPDATE volume_attachments SET error = 'detach failed but mount remains live' WHERE id = ${unrelatedId}`;
+
+  const repaired = await repairLegacySharedVolumeReplayAttachments(db, { sandboxId, limit: 1 });
+  expect(repaired).toEqual([phantomId]);
+  const rows = await pg!`
+    SELECT id, state, attached_at, operation_command_id, error
+      FROM volume_attachments WHERE id IN (${phantomId}, ${unrelatedId})`;
+  const byId = new Map(rows.map((row: any) => [row.id, row]));
+  expect(byId.get(phantomId)).toMatchObject({
+    state: 'pending', attached_at: null, operation_command_id: null,
+    error: SHARED_ATTACHMENT_REPLAY_ERROR,
+  });
+  expect(byId.get(unrelatedId)?.state).toBe('attached');
+  expect(byId.get(unrelatedId)?.error).toBe('detach failed but mount remains live');
 });

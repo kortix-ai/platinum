@@ -19,10 +19,21 @@ Volumes are feature-gated per org. Manage them in the [dashboard](https://platin
 
 - Local Volumes attach to one sandbox at a time and only on their pinned host.
 - Shared Volumes can attach to multiple sandboxes and hosts. Every attachment has its own mount path, optional confined `subpath`, and `rw` or `ro` mode.
-- Concurrent Shared writes to the same file are last-writer-wins at whole-object granularity. There is no locking or cross-file transaction. Cross-sandbox visibility follows the short directory-cache window rather than kernel-coherent shared memory; use one writer per path.
+- Concurrent Shared writes to the same file are last-writer-wins at whole-object granularity. There is no locking or cross-file transaction. A close-then-reopen from a second sandbox was measured visible within three seconds on the private-beta test path; still-open file descriptors are not invalidated. Use one writer per path.
 - `close()` is acknowledged through the host write cache before the object is necessarily durable in S3. Clean stop/detach drains and verifies the cache; an abrupt host loss can lose that window. This is not database storage.
 - The S3 mount has no real symlinks, hard links, device nodes, advisory locks, or transactional rename. Workloads such as `npm install` that rely on symlinks are unsupported on Shared Volumes.
 - Sandbox snapshots/backups retain attachment metadata, not volume contents. Use explicit volume snapshots for volume data.
+
+## Measured private-beta baseline
+
+Measured on 2026-08-24 in one 1-vCPU KVM sandbox mounting Local and Shared simultaneously, with Shared backed by Scaleway Object Storage in `fr-par`. Each cell is 30 guest-side samples in milliseconds. These are guest-visible close/read latencies with a warm mount and a small `date` timing-harness overhead; Shared write-back durability completes asynchronously, so these numbers are not durable-S3 commit latency and are not projections for other hosts or regions.
+
+| Operation | Local p50 / p95 / p99 | Shared p50 / p95 / p99 |
+|---|---:|---:|
+| Sequential write, 4 MiB | 0.920 / 1.008 / 2.251 | 2.746 / 2.985 / 3.134 |
+| Sequential read, 4 MiB | 0.718 / 0.748 / 0.750 | 2.959 / 3.426 / 3.457 |
+| Random read/write, 128 × 4 KiB | 0.638 / 0.705 / 0.726 | 5.841 / 10.390 / 11.139 |
+| 20 create/stat/rename/delete cycles | 0.815 / 0.843 / 0.865 | 22.600 / 39.637 / 40.822 |
 
 ## Create a volume
 
@@ -125,7 +136,9 @@ Presigned **downloads** are supported. Presigned uploads are intentionally disab
 
 Local attach requires a running sandbox on the volume's pinned host. Shared attach may target any eligible host and may mount the same volume concurrently into multiple sandboxes. The request returns `200` when the host completed promptly or `202` while the durable attachment command continues.
 
-Attachments survive `stop` and `start`. The volume comes back mounted. When you delete the sandbox, the volume returns to `available` with data intact. A failed start also releases the volume.
+Shared detach is fail-closed. It first performs a normal guest unmount. An active writer, open file, working directory, or bind mount can reject detach. The attachment and host backend remain live. Close the handles and retry. The host persists the guest kernel mount identity before unmount. It waits for descriptors with that identity, including renamed or unlinked files. Shared attach and detach are not automatically replayed after a definitive host error. The caller controls the retry.
+
+Attachments survive `stop` and `start`. The volume comes back mounted. When you delete the sandbox, the volume returns to `available` with data intact. An initial create that never boots releases its admitted leases; a failed restart remains retryable and retains its Local Volume lease while Shared attachments are rearmed for replay.
 
 ```ts
 await client.volumes.attach("vol_…", "sbx_01K…", {

@@ -55,8 +55,7 @@ import { openSharedVolumeStorage } from './sharedVolumeStorage';
 import {
   dispatchPendingSharedVolumeAttachments,
   moveSharedVolumeAttachmentsToHost,
-  SHARED_ATTACHMENT_REPLAY_ERROR,
-  SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT,
+  repairLegacySharedVolumeReplayAttachments,
   sharedVolumeAttachmentManifest,
 } from './sharedVolumeAttachmentDispatch';
 
@@ -689,33 +688,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
   // ever see them. Keep the repair exact, host-fenced, and bounded so unrelated
   // attachment errors and one tenant's large attachment set cannot monopolize
   // the fleet reconciliation cycle.
-  const repairedReplay = await db.execute(sql`
-    WITH repair AS (
-      SELECT a.id
-        FROM ${volumeAttachments} a
-        JOIN ${volumes} v ON v.id = a.volume_id
-        JOIN ${sandboxes} s ON s.id = a.sandbox_id
-       WHERE a.state = 'attached'
-         AND a.error = ${SHARED_ATTACHMENT_REPLAY_ERROR}
-         AND a.detached_at IS NULL
-         AND a.host_id IS NOT NULL
-         AND a.host_id = s.host_id
-         AND s.deleted_at IS NULL
-         AND v.type = 'shared'
-         AND v.deleted_at IS NULL
-       ORDER BY a.updated_at ASC, a.id ASC
-       LIMIT ${SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT}
-       FOR UPDATE OF a SKIP LOCKED
-    )
-    UPDATE ${volumeAttachments} a
-       SET state = 'pending',
-           attached_at = NULL,
-           operation_command_id = NULL,
-           updated_at = NOW()
-      FROM repair
-     WHERE a.id = repair.id
-    RETURNING a.id
-  `);
+  const repairedReplay = await repairLegacySharedVolumeReplayAttachments(db);
   const attached = await db.execute(sql`
     UPDATE ${volumeAttachments} a
        SET state = 'attached',
@@ -845,7 +818,7 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
       }
     });
   }
-  const reconciledTotal = total + localTerminal.length + (repairedReplay as any[]).length;
+  const reconciledTotal = total + localTerminal.length + repairedReplay.length;
   if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
 
   // A lifecycle completion is only the fast handoff. CP restarts, command
@@ -1434,6 +1407,28 @@ export async function cordonUnhealthyHosts(): Promise<void> {
       recordHostEvent({ hostId: r.id, kind: 'host_uncordoned', severity: 'info', message: 'cordoned host recovered → returned to scheduling' });
     }
   }
+}
+
+/** Release a Local Volume only after its sandbox is terminally deleted.
+ * `failed-start` remains restartable and therefore retains exclusive ownership
+ * of the host-local ext4 image. */
+export async function reconcileTerminalLocalVolumeLeases(client: any = db): Promise<string[]> {
+  // DESTROY(local-volume-lease-release) — the matched literal describes the
+  // already-deleted sandbox; this statement only releases a Local Volume row.
+  const rows = await client.execute(sql`
+    UPDATE ${volumes} v
+       SET attached_to = NULL,
+           state = 'available',
+           attached_device_path = NULL,
+           attached_at = NULL
+      FROM ${sandboxes} s
+     WHERE v.attached_to = s.id
+       AND v.type = 'local'
+       AND v.state = 'attached'
+       AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
+     RETURNING v.id
+  `) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
 }
 
 async function cycle(): Promise<void> {
@@ -2212,26 +2207,14 @@ async function cycle(): Promise<void> {
   await reconcileSharedVolumeSnapshotOperations();
   await reconcileLocalVolumeSnapshotOperations();
 
-  // 3.4) Detach volumes whose attached-to sandbox is dead (deleted /
-  // failed-start). hosts.ts's complete handler should do this on the
-  // state transition, but if a CH-died sandbox skipped that path (e.g. the
-  // synthetic-death notification raced or got dropped) the volume gets
-  // stranded in state=attached, attachedTo=<dead sbx> — un-deletable,
-  // un-re-attachable. Reconcile every cycle so it self-heals within 10s.
-  const strandedVols = await db.execute(sql`
-    UPDATE ${volumes} v
-       SET attached_to = NULL,
-           state = 'available',
-           attached_device_path = NULL,
-           attached_at = NULL
-      FROM ${sandboxes} s
-     WHERE v.attached_to = s.id
-       AND v.state = 'attached'
-       AND (s.deleted_at IS NOT NULL OR s.state IN ('deleted', 'failed-start'))
-     RETURNING v.id
-  `);
-  if ((strandedVols as any[]).length) {
-    console.log(`[reconciler] freed ${(strandedVols as any[]).length} stranded volumes`);
+  // 3.4) Release Local Volume leases only when their sandbox is terminally
+  // deleted. `failed-start` is recoverable: sandbox.start replays the same CH
+  // disk graph, so clearing its DB lease while that sandbox can resume lets a
+  // second VM acquire the same ext4 image. Cloud Hypervisor then rejects the
+  // second writer (or, without its lock, both guests would corrupt the disk).
+  const strandedVols = await reconcileTerminalLocalVolumeLeases(db);
+  if (strandedVols.length) {
+    console.log(`[reconciler] freed ${strandedVols.length} terminal Local Volume lease(s)`);
   }
 
   // 3.4b) Detach volumes whose attached sandbox MOVED to a different host. v1

@@ -72,6 +72,48 @@ export async function rearmAttachedSharedVolumeAttachments(
   return rows.map((row) => row.id);
 }
 
+/** Repair the exact phantom shape emitted before failed-start replay changed
+ * `attached` back to `pending`. The optional sandbox filter exists for scoped
+ * reconciliation/tests; the fleet pass intentionally omits it. */
+export async function repairLegacySharedVolumeReplayAttachments(
+  client: any,
+  options: { sandboxId?: string; limit?: number } = {},
+): Promise<string[]> {
+  const limit = Math.max(1, Math.min(
+    options.limit ?? SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT,
+    SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT,
+  ));
+  const rows = await client.execute(sql`
+    WITH repair AS (
+      SELECT a.id
+        FROM ${volumeAttachments} a
+        JOIN ${volumes} v ON v.id = a.volume_id
+        JOIN ${sandboxes} s ON s.id = a.sandbox_id
+       WHERE a.state = 'attached'
+         AND a.error = ${SHARED_ATTACHMENT_REPLAY_ERROR}
+         AND a.detached_at IS NULL
+         AND a.host_id IS NOT NULL
+         AND a.host_id = s.host_id
+         AND s.deleted_at IS NULL
+         AND v.type = 'shared'
+         AND v.deleted_at IS NULL
+         AND (${options.sandboxId ?? null}::text IS NULL OR a.sandbox_id = ${options.sandboxId ?? null})
+       ORDER BY a.updated_at ASC, a.id ASC
+       LIMIT ${limit}
+       FOR UPDATE OF a SKIP LOCKED
+    )
+    UPDATE ${volumeAttachments} a
+       SET state = 'pending',
+           attached_at = NULL,
+           operation_command_id = NULL,
+           updated_at = NOW()
+      FROM repair
+     WHERE a.id = repair.id
+    RETURNING a.id
+  `) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
 /**
  * Enqueue at most one unfinished attach command for each pending attachment.
  * A command is scoped to the attachment's *current* host: after relocation a

@@ -47,9 +47,10 @@ test('lifecycle replay is Shared-only, stable-id, host-fenced, and legacy repair
   expect(dispatcher).toContain('a.created_at <= ${createdBefore}::timestamptz');
   expect(dispatcher).toContain('operation_command_id = NULL');
   expect(dispatcher).not.toContain('SET id =');
-  expect(reconciler).toContain('SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT');
-  expect(reconciler).toContain('SHARED_ATTACHMENT_REPLAY_ERROR');
-  expect(reconciler).toContain('FOR UPDATE OF a SKIP LOCKED');
+  expect(dispatcher).toContain('SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT');
+  expect(dispatcher).toContain('SHARED_ATTACHMENT_REPLAY_ERROR');
+  expect(dispatcher).toContain('FOR UPDATE OF a SKIP LOCKED');
+  expect(reconciler).toContain('repairLegacySharedVolumeReplayAttachments(db)');
 });
 
 test('every automatic backup recovery path preserves Shared attachment generations', () => {

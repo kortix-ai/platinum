@@ -62,7 +62,7 @@ need_root
 REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
-log "1/7 apt deps (go, virtiofsd, fuse3, rclone, nft, qemu, podman, zstd, build deps)"
+log "1/7 apt deps (go, virtiofsd, fuse3, pinned rclone, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 KREL="$(uname -r)"
@@ -76,14 +76,51 @@ KREL="$(uname -r)"
 # the CH fork) fails "could not find netavark" and the build can't fetch crates.
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd fuse3 rclone nftables qemu-utils podman netavark aardvark-dns zstd \
+  golang-1.22 virtiofsd fuse3 nftables qemu-utils podman netavark aardvark-dns zstd \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
 ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
+
+# Ubuntu's rclone 1.60 package predates --vfs-handle-caching. Shared Volumes
+# must disable that five-second handle cache so a sandbox cannot keep serving
+# an older whole object after another sandbox closes a newer write. Pin an
+# upstream release and verify the artifact before installing it; do not use the
+# moving "current" URL in host provisioning.
+RCLONE_VERSION=1.75.0
+case "$(dpkg --print-architecture)" in
+  amd64)
+    RCLONE_DEB_SHA256=266598b5c66a42b821571332013cc85a88ffcff8939cf0643861c8d033dd3a4a ;;
+  arm64)
+    RCLONE_DEB_SHA256=081c605cbf47ade3114e78db2130766a23281a12b79cdd5774b11dad6c6c0931 ;;
+  *)
+    echo "FATAL: Shared Volumes require a pinned rclone build for $(dpkg --print-architecture)" >&2
+    exit 1 ;;
+esac
+if ! command -v rclone >/dev/null 2>&1 ||
+   ! rclone version | sed -n '1p' | grep -qx "rclone v${RCLONE_VERSION}"; then
+  RCLONE_DEB=$(mktemp --suffix=.deb)
+  trap '[ -z "${RCLONE_DEB:-}" ] || rm -f "$RCLONE_DEB"' EXIT
+  curl -fsSLo "$RCLONE_DEB" --retry 3 --retry-all-errors --connect-timeout 10 --max-time 300 \
+    "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-linux-$(dpkg --print-architecture).deb"
+  printf '%s  %s\n' "$RCLONE_DEB_SHA256" "$RCLONE_DEB" | sha256sum -c -
+  dpkg -i "$RCLONE_DEB"
+  rm -f "$RCLONE_DEB"
+  RCLONE_DEB=
+  trap - EXIT
+fi
+if ! rclone version | sed -n '1p' | grep -qx "rclone v${RCLONE_VERSION}"; then
+  echo "FATAL: PATH resolves an unexpected rclone after installing v${RCLONE_VERSION}" >&2
+  exit 1
+fi
+if ! rclone mount --help | grep -- '--vfs-handle-caching' >/dev/null; then
+  echo "FATAL: rclone does not support --vfs-handle-caching; Shared Volumes would serve stale data" >&2
+  exit 1
+fi
 go version
 virtiofsd --version | head -1
+rclone version | sed -n '1p'
 
 # Ubuntu 24.04 confines the setuid fusermount3 helper with AppArmor.  Its stock
 # profile permits FUSE mounts below $HOME, /mnt, /media and /tmp only; Platinum's

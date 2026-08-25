@@ -184,8 +184,9 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
     const orgId = await org();
     const hostId = await host();
     const key = await mintKey(orgId, { hostId, scopes: ['host:*'] });
-    await pg`INSERT INTO volumes (id, org_id, host_id, size_gb, state, created_at)
-             VALUES (${uniq('vol_hostdel')}, ${orgId}, ${hostId}, 1, 'available', now())`;
+    const volumeId = uniq('vol_hostdel');
+    await pg`INSERT INTO volumes (id, name, org_id, host_id, size_gb, state, created_at)
+             VALUES (${volumeId}, ${volumeId}, ${orgId}, ${hostId}, 1, 'available', now())`;
 
     const res = await del(hostId, orgId);
     expect(res.status).toBe(409);
@@ -197,8 +198,9 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
     const orgId = await org();
     const hostId = await host();
     const key = await mintKey(orgId, { hostId, scopes: ['host:*'] });
-    await pg`INSERT INTO volumes (id, org_id, host_id, size_gb, state, created_at, deleted_at)
-             VALUES (${uniq('vol_hostdel')}, ${orgId}, ${hostId}, 1, 'deleted', now(), now())`;
+    const volumeId = uniq('vol_hostdel');
+    await pg`INSERT INTO volumes (id, name, org_id, host_id, size_gb, state, created_at, deleted_at)
+             VALUES (${volumeId}, ${volumeId}, ${orgId}, ${hostId}, 1, 'deleted', now(), now())`;
 
     expect((await del(hostId, orgId)).status).toBe(200);
     expect(await revokedAt(key.id)).not.toBeNull();

@@ -24,6 +24,7 @@ const reconciler = src('reconciler.ts');
 test('shared host commands have interactive policies and an explicit no-TAP class', () => {
   for (const op of ['volume.shared_attach', 'volume.shared_detach']) {
     expect(policyFor(op).visibilityTimeoutS).toBe(60);
+    expect(policyFor(op).maxAttempts).toBe(1);
     expect(OP_TAP_CLASS[op]).toBe('no-tap');
   }
 });

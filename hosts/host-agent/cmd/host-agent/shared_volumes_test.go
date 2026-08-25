@@ -921,6 +921,18 @@ func TestSharedVolumeFuseArgsUseBoundDataRootCache(t *testing.T) {
 	if got := sharedVolumeArgValue(args, "--vfs-cache-max-size"); got != sharedVolumeVFSCacheMaxSize {
 		t.Fatalf("cache cap=%q want %q", got, sharedVolumeVFSCacheMaxSize)
 	}
+	if got := sharedVolumeArgValue(args, "--vfs-cache-max-age"); got != sharedVolumeVFSCacheMaxAge {
+		t.Fatalf("cache max age=%q want %q", got, sharedVolumeVFSCacheMaxAge)
+	}
+	if got := sharedVolumeArgValue(args, "--vfs-cache-poll-interval"); got != sharedVolumeVFSCachePollInterval {
+		t.Fatalf("cache poll interval=%q want %q", got, sharedVolumeVFSCachePollInterval)
+	}
+	if got := sharedVolumeArgValue(args, "--vfs-handle-caching"); got != sharedVolumeVFSHandleCaching {
+		t.Fatalf("handle cache=%q want %q", got, sharedVolumeVFSHandleCaching)
+	}
+	if got := sharedVolumeArgValue(args, "--poll-interval"); got != "0" {
+		t.Fatalf("remote poll interval=%q want 0", got)
+	}
 	if !strings.Contains(strings.Join(args, "\x00"), "--read-only") {
 		t.Fatal("read-only attachment did not pass rclone's enforced read-only option")
 	}
@@ -929,6 +941,77 @@ func TestSharedVolumeFuseArgsUseBoundDataRootCache(t *testing.T) {
 	}
 	if !slices.Contains(args, "--rc-no-auth") {
 		t.Fatal("loopback-only rclone RC endpoint cannot serve durability/identity probes without --rc-no-auth")
+	}
+}
+
+func TestSharedVolumeGuestMountIDFence(t *testing.T) {
+	execFn := func(_ string, cmd []string, _ time.Duration) (any, error) {
+		if got := strings.Join(cmd, " "); !strings.Contains(got, "/proc/self/mountinfo") || !strings.Contains(got, "virtiofs") {
+			t.Fatalf("mount identity probe=%q", got)
+		}
+		return map[string]any{"stdout": "481\n", "stderr": "", "exit_code": 0}, nil
+	}
+	id, mounted, err := sharedVolumeGuestMountIDWith(execFn, "sbx_test", "/mnt/shared")
+	if err != nil || !mounted || id != "481" {
+		t.Fatalf("mount identity=(%q,%v,%v), want (481,true,nil)", id, mounted, err)
+	}
+
+	absentFn := func(_ string, _ []string, _ time.Duration) (any, error) {
+		return map[string]any{"stdout": "absent\n", "stderr": "", "exit_code": 0}, nil
+	}
+	if id, mounted, err := sharedVolumeGuestMountIDWith(absentFn, "sbx_test", "/mnt/shared"); err != nil || mounted || id != "" {
+		t.Fatalf("absent mount identity=(%q,%v,%v)", id, mounted, err)
+	}
+
+	malformedFn := func(_ string, _ []string, _ time.Duration) (any, error) {
+		return map[string]any{"stdout": "481 extra\n", "stderr": "", "exit_code": 0}, nil
+	}
+	if _, _, err := sharedVolumeGuestMountIDWith(malformedFn, "sbx_test", "/mnt/shared"); err == nil {
+		t.Fatal("malformed guest mount identity was accepted")
+	}
+}
+
+func TestSharedVolumeOpenFileDrainUsesGuestMountIdentity(t *testing.T) {
+	execFn := func(_ string, cmd []string, timeout time.Duration) (any, error) {
+		script := strings.Join(cmd, " ")
+		for _, want := range []string{"/proc/[0-9]*/fdinfo/[0-9]*", "/proc/self/ns/mnt", "/proc/$pid/ns/mnt", "mnt_id:", "481", "65536"} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("guest fd fence missing %q: %s", want, script)
+			}
+		}
+		if timeout < time.Second {
+			t.Fatalf("guest fd fence timeout=%s", timeout)
+		}
+		return map[string]any{"stdout": "", "stderr": "", "exit_code": 0}, nil
+	}
+	if err := waitForSharedVolumeGuestOpenFilesWith(execFn, "sbx_test", "481", time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	busyFn := func(_ string, _ []string, _ time.Duration) (any, error) {
+		return map[string]any{"stdout": "", "stderr": "guest still has open shared-volume file descriptors", "exit_code": 75}, nil
+	}
+	if err := waitForSharedVolumeGuestOpenFilesWith(busyFn, "sbx_test", "481", time.Second); err == nil {
+		t.Fatal("open guest descriptor did not fail closed")
+	}
+}
+
+func TestHostInstallerPinsRcloneHandleCachingCapability(t *testing.T) {
+	b, err := os.ReadFile("../../../../infra/scripts/host-install.sh")
+	if err != nil {
+		t.Skipf("installer not reachable from here: %v", err)
+	}
+	installer := string(b)
+	for _, required := range []string{
+		"RCLONE_VERSION=1.75.0",
+		"RCLONE_DEB_SHA256=",
+		"sha256sum -c -",
+		"rclone mount --help",
+		"--vfs-handle-caching",
+	} {
+		if !strings.Contains(installer, required) {
+			t.Fatalf("host installer does not enforce %q", required)
+		}
 	}
 }
 

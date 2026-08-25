@@ -32,6 +32,18 @@ import (
 const (
 	sharedVolumeMountTimeout    = 15 * time.Second
 	sharedVolumeVFSCacheMaxSize = "10G"
+	// Shared Volumes intentionally use whole-object last-writer-wins semantics.
+	// rclone's writes cache otherwise retains a closed file for an hour by
+	// default, which let a second sandbox commit a newer object while the first
+	// continued to read its own stale bytes. Evict inactive write-cache entries
+	// after one second and scan each second. rclone also defaults to retaining a
+	// cached VFS handle for five seconds, so disable that closed-handle delay as
+	// well. This does not invalidate a still-open file descriptor or create
+	// strong consistency; it bounds the measured close-then-reopen visibility
+	// path without enabling remote polling (S3 has no change-notify API).
+	sharedVolumeVFSCacheMaxAge       = "1s"
+	sharedVolumeVFSCachePollInterval = "1s"
+	sharedVolumeVFSHandleCaching     = "0s"
 	// rclone treats vfs-cache-max-size as an eviction target, not a hard
 	// allocation ceiling. Each attachment therefore gets an ext4 loopback cache
 	// filesystem of exactly this size under DATA_ROOT; writes cannot consume past
@@ -44,6 +56,11 @@ const (
 	// is empty before it is allowed to terminate rclone.
 	sharedVolumeFlushTimeout   = 30 * time.Second
 	sharedVolumeRCPollInterval = 200 * time.Millisecond
+	// A successful guest umount fences new opens, but Linux can detach a FUSE
+	// mount while an existing guest file descriptor is still writable. Keep the
+	// virtio-fs device alive until the guest reports no fd for the detached mount
+	// ID, otherwise remove-device turns the writer's final bytes into EIO.
+	sharedVolumeOpenFileDrainTimeout = 30 * time.Second
 	// Supersession comes from restore admission. Bound the host work even if a
 	// malformed command carries an unreasonably large list; each valid record
 	// still uses its normal bounded rclone drain in parallel.
@@ -118,6 +135,7 @@ type sharedVolumeMount struct {
 	published          chan struct{}
 	publishOnce        sync.Once
 	guestDetached      bool // protected by cleanupMu
+	guestMountID       string
 	draining           bool // protected by cleanupMu
 	drained            bool // protected by cleanupMu; no process signal/Wait after true
 	degradeOnce        sync.Once
@@ -166,6 +184,8 @@ type sharedVolumeAttachmentMeta struct {
 	CleanupRequired    bool   `json:"cleanup_required,omitempty"`
 	DeviceMayExist     bool   `json:"device_may_exist,omitempty"`
 	GuestMountMayExist bool   `json:"guest_mount_may_exist,omitempty"`
+	GuestDetached      bool   `json:"guest_detached,omitempty"`
+	GuestMountID       string `json:"guest_mount_id,omitempty"`
 }
 
 var sharedVolumeMu sync.Mutex
@@ -620,6 +640,7 @@ func writeSharedVolumeMeta(m *sharedVolumeMount) error {
 		FusePID: fuse.pid, FuseStart: fuse.start, VirtiofsPID: virtiofs.pid, VirtiofsStart: virtiofs.start,
 		RCAddr: fuse.rcAddr, CleanupPhase: m.cleanupPhase,
 		CleanupRequired: m.cleanupRequired, DeviceMayExist: m.deviceMayExist, GuestMountMayExist: m.guestMountMayExist,
+		GuestDetached: m.guestDetached, GuestMountID: m.guestMountID,
 	}
 	return persistSharedVolumeMetaLocked(meta)
 }
@@ -701,6 +722,9 @@ func readSharedVolumeMeta(path string) (sharedVolumeAttachmentMeta, error) {
 	}
 	if m.Mode != "rw" && m.Mode != "ro" {
 		return sharedVolumeAttachmentMeta{}, fmt.Errorf("invalid attachment mode")
+	}
+	if m.GuestMountID != "" && !validSharedVolumeGuestMountID(m.GuestMountID) {
+		return sharedVolumeAttachmentMeta{}, fmt.Errorf("invalid guest mount identity")
 	}
 	for _, p := range []struct {
 		name  string
@@ -793,6 +817,11 @@ func sharedVolumeFuseArgs(c sharedVolumeConfig, source, hostMount, configPath, c
 	args := []string{"--config", configPath, "mount", "platinum-volume:" + c.Bucket + "/" + source, hostMount,
 		"--cache-dir", cacheDir,
 		"--vfs-cache-mode", "writes", "--vfs-cache-max-size", sharedVolumeVFSCacheMaxSize,
+		"--vfs-cache-max-age", sharedVolumeVFSCacheMaxAge, "--vfs-cache-poll-interval", sharedVolumeVFSCachePollInterval,
+		"--vfs-handle-caching", sharedVolumeVFSHandleCaching,
+		// Keep remote polling disabled. S3 lacks a cheap trustworthy change feed;
+		// bounded local VFS eviction above, not background bucket polling, is our
+		// visibility mechanism.
 		"--vfs-write-back", "1s", "--dir-cache-time", "1s", "--poll-interval", "0", "--umask", "077",
 		// rclone protects mount/listmounts and the VFS durability endpoints even
 		// on loopback. There is no guest route to host 127.0.0.1 and sandbox hosts
@@ -2091,6 +2120,102 @@ func sharedMountPathInUse(sandboxID, mountPath string) (bool, error) {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
+func validSharedVolumeGuestMountID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// sharedVolumeGuestMountID captures the kernel mount identity before umount.
+// Paths are insufficient after an unlink or rename; fdinfo's mnt_id remains
+// stable for every duplicated/inherited descriptor until the final close.
+func sharedVolumeGuestMountID(sandboxID, mountPath string) (string, bool, error) {
+	return sharedVolumeGuestMountIDWith(guestExec, sandboxID, mountPath)
+}
+
+func sharedVolumeGuestMountIDWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (string, bool, error) {
+	if err := validateSharedMountPath(mountPath); err != nil {
+		return "", false, err
+	}
+	// validateSharedMountPath excludes whitespace and backslashes, so field 5
+	// is directly comparable to the path rather than requiring mountinfo escape
+	// decoding. Confirm the separator's filesystem type to avoid fencing an
+	// unrelated mount that replaced the attachment path.
+	script := "mount_id=$(awk -v p=" + shellQuote(mountPath) + " '$5 == p { for (i = 6; i <= NF; i++) if ($i == \"-\" && $(i + 1) == \"virtiofs\") { print $1; exit } }' /proc/self/mountinfo) || exit 71; " +
+		"if [ -n \"$mount_id\" ]; then printf '%s\\n' \"$mount_id\"; else printf 'absent\\n'; fi"
+	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 5*time.Second)
+	if err != nil {
+		return "", false, fmt.Errorf("capture guest shared-volume mount identity: %w", err)
+	}
+	rm, ok := r.(map[string]any)
+	if !ok || exitCodeOf(rm) != 0 {
+		return "", false, fmt.Errorf("capture guest shared-volume mount identity failed (exit=%d): %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"])))
+	}
+	id := strings.TrimSpace(asString(rm["stdout"]))
+	if id == "absent" {
+		return "", false, nil
+	}
+	if !validSharedVolumeGuestMountID(id) {
+		return "", false, fmt.Errorf("guest returned malformed shared-volume mount identity %q", id)
+	}
+	return id, true, nil
+}
+
+func waitForSharedVolumeGuestOpenFiles(sandboxID, mountID string, timeout time.Duration) error {
+	return waitForSharedVolumeGuestOpenFilesWith(guestExec, sandboxID, mountID, timeout)
+}
+
+func waitForSharedVolumeGuestOpenFilesWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountID string, timeout time.Duration) error {
+	if !validSharedVolumeGuestMountID(mountID) {
+		return fmt.Errorf("invalid guest shared-volume mount identity")
+	}
+	if timeout <= 0 {
+		return fmt.Errorf("invalid guest shared-volume open-file drain timeout")
+	}
+	// Inspect kernel fdinfo rather than file paths: this catches renamed,
+	// unlinked, inherited, and duplicated descriptors. A normal umount has
+	// already stopped new path lookups. Races with exiting processes disappear
+	// between -e and grep and are harmless; persistent read errors, an excessive
+	// descriptor count, and timeout all fail closed while the backend is alive.
+	iterations := int(timeout / (250 * time.Millisecond))
+	if iterations < 1 {
+		iterations = 1
+	}
+	script := "target=" + shellQuote(mountID) + "; iteration=0; " +
+		"namespace=$(readlink /proc/self/ns/mnt) || { echo 'cannot read guest mount namespace' >&2; exit 74; }; " +
+		"while [ \"$iteration\" -lt " + fmt.Sprintf("%d", iterations) + " ]; do " +
+		"busy=0; scanned=0; last_pid=''; same_namespace=0; " +
+		"for info in /proc/[0-9]*/fdinfo/[0-9]*; do " +
+		"[ -e \"$info\" ] || continue; pid=${info#/proc/}; pid=${pid%%/*}; " +
+		"if [ \"$pid\" != \"$last_pid\" ]; then last_pid=$pid; proc_namespace=$(readlink \"/proc/$pid/ns/mnt\" 2>/dev/null); ns_rc=$?; " +
+		"if [ \"$ns_rc\" -ne 0 ]; then if [ -e \"/proc/$pid\" ]; then echo 'guest mount namespace became unreadable' >&2; exit 74; fi; same_namespace=0; " +
+		"elif [ \"$proc_namespace\" = \"$namespace\" ]; then same_namespace=1; else same_namespace=0; fi; fi; " +
+		"[ \"$same_namespace\" -eq 1 ] || continue; scanned=$((scanned + 1)); " +
+		"if [ \"$scanned\" -gt 65536 ]; then echo 'guest fdinfo scan limit exceeded' >&2; exit 72; fi; " +
+		"grep -Eq \"^mnt_id:[[:space:]]+$target[[:space:]]*$\" \"$info\" 2>/dev/null; rc=$?; " +
+		"if [ \"$rc\" -eq 0 ]; then busy=1; break; fi; " +
+		"if [ \"$rc\" -gt 1 ] && [ -e \"$info\" ]; then echo 'guest fdinfo became unreadable' >&2; exit 73; fi; " +
+		"done; " +
+		"if [ \"$busy\" -eq 0 ]; then exit 0; fi; " +
+		"iteration=$((iteration + 1)); sleep 0.25; done; " +
+		"echo 'guest still has open shared-volume file descriptors' >&2; exit 75"
+	r, err := execFn(sandboxID, []string{"sh", "-c", script}, timeout+5*time.Second)
+	if err != nil {
+		return fmt.Errorf("inspect guest shared-volume file descriptors: %w", err)
+	}
+	rm, ok := r.(map[string]any)
+	if !ok || exitCodeOf(rm) != 0 {
+		return fmt.Errorf("guest shared-volume open-file drain failed (exit=%d): %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"])))
+	}
+	return nil
+}
+
 // mountSharedVolumeInGuest waits for the hot-plugged virtio-fs PCI device to
 // finish probing before treating the attachment as published. Cloud
 // Hypervisor's add-fs returns once the PCI device is advertised, slightly
@@ -2410,27 +2535,52 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 	if guestLive && m.guestMountMayExist && !m.guestDetached {
 		vmsMu.Lock()
 		v := vms[m.SandboxID]
-		apiSock := ""
+		originalEpochLive := false
 		if v != nil && v.epoch == m.Epoch {
 			if current := v.sharedVolumes[m.AttachmentID]; current == nil || current == m {
-				apiSock = v.apiSock
+				originalEpochLive = true
 			}
 		}
 		vmsMu.Unlock()
-		if apiSock == "" {
+		if !originalEpochLive {
 			return fmt.Errorf("shared-volume attachment %s is no longer attached to its original VM epoch; refusing to touch a replacement guest", m.AttachmentID)
+		}
+		mountID, mounted, err := sharedVolumeGuestMountID(m.SandboxID, m.MountPath)
+		if err != nil {
+			return err
+		}
+		if mounted {
+			if m.guestMountID != "" && m.guestMountID != mountID {
+				return fmt.Errorf("guest shared-volume mount identity changed from %s to %s; refusing ambiguous detach", m.guestMountID, mountID)
+			}
+			m.guestMountID = mountID
+			m.cleanupPhase = "guest-unmount-fenced"
+			if err := writeSharedVolumeMeta(m); err != nil {
+				return fmt.Errorf("persist shared-volume guest mount identity: %w", err)
+			}
+		} else if m.guestMountID == "" {
+			// Without the pre-unmount mount ID there is no safe way to prove that
+			// an already-detached guest descriptor has finished writing.
+			return fmt.Errorf("guest shared-volume mount is absent without a persisted mount identity; preserving backend")
 		}
 		// A normal (not lazy) guest unmount is the fence between a running guest
 		// and the host FUSE cache.  If it fails, leave every backend alive and
 		// return an observable error; disconnecting rclone here would turn open
 		// file handles into EIO and can lose the final write-back window.
-		guestDrain := "if grep -F -- " + shellQuote(" "+m.MountPath+" ") + " /proc/mounts >/dev/null; then sync; sync; umount " + shellQuote(m.MountPath) + "; fi"
-		r, err := guestExec(m.SandboxID, []string{"sh", "-c", guestDrain}, 15*time.Second)
-		if err != nil {
-			return fmt.Errorf("guest shared-volume unmount: %w", err)
-		}
-		if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) != 0 {
-			return fmt.Errorf("guest shared-volume unmount failed (exit=%d): %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"])))
+		if mounted {
+			guestDrain := "sync; sync; umount " + shellQuote(m.MountPath)
+			r, execErr := guestExec(m.SandboxID, []string{"sh", "-c", guestDrain}, 15*time.Second)
+			if execErr != nil {
+				// A lost reply is ambiguous. Probe only mount metadata: if the old
+				// identity is absent, continue with its already-persisted fd fence;
+				// otherwise preserve the live mount and surface the transport error.
+				_, stillMounted, probeErr := sharedVolumeGuestMountID(m.SandboxID, m.MountPath)
+				if probeErr != nil || stillMounted {
+					return fmt.Errorf("guest shared-volume unmount: %w", execErr)
+				}
+			} else if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) != 0 {
+				return fmt.Errorf("guest shared-volume unmount failed (exit=%d): %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"])))
+			}
 		}
 		// From this point the guest no longer has the mount, even if the
 		// following remove-device or rclone drain fails. Keep that fact in the
@@ -2442,20 +2592,19 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 		if err := writeSharedVolumeMeta(m); err != nil {
 			return fmt.Errorf("persist shared-volume guest-unmounted state: %w", err)
 		}
-		// remove-device closes the vhost-user client. Tell the supervisor this
-		// is teardown before that close so it never mistakes it for a transport
-		// outage and races a respawn/remount against this drain.
-		markSharedVolumeVirtiofsdDisconnecting(m)
-		if err := chRemoveSharedFS(apiSock, m); err != nil {
-			return fmt.Errorf("shared-volume remove-fs: %w", err)
-		}
-		m.deviceMayExist = false
-		m.cleanupPhase = "device-removed"
-		if err := writeSharedVolumeMeta(m); err != nil {
-			return fmt.Errorf("persist shared-volume device-removed state: %w", err)
-		}
 	}
 	if guestLive && m.deviceMayExist {
+		if m.guestDetached {
+			if !validSharedVolumeGuestMountID(m.guestMountID) {
+				return fmt.Errorf("detached guest shared-volume has no valid mount identity; preserving backend")
+			}
+			// umount prevents new opens, but existing descriptors remain writable.
+			// Wait on their kernel mount identity before disconnecting virtio-fs;
+			// the rclone queue drain below then proves final bytes reached S3.
+			if err := waitForSharedVolumeGuestOpenFiles(m.SandboxID, m.guestMountID, sharedVolumeOpenFileDrainTimeout); err != nil {
+				return fmt.Errorf("wait for guest open files before shared-volume detach: %w", err)
+			}
+		}
 		vmsMu.Lock()
 		v := vms[m.SandboxID]
 		apiSock := ""
@@ -2473,6 +2622,10 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 			return fmt.Errorf("shared-volume remove-fs: %w", err)
 		}
 		m.deviceMayExist = false
+		m.cleanupPhase = "device-removed"
+		if err := writeSharedVolumeMeta(m); err != nil {
+			return fmt.Errorf("persist shared-volume device-removed state: %w", err)
+		}
 	}
 	if err := drainSharedVolumeHost(m); err != nil {
 		return err
@@ -2632,6 +2785,7 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 		if r, err := guestExec(m.SandboxID, []string{"sh", "-c", script}, 15*time.Second); err == nil {
 			if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) == 0 {
 				m.guestDetached = false
+				m.guestMountID = ""
 				m.guestMountMayExist = true
 				m.cleanupRequired = false
 				m.cleanupPhase = "attached"
@@ -2678,6 +2832,7 @@ func restoreSharedVolumeAfterFailedPauseLocked(m *sharedVolumeMount) error {
 		return fail("guest mount", fmt.Errorf("exit=%d: %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"]))))
 	}
 	m.guestDetached = false
+	m.guestMountID = ""
 	m.guestMountMayExist = true
 	m.cleanupRequired = false
 	m.cleanupPhase = "attached"
@@ -3170,6 +3325,8 @@ func sharedVolumeMountFromMeta(meta sharedVolumeAttachmentMeta, attachmentDir, j
 		RCAddr:          meta.RCAddr,
 		cleanupRequired: meta.CleanupRequired, cleanupPhase: meta.CleanupPhase,
 		deviceMayExist: meta.DeviceMayExist, guestMountMayExist: meta.GuestMountMayExist,
+		guestDetached: meta.GuestDetached || meta.CleanupPhase == "guest-unmounted" || meta.CleanupPhase == "device-removed",
+		guestMountID:  meta.GuestMountID,
 	}
 }
 
