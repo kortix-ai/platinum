@@ -1084,6 +1084,10 @@ func TestSharedVolumeFuseArgsUseBoundDataRootCache(t *testing.T) {
 	if got := sharedVolumeArgValue(args, "--poll-interval"); got != "0" {
 		t.Fatalf("remote poll interval=%q want 0", got)
 	}
+	joined := strings.Join(args, "\x00")
+	if !strings.Contains(joined, "--exclude\x00/.platinum-dir") || !strings.Contains(joined, "--exclude\x00**/.platinum-dir") {
+		t.Fatalf("direct-API directory markers are not hidden at the FUSE boundary: %#v", args)
+	}
 	if !strings.Contains(strings.Join(args, "\x00"), "--read-only") {
 		t.Fatal("read-only attachment did not pass rclone's enforced read-only option")
 	}

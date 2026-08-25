@@ -104,6 +104,88 @@ describe('Shared Volume copy and move', () => {
     expect(signed).toBe(false);
     expect(deleted).toBe(false);
   });
+
+  test('embedded S3 error in HTTP 200 never deletes a move source', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let deleted = false;
+    (storage as any).client = { file: () => ({
+      exists: async () => true,
+      delete: async () => { deleted = true; },
+    }) };
+    (storage as any).signer = { fetch: async () => new Response(
+      '<Error><Code>SlowDown</Code><Message>retry later</Message></Error>',
+      { status: 200 },
+    ) };
+
+    await expect(storage.copy('source.bin', 'copy.bin')).rejects.toThrow('SlowDown');
+    await expect(storage.move('source.bin', 'moved.bin')).rejects.toThrow('SlowDown');
+    expect(deleted).toBe(false);
+  });
+
+  test('staged upload is retained when a 200 CopyObject body is malformed', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let stagingDeleted = false;
+    (storage as any).client = { file: () => ({
+      delete: async () => { stagingDeleted = true; },
+    }) };
+    (storage as any).signer = { fetch: async () => new Response('', { status: 200 }) };
+
+    await expect(storage.commitStaged('vup_01ABC', 'destination.bin')).rejects.toThrow('invalid S3 success response');
+    expect(stagingDeleted).toBe(false);
+  });
+
+  test('accepts a complete CopyObjectResult before deleting the move source', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let deleted = false;
+    (storage as any).client = { file: () => ({
+      exists: async () => true,
+      delete: async () => { deleted = true; },
+    }) };
+    (storage as any).signer = { fetch: async () => new Response(
+      '<CopyObjectResult><ETag>&quot;abc123&quot;</ETag><LastModified>2026-08-24T00:00:00Z</LastModified></CopyObjectResult>',
+      { status: 200 },
+    ) };
+
+    await expect(storage.move('source.bin', 'moved.bin')).resolves.toBeUndefined();
+    expect(deleted).toBe(true);
+  });
+
+  test('lost write ownership stops a staged commit before live mutation', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let signed = false;
+    let stagingDeleted = false;
+    (storage as any).client = { file: () => ({ delete: async () => { stagingDeleted = true; } }) };
+    (storage as any).signer = { fetch: async () => {
+      signed = true;
+      return new Response('<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>', { status: 200 });
+    } };
+
+    await expect(storage.commitStaged('vup_01ABC', 'destination.bin', async () => {
+      throw new Error('write ownership expired');
+    })).rejects.toThrow('ownership expired');
+    expect(signed).toBe(false);
+    expect(stagingDeleted).toBe(false);
+  });
+
+  test('lost ownership after move copy retains the source object', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let deleted = false;
+    let guards = 0;
+    (storage as any).client = { file: () => ({
+      exists: async () => true,
+      delete: async () => { deleted = true; },
+    }) };
+    (storage as any).signer = { fetch: async () => new Response(
+      '<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>', { status: 200 },
+    ) };
+
+    await expect(storage.move('source.bin', 'moved.bin', async () => {
+      guards += 1;
+      if (guards === 2) throw new Error('write ownership expired');
+    })).rejects.toThrow('ownership expired');
+    expect(guards).toBe(2);
+    expect(deleted).toBe(false);
+  });
 });
 
 describe('Shared Volume destructive reaping', () => {
@@ -182,6 +264,24 @@ describe('Shared Volume destructive reaping', () => {
     expect(removed).toEqual([]);
   });
 
+  test('failed bounded deletion settles every started worker before returning', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
+    const keys = Array.from({ length: 32 }, (_, index) => `${prefix}${index}`);
+    let settled = 0;
+    (storage as any).listRecursive = async () => ({ keys, nextCursor: undefined });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => {
+      if (key === keys[0]) throw new Error('injected delete failure');
+      await Bun.sleep(20);
+      settled += 1;
+    } }) };
+
+    await expect(storage.removeDirectory('datasets')).rejects.toThrow('injected delete failure');
+    const settledAtReturn = settled;
+    await Bun.sleep(40);
+    expect(settled).toBe(settledAtReturn);
+  });
+
   test('list hides the internal marker when listing inside an empty directory', () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
     const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/';
@@ -243,6 +343,14 @@ describe('Shared Volume immutable snapshot namespace', () => {
     expect(storage.snapshotPrefix('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF');
     expect(storage.snapshotManifestKey('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF/manifest.json');
     expect(() => storage.snapshotPrefix('../bad')).toThrow(SharedVolumePathError);
+  });
+
+  test('snapshot manifests preserve mounted non-NFC names but reject root marker collisions', () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    expect((storage as any).validSnapshotObjects([{ path: 'cafe\u0301.txt', size: 1 }])).toBe(true);
+    expect((storage as any).validSnapshotObjects([{ path: 'empty/.platinum-dir', size: 0 }])).toBe(true);
+    expect((storage as any).validSnapshotObjects([{ path: '.platinum-dir', size: 0 }])).toBe(false);
+    expect((storage as any).validSnapshotObjects([{ path: 'bad/.platinum-dir/file', size: 1 }])).toBe(false);
   });
 
   test('refuses an incomplete generation before deleting live data', async () => {

@@ -109,6 +109,10 @@ async function withReservationHeartbeat<T>(reservationId: string, operation: () 
   }
 }
 
+class SharedVolumeWriteLeaseLostError extends Error {
+  constructor() { super('Shared Volume write ownership expired or was revoked; retry the operation'); }
+}
+
 export function validateVolumeName(input: string): string {
   const name = input.trim();
   if (!name) throw new Error('volume name must not be empty');
@@ -702,7 +706,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'direct shared upload exceeds the control-plane request limit', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
       }
       let reservationId: string | undefined;
-      const written = await withSharedWriteLease(shared.volume.id, async () => {
+      const written = await withSharedWriteLease(shared.volume.id, async (guard) => {
         const [usage, old] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
         const projected = usage.sizeBytes - (old?.size ?? 0) + contentLength;
         const cap = Math.min(shared.volume.sizeGb, sharedVolumeLimits(shared.volume.orgId).sharedVolumeMaxSizeGiB) * DIRECT_UPLOAD_QUOTA_BYTES_PER_GB;
@@ -719,7 +723,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             throw new SharedVolumeQuotaError(`direct upload body size ${actual} did not match declared Content-Length ${contentLength}`);
           }
           commitAttempted = true;
-          await withReservationHeartbeat(reservationId, () => shared.store.commitStaged(uploadId, path));
+          await withReservationHeartbeat(reservationId, () => shared.store.commitStaged(uploadId, path, guard));
           return actual;
         } catch (error) {
           // Release only after provider cleanup is proven. If cleanup is
@@ -792,10 +796,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { path } = z.object({ path: z.string() }).parse(await c.req.json());
       const reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'upload', bytes: 0, objectCount: 1 });
       try {
-        await withSharedWriteLease(shared.volume.id, async () => {
+        await withSharedWriteLease(shared.volume.id, async (guard) => {
           const [usage, existing] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
           if (!existing && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`mkdir exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
-          await shared.store.mkdir(path);
+          await shared.store.mkdir(path, guard);
         });
         await recordSharedUsage(shared.volume.id, shared.store);
       } finally {
@@ -815,7 +819,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const body = await c.req.json().catch(() => ({}));
       const path = z.string().parse(body.path ?? c.req.query('path'));
       const recursive = body.recursive === true || c.req.query('recursive') === 'true';
-      const removed = await withSharedWriteLease(shared.volume.id, () => recursive ? shared.store.removeDirectory(path) : shared.store.remove(path).then((didRemove) => didRemove ? 1 : 0));
+      const removed = await withSharedWriteLease(shared.volume.id, (guard) => recursive ? shared.store.removeDirectory(path, undefined, guard) : shared.store.remove(path, guard).then((didRemove) => didRemove ? 1 : 0));
       if (removed === 0 && !recursive) return c.json({ error: 'file not found' }, 404);
       await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), recursive ? 'shared_volume.directory_delete' : 'shared_volume.file_delete', shared.volume.id, c, { path, recursive, deleted: removed }, shared.volume.orgId);
@@ -831,7 +835,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
       let reservationId: string | undefined;
-      await withSharedWriteLease(shared.volume.id, async () => {
+      await withSharedWriteLease(shared.volume.id, async (guard) => {
         const [usage, source, destination] = await Promise.all([
           shared.store.usage(),
           shared.store.stat(body.source_path),
@@ -846,7 +850,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const growth = Math.max(0, source.size - (destination?.size ?? 0));
         await recordSharedUsage(shared.volume.id, shared.store);
         reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: growth, volumeBytes: growth, objectCount: destination ? 0 : 1, ttlSeconds: 24 * 3600 });
-        try { await withReservationHeartbeat(reservationId, () => shared.store.copy(body.source_path, body.destination_path)); }
+        try { await withReservationHeartbeat(reservationId, () => shared.store.copy(body.source_path, body.destination_path, guard)); }
         catch (error) {
           // CopyObject is atomic, but a transport failure can make its outcome
           // ambiguous. Re-account provider state before releasing admission.
@@ -871,7 +875,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
       let reservationId: string | undefined;
-      await withSharedWriteLease(shared.volume.id, async () => {
+      await withSharedWriteLease(shared.volume.id, async (guard) => {
         const [usage, source, destination] = await Promise.all([
           shared.store.usage(),
           shared.store.stat(body.source_path),
@@ -887,7 +891,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
         if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`move exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit during its non-atomic copy phase`);
         reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: source.size, objectCount: destination ? 0 : 1 });
-        try { await withReservationHeartbeat(reservationId, () => shared.store.move(body.source_path, body.destination_path)); }
+        try { await withReservationHeartbeat(reservationId, () => shared.store.move(body.source_path, body.destination_path, guard)); }
         catch (error) {
           // Move is copy+delete, so an interrupted source deletion can leave
           // both objects. Keep that physical duplicate charged before release.
@@ -1666,7 +1670,7 @@ function snapshotAdmissionError(c: any, admitted: Exclude<SnapshotAdmission, 'ok
  * lease is refreshed while the request is alive, so a CP crash eventually
  * unwedges snapshot admission without consuming one DB connection per upload.
  */
-async function withSharedWriteLease<T>(volumeId: string, fn: () => Promise<T>): Promise<T> {
+async function withSharedWriteLease<T>(volumeId: string, fn: (guard: () => Promise<void>) => Promise<T>): Promise<T> {
   const leaseId = `vwlease_${ulid()}`;
   const leaseMs = 30 * 60_000;
   const admitted = await db.transaction(async (tx) => {
@@ -1708,8 +1712,33 @@ async function withSharedWriteLease<T>(volumeId: string, fn: () => Promise<T>): 
       .catch((error) => console.error(`[shared-volumes] could not refresh write lease ${leaseId}: ${String(error)}`));
   }, 5 * 60_000);
   refresh.unref?.();
+  // Renew under the volume-row lock immediately before each externally visible
+  // S3 mutation. Delete/snapshot admission takes this same lock and checks the
+  // renewed lease, so a stale worker that resumes after its lease expired can
+  // no longer recreate data beneath a completed tombstone or mutate a snapshot.
+  const guard = async (): Promise<void> => {
+    const owned = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sqlExpr`
+        SELECT id, deleted_at, snapshotting_at
+          FROM ${volumes}
+         WHERE id = ${volumeId}
+         FOR UPDATE
+      `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
+      if (!rows[0] || rows[0].deleted_at || rows[0].snapshotting_at) return false;
+      const renewed = await tx.update(volumeWriteLeases)
+        .set({ expiresAt: new Date(Date.now() + leaseMs) })
+        .where(and(
+          eq(volumeWriteLeases.id, leaseId),
+          eq(volumeWriteLeases.volumeId, volumeId),
+          sqlExpr`${volumeWriteLeases.expiresAt} > NOW()`,
+        ))
+        .returning({ id: volumeWriteLeases.id });
+      return renewed.length === 1;
+    });
+    if (!owned) throw new SharedVolumeWriteLeaseLostError();
+  };
   try {
-    return await fn();
+    return await fn(guard);
   } finally {
     clearInterval(refresh);
     await db.delete(volumeWriteLeases).where(eq(volumeWriteLeases.id, leaseId)).catch((error) => {
@@ -1776,7 +1805,7 @@ function sharedFileError(c: any, error: unknown): Response {
   if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
     return c.json({ error: error.message }, 400);
   }
-  if (error instanceof SharedVolumeSnapshotBusyError || error instanceof SharedVolumeQuotaError || error instanceof SharedVolumeWriteBusyError) {
+  if (error instanceof SharedVolumeSnapshotBusyError || error instanceof SharedVolumeQuotaError || error instanceof SharedVolumeWriteBusyError || error instanceof SharedVolumeWriteLeaseLostError) {
     return c.json({ error: error.message }, 409);
   }
   // Do not reflect provider errors: they can contain endpoint details and must

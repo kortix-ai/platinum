@@ -949,6 +949,11 @@ func sharedVolumeFuseArgs(c sharedVolumeConfig, source, hostMount, configPath, c
 		// bounded local VFS eviction above, not background bucket polling, is our
 		// visibility mechanism.
 		"--vfs-write-back", "1s", "--dir-cache-time", "1s", "--poll-interval", "0", "--umask", "077",
+		// Direct-API empty-directory markers are implementation metadata. Keep
+		// them out of the guest namespace in both directions: otherwise a guest
+		// can overwrite/remove a marker, or create a root marker that makes a
+		// subsequently-ready snapshot impossible to restore.
+		"--exclude", "/.platinum-dir", "--exclude", "**/.platinum-dir",
 		// rclone requires --rc-no-auth for the VFS and PID endpoints. Its listener
 		// is never TCP: it is a per-attachment Unix socket under a root-owned 0700
 		// directory and is chmod 0600 before the first request. That filesystem

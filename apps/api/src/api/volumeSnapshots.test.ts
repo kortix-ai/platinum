@@ -27,18 +27,20 @@ test('direct upload presigns stay disabled until their quota and snapshot barrie
 test('direct writes use expiring DB leases without holding a transaction across S3 I/O', () => {
   expect(source).toContain('tx.insert(volumeWriteLeases)');
   expect(source).toContain('expiresAt: new Date(Date.now() + leaseMs)');
-  expect(source).toContain('return await fn();');
+  expect(source).toContain('return await fn(guard);');
   const helper = source.slice(source.indexOf('async function withSharedWriteLease'), source.indexOf('async function recordSharedUsage'));
-  expect(helper.indexOf('return await fn();')).toBeGreaterThan(helper.lastIndexOf('db.transaction'));
+  expect(helper.indexOf('return await fn(guard);')).toBeGreaterThan(helper.lastIndexOf('const guard'));
   expect(helper).toContain('db.delete(volumeWriteLeases)');
   expect(helper).toContain('if (active.length) throw new SharedVolumeWriteBusyError()');
   expect(helper.indexOf('if (active.length)')).toBeLessThan(helper.indexOf('tx.insert(volumeWriteLeases)'));
+  expect(helper).toContain('sqlExpr`${volumeWriteLeases.expiresAt} > NOW()`');
+  expect(helper).toContain('if (!owned) throw new SharedVolumeWriteLeaseLostError()');
 });
 
 test('direct uploads stage before replacing the live object', () => {
   expect(source).toContain('shared.store.putStaged(uploadId');
   expect(source).toContain('if (actual !== contentLength)');
-  expect(source).toContain('shared.store.commitStaged(uploadId, path)');
+  expect(source).toContain('shared.store.commitStaged(uploadId, path, guard)');
   expect(source).toContain('shared.store.discardStaged(uploadId)');
   expect(source.indexOf('putStaged(uploadId')).toBeLessThan(source.indexOf('commitStaged(uploadId'));
 });

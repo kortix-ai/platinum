@@ -132,6 +132,29 @@ function xmlText(xml: string, tag: string): string | undefined {
   return match ? xmlUnescape(match[1]) : undefined;
 }
 
+/** Validate a relative key observed from the mounted S3 namespace. Unlike the
+ * direct API boundary this preserves valid non-NFC Linux filenames exactly,
+ * while still refusing key shapes that cannot round-trip through a restore. */
+function validateStoredRelativePath(input: string): string {
+  if (!input || input === '.platinum-dir' || input.startsWith('/') || input.includes('\0') || input.includes('\uFFFD')) {
+    throw new SharedVolumePathError('stored object path is malformed');
+  }
+  const encoded = new TextEncoder().encode(input);
+  if (encoded.byteLength > 1024) throw new SharedVolumePathError('stored object path exceeds S3 key limits');
+  if (new TextDecoder('utf-8', { fatal: true }).decode(encoded) !== input) throw new SharedVolumePathError('stored object path is malformed');
+  if (/[\u0000-\u001f\u007f]/.test(input)) throw new SharedVolumePathError('stored object path contains a control character');
+  const parts = input.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) throw new SharedVolumePathError('stored object path cannot be restored safely');
+  if (parts.some((part, index) => part === '.platinum-dir' && index !== parts.length - 1)) {
+    throw new SharedVolumePathError('stored object path collides with directory metadata');
+  }
+  return input;
+}
+
+function isDirectoryMarkerPath(path: string): boolean {
+  return path.endsWith('/.platinum-dir');
+}
+
 export type SharedVolumeListEntry = { path: string; size: number; etag?: string; lastModified?: string; type: 'file' | 'directory' };
 export type SharedVolumeListPage = { entries: SharedVolumeListEntry[]; nextCursor?: string };
 export type SharedVolumeUsage = { sizeBytes: number; objectCount: number };
@@ -147,6 +170,8 @@ export type SharedVolumeSnapshotManifest = {
 };
 type SnapshotGuard = () => Promise<void>;
 const noSnapshotGuard: SnapshotGuard = async () => {};
+export type SharedVolumeMutationGuard = () => Promise<void>;
+const noMutationGuard: SharedVolumeMutationGuard = async () => {};
 
 /**
  * A tenant-scoped object namespace.  No method accepts a raw S3 key, so callers
@@ -205,9 +230,10 @@ export class SharedVolumeStorage {
     if (await file.exists()) await file.delete();
   }
 
-  async commitStaged(uploadId: string, path: string): Promise<void> {
+  async commitStaged(uploadId: string, path: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     const source = this.uploadKey(uploadId);
-    await this.copyObjectKey(source, this.key(path));
+    await this.copyObjectKey(source, this.key(path), guard);
+    await guard();
     await this.client.file(source).delete();
   }
 
@@ -259,15 +285,17 @@ export class SharedVolumeStorage {
     return { ...markerStat, type: 'directory' } as Bun.S3Stats;
   }
 
-  async remove(path: string): Promise<boolean> {
+  async remove(path: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<boolean> {
     const file = this.file(path);
     if (!await file.exists()) return false;
+    await guard();
     await file.delete();
     return true;
   }
 
-  async mkdir(path: string): Promise<void> {
+  async mkdir(path: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     const dir = validateRelativePath(path);
+    await guard();
     await this.client.file(`${this.root}/${dir}/.platinum-dir`).write('', { type: 'application/x-platinum-directory' });
   }
 
@@ -344,8 +372,14 @@ export class SharedVolumeStorage {
         if (!entry.key.startsWith(sourcePrefix)) continue;
         await guard();
         const relative = entry.key.slice(sourcePrefix.length);
+        // A root marker can only predate the mount-boundary filter (or have
+        // been injected out of band); it represents no logical directory and
+        // must never poison a ready generation. Nested markers remain part of
+        // the generation so empty directories round-trip.
+        if (relative === '.platinum-dir') continue;
+        validateStoredRelativePath(relative);
         await this.copyObjectKey(entry.key, `${destinationPrefix}${relative}`);
-        if (!entry.key.endsWith('/.platinum-dir')) {
+        if (!isDirectoryMarkerPath(relative)) {
           sizeBytes += entry.size;
           objectCount += 1;
         }
@@ -356,7 +390,9 @@ export class SharedVolumeStorage {
     // list used to issue copies. This catches a provider accepting a copy that
     // did not become readable before the ready manifest is published.
     const copied = await this.listAllRecursive(destinationPrefix);
-    const expected = await this.listAllRecursive(sourcePrefix);
+    const expected = (await this.listAllRecursive(sourcePrefix))
+      .filter((entry) => entry.key.slice(sourcePrefix.length) !== '.platinum-dir');
+    for (const entry of expected) validateStoredRelativePath(entry.key.slice(sourcePrefix.length));
     const expectedShape = expected.map((entry) => ({ path: entry.key.slice(sourcePrefix.length), size: entry.size }))
       .sort((a, b) => a.path.localeCompare(b.path));
     const copiedShape = copied.map((entry) => ({ path: entry.key.slice(destinationPrefix.length), size: entry.size }))
@@ -452,7 +488,7 @@ export class SharedVolumeStorage {
   }
 
   /** Destination object creation is atomic; move is necessarily copy then delete. */
-  async copy(sourcePath: string, destinationPath: string): Promise<void> {
+  async copy(sourcePath: string, destinationPath: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     if (!await this.file(sourcePath).exists()) throw new SharedVolumeNotFoundError('source object not found');
     const source = this.key(sourcePath);
     const destination = this.key(destinationPath);
@@ -460,21 +496,18 @@ export class SharedVolumeStorage {
     // reach its destructive source-delete phase. Treat both as an idempotent
     // no-op after proving that the source exists.
     if (source === destination) return;
-    const url = this.objectUrl(destination);
-    const copySource = `/${this.cfg.bucket}/${encodeKey(source)}`;
-    const response = await this.signer.fetch(url, { method: 'PUT', headers: { 'x-amz-copy-source': copySource } });
-    if (!response.ok) throw new Error(`object copy failed (${response.status})`);
+    await this.copyObjectKey(source, destination, guard);
   }
 
-  async move(sourcePath: string, destinationPath: string): Promise<void> {
+  async move(sourcePath: string, destinationPath: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     const source = this.key(sourcePath);
     const destination = this.key(destinationPath);
     if (source === destination) {
       if (!await this.file(sourcePath).exists()) throw new SharedVolumeNotFoundError('source object not found');
       return;
     }
-    await this.copy(sourcePath, destinationPath);
-    await this.remove(sourcePath);
+    await this.copy(sourcePath, destinationPath, guard);
+    await this.remove(sourcePath, guard);
   }
 
   async list(path = '', cursor?: string, limit = 100): Promise<SharedVolumeListPage> {
@@ -498,7 +531,7 @@ export class SharedVolumeStorage {
    * zero partial mutation. Volume tombstone deletion has its own asynchronous,
    * bounded reaper and is intentionally not routed through this method.
    */
-  async removeDirectory(path: string, maxObjects = SHARED_VOLUME_DIRECTORY_DELETE_MAX_OBJECTS): Promise<number> {
+  async removeDirectory(path: string, maxObjects = SHARED_VOLUME_DIRECTORY_DELETE_MAX_OBJECTS, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<number> {
     if (!Number.isInteger(maxObjects) || maxObjects < 1) throw new Error('invalid recursive directory delete limit');
     const clean = validateRelativePath(path);
     const prefix = `${this.root}/${clean}/`;
@@ -514,7 +547,10 @@ export class SharedVolumeStorage {
       seenCursors.add(page.nextCursor);
       cursor = page.nextCursor;
     }
-    await deleteBounded(keys, (key) => this.client.file(key).delete());
+    await deleteBounded(keys, async (key) => {
+      await guard();
+      await this.client.file(key).delete();
+    });
     return keys.length;
   }
 
@@ -580,11 +616,26 @@ export class SharedVolumeStorage {
     return { entries, nextCursor: xmlText(xml, 'NextContinuationToken') };
   }
 
-  private async copyObjectKey(source: string, destination: string): Promise<void> {
+  private async copyObjectKey(source: string, destination: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     const url = this.objectUrl(destination);
     const copySource = `/${this.cfg.bucket}/${encodeKey(source)}`;
+    await guard();
     const response = await this.signer.fetch(url, { method: 'PUT', headers: { 'x-amz-copy-source': copySource }, signal: AbortSignal.timeout(30_000) });
+    // CopyObject is unusual: S3-compatible providers may return HTTP 200 and
+    // then report a throttling/storage failure inside an XML <Error> body. The
+    // body must be consumed and validated before callers delete the source or
+    // publish a snapshot/staged upload. Treat empty or malformed success bodies
+    // as failure too; a real CopyObject success always carries CopyObjectResult.
+    const body = await response.text();
     if (!response.ok) throw new Error(`object copy failed (${response.status})`);
+    const embeddedError = /<(?:[A-Za-z_][\w.-]*:)?Error(?:\s|>)/i.test(body);
+    const validResult = /<(?:[A-Za-z_][\w.-]*:)?CopyObjectResult(?:\s|>)/i.test(body)
+      && /<(?:[A-Za-z_][\w.-]*:)?ETag(?:\s|>)[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?ETag>/i.test(body);
+    if (embeddedError || !validResult) {
+      const code = xmlText(body, 'Code');
+      const safeCode = code && /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? `: ${code}` : '';
+      throw new Error(`object copy failed (invalid S3 success response${safeCode})`);
+    }
   }
 
   private async deleteObjectKey(key: string): Promise<void> {
@@ -599,9 +650,9 @@ export class SharedVolumeStorage {
       if (object.etag !== undefined && (typeof object.etag !== 'string' || object.etag.length > 256)) return false;
       if (seen.has(object.path)) return false;
       seen.add(object.path);
-      const marker = object.path.endsWith('/.platinum-dir');
+      const marker = isDirectoryMarkerPath(object.path);
       const path = marker ? object.path.slice(0, -'/.platinum-dir'.length) : object.path;
-      try { validateRelativePath(path); } catch { return false; }
+      try { validateStoredRelativePath(path); } catch { return false; }
     }
     return true;
   }
@@ -647,13 +698,23 @@ export class SharedVolumeStorage {
 
 async function deleteBounded(keys: string[], remove: (key: string) => Promise<void>, concurrency = 16): Promise<void> {
   let next = 0;
+  let firstError: unknown;
   const workers = Array.from({ length: Math.min(concurrency, keys.length) }, async () => {
-    while (next < keys.length) {
+    while (firstError === undefined && next < keys.length) {
       const key = keys[next++]!;
-      await remove(key);
+      try {
+        await remove(key);
+      } catch (error) {
+        // Stop claiming new objects, but do not release the caller's volume
+        // write lease until every deletion already in flight has settled.
+        // Otherwise a retry/re-upload can race orphan workers from this failed
+        // request and have its newly-created object deleted after the 502.
+        if (firstError === undefined) firstError = error;
+      }
     }
   });
   await Promise.all(workers);
+  if (firstError !== undefined) throw firstError;
 }
 
 export function openSharedVolumeStorage(orgId: string, volumeId: string): SharedVolumeStorage | null {
