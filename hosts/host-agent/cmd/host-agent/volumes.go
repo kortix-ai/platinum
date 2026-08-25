@@ -29,12 +29,58 @@ import (
 )
 
 var localVolumeOpLocks sync.Map
+var guestVolumeMountNamespaceLocks sync.Map
 
 func lockLocalVolumeOperation(volumeID string) func() {
 	value, _ := localVolumeOpLocks.LoadOrStore(volumeID, &sync.Mutex{})
 	mu := value.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
+}
+
+func lockGuestVolumeMountNamespace(sandboxID string) func() {
+	value, _ := guestVolumeMountNamespaceLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func volumeMountPathsOverlap(left, right string) bool {
+	return left == right || strings.HasPrefix(left, right+"/") || strings.HasPrefix(right, left+"/")
+}
+
+// managedGuestVolumeMountPaths returns only Platinum volume mounts. The guest
+// root filesystem is also ext4 and is an ancestor of every legal path, so
+// treating every mountinfo entry as managed would reject every attachment.
+func managedGuestVolumeMountPaths(procMounts string) []string {
+	paths := make([]string, 0)
+	for _, line := range strings.Split(procMounts, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		source, target, fsType := fields[0], fields[1], fields[2]
+		shared := fsType == "virtiofs" && strings.HasPrefix(source, "ptsv-")
+		local := fsType == "ext4" && strings.HasPrefix(source, "/dev/vd") && source != "/dev/vda"
+		if shared || local {
+			paths = append(paths, target)
+		}
+	}
+	return paths
+}
+
+func guestVolumeMountPathCollision(sandboxID, candidate string) (string, error) {
+	res, err := guestExec(sandboxID, []string{"cat", "/proc/mounts"}, 5*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("inspect guest volume mounts: %w", err)
+	}
+	out := asString(res.(map[string]any)["stdout"])
+	for _, mounted := range managedGuestVolumeMountPaths(out) {
+		if volumeMountPathsOverlap(mounted, candidate) {
+			return mounted, nil
+		}
+	}
+	return "", nil
 }
 
 // validateGuestMountPath is shared by local virtio-blk and object-backed
@@ -111,6 +157,8 @@ func listGuestVdaLetters(sandboxID string) (map[string]bool, error) {
 func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, error) {
 	unlock := lockLocalVolumeOperation(volumeID)
 	defer unlock()
+	unlockNamespace := lockGuestVolumeMountNamespace(sandboxID)
+	defer unlockNamespace()
 	if err := validateGuestMountPath(mountPath); err != nil {
 		return "", err
 	}
@@ -122,6 +170,11 @@ func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, e
 	}
 	if _, err := os.Stat(backingPath); err != nil {
 		return "", fmt.Errorf("backing path %s: %w", backingPath, err)
+	}
+	if collision, err := guestVolumeMountPathCollision(sandboxID, mountPath); err != nil {
+		return "", err
+	} else if collision != "" {
+		return "", fmt.Errorf("mount_path %s overlaps managed volume mount %s", mountPath, collision)
 	}
 
 	// 1. Snapshot existing /dev/vd? letters in the guest.

@@ -1160,14 +1160,16 @@ func main() {
 	// 4. Heartbeat loop
 	go func() { defer guard("heartbeat"); heartbeatLoop(ctx) }()
 
-	// Shared-volume recovery can involve a guest exec plus bounded FUSE and
-	// virtio-fs setup per attachment. Never place it on host startup's critical
-	// path: a wedged attachment must not suppress heartbeats or command pickup
-	// long enough for the control plane to declare a healthy host lost.
-	// recoverRunningVMs above has already populated vms[]; the recovery worker is
-	// deliberately best-effort and command delivery remains available while it
-	// catches up.
-	go func() { defer guard("sharedVolumeRecovery"); recoverSharedVolumes() }()
+	// Reserve persisted Shared attachment IDs synchronously before pollLoop can
+	// receive a redelivered shared_attach. This phase performs bounded local
+	// directory/metadata reads only; heartbeat is already running. Slow guest,
+	// FUSE, and virtio-fs recovery remains asynchronous, and owns each reservation
+	// until it has made a terminal recovery/cleanup decision.
+	sharedVolumeRecoveryReservations := reservePersistedSharedVolumeAttachments()
+	go func() {
+		defer guard("sharedVolumeRecovery")
+		recoverSharedVolumes(sharedVolumeRecoveryReservations)
+	}()
 	go func() { defer guard("sharedVolumeCleanupDebt"); sharedVolumeCleanupDebtLoop(ctx) }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
@@ -1359,6 +1361,7 @@ func register() (string, error) {
 			"netPolicyV": netPolicyVersion,
 		},
 	}
+	addSharedVolumeCapability(body)
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
 	// which case the CP just stores empty strings and the host shows up as
@@ -1470,6 +1473,7 @@ func heartbeatLoop(ctx context.Context) {
 				inMap[id] = struct{}{}
 			}
 			body := map[string]any{"ownedSandboxes": owned}
+			addSharedVolumeCapability(body)
 			// Stamp the snapshot-compatibility family on every heartbeat. The
 			// register-time field is the canonical source on bootstrap; this
 			// line is the "in-place upgrade" path — a host that registered
@@ -4262,19 +4266,20 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		var p struct {
-			AttachmentID   string `json:"attachmentId"`
-			VolumeID       string `json:"volumeId"`
-			OrganizationID string `json:"organizationId"`
-			SandboxID      string `json:"sandboxId"`
-			MountPath      string `json:"mountPath"`
-			Subpath        string `json:"subpath"`
-			Mode           string `json:"mode"`
+			AttachmentID         string `json:"attachmentId"`
+			VolumeID             string `json:"volumeId"`
+			OrganizationID       string `json:"organizationId"`
+			NamespaceFingerprint string `json:"namespaceFingerprint"`
+			SandboxID            string `json:"sandboxId"`
+			MountPath            string `json:"mountPath"`
+			Subpath              string `json:"subpath"`
+			Mode                 string `json:"mode"`
 		}
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid shared-volume attach payload"
 			break
 		}
-		m, err := attachSharedVolume(p.AttachmentID, p.VolumeID, p.OrganizationID, p.SandboxID, p.MountPath, p.Subpath, p.Mode)
+		m, err := attachSharedVolume(p.AttachmentID, p.VolumeID, p.OrganizationID, p.NamespaceFingerprint, p.SandboxID, p.MountPath, p.Subpath, p.Mode)
 		if err != nil {
 			errMsg = err.Error()
 		} else {
@@ -6085,15 +6090,10 @@ func openLog(dir, name string) *os.File {
 	return f
 }
 
-// Open one log file and return a single *os.File the caller can use for
-// BOTH stdout and stderr. The previous pattern called openLog twice and
-// dup'd two FDs that nothing ever closed — every CH spawn leaked 2 FDs
-// (eventually EMFILE on a busy host). Go's os/exec keeps the FD alive
-// across the child process lifetime; closing here would break stdout
-// for the running CH, so we return the handle and let the OS reap it
-// when this host-agent process exits / cmd.Wait completes via SetExtraFiles
-// inheritance (CH dups the FDs into its own process and the parent's copy
-// is closed automatically by the runtime when cmd.Wait returns).
+// Open one log file and return a single *os.File the caller can use for BOTH
+// stdout and stderr. The caller owns the parent descriptor: after cmd.Start
+// has duplicated it into the child, the parent copy should be closed
+// immediately. Waiting does not close a caller-supplied *os.File.
 func openLogShared(dir, name string) *os.File {
 	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	return f
