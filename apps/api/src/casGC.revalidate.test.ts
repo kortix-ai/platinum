@@ -25,6 +25,7 @@ import { test, expect, describe } from 'bun:test';
 import {
   quarantineInBatches, isNewReference,
   SAFETY_WINDOW_MS, DEDUP_REFRESH_MAX_AGE_MS, MAX_SWEEP_DURATION_MS,
+  SWEEP_DURATION_ABORT, sweepDurationAbort,
 } from './casGC';
 
 const SHA = (n: number) => n.toString(16).padStart(64, '0');
@@ -220,4 +221,24 @@ test('the safety window leaves room for a sweep to finish before a chunk becomes
   // And the writer must refresh everything that IS classifiable, or the guard
   // reads a stale mtime on exactly the chunks it is meant to protect.
   expect(DEDUP_REFRESH_MAX_AGE_MS).toBeLessThan(SAFETY_WINDOW_MS);
+});
+
+test('the maximum sweep duration is an enforced fail-closed deadline', async () => {
+  const startedAt = 1_000;
+  expect(sweepDurationAbort(startedAt, startedAt + MAX_SWEEP_DURATION_MS - 1)).toBeUndefined();
+  expect(sweepDurationAbort(startedAt, startedAt + MAX_SWEEP_DURATION_MS)).toStartWith(SWEEP_DURATION_ABORT);
+
+  let now = startedAt + MAX_SWEEP_DURATION_MS - 1;
+  let moved = 0;
+  const r = await quarantineInBatches({
+    keys: keys.slice(0, 2), sizes: sizes.slice(0, 2), batchSize: 1, concurrency: 1,
+    gate: async () => {
+      const stop = sweepDurationAbort(startedAt, now);
+      return stop ? { ok: false, reason: stop } : { ok: true };
+    },
+    move: async () => { moved++; now++; return true; },
+  });
+  expect(moved).toBe(1);
+  expect(r.moved).toBe(1);
+  expect(r.stoppedBy).toStartWith(SWEEP_DURATION_ABORT);
 });

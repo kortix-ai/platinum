@@ -83,6 +83,20 @@ export const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
 // it fails loudly instead.
 export const DEDUP_REFRESH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const MAX_SWEEP_DURATION_MS = 12 * 60 * 60 * 1000;
+export const SWEEP_DURATION_ABORT = 'maximum safe sweep duration exceeded';
+
+/**
+ * The LastModified revalidation is only sound while a run finishes inside the
+ * blind-window budget documented above. This used to be a tested constant but
+ * not an enforced deadline, which allowed a live process to renew its lease for
+ * more than a day and keep moving chunks after the safety argument had expired.
+ */
+export function sweepDurationAbort(startedAt: number, now: number = Date.now()): string | undefined {
+  const elapsed = now - startedAt;
+  if (elapsed < MAX_SWEEP_DURATION_MS) return undefined;
+  return `${SWEEP_DURATION_ABORT}: ${Math.floor(elapsed / 60_000)}m >= ${
+    Math.floor(MAX_SWEEP_DURATION_MS / 60_000)}m; stopping before any more objects are moved`;
+}
 // Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
 // request rate; 64-wide tripped "You're being rate limited!" on the initial
 // 320k-object cleanup. 24-wide stays under the throttle while still draining a
@@ -448,11 +462,17 @@ export async function readManifestText(client: any, key: string): Promise<string
 //                           cache in front of S3 (materialize.go: "correctness
 //                           comes from S3"), so a wrong delete is a re-fetch.
 //
-// ARCHIVED sandboxes are the one class with no local presence — archiving
-// uploads the chunks and deletes the VM dir. Pinning them locally anyway meant
-// archiving freed a VM dir and left the same bytes in cas-chunks forever:
-// 1976 GiB of a 5.57 TiB host, measured on prod node-1. Exactly 'archived' is
-// unpinned; 'archiving' is mid-upload and stays pinned.
+// For an identified host, a sandbox snapshot pins only on its current host or
+// on a host with a replica of the current snap_version. Every other host can
+// re-fetch those chunks from S3 if it later becomes responsible for the box.
+// Unknown identity deliberately falls back to pinning every non-archived snap.
+//
+// ARCHIVED sandboxes are the one class with no local presence even on those
+// hosts: archiving uploads the chunks and deletes the VM dir. Pinning them
+// locally anyway meant archiving freed a VM dir and left the same bytes in
+// cas-chunks forever: 1976 GiB of a 5.57 TiB host, measured on prod node-1.
+// Exactly 'archived' is unpinned; 'archiving' is mid-upload and stays pinned on
+// the host currently serving it.
 //
 // publishedAt answers "when did this reference last change?", and only the
 // phase-4 revalidation reads it. A snap manifest can be REPUBLISHED at a key
@@ -475,7 +495,27 @@ export type LiveManifest = {
   publishedAt: number | null;
 };
 
-export async function liveManifestKeys(): Promise<LiveManifest[]> {
+/**
+ * Resolve the host identity that may narrow a local CAS sweep.
+ *
+ * Only the authenticated AuthCtx is accepted. Headers, query parameters and
+ * request bodies are deliberately irrelevant: letting a caller choose another
+ * host would turn a cache-reclamation hint into an under-pinning primitive.
+ * An admin credential, bootstrap token, or legacy/unparseable host key has no
+ * reliable host identity, so callers pass null and retain the old conservative
+ * behaviour of pinning every non-archived sandbox snapshot.
+ */
+export function localGcHostId(auth: {
+  role?: string | null;
+  hostId?: string | null;
+  hostIdSource?: string | null;
+} | null | undefined): string | null {
+  if (auth?.role !== 'host' || auth.hostIdSource !== 'binding') return null;
+  const hostId = auth.hostId?.trim();
+  return hostId || null;
+}
+
+export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
   // the chunks it references. Without this filter the sweep tries to fetch a
@@ -498,6 +538,11 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
   // the same discipline the rest of the module already applies (the non-empty
   // guard, the 48h safety window, the abort on any unreadable manifest).
   const dcs = myDatacenters();
+  // null is intentionally the compatibility/fail-closed mode. S3 callers omit
+  // the argument and therefore keep the global live set exactly as before;
+  // hosts whose authenticated identity is unavailable also over-pin rather
+  // than risk sweeping chunks they may still be serving.
+  const hostId = requestingHostId?.trim() || null;
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
@@ -506,12 +551,24 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
             OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
     SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
-           (state <> 'archived') AS pin_local, snap_refs_uploaded_at AS published_at
-      FROM sandboxes
-     WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
-       AND (${dcs === null} OR region IS NULL OR region = ''
-            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+           CASE
+             WHEN s.state = 'archived' THEN false
+             WHEN ${hostId === null} THEN true
+             WHEN s.host_id = ${hostId} THEN true
+             WHEN EXISTS (
+               SELECT 1 FROM sandbox_replicas r
+                WHERE r.sandbox_id = s.id
+                  AND r.host_id = ${hostId}
+                  AND r.snap_version = s.snap_version
+             ) THEN true
+             ELSE false
+           END AS pin_local,
+           snap_refs_uploaded_at AS published_at
+      FROM sandboxes s
+     WHERE s.deleted_at IS NULL
+       AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
+       AND (${dcs === null} OR s.region IS NULL OR s.region = ''
+            OR s.region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
   for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, kind: 'template', publishedAt: null });
   for (const s of snaps) {
@@ -1109,6 +1166,12 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
   for (let i = 0; i < manifests.length; i++) {
+    const durationStop = sweepDurationAbort(t0);
+    if (durationStop) {
+      return { ...base, liveManifests: manifests.length,
+        reason: `${durationStop}; stopped after ${i} of ${manifests.length} manifests, nothing deleted`,
+        ms: Date.now() - t0 };
+    }
     const m = manifests[i]!;
     // Every 100 manifests: ~54 cgroup reads across the whole phase, against a
     // phase that issues 5,390 network GETs. The cost is not measurable and the
@@ -1178,6 +1241,12 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   let token: string | undefined;
   try {
     do {
+      const durationStop = sweepDurationAbort(t0);
+      if (durationStop) {
+        return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+          reason: `${durationStop}; stopped after ${scanned} objects listed, nothing deleted`,
+          ms: Date.now() - t0 };
+      }
       // Phase 3 runs for hours (prod: ~4.8 h over 4.98 M objects) at flat rss,
       // so this is not guarding its own growth — it is guarding against the
       // sweep still being here, holding its lease, while the REST of the CP
@@ -1296,7 +1365,11 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     };
     const res = await quarantineInBatches({
       keys: orphanKeys, sizes: orphanSizes,
-      gate: fleetCanReadQuarantine,
+      gate: async () => {
+        const durationStop = sweepDurationAbort(t0);
+        if (durationStop) return { ok: false, reason: durationStop };
+        return fleetCanReadQuarantine();
+      },
       revalidate,
       move: (key, size, idx) => quarantineChunk(defClient, key, size, trashPrefix, cfg,
         orphanMtimes[idx] ?? null),
@@ -1304,6 +1377,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     freed = res.moved;
     skippedRelive = res.skippedRelive;
     gateStop = res.stoppedBy;
+    const durationStop = gateStop?.startsWith(SWEEP_DURATION_ABORT) ?? false;
     // Approximate freed bytes from orphan average (per-object size already summed).
     bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
     // Refused before moving anything: nothing happened, so it is an abort with a
@@ -1315,7 +1389,8 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
         orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
         otherBuckets: [...otherBuckets],
-        reason: `quarantine gate closed: ${gateStop}`, ms: Date.now() - t0,
+        reason: durationStop ? gateStop : `quarantine gate closed: ${gateStop}`,
+        ms: Date.now() - t0,
       };
     }
   }
@@ -1347,10 +1422,18 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // but the fleet regressed under it, and that is the same thing an operator has
   // to go fix. Reported here because the ran=true path never reaches reportAbort.
   if (gateStop) {
-    capabilityLost('cas.gc.gated',
-      `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
-      + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
-      { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    if (gateStop.startsWith(SWEEP_DURATION_ABORT)) {
+      capabilityLost('cas.gc.duration',
+        `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${orphanKeys.length} moved): `
+        + `${gateStop}. A run beyond this deadline outlives the LastModified refresh safety budget; investigate `
+        + 'bucket LIST latency or backlog before increasing any limit.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else {
+      capabilityLost('cas.gc.gated',
+        `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
+        + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    }
   }
   return result;
 }

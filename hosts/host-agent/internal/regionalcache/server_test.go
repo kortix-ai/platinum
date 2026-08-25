@@ -485,10 +485,19 @@ func TestPutRejectionCountersSplitByReason(t *testing.T) {
 	// Slot exhaustion is the fourth reason and lives on its own counter.
 	leader := []byte("slot-counter-leader")
 	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
 	saturated, entered := putSlotRig(t, 50*time.Millisecond, storeTestSHA(leader), hold)
 	sh := saturated.Handler()
-	go func() { _ = request(t, sh, http.MethodPut, "/v1/chunks/"+storeTestSHA(leader), leader, testCacheToken) }()
+	leaderDone := make(chan struct{})
+	var releaseLeader sync.Once
+	release := func() {
+		releaseLeader.Do(func() { close(hold) })
+		<-leaderDone
+	}
+	t.Cleanup(release)
+	go func() {
+		defer close(leaderDone)
+		_ = request(t, sh, http.MethodPut, "/v1/chunks/"+storeTestSHA(leader), leader, testCacheToken)
+	}()
 	<-entered
 	follower := []byte("slot-counter-follower")
 	if rr := request(t, sh, http.MethodPut, "/v1/chunks/"+storeTestSHA(follower), follower, testCacheToken); rr.Code != http.StatusServiceUnavailable {
@@ -497,6 +506,7 @@ func TestPutRejectionCountersSplitByReason(t *testing.T) {
 	if slots, umbrella, errs := saturated.rejectedPutSlots.Load(), saturated.rejected.Load(), saturated.errors.Load(); slots != 1 || umbrella != 1 || errs != 0 {
 		t.Fatalf("slots=%d umbrella=%d errors=%d, want 1/1/0", slots, umbrella, errs)
 	}
+	release()
 }
 
 // putSlotRig builds a single-write-slot server whose leader PUT parks inside
