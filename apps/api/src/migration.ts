@@ -531,7 +531,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId },
+      payload: { sandboxId, startupOperation: 'resume' },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -556,7 +556,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (startedRunning && !opts.keepStopped) {
       try {
         await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
-        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
+        await enqueueHostCommand({
+          hostId: src.id,
+          sandboxId,
+          op: 'sandbox.start',
+          payload: { sandboxId, startupOperation: 'resume' },
+        });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

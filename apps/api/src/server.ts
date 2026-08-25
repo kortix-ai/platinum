@@ -80,6 +80,7 @@ import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from 
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
+import { renderStartupHistogram, type StartupHistogramRow } from './sandboxStartupMetrics';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -1897,6 +1898,13 @@ app.get('/metrics', async (c) => {
       FROM ${hostsT}
      WHERE state <> 'lost'
   `);
+  // Durable aggregate bins, not a rolling SQL window over host_commands. The
+  // latter shrinks as queue retention expires and violates Prometheus counter
+  // monotonicity; these rows survive CP restarts and blue-green swaps.
+  const startupRows = await db.execute(sqlExpr`
+    SELECT operation, path, phase, outcome, bucket_upper_ms, bin_count, sample_sum_ms
+      FROM sandbox_startup_histogram
+  `) as unknown as StartupHistogramRow[];
   const hostLines: string[] = [
     `# HELP aec_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
     `# TYPE aec_host_cpu_used_pct gauge`,
@@ -1967,6 +1975,7 @@ app.get('/metrics', async (c) => {
     ...allocLines,
     ...loadLines,
     ...hbLines,
+    ...renderStartupHistogram(startupRows),
     ``,
   ];
   return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });

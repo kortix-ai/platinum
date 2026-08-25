@@ -45,6 +45,7 @@ import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import { recordStartupObservation } from '../sandboxStartupMetrics';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -2328,6 +2329,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
+    const completedAt = new Date();
     const rebuildVolumeGraphOps = new Set([
       'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
       'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
@@ -2341,7 +2343,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         status: body.status,
         result: body.result,
         errorMessage: body.errorMessage,
-        finishedAt: new Date(),
+        finishedAt: completedAt,
         attempts: attemptsAfter,
       }).where(and(
         eq(hostCommands.id, body.commandId),
@@ -2710,6 +2712,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         webhookSbxRow = sbxRow as any;
       }
+
+      // Same transaction and same first-writer-wins fence as command finalize:
+      // a lost completion POST can be retried without double-counting, and a CP
+      // crash cannot commit one side without the other. Keep this LAST so the
+      // shared histogram rows are locked only for the final upsert/commit, not
+      // while unrelated sandbox and attachment work runs under the transaction.
+      if (origCmd) await recordStartupObservation(tx, origCmd, body.status, completedAt);
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
 

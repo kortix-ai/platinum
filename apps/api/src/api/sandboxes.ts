@@ -5169,7 +5169,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: fresh!.hostId!,
         sandboxId: id,
         op: 'sandbox.start',
-        payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+        payload: {
+          sandboxId: id,
+          startupOperation: 'start',
+          ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}),
+        },
       });
     } catch (e: any) {
       // Both branches own exactly one reservation here: schedule() for a move,
@@ -6329,7 +6333,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // fresh-TAP, so enqueueHostCommand replays the policy itself. The
               // branch this merged with still spread it by hand, which is now
               // the one way to get a policy that is one read out of date.
-              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+              await enqueueHostCommand({
+                hostId: target,
+                sandboxId: id,
+                op: 'sandbox.start',
+                payload: { sandboxId: id, startupOperation: 'resume' },
+              });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
@@ -6406,7 +6415,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
+      payload: {
+        sandboxId: id,
+        startupOperation: 'resume',
+        ...(snapRefs ? { snapRefs } : {}),
+      },
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting');

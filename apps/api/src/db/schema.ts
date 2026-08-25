@@ -859,6 +859,33 @@ export const hostCommands = pgTable('host_commands', {
   sbxIdx:        index('host_commands_sbx_idx').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
 }));
 
+// Durable, process-independent startup histograms. These are non-cumulative
+// bins internally: /metrics sums them into Prometheus cumulative buckets. No
+// host/sandbox/org label is stored, keeping the series bounded and preventing
+// this operational metric from becoming a tenant-identity side channel.
+export const sandboxStartupHistogram = pgTable('sandbox_startup_histogram', {
+  operation: text('operation').notNull(),
+  path: text('path').notNull(),
+  phase: text('phase').notNull(),
+  outcome: text('outcome').notNull(),
+  bucketUpperMs: integer('bucket_upper_ms').notNull(),
+  binCount: bigint('bin_count', { mode: 'number' }).notNull().default(0),
+  sampleSumMs: bigint('sample_sum_ms', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({
+    name: 'sandbox_startup_histogram_pkey',
+    columns: [t.operation, t.path, t.phase, t.outcome, t.bucketUpperMs],
+  }),
+  operationCk: check('sandbox_startup_histogram_operation_ck', sql`${t.operation} in ('create', 'start', 'resume')`),
+  pathCk: check('sandbox_startup_histogram_path_ck', sql`${t.path} in ('cold_boot', 'warm_clone', 'stateful')`),
+  phaseCk: check('sandbox_startup_histogram_phase_ck', sql`${t.phase} in ('queue', 'host_to_ready', 'enqueue_to_ready')`),
+  outcomeCk: check('sandbox_startup_histogram_outcome_ck', sql`${t.outcome} in ('success', 'failure')`),
+  bucketCk: check('sandbox_startup_histogram_bucket_ck', sql`${t.bucketUpperMs} in (-1, 100, 250, 500, 750, 1000, 1500, 2000, 3000, 5000, 8000, 13000, 20000, 30000, 45000, 60000, 90000, 120000, 180000, 300000, 600000, 1200000, 1800000)`),
+  countCk: check('sandbox_startup_histogram_count_ck', sql`${t.binCount} >= 0`),
+  sumCk: check('sandbox_startup_histogram_sum_ck', sql`${t.sampleSumMs} >= 0`),
+}));
+
 export const volumes = pgTable('volumes', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),

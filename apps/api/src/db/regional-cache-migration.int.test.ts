@@ -80,6 +80,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       volumeNameNotNull: boolean;
       snapshotRunFencing: boolean;
       attachmentCommandFencing: boolean;
+      startupHistogram: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -123,7 +124,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'snapshot_operation_run_id') as "snapshotRunFencing",
         exists(select 1 from information_schema.columns
                 where table_schema = 'public' and table_name = 'volume_attachments'
-                  and column_name = 'operation_command_id') as "attachmentCommandFencing"`;
+                  and column_name = 'operation_command_id') as "attachmentCommandFencing",
+        to_regclass('public.sandbox_startup_histogram') is not null as "startupHistogram"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -139,6 +141,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       volumeNameNotNull: true,
       snapshotRunFencing: true,
       attachmentCommandFencing: true,
+      startupHistogram: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -169,7 +172,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787648800000);
+  expect(finalMigration.folderMillis).toBe(1787731200000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
