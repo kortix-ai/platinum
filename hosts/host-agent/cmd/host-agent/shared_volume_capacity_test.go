@@ -5,15 +5,15 @@ import (
 	"testing"
 )
 
-func TestSharedVolumeAttachmentLimitBoundsAggregateRcloneMemory(t *testing.T) {
+func TestSharedVolumeAttachmentLimitBoundsAggregateHelperMemory(t *testing.T) {
 	for _, tc := range []struct {
 		memory int64
 		want   int
 	}{
 		{memory: 0, want: 1},
 		{memory: 8 << 30, want: 1},
-		{memory: 32 << 30, want: 4},
-		{memory: 64 << 30, want: 8},
+		{memory: 32 << 30, want: 2},
+		{memory: 64 << 30, want: 4},
 		{memory: 1 << 50, want: 32},
 	} {
 		if got := sharedVolumeAttachmentLimitForMemory(tc.memory); got != tc.want {

@@ -185,7 +185,7 @@ func TestSharedVolumeUnpublishableFuseIdentityReapsOwnedChild(t *testing.T) {
 }
 
 func TestSharedVolumeAttachRejectsReadWriteBeforeProviderOrGuestWork(t *testing.T) {
-	_, err := attachSharedVolume("vatt_rw_gate", "vol_rw_gate", "org_rw_gate", "sbx_rw_gate", "/mnt/project", "", "rw")
+	_, err := attachSharedVolume("vatt_rw_gate", "vol_rw_gate", "org_rw_gate", "", "sbx_rw_gate", "/mnt/project", "", "rw")
 	if err == nil || !strings.Contains(err.Error(), "quota-aware mounted-write accounting") {
 		t.Fatalf("attach rw error=%v, want hard mounted-write quota gate", err)
 	}
@@ -1534,9 +1534,9 @@ func TestSharedVolumeFuseCommandUsesBoundedTransientScope(t *testing.T) {
 	}
 
 	setLaunchMode(launchMode{Reason: "pt-vms.slice not loaded"})
-	fallback := sharedVolumeFuseCommand("/usr/bin/rclone", rcloneArgs, "att_scope_1", "")
-	if fallback.Args[0] != "/usr/bin/rclone" || strings.Contains(strings.Join(fallback.Args, "\x00"), "systemd-run") {
-		t.Fatalf("unprovisioned host must retain bare rclone exec fallback: %v", fallback.Args)
+	stillScoped := sharedVolumeFuseCommand("/usr/bin/rclone", rcloneArgs, "att_scope_1", "pt-sv-fuse-att_scope_1-race.scope")
+	if stillScoped.Args[0] != "systemd-run" || !strings.Contains(strings.Join(stillScoped.Args, "\x00"), "--property=MemoryMax=512M") {
+		t.Fatalf("capability refresh turned Shared rclone into a bare process: %v", stillScoped.Args)
 	}
 }
 
@@ -1639,10 +1639,10 @@ func TestSharedVolumeGuestMountIDFence(t *testing.T) {
 	}
 }
 
-func TestSharedVolumeOpenFileDrainUsesGuestDeviceIdentityAcrossNamespaces(t *testing.T) {
+func TestSharedVolumeOpenFileDrainUsesBoundedStableGuestDeviceIdentityAcrossNamespacesAndMappings(t *testing.T) {
 	execFn := func(_ string, cmd []string, timeout time.Duration) (any, error) {
 		script := strings.Join(cmd, " ")
-		for _, want := range []string{"/proc/[0-9]*/fd/[0-9]*", "stat -Lc '%d'", "device_id='42'", "mount_id='481'", "-L \"$fd\"", "65536"} {
+		for _, want := range []string{"mktemp -d /tmp/pt-shared-ref-scan.XXXXXX", "find /proc -mindepth 3 -maxdepth 3", "find-status", "/proc/[0-9]*/fd/[0-9]*", "/proc/[0-9]*/map_files/*", "NR <= 65537", "find_status\" -ne 0", "stable=0; iteration=$((iteration + 1))", "stat -Lc '%d'", "device_id='42'", "mount_id='481'", "-L \"$reference\"", "stable=$((stable + 1))", "65536"} {
 			if !strings.Contains(script, want) {
 				t.Fatalf("guest fd fence missing %q: %s", want, script)
 			}
@@ -1660,7 +1660,7 @@ func TestSharedVolumeOpenFileDrainUsesGuestDeviceIdentityAcrossNamespaces(t *tes
 	}
 
 	busyFn := func(_ string, _ []string, _ time.Duration) (any, error) {
-		return map[string]any{"stdout": "", "stderr": "guest still has open shared-volume file descriptors", "exit_code": 75}, nil
+		return map[string]any{"stdout": "", "stderr": "guest still has live shared-volume filesystem references", "exit_code": 75}, nil
 	}
 	if err := waitForSharedVolumeGuestOpenFilesWith(busyFn, "sbx_test", "481", "42", time.Second); err == nil {
 		t.Fatal("open guest descriptor did not fail closed")
@@ -1826,6 +1826,8 @@ func TestSharedVolumeFUSEMountMatchRequiresExactFreshIdentity(t *testing.T) {
 }
 
 func TestSharedVolumeVirtiofsdDisablesItsSecondCacheOnly(t *testing.T) {
+	snapshotLaunchState(t)
+	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true})
 	shared := launchSharedVolumeVirtiofsd("sbx_1", 1, 512, "/jail/shared.sock", "/attachment/mount")
 	if err := setSharedVolumeVirtiofsdCacheNever(shared); err != nil {
 		t.Fatal(err)
@@ -1840,6 +1842,14 @@ func TestSharedVolumeVirtiofsdDisablesItsSecondCacheOnly(t *testing.T) {
 	if cacheValue != "never" {
 		t.Fatalf("shared virtiofsd cache=%q want never; args=%q", cacheValue, shared.Args)
 	}
+	if !strings.Contains(strings.Join(shared.Args, "\x00"), "--property=MemoryMax=512M") {
+		t.Fatalf("shared virtiofsd has no hard memory bound: %q", shared.Args)
+	}
+	setLaunchMode(launchMode{Reason: "pt-vms.slice capability refreshed to unavailable"})
+	stillScoped := launchSharedVolumeVirtiofsdWithScope("sbx_1", 1, 512, "/jail/shared-race.sock", "/attachment/mount", "pt-sv-virtiofs-race.scope")
+	if stillScoped.Args[0] != "systemd-run" || !strings.Contains(strings.Join(stillScoped.Args, "\x00"), "--property=MemoryMax=512M") {
+		t.Fatalf("capability refresh turned Shared virtiofsd into a bare process: %q", stillScoped.Args)
+	}
 	legacy := launchVirtiofsd("sbx_1", 1, 512, "/jail/generic.sock", "/jail/share")
 	legacyCache := ""
 	for i := 0; i+1 < len(legacy.Args); i++ {
@@ -1850,6 +1860,18 @@ func TestSharedVolumeVirtiofsdDisablesItsSecondCacheOnly(t *testing.T) {
 	}
 	if legacyCache != "auto" {
 		t.Fatalf("generic virtiofsd cache=%q want unchanged auto", legacyCache)
+	}
+	if strings.Contains(strings.Join(legacy.Args, "\x00"), "--property=MemoryMax=") {
+		t.Fatalf("generic cache=auto virtiofsd unexpectedly inherited the Shared-only cap: %q", legacy.Args)
+	}
+}
+
+func TestSharedVolumeVirtiofsdStartRequiresScopedRuntime(t *testing.T) {
+	snapshotLaunchState(t)
+	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})
+	_, _, _, err := startSharedVolumeVirtiofsd(&sharedVolumeMount{AttachmentID: "att_scope_required"}, 1, 512, "/unused/mount", "/unused/socket", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "scoped runtime is unavailable") {
+		t.Fatalf("uncapped Shared virtiofsd start error=%v, want scoped-runtime refusal", err)
 	}
 }
 

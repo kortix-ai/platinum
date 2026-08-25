@@ -385,14 +385,14 @@ func launchSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, sha
 // An empty unit is retained only for capability/unit tests; real attachment
 // admission supplies a durable, generation-specific name.
 func launchSharedVolumeVirtiofsdWithScope(sandboxID string, cpu, ramMb int, sockPath, shareDir, unitName string) *exec.Cmd {
-	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false, unitName)
+	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false, unitName, sharedVolumeVirtiofsdMemoryMaxMiB, true)
 }
 
 func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool) *exec.Cmd {
-	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, sandbox, xattr, posixACL, "")
+	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, sandbox, xattr, posixACL, "", 0, false)
 }
 
-func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool, unitName string) *exec.Cmd {
+func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool, unitName string, memoryMaxMiB int64, requireScope bool) *exec.Cmd {
 	vfsdArgs := []string{
 		"--socket-path", sockPath,
 		"--shared-dir", shareDir,
@@ -405,7 +405,7 @@ func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath
 	if posixACL {
 		vfsdArgs = append(vfsdArgs, "--posix-acl")
 	}
-	if !useSystemdRun() {
+	if !requireScope && !useSystemdRun() {
 		return exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
 	}
 	// Per-launch unique unit name (same nanosecond-suffix rationale as launchCH:
@@ -423,8 +423,15 @@ func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath
 		"--property=CPUWeight=200",
 		"--property=IOWeight=100",
 		"--property=TasksMax=64",
-		"--", "/usr/local/bin/virtiofsd",
 	}
+	if memoryMaxMiB > 0 {
+		// Shared virtiofsd switches to cache=never before start, so unlike the
+		// generic cache=auto daemon it can carry a fixed tenant-facing hard cap.
+		// Keep this hard-only: MemoryHigh throttling can wedge the vhost-user
+		// handshake and is not needed for containment.
+		args = append(args, fmt.Sprintf("--property=MemoryMax=%dM", memoryMaxMiB))
+	}
+	args = append(args, "--", "/usr/local/bin/virtiofsd")
 	args = append(args, vfsdArgs...)
 	return exec.Command("systemd-run", args...)
 }

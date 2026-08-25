@@ -109,7 +109,7 @@ Local snapshots require the volume to be detached. The host proves no process ho
 Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
 
 The host caps new Shared attachment processes from physical memory (one slot
-per 8 GiB, clamped to 1-32) in addition to the 10 GiB hard cache image and
+per 16 GiB, clamped to 1-32) in addition to the 10 GiB hard cache image and
 20 GiB host free-space floor. Existing retained-cache attachments keep their
 reservation across restart even when a host is over the current cap; new
 attachments fail explicitly until old slots drain.

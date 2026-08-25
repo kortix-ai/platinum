@@ -84,7 +84,6 @@ const (
 	sharedVolumeRcloneCPUWeight = 100
 	sharedVolumeRcloneIOWeight  = 100
 	sharedVolumeRcloneTasksMax  = 128
-	sharedVolumeRcloneMemoryMax = "512M"
 	// Supersession comes from restore admission. Bound the host work even if a
 	// malformed command carries an unreasonably large list; each valid record
 	// still uses its normal bounded rclone drain in parallel.
@@ -1042,17 +1041,17 @@ func sharedVolumeFuseArgs(c sharedVolumeConfig, source, hostMount, configPath, c
 	return args
 }
 
-// sharedVolumeFuseCommand runs rclone in its own transient scope when the
-// provisioned pt-vms.slice is available. systemd-run remains the direct child
+// sharedVolumeFuseCommand always runs rclone in its own transient scope.
+// Attachment admission verifies pt-vms.slice immediately before construction,
+// but this constructor deliberately does not re-read the mutable capability
+// flag: a concurrent refresh must never turn a Shared helper into a bare,
+// uncapped process. systemd-run remains the direct child
 // and process-group leader; rclone is its child in the scoped cgroup. Keeping
 // the wrapper as the Cmd preserves the existing sole-Wait-owner and negative
 // process-group signal protocol: SIGTERM/SIGKILL reaches both wrapper and
-// rclone, while --collect reaps the transient unit after exit. Bare exec stays
-// the exact existing fallback for local development and older hosts.
+// rclone, while --collect reaps the transient unit after exit. Unprovisioned
+// hosts fail attachment admission instead of receiving a bare-exec fallback.
 func sharedVolumeFuseCommand(binary string, rcloneArgs []string, attachmentID, scope string) *exec.Cmd {
-	if !useSystemdRun() {
-		return exec.Command(binary, rcloneArgs...)
-	}
 	if scope == "" {
 		// Kept only for focused command-construction tests. Attachment admission
 		// writes a non-empty scope into durable metadata before this point.
@@ -1065,7 +1064,7 @@ func sharedVolumeFuseCommand(binary string, rcloneArgs []string, attachmentID, s
 		fmt.Sprintf("--property=CPUWeight=%d", sharedVolumeRcloneCPUWeight),
 		fmt.Sprintf("--property=IOWeight=%d", sharedVolumeRcloneIOWeight),
 		fmt.Sprintf("--property=TasksMax=%d", sharedVolumeRcloneTasksMax),
-		"--property=MemoryMax=" + sharedVolumeRcloneMemoryMax,
+		fmt.Sprintf("--property=MemoryMax=%dM", sharedVolumeRcloneMemoryMaxMiB),
 		"--", binary,
 	}
 	args = append(args, rcloneArgs...)
@@ -1190,10 +1189,10 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 	m.FusePID, m.FuseStart = 0, 0
 	m.fuseDone = nil
 	m.RCSocket = rcSocket
-	m.FuseScope = ""
-	if useSystemdRun() {
-		m.FuseScope = sharedVolumeProcessScope("fuse", m.AttachmentID)
-	}
+	// Real Shared starts are scope-only. Derive the durable intent without a
+	// second mutable capability read; the final validation and unconditional
+	// systemd-run constructor close the admission-to-exec race.
+	m.FuseScope = sharedVolumeProcessScope("fuse", m.AttachmentID)
 	m.fuseProcMu.Unlock()
 	if err := writeSharedVolumeMeta(m); err != nil {
 		return fmt.Errorf("persist shared-volume rclone spawn intent: %w", err)
@@ -1207,6 +1206,9 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 		return err
 	}
 	intent := snapshotSharedVolumeFuseProcess(m)
+	if intent.scope == "" {
+		return fmt.Errorf("shared-volume rclone start has no durable scope owner")
+	}
 	cmd := sharedVolumeFuseCommand(binary, args, m.AttachmentID, intent.scope)
 	cmd.Env = sharedVolumeProcessEnv()
 	logFile := openLogShared(filepath.Dir(hostMount), "rclone.log")
@@ -1300,10 +1302,16 @@ func startSharedVolumeVirtiofsd(m *sharedVolumeMount, cpu, ramMb int, hostMount,
 	if m == nil {
 		return nil, 0, 0, fmt.Errorf("shared-volume virtiofsd start has no attachment owner")
 	}
-	intentScope := ""
-	if useSystemdRun() {
-		intentScope = sharedVolumeProcessScope("virtiofs", m.AttachmentID)
+	// Initial attach checks this before rclone starts, but supervisor respawn
+	// and failed-detach rollback enter here directly. Never let either path
+	// escape into launchVirtiofsd's development-only bare-exec fallback.
+	if !sharedVolumeScopedRuntimeAvailable() {
+		return nil, 0, 0, fmt.Errorf("shared-volume scoped runtime is unavailable for virtiofsd start")
 	}
+	// Derive the scope from the successful admission check above without a
+	// second mutable capability read. The Shared constructor is unconditionally
+	// scoped, so a concurrent capability refresh can only make systemd-run fail.
+	intentScope := sharedVolumeProcessScope("virtiofs", m.AttachmentID)
 	m.virtiofsProcMu.Lock()
 	m.VirtiofsScope = intentScope
 	m.virtiofsProcMu.Unlock()
@@ -3296,30 +3304,44 @@ func waitForSharedVolumeGuestOpenFilesWith(execFn func(string, []string, time.Du
 	}
 	// Scan every guest process, irrespective of mount namespace. st_dev is
 	// captured before umount and is shared by inherited/bind-mounted views of the
-	// same virtio-fs filesystem. `-L` examines the proc fd symlink itself, so a
-	// close race is harmless while a still-live but unreadable descriptor fails
-	// closed before the backend can be disconnected.
+	// same virtio-fs filesystem. Include map_files because a MAP_SHARED mapping
+	// can outlive its original descriptor. Stream a bounded reference snapshot
+	// and require two consecutive clear scans so ordinary close/dup/mmap churn
+	// cannot make one transiently clear pass authoritative. A still-live but
+	// unreadable reference fails closed before the backend can be disconnected.
 	iterations := int(timeout / (250 * time.Millisecond))
-	if iterations < 1 {
-		iterations = 1
+	if iterations < 2 {
+		iterations = 2
 	}
-	script := "mount_id=" + shellQuote(mountID) + "; device_id=" + shellQuote(deviceID) + "; iteration=0; " +
+	script := "mount_id=" + shellQuote(mountID) + "; device_id=" + shellQuote(deviceID) + "; iteration=0; stable=0; " +
+		"command -v find >/dev/null 2>&1 && command -v mktemp >/dev/null 2>&1 || { echo 'guest reference scan tools are unavailable' >&2; exit 81; }; " +
+		"umask 077; scan_state=$(mktemp -d /tmp/pt-shared-ref-scan.XXXXXX) || { echo 'guest reference scan state could not be created' >&2; exit 82; }; " +
+		"trap 'rm -rf -- \"$scan_state\"' EXIT HUP INT TERM; " +
 		"while [ \"$iteration\" -lt " + fmt.Sprintf("%d", iterations) + " ]; do " +
-		"busy=0; scanned=0; " +
-		"for fd in /proc/[0-9]*/fd/[0-9]*; do " +
-		"[ -L \"$fd\" ] || continue; scanned=$((scanned + 1)); " +
-		"if [ \"$scanned\" -gt 65536 ]; then echo 'guest fdinfo scan limit exceeded' >&2; exit 72; fi; " +
-		"fd_device=$(stat -Lc '%d' -- \"$fd\" 2>/dev/null); rc=$?; " +
-		"if [ \"$rc\" -ne 0 ]; then if [ -L \"$fd\" ]; then echo 'guest fd became unreadable' >&2; exit 73; fi; continue; fi; " +
-		"case \"$fd_device\" in *[!0-9]*|'') echo 'guest fd returned malformed device identity' >&2; exit 80;; esac; " +
-		"if [ \"$fd_device\" = \"$device_id\" ]; then busy=1; break; fi; " +
+		"busy=0; " +
+		"references=$({ find /proc -mindepth 3 -maxdepth 3 -type l \\( -path '/proc/[0-9]*/fd/[0-9]*' -o -path '/proc/[0-9]*/map_files/*' \\) -print 2>/dev/null; printf '%s\\n' \"$?\" >\"$scan_state/find-status\"; } | awk 'NR <= 65537 { print } NR == 65537 { exit }'); enumeration_rc=$?; " +
+		"if [ \"$enumeration_rc\" -ne 0 ]; then echo 'guest filesystem reference enumeration failed' >&2; exit 82; fi; " +
+		"scanned=$(printf '%s\\n' \"$references\" | awk 'NF { count++ } END { print count + 0 }'); " +
+		"case \"$scanned\" in *[!0-9]*|'') echo 'guest filesystem reference scan returned malformed count' >&2; exit 80;; esac; " +
+		"if [ \"$scanned\" -gt 65536 ]; then echo 'guest filesystem reference scan limit exceeded' >&2; exit 72; fi; " +
+		"find_status=$(cat \"$scan_state/find-status\" 2>/dev/null); case \"$find_status\" in *[!0-9]*|'') echo 'guest filesystem reference enumeration returned malformed status' >&2; exit 80;; esac; " +
+		// BusyBox find has no -ignore_readdir_race. A disappearing PID is safe to
+		// retry, while a persistent permission/read error can never count as clear
+		// and therefore fails closed at the overall deadline.
+		"if [ \"$find_status\" -ne 0 ]; then stable=0; iteration=$((iteration + 1)); sleep 0.25; continue; fi; " +
+		"for reference in $references; do " +
+		"[ -L \"$reference\" ] || continue; " +
+		"reference_device=$(stat -Lc '%d' -- \"$reference\" 2>/dev/null); rc=$?; " +
+		"if [ \"$rc\" -ne 0 ]; then if [ -L \"$reference\" ]; then echo 'guest filesystem reference became unreadable' >&2; exit 73; fi; continue; fi; " +
+		"case \"$reference_device\" in *[!0-9]*|'') echo 'guest filesystem reference returned malformed device identity' >&2; exit 80;; esac; " +
+		"if [ \"$reference_device\" = \"$device_id\" ]; then busy=1; break; fi; " +
 		"done; " +
-		"if [ \"$busy\" -eq 0 ]; then exit 0; fi; " +
+		"if [ \"$busy\" -eq 0 ]; then stable=$((stable + 1)); if [ \"$stable\" -ge 2 ]; then exit 0; fi; else stable=0; fi; " +
 		"iteration=$((iteration + 1)); sleep 0.25; done; " +
-		"echo 'guest still has open shared-volume file descriptors' >&2; exit 75"
+		"echo 'guest still has live shared-volume filesystem references' >&2; exit 75"
 	r, err := execFn(sandboxID, []string{"sh", "-c", script}, timeout+5*time.Second)
 	if err != nil {
-		return fmt.Errorf("inspect guest shared-volume file descriptors: %w", err)
+		return fmt.Errorf("inspect guest shared-volume filesystem references: %w", err)
 	}
 	rm, ok := r.(map[string]any)
 	if !ok || exitCodeOf(rm) != 0 {

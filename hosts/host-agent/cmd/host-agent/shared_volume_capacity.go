@@ -8,13 +8,17 @@ import (
 )
 
 const (
-	sharedVolumeMemoryPerAttachmentSlot = int64(8 << 30)
-	sharedVolumeMinAttachmentSlots      = 1
-	sharedVolumeMaxAttachmentSlots      = 32
+	sharedVolumeRcloneMemoryMaxMiB       = int64(512)
+	sharedVolumeVirtiofsdMemoryMaxMiB    = int64(512)
+	sharedVolumeHelperMemoryBudgetFactor = int64(16)
+	sharedVolumeMemoryPerAttachmentSlot  = (sharedVolumeRcloneMemoryMaxMiB + sharedVolumeVirtiofsdMemoryMaxMiB) * (1 << 20) * sharedVolumeHelperMemoryBudgetFactor
+	sharedVolumeMinAttachmentSlots       = 1
+	sharedVolumeMaxAttachmentSlots       = 32
 )
 
-// sharedVolumeAttachmentLimitForMemory keeps aggregate rclone MemoryMax below
-// roughly 6.25% of host RAM (512 MiB per process for each 8 GiB slot). The
+// sharedVolumeAttachmentLimitForMemory keeps aggregate helper MemoryMax below
+// roughly 6.25% of host RAM. Each attachment owns a 512 MiB rclone and a
+// 512 MiB Shared-only virtiofsd, so one slot requires 16 GiB of host RAM. The
 // pt-vms.slice aggregate limit remains the last-resort fleet fence; this gate
 // prevents one beta organization from reaching it merely by multiplying
 // otherwise-valid attachments.

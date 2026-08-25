@@ -89,8 +89,8 @@ reflink capture; hosts without reflink support return an explicit error.
 | a tenant writes through the guest mount beyond `size_gb` | S3 usage can exceed the advertised direct-API capacity during private beta | direct APIs enforce quota and report usage, but mount writes bypass that admission; access remains private-beta gated until a host/provider-enforced quota and billing meter ship |
 
 The per-attachment disk cache is a hard filesystem boundary. rclone and
-virtiofsd run in validated, generation-specific transient scopes with bounded
-memory and task counts, and recovery preserves cleanup ownership until the
-exact process group and cgroup are empty. The private beta still retains
-conservative attachment limits and host monitoring until broader workload and
-fault-injection measurements justify expansion.
+virtiofsd run in validated, generation-specific transient scopes, each with a
+512 MiB hard memory limit and bounded task count, and recovery preserves cleanup
+ownership until the exact process group and cgroup are empty. The private beta
+still retains conservative attachment limits and host monitoring until broader
+workload and fault-injection measurements justify expansion.
