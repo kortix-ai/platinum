@@ -740,6 +740,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/resize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdResize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/snapshots/{snapshotId}/restore": {
         parameters: {
             query?: never;
@@ -2490,7 +2506,10 @@ export interface operations {
                      * @enum {string}
                      */
                     type?: "local" | "shared";
-                    /** @default 1 */
+                    /**
+                     * @description Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.
+                     * @default 1
+                     */
                     size_gb?: number;
                     /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
                     mount_path?: string;
@@ -3435,6 +3454,44 @@ export interface operations {
                         /** Format: uri */
                         url: string;
                         expires_in: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdResize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    size_gb: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        size_gb: number;
                     };
                 };
             };

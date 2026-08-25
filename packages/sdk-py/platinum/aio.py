@@ -494,6 +494,10 @@ class _AsyncVolumes:
     async def rename(self, volume_id: str, name: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
 
+    async def resize(self, volume_id: str, size_gib: int) -> dict[str, Any]:
+        """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib}))
+
     async def delete(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
 

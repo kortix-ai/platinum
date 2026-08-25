@@ -95,6 +95,16 @@ const rename = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.patch(`/v1/volumes/${args.id}`, { name: args.name }), ctx.output)),
 });
+
+const resize = defineCommand({
+  meta: { name: 'resize', description: 'Change a Shared Volume size cap without deleting data.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, size: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const size = Number(args.size);
+    if (!Number.isSafeInteger(size) || size < 1) throw new Error('size must be a positive integer GiB value');
+    render(await ctx.client.post(`/v1/volumes/${args.id}/resize`, { size_gb: size }), ctx.output);
+  }),
+});
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a volume.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -203,5 +213,5 @@ const files = defineCommand({
 
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, 'get-by-name': getByName, create, rename, attach, detach, attachments, snapshots, files, rm, delete: rm },
+  subCommands: { list, ls: list, get, 'get-by-name': getByName, create, rename, resize, attach, detach, attachments, snapshots, files, rm, delete: rm },
 });

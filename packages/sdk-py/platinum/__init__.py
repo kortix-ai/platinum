@@ -574,6 +574,10 @@ class _Volumes:
         """Rename without moving the backing disk or Shared Volume objects."""
         return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
 
+    def resize(self, volume_id: str, size_gib: int) -> dict[str, Any]:
+        """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib}))
+
     def delete(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
 

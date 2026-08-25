@@ -1151,7 +1151,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume', description: 'Create a named Local Volume (fast, host-pinned, one writable sandbox) or Shared Volume (portable, multi-attach, not for databases).',
-    inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), size_gb: z.number().int().min(1).max(500).default(1) },
+    inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), size_gb: z.number().int().min(1).max(8192).default(1) },
     outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough() },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ name, type, size_gb }) => {
@@ -1169,6 +1169,19 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     try {
       const volume = await client.volumes.rename(volume_id, name);
       return { content: [text(`renamed volume ${volume_id} to ${volume.name}`)], structuredContent: { volume } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_resize', {
+    title: 'Resize Shared Volume',
+    description: 'Change a Shared Volume logical size cap. Shrinking below current physical usage is rejected.',
+    inputSchema: { volume_id: volumeIdSchema, size_gib: z.number().int().min(1).max(8192) },
+    outputSchema: { result: z.object({ id: z.string(), size_gb: z.number().int() }) },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, size_gib }) => {
+    try {
+      const result = await client.volumes.resize(volume_id, size_gib);
+      return { content: [text(`resized volume ${volume_id} to ${result.size_gb} GiB`)], structuredContent: { result } };
     } catch (e) { return errResult(e); }
   });
 

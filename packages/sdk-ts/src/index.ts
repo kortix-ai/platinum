@@ -1205,6 +1205,10 @@ export class Platinum {
     /** Rename without moving the Local backing file or Shared object prefix. */
     rename: async (id: string, name: string): Promise<Volume> =>
       this.request('PATCH', `/v1/volumes/${id}`, { name }),
+    /** Change a Shared Volume's admitted logical cap. Physical bytes are never
+     * deleted by resize, and shrinking below current usage is rejected. */
+    resize: async (id: string, sizeGiB: number): Promise<{ id: string; size_gb: number }> =>
+      this.request('POST', `/v1/volumes/${id}/resize`, { size_gb: sizeGiB }),
     delete: async (id: string): Promise<Volume> =>
       this.request('DELETE', `/v1/volumes/${id}`),
     /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */

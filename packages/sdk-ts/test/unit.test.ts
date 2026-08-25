@@ -80,6 +80,7 @@ describe('Shared Volumes', () => {
       return json(200, { id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available' });
     });
     await dn.volumes.create({ name: 'project-data', type: 'shared', size_gb: 20 });
+    await dn.volumes.resize('vol_1', 25);
     await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' }] });
     await dn.volumes.attach('vol_1', 'sbx_1', { mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
     await dn.volumes.files.mkdir('vol_1', 'datasets');
@@ -87,11 +88,12 @@ describe('Shared Volumes', () => {
     expect(await response.text()).toBe('dataset');
 
     expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'project-data', type: 'shared', size_gb: 20 });
-    expect(JSON.parse(String(calls[1].body)).volumes).toEqual([
+    expect(JSON.parse(String(calls[1].body))).toEqual({ size_gb: 25 });
+    expect(JSON.parse(String(calls[2].body)).volumes).toEqual([
       { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
     ]);
-    expect(JSON.parse(String(calls[2].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    expect(calls[4].url.searchParams.get('path')).toBe('datasets/a.txt');
+    expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
+    expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
   });
 
   test('streaming download preserves typed errors instead of returning a failed Response', async () => {

@@ -51,7 +51,7 @@ describe('permission-scoped registration', () => {
     const mock = routeMock([]);
     const { client, close } = await connectServer(platinum(mock), { permissions: ALL_PERMISSIONS });
     const { tools } = await client.listTools();
-    expect(tools.length).toBe(44);
+    expect(tools.length).toBe(45);
     await close();
   });
 });

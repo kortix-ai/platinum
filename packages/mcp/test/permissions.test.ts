@@ -25,7 +25,7 @@ const TRANSFER = ['volume_file_presign'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
-  'volume_create', 'volume_rename', 'volume_delete', 'volume_attach', 'volume_detach',
+  'volume_create', 'volume_rename', 'volume_resize', 'volume_delete', 'volume_attach', 'volume_detach',
   'volume_snapshot_create', 'volume_snapshot_delete'];
 
 describe('T1 permission defaults', () => {
