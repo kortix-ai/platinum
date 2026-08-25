@@ -15,6 +15,7 @@ import {
 let pg: ReturnType<typeof postgres> | null = null;
 let originalOverrides: Record<string, unknown> = {};
 const orgs: string[] = [];
+const quotaStorageConfigFingerprint = 'a'.repeat(64);
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -43,9 +44,13 @@ async function fixture(tier: string, extra: Record<string, unknown> = {}) {
   return orgId;
 }
 
+function createQuotaVolume(input: Omit<Parameters<typeof createSharedVolumeWithLimits>[0], 'storageConfigFingerprint'>) {
+  return createSharedVolumeWithLimits({ ...input, storageConfigFingerprint: quotaStorageConfigFingerprint });
+}
+
 dbTest('concurrent creates cannot exceed the volume count', async () => {
   const orgId = await fixture('t2', { sharedVolumeCreatePerMinute: 1000, sharedVolumeCreatePerHour: 10000 });
-  const results = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => createSharedVolumeWithLimits({
+  const results = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => createQuotaVolume({
     id: `vol_quota_create_${i}_${Date.now()}`, orgId, name: `quota-${i}`, sizeGiB: 1,
   })));
   expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(3);
@@ -67,7 +72,7 @@ dbTest('concurrent physical-byte reservations cannot exceed aggregate capacity',
 dbTest('concurrent final-byte reservations cannot exceed one volume maximum', async () => {
   const orgId = await fixture('t2', { sharedVolumeMaxTotalGiB: 50, sharedVolumeMaxSizeGiB: 1 });
   const volumeId = `vol_final_growth_${Date.now()}`;
-  await createSharedVolumeWithLimits({ id: volumeId, orgId, name: 'final-growth', sizeGiB: 1 });
+  await createQuotaVolume({ id: volumeId, orgId, name: 'final-growth', sizeGiB: 1 });
   await pg!`UPDATE volumes SET usage_bytes = ${400 * 1024 * 1024} WHERE id = ${volumeId}`;
   const growth = 400 * 1024 * 1024;
   const results = await Promise.allSettled([
@@ -92,18 +97,18 @@ dbTest('an active reservation heartbeat prevents slow operations from losing quo
 dbTest('a deleted volume continues consuming count and bytes until purge completes', async () => {
   const orgId = await fixture('t1');
   const id = `vol_pending_delete_${Date.now()}`;
-  await createSharedVolumeWithLimits({ id, orgId, name: 'pending-delete', sizeGiB: 1 });
+  await createQuotaVolume({ id, orgId, name: 'pending-delete', sizeGiB: 1 });
   await pg!`UPDATE volumes SET deleted_at = now(), deletion_started_at = now(), usage_bytes = ${4 * 1024 * 1024} WHERE id = ${id}`;
-  await expect(createSharedVolumeWithLimits({ id: `${id}_new`, orgId, name: 'blocked', sizeGiB: 1 })).rejects.toMatchObject({ code: 'shared_volume_max_count' });
+  await expect(createQuotaVolume({ id: `${id}_new`, orgId, name: 'blocked', sizeGiB: 1 })).rejects.toMatchObject({ code: 'shared_volume_max_count' });
   await pg!`UPDATE volumes SET deletion_completed_at = now() WHERE id = ${id}`;
   await pg!`DELETE FROM shared_volume_rate_events WHERE org_id = ${orgId}`;
-  await expect(createSharedVolumeWithLimits({ id: `${id}_new`, orgId, name: 'allowed', sizeGiB: 1 })).resolves.toBeUndefined();
+  await expect(createQuotaVolume({ id: `${id}_new`, orgId, name: 'allowed', sizeGiB: 1 })).resolves.toBeUndefined();
 });
 
 dbTest('snapshots reserve aggregate bytes and enforce count plus database rate windows', async () => {
   const orgId = await fixture('t2');
   const volumeId = `vol_snapshot_quota_${Date.now()}`;
-  await createSharedVolumeWithLimits({ id: volumeId, orgId, name: 'snapshot-quota', sizeGiB: 1 });
+  await createQuotaVolume({ id: volumeId, orgId, name: 'snapshot-quota', sizeGiB: 1 });
   await pg!`DELETE FROM shared_volume_rate_events WHERE org_id = ${orgId}`;
   const reservation = await admitSharedSnapshot({ snapshotId: `vsnap_${Date.now()}a`, volumeId, orgId, bytes: 10, objectCount: 1 });
   await releaseSharedVolumeReservation(reservation);
