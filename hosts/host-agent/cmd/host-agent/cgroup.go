@@ -377,10 +377,22 @@ func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string
 // a compromised guest while retaining the same protected supervisor/cgroup
 // contract as launchVirtiofsd.
 func launchSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
-	return launchVirtiofsdWithPolicy(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false)
+	return launchSharedVolumeVirtiofsdWithScope(sandboxID, cpu, ramMb, sockPath, shareDir, "")
+}
+
+// launchSharedVolumeVirtiofsdWithScope is the Shared Volume variant whose
+// transient systemd scope was committed to attachment metadata before spawn.
+// An empty unit is retained only for capability/unit tests; real attachment
+// admission supplies a durable, generation-specific name.
+func launchSharedVolumeVirtiofsdWithScope(sandboxID string, cpu, ramMb int, sockPath, shareDir, unitName string) *exec.Cmd {
+	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false, unitName)
 }
 
 func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool) *exec.Cmd {
+	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, sandbox, xattr, posixACL, "")
+}
+
+func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool, unitName string) *exec.Cmd {
 	vfsdArgs := []string{
 		"--socket-path", sockPath,
 		"--shared-dir", shareDir,
@@ -401,7 +413,9 @@ func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, share
 	// a stop+start round-trip inside that window would collide on a fixed name).
 	// Distinct `pt-vfsd-` prefix (not pt-vm-) so cgroupResStatsFor's `pt-vm-*`
 	// glob never mistakes the daemon's scope for the VM's and mis-reports CPU/mem.
-	unitName := fmt.Sprintf("pt-vfsd-%s-%d", sandboxID, time.Now().UnixNano())
+	if unitName == "" {
+		unitName = fmt.Sprintf("pt-vfsd-%s-%d", sandboxID, time.Now().UnixNano())
+	}
 	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,

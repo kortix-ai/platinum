@@ -25,6 +25,26 @@ func TestSharedVolumeFuseProcessHelper(t *testing.T) {
 	if os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_MODE") == "exit" {
 		os.Exit(0)
 	}
+	if os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_MODE") == "orphan" {
+		// The child inherits this helper's dedicated process group. Once the
+		// helper exits, /proc/<leader> is gone but the group remains live: this
+		// is the exact recovered-systemd-run shape that must retain metadata.
+		child := exec.Command("sleep", "30")
+		if err := child.Start(); err != nil {
+			os.Exit(4)
+		}
+		if ready := os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_READY"); ready != "" {
+			if err := os.WriteFile(ready, []byte("ready"), 0o600); err != nil {
+				os.Exit(5)
+			}
+		}
+		for {
+			if _, err := os.Stat(os.Getenv("PT_TEST_SHARED_VOLUME_FUSE_RELEASE")); err == nil {
+				os.Exit(0)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM)
@@ -279,6 +299,187 @@ func TestSharedVolumeAllVirtiofsPublicationPathsValidateIdentity(t *testing.T) {
 		if fn := funcBody(t, src, name); !strings.Contains(fn, "verifiedSharedVolumeVirtiofsIdentity(") {
 			t.Fatalf("%s can publish a virtiofsd child without validating its process identity", name)
 		}
+	}
+}
+
+func TestStopRecordedSharedVolumeProcessRejectsLiveOrphanGroup(t *testing.T) {
+	base := t.TempDir()
+	release := filepath.Join(base, "release")
+	ready := filepath.Join(base, "ready")
+	cmd := startSharedVolumeFuseTestChild(t, "orphan", ready, "", release)
+	wantStart, err := sharedVolumeProcStartTicks(cmd.Process.Pid)
+	if err != nil || wantStart == 0 {
+		t.Fatalf("capture orphan leader identity: start=%d err=%v", wantStart, err)
+	}
+	waitForSharedVolumeFuseTestFile(t, ready)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	})
+	if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait orphan leader: %v", err)
+	}
+	if sharedVolumeRecordedProcessAlive(cmd.Process.Pid, wantStart) {
+		t.Fatal("orphan leader unexpectedly remained live")
+	}
+	if err := stopRecordedSharedVolumeProcess(cmd.Process.Pid, wantStart, ""); err == nil || !strings.Contains(err.Error(), "process group remains live") {
+		t.Fatalf("stop orphaned process group error=%v, want retained-live-group failure", err)
+	}
+}
+
+func TestSharedVolumeSpawnScopesAreDurableAndIdentityPrecedesReadiness(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	fuse := funcBody(t, src, "func startSharedVolumeFuse(")
+	scope := strings.Index(fuse, `m.FuseScope = sharedVolumeProcessScope("fuse", m.AttachmentID)`)
+	start := strings.Index(fuse, "startSharedVolumeLoggedCommand(cmd, logFile)")
+	persist := strings.Index(fuse, "persistStartedSharedVolumeFuse(m, process)")
+	if scope < 0 || start < 0 || persist < 0 || scope > start || persist < start {
+		t.Fatal("rclone scope intent and exact identity are not persisted in the required spawn order")
+	}
+	virtiofs := funcBody(t, src, "func startSharedVolumeVirtiofsd(")
+	intent := strings.Index(virtiofs, "writeSharedVolumeVirtiofsIdentityMeta(m, 0, 0, intentScope)")
+	cmdStart := strings.Index(virtiofs, "startSharedVolumeLoggedCommand(cmd, lg)")
+	exact := strings.Index(virtiofs, "writeSharedVolumeVirtiofsIdentityMeta(m, pid, start, intent.scope)")
+	ready := strings.Index(virtiofs, "os.Stat(socketPath)")
+	if intent < 0 || cmdStart < 0 || exact < 0 || ready < 0 || intent > cmdStart || exact < cmdStart || exact > ready {
+		t.Fatal("virtiofsd scope intent/exact identity must be durable before readiness publication")
+	}
+}
+
+func TestStopRecordedSharedVolumeScopeRequiresExactUnitGone(t *testing.T) {
+	oldState := sharedVolumeScopeStateForStop
+	oldEmpty := sharedVolumeScopeCgroupEmptyForStop
+	oldSignal := sharedVolumeScopeSignalForStop
+	t.Cleanup(func() {
+		sharedVolumeScopeStateForStop = oldState
+		sharedVolumeScopeCgroupEmptyForStop = oldEmpty
+		sharedVolumeScopeSignalForStop = oldSignal
+	})
+
+	state := sharedVolumeSystemdScopeState{LoadState: "loaded", ActiveState: "failed", SubState: "failed", ControlGroup: "/pt-vms.slice/pt-svfuse-ptsv-deadbeef.scope"}
+	sharedVolumeScopeStateForStop = func(string) (sharedVolumeSystemdScopeState, error) { return state, nil }
+	sharedVolumeScopeCgroupEmptyForStop = func(string, string) (bool, error) { return true, nil }
+	var signals []string
+	sharedVolumeScopeSignalForStop = func(_, signal string) error {
+		signals = append(signals, signal)
+		state = sharedVolumeSystemdScopeState{LoadState: "not-found"}
+		return nil
+	}
+	if err := stopRecordedSharedVolumeScope("pt-svfuse-ptsv-deadbeef"); err != nil {
+		t.Fatalf("loaded-but-empty scope must be clean despite systemd GC delay: %v", err)
+	}
+	if len(signals) != 0 {
+		t.Fatalf("loaded-but-empty scope was signalled: %v", signals)
+	}
+
+	populated := true
+	state = sharedVolumeSystemdScopeState{LoadState: "loaded", ActiveState: "deactivating", SubState: "stop-sigterm", ControlGroup: "/pt-vms.slice/pt-svfuse-ptsv-deadbeef.scope"}
+	signals = nil
+	sharedVolumeScopeCgroupEmptyForStop = func(string, string) (bool, error) { return !populated, nil }
+	sharedVolumeScopeSignalForStop = func(_, signal string) error {
+		signals = append(signals, signal)
+		populated = false
+		return nil
+	}
+	if err := stopRecordedSharedVolumeScope("pt-svfuse-ptsv-deadbeef"); err != nil {
+		t.Fatalf("populated exact scope was not reaped: %v", err)
+	}
+	if got := strings.Join(signals, ","); got != "TERM" {
+		t.Fatalf("populated scope signals=%q want TERM", got)
+	}
+
+	state = sharedVolumeSystemdScopeState{LoadState: "mystery", ActiveState: "active", SubState: "running"}
+	signals = nil
+	if err := stopRecordedSharedVolumeScope("pt-svfuse-ptsv-deadbeef"); err == nil || !strings.Contains(err.Error(), "unknown load state") {
+		t.Fatalf("malformed unit state error=%v want fail-closed error", err)
+	}
+	if len(signals) != 0 {
+		t.Fatalf("malformed scope was signalled: %v", signals)
+	}
+}
+
+func TestPendingSharedVolumeScopeFencesLateSystemdRunRegistration(t *testing.T) {
+	oldState := sharedVolumeScopeStateForStop
+	oldEmpty := sharedVolumeScopeCgroupEmptyForStop
+	oldRegistrars := sharedVolumeScopeRegistrarsForStop
+	oldPause := sharedVolumeScopeStableAbsencePauseForStop
+	t.Cleanup(func() {
+		sharedVolumeScopeStateForStop = oldState
+		sharedVolumeScopeCgroupEmptyForStop = oldEmpty
+		sharedVolumeScopeRegistrarsForStop = oldRegistrars
+		sharedVolumeScopeStableAbsencePauseForStop = oldPause
+	})
+
+	// This models host-agent SIGKILL immediately after Cmd.Start: systemd-run
+	// has not registered its scope yet, so systemctl/cgroup both look absent on
+	// the first pass, then the exact registrar becomes visible before the second.
+	sharedVolumeScopeStateForStop = func(string) (sharedVolumeSystemdScopeState, error) {
+		return sharedVolumeSystemdScopeState{LoadState: "not-found"}, nil
+	}
+	sharedVolumeScopeCgroupEmptyForStop = func(string, string) (bool, error) { return true, nil }
+	pass := 0
+	sharedVolumeScopeRegistrarsForStop = func(string) ([]sharedVolumeScopeRegistrar, error) {
+		pass++
+		if pass == 2 {
+			return []sharedVolumeScopeRegistrar{{pid: 4242, start: 99}}, nil
+		}
+		return nil, nil
+	}
+	sharedVolumeScopeStableAbsencePauseForStop = func(time.Duration) {}
+	if absent, err := sharedVolumePendingScopeAbsent("pt-svfuse-ptsv-deadbeef"); err != nil || absent {
+		t.Fatalf("late systemd-run registrar was treated as absent: absent=%v err=%v", absent, err)
+	}
+
+	// PID-zero recovery also cannot accept an already registered but empty
+	// transient unit: it may still receive the delayed payload from systemd-run.
+	sharedVolumeScopeStateForStop = func(string) (sharedVolumeSystemdScopeState, error) {
+		return sharedVolumeSystemdScopeState{LoadState: "loaded", ActiveState: "activating", SubState: "start-pre"}, nil
+	}
+	sharedVolumeScopeRegistrarsForStop = func(string) ([]sharedVolumeScopeRegistrar, error) { return nil, nil }
+	if absent, err := sharedVolumePendingScopeAbsent("pt-svfuse-ptsv-deadbeef"); err != nil || absent {
+		t.Fatalf("activating empty scope was treated as safe PID-zero cleanup: absent=%v err=%v", absent, err)
+	}
+
+	src := srcOf(t, "shared_volumes.go")
+	recorded := funcBody(t, src, "func stopRecordedSharedVolumeProcess(")
+	if !strings.Contains(recorded, "return stopPendingSharedVolumeScope(scope)") {
+		t.Fatal("PID-zero recovery bypasses the stable registrar fence")
+	}
+}
+
+func TestSharedVolumeProcessReapersRequireGroupAndScopeProof(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	fuse := funcBody(t, src, "func stopSharedVolumeFuse(")
+	if wait := strings.Index(fuse, "case <-process.done:"); wait < 0 || strings.Index(fuse[wait:], "stopRecordedSharedVolumeProcess(process.pid, process.start, process.scope)") < 0 {
+		t.Fatal("rclone stop clears metadata after wrapper Wait without whole-group/scope proof")
+	}
+	unsupervised := funcBody(t, src, "func stopUnsupervisedSharedVirtiofsd(")
+	if !strings.Contains(unsupervised, "return stopRecordedSharedVolumeProcess(pid, start, scope)") {
+		t.Fatal("unsupervised virtiofsd returns success after wrapper Wait without whole-group/scope proof")
+	}
+	supervisor := funcBody(t, src, "func superviseSharedVolumeVirtiofsd(")
+	wait := strings.Index(supervisor, "cmd.Wait()")
+	proof := strings.Index(supervisor, "stopRecordedSharedVolumeProcess(pid, start, scope)")
+	clear := strings.Index(supervisor, "m.VirtiofsPID, m.VirtiofsStart = 0, 0")
+	if wait < 0 || proof < wait || clear < proof {
+		t.Fatal("virtiofsd supervisor clears/restarts after wrapper Wait before whole-group/scope proof")
+	}
+	start := funcBody(t, src, "func startSharedVolumeFuse(")
+	zero := strings.Index(start, "m.FusePID, m.FuseStart = 0, 0")
+	intent := strings.Index(start, "writeSharedVolumeMeta(m)")
+	spawn := strings.Index(start, "startSharedVolumeLoggedCommand(cmd, logFile)")
+	if zero < 0 || intent < zero || spawn < intent {
+		t.Fatal("rclone spawn intent does not atomically clear inherited PID/start before new scope spawn")
+	}
+	recorded := funcBody(t, src, "func stopRecordedSharedVolumeProcess(")
+	dead := strings.Index(recorded, "if dead {")
+	if dead < 0 {
+		t.Fatal("recorded process cleanup no longer handles dead wrappers")
+	}
+	if scope := strings.Index(recorded[dead:], "return stopRecordedSharedVolumeScope(scope)"); scope < 0 {
+		t.Fatal("a dead stale PID can still short-circuit cleanup of its persisted scope")
 	}
 }
 
@@ -565,8 +766,9 @@ func TestSharedVolumePersistsPartialAttachCleanupDebtBeforeChildren(t *testing.T
 			t.Fatalf("partial attach cleanup debt lost %q", want)
 		}
 	}
-	recovery := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverSharedVolumesForSandbox(")
-	if !strings.Contains(recovery, "meta.CleanupRequired") || !strings.Contains(recovery, "recovery attach cleanup debt") {
+	recovery := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverSharedVolumeReservationLocked(")
+	cleanupPredicate := funcBody(t, srcOf(t, "shared_volumes.go"), "func sharedVolumeRecoveryRequiresCleanup(")
+	if !strings.Contains(recovery, "sharedVolumeRecoveryRequiresCleanup(meta)") || !strings.Contains(recovery, "recovery attach cleanup debt") || !strings.Contains(cleanupPredicate, "meta.CleanupRequired") {
 		t.Fatal("recovery must drain assembling attachment debt instead of replaying it as a mount")
 	}
 }
@@ -792,8 +994,12 @@ func TestSharedVolumeUnmountedCacheImageIsRecoveryDebt(t *testing.T) {
 		t.Fatalf("unmounted cache image was incorrectly treated as clean: retained=%v err=%v", retained, err)
 	}
 	recover := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverMissingSharedVolumeFuseForDrain(")
+	restart := funcBody(t, srcOf(t, "shared_volumes.go"), "func restartRetainedSharedVolumeFuseForDrain(")
+	if !strings.Contains(recover, "restartRetainedSharedVolumeFuseForDrainFn(m, c)") {
+		t.Fatal("retained cache recovery no longer delegates to the drain-only rclone restart")
+	}
 	for _, want := range []string{"sharedVolumeCacheRetained(m)", "startSharedVolumeFuse(m,", "validateOwnedSharedVolumeFuseForPublication", "recovery-rclone-ready"} {
-		if !strings.Contains(recover, want) {
+		if !strings.Contains(recover+restart, want) {
 			t.Fatalf("retained cache recovery lost %q", want)
 		}
 	}
@@ -908,8 +1114,8 @@ func TestSharedVolumeLegacyCacheCanOnlyBeReopenedForDrain(t *testing.T) {
 	if err := prepareSharedVolumeCacheQuota(hostMount, true); err != nil {
 		t.Fatalf("recovery drain refused the only retained legacy cache: %v", err)
 	}
-	recover := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverMissingSharedVolumeFuseForDrain(")
-	if !strings.Contains(recover, "m.Mode == \"ro\", true") {
+	restart := funcBody(t, srcOf(t, "shared_volumes.go"), "func restartRetainedSharedVolumeFuseForDrain(")
+	if !strings.Contains(restart, "m.Mode == \"ro\", true") {
 		t.Fatal("retained legacy cache recovery was not explicitly drain-only")
 	}
 }
@@ -1146,6 +1352,134 @@ func TestSharedVolumeRCSocketIsPrivateUnixTransport(t *testing.T) {
 	}
 }
 
+func TestSharedVolumeBackendReadinessUsesExactStatWithoutListing(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "rclone.rc.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	requests := make(chan struct {
+		path string
+		body map[string]any
+	}, 1)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests <- struct {
+			path string
+			body map[string]any
+		}{path: r.URL.Path, body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"item":null}`))
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := sharedVolumeBackendReady(ctx, socket, "volume-bucket", "isolated/orgs/org_1/volumes/vol_1/data/users/alice", "att_1"); err != nil {
+		t.Fatalf("exact backend readiness: %v", err)
+	}
+	select {
+	case got := <-requests:
+		if got.path != "/operations/stat" {
+			t.Fatalf("backend readiness endpoint=%q want /operations/stat", got.path)
+		}
+		if gotFS, want := got.body["fs"], "platinum-volume:volume-bucket"; gotFS != want {
+			t.Fatalf("readiness fs=%#v want %q", gotFS, want)
+		}
+		if gotRemote, want := got.body["remote"], "isolated/orgs/org_1/volumes/vol_1/data/users/alice/.platinum-volume-readiness-att_1"; gotRemote != want {
+			t.Fatalf("readiness remote=%#v want %q", gotRemote, want)
+		}
+		if _, listed := got.body["recurse"]; listed {
+			t.Fatalf("readiness must not request a recursive volume listing: %#v", got.body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("backend readiness did not reach private RC socket")
+	}
+}
+
+func TestSharedVolumeBackendReadinessFailsClosedForAuthOutageAndTimeout(t *testing.T) {
+	startServer := func(t *testing.T, handler http.Handler) string {
+		t.Helper()
+		socket := filepath.Join(t.TempDir(), "rclone.rc.sock")
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Handler: handler}
+		go func() { _ = server.Serve(listener) }()
+		t.Cleanup(func() {
+			_ = server.Close()
+			_ = listener.Close()
+		})
+		return socket
+	}
+	probe := func(ctx context.Context, socket string) error {
+		return sharedVolumeBackendReady(ctx, socket, "volume-bucket", "isolated/orgs/org_1/volumes/vol_1/data", "att_1")
+	}
+
+	t.Run("auth", func(t *testing.T) {
+		socket := startServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "access denied", http.StatusForbidden)
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := probe(ctx, socket); err == nil || !strings.Contains(err.Error(), "returned 403") {
+			t.Fatalf("auth failure was accepted or leaked an unexpected error: %v", err)
+		}
+	})
+
+	t.Run("outage", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		socket := filepath.Join(t.TempDir(), "missing.rc.sock")
+		if err := probe(ctx, socket); err == nil || !strings.Contains(err.Error(), "probe exact shared-volume backend path") {
+			t.Fatalf("outage was accepted: %v", err)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		socket := startServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := probe(ctx, socket); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("backend timeout was accepted: %v", err)
+		}
+	})
+}
+
+func TestSharedVolumeBackendReadinessRejectsMalformedIdentityBeforeRC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := sharedVolumeBackendReady(ctx, "/not/used.sock", "volume-bucket", "../escape", "att_1"); err == nil || !strings.Contains(err.Error(), "source is invalid") {
+		t.Fatalf("malformed source reached the backend readiness path: %v", err)
+	}
+	if err := sharedVolumeBackendReady(ctx, "/not/used.sock", "volume-bucket", "isolated/orgs/org_1/volumes/vol_1/data", "bad/attachment"); err == nil || !strings.Contains(err.Error(), "attachment_id") {
+		t.Fatalf("malformed attachment identity reached the backend readiness path: %v", err)
+	}
+
+	start := funcBody(t, srcOf(t, "shared_volumes.go"), "func startSharedVolumeFuse(")
+	probeAt := strings.Index(start, "sharedVolumeBackendReadyFn(")
+	readyAt := strings.Index(start, "return nil")
+	if probeAt < 0 || readyAt < 0 || probeAt > readyAt {
+		t.Fatal("backend readiness must pass before FUSE start reports an attachment ready")
+	}
+	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolumeLocked(")
+	if strings.Index(attach, "startSharedVolumeFuse(") > strings.Index(attach, "startSharedVolumeVirtiofsd(") {
+		t.Fatal("virtiofsd may not start before the FUSE backend readiness gate")
+	}
+}
+
 func TestSharedVolumeLoggedCommandClosesParentFD(t *testing.T) {
 	logFile, err := os.OpenFile(filepath.Join(t.TempDir(), "child.log"), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -1180,7 +1514,7 @@ func TestSharedVolumeFuseCommandUsesBoundedTransientScope(t *testing.T) {
 	rcloneArgs := []string{"mount", "remote:bucket", "/mnt/attachment"}
 
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true})
-	scoped := sharedVolumeFuseCommand("/usr/bin/rclone", rcloneArgs, "att_scope_1")
+	scoped := sharedVolumeFuseCommand("/usr/bin/rclone", rcloneArgs, "att_scope_1", "")
 	if scoped.Args[0] != "systemd-run" {
 		t.Fatalf("scoped FUSE command=%v, want systemd-run wrapper", scoped.Args)
 	}
@@ -1200,7 +1534,7 @@ func TestSharedVolumeFuseCommandUsesBoundedTransientScope(t *testing.T) {
 	}
 
 	setLaunchMode(launchMode{Reason: "pt-vms.slice not loaded"})
-	fallback := sharedVolumeFuseCommand("/usr/bin/rclone", rcloneArgs, "att_scope_1")
+	fallback := sharedVolumeFuseCommand("/usr/bin/rclone", rcloneArgs, "att_scope_1", "")
 	if fallback.Args[0] != "/usr/bin/rclone" || strings.Contains(strings.Join(fallback.Args, "\x00"), "systemd-run") {
 		t.Fatalf("unprovisioned host must retain bare rclone exec fallback: %v", fallback.Args)
 	}
@@ -1628,6 +1962,11 @@ func TestSharedVolumeVirtiofsSupervisorMatchesDurableShareContract(t *testing.T)
 	if !strings.Contains(stop, "<-m.virtiofsDone") || strings.Contains(stop, "cmd.Wait()") {
 		t.Fatal("teardown must wait for the supervisor to reap virtiofsd, not race a second Wait")
 	}
+	persist := strings.Index(fn, "persist respawned virtiofsd identity")
+	remount := strings.Index(fn, "remediateSharedVolumeGuestSession(m)")
+	if persist < 0 || remount < 0 || persist > remount || !strings.Contains(fn[persist:remount], "close(m.virtiofsStop)") || !strings.Contains(fn[persist:remount], "cmd = newCmd") {
+		t.Fatal("virtiofsd replacement persistence failure can leave an unowned daemon or schedule a false remount")
+	}
 }
 
 func TestSharedVolumePauseQuiescesBeforeSnapshotAndReattachesOnFailure(t *testing.T) {
@@ -1696,12 +2035,12 @@ func TestPatchSnapshotConfigDropsSharedVolumeDeviceInsteadOfRebindingIt(t *testi
 }
 
 func TestSharedVolumeUsesChrootVirtiofsdWithoutObjectStoreXattrs(t *testing.T) {
-	shared := funcBody(t, srcOf(t, "cgroup.go"), "func launchSharedVolumeVirtiofsd(")
+	shared := funcBody(t, srcOf(t, "cgroup.go"), "func launchSharedVolumeVirtiofsdWithScope(")
 	if !strings.Contains(shared, `"chroot", false, false`) {
 		t.Fatal("shared virtiofsd must chroot and drop xattr/posix ACL passthrough")
 	}
 	start := funcBody(t, srcOf(t, "shared_volumes.go"), "func startSharedVolumeVirtiofsd(")
-	if !strings.Contains(start, "launchSharedVolumeVirtiofsd(") {
+	if !strings.Contains(start, "launchSharedVolumeVirtiofsdWithScope(") {
 		t.Fatal("shared mount did not select the constrained virtiofsd launcher")
 	}
 }
