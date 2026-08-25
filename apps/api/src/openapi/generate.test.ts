@@ -7,7 +7,7 @@
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { generateOpenApi, routeCoverage, liveOps } from './generate';
-import { RESPONSES } from './registry';
+import { COMPONENTS, RESPONSES } from './registry';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -168,6 +168,27 @@ test('Local Volume snapshot operations advertise their asynchronous response', (
   ]) {
     expect(RESPONSES[operation]?.['202']).toBeDefined();
   }
+});
+
+test('clone and fork advertise explicit volume policies and their receipts', () => {
+  const sandboxes = new Hono()
+    .post('/:id/clone', (c) => c.text('clone'))
+    .post('/:id/fork', (c) => c.text('fork'));
+  const s = generateOpenApi(new Hono().route('/v1/sandboxes', sandboxes)) as any;
+  const clone = s.paths['/v1/sandboxes/{id}/clone'].post;
+  const fork = s.paths['/v1/sandboxes/{id}/fork'].post;
+  expect(clone.requestBody.content['application/json'].schema.properties.volume_policy.enum).toEqual(['omit', 'reattach', 'clone']);
+  expect(fork.requestBody.content['application/json'].schema.properties.volume_policy.enum).toEqual(['omit', 'reattach', 'clone']);
+  expect(clone.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxCloneResult');
+  expect(fork.responses['409'].content['application/json'].schema.$ref).toBe('#/components/schemas/VolumePolicyError');
+});
+
+test('VolumeSnapshot includes its asynchronous restoring and deleting states', () => {
+  const states = (RESPONSES['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']?.['202'] as any).$ref;
+  expect(states).toBe('#/components/schemas/VolumeSnapshot');
+  const schema = COMPONENTS.VolumeSnapshot as any;
+  expect(schema.properties.state.enum).toContain('restoring');
+  expect(schema.properties.state.enum).toContain('deleting');
 });
 
 test('Shared Volume direct files declare streamed binary media, not JSON', () => {

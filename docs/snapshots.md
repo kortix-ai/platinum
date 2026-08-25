@@ -57,25 +57,27 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorizat
 Each fork reserves the parent's full cpu, ram, and disk. Capacity limits how far you can fan out.
 
 ```ts
-const c = await sbx.clone({ snapshotId: snap.id });
-const f = await sbx.fork();
+// volumePolicy is required only when the source/snapshot has recorded attachments.
+const c = await sbx.clone({ snapshotId: snap.id, volumePolicy: "omit" });
+const f = await sbx.fork({ volumePolicy: "omit" });
 const child = await client.sandboxes.connect(f.id);
 await child.waitRunning();
 ```
 ```python
-c = sbx.clone(snapshot_id=snap["id"])
-f = sbx.fork()
+c = sbx.clone(snapshot_id=snap["id"], volume_policy="omit")
+f = sbx.fork(volume_policy="omit")
 child = client.sandboxes.connect(f["id"])
 child.wait_running()
 ```
 ```bash
-pt sandbox clone $SBX --snapshot snap_…
-pt sandbox fork $SBX
+pt sandbox clone $SBX --snapshot snap_… --volume-policy omit
+pt sandbox fork $SBX --volume-policy omit
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"snapshot_id": "snap_…"}'
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_TOKEN"
+  -d '{"snapshot_id": "snap_…", "volume_policy": "omit"}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"volume_policy": "omit"}'
 ```
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
@@ -100,6 +102,8 @@ only `{volume_id, type, mount_path, subpath, mode}` attachment metadata.
   attachments: `omit` creates no child attachments; `reattach` reattaches only
   Shared Volumes and warns for `rw`; `clone` returns an explicit unsupported
   error until independent, consistent volume cloning is implemented.
+- When there are no recorded attachments, omit `volume_policy` entirely; clone
+  and fork stay a one-click/no-extra-flag operation.
 
 ## Back up and restore from backup
 

@@ -508,15 +508,26 @@ function ConfirmHost() {
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
     opts.input && h('div', { className: 'mt-4 flex flex-col gap-1' },
       opts.input.label && h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, opts.input.label),
-      h('input', {
-        autoFocus: true,
-        value: typed,
-        placeholder: opts.input.placeholder,
-        maxLength: opts.input.maxLength,
-        onChange: e => setTyped(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter' && inputOk && !busy) onConfirm(); },
-        className: 'input',
-      }),
+      opts.input.options
+        ? h('select', {
+            autoFocus: true,
+            value: typed,
+            onChange: e => setTyped(e.target.value),
+            className: 'input',
+          }, opts.input.options.map(option => h('option', {
+            key: option.value,
+            value: option.value,
+            disabled: !!option.disabled,
+          }, option.label)))
+        : h('input', {
+            autoFocus: true,
+            value: typed,
+            placeholder: opts.input.placeholder,
+            maxLength: opts.input.maxLength,
+            onChange: e => setTyped(e.target.value),
+            onKeyDown: e => { if (e.key === 'Enter' && inputOk && !busy) onConfirm(); },
+            className: 'input',
+          }),
       inputErr && h('span', { className: 'text-[11px] text-red-400' }, inputErr),
       opts.input.hint && !inputErr && h('span', { className: 'text-[11px] text-zinc-600' }, opts.input.hint),
     ),
@@ -535,6 +546,46 @@ function ConfirmHost() {
     actionErr && h('div', { className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' },
       actionErr),
   );
+}
+
+// Cloning/forking never copies volume contents. The native API deliberately
+// refuses to guess a policy when attachment metadata exists, so the dashboard
+// loads that metadata first and makes the user choose an explicit safe policy.
+// A failed metadata read is treated as a failed action rather than falling back
+// to a body that would either be rejected or hide a storage decision.
+async function cloneForkVolumePolicy(api, sandbox, action) {
+  const detail = await api.get(`/v1/sandboxes/${sandbox.id}`, { quiet: true });
+  const attachments = Array.isArray(detail?.volume_attachments) ? detail.volume_attachments : [];
+  if (!attachments.length) return {};
+
+  const hasLocal = attachments.some(a => a?.type === 'local');
+  const sharedRw = attachments.some(a => a?.type === 'shared' && (a?.mode || 'rw') === 'rw');
+  const attachmentLines = attachments.map(a => {
+    const kind = a.type === 'shared' ? `Shared ${a.mode || 'rw'}` : 'Local';
+    return `• ${kind} at ${a.mount_path || '/mnt/data'}`;
+  }).join('\n');
+  const policy = await confirm({
+    title: `${action} with attached volumes?`,
+    subtitle: sandbox.name || sandbox.id,
+    body: `${attachmentLines}\n\nChoose what the new sandbox does with these attachments. Volume contents are never copied.\n\n` +
+      (hasLocal
+        ? 'Local Volumes are host-pinned and cannot be reattached. Omit is the only available policy.'
+        : sharedRw
+          ? 'Warning: reattaching a read/write Shared Volume means the new sandbox writes to the same data as the source. Concurrent writes are last-writer-wins.'
+          : 'Reattach is available only for Shared Volumes and preserves the existing mount mode.'),
+    input: {
+      label: 'Volume policy',
+      defaultValue: 'omit',
+      options: [
+        { value: 'omit', label: 'Omit volumes (new sandbox has no volume mounts)' },
+        { value: 'reattach', label: hasLocal ? 'Reattach Shared Volumes (unavailable: Local Volume attached)' : 'Reattach Shared Volumes' , disabled: hasLocal },
+      ],
+      validate: value => value === 'omit' || (!hasLocal && value === 'reattach') ? null : 'Choose an available volume policy.',
+    },
+    confirmLabel: action,
+  });
+  if (!policy) return null;
+  return { volume_policy: policy };
 }
 
 function CopyButton({ value, label = 'copy' }) {
@@ -1865,14 +1916,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     if (me?.features?.volumesEnabled) api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
     setOffset(0); refresh();
   };
-  const act = async (id, op) => {
+  const act = async (id, op, body = {}) => {
     // Optimistic state hint — the API returns immediately but the actual
     // state transition (running → stopping → stopped) is host-driven and
     // takes 1-3s. The previous "pause ok" toast confused users into thinking
     // it had already paused while the row still showed "running".
     const transitionVerb = { pause: 'pausing', resume: 'resuming', fork: 'forking', archive: 'archiving' }[op] ?? op;
     try {
-      await api.post(`/v1/sandboxes/${id}/${op}`, {});
+      await api.post(`/v1/sandboxes/${id}/${op}`, body);
       toast.success(`${transitionVerb} ${id.slice(0, 18)}…`);
       // Optimistically mark the row in a transition state so the badge updates
       // before the next 4 s poll tick. refresh() right after picks up reality.
@@ -1881,6 +1932,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         : s) }));
       await refresh();
     } catch { /* toasted */ }
+  };
+  const fork = async (sandbox) => {
+    try {
+      const body = await cloneForkVolumePolicy(api, sandbox, 'Fork');
+      if (body === null) return;
+      await act(sandbox.id, 'fork', body);
+    } catch (e) {
+      toast.error(`could not check volume policy: ${String(e?.message || e)}`);
+    }
   };
   const del = async (id) => {
     // Two-step: require typing "delete" to avoid one-click oblivion.
@@ -2146,7 +2206,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     h(RowMenu, {
                       s, running,
                       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
-                      onFork: (x) => act(x.id, 'fork'), onRename: rename,
+                      onFork: fork, onRename: rename,
                       onArchive: async (x) => {
                         if (await confirm({ title: `Archive ${x.name || x.id}?`, body: 'Frees its host footprint (offloaded to storage). Data is kept and it can be unarchived.', confirmLabel: 'Archive' }))
                           act(x.id, 'archive');
@@ -2185,7 +2245,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       api,
       onClose: () => setDetailFor(null),
       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
-      onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del, act,
+      onFork: fork, onRename: rename, onDelete: del, act,
       volumesEnabled: !!me?.features?.volumesEnabled,
       onVolumesChanged: refresh,
     }),
@@ -2890,12 +2950,20 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
   // Clone = a brand-new, separately-billed sandbox from this snapshot; the
   // original is untouched (vs restore, which replaces this box in place).
   const clone = async (sid) => {
+    let volumeBody;
+    try {
+      volumeBody = await cloneForkVolumePolicy(api, sandbox, 'Clone');
+    } catch (e) {
+      toast.error(`could not check volume policy: ${String(e?.message || e)}`);
+      return;
+    }
+    if (volumeBody === null) return;
     if (!await confirm({
       title: 'Clone into a new sandbox?',
       body: `A new sandbox is created from snapshot ${sid} — same resources as ${sandbox.id}, billed separately. The original is untouched.`,
       confirmLabel: 'Clone',
     })) return;
-    try { const r = await api.post(`/v1/sandboxes/${sandbox.id}/clone`, { snapshot_id: sid }); toast.success(`cloned → ${r.id || 'new sandbox'}`); }
+    try { const r = await api.post(`/v1/sandboxes/${sandbox.id}/clone`, { snapshot_id: sid, ...volumeBody }); toast.success(`cloned → ${r.id || 'new sandbox'}`); }
     catch { /* toasted */ }
   };
   const body = h(React.Fragment, null,

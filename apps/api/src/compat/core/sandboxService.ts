@@ -228,9 +228,33 @@ export const archiveSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id,
  *  answers 201 with a receipt — `{id, forked_from, snapshot_id, state, …}`,
  *  not a sandbox row. Vendors expect the new sandbox back, so the row is
  *  fetched here. Every native precondition failure propagates unchanged. */
-export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSandbox> {
+export async function forkSandbox(
+  auth: AuthCtx,
+  id: string,
+  volumePolicy?: 'omit' | 'reattach' | 'clone',
+): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
-  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/fork`, {}));
+  let res: any;
+  try {
+    res = unwrap<any>(await internalRequest(
+      auth,
+      'POST',
+      `/${full}/fork`,
+      volumePolicy === undefined ? {} : { volume_policy: volumePolicy },
+    ));
+  } catch (e) {
+    // Daytona has no standard volume-policy field. An unextended SDK must not
+    // look as though it forked successfully while native safely rejected its
+    // attached-volume request. Tell callers exactly which extension is needed.
+    if (e instanceof CompatError && e.code === 'volume_policy_required' && volumePolicy === undefined) {
+      throw new CompatError(
+        501,
+        'Daytona fork with attached volumes is unsupported without the Platinum volumePolicy extension; pass volumePolicy: "omit" or "reattach" (Shared Volumes only)',
+        'attached_volumes_unsupported',
+      );
+    }
+    throw e;
+  }
   const newId: string = res?.id ?? res?.sandbox_id ?? '';
   // A 2xx with no id means the fork ran but we cannot name what it produced —
   // report it instead of handing back a sandbox object built around ''.

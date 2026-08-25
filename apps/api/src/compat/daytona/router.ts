@@ -404,7 +404,14 @@ daytonaCompatRoute.post('/:id/fork', async (c) => {
   try {
     const body = await c.req.json().catch(() => ({}));
     const auth = c.get('auth');
-    const sandbox = await svc.forkSandbox(auth, c.req.param('id'));
+    // Daytona itself has no volume-policy field. Accept Platinum's narrow,
+    // explicit extension (camelCase preferred, snake_case tolerated) instead
+    // of silently discarding it before calling the native route.
+    const rawVolumePolicy = body?.volumePolicy ?? body?.volume_policy;
+    if (rawVolumePolicy !== undefined && rawVolumePolicy !== 'omit' && rawVolumePolicy !== 'reattach' && rawVolumePolicy !== 'clone') {
+      throw new CompatError(400, 'volumePolicy must be one of omit, reattach, or clone', 'invalid_volume_policy');
+    }
+    const sandbox = await svc.forkSandbox(auth, c.req.param('id'), rawVolumePolicy);
     let out = sandbox;
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (name) {

@@ -468,6 +468,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdClone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/exec": {
         parameters: {
             query?: never;
@@ -510,6 +526,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFilesMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdFork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -856,6 +888,8 @@ export interface components {
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
+            /** @description Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy. */
+            volume_attachments?: components["schemas"]["SandboxVolumeAttachment"][];
             metadata?: {
                 [key: string]: unknown;
             };
@@ -945,6 +979,43 @@ export interface components {
             created_at: string;
             updated_at: string;
         };
+        /** @description Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot. */
+        SandboxVolumeAttachment: {
+            volume_id: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            mount_path: string;
+            subpath: string;
+            /** @enum {string} */
+            mode: "rw" | "ro";
+        };
+        /** @description A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded. */
+        VolumePolicyError: {
+            error: string;
+            /** @description For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported. */
+            code: string;
+            snapshot_id?: string;
+        } & {
+            [key: string]: unknown;
+        };
+        SandboxCloneResult: {
+            id: string;
+            cloned_from: string;
+            snapshot_id: string;
+            /** @enum {string} */
+            state: "resuming";
+            warning?: string;
+        };
+        SandboxForkResult: {
+            id: string;
+            forked_from: string;
+            snapshot_id: string;
+            /** @enum {string} */
+            state: "resuming";
+            snapshot_size_bytes?: number;
+            snapshot_took_ms?: number;
+            warning?: string;
+        };
         Volume: {
             id: string;
             name: string;
@@ -1008,7 +1079,7 @@ export interface components {
             /** @enum {string} */
             type?: "local" | "shared";
             /** @enum {string} */
-            state: "creating" | "ready" | "failed" | "deleted" | "restored";
+            state: "creating" | "ready" | "failed" | "restoring" | "restored" | "deleting" | "deleted";
             manifest_key?: string | null;
             object_count?: number;
             size_bytes?: number;
@@ -2743,6 +2814,64 @@ export interface operations {
             };
         };
     };
+    postV1SandboxesIdClone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    snapshot_id?: string;
+                    /**
+                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @enum {string}
+                     */
+                    volume_policy?: "omit" | "reattach" | "clone";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxCloneResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+        };
+    };
     postV1SandboxesIdExec: {
         parameters: {
             query?: never;
@@ -2842,6 +2971,63 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdFork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @enum {string}
+                     */
+                    volume_policy?: "omit" | "reattach" | "clone";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxForkResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
             };
         };
     };

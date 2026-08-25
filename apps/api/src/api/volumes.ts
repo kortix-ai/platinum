@@ -633,7 +633,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind !== 'ok') return localSnapshotAdmissionError(c, admitted.kind);
       wakeHost(admitted.hostId);
       await audit(auth, 'local_volume.snapshot_delete_requested', v.id, c);
-      return c.json({ id: snapshotId, state: 'deleting' }, 202);
+      return c.json({ id: snapshotId, volume_id: v.id, state: 'deleting' }, 202);
     }
     const storageConfigFingerprint = configuredSharedVolumeFingerprint();
     if (!sharedVolumeStorageBindingMatches(v, storageConfigFingerprint)) return c.json({ error: 'shared volume storage configuration does not match the volume namespace', code: 'shared_volume_storage_mismatch' }, 503);

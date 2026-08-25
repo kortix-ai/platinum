@@ -87,33 +87,6 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
-class SandboxState(BaseModel):
-    id: str
-    name: str | None
-    orgId: str | None = None
-    templateId: str | None = None
-    hostId: str | None = None
-    state: State
-    type: Type | None = None
-    region: str | None = None
-    datacenter: str | None = None
-    agent_ready: bool | None = None
-    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
-    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
-    cpu: int
-    ramMb: int
-    diskGb: int
-    vsockCid: int | None = None
-    internalIp: str | None = None
-    exposedPorts: list[int] | None = None
-    metadata: dict[str, Any] | None = None
-    errorMessage: str | None = None
-    createdAt: str
-    startedAt: str | None = None
-    stoppedAt: str | None = None
-    deletedAt: str | None = None
-
-
 class SandboxCreated(BaseModel):
     id: str
     name: str | None = None
@@ -242,6 +215,54 @@ class Type1(Enum):
     shared = 'shared'
 
 
+class SandboxVolumeAttachment(BaseModel):
+    """
+    Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    type: Type1
+    mount_path: str
+    subpath: str
+    mode: Mode1
+
+
+class VolumePolicyError(BaseModel):
+    """
+    A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.
+    """
+    model_config = ConfigDict(
+        extra='allow',
+    )
+    error: str
+    code: str = Field(..., description='For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.')
+    snapshot_id: str | None = None
+
+
+class State2(Enum):
+    resuming = 'resuming'
+
+
+class SandboxCloneResult(BaseModel):
+    id: str
+    cloned_from: str
+    snapshot_id: str
+    state: State2
+    warning: str | None = None
+
+
+class SandboxForkResult(BaseModel):
+    id: str
+    forked_from: str
+    snapshot_id: str
+    state: State2
+    snapshot_size_bytes: conint(ge=0) | None = None
+    snapshot_took_ms: conint(ge=0) | None = None
+    warning: str | None = None
+
+
 class Volume(BaseModel):
     id: str
     name: str
@@ -315,12 +336,14 @@ class VolumeRenameResponse(BaseModel):
     type: Type1
 
 
-class State2(Enum):
+class State4(Enum):
     creating = 'creating'
     ready = 'ready'
     failed = 'failed'
-    deleted = 'deleted'
+    restoring = 'restoring'
     restored = 'restored'
+    deleting = 'deleting'
+    deleted = 'deleted'
 
 
 class VolumeSnapshot(BaseModel):
@@ -330,7 +353,7 @@ class VolumeSnapshot(BaseModel):
     id: str
     volume_id: str
     type: Type1 | None = None
-    state: State2
+    state: State4
     manifest_key: str | None = None
     object_count: conint(ge=0) | None = None
     size_bytes: conint(ge=0) | None = None
@@ -339,7 +362,7 @@ class VolumeSnapshot(BaseModel):
     completed_at: str | None = None
 
 
-class Type5(Enum):
+class Type6(Enum):
     file = 'file'
     directory = 'directory'
 
@@ -347,7 +370,7 @@ class Type5(Enum):
 class SharedVolumeFileEntry(BaseModel):
     path: str
     name: str
-    type: Type5
+    type: Type6
     size_bytes: conint(ge=0) | None = None
     etag: str | None = None
     last_modified: str | None = None
@@ -398,7 +421,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State3(Enum):
+class State5(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -417,10 +440,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State3 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State5 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State4(Enum):
+class State6(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -453,7 +476,35 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State4 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State6 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
+
+
+class SandboxState(BaseModel):
+    id: str
+    name: str | None
+    orgId: str | None = None
+    templateId: str | None = None
+    hostId: str | None = None
+    state: State
+    type: Type | None = None
+    region: str | None = None
+    datacenter: str | None = None
+    agent_ready: bool | None = None
+    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
+    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
+    cpu: int
+    ramMb: int
+    diskGb: int
+    vsockCid: int | None = None
+    internalIp: str | None = None
+    exposedPorts: list[int] | None = None
+    volume_attachments: list[SandboxVolumeAttachment] | None = Field(None, description='Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.')
+    metadata: dict[str, Any] | None = None
+    errorMessage: str | None = None
+    createdAt: str
+    startedAt: str | None = None
+    stoppedAt: str | None = None
+    deletedAt: str | None = None

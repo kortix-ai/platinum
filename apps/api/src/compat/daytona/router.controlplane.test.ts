@@ -39,7 +39,7 @@ function neutral(over: Partial<NeutralSandbox> = {}): NeutralSandbox {
 let volumesOn = false;
 let volumeMountPaths: Record<string, string> = {};
 let forkResult: NeutralSandbox;
-let forkCalls: string[] = [];
+let forkCalls: Array<{ id: string; volumePolicy?: string }> = [];
 let forkThrow: unknown = null;
 let renameCalls: Array<{ id: string; name: string | null }> = [];
 let renameThrow: unknown = null;
@@ -59,8 +59,8 @@ mock.module('../../config', () => ({
 mock.module('../core/sandboxService', () => ({
   ...actualSvc,
   createSandbox: async (_a: any, spec: NeutralCreateSpec) => { createSpecs.push(spec); return neutral(); },
-  forkSandbox: async (_a: any, id: string) => {
-    forkCalls.push(id);
+  forkSandbox: async (_a: any, id: string, volumePolicy?: string) => {
+    forkCalls.push({ id, volumePolicy });
     if (forkThrow) throw forkThrow;
     return forkResult;
   },
@@ -119,7 +119,7 @@ describe('POST /:id/fork', () => {
     const res = await post('/abc123/fork');
     expect(res.status).toBe(200);
     const b: any = await res.json();
-    expect(forkCalls).toEqual(['abc123']);
+    expect(forkCalls).toEqual([{ id: 'abc123', volumePolicy: undefined }]);
     expect(b.id).toBe('fork1');
     expect(b.state).toBe('starting');
     expect(b.organizationId).toBe('org_test');
@@ -136,6 +136,19 @@ describe('POST /:id/fork', () => {
     expect(res.status).toBe(200);
     expect(renameCalls).toEqual([{ id: 'fork1', name: 'my-fork' }]);
     expect((await res.json() as any).name).toBe('my-fork');
+  });
+
+  it('maps the explicit Platinum volumePolicy extension instead of discarding it', async () => {
+    const res = await post('/abc123/fork', { volumePolicy: 'omit' });
+    expect(res.status).toBe(200);
+    expect(forkCalls).toEqual([{ id: 'abc123', volumePolicy: 'omit' }]);
+  });
+
+  it('rejects an invalid volumePolicy before invoking the native fork', async () => {
+    const res = await post('/abc123/fork', { volumePolicy: 'copy-everything' });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ statusCode: 400, message: 'volumePolicy must be one of omit, reattach, or clone', code: 'invalid_volume_policy' });
+    expect(forkCalls).toEqual([]);
   });
 
   it('a rejected NAME does not fail the fork (the sandbox already exists)', async () => {

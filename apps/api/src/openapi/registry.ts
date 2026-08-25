@@ -124,6 +124,7 @@ export const COMPONENTS: Record<string, JSON> = {
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
+      volume_attachments: { type: 'array', items: ref('SandboxVolumeAttachment'), description: 'Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.' },
       metadata: { type: 'object', additionalProperties: true },
       errorMessage: { type: ['string', 'null'] },
       createdAt: { type: 'string' },
@@ -226,6 +227,44 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'volume_id', 'sandbox_id', 'mount_path', 'subpath', 'mode', 'state', 'created_at', 'updated_at'],
   },
+  SandboxVolumeAttachment: {
+    type: 'object',
+    description: 'Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.',
+    properties: {
+      volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      mount_path: { type: 'string' }, subpath: { type: 'string' }, mode: { type: 'string', enum: ['rw', 'ro'] },
+    },
+    required: ['volume_id', 'type', 'mount_path', 'subpath', 'mode'],
+    additionalProperties: false,
+  },
+  VolumePolicyError: {
+    type: 'object',
+    description: 'A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string', description: 'For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.' },
+      snapshot_id: { type: 'string' },
+    },
+    required: ['error', 'code'],
+    additionalProperties: true,
+  },
+  SandboxCloneResult: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, cloned_from: { type: 'string' }, snapshot_id: { type: 'string' },
+      state: { type: 'string', enum: ['resuming'] }, warning: { type: 'string' },
+    },
+    required: ['id', 'cloned_from', 'snapshot_id', 'state'],
+  },
+  SandboxForkResult: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, forked_from: { type: 'string' }, snapshot_id: { type: 'string' },
+      state: { type: 'string', enum: ['resuming'] }, snapshot_size_bytes: { type: 'integer', minimum: 0 },
+      snapshot_took_ms: { type: 'integer', minimum: 0 }, warning: { type: 'string' },
+    },
+    required: ['id', 'forked_from', 'snapshot_id', 'state'],
+  },
   Volume: {
     type: 'object',
     properties: {
@@ -279,7 +318,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment.',
     properties: {
       id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
-      state: { type: 'string', enum: ['creating', 'ready', 'failed', 'deleted', 'restored'] },
+      state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },
       manifest_key: { type: ['string', 'null'] }, object_count: { type: 'integer', minimum: 0 }, size_bytes: { type: 'integer', minimum: 0 },
       error: { type: ['string', 'null'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
     },
@@ -470,6 +509,23 @@ const CreateRequest: JSON = {
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes': CreateRequest,
+  'POST /v1/sandboxes/{id}/clone': {
+    type: 'object',
+    description: 'Clone the latest or selected sandbox snapshot. volume_policy is required whenever that snapshot recorded volume attachments.',
+    properties: {
+      snapshot_id: { type: 'string' },
+      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.' },
+    },
+    additionalProperties: false,
+  },
+  'POST /v1/sandboxes/{id}/fork': {
+    type: 'object',
+    description: 'Snapshot a running sandbox and clone it. volume_policy is required whenever the source has volume attachments.',
+    properties: {
+      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.' },
+    },
+    additionalProperties: false,
+  },
   'POST /v1/volumes': {
     type: 'object',
     properties: {
@@ -736,6 +792,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': { type: 'object', properties: { path: { type: 'string' }, operation: { type: 'string', enum: ['download'] }, url: { type: 'string', format: 'uri' }, expires_in: { type: 'integer' } }, required: ['path', 'operation', 'url', 'expires_in'] },
   },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
+  'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult'), '400': ref('VolumePolicyError'), '409': ref('VolumePolicyError') },
+  'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult'), '400': ref('VolumePolicyError'), '409': ref('VolumePolicyError') },
   'GET /v1/sandboxes': {
     '200': {
       type: 'object',

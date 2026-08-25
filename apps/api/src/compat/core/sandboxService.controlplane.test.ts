@@ -85,6 +85,21 @@ describe('forkSandbox', () => {
     expect(out.state).toBe('starting');    // native `resuming` → neutral starting
   });
 
+  it('passes an explicit volume policy through to the native fork', async () => {
+    resolveIds = ['sbx_ABC123', 'sbx_NEW'];
+    responses = [{ status: 201, body: FORK_RECEIPT }, { status: 200, body: row() }];
+    await svc.forkSandbox(auth, 'abc123', 'omit');
+    expect(calls[0]).toEqual({ method: 'POST', path: '/sbx_ABC123/fork', body: { volume_policy: 'omit' }, query: undefined });
+  });
+
+  it('returns an honest Daytona compatibility error for an unextended attached-volume fork', async () => {
+    resolveIds = ['sbx_ABC123'];
+    responses = [{ status: 400, body: { error: 'source sandbox has attached volumes; set volume_policy explicitly', code: 'volume_policy_required' } }];
+    await expect(svc.forkSandbox(auth, 'abc123')).rejects.toMatchObject({
+      status: 501, code: 'attached_volumes_unsupported',
+    });
+  });
+
   it('does NOT mask a non-404 on the follow-up read behind a zeroed sandbox', async () => {
     resolveIds = ['sbx_ABC123', 'sbx_NEW'];
     responses = [{ status: 201, body: FORK_RECEIPT }, { status: 402, body: { error: 'usage limit reached' } }];
