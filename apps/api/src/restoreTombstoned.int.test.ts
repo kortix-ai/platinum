@@ -221,7 +221,10 @@ dbTest('restore pre-admits the stable Shared attachment identity before the host
   const id = await seed('shared_manifest');
   const volumeId = `${VOLUME_PREFIX}shared_manifest`;
   const oldAttachmentId = `vatt_tombstone_${P}_old`;
-  const manifest = [{ volumeId, type: 'shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'rw' }];
+  // Public read-write mounts remain hard-disabled until mounted writes pass
+  // through quota-aware accounting. Restore must still preserve and pre-admit
+  // the stable attachment identity for the supported read-only path.
+  const manifest = [{ volumeId, type: 'shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'ro' }];
   await pg!`
     INSERT INTO volumes (id, org_id, name, type, size_gb, backing_type, state)
     VALUES (${volumeId}, ${ORG_A}, ${`restore-shared-${P}`}, 'shared', 10, 'shared_s3', 'available')
@@ -233,7 +236,7 @@ dbTest('restore pre-admits the stable Shared attachment identity before the host
     INSERT INTO volume_attachments
       (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state, attached_at)
     VALUES
-      (${oldAttachmentId}, ${volumeId}, ${id}, ${HOST_DEAD}, '/mnt/project', 'alice', 'rw', 'attached', NOW())
+      (${oldAttachmentId}, ${volumeId}, ${id}, ${HOST_DEAD}, '/mnt/project', 'alice', 'ro', 'attached', NOW())
   `;
 
   const res = await restore(id);

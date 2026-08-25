@@ -22,6 +22,21 @@ test('pending Shared attachments have a bounded, host-live reconciler dispatcher
   expect(reconciler).toContain('await dispatchPendingSharedVolumeAttachments()');
 });
 
+test('RW policy rejection terminalizes attach work before detaching the authority row', () => {
+  const rejection = dispatcher.slice(
+    dispatcher.indexOf("if (row.mode === 'rw'"),
+    dispatcher.indexOf('const existing = await tx.execute', dispatcher.indexOf("if (row.mode === 'rw'")),
+  );
+  expect(rejection).toContain("op = 'volume.shared_attach'");
+  expect(rejection).toContain('finished_at IS NULL');
+  expect(rejection).toContain('FOR UPDATE');
+  expect(rejection).toContain("status: 'cancelled'");
+  expect(rejection).toContain("op: 'volume.shared_detach'");
+  expect(rejection).toContain("command.status === 'in_progress'");
+  expect(rejection.indexOf("status: 'cancelled'")).toBeLessThan(rejection.indexOf('detachedAt: new Date()'));
+  expect(rejection).toContain('operationCommandId: cleanupCommandId');
+});
+
 test('lifecycle replay is Shared-only, stable-id, host-fenced, and legacy repair is bounded', () => {
   expect(dispatcher).toContain('export async function rearmAttachedSharedVolumeAttachments');
   expect(dispatcher).toContain("a.state = 'attached'");

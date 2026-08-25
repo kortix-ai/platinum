@@ -36,7 +36,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -64,6 +64,7 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import { validateGuestMountPath } from './volumes';
 import { SharedVolumePathError, openSharedVolumeStorage, validateRelativePath } from '../sharedVolumeStorage';
+import { assertMountedVolumeCountInTransaction, assertSharedAttachLimitsInTransaction, sharedVolumeLimitResponse } from '../sharedVolumeQuota';
 import { moveSharedVolumeAttachmentsToHost } from '../sharedVolumeAttachmentDispatch';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
@@ -1311,6 +1312,9 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
   if (rows.some((row: { snapshottingAt: Date | null }) => row.snapshottingAt !== null)) {
     throw new VolumePolicyError('volume_snapshot_busy', 'one or more Shared Volumes has a snapshot operation in progress; retry after it completes');
   }
+  const limits = sharedVolumeLimits(orgId);
+  if (shared.length > limits.sharedVolumeMaxMountedPerSandbox) throw new VolumePolicyError('shared_volume_mounted_limit', `reattach exceeds the ${limits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit`);
+  if (shared.some((entry) => entry.mode === 'rw') && !limits.allowRwMount) throw new VolumePolicyError('shared_volume_rw_mount_disabled', 'read-write Shared Volume reattach is disabled');
   return shared;
 }
 
@@ -2497,11 +2501,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
           if (v.snapshottingAt && attachment.mode === 'rw') { outcome = { kind: 'volume_bad', volId: v.id, state: 'snapshotting' }; return; }
           if (!openSharedVolumeStorage(v.orgId, v.id)) { outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id }; return; }
+          const sharedLimits = sharedVolumeLimits(auth.orgId);
+          if (attachment.mode === 'rw' && !sharedLimits.allowRwMount) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'read-write Shared Volume mounts are disabled; select read-only' }; return; }
+          if (vols.length + sharedVolumePlans.length >= sharedLimits.sharedVolumeMaxMountedPerSandbox) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `sandbox exceeds the ${sharedLimits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit` }; return; }
           if (claimedMountPaths.has(attachment.mount_path)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} is already claimed by another volume` }; return; }
           sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
           claimedMountPaths.add(attachment.mount_path);
         }
         if (volHosts.size > 1) { outcome = { kind: 'volume_multihost' }; return; }
+        const mountedLimit = sharedVolumeLimits(auth.orgId).sharedVolumeMaxMountedPerSandbox;
+        if (vols.length + sharedVolumePlans.length > mountedLimit) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: requestedVolumeIds.at(-1) ?? '', detail: `sandbox exceeds the ${mountedLimit} mounted-volume limit` }; return; }
         pinnedHostId = volHosts.values().next().value ?? null;
       }
 
@@ -2730,28 +2739,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // `running` (or the failure path terminalizes them).
         await tx.update(volumes).set({ attachedTo: sbxId, state: 'attaching' })
           .where(inArray(volumes.id, localVolumeIds));
-        await tx.insert(volumeAttachments).values(vols.map((attachment) => ({
-          id: `vatt_${ulid()}`,
-          volumeId: attachment.id,
-          sandboxId: sbxId,
-          hostId: placement.hostId,
-          mountPath: attachment.mountPath,
-          subpath: '',
-          mode: 'rw',
-          state: 'pending',
-        })));
+        for (const attachment of vols) {
+          await assertMountedVolumeCountInTransaction(tx, auth.orgId, sbxId);
+          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', state: 'pending' });
+        }
       }
       if (sharedVolumePlans.length > 0) {
-        await tx.insert(volumeAttachments).values(sharedVolumePlans.map((attachment) => ({
-          id: `vatt_${ulid()}`,
-          volumeId: attachment.volumeId,
-          sandboxId: sbxId,
-          hostId: placement.hostId,
-          mountPath: attachment.mountPath,
-          subpath: attachment.subpath,
-          mode: attachment.mode,
-          state: 'pending',
-        })));
+        for (const attachment of sharedVolumePlans) {
+          await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
+          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, state: 'pending' });
+        }
       }
 
       // Choose op: if a snapshot template exists for this exact config AND
@@ -2914,6 +2911,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof PolicyCapError) {
         return c.json({ error: e.message, code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null }, 409);
       }
+      const volumeLimit = sharedVolumeLimitResponse(e);
+      if (volumeLimit) return c.json(volumeLimit.body, volumeLimit.status as any);
       // Idempotency-Key race backstop. In practice this is the ADMIN path:
       // admins skip the per-org advisory lock, so two concurrent admin spawns
       // with the same key can both pass the lookups and collide on

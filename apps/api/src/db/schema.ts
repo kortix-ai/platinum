@@ -1076,6 +1076,9 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   manifestKey: text('manifest_key'),
   objectCount: integer('object_count').notNull().default(0),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
+  // Physical storage includes immutable data objects and the manifest. Keep it
+  // separate from logical data size, which restore uses for volume accounting.
+  physicalBytes: bigint('physical_bytes', { mode: 'number' }).notNull().default(0),
   error: text('error'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
@@ -1085,6 +1088,53 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'failed', 'deleted')`),
   typeCk: check('volume_snapshots_type_ck', sql`${t.type} in ('local', 'shared')`),
 }));
+
+// Bytes that have been admitted but are not yet reflected in volumes or
+// volume_snapshots. Reservations close the concurrent-upload/snapshot race:
+// every writer reserves under the org advisory lock before touching S3 and
+// releases only after durable accounting has been published (or the staged
+// prefix has been removed).
+export const sharedVolumeQuotaReservations = pgTable('shared_volume_quota_reservations', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').references(() => volumes.id, { onDelete: 'cascade' }),
+  kind: text('kind').notNull(), // upload | copy | snapshot | multipart
+  bytes: bigint('bytes', { mode: 'number' }).notNull(),
+  // Positive final growth of the live volume. `bytes` is physical aggregate
+  // reservation (including staging overlap); this independent delta closes
+  // cross-replica races against the logical per-volume maximum.
+  volumeBytes: bigint('volume_bytes', { mode: 'number' }).notNull().default(0),
+  objectCount: integer('object_count').notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  orgExpiryIdx: index('shared_volume_quota_reservations_org_expiry_idx').on(t.orgId, t.expiresAt),
+  nonNegativeCk: check('shared_volume_quota_reservations_nonnegative_ck', sql`${t.bytes} >= 0 AND ${t.volumeBytes} >= 0 AND ${t.objectCount} >= 0`),
+}));
+
+// Database-backed rate windows are intentionally not in-memory: multiple CP
+// replicas and blue-green overlap must share one organization bucket.
+export const sharedVolumeRateEvents = pgTable('shared_volume_rate_events', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  action: text('action').notNull(), // volume_create | snapshot_create
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgActionTimeIdx: index('shared_volume_rate_events_org_action_time_idx').on(t.orgId, t.action, t.createdAt.desc()),
+  actionCk: check('shared_volume_rate_events_action_ck', sql`${t.action} in ('volume_create', 'snapshot_create')`),
+}));
+
+// Reconciliation records the last actual object-store observation. The global
+// emergency lock is activated when unexplained positive drift crosses the
+// configured threshold; this row keeps the evidence operator-visible.
+export const sharedVolumeUsageReconciliation = pgTable('shared_volume_usage_reconciliation', {
+  orgId: text('org_id').primaryKey().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  accountedBytes: bigint('accounted_bytes', { mode: 'number' }).notNull().default(0),
+  actualBytes: bigint('actual_bytes', { mode: 'number' }).notNull().default(0),
+  driftBytes: bigint('drift_bytes', { mode: 'number' }).notNull().default(0),
+  checkedAt: timestamp('checked_at', { withTimezone: true }).defaultNow().notNull(),
+  error: text('error'),
+});
 
 // The org's live credit balance (µ$). Absent row == zero balance.
 export const creditAccounts = pgTable('credit_accounts', {

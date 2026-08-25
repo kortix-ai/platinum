@@ -177,7 +177,10 @@ export class SharedVolumeStorage {
     // Staging is outside both live data and immutable generations. A crash can
     // therefore be reaped globally without listing or mutating either product
     // namespace, and a partial body can never replace the destination object.
-    return `${this.cfg.prefix}/uploads/${uploadId}/orgs/${this.orgId}/volumes/${this.volumeId}`;
+    // Put the tenant identity before the random upload id. Reconciliation can
+    // then list one volume's staging prefix directly instead of rescanning
+    // every organization's in-flight uploads once per volume.
+    return `${this.cfg.prefix}/uploads/orgs/${this.orgId}/volumes/${this.volumeId}/${uploadId}`;
   }
 
   /** Stage an upload outside the live data namespace. A truncated or oversized
@@ -281,13 +284,45 @@ export class SharedVolumeStorage {
     return { sizeBytes, objectCount };
   }
 
+  /** Physical provider usage for this volume: live data, immutable snapshots,
+   * failed/pending generations, and staged uploads. This intentionally counts
+   * bytes pending deletion until the provider confirms they are gone. */
+  async physicalUsage(): Promise<SharedVolumeUsage> {
+    let sizeBytes = 0;
+    let objectCount = 0;
+    const volumePrefix = `${this.root.replace(/\/data$/, '')}/`;
+    let cursor: string | undefined;
+    do {
+      const page = await this.listRecursive(volumePrefix, cursor, 1000);
+      for (const entry of page.entries) {
+        if (!entry.key.startsWith(volumePrefix)) continue;
+        sizeBytes += entry.size;
+        objectCount += 1;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    const uploadPrefix = `${this.cfg.prefix}/uploads/orgs/${this.orgId}/volumes/${this.volumeId}/`;
+    cursor = undefined;
+    do {
+      const page = await this.listRecursive(uploadPrefix, cursor, 1000);
+      for (const entry of page.entries) {
+        if (!entry.key.startsWith(uploadPrefix)) continue;
+        sizeBytes += entry.size;
+        objectCount += 1;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return { sizeBytes, objectCount };
+  }
+
   /**
    * Copy a quiesced data root into an immutable application generation. The
    * manifest is written last; only a snapshot with that manifest is restorable.
    * S3 has no prefix-level atomic operation, hence a creating generation is
    * never exposed as ready.
    */
-  async createSnapshotGeneration(snapshotId: string, guard: SnapshotGuard = noSnapshotGuard): Promise<{ manifestKey: string; usage: SharedVolumeUsage }> {
+  async createSnapshotGeneration(snapshotId: string, guard: SnapshotGuard = noSnapshotGuard): Promise<{ manifestKey: string; usage: SharedVolumeUsage; physicalBytes: number }> {
     const sourcePrefix = `${this.root}/`;
     const destinationPrefix = `${this.snapshotPrefix(snapshotId)}/data/`;
     let cursor: string | undefined;
@@ -336,8 +371,11 @@ export class SharedVolumeStorage {
     };
     const manifestKey = this.snapshotManifestKey(snapshotId);
     await guard();
-    await this.client.file(manifestKey).write(JSON.stringify(manifest), { type: 'application/json' });
-    return { manifestKey, usage: { sizeBytes, objectCount } };
+    const serializedManifest = JSON.stringify(manifest);
+    const manifestBytes = Buffer.byteLength(serializedManifest, 'utf8');
+    await this.client.file(manifestKey).write(serializedManifest, { type: 'application/json' });
+    const copiedBytes = copied.reduce((sum, entry) => sum + entry.size, 0);
+    return { manifestKey, usage: { sizeBytes, objectCount }, physicalBytes: copiedBytes + manifestBytes };
   }
 
   /** Restore a ready immutable generation. This is quiesced but not a multi-

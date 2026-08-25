@@ -475,7 +475,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       name: { type: 'string', minLength: 1, maxLength: 128 },
       type: { type: 'string', enum: ['local', 'shared'], default: 'local' },
-      size_gb: { type: 'integer', minimum: 1, maximum: 500, default: 1 },
+      size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.' },
       mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
       sandbox_id: { type: 'string', description: 'Local Volume only: pick this sandbox host and attach when it is running.' },
       host_id: { type: 'string', description: 'Local Volume only: pin the backing disk to this host.' },
@@ -485,6 +485,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PATCH /v1/volumes/{id}': {
     type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['name'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/resize': {
+    type: 'object', properties: { size_gb: { type: 'integer', minimum: 1, maximum: 8192 } }, required: ['size_gb'], additionalProperties: false,
   },
   'POST /v1/volumes/{id}/attach': {
     type: 'object',
@@ -698,6 +701,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/by-name': { '200': ref('Volume') },
   'GET /v1/volumes/{id}': { '200': ref('Volume') },
   'PATCH /v1/volumes/{id}': { '200': ref('VolumeRenameResponse') },
+  'POST /v1/volumes/{id}/resize': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, size_gb: { type: 'integer' } }, required: ['id', 'size_gb'] },
+  },
   'DELETE /v1/volumes/{id}': { '200': ref('Volume'), '202': ref('Volume') },
   'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
   'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse')] } },

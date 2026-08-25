@@ -30,7 +30,7 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
-import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, hosts, auditEvents, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas } from './db/schema';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -45,7 +45,7 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits } from './config';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState } from './billingFinalize';
 import type { GateFlags } from './billingGate';
@@ -69,6 +69,8 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 export const SHARED_VOLUME_REAP_OBJECTS_PER_PAGE = 100;
 export const SHARED_VOLUME_REAP_VOLUMES_PER_PASS = 2;
 let sharedVolumeReapRunning = false;
+let sharedVolumeUsageReconcileRunning = false;
+let lastSharedVolumeUsageReconcileAt = 0;
 const SHARED_UPLOAD_STALE_MS = 60 * 60_000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
@@ -554,12 +556,21 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
                AND deletion_completed_at IS NULL
           `);
         } else {
-          await db.execute(sql`
-            UPDATE ${volumes}
-               SET deletion_completed_at = NOW(), deletion_error = NULL
-             WHERE id = ${volume.id}
-               AND deletion_completed_at IS NULL
-          `);
+          await db.transaction(async (tx) => {
+            // Provider deletion is the quota-release point. Keep snapshot rows
+            // charged until the volume namespace is confirmed empty, then make
+            // the snapshot tombstones and parent completion atomic.
+            await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(and(
+              eq(volumeSnapshots.volumeId, volume.id),
+              sql`${volumeSnapshots.deletedAt} IS NULL`,
+            ));
+            await tx.execute(sql`
+              UPDATE ${volumes}
+                 SET deletion_completed_at = NOW(), deletion_error = NULL
+               WHERE id = ${volume.id}
+                 AND deletion_completed_at IS NULL
+            `);
+          });
           console.log(`[reconciler] reaped shared volume ${volume.id}`);
         }
       } catch {
@@ -588,6 +599,77 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
   } finally {
     sharedVolumeReapRunning = false;
   }
+}
+
+/** Compare DB quota accounting with physical object-store bytes. Positive
+ * unexplained drift is repaired conservatively and can trip the global write
+ * lock. This runs out-of-band so provider latency cannot stall fleet health. */
+export async function reconcileSharedVolumeUsage(): Promise<void> {
+  if (sharedVolumeUsageReconcileRunning) return;
+  sharedVolumeUsageReconcileRunning = true;
+  try {
+    const orgRows = await selectSharedVolumeUsageOrgIds();
+    const threshold = cfgNumber(K.SHARED_VOLUME_RECONCILE_DRIFT_GIB) * 1024 ** 3;
+    for (const { org_id: orgId } of orgRows) {
+      try {
+        const rows = await db.select().from(volumes).where(and(
+          eq(volumes.orgId, orgId), eq(volumes.type, 'shared'),
+          sql`${volumes.deletionCompletedAt} IS NULL`,
+        ));
+        let actualBytes = 0;
+        let capBreach = false;
+        const limits = sharedVolumeLimits(orgId);
+        for (const volume of rows) {
+          const store = openSharedVolumeStorage(orgId, volume.id);
+          if (!store) throw new Error('shared volume object storage unavailable');
+          const [actual, live] = await Promise.all([store.physicalUsage(), store.usage()]);
+          actualBytes += actual.sizeBytes;
+          if (live.sizeBytes > Math.min(volume.sizeGb, limits.sharedVolumeMaxSizeGiB) * 1024 ** 3) capBreach = true;
+          // Repair the authoritative live-prefix projection. Snapshot and
+          // staged bytes remain separately accounted by their rows/reservations.
+          await db.update(volumes).set({ usageBytes: live.sizeBytes, objectCount: live.objectCount, usageUpdatedAt: new Date() }).where(eq(volumes.id, volume.id));
+        }
+        const accounted = await db.execute(sql`
+          SELECT
+            COALESCE((SELECT SUM(usage_bytes) FROM volumes WHERE org_id = ${orgId} AND type = 'shared' AND deletion_completed_at IS NULL), 0)::bigint
+            + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots WHERE org_id = ${orgId} AND type = 'shared' AND deleted_at IS NULL), 0)::bigint
+            + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations WHERE org_id = ${orgId} AND expires_at > NOW()), 0)::bigint AS bytes
+        `) as Array<{ bytes: string | number }>;
+        const accountedBytes = Number(accounted[0]?.bytes ?? 0);
+        const driftBytes = actualBytes - accountedBytes;
+        await db.insert(sharedVolumeUsageReconciliation).values({ orgId, accountedBytes, actualBytes, driftBytes, checkedAt: new Date(), error: null })
+          .onConflictDoUpdate({ target: sharedVolumeUsageReconciliation.orgId, set: { accountedBytes, actualBytes, driftBytes, checkedAt: new Date(), error: null } });
+        const aggregateBreach = actualBytes > limits.sharedVolumeMaxTotalGiB * 1024 ** 3;
+        if ((driftBytes > threshold || capBreach || aggregateBreach) && !cfgBool(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK)) {
+          await setConfig(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK, true, 'shared-volume-reconciler');
+          await auditRaw({ orgId, action: 'shared_volume.emergency_write_lock', actorType: 'system', resourceType: 'shared_volume_quota', metadata: { accounted_bytes: accountedBytes, actual_bytes: actualBytes, drift_bytes: driftBytes } }, { sync: true });
+          console.error(`[reconciler] Shared Volume drift ${driftBytes} bytes for org ${orgId}; emergency write lock enabled`);
+        }
+      } catch (error: any) {
+        await db.insert(sharedVolumeUsageReconciliation).values({ orgId, checkedAt: new Date(), error: 'reconciliation failed' })
+          .onConflictDoUpdate({ target: sharedVolumeUsageReconciliation.orgId, set: { checkedAt: new Date(), error: 'reconciliation failed' } });
+        console.warn(`[reconciler] Shared Volume usage reconciliation failed for org ${orgId}: ${error?.message ?? error}`);
+      }
+    }
+  } finally {
+    sharedVolumeUsageReconcileRunning = false;
+  }
+}
+
+/** Select a bounded, durable round-robin batch for provider reconciliation.
+ * Organizations without a recorded check run first; after each attempted
+ * reconciliation updates checked_at, the oldest checked organizations rotate
+ * to the front on the next pass. org_id makes equal timestamps deterministic. */
+export async function selectSharedVolumeUsageOrgIds(limit = 200): Promise<Array<{ org_id: string }>> {
+  return await db.execute(sql`
+    SELECT v.org_id
+      FROM ${volumes} v
+      LEFT JOIN ${sharedVolumeUsageReconciliation} r ON r.org_id = v.org_id
+     WHERE v.type = 'shared' AND v.deletion_completed_at IS NULL
+     GROUP BY v.org_id, r.checked_at
+     ORDER BY r.checked_at ASC NULLS FIRST, v.org_id ASC
+     LIMIT ${limit}
+  `) as Array<{ org_id: string }>;
 }
 
 /**
@@ -2110,6 +2192,10 @@ async function cycle(): Promise<void> {
   // namespace. It is deliberately detached from the control-loop await path:
   // provider throttling must not delay host-loss/failover reconciliation.
   void reapDeletedSharedVolumes();
+  if (Date.now() - lastSharedVolumeUsageReconcileAt >= 15 * 60_000) {
+    lastSharedVolumeUsageReconcileAt = Date.now();
+    void reconcileSharedVolumeUsage();
+  }
 
   // An attach/detach request intentionally stops waiting after the command's
   // visibility budget. The host can still complete after that HTTP response,

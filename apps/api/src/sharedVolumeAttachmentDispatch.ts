@@ -11,7 +11,7 @@ import { hostCommands, sandboxes, volumeAttachments, volumes } from './db/schema
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { sharedVolumeEnabledOrgIds } from './config';
+import { sharedVolumeEnabledOrgIds, sharedVolumeLimits } from './config';
 
 export const SHARED_ATTACHMENT_DISPATCH_LIMIT = 64;
 export const SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT = 64;
@@ -113,6 +113,59 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
     `) as PendingAttachment[];
     let count = 0;
     for (const row of rows) {
+      if (row.mode === 'rw' && !sharedVolumeLimits(row.org_id).allowRwMount) {
+        // Cancel every not-yet-terminal attach while the attachment row is
+        // locked by the dispatcher transaction.  The host poll also claims
+        // commands with FOR UPDATE, so a still-pending (or picked but not yet
+        // committed) command cannot become claimable after detached_at is
+        // published.
+        const unfinished = await tx.execute(sql`
+          SELECT id, status
+            FROM ${hostCommands}
+           WHERE op = 'volume.shared_attach'
+             AND host_id = ${row.host_id}
+             AND payload->>'attachmentId' = ${row.id}
+             AND finished_at IS NULL
+           FOR UPDATE
+        `) as Array<{ id: string; status: string }>;
+        const commandIds = unfinished.map((command) => command.id);
+        if (commandIds.length) {
+          await tx.update(hostCommands).set({
+            status: 'cancelled',
+            finishedAt: new Date(),
+            errorMessage: 'read-write Shared Volume mounts are disabled',
+          }).where(and(inArray(hostCommands.id, commandIds), isNull(hostCommands.finishedAt)));
+        }
+
+        // An in_progress command may already be running on the host even when
+        // its completion has not reached the control plane.  Queue an
+        // idempotent detach in the same transaction as cancellation and row
+        // closure.  The host's attachment-generation lock serializes it with
+        // an attach already executing; if the attach never ran, detach is a
+        // harmless no-op.
+        let cleanupCommandId: string | null = null;
+        if (unfinished.some((command) => command.status === 'in_progress')) {
+          cleanupCommandId = await enqueueHostCommand({
+            hostId: row.host_id,
+            sandboxId: row.sandbox_id,
+            op: 'volume.shared_detach',
+            payload: {
+              attachmentId: row.id,
+              sandboxId: row.sandbox_id,
+              mountPath: row.mount_path,
+            },
+          }, tx);
+          wake.add(row.host_id);
+        }
+        await tx.update(volumeAttachments).set({
+          state: 'failed',
+          error: 'read-write Shared Volume mounts are disabled',
+          detachedAt: new Date(),
+          operationCommandId: cleanupCommandId,
+          updatedAt: new Date(),
+        }).where(and(eq(volumeAttachments.id, row.id), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt)));
+        continue;
+      }
       const existing = await tx.execute(sql`
         SELECT id FROM ${hostCommands}
          WHERE op = 'volume.shared_attach'

@@ -73,7 +73,7 @@ test('Local and Shared attachments reserve one cross-type mount namespace', () =
   expect(volumes).toContain('localCollision');
   expect(volumes).toContain("state: 'pending'");
   expect(volumes).toContain('await tx.insert(volumeAttachments).values({');
-  expect(sandboxes).toContain('await tx.insert(volumeAttachments).values(vols.map');
+  expect(sandboxes).toContain('await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`');
   expect(sandboxes).toContain('validateGuestMountPath(mountPath)');
 });
 
