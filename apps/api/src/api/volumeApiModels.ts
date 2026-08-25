@@ -34,6 +34,9 @@ export function publicVolume(row: any) {
     usage_updated_at: iso(row.usageUpdatedAt),
     created_at: iso(row.createdAt),
     deleted_at: iso(row.deletedAt),
+    deletion_started_at: iso(row.deletionStartedAt),
+    deletion_completed_at: iso(row.deletionCompletedAt),
+    deletion_error: row.deletionError ?? null,
   };
 }
 
@@ -52,6 +55,21 @@ export function publicVolumeAttachment(row: any) {
     detached_at: iso(row.detachedAt),
     created_at: iso(row.createdAt),
     updated_at: iso(row.updatedAt),
+  };
+}
+
+export function publicVolumeSnapshot(row: any) {
+  return {
+    id: row.id,
+    volume_id: row.volumeId,
+    type: row.type,
+    state: row.state,
+    manifest_key: row.manifestKey ?? null,
+    object_count: numberOrZero(row.objectCount),
+    size_bytes: numberOrZero(row.sizeBytes),
+    error: row.error ?? null,
+    created_at: iso(row.createdAt),
+    completed_at: iso(row.completedAt),
   };
 }
 

@@ -559,9 +559,10 @@ class _Volumes:
                                json=_compact({"name": name, "type": type, "size_gb": size_gb, "mount_path": mount_path,
                                               "sandbox_id": sandbox_id, "host_id": host_id})))
 
-    def list(self, include_deleted: bool = False) -> List[dict[str, Any]]:
+    def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
-                               query={"include_deleted": "true" if include_deleted else None}))
+                               query={"include_deleted": "true" if include_deleted else None,
+                                      "include_deleting": "true" if include_deleting else None}))
 
     def get(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}"))

@@ -36,7 +36,16 @@ export class SharedVolumeDirectoryTooLargeError extends Error {
   }
 }
 
+export class SharedVolumeSnapshotTooLargeError extends Error {
+  constructor(public readonly maxObjects: number, public readonly maxManifestBytes: number) {
+    super(`Shared Volume snapshots are limited to ${maxObjects} stored objects and ${maxManifestBytes} manifest bytes during private beta`);
+    this.name = 'SharedVolumeSnapshotTooLargeError';
+  }
+}
+
 export const SHARED_VOLUME_DIRECTORY_DELETE_MAX_OBJECTS = 10_000;
+export const SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS = 10_000;
+export const SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 
 /** Read only the dedicated shared-volume configuration plane. */
 export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = process.env): SharedVolumeS3Cfg | null {
@@ -130,6 +139,61 @@ function xmlUnescape(v: string): string {
 function xmlText(xml: string, tag: string): string | undefined {
   const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(xml);
   return match ? xmlUnescape(match[1]) : undefined;
+}
+
+type ParsedListBucket = {
+  entries: Array<{ key: string; size: number; etag?: string; lastModified?: string }>;
+  commonPrefixes: string[];
+  nextCursor?: string;
+};
+
+/** S3 documents that a ListObjectsV2 HTTP 200 may still contain invalid XML.
+ * Destructive reaping and snapshot certification must therefore accept only a
+ * complete, internally consistent ListBucketResult. */
+function parseListBucketResult(xml: string, prefix: string): ParsedListBucket {
+  if (/<(?:[A-Za-z_][\w.-]*:)?Error(?:\s|>)/i.test(xml)) throw new Error('object list returned an embedded error');
+  const root = /^\s*(?:<\?xml[^>]*>\s*)?<ListBucketResult(?:\s[^>]*)?>([\s\S]*)<\/ListBucketResult>\s*$/.exec(xml);
+  if (!root) throw new Error('object list returned malformed XML');
+  const body = root[1];
+  const truncated = [...body.matchAll(/<IsTruncated>([\s\S]*?)<\/IsTruncated>/g)];
+  if (truncated.length !== 1 || (truncated[0]![1] !== 'true' && truncated[0]![1] !== 'false')) {
+    throw new Error('object list omitted a valid IsTruncated value');
+  }
+  const tokens = [...body.matchAll(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/g)]
+    .map((match) => xmlUnescape(match[1]));
+  if ((truncated[0]![1] === 'true' && (tokens.length !== 1 || !tokens[0]))
+    || (truncated[0]![1] === 'false' && tokens.length !== 0)) {
+    throw new Error('object list continuation state is inconsistent');
+  }
+  const contents = [...body.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)];
+  if ((body.match(/<Contents>/g)?.length ?? 0) !== contents.length
+    || (body.match(/<\/Contents>/g)?.length ?? 0) !== contents.length) {
+    throw new Error('object list contains an incomplete Contents element');
+  }
+  const entries = contents.map((match) => {
+    const keys = [...match[1].matchAll(/<Key>([\s\S]*?)<\/Key>/g)].map((item) => xmlUnescape(item[1]));
+    const sizes = [...match[1].matchAll(/<Size>([\s\S]*?)<\/Size>/g)].map((item) => item[1]);
+    if (keys.length !== 1 || sizes.length !== 1 || !keys[0] || !keys[0].startsWith(prefix)
+      || !/^\d+$/.test(sizes[0] ?? '')) throw new Error('object list contains an invalid or out-of-prefix object');
+    const size = Number(sizes[0]);
+    if (!Number.isSafeInteger(size)) throw new Error('object list contains an invalid object size');
+    return {
+      key: keys[0], size,
+      etag: xmlText(match[1], 'ETag')?.replace(/^"|"$/g, ''),
+      lastModified: xmlText(match[1], 'LastModified'),
+    };
+  });
+  const commonBlocks = [...body.matchAll(/<CommonPrefixes>([\s\S]*?)<\/CommonPrefixes>/g)];
+  if ((body.match(/<CommonPrefixes>/g)?.length ?? 0) !== commonBlocks.length
+    || (body.match(/<\/CommonPrefixes>/g)?.length ?? 0) !== commonBlocks.length) {
+    throw new Error('object list contains an incomplete CommonPrefixes element');
+  }
+  const commonPrefixes = commonBlocks.map((match) => {
+    const values = [...match[1].matchAll(/<Prefix>([\s\S]*?)<\/Prefix>/g)].map((item) => xmlUnescape(item[1]));
+    if (values.length !== 1 || !values[0]?.startsWith(prefix)) throw new Error('object list contains an invalid common prefix');
+    return values[0];
+  });
+  return { entries, commonPrefixes, ...(tokens[0] ? { nextCursor: tokens[0] } : {}) };
 }
 
 /** Validate a relative key observed from the mounted S3 namespace. Unlike the
@@ -227,14 +291,14 @@ export class SharedVolumeStorage {
 
   async discardStaged(uploadId: string): Promise<void> {
     const file = this.client.file(this.uploadKey(uploadId));
-    if (await file.exists()) await file.delete();
+    if (await file.exists()) await this.deleteObjectKey(this.uploadKey(uploadId));
   }
 
   async commitStaged(uploadId: string, path: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     const source = this.uploadKey(uploadId);
     await this.copyObjectKey(source, this.key(path), guard);
     await guard();
-    await this.client.file(source).delete();
+    await this.deleteObjectKey(source);
   }
 
   /** Bounded global orphan cleanup. Continuation tokens are used only while a
@@ -249,7 +313,7 @@ export class SharedVolumeStorage {
       const stale = page.entries.filter((entry) => entry.key.startsWith(prefix)
         && entry.lastModified !== undefined
         && new Date(entry.lastModified).getTime() < cutoff.getTime());
-      await deleteBounded(stale.map((entry) => entry.key), (key) => this.client.file(key).delete());
+      await deleteBounded(stale.map((entry) => entry.key), (key) => this.deleteObjectKey(key));
       removed += stale.length;
       if (stale.length) {
         cursor = undefined;
@@ -289,14 +353,17 @@ export class SharedVolumeStorage {
     const file = this.file(path);
     if (!await file.exists()) return false;
     await guard();
-    await file.delete();
+    await this.deleteObjectKey(this.key(path));
     return true;
   }
 
   async mkdir(path: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
     const dir = validateRelativePath(path);
     await guard();
-    await this.client.file(`${this.root}/${dir}/.platinum-dir`).write('', { type: 'application/x-platinum-directory' });
+    const response = await this.signer.fetch(this.objectUrl(`${this.root}/${dir}/.platinum-dir`), {
+      method: 'PUT', body: '', headers: { 'content-type': 'application/x-platinum-directory' }, signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) throw new Error(`directory marker write failed (${response.status})`);
   }
 
   async presign(path: string, method: 'GET' | 'PUT', expiresIn: number, contentType?: string): Promise<string> {
@@ -306,6 +373,7 @@ export class SharedVolumeStorage {
   /** Authoritative data-root accounting. Snapshot generations are excluded. */
   async usage(): Promise<SharedVolumeUsage> {
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     let sizeBytes = 0;
     let objectCount = 0;
     const prefix = `${this.root}/`;
@@ -317,6 +385,8 @@ export class SharedVolumeStorage {
         objectCount += 1;
       }
       cursor = page.nextCursor;
+      if (cursor && seenCursors.has(cursor)) throw new Error('object list returned a repeated continuation token');
+      if (cursor) seenCursors.add(cursor);
     } while (cursor);
     return { sizeBytes, objectCount };
   }
@@ -365,9 +435,17 @@ export class SharedVolumeStorage {
     let cursor: string | undefined;
     let sizeBytes = 0;
     let objectCount = 0;
+    let storedObjectCount = 0;
+    const seenCursors = new Set<string>();
     do {
       await guard();
       const page = await this.listRecursive(sourcePrefix, cursor, 1000);
+      const confined = page.entries.filter((entry) => entry.key.startsWith(sourcePrefix)
+        && entry.key.slice(sourcePrefix.length) !== '.platinum-dir');
+      if (storedObjectCount + confined.length > SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS) {
+        throw new SharedVolumeSnapshotTooLargeError(SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS, SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES);
+      }
+      storedObjectCount += confined.length;
       for (const entry of page.entries) {
         if (!entry.key.startsWith(sourcePrefix)) continue;
         await guard();
@@ -385,6 +463,8 @@ export class SharedVolumeStorage {
         }
       }
       cursor = page.nextCursor;
+      if (cursor && seenCursors.has(cursor)) throw new Error('object list returned a repeated continuation token');
+      if (cursor) seenCursors.add(cursor);
     } while (cursor);
     // List the completed immutable generation rather than trusting the source
     // list used to issue copies. This catches a provider accepting a copy that
@@ -415,10 +495,13 @@ export class SharedVolumeStorage {
       objects,
     };
     const manifestKey = this.snapshotManifestKey(snapshotId);
+    const manifestBody = JSON.stringify(manifest);
+    if (new TextEncoder().encode(manifestBody).byteLength > SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES) {
+      throw new SharedVolumeSnapshotTooLargeError(SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS, SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES);
+    }
     await guard();
-    const serializedManifest = JSON.stringify(manifest);
-    const manifestBytes = Buffer.byteLength(serializedManifest, 'utf8');
-    await this.client.file(manifestKey).write(serializedManifest, { type: 'application/json' });
+    const manifestBytes = Buffer.byteLength(manifestBody, 'utf8');
+    await this.client.file(manifestKey).write(manifestBody, { type: 'application/json' });
     const copiedBytes = copied.reduce((sum, entry) => sum + entry.size, 0);
     return { manifestKey, usage: { sizeBytes, objectCount }, physicalBytes: copiedBytes + manifestBytes };
   }
@@ -428,9 +511,16 @@ export class SharedVolumeStorage {
   async restoreSnapshotGeneration(snapshotId: string, guard: SnapshotGuard = noSnapshotGuard): Promise<SharedVolumeUsage> {
     const manifestFile = this.client.file(this.snapshotManifestKey(snapshotId));
     if (!await manifestFile.exists()) throw new SharedVolumeNotFoundError('shared volume snapshot manifest not found');
+    const manifestStat = await manifestFile.stat();
+    if (manifestStat.size > SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES) {
+      throw new SharedVolumeSnapshotTooLargeError(SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS, SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES);
+    }
     const manifest = await manifestFile.json() as SharedVolumeSnapshotManifest;
     if (manifest?.version !== 2 || manifest.snapshot_id !== snapshotId || !Array.isArray(manifest.objects)) {
       throw new SharedVolumePathError('invalid or unverifiable shared volume snapshot manifest');
+    }
+    if (manifest.objects.length > SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS) {
+      throw new SharedVolumeSnapshotTooLargeError(SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS, SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES);
     }
 
     const sourcePrefix = `${this.snapshotPrefix(snapshotId)}/data/`;
@@ -549,7 +639,7 @@ export class SharedVolumeStorage {
     }
     await deleteBounded(keys, async (key) => {
       await guard();
-      await this.client.file(key).delete();
+      await this.deleteObjectKey(key);
     });
     return keys.length;
   }
@@ -566,7 +656,7 @@ export class SharedVolumeStorage {
     const prefix = `${this.root}/`;
     const page = await this.listRecursive(prefix, undefined, limit);
     const keys = page.keys.filter((key) => key.startsWith(prefix));
-    await deleteBounded(keys, (key) => this.client.file(key).delete());
+    await deleteBounded(keys, (key) => this.deleteObjectKey(key));
     return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
   }
 
@@ -588,7 +678,7 @@ export class SharedVolumeStorage {
     const prefix = `${this.root.replace(/\/data$/, '')}/`;
     const page = await this.listRecursive(prefix, undefined, limit);
     const keys = page.keys.filter((key) => key.startsWith(prefix));
-    await deleteBounded(keys, (key) => this.client.file(key).delete());
+    await deleteBounded(keys, (key) => this.deleteObjectKey(key));
     return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
   }
 
@@ -601,19 +691,17 @@ export class SharedVolumeStorage {
   }
 
   private parseList(xml: string, prefix: string): SharedVolumeListPage {
+    const parsed = parseListBucketResult(xml, prefix);
     const entries: SharedVolumeListEntry[] = [];
-    for (const raw of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-      const key = xmlText(raw[1], 'Key');
-      if (!key || !key.startsWith(prefix)) continue;
-      const path = key.slice(prefix.length);
+    for (const object of parsed.entries) {
+      const path = object.key.slice(prefix.length);
       if (!path || path === '.platinum-dir' || path.endsWith('/.platinum-dir')) continue;
-      entries.push({ path, type: 'file', size: Number(xmlText(raw[1], 'Size') ?? 0), etag: xmlText(raw[1], 'ETag')?.replace(/^"|"$/g, ''), lastModified: xmlText(raw[1], 'LastModified') });
+      entries.push({ path, type: 'file', size: object.size, etag: object.etag, lastModified: object.lastModified });
     }
-    for (const raw of xml.matchAll(/<CommonPrefixes>([\s\S]*?)<\/CommonPrefixes>/g)) {
-      const common = xmlText(raw[1], 'Prefix');
-      if (common?.startsWith(prefix)) entries.push({ path: common.slice(prefix.length).replace(/\/$/, ''), type: 'directory', size: 0 });
+    for (const common of parsed.commonPrefixes) {
+      entries.push({ path: common.slice(prefix.length).replace(/\/$/, ''), type: 'directory', size: 0 });
     }
-    return { entries, nextCursor: xmlText(xml, 'NextContinuationToken') };
+    return { entries, nextCursor: parsed.nextCursor };
   }
 
   private async copyObjectKey(source: string, destination: string, guard: SharedVolumeMutationGuard = noMutationGuard): Promise<void> {
@@ -660,10 +748,13 @@ export class SharedVolumeStorage {
   private async listAllRecursive(prefix: string): Promise<Array<{ key: string; size: number; etag?: string; lastModified?: string }>> {
     const out: Array<{ key: string; size: number; etag?: string; lastModified?: string }> = [];
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     do {
       const page = await this.listRecursive(prefix, cursor, 1000);
       out.push(...page.entries);
       cursor = page.nextCursor;
+      if (cursor && seenCursors.has(cursor)) throw new Error('object list returned a repeated continuation token');
+      if (cursor) seenCursors.add(cursor);
     } while (cursor);
     return out;
   }
@@ -676,22 +767,11 @@ export class SharedVolumeStorage {
     if (cursor) url.searchParams.set('continuation-token', cursor);
     const response = await this.signer.fetch(url, { method: 'GET', signal: AbortSignal.timeout(30_000) });
     if (!response.ok) throw new Error(`object list failed (${response.status})`);
-    const xml = await response.text();
-    // Treat the remote prefix filter as defence in depth, not authorization.
-    // These keys feed a destructive operation, so never trust a malformed or
-    // non-AWS-compatible list response outside the namespace we constructed.
-    const entries = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
-        .map((m) => ({
-          key: xmlText(m[1], 'Key'),
-          size: Number(xmlText(m[1], 'Size') ?? 0),
-          etag: xmlText(m[1], 'ETag')?.replace(/^"|"$/g, ''),
-          lastModified: xmlText(m[1], 'LastModified'),
-        }))
-        .filter((v): v is { key: string; size: number; etag: string | undefined; lastModified: string | undefined } => !!v.key && v.key.startsWith(prefix));
+    const parsed = parseListBucketResult(await response.text(), prefix);
     return {
-      entries,
-      keys: entries.map((entry) => entry.key),
-      nextCursor: xmlText(xml, 'NextContinuationToken'),
+      entries: parsed.entries,
+      keys: parsed.entries.map((entry) => entry.key),
+      nextCursor: parsed.nextCursor,
     };
   }
 }

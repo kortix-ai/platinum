@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import {
   SharedVolumeDirectoryTooLargeError,
   SharedVolumePathError,
+  SharedVolumeSnapshotTooLargeError,
+  SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS,
   SharedVolumeStorage,
   sharedVolumeDataPrefix,
   sharedVolumeObjectKey,
@@ -141,10 +143,13 @@ describe('Shared Volume copy and move', () => {
       exists: async () => true,
       delete: async () => { deleted = true; },
     }) };
-    (storage as any).signer = { fetch: async () => new Response(
-      '<CopyObjectResult><ETag>&quot;abc123&quot;</ETag><LastModified>2026-08-24T00:00:00Z</LastModified></CopyObjectResult>',
-      { status: 200 },
-    ) };
+    (storage as any).signer = { fetch: async (_url: string, init: RequestInit) => {
+      if (init.method === 'DELETE') { deleted = true; return new Response(null, { status: 204 }); }
+      return new Response(
+        '<CopyObjectResult><ETag>&quot;abc123&quot;</ETag><LastModified>2026-08-24T00:00:00Z</LastModified></CopyObjectResult>',
+        { status: 200 },
+      );
+    } };
 
     await expect(storage.move('source.bin', 'moved.bin')).resolves.toBeUndefined();
     expect(deleted).toBe(true);
@@ -200,7 +205,7 @@ describe('Shared Volume destructive reaping', () => {
       keys: [`${root}safe.txt`, 'dev/shared/orgs/org_bob/volumes/vol_other/data/nope.txt'],
       nextCursor: 'more',
     });
-    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    (storage as any).deleteObjectKey = async (key: string) => { removed.push(key); };
 
     await expect(storage.removeDataPage(2)).resolves.toEqual({ deleted: 1, remaining: true });
     expect(removed).toEqual([`${root}safe.txt`]);
@@ -214,7 +219,7 @@ describe('Shared Volume destructive reaping', () => {
       keys: [`${prefix}data/a`, `${prefix}snapshots/vsnap_01ABCDEF/manifest.json`, 'dev/shared/orgs/org_alice/volumes/vol_other/data/nope'],
       nextCursor: undefined,
     });
-    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    (storage as any).deleteObjectKey = async (key: string) => { removed.push(key); };
 
     await expect(storage.removeVolumePage(10)).resolves.toEqual({ deleted: 2, remaining: false });
     expect(removed.sort()).toEqual([`${prefix}data/a`, `${prefix}snapshots/vsnap_01ABCDEF/manifest.json`]);
@@ -228,7 +233,7 @@ describe('Shared Volume destructive reaping', () => {
       keys: [`${prefix}a`, 'dev/shared/orgs/org_bob/volumes/vol_other/data/nope', `${prefix}b`],
       nextCursor: undefined,
     });
-    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    (storage as any).deleteObjectKey = async (key: string) => { removed.push(key); };
 
     await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
     expect(removed.sort()).toEqual([`${prefix}a`, `${prefix}b`]);
@@ -244,7 +249,7 @@ describe('Shared Volume destructive reaping', () => {
       page += 1;
       return { keys: [`${prefix}${page}`], nextCursor: page === 1 ? 'invalid-after-delete' : undefined };
     };
-    (storage as any).client = { file: () => ({ delete: async () => {} }) };
+    (storage as any).deleteObjectKey = async () => {};
 
     await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
     expect(cursors).toEqual([undefined, 'invalid-after-delete']);
@@ -258,7 +263,7 @@ describe('Shared Volume destructive reaping', () => {
       keys: [`${prefix}a`, `${prefix}b`],
       nextCursor: undefined,
     });
-    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    (storage as any).deleteObjectKey = async (key: string) => { removed.push(key); };
 
     await expect(storage.removeDirectory('datasets', 1)).rejects.toBeInstanceOf(SharedVolumeDirectoryTooLargeError);
     expect(removed).toEqual([]);
@@ -270,11 +275,11 @@ describe('Shared Volume destructive reaping', () => {
     const keys = Array.from({ length: 32 }, (_, index) => `${prefix}${index}`);
     let settled = 0;
     (storage as any).listRecursive = async () => ({ keys, nextCursor: undefined });
-    (storage as any).client = { file: (key: string) => ({ delete: async () => {
+    (storage as any).deleteObjectKey = async (key: string) => {
       if (key === keys[0]) throw new Error('injected delete failure');
       await Bun.sleep(20);
       settled += 1;
-    } }) };
+    };
 
     await expect(storage.removeDirectory('datasets')).rejects.toThrow('injected delete failure');
     const settledAtReturn = settled;
@@ -285,7 +290,7 @@ describe('Shared Volume destructive reaping', () => {
   test('list hides the internal marker when listing inside an empty directory', () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
     const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/';
-    const xml = `<ListBucketResult><Contents><Key>${prefix}.platinum-dir</Key><Size>0</Size></Contents></ListBucketResult>`;
+    const xml = `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>${prefix}.platinum-dir</Key><Size>0</Size></Contents></ListBucketResult>`;
     expect((storage as any).parseList(xml, prefix)).toEqual({ entries: [], nextCursor: undefined });
   });
 
@@ -331,7 +336,7 @@ describe('Shared Volume streaming upload accounting', () => {
         nextCursor: page === 1 ? 'invalid-after-delete' : undefined,
       };
     };
-    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    (storage as any).deleteObjectKey = async (key: string) => { removed.push(key); };
     await storage.reapStaleUploads(new Date('2021-01-01T00:00:00Z'), 2, 100);
     expect(removed).toEqual([`${prefix}vup_OLD/orgs/org_alice/volumes/vol_01ABC`]);
   });
@@ -353,6 +358,47 @@ describe('Shared Volume immutable snapshot namespace', () => {
     expect((storage as any).validSnapshotObjects([{ path: 'bad/.platinum-dir/file', size: 1 }])).toBe(false);
   });
 
+  test('snapshot creation fails explicitly before copying an over-limit page', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const sourcePrefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/';
+    let copied = false;
+    (storage as any).listRecursive = async () => ({
+      entries: Array.from({ length: SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS + 1 }, (_, index) => ({ key: `${sourcePrefix}${index}`, size: 0 })),
+      keys: [], nextCursor: undefined,
+    });
+    (storage as any).copyObjectKey = async () => { copied = true; };
+
+    await expect(storage.createSnapshotGeneration('vsnap_01ABCDEF')).rejects.toBeInstanceOf(SharedVolumeSnapshotTooLargeError);
+    expect(copied).toBe(false);
+  });
+
+  test('malformed truncated list cannot certify a snapshot or complete a reap', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let manifestWritten = false;
+    let deleted = false;
+    (storage as any).signer = { fetch: async () => new Response(
+      '<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>', { status: 200 },
+    ) };
+    (storage as any).client = { file: () => ({ write: async () => { manifestWritten = true; } }) };
+    (storage as any).deleteObjectKey = async () => { deleted = true; };
+
+    await expect(storage.createSnapshotGeneration('vsnap_01ABCDEF')).rejects.toThrow('continuation state');
+    await expect(storage.removeVolumePage(100)).rejects.toThrow('continuation state');
+    expect(manifestWritten).toBe(false);
+    expect(deleted).toBe(false);
+  });
+
+  test('repeated continuation tokens fail instead of looping or duplicating memory', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let calls = 0;
+    (storage as any).listRecursive = async () => {
+      calls += 1;
+      return { entries: [], keys: [], nextCursor: 'same-token' };
+    };
+    await expect(storage.usage()).rejects.toThrow('repeated continuation token');
+    expect(calls).toBe(2);
+  });
+
   test('refuses an incomplete generation before deleting live data', async () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
     const snapshotId = 'vsnap_01ABCDEF';
@@ -360,6 +406,7 @@ describe('Shared Volume immutable snapshot namespace', () => {
     let deleted = false;
     (storage as any).client = { file: (key: string) => ({
       exists: async () => key.endsWith('/manifest.json'),
+      stat: async () => ({ size: 1024 }),
       json: async () => ({
         version: 2, snapshot_id: snapshotId, created_at: new Date().toISOString(),
         source_prefix: 'ignored', object_count: 2, size_bytes: 9,
@@ -385,6 +432,7 @@ describe('Shared Volume immutable snapshot namespace', () => {
     let removed = false;
     (storage as any).client = { file: () => ({
       exists: async () => true,
+      stat: async () => ({ size: 1024 }),
       json: async () => ({
         version: 2, snapshot_id: snapshotId, created_at: new Date().toISOString(),
         source_prefix: 'ignored', object_count: 1, size_bytes: 4,

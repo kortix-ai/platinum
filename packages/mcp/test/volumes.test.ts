@@ -67,6 +67,33 @@ describe('Shared Volume tools', () => {
     await close();
   });
 
+  it('accepts the legacy Local Volume attach and detach response shapes', async () => {
+    const mock = routeMock([
+      { method: 'POST', path: '/v1/volumes/vol_local/attach', respond: () => ({ json: {
+        id: 'vol_local', attachment_id: 'vol_local', sandbox_id: 'sbx_1', mount_path: '/mnt/local',
+        device_path: '/dev/vdc', state: 'attached',
+      } }) },
+      { method: 'POST', path: '/v1/volumes/vol_local/detach', respond: () => ({ json: {
+        id: 'vol_local', attachment_id: 'vol_local', state: 'available',
+      } }) },
+    ]);
+    const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+    const attached = await callTool(client, 'volume_attach', {
+      volume_id: 'vol_local', sandbox_id: 'sbx_1', mount_path: '/mnt/local', mode: 'rw',
+    });
+    expect(attached.isError).toBeFalsy();
+    expect(attached.structuredContent!.attachment).toMatchObject({
+      id: 'vol_local', attachment_id: 'vol_local', sandbox_id: 'sbx_1', mount_path: '/mnt/local',
+    });
+    expect(attached.content[0]).toMatchObject({ type: 'text' });
+    expect((attached.content[0] as { text: string }).text).toContain('attachment vol_local');
+
+    const detached = await callTool(client, 'volume_detach', { volume_id: 'vol_local' });
+    expect(detached.isError).toBeFalsy();
+    expect(detached.structuredContent!.attachment).toMatchObject({ id: 'vol_local', state: 'available' });
+    await close();
+  });
+
   it('registers no volume capabilities in a confined session', async () => {
     const mock = routeMock([]);
     const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS, confinedSandboxId: 'sbx_only' });

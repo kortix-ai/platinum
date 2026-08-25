@@ -100,6 +100,8 @@ await client.volumes.snapshots.restore("vol_…", snapshot.id);
 
 Shared restore is quiesced but S3 has no multi-object atomic rename: an error is returned if the copy fails, never a fake success. Each generation manifest records every object, size, and ETag; restore verifies the complete generation before replacing live data. Per-attempt fencing stops a stale control-plane worker from publishing or clearing a newer operation. On buckets without Object Lock this is application-enforced immutability, not provider WORM storage.
 
+Private-beta Shared snapshots are capped at 10,000 objects and a 16 MiB manifest. The API returns `shared_snapshot_too_large` before copying any object when a source exceeds the object cap, and refuses an oversized manifest before restore. Split larger datasets across volumes; the service never reports a partial generation as ready.
+
 Local snapshots require the volume to be detached. The host proves no process holds the stable backing inode, runs read-only `e2fsck`, captures an atomic reflink beneath `volume-snapshots/<volume-id>/<snapshot-id>/`, and verifies the captured ext4 image before marking it ready. Restore uses the same offline checks and atomically replaces the stable backing path. A host filesystem without reflink support returns an explicit failure.
 
 ## Shared Volume file API and quota boundary

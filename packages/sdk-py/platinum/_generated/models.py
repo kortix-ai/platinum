@@ -278,6 +278,9 @@ class Volume(BaseModel):
     usage_updated_at: str | None = None
     created_at: str | None = None
     deleted_at: str | None = None
+    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
+    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
+    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
 
 
 class VolumeCreateResponse(BaseModel):
@@ -298,6 +301,19 @@ class VolumeCreateResponse(BaseModel):
     attached_to: str | None = None
     device_path: str | None = None
     auto_attach: dict[str, Any] | None = None
+
+
+class State4(Enum):
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class VolumeDeleteResponse(BaseModel):
+    """
+    Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.
+    """
+    id: str
+    state: State4
 
 
 class VolumeLocalAttachResponse(BaseModel):
@@ -336,7 +352,7 @@ class VolumeRenameResponse(BaseModel):
     type: Type1
 
 
-class State4(Enum):
+class State5(Enum):
     creating = 'creating'
     ready = 'ready'
     failed = 'failed'
@@ -348,12 +364,12 @@ class State4(Enum):
 
 class VolumeSnapshot(BaseModel):
     """
-    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment.
+    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.
     """
     id: str
     volume_id: str
     type: Type1 | None = None
-    state: State4
+    state: State5
     manifest_key: str | None = None
     object_count: conint(ge=0) | None = None
     size_bytes: conint(ge=0) | None = None
@@ -421,7 +437,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State5(Enum):
+class State6(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -440,10 +456,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State5 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State6 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State6(Enum):
+class State7(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -476,7 +492,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State6 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State7 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

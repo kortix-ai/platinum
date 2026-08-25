@@ -275,6 +275,9 @@ export const COMPONENTS: Record<string, JSON> = {
       usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering.' },
       object_count: { type: 'integer', minimum: 0 }, usage_updated_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, deleted_at: { type: ['string', 'null'] },
+      deletion_started_at: { type: ['string', 'null'], description: 'Shared Volume object-reaping start time.' },
+      deletion_completed_at: { type: ['string', 'null'], description: 'Set only after the complete isolated S3 namespace has been reaped.' },
+      deletion_error: { type: ['string', 'null'], description: 'Sanitized last asynchronous deletion error; the reaper continues retrying.' },
     },
     required: ['id', 'name', 'type', 'size_gb', 'state'],
   },
@@ -289,6 +292,12 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'type', 'size_gb', 'state'],
     additionalProperties: false,
+  },
+  VolumeDeleteResponse: {
+    type: 'object',
+    description: 'Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.',
+    properties: { id: { type: 'string' }, state: { type: 'string', enum: ['deleting', 'deleted'] } },
+    required: ['id', 'state'],
   },
   VolumeLocalAttachResponse: {
     type: 'object',
@@ -315,7 +324,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeSnapshot: {
     type: 'object',
-    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment.',
+    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.',
     properties: {
       id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
       state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },
@@ -760,7 +769,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{id}/resize': {
     '200': { type: 'object', properties: { id: { type: 'string' }, size_gb: { type: 'integer' } }, required: ['id', 'size_gb'] },
   },
-  'DELETE /v1/volumes/{id}': { '200': ref('Volume'), '202': ref('Volume') },
+  'DELETE /v1/volumes/{id}': { '200': ref('VolumeDeleteResponse'), '202': ref('VolumeDeleteResponse') },
   'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
   'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse')] } },
   'POST /v1/volumes/{id}/detach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse')] } },
@@ -1023,7 +1032,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'),
   ],
-  'GET /v1/volumes': [q('include_deleted')],
+  'GET /v1/volumes': [q('include_deleted'), q('include_deleting')],
   'GET /v1/volumes/by-name': [q('name', 'string', true)],
   'PUT /v1/volumes/{id}/files': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files/download': [q('path', 'string', true)],

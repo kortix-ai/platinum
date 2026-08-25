@@ -129,6 +129,17 @@ describe('Shared Volumes', () => {
       ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
     ]);
   });
+
+  test('surfaces asynchronous deletion and can request only in-progress tombstones', async () => {
+    const { dn, calls } = client((call) => call.method === 'DELETE'
+      ? json(202, { id: 'vol_1', state: 'deleting' })
+      : json(200, [{ id: 'vol_1', name: 'project', type: 'shared', state: 'deleting', deletion_started_at: '2026-08-24T00:00:00Z' }]));
+    await dn.volumes.list({ includeDeleting: true });
+    const deletion = await dn.volumes.delete('vol_1');
+    expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
+    expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
+    expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
+  });
 });
 
 describe('error mapping', () => {

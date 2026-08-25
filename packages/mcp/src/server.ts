@@ -1079,7 +1079,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'List volumes',
     description: 'List named Local and Shared Volumes available to this organization. Shared Volumes are portable multi-attach storage; Local Volumes are host-pinned disks.',
     inputSchema: { include_deleted: z.boolean().default(false) },
-    outputSchema: { volumes: z.array(z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string(), size_gb: z.number().optional(), attachment_count: z.number().optional() })) },
+    outputSchema: { volumes: z.array(z.object({
+      id: z.string(), name: z.string(), type: z.string(), state: z.string(), size_gb: z.number().optional(), attachment_count: z.number().optional(),
+      deletion_started_at: z.string().nullable().optional(), deletion_completed_at: z.string().nullable().optional(), deletion_error: z.string().nullable().optional(),
+    })) },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ include_deleted }) => {
     try {
@@ -1201,14 +1204,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (canRegister('manage', 'volume_attach')) server.registerTool('volume_attach', {
     title: 'Attach volume', description: 'Hot-attach a named volume to a running sandbox. Shared Volume subpath and ro/rw mode are enforced at the mount boundary.',
     inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128), mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw') },
-    outputSchema: { attachment: z.object({ id: z.string(), state: z.string(), sandbox_id: z.string(), mount_path: z.string() }).passthrough() },
+    outputSchema: { attachment: z.union([
+      z.object({ id: z.string(), state: z.string(), sandbox_id: z.string(), mount_path: z.string() }).passthrough(),
+      z.object({ id: z.string(), attachment_id: z.string(), sandbox_id: z.string(), mount_path: z.string(), state: z.string().optional() }).passthrough(),
+    ]) },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, sandbox_id, mount_path, subpath, mode }) => {
     try {
       const notes: string[] = [];
       const { id } = await resolveSandbox(sandbox_id, 'net', notes);
       const attachment = await client.volumes.attach(volume_id, id, { mountPath: mount_path, subpath, mode });
-      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} attachment ${attachment.id}: ${id}:${mount_path} (${attachment.mode}, ${attachment.state})`)], structuredContent: { attachment } };
+      const local = 'attachment_id' in attachment;
+      const attachmentId = local ? attachment.attachment_id : attachment.id;
+      const attachmentMode = local ? 'rw' : attachment.mode;
+      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} attachment ${attachmentId}: ${id}:${mount_path} (${attachmentMode}, ${attachment.state ?? 'attached'})`)], structuredContent: { attachment } };
     }
     catch (e) { return errResult(e, { sandboxId: sandbox_id }); }
   });

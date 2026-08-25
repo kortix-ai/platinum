@@ -6933,7 +6933,10 @@ function Volumes({ api, me, authedAt }) {
   const sharedEnabled = !!me?.features?.sharedVolumesEnabled;
   const visibleRows = rows == null ? null : rows.filter(v => sharedEnabled || v.type !== 'shared');
   const refresh = useCallback(async () => {
-    try { const r = await api.get('/v1/volumes'); setRows(r); setErr(''); }
+    // Include only active Shared tombstones, never all historical deletes:
+    // completed/Local tombstones must not crowd live rows out of the API's
+    // bounded result window.
+    try { const r = await api.get('/v1/volumes?include_deleting=true'); setRows(r); setErr(''); }
     catch (e) { setErr(String(e?.message || e)); }
   }, [api]);
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
@@ -7008,12 +7011,18 @@ function Volumes({ api, me, authedAt }) {
                 title: 'No volumes yet.',
                 hint: 'create one to persist data',
               })))
-          : visibleRows.map(v => h('tr', { key: v.id },
+          : visibleRows.map(v => {
+            const deletionError = v.deletionError ?? v.deletion_error;
+            const deletionStarted = v.deletionStartedAt ?? v.deletion_started_at;
+            const displayState = deletionError ? 'delete failed' : deletionStarted ? 'deleting' : v.state;
+            return h('tr', { key: v.id },
               h('td', { className: 'text-[13px] max-w-[240px]' },
                 h('div', { className: 'text-zinc-200 truncate', title: v.name || v.id }, v.name || v.id),
                 h('div', { className: 'text-zinc-600 font-mono text-[10px] truncate', title: v.id }, v.id)),
               h('td', null, h('span', { className: 'badge ' + (v.type === 'shared' ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-300') }, v.type === 'shared' ? 'shared' : 'local')),
-              h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : v.state === 'deleting' ? 'border-amber-700 text-amber-300' : 'border-amber-700 text-amber-400') }, v.state)),
+              h('td', null,
+                h('span', { title: deletionError || undefined, className: 'badge ' + (displayState === 'attached' ? 'border-emerald-700 text-emerald-400' : displayState === 'available' ? 'border-zinc-700 text-zinc-400' : deletionError ? 'border-red-800 text-red-300' : 'border-amber-700 text-amber-300') }, displayState),
+                deletionError && h('div', { className: 'text-red-400 text-[10px] mt-1 max-w-[180px] truncate', title: deletionError }, deletionError)),
               h('td', { className: 'text-zinc-400 text-[12px] tabular-nums whitespace-nowrap' },
                 v.type === 'shared'
                   ? `${fmtBytes(v.usageBytes ?? v.usage_bytes ?? 0)} / ${v.sizeGb ?? v.size_gb} GiB`
@@ -7024,10 +7033,10 @@ function Volumes({ api, me, authedAt }) {
                 v.type === 'shared' ? 'portable · S3' : ((v.hostId ?? v.host_id ?? '—').slice(0, 22))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
-                (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
-                (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
-                v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'details'),
-                h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
+                !deletionStarted && (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
+                !deletionStarted && (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
+                !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'details'),
+                !deletionStarted && h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
                 !['attached', 'deleting', 'deleted'].includes(v.state)
                   // Missing attachment telemetry must fail closed: the API also
                   // rejects deletion, but the UI should not offer a destructive
@@ -7035,7 +7044,8 @@ function Volumes({ api, me, authedAt }) {
                   && (v.type !== 'shared' || Number(v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count ?? 1) === 0)
                   && h('button', { onClick: () => del(v), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
               ),
-            )),
+            );
+          }),
         ),
       ),
     ),

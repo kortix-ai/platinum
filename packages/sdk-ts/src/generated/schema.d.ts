@@ -1033,6 +1033,12 @@ export interface components {
             usage_updated_at?: string | null;
             created_at?: string;
             deleted_at?: string | null;
+            /** @description Shared Volume object-reaping start time. */
+            deletion_started_at?: string | null;
+            /** @description Set only after the complete isolated S3 namespace has been reaped. */
+            deletion_completed_at?: string | null;
+            /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
+            deletion_error?: string | null;
         };
         /** @description Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume. */
         VolumeCreateResponse: {
@@ -1050,6 +1056,12 @@ export interface components {
             auto_attach?: {
                 [key: string]: unknown;
             };
+        };
+        /** @description Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed. */
+        VolumeDeleteResponse: {
+            id: string;
+            /** @enum {string} */
+            state: "deleting" | "deleted";
         };
         /** @description Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record. */
         VolumeLocalAttachResponse: {
@@ -1072,7 +1084,7 @@ export interface components {
             /** @enum {string} */
             type: "local" | "shared";
         };
-        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment. */
+        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment. */
         VolumeSnapshot: {
             id: string;
             volume_id: string;
@@ -1667,7 +1679,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeDeleteResponse"];
                 };
             };
             /** @description OK */
@@ -1676,7 +1688,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeDeleteResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -2536,6 +2548,7 @@ export interface operations {
         parameters: {
             query?: {
                 include_deleted?: string;
+                include_deleting?: string;
             };
             header?: never;
             path?: never;

@@ -13,7 +13,7 @@ import { eq, and, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
-import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
+import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath } from '../sharedVolumeStorage';
 import { sharedVolumesEnabled, sharedVolumeLimits } from '../config';
 import {
   admitSharedSnapshot,
@@ -39,6 +39,7 @@ import {
   publicVolume,
   publicVolumeAttachment,
   sharedVolumeDownloadHeaders,
+  publicVolumeSnapshot,
 } from './volumeApiModels';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -357,8 +358,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     const includeDeleted = c.req.query('include_deleted') === 'true';
+    const includeDeleting = c.req.query('include_deleting') === 'true';
     const scope = orgScope(auth, volumes);
-    const where = includeDeleted ? scope : and(scope, sqlExpr`deleted_at IS NULL`)!;
+    const where = includeDeleted
+      ? scope
+      : includeDeleting
+        ? and(scope, sqlExpr`(deleted_at IS NULL OR (type = 'shared' AND deletion_started_at IS NOT NULL AND deletion_completed_at IS NULL))`)!
+        : and(scope, sqlExpr`deleted_at IS NULL`)!;
     const rows = await db.select({
       ...getTableColumns(volumes),
       activeAttachmentCount: sqlExpr<number>`(
@@ -481,7 +487,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumeSnapshots.volumeId, v.id),
       sqlExpr`${volumeSnapshots.deletedAt} is null`,
     )).orderBy(desc(volumeSnapshots.createdAt)).limit(200);
-    return c.json(rows);
+    return c.json(rows.map(publicVolumeSnapshot));
   })
 
   .post('/:id/snapshots', async (c) => {
@@ -679,7 +685,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(eq(volumeSnapshots.id, snapshot.id));
       });
       await audit(auth, 'shared_volume.snapshot_delete', v.id, c);
-      return c.json({ id: snapshotId, state: 'deleted' });
+      return c.json({ id: snapshotId, volume_id: v.id, state: 'deleted' });
     } catch (error) {
       await degradeSharedSnapshotOperation(v.id, 'delete', snapshotId, admitted.runId, 'snapshot deletion interrupted; retry this exact deletion');
       return sharedFileError(c, error);
@@ -1801,6 +1807,9 @@ function sharedFileError(c: any, error: unknown): Response {
   }
   if (error instanceof SharedVolumeDirectoryTooLargeError) {
     return c.json({ error: error.message, code: 'shared_directory_delete_too_large', max_objects: error.maxObjects }, 409);
+  }
+  if (error instanceof SharedVolumeSnapshotTooLargeError) {
+    return c.json({ error: error.message, code: 'shared_snapshot_too_large', max_objects: error.maxObjects, max_manifest_bytes: error.maxManifestBytes }, 409);
   }
   if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
     return c.json({ error: error.message }, 400);

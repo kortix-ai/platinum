@@ -97,8 +97,27 @@ export interface Volume {
   usage_updated_at?: string | null;
   created_at?: string;
   deleted_at?: string | null;
+  deletion_started_at?: string | null;
+  deletion_completed_at?: string | null;
+  deletion_error?: string | null;
   [key: string]: unknown;
 }
+
+export interface VolumeDeleteResponse {
+  id: string;
+  state: 'deleting' | 'deleted';
+}
+
+export interface VolumeRenameResponse { id: string; name: string; type: VolumeType; }
+export interface LocalVolumeAttachResponse {
+  id: string; attachment_id: string; sandbox_id: string; mount_path: string;
+  device_path?: string; state?: 'attaching' | 'attached';
+}
+export interface LocalVolumeDetachResponse {
+  id: string; attachment_id?: string; state: 'detaching' | 'available';
+}
+export type VolumeAttachResponse = VolumeAttachment | LocalVolumeAttachResponse;
+export type VolumeDetachResponse = VolumeAttachment | LocalVolumeDetachResponse;
 
 export interface VolumeSnapshot {
   id: string;
@@ -1195,26 +1214,29 @@ export class Platinum {
   readonly volumes = {
     create: async (spec: VolumeCreateSpec): Promise<Volume> =>
       this.request('POST', '/v1/volumes', spec),
-    list: async (opts?: { includeDeleted?: boolean }): Promise<Volume[]> =>
-      this.request('GET', '/v1/volumes', undefined, { query: { include_deleted: opts?.includeDeleted ? 'true' : undefined } }),
+    list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
+      this.request('GET', '/v1/volumes', undefined, { query: {
+        include_deleted: opts?.includeDeleted ? 'true' : undefined,
+        include_deleting: opts?.includeDeleting ? 'true' : undefined,
+      } }),
     get: async (id: string): Promise<Volume> =>
       this.request('GET', `/v1/volumes/${id}`),
     /** Case-insensitive exact lookup; unlike list(), this is not capped at 200 rows. */
     getByName: async (name: string): Promise<Volume> =>
       this.request('GET', '/v1/volumes/by-name', undefined, { query: { name } }),
     /** Rename without moving the Local backing file or Shared object prefix. */
-    rename: async (id: string, name: string): Promise<Volume> =>
+    rename: async (id: string, name: string): Promise<VolumeRenameResponse> =>
       this.request('PATCH', `/v1/volumes/${id}`, { name }),
     /** Change a Shared Volume's admitted logical cap. Physical bytes are never
      * deleted by resize, and shrinking below current usage is rejected. */
     resize: async (id: string, sizeGiB: number): Promise<{ id: string; size_gb: number }> =>
       this.request('POST', `/v1/volumes/${id}/resize`, { size_gb: sizeGiB }),
-    delete: async (id: string): Promise<Volume> =>
+    delete: async (id: string): Promise<VolumeDeleteResponse> =>
       this.request('DELETE', `/v1/volumes/${id}`),
     /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */
     attachments: async (id: string): Promise<VolumeAttachment[]> =>
       this.request('GET', `/v1/volumes/${id}/attachments`),
-    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode }): Promise<VolumeAttachment> =>
+    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode }): Promise<VolumeAttachResponse> =>
       this.request('POST', `/v1/volumes/${id}/attach`, {
         sandbox_id: sandboxId,
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
@@ -1223,7 +1245,7 @@ export class Platinum {
       }),
     /** Local Volume detach needs no selector. For a multi-attach Shared
      * Volume, pass the exact sandbox + mountPath attachment selector. */
-    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string }): Promise<VolumeAttachment> =>
+    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string }): Promise<VolumeDetachResponse> =>
       this.request('POST', `/v1/volumes/${id}/detach`, {
         ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),

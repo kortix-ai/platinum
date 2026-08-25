@@ -5,6 +5,7 @@ import {
   sharedVolumeDownloadHeaders,
   publicVolume,
   publicVolumeAttachment,
+  publicVolumeSnapshot,
 } from './volumeApiModels';
 
 test('Volume API models use canonical snake_case and never expose backing paths', () => {
@@ -14,12 +15,16 @@ test('Volume API models use canonical snake_case and never expose backing paths'
     backingPath: '/var/platinum/data/volumes/secret.ext4', attachedTo: 'sbx_legacy',
     usageBytes: 42, objectCount: 3, usageUpdatedAt: new Date('2026-08-24T00:00:00Z'),
     createdAt: new Date('2026-08-23T00:00:00Z'), deletedAt: null,
+    deletionStartedAt: new Date('2026-08-24T01:00:00Z'), deletionCompletedAt: null,
+    deletionError: 'storage temporarily unavailable',
   });
   expect(body).toEqual({
     id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available',
     host_id: null, mount_path: '/mnt/project', attachment_count: 2, attachments: [],
     usage_bytes: 42, object_count: 3, usage_updated_at: '2026-08-24T00:00:00.000Z',
     created_at: '2026-08-23T00:00:00.000Z', deleted_at: null,
+    deletion_started_at: '2026-08-24T01:00:00.000Z', deletion_completed_at: null,
+    deletion_error: 'storage temporarily unavailable',
   });
   expect(body).not.toHaveProperty('backingPath');
   expect(body).not.toHaveProperty('sizeGb');
@@ -31,6 +36,21 @@ test('Shared Volume downloads cannot execute tenant HTML on the authenticated AP
   expect(headers.get('content-disposition')).toBe("attachment; filename*=UTF-8''%3Cscript%3E.html");
   expect(headers.get('content-security-policy')).toBe("sandbox; default-src 'none'");
   expect(headers.get('x-content-type-options')).toBe('nosniff');
+});
+
+test('Volume snapshot list projection is snake_case and strips tenant internals', () => {
+  const body = publicVolumeSnapshot({
+    id: 'vsnap_1', volumeId: 'vol_1', orgId: 'org_secret', type: 'shared', state: 'ready',
+    manifestKey: 'isolated/snapshots/vsnap_1/manifest.json', objectCount: 2, sizeBytes: 7,
+    error: null, createdAt: new Date('2026-08-24T00:00:00Z'), completedAt: new Date('2026-08-24T00:01:00Z'), deletedAt: null,
+  });
+  expect(body).toEqual({
+    id: 'vsnap_1', volume_id: 'vol_1', type: 'shared', state: 'ready',
+    manifest_key: 'isolated/snapshots/vsnap_1/manifest.json', object_count: 2, size_bytes: 7,
+    error: null, created_at: '2026-08-24T00:00:00.000Z', completed_at: '2026-08-24T00:01:00.000Z',
+  });
+  expect(body).not.toHaveProperty('orgId');
+  expect(body).not.toHaveProperty('deletedAt');
 });
 
 test('attachment and direct file models match documented response fields', () => {
@@ -46,4 +66,9 @@ test('attachment and direct file models match documented response fields', () =>
   expect(publicSharedVolumeFileStat('weights/model.bin', {
     size: 7, etag: 'etag', type: 'application/octet-stream', lastModified: new Date('2026-08-24T00:00:00Z'),
   })).toEqual({ path: 'weights/model.bin', type: 'file', size_bytes: 7, etag: 'etag', content_type: 'application/octet-stream', last_modified: '2026-08-24T00:00:00.000Z' });
+});
+
+test('snapshot deletion contract retains the parent volume id', async () => {
+  const source = await Bun.file(import.meta.dir + '/volumes.ts').text();
+  expect(source).toContain("return c.json({ id: snapshotId, volume_id: v.id, state: 'deleted' })");
 });

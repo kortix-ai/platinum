@@ -24,13 +24,14 @@ const COLS: Column[] = [
   { key: 'type', get: (r) => r.type || 'local' },
   { key: 'size_gb', header: 'size(gb)', get: (r) => r.size_gb ?? r.sizeGb ?? '-' },
   { key: 'state', get: (r) => r.state || '-' },
+  { key: 'deletion', get: (r) => r.deletion_error ? 'error' : r.deletion_completed_at ? 'complete' : r.deletion_started_at ? 'pending' : '-' },
   { key: 'attachments', get: (r) => r.attachment_count ?? r.attachments?.length ?? (r.attachedTo ?? r.attached_to ? 1 : 0) },
 ];
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List volumes.' },
-  args: { ...GLOBAL_ARGS },
-  run: handler(async (ctx) => render(await ctx.client.get('/v1/volumes'), ctx.output, COLS)),
+  args: { ...GLOBAL_ARGS, 'include-deleted': { type: 'boolean', description: 'Include tombstones and asynchronous Shared Volume deletion progress' } },
+  run: handler(async (ctx, args) => render(await ctx.client.get('/v1/volumes', { ...(args['include-deleted'] ? { include_deleted: 'true' } : {}) }), ctx.output, COLS)),
 });
 const get = defineCommand({
   meta: { name: 'get', description: 'Show one volume.' },
@@ -108,7 +109,12 @@ const resize = defineCommand({
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a volume.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => { await ctx.client.del(`/v1/volumes/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
+  run: handler(async (ctx, args) => {
+    const result = await ctx.client.del(`/v1/volumes/${args.id}`);
+    note(ctx, paint.green('✓') + (result?.state === 'deleting'
+      ? ` deletion requested for ${args.id}; object reaping is in progress`
+      : ` deleted ${args.id}`));
+  }),
 });
 
 const attachments = defineCommand({

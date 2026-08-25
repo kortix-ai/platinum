@@ -841,6 +841,27 @@
               "string",
               "null"
             ]
+          },
+          "deletion_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Shared Volume object-reaping start time."
+          },
+          "deletion_completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set only after the complete isolated S3 namespace has been reaped."
+          },
+          "deletion_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized last asynchronous deletion error; the reaper continues retrying."
           }
         },
         "required": [
@@ -908,6 +929,26 @@
           "state"
         ],
         "additionalProperties": false
+      },
+      "VolumeDeleteResponse": {
+        "type": "object",
+        "description": "Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "deleting",
+              "deleted"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ]
       },
       "VolumeLocalAttachResponse": {
         "type": "object",
@@ -983,7 +1024,7 @@
       },
       "VolumeSnapshot": {
         "type": "object",
-        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshots are verified offline reflink captures and require detachment.",
+        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.",
         "properties": {
           "id": {
             "type": "string"
@@ -2088,7 +2129,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Volume"
+                  "$ref": "#/components/schemas/VolumeDeleteResponse"
                 }
               }
             }
@@ -2098,7 +2139,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Volume"
+                  "$ref": "#/components/schemas/VolumeDeleteResponse"
                 }
               }
             }
@@ -3642,6 +3683,14 @@
         "parameters": [
           {
             "name": "include_deleted",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "include_deleting",
             "in": "query",
             "required": false,
             "schema": {
