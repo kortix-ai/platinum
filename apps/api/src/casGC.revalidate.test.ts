@@ -328,6 +328,16 @@ describe('sweep lease fencing', () => {
     expect(calls).toBe(0);
   });
 
+  test('a backwards clock step permanently fences the run', async () => {
+    let now = 1_000, calls = 0;
+    const guard = newSweepLeaseGuard(async () => { calls++; return true; }, () => now, 100, now);
+    now = 999;
+    expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+    now = 1_001;
+    expect(await guard.renew()).toBe(false);
+    expect(calls).toBe(0);
+  });
+
   test('a renewal response arriving after the local TTL cannot resurrect the run', async () => {
     let now = 0;
     const guard = newSweepLeaseGuard(async () => { now = 101; return true; }, () => now, 100);

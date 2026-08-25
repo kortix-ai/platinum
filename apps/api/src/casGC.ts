@@ -1049,7 +1049,7 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   let renew: ReturnType<typeof setInterval> | undefined;
   let leaseGuard: SweepLeaseGuard | undefined;
   if (!opts.dryRun) {
-    const initialLeaseRequestStartedAt = Date.now();
+    const initialLeaseRequestStartedAt = performance.now();
     if (!(await claimSweepLease(holder))) {
       return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
         skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
@@ -1063,7 +1063,8 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     // and the next run takes over one TTL later, while a slow-but-healthy sweep
     // is never stolen from. unref'd so it cannot hold the process open.
     leaseGuard = newSweepLeaseGuard(
-      () => claimSweepLease(holder), Date.now, SWEEP_LEASE_MS, initialLeaseRequestStartedAt,
+      () => claimSweepLease(holder), () => performance.now(), SWEEP_LEASE_MS,
+      initialLeaseRequestStartedAt,
     );
     // The interval is supplemental. Phase 4 renews again before every batch
     // and every source DELETE checks the guard, covering timer/event-loop/S3
@@ -1110,16 +1111,29 @@ export type SweepLeaseGuard = {
  * objects merely because a later query happens to succeed.
  */
 export function newSweepLeaseGuard(
-  renewLease: () => Promise<boolean>, now: () => number = Date.now,
+  renewLease: () => Promise<boolean>, now: () => number = () => performance.now(),
   leaseMs: number = SWEEP_LEASE_MS, initialRequestStartedAt: number = now(),
 ): SweepLeaseGuard {
   // DB expiry is assigned while handling the request, never before its local
   // start. requestStart + TTL is therefore a proven LOWER bound on expiry;
   // responseTime + TTL would overstate it by the request's latency.
   let validUntil = initialRequestStartedAt + leaseMs;
+  let lastObservedAt = initialRequestStartedAt;
   let lost: string | undefined;
+  const sampleNow = () => {
+    const current = now();
+    // Production uses performance.now(), but keep the proof fail-closed even if
+    // a future caller accidentally supplies a wall clock or a broken test fake.
+    // A clock that moves backwards cannot prove how much of the DB TTL remains.
+    if (!lost && current < lastObservedAt) {
+      lost = `${SWEEP_LEASE_ABORT}: local monotonic clock moved backwards`;
+    }
+    if (current > lastObservedAt) lastObservedAt = current;
+    return current;
+  };
   const stopReason = () => {
-    if (!lost && now() >= validUntil) {
+    const current = sampleNow();
+    if (!lost && current >= validUntil) {
       lost = `${SWEEP_LEASE_ABORT}: local validity expired before renewal`;
     }
     return lost;
@@ -1128,7 +1142,8 @@ export function newSweepLeaseGuard(
     stopReason,
     async renew() {
       if (stopReason()) return false;
-      const requestStartedAt = now();
+      const requestStartedAt = sampleNow();
+      if (lost) return false;
       const held = await renewLease();
       // The query itself can stall past the locally proven TTL. Do not let a
       // late successful response resurrect a run that another CP was entitled
