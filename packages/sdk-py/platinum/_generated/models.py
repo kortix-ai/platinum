@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, RootModel, conint
+from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
 
 
 class ExposedPort(BaseModel):
@@ -87,33 +87,6 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
-class SandboxState(BaseModel):
-    id: str
-    name: str | None
-    orgId: str | None = None
-    templateId: str | None = None
-    hostId: str | None = None
-    state: State
-    type: Type | None = None
-    region: str | None = None
-    datacenter: str | None = None
-    agent_ready: bool | None = None
-    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
-    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
-    cpu: int
-    ramMb: int
-    diskGb: int
-    vsockCid: int | None = None
-    internalIp: str | None = None
-    exposedPorts: list[int] | None = None
-    metadata: dict[str, Any] | None = None
-    errorMessage: str | None = None
-    createdAt: str
-    startedAt: str | None = None
-    stoppedAt: str | None = None
-    deletedAt: str | None = None
-
-
 class SandboxCreated(BaseModel):
     id: str
     name: str | None = None
@@ -187,6 +160,238 @@ class Health(BaseModel):
     ts: str
 
 
+class Mode(Enum):
+    """
+    Shared Volume access mode. Local Volumes are read/write.
+    """
+    rw = 'rw'
+    ro = 'ro'
+
+
+class VolumeAttachmentRequest(BaseModel):
+    """
+    A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    mount_path: str = Field(..., description='Absolute guest path. System directories and conflicting mount paths are refused.')
+    subpath: str | None = Field(None, description='Relative Shared Volume subtree. Empty means the volume root.')
+    mode: Mode | None = Field(None, description='Shared Volume access mode. Local Volumes are read/write.')
+
+
+class Mode1(Enum):
+    rw = 'rw'
+    ro = 'ro'
+
+
+class State1(Enum):
+    pending = 'pending'
+    attached = 'attached'
+    detaching = 'detaching'
+    detached = 'detached'
+    failed = 'failed'
+
+
+class VolumeAttachment(BaseModel):
+    id: str
+    volume_id: str
+    sandbox_id: str
+    host_id: str | None = None
+    mount_path: str
+    subpath: str
+    mode: Mode1
+    state: State1
+    error: str | None = None
+    attached_at: str | None = None
+    detached_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class Type1(Enum):
+    local = 'local'
+    shared = 'shared'
+
+
+class SandboxVolumeAttachment(BaseModel):
+    """
+    Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    type: Type1
+    mount_path: str
+    subpath: str
+    mode: Mode1
+
+
+class VolumePolicyError(BaseModel):
+    """
+    A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.
+    """
+    model_config = ConfigDict(
+        extra='allow',
+    )
+    error: str
+    code: str = Field(..., description='For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.')
+    snapshot_id: str | None = None
+
+
+class State2(Enum):
+    resuming = 'resuming'
+
+
+class SandboxCloneResult(BaseModel):
+    id: str
+    cloned_from: str
+    snapshot_id: str
+    state: State2
+    warning: str | None = None
+
+
+class SandboxForkResult(BaseModel):
+    id: str
+    forked_from: str
+    snapshot_id: str
+    state: State2
+    snapshot_size_bytes: conint(ge=0) | None = None
+    snapshot_took_ms: conint(ge=0) | None = None
+    warning: str | None = None
+
+
+class Volume(BaseModel):
+    id: str
+    name: str
+    type: Type1
+    size_gb: conint(ge=1, le=500)
+    state: str
+    host_id: str | None = None
+    mount_path: str | None = None
+    attachment_count: conint(ge=0) | None = None
+    attachments: list[VolumeAttachment] | None = None
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering.')
+    object_count: conint(ge=0) | None = None
+    usage_updated_at: str | None = None
+    created_at: str | None = None
+    deleted_at: str | None = None
+    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
+    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
+    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
+
+
+class VolumeCreateResponse(BaseModel):
+    """
+    Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type1
+    size_gb: int
+    state: str
+    mount_path: str | None = None
+    host_id: str | None = None
+    attachment_id: str | None = None
+    attached_to: str | None = None
+    device_path: str | None = None
+    auto_attach: dict[str, Any] | None = None
+
+
+class State4(Enum):
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class VolumeDeleteResponse(BaseModel):
+    """
+    Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.
+    """
+    id: str
+    state: State4
+
+
+class VolumeLocalAttachResponse(BaseModel):
+    """
+    Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    attachment_id: str | None = None
+    sandbox_id: str | None = None
+    mount_path: str | None = None
+    device_path: str | None = None
+    state: str | None = None
+
+
+class VolumeLocalDetachResponse(BaseModel):
+    """
+    Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    attachment_id: str | None = None
+    state: str
+
+
+class VolumeRenameResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type1
+
+
+class State5(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    failed = 'failed'
+    restoring = 'restoring'
+    restored = 'restored'
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class VolumeSnapshot(BaseModel):
+    """
+    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.
+    """
+    id: str
+    volume_id: str
+    type: Type1 | None = None
+    state: State5
+    manifest_key: str | None = None
+    object_count: conint(ge=0) | None = None
+    size_bytes: conint(ge=0) | None = None
+    error: str | None = None
+    created_at: str | None = None
+    completed_at: str | None = None
+
+
+class Type6(Enum):
+    file = 'file'
+    directory = 'directory'
+
+
+class SharedVolumeFileEntry(BaseModel):
+    path: str
+    name: str
+    type: Type6
+    size_bytes: conint(ge=0) | None = None
+    etag: str | None = None
+    last_modified: str | None = None
+
+
 class OnEcho(Enum):
     block = 'block'
     redact = 'redact'
@@ -232,7 +437,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State1(Enum):
+class State6(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -251,10 +456,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State1 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State6 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State2(Enum):
+class State7(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -287,7 +492,35 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State2 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State7 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
+
+
+class SandboxState(BaseModel):
+    id: str
+    name: str | None
+    orgId: str | None = None
+    templateId: str | None = None
+    hostId: str | None = None
+    state: State
+    type: Type | None = None
+    region: str | None = None
+    datacenter: str | None = None
+    agent_ready: bool | None = None
+    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
+    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
+    cpu: int
+    ramMb: int
+    diskGb: int
+    vsockCid: int | None = None
+    internalIp: str | None = None
+    exposedPorts: list[int] | None = None
+    volume_attachments: list[SandboxVolumeAttachment] | None = Field(None, description='Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.')
+    metadata: dict[str, Any] | None = None
+    errorMessage: str | None = None
+    createdAt: str
+    startedAt: str | None = None
+    stoppedAt: str | None = None
+    deletedAt: str | None = None

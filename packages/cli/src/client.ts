@@ -10,7 +10,7 @@ export class ApiError extends Error {
   }
 }
 
-export interface RequestOpts { query?: Record<string, unknown>; body?: unknown; raw?: boolean | 'buffer' }
+export interface RequestOpts { query?: Record<string, unknown>; body?: unknown; raw?: boolean | 'buffer' | 'response' }
 
 export interface Client {
   apiUrl: string;
@@ -22,11 +22,14 @@ export interface Client {
   del(path: string, query?: Record<string, unknown>): Promise<any>;
   // Binary-safe download (raw bytes) — used by `pt sandbox cp/fs read`.
   getBuffer(path: string, query?: Record<string, unknown>): Promise<Buffer>;
+  // Streaming download — the caller owns consumption and must not call
+  // arrayBuffer/text for large files.
+  getResponse(path: string, query?: Record<string, unknown>): Promise<Response>;
 }
 
 const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 
-export function makeClient(opts: { apiUrl: string; token?: string; debug?: boolean }): Client {
+export function makeClient(opts: { apiUrl: string; token?: string; debug?: boolean; fetch?: typeof fetch }): Client {
   const base = opts.apiUrl.replace(/\/+$/, '');
   const debug = opts.debug ?? !!process.env.PLATINUM_DEBUG;
 
@@ -37,13 +40,18 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
 
     // Body: raw bytes go up as octet-stream (file uploads); everything else JSON.
-    let bodyInit: string | Uint8Array | undefined;
+    let bodyInit: any;
     let bodyLog = '';
     if (o.body !== undefined && o.body !== null) {
-      if (o.body instanceof Uint8Array) {
+      const isBlob = typeof Blob !== 'undefined' && o.body instanceof Blob;
+      const isRaw = o.body instanceof Uint8Array || o.body instanceof ArrayBuffer || isBlob;
+      if (isRaw) {
         headers['content-type'] = 'application/octet-stream';
         bodyInit = o.body;
-        bodyLog = `<${o.body.byteLength} bytes>`;
+        const byteLength = o.body instanceof ArrayBuffer ? o.body.byteLength
+          : o.body instanceof Uint8Array ? o.body.byteLength
+          : (o.body as Blob).size;
+        bodyLog = `<${byteLength} bytes>`;
       } else {
         headers['content-type'] = 'application/json';
         bodyInit = typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
@@ -54,11 +62,21 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     const t0 = Date.now();
     let res: Response;
     try {
-      res = await fetch(url, { method, headers, body: bodyInit });
+      res = await (opts.fetch ?? fetch)(url, { method, headers, body: bodyInit });
     } catch (e: any) {
       throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
     }
     if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${res.statusText} (${Date.now() - t0}ms)\x1b[0m\n`);
+
+    if (o.raw === 'response') {
+      if (!res.ok) {
+        const text = await res.text();
+        let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
+        try { const j = JSON.parse(text); msg = j.error || j.message || msg; code = j.code; } catch {}
+        throw new ApiError(res.status, String(msg), code, undefined, url.pathname);
+      }
+      return res;
+    }
 
     if (o.raw === 'buffer') {
       const buf = Buffer.from(await res.arrayBuffer());
@@ -89,5 +107,6 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     patch: (p, b) => request('PATCH', p, { body: b }),
     del: (p, q) => request('DELETE', p, { query: q }),
     getBuffer: (p, q) => request('GET', p, { query: q, raw: 'buffer' }),
+    getResponse: (p, q) => request('GET', p, { query: q, raw: 'response' }),
   };
 }

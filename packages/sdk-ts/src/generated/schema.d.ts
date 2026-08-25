@@ -100,6 +100,54 @@ export interface paths {
         patch: operations["patchV1SecretsId"];
         trace?: never;
     };
+    "/v1/volumes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1VolumesId"];
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFiles"];
+        put: operations["putV1VolumesIdFiles"];
+        post?: never;
+        delete: operations["deleteV1VolumesIdFiles"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/snapshots/{snapshotId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesIdSnapshotsSnapshotId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -324,6 +372,118 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Volumes"];
+        put?: never;
+        post: operations["postV1Volumes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/by-name": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesByname"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdAttachments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesDownload"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/stat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesStat"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdSnapshots"];
+        put?: never;
+        post: operations["postV1VolumesIdSnapshots"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdClone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/exec": {
         parameters: {
             query?: never;
@@ -366,6 +526,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFilesMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdFork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -500,6 +676,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/attach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdAttach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdDetach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/copy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesCopy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesMove"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/presign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesPresign"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/resize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdResize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/snapshots/{snapshotId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdSnapshotsSnapshotIdRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -584,6 +888,8 @@ export interface components {
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
+            /** @description Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy. */
+            volume_attachments?: components["schemas"]["SandboxVolumeAttachment"][];
             metadata?: {
                 [key: string]: unknown;
             };
@@ -642,6 +948,165 @@ export interface components {
         Health: {
             status: string;
             ts: string;
+        };
+        /** @description A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts. */
+        VolumeAttachmentRequest: {
+            volume_id: string;
+            /** @description Absolute guest path. System directories and conflicting mount paths are refused. */
+            mount_path: string;
+            /** @description Relative Shared Volume subtree. Empty means the volume root. */
+            subpath?: string;
+            /**
+             * @description Shared Volume access mode. Local Volumes are read/write.
+             * @enum {string}
+             */
+            mode?: "rw" | "ro";
+        };
+        VolumeAttachment: {
+            id: string;
+            volume_id: string;
+            sandbox_id: string;
+            host_id?: string | null;
+            mount_path: string;
+            subpath: string;
+            /** @enum {string} */
+            mode: "rw" | "ro";
+            /** @enum {string} */
+            state: "pending" | "attached" | "detaching" | "detached" | "failed";
+            error?: string | null;
+            attached_at?: string | null;
+            detached_at?: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        /** @description Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot. */
+        SandboxVolumeAttachment: {
+            volume_id: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            mount_path: string;
+            subpath: string;
+            /** @enum {string} */
+            mode: "rw" | "ro";
+        };
+        /** @description A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded. */
+        VolumePolicyError: {
+            error: string;
+            /** @description For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported. */
+            code: string;
+            snapshot_id?: string;
+        } & {
+            [key: string]: unknown;
+        };
+        SandboxCloneResult: {
+            id: string;
+            cloned_from: string;
+            snapshot_id: string;
+            /** @enum {string} */
+            state: "resuming";
+            warning?: string;
+        };
+        SandboxForkResult: {
+            id: string;
+            forked_from: string;
+            snapshot_id: string;
+            /** @enum {string} */
+            state: "resuming";
+            snapshot_size_bytes?: number;
+            snapshot_took_ms?: number;
+            warning?: string;
+        };
+        Volume: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            size_gb: number;
+            state: string;
+            host_id?: string | null;
+            mount_path?: string | null;
+            attachment_count?: number;
+            attachments?: components["schemas"]["VolumeAttachment"][];
+            /** @description Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering. */
+            usage_bytes?: number;
+            object_count?: number;
+            usage_updated_at?: string | null;
+            created_at?: string;
+            deleted_at?: string | null;
+            /** @description Shared Volume object-reaping start time. */
+            deletion_started_at?: string | null;
+            /** @description Set only after the complete isolated S3 namespace has been reaped. */
+            deletion_completed_at?: string | null;
+            /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
+            deletion_error?: string | null;
+        };
+        /** @description Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume. */
+        VolumeCreateResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            size_gb: number;
+            state: string;
+            mount_path?: string | null;
+            host_id?: string | null;
+            attachment_id?: string;
+            attached_to?: string;
+            device_path?: string;
+            auto_attach?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed. */
+        VolumeDeleteResponse: {
+            id: string;
+            /** @enum {string} */
+            state: "deleting" | "deleted";
+        };
+        /** @description Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record. */
+        VolumeLocalAttachResponse: {
+            id: string;
+            attachment_id?: string;
+            sandbox_id?: string;
+            mount_path?: string;
+            device_path?: string;
+            state?: string;
+        };
+        /** @description Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id. */
+        VolumeLocalDetachResponse: {
+            id: string;
+            attachment_id?: string;
+            state: string;
+        };
+        VolumeRenameResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+        };
+        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment. */
+        VolumeSnapshot: {
+            id: string;
+            volume_id: string;
+            /** @enum {string} */
+            type?: "local" | "shared";
+            /** @enum {string} */
+            state: "creating" | "ready" | "failed" | "restoring" | "restored" | "deleting" | "deleted";
+            manifest_key?: string | null;
+            object_count?: number;
+            size_bytes?: number;
+            error?: string | null;
+            created_at?: string;
+            completed_at?: string | null;
+        };
+        SharedVolumeFileEntry: {
+            path: string;
+            name: string;
+            /** @enum {string} */
+            type: "file" | "directory";
+            size_bytes?: number;
+            etag?: string | null;
+            last_modified?: string | null;
         };
         Secret: {
             id: string;
@@ -1168,6 +1633,263 @@ export interface operations {
             };
         };
     };
+    getV1VolumesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeDeleteResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeDeleteResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1VolumesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRenameResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFiles: {
+        parameters: {
+            query?: {
+                path?: string;
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        entries: components["schemas"]["SharedVolumeFileEntry"][];
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1VolumesIdFiles: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        size_bytes: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesIdFiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    /** @default false */
+                    recursive?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        deleted: number;
+                        recursive: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesIdSnapshotsSnapshotId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                snapshotId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getHealth: {
         parameters: {
             query?: never;
@@ -1319,6 +2041,8 @@ export interface operations {
                         [key: string]: string;
                     };
                     volume_ids?: string[];
+                    /** @description Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct. */
+                    volumes?: components["schemas"]["VolumeAttachmentRequest"][];
                     ssh_keys?: string[];
                     /** @enum {string} */
                     language?: "python" | "bash" | "node" | "sh";
@@ -1820,6 +2544,347 @@ export interface operations {
             };
         };
     };
+    getV1Volumes: {
+        parameters: {
+            query?: {
+                include_deleted?: string;
+                include_deleting?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Volumes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * @default local
+                     * @enum {string}
+                     */
+                    type?: "local" | "shared";
+                    /**
+                     * @description Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.
+                     * @default 1
+                     */
+                    size_gb?: number;
+                    /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
+                    mount_path?: string;
+                    /** @description Local Volume only: pick this sandbox host and attach when it is running. */
+                    sandbox_id?: string;
+                    /** @description Local Volume only: pin the backing disk to this host. */
+                    host_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                };
+            };
+            /** @description OK */
+            207: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesByname: {
+        parameters: {
+            query: {
+                name: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdAttachments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFilesDownload: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFilesStat: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        /** @enum {string} */
+                        type: "file" | "directory";
+                        size_bytes: number;
+                        etag?: string | null;
+                        content_type?: string | null;
+                        last_modified: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdSnapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdSnapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdClone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    snapshot_id?: string;
+                    /**
+                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @enum {string}
+                     */
+                    volume_policy?: "omit" | "reattach" | "clone";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxCloneResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+        };
+    };
     postV1SandboxesIdExec: {
         parameters: {
             query?: never;
@@ -1919,6 +2984,63 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdFork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @enum {string}
+                     */
+                    volume_policy?: "omit" | "reattach" | "clone";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxForkResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
             };
         };
     };
@@ -2277,6 +3399,350 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TemplateMaterialization"];
                 };
+            };
+        };
+    };
+    postV1VolumesIdAttach: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sandbox_id: string;
+                    /** @default /mnt/data */
+                    mount_path?: string;
+                    /** @default  */
+                    subpath?: string;
+                    /**
+                     * @default rw
+                     * @enum {string}
+                     */
+                    mode?: "rw" | "ro";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalAttachResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalAttachResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdDetach: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sandbox_id?: string;
+                    mount_path?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalDetachResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalDetachResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesCopy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source_path: string;
+                    destination_path: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesMkdir: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        /** @enum {string} */
+                        type: "directory";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesMove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source_path: string;
+                    destination_path: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesPresign: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    /**
+                     * @default download
+                     * @enum {string}
+                     */
+                    operation: "download";
+                    /** @default 900 */
+                    expires_in?: number;
+                    content_type?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        /** @enum {string} */
+                        operation: "download";
+                        /** Format: uri */
+                        url: string;
+                        expires_in: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdResize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    size_gb: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        size_gb: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdSnapshotsSnapshotIdRestore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                snapshotId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

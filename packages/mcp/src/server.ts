@@ -52,7 +52,7 @@ export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
 export const SANDBOX_BOUND_TOOLS: string[] = [
   'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'fs_stat',
   'fs_mkdir', 'fs_delete', 'sandbox_expose', 'sandbox_unexpose', 'sandbox_revoke_exposure',
-  'sandbox_set_egress', 'sandbox_secrets_list', 'secret_bind',
+  'sandbox_set_egress', 'sandbox_secrets_list', 'secret_bind', 'volume_attach', 'volume_detach',
 ];
 
 export interface BuildServerOpts {
@@ -271,9 +271,15 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
    *  the session — both belong to the operator, not the agent. secret_delete is
    *  in the same class: it revokes EVERY binding org-wide, so it reaches boxes
    *  the confined session is not allowed to touch. */
-  const CONFINEMENT_EXCLUDED = new Set(['sandbox_create', 'sandbox_delete', 'secret_delete']);
+  const CONFINEMENT_EXCLUDED = new Set(['sandbox_create', 'sandbox_delete', 'secret_delete', 'volume_attach', 'volume_detach']);
   const canRegister = (p: Permission, tool: string) =>
     enabled(p) && !(confined && CONFINEMENT_EXCLUDED.has(tool));
+  // A confined MCP session is a single-sandbox capability. Volume operations
+  // can otherwise create storage, issue a presigned URL, or mount into another
+  // sandbox without going through resolveSandbox, so do not register ANY of
+  // them under that hard scope.
+  const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
+  const volumeIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid volume id');
 
   // ── target resolution ────────────────────────────────────────────────────
   // ONE centralized resolver every sandbox-bound tool calls as its FIRST await.
@@ -968,6 +974,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      volume_ids: z.array(volumeIdSchema).max(16).optional().describe('Legacy Local Volume ids to attach at their default paths. Use volumes for mixed Local/Shared attachments.'),
+      volumes: z.array(z.object({
+        volume_id: volumeIdSchema,
+        mount_path: z.string().min(1).max(255),
+        subpath: z.string().max(1024).optional(),
+        mode: z.enum(['rw', 'ro']).default('rw'),
+      })).max(16).optional().describe('Explicit Local/Shared attachments. May mix types; each mount path is independent.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -1006,6 +1019,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         template: a.template, name: a.name, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
+        volume_ids: a.volume_ids,
+        volumes: a.volumes,
         ...LIFECYCLE[a.type],
         secrets: a.secrets,
       }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
@@ -1053,6 +1068,317 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       }
       return errResult(e);
     }
+  });
+
+  // ═══ Named volumes ═══════════════════════════════════════════════════════
+  // These tools intentionally operate on the VOLUME resource, not a sandbox:
+  // Shared Volume files remain available while no sandbox is running. Byte
+  // transfer is deliberately omitted from MCP (use a short-lived presign for
+  // large data) so an agent cannot flood its own context with a dataset.
+  if (canVolumeRegister('read')) server.registerTool('volume_list', {
+    title: 'List volumes',
+    description: 'List named Local and Shared Volumes available to this organization. Shared Volumes are portable multi-attach storage; Local Volumes are host-pinned disks.',
+    inputSchema: { include_deleted: z.boolean().default(false) },
+    outputSchema: { volumes: z.array(z.object({
+      id: z.string(), name: z.string(), type: z.string(), state: z.string(), size_gb: z.number().optional(), attachment_count: z.number().optional(),
+      deletion_started_at: z.string().nullable().optional(), deletion_completed_at: z.string().nullable().optional(), deletion_error: z.string().nullable().optional(),
+    })) },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ include_deleted }) => {
+    try {
+      const volumes = await client.volumes.list({ includeDeleted: include_deleted });
+      return {
+        content: [text(volumes.length ? volumes.map((v) => `${v.id}  ${v.name}  ${v.type}  ${v.state}`).join('\n') : 'No volumes.')],
+        structuredContent: { volumes },
+      };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_get', {
+    title: 'Get volume', description: 'Inspect one named Local or Shared Volume.',
+    inputSchema: { volume_id: volumeIdSchema }, outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough() },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id }) => {
+    try { const volume = await client.volumes.get(volume_id); return { content: [text(JSON.stringify(volume, null, 2))], structuredContent: { volume } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_attachments', {
+    title: 'List volume attachments', description: 'List a volume\'s attachment state. Shared Volumes may have multiple live attachments.',
+    inputSchema: { volume_id: volumeIdSchema }, outputSchema: { attachments: z.array(z.object({ id: z.string(), sandbox_id: z.string(), mount_path: z.string(), subpath: z.string(), mode: z.string(), state: z.string() }).passthrough()) },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id }) => {
+    try { const attachments = await client.volumes.attachments(volume_id); return { content: [text(attachments.length ? attachments.map((a) => `${a.id}  ${a.sandbox_id}:${a.mount_path}  ${a.mode}  ${a.state}`).join('\n') : 'No attachments.')], structuredContent: { attachments } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_snapshots_list', {
+    title: 'List volume snapshots', description: 'List explicit snapshots for a volume. Shared snapshots are immutable S3 generations; Local snapshots are offline verified reflinks.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { snapshots: z.array(z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough()) },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id }) => {
+    try { const snapshots = await client.volumes.snapshots.list(volume_id); return { content: [text(snapshots.length ? snapshots.map((s) => `${s.id}  ${s.state}`).join('\n') : 'No volume snapshots.')], structuredContent: { snapshots } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_create', {
+    title: 'Create volume snapshot', description: 'Create an explicit volume snapshot. Shared Volume writers and Local Volume attachments must be detached.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { snapshot: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id }) => {
+    try { const snapshot = await client.volumes.snapshots.create(volume_id); return { content: [text(`created volume snapshot ${snapshot.id} (${snapshot.state})`)], structuredContent: { snapshot } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_snapshot_restore', {
+    title: 'Restore volume snapshot', description: 'Restore an offline Local snapshot or replace detached Shared Volume data from an immutable generation. Shared multi-object restore is not atomic.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
+    outputSchema: { result: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, snapshot_id }) => {
+    try { const result = await client.volumes.snapshots.restore(volume_id, snapshot_id); return { content: [text(`restored ${volume_id} from ${snapshot_id}`)], structuredContent: { result } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_delete', {
+    title: 'Delete volume snapshot', description: 'Irreversibly delete one explicit volume snapshot generation.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
+    outputSchema: { result: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, snapshot_id }) => {
+    try { const result = await client.volumes.snapshots.delete(volume_id, snapshot_id); return { content: [text(`deleted volume snapshot ${snapshot_id}`)], structuredContent: { result } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_create', {
+    title: 'Create volume', description: 'Create a named Local Volume (fast, host-pinned, one writable sandbox) or Shared Volume (portable, multi-attach, not for databases).',
+    inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), size_gb: z.number().int().min(1).max(8192).default(1) },
+    outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ name, type, size_gb }) => {
+    try { const volume = await client.volumes.create({ name, type, size_gb }); return { content: [text(`created ${type} volume ${volume.name} (${volume.id})`)], structuredContent: { volume } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_rename', {
+    title: 'Rename volume',
+    description: 'Rename a Local or Shared Volume without moving its backing disk or object-storage prefix.',
+    inputSchema: { volume_id: volumeIdSchema, name: z.string().trim().min(1).max(128) },
+    outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string() }).passthrough() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, name }) => {
+    try {
+      const volume = await client.volumes.rename(volume_id, name);
+      return { content: [text(`renamed volume ${volume_id} to ${volume.name}`)], structuredContent: { volume } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_resize', {
+    title: 'Resize Shared Volume',
+    description: 'Change a Shared Volume logical size cap. Shrinking below current physical usage is rejected.',
+    inputSchema: { volume_id: volumeIdSchema, size_gib: z.number().int().min(1).max(8192) },
+    outputSchema: { result: z.object({ id: z.string(), size_gb: z.number().int() }) },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, size_gib }) => {
+    try {
+      const result = await client.volumes.resize(volume_id, size_gib);
+      return { content: [text(`resized volume ${volume_id} to ${result.size_gb} GiB`)], structuredContent: { result } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_delete', {
+    title: 'Delete volume',
+    description: 'Delete a Local or Shared Volume. Shared data is tombstoned first and reaped asynchronously; active attachments are rejected.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { volume: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id }) => {
+    try {
+      const volume = await client.volumes.delete(volume_id);
+      return { content: [text(`deletion queued for volume ${volume_id} (${volume.state})`)], structuredContent: { volume } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canRegister('manage', 'volume_attach')) server.registerTool('volume_attach', {
+    title: 'Attach volume', description: 'Hot-attach a named volume to a running sandbox. Shared Volume subpath and ro/rw mode are enforced at the mount boundary.',
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128), mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw') },
+    outputSchema: { attachment: z.union([
+      z.object({ id: z.string(), state: z.string(), sandbox_id: z.string(), mount_path: z.string() }).passthrough(),
+      z.object({ id: z.string(), attachment_id: z.string(), sandbox_id: z.string(), mount_path: z.string(), state: z.string().optional() }).passthrough(),
+    ]) },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, sandbox_id, mount_path, subpath, mode }) => {
+    try {
+      const notes: string[] = [];
+      const { id } = await resolveSandbox(sandbox_id, 'net', notes);
+      const attachment = await client.volumes.attach(volume_id, id, { mountPath: mount_path, subpath, mode });
+      const local = 'attachment_id' in attachment;
+      const attachmentId = local ? attachment.attachment_id : attachment.id;
+      const attachmentMode = local ? 'rw' : attachment.mode;
+      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} attachment ${attachmentId}: ${id}:${mount_path} (${attachmentMode}, ${attachment.state ?? 'attached'})`)], structuredContent: { attachment } };
+    }
+    catch (e) { return errResult(e, { sandboxId: sandbox_id }); }
+  });
+
+  if (canRegister('manage', 'volume_detach')) server.registerTool('volume_detach', {
+    title: 'Detach volume', description: 'Detach a volume. For Shared Volumes select the exact sandbox and mount path.',
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128).optional(), mount_path: z.string().min(1).max(255).optional() },
+    outputSchema: { attachment: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, sandbox_id, mount_path }) => {
+    try {
+      const notes: string[] = [];
+      const selectedSandbox = sandbox_id === undefined
+        ? (confined ? (await resolveSandbox(undefined, 'net', notes)).id : undefined)
+        : (await resolveSandbox(sandbox_id, 'net', notes)).id;
+      const attachment = await client.volumes.detach(volume_id, { sandboxId: selectedSandbox, mountPath: mount_path });
+      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} detached ${attachment.id} (${attachment.state})`)], structuredContent: { attachment } };
+    }
+    catch (e) { return errResult(e, { sandboxId: sandbox_id }); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_files_list', {
+    title: 'List Shared Volume files', description: 'List a Shared Volume directory, paginated. File paths are confined to the volume.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().max(1024).default(''), cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(1000).default(100) },
+    outputSchema: { path: z.string(), entries: z.array(z.object({ path: z.string() }).passthrough()), next_cursor: z.string().nullable() },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id, path, cursor, limit }) => {
+    try { const page = await client.volumes.files.list(volume_id, { path, cursor, limit }); return { content: [text(page.entries.length ? page.entries.map((e) => e.path).join('\n') : 'Empty directory.')], structuredContent: page }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_file_stat', {
+    title: 'Stat Shared Volume file', description: 'Get size, ETag, content type, and last-modified time for one Shared Volume file.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024) },
+    outputSchema: { file: z.object({ path: z.string(), size_bytes: z.number() }).passthrough() },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id, path }) => {
+    try { const file = await client.volumes.files.stat(volume_id, path); return { content: [text(JSON.stringify(file, null, 2))], structuredContent: { file } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_file_mkdir', {
+    title: 'Create Shared Volume directory', description: 'Create an empty-directory marker in a Shared Volume.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024) },
+    outputSchema: { path: z.string(), type: z.string() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, path }) => {
+    try { const result = await client.volumes.files.mkdir(volume_id, path); return { content: [text(`created directory ${result.path}`)], structuredContent: result }; }
+    catch (e) { return errResult(e); }
+  });
+
+  const VOLUME_FILE_MAX = 5 * 1024 * 1024;
+  const VOLUME_FILE_B64_MAX_CHARS = Math.ceil(VOLUME_FILE_MAX / 3) * 4;
+  async function readVolumeResponse(response: Response, maxBytes: number): Promise<Uint8Array> {
+    const advertised = response.headers.get('content-length');
+    if (advertised && /^\d+$/.test(advertised) && Number(advertised) > maxBytes) {
+      await response.body?.cancel();
+      throw new Error(`download is ${advertised} bytes; MCP downloads are capped at ${maxBytes} bytes`);
+    }
+    if (!response.body) return new Uint8Array();
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        total += next.value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`download exceeds the MCP ${maxBytes}-byte limit; use volume_file_presign for large files`);
+        }
+        chunks.push(next.value);
+      }
+    } finally { reader.releaseLock(); }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
+  }
+
+  if (canVolumeRegister('write')) server.registerTool('volume_file_upload', {
+    title: 'Upload Shared Volume file',
+    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use the SDK/CLI streaming upload up to the control-plane limit or a mounted volume for larger files. Upload presigns are disabled during private beta.',
+    inputSchema: {
+      volume_id: volumeIdSchema,
+      path: z.string().min(1).max(1024),
+      content: z.string().max(7_100_000),
+      encoding: z.enum(['utf8', 'base64']).default('utf8'),
+      content_type: z.string().max(255).optional(),
+    },
+    outputSchema: { path: z.string(), size_bytes: z.number().int() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, path, content, encoding, content_type }) => {
+    try {
+      let body: string | Uint8Array = content;
+      if (encoding === 'base64') {
+        if (content.length > VOLUME_FILE_B64_MAX_CHARS || !/^[A-Za-z0-9+/]*={0,2}$/.test(content) || content.length % 4 !== 0) {
+          return errText('content is not valid base64 within the 5 MB MCP upload limit');
+        }
+        body = new Uint8Array(Buffer.from(content, 'base64'));
+      }
+      if (body instanceof Uint8Array && body.byteLength > VOLUME_FILE_MAX) return errText('decoded content exceeds the 5 MB MCP upload limit');
+      if (typeof body === 'string' && new TextEncoder().encode(body).byteLength > VOLUME_FILE_MAX) return errText('UTF-8 content exceeds the 5 MB MCP upload limit');
+      const result = await client.volumes.files.upload(volume_id, path, body, { contentType: content_type });
+      return { content: [text(`uploaded ${result.path} (${result.size_bytes} bytes) `)], structuredContent: result };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_file_download', {
+    title: 'Download Shared Volume file',
+    description: 'Download a small Shared Volume file directly into the MCP result. Responses are capped at 5 MB; use volume_file_presign for large files.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), encoding: z.enum(['utf8', 'base64']).default('utf8') },
+    outputSchema: { path: z.string(), content: z.string(), encoding: z.string(), size_bytes: z.number().int() },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ volume_id, path, encoding }) => {
+    try {
+      const response = await client.volumes.files.download(volume_id, path);
+      const bytes = await readVolumeResponse(response, VOLUME_FILE_MAX);
+      const content = encoding === 'base64'
+        ? Buffer.from(bytes).toString('base64')
+        : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      return { content: [text(`downloaded ${path} (${bytes.byteLength} bytes)`), text(content)], structuredContent: { path, content, encoding, size_bytes: bytes.byteLength } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_file_delete', {
+    title: 'Delete Shared Volume file', description: 'Irreversibly delete a Shared Volume file or recursive directory. Recursive API deletion is atomic-at-admission and capped at 10,000 objects; larger trees must be removed in smaller subtrees or through a mounted volume.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), recursive: z.boolean().default(false) },
+    outputSchema: { path: z.string(), deleted: z.number(), recursive: z.boolean() }, annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, path, recursive }) => {
+    try { const result = await client.volumes.files.delete(volume_id, path, { recursive }); return { content: [text(`deleted ${result.deleted} object(s) at ${result.path}`)], structuredContent: result }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_file_copy', {
+    title: 'Copy Shared Volume file', description: 'Copy a file within a Shared Volume. Destination creation is atomic, but the source is not locked.',
+    inputSchema: { volume_id: volumeIdSchema, source_path: z.string().min(1).max(1024), destination_path: z.string().min(1).max(1024) },
+    outputSchema: { result: z.object({}).passthrough() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, source_path, destination_path }) => {
+    try { const result = await client.volumes.files.copy(volume_id, source_path, destination_path); return { content: [text(`copied ${source_path} → ${destination_path}`)], structuredContent: { result } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_file_move', {
+    title: 'Move Shared Volume file', description: 'Move a file within a Shared Volume (copy + delete; explicitly non-atomic).',
+    inputSchema: { volume_id: volumeIdSchema, source_path: z.string().min(1).max(1024), destination_path: z.string().min(1).max(1024) },
+    outputSchema: { result: z.object({}).passthrough() }, annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, source_path, destination_path }) => {
+    try { const result = await client.volumes.files.move(volume_id, source_path, destination_path); return { content: [text(`moved ${source_path} → ${destination_path} (non-atomic)`)], structuredContent: { result } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_file_presign', {
+    title: 'Presign Shared Volume download', description: 'Mint a short-lived, path-bound download URL. Upload presigns are disabled because they bypass write leases and quota admission. Do not log or publish the returned URL.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), operation: z.literal('download').default('download'), expires_in: z.number().int().min(60).max(3600).default(900), content_type: z.string().max(255).optional() },
+    outputSchema: { path: z.string(), operation: z.string(), url: z.string(), expires_in: z.number() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, path, operation, expires_in, content_type }) => {
+    try {
+      const result = await client.volumes.files.presign(volume_id, { path, operation, expiresIn: expires_in, contentType: content_type });
+      return { content: [text(`${operation} URL for ${path}; expires in ${result.expires_in}s\n${result.url}`)], structuredContent: result };
+    } catch (e) { return errResult(e); }
   });
 
   if (enabled('read')) server.registerTool('sandbox_list', {

@@ -189,5 +189,6 @@ dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
   // The claim must re-check the state it selected on, or two CPs restore the
   // same sandbox onto two hosts.
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
-  expect(fn.slice(0, fn.indexOf('\n}\n'))).toContain("AND state = 'failed-start'");
+  const claim = fn.slice(fn.indexOf('const locked ='), fn.indexOf('const supersededAttachmentIds'));
+  expect(claim).toContain("current.state !== 'failed-start'");
 });

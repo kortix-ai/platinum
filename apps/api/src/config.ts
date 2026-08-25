@@ -134,6 +134,10 @@ const TIER_NUMERIC_FIELDS = new Set([
   // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
+  'sharedVolumeMaxCount', 'sharedVolumeMaxSizeGiB', 'sharedVolumeMaxTotalGiB',
+  'sharedVolumeMaxSnapshotsPerVolume', 'sharedVolumeMaxMountedPerSandbox',
+  'sharedVolumeMaxRwAttachments', 'sharedVolumeCreatePerMinute',
+  'sharedVolumeCreatePerHour', 'sharedVolumeSnapshotPerTenMinutes', 'sharedVolumeSnapshotPerDay',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -142,6 +146,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // flags.volumes_enabled descriptions). A validator that only understood numbers
 // would reject the documented dark-launch value {"apps": false}.
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
+const TIER_BOOLEAN_FIELDS = new Set(['sharedVolumeAllowRwMount']);
 
 /**
  * Why unknown fields are ACCEPTED here.
@@ -158,18 +163,95 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
  * pretend to own the field set.
  */
 function checkLimitField(at: string, field: string, raw: unknown): string | null {
+  if (TIER_BOOLEAN_FIELDS.has(field)) {
+    if (typeof raw === 'boolean') return null;
+    return `${at}.${field} must be a boolean, got ${j(raw)}`;
+  }
   if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
     if (typeof raw === 'boolean') return null;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
     return `${at}.${field} must be a boolean or a non-negative finite number, got ${j(raw)}`;
   }
   if (TIER_NUMERIC_FIELDS.has(field)) {
-    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
-      return `${at}.${field} must be a non-negative finite number, got ${j(raw)}`;
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+      return `${at}.${field} must be a non-negative safe integer, got ${j(raw)}`;
+    }
+    const maximums: Record<string, number> = {
+      sharedVolumeMaxCount: 1_000,
+      sharedVolumeMaxSizeGiB: 8_192,
+      sharedVolumeMaxTotalGiB: 65_536,
+      sharedVolumeMaxSnapshotsPerVolume: 100,
+      sharedVolumeMaxMountedPerSandbox: 32,
+      sharedVolumeMaxRwAttachments: 1,
+      sharedVolumeCreatePerMinute: 1_000,
+      sharedVolumeCreatePerHour: 10_000,
+      sharedVolumeSnapshotPerTenMinutes: 1_000,
+      sharedVolumeSnapshotPerDay: 10_000,
+    };
+    if (maximums[field] !== undefined && raw > maximums[field]!) {
+      return `${at}.${field} exceeds the hard safety maximum ${maximums[field]}`;
     }
   }
   return null;
 }
+
+function sharedVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
+  const perVolume = bundle.sharedVolumeMaxSizeGiB;
+  const total = bundle.sharedVolumeMaxTotalGiB;
+  if (typeof perVolume === 'number' && typeof total === 'number' && perVolume > total) {
+    return `${at}.sharedVolumeMaxSizeGiB cannot exceed sharedVolumeMaxTotalGiB`;
+  }
+  const mounted = bundle.sharedVolumeMaxMountedPerSandbox;
+  const rw = bundle.sharedVolumeMaxRwAttachments;
+  if (typeof mounted === 'number' && typeof rw === 'number' && rw > mounted) {
+    return `${at}.sharedVolumeMaxRwAttachments cannot exceed sharedVolumeMaxMountedPerSandbox`;
+  }
+  const perMinute = bundle.sharedVolumeCreatePerMinute;
+  const perHour = bundle.sharedVolumeCreatePerHour;
+  if (typeof perMinute === 'number' && typeof perHour === 'number' && perMinute > perHour) {
+    return `${at}.sharedVolumeCreatePerMinute cannot exceed sharedVolumeCreatePerHour`;
+  }
+  return null;
+}
+
+export const SHARED_VOLUME_TIER_DEFAULTS = {
+  free: {
+    sharedVolumeMaxCount: 0, sharedVolumeMaxTotalGiB: 0, sharedVolumeMaxSizeGiB: 0,
+    sharedVolumeMaxSnapshotsPerVolume: 0, sharedVolumeMaxMountedPerSandbox: 4,
+    sharedVolumeMaxRwAttachments: 0, sharedVolumeAllowRwMount: false,
+    sharedVolumeCreatePerMinute: 0, sharedVolumeCreatePerHour: 0, sharedVolumeSnapshotPerTenMinutes: 0, sharedVolumeSnapshotPerDay: 0,
+  },
+  t1: {
+    sharedVolumeMaxCount: 1, sharedVolumeMaxTotalGiB: 5, sharedVolumeMaxSizeGiB: 5,
+    sharedVolumeMaxSnapshotsPerVolume: 0, sharedVolumeMaxMountedPerSandbox: 4,
+    sharedVolumeMaxRwAttachments: 0, sharedVolumeAllowRwMount: false,
+    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 0, sharedVolumeSnapshotPerDay: 0,
+  },
+  t2: {
+    sharedVolumeMaxCount: 3, sharedVolumeMaxTotalGiB: 50, sharedVolumeMaxSizeGiB: 25,
+    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
+  },
+  t3: {
+    sharedVolumeMaxCount: 10, sharedVolumeMaxTotalGiB: 250, sharedVolumeMaxSizeGiB: 100,
+    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
+  },
+  t4: {
+    sharedVolumeMaxCount: 20, sharedVolumeMaxTotalGiB: 1024, sharedVolumeMaxSizeGiB: 250,
+    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
+  },
+  enterprise: {
+    sharedVolumeMaxCount: 50, sharedVolumeMaxTotalGiB: 5120, sharedVolumeMaxSizeGiB: 500,
+    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
+  },
+} as const;
 
 /**
  * limits.tiers — { "<tierName>": { inflight, maxCpu, ... } }.
@@ -194,6 +276,8 @@ export function validateTiers(v: unknown): string | null {
       const bad = checkLimitField(at, field, raw);
       if (bad) return bad;
     }
+    const contradictory = sharedVolumeBundleError(at, bundle as Record<string, unknown>);
+    if (contradictory) return contradictory;
   }
   return null;
 }
@@ -227,6 +311,8 @@ export function validateOrgOverrides(v: unknown): string | null {
       const bad = checkLimitField(at, field, raw);
       if (bad) return bad;
     }
+    const contradictory = sharedVolumeBundleError(at, entry as Record<string, unknown>);
+    if (contradictory) return contradictory;
   }
   return null;
 }
@@ -465,6 +551,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
+  // Shared Volumes are deliberately a second, private-beta gate beneath the
+  // volume master switch. A local volume remains available to every org that
+  // has `volumes_enabled`; object-backed multi-attach storage is never exposed
+  // merely because the legacy product is on.
+  'flags.shared_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PRIVATE BETA Shared Volumes. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].sharedVolumes=true grant.' },
+  'flags.shared_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume creation switch. Reads and deletes remain available while disabled.' },
+  'flags.shared_volume_rw_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Master read-write mount switch. Keep OFF until quota-aware mounted writes are proven end to end.', validate: (value) => value === true ? 'read-write Shared Volume mounts cannot be enabled until the quota-aware mounted-write gateway is implemented and proven end to end' : null },
+  'flags.shared_volume_snapshots_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume snapshot creation switch. Snapshot reads/deletes remain available while disabled.' },
+  'flags.shared_volume_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency Shared Volume write/snapshot lock. Reads, detach, and deletes remain available.' },
+  'limits.shared_volume_reconcile_drift_gib': { type: 'number', default: 1, min: 1, max: 1024, category: 'limits', description: 'Unexplained actual-vs-accounted Shared Volume growth that activates the emergency write lock.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -573,7 +669,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // an upgrade never reduces an org (upgrades-only). `pro`/`enterprise` are kept
   // for existing manual assignments and are NOT part of the auto-ladder — the
   // engine never touches an org sitting on a non-ladder tier.
-  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 }, t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 }, t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, validate: validateTiers, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). free<t1<t2<t3<t4 are the auto-upgrade rungs (see billing.tier_ladder); pro/enterprise are manual-only. Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
+  'limits.tiers':             { type: 'json',   default: {
+    free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320, ...SHARED_VOLUME_TIER_DEFAULTS.free },
+    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480, ...SHARED_VOLUME_TIER_DEFAULTS.t1 },
+    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2 },
+    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000, ...SHARED_VOLUME_TIER_DEFAULTS.t3 },
+    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000, ...SHARED_VOLUME_TIER_DEFAULTS.t4 },
+    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2 },
+    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0, ...SHARED_VOLUME_TIER_DEFAULTS.enterprise },
+  }, validate: validateTiers, category: 'limits', description: 'Named resource tiers, including hard Shared Volume count, size, aggregate, snapshot, mount, and rate limits. Zero Shared Volume counts/sizes disable creation; no Shared Volume limit uses zero to mean unlimited.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
@@ -744,6 +848,12 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
+  SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',
+  SHARED_VOLUME_CREATION_ENABLED: 'flags.shared_volume_creation_enabled',
+  SHARED_VOLUME_RW_MOUNTS_ENABLED: 'flags.shared_volume_rw_mounts_enabled',
+  SHARED_VOLUME_SNAPSHOTS_ENABLED: 'flags.shared_volume_snapshots_enabled',
+  SHARED_VOLUME_EMERGENCY_WRITE_LOCK: 'flags.shared_volume_emergency_write_lock',
+  SHARED_VOLUME_RECONCILE_DRIFT_GIB: 'limits.shared_volume_reconcile_drift_gib',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -924,7 +1034,10 @@ export const RETENTION_CEILING_DAYS = 30;
 // `tier`) marks an org as ADMIN-managed, so the auto-tier engine leaves it alone
 // and the manual entry wins in the resolvers. Orthogonal booleans (apps/volumes
 // dark-launch) are deliberately NOT here — they don't express tier intent.
-const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays'] as const;
+const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays',
+  'sharedVolumeMaxCount','sharedVolumeMaxSizeGiB','sharedVolumeMaxTotalGiB','sharedVolumeMaxSnapshotsPerVolume',
+  'sharedVolumeMaxMountedPerSandbox','sharedVolumeMaxRwAttachments','sharedVolumeCreatePerMinute',
+  'sharedVolumeCreatePerHour','sharedVolumeSnapshotPerTenMinutes','sharedVolumeSnapshotPerDay'] as const;
 
 // Does a manual override entry express a TIER or an explicit LIMIT (vs only an
 // orthogonal dark-launch flag)? If so the org is admin-managed. Never throws.
@@ -1124,6 +1237,95 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { volumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.volumes !== false;
   } catch { return true; }
+}
+
+/** Private-beta Shared Volumes gate. Unlike the legacy volume gate this is an
+ * explicit opt-in per organization. Admin is deliberately not a bypass: a
+ * request-scoped bypass could admit an attachment that the durable background
+ * dispatcher is forbidden to replay, stranding it in `pending`. */
+export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return false;
+  void isAdmin;
+  try {
+    const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.sharedVolumes === true;
+  } catch { return false; }
+}
+
+/** Organizations the background attachment dispatcher may serve. Admin
+ * bypasses are request-scoped and intentionally do not apply to autonomous
+ * replay: only explicit private-beta grants are eligible here. */
+export function sharedVolumeEnabledOrgIds(): string[] {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return [];
+  try {
+    const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return Object.entries(map)
+      .filter(([, override]) => override?.sharedVolumes === true)
+      .map(([orgId]) => orgId);
+  } catch { return []; }
+}
+
+export type SharedVolumeLimits = {
+  tier: string;
+  sharedVolumeMaxCount: number;
+  sharedVolumeMaxSizeGiB: number;
+  sharedVolumeMaxTotalGiB: number;
+  sharedVolumeMaxSnapshotsPerVolume: number;
+  sharedVolumeMaxMountedPerSandbox: number;
+  sharedVolumeMaxRwAttachments: number;
+  sharedVolumeAllowRwMount: boolean;
+  sharedVolumeCreatePerMinute: number;
+  sharedVolumeCreatePerHour: number;
+  sharedVolumeSnapshotPerTenMinutes: number;
+  sharedVolumeSnapshotPerDay: number;
+  allowCreate: boolean;
+  allowRwMount: boolean;
+  allowSnapshots: boolean;
+  emergencyWriteLock: boolean;
+};
+
+/** Single authoritative Shared Volume policy resolver. Resolution is explicit
+ * org override > effective tier > free defaults. Unlike legacy resource pools,
+ * zero is never unlimited here: zero count/bytes/snapshots disables that write
+ * class. Global switches can only tighten the resolved organization policy. */
+export function sharedVolumeLimits(orgId: string): SharedVolumeLimits {
+  const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
+  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
+  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
+  const fallback = SHARED_VOLUME_TIER_DEFAULTS[tier as keyof typeof SHARED_VOLUME_TIER_DEFAULTS]
+    ?? SHARED_VOLUME_TIER_DEFAULTS.free;
+  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier] : {};
+  const numeric = (field: keyof typeof SHARED_VOLUME_TIER_DEFAULTS.free): number => {
+    const direct = entry[field];
+    if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0) return direct;
+    const inherited = base[field];
+    if (typeof inherited === 'number' && Number.isSafeInteger(inherited) && inherited >= 0) return inherited;
+    return Number(fallback[field]);
+  };
+  const tierAllowsRw = typeof entry.sharedVolumeAllowRwMount === 'boolean'
+    ? entry.sharedVolumeAllowRwMount
+    : typeof base.sharedVolumeAllowRwMount === 'boolean'
+      ? base.sharedVolumeAllowRwMount
+      : fallback.sharedVolumeAllowRwMount;
+  const emergencyWriteLock = cfgBool(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK);
+  return {
+    tier,
+    sharedVolumeMaxCount: numeric('sharedVolumeMaxCount'),
+    sharedVolumeMaxSizeGiB: numeric('sharedVolumeMaxSizeGiB'),
+    sharedVolumeMaxTotalGiB: numeric('sharedVolumeMaxTotalGiB'),
+    sharedVolumeMaxSnapshotsPerVolume: numeric('sharedVolumeMaxSnapshotsPerVolume'),
+    sharedVolumeMaxMountedPerSandbox: numeric('sharedVolumeMaxMountedPerSandbox'),
+    sharedVolumeMaxRwAttachments: numeric('sharedVolumeMaxRwAttachments'),
+    sharedVolumeAllowRwMount: tierAllowsRw,
+    sharedVolumeCreatePerMinute: numeric('sharedVolumeCreatePerMinute'),
+    sharedVolumeCreatePerHour: numeric('sharedVolumeCreatePerHour'),
+    sharedVolumeSnapshotPerTenMinutes: numeric('sharedVolumeSnapshotPerTenMinutes'),
+    sharedVolumeSnapshotPerDay: numeric('sharedVolumeSnapshotPerDay'),
+    allowCreate: cfgBool(K.SHARED_VOLUME_CREATION_ENABLED) && !emergencyWriteLock,
+    allowRwMount: cfgBool(K.SHARED_VOLUME_RW_MOUNTS_ENABLED) && tierAllowsRw && !emergencyWriteLock,
+    allowSnapshots: cfgBool(K.SHARED_VOLUME_SNAPSHOTS_ENABLED) && !emergencyWriteLock,
+    emergencyWriteLock,
+  };
 }
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else

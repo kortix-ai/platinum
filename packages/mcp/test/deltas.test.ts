@@ -26,7 +26,9 @@ describe('permission-scoped registration', () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual(['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list',
-      'sandbox_secrets_list', 'secret_get', 'secret_list', 'template_list']);
+      'sandbox_secrets_list', 'secret_get', 'secret_list', 'template_list',
+      'volume_attachments', 'volume_file_download', 'volume_file_presign', 'volume_file_stat', 'volume_files_list',
+      'volume_get', 'volume_list', 'volume_snapshots_list']);
     await close();
   });
 
@@ -45,11 +47,11 @@ describe('permission-scoped registration', () => {
     await close();
   });
 
-  test('ALL_PERMISSIONS: all 23 tools register', async () => {
+  test('ALL_PERMISSIONS: all tools register', async () => {
     const mock = routeMock([]);
     const { client, close } = await connectServer(platinum(mock), { permissions: ALL_PERMISSIONS });
     const { tools } = await client.listTools();
-    expect(tools.length).toBe(23);
+    expect(tools.length).toBe(45);
     await close();
   });
 });

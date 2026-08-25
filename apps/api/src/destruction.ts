@@ -137,6 +137,26 @@ export const DESTROY_SITES = {
     file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'DELETE /v1/volumes/:id soft-deletes a volume row.',
   },
+  'shared-volume-delete-request': {
+    file: 'api/volumes.ts', sites: 2, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/volumes/:id atomically tombstones an unattached shared-volume row; the bounded object reaper removes its isolated S3 prefix later.',
+  },
+  'shared-volume-snapshot-generation-delete': {
+    file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/volumes/:id/snapshots/:snapshotId tombstones an immutable Shared Volume generation only after its run-fenced object deletion completes.',
+  },
+  'local-volume-snapshot-generation-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'The Local Volume snapshot command reconciler tombstones only the named offline snapshot generation after its exact host command succeeds.',
+  },
+  'shared-volume-parent-reap-snapshots': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'The Shared Volume reaper tombstones child snapshot rows only after the user-tombstoned parent volume namespace has been confirmed empty in object storage.',
+  },
+  'local-volume-lease-release': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: "The SQL reads an already-terminal sandbox state but writes only the Local Volume row, releasing its exclusive lease after the sandbox is deleted.",
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',

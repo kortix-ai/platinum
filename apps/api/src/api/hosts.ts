@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
@@ -35,6 +35,11 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import {
+  dispatchPendingSharedVolumeAttachments,
+  rearmAttachedSharedVolumeAttachments,
+  SHARED_ATTACHMENT_REPLAY_ERROR,
+} from '../sharedVolumeAttachmentDispatch';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -79,6 +84,11 @@ const RegisterBody = z.object({
   // on every register (0 included) so a rolled-back agent loses the capability
   // on restart. See hosts.cas_trash_v in db/schema.ts.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared Volume host runtime wire version and the SHA-256 identity of its
+  // endpoint/region/bucket/prefix. The fingerprint contains no credential.
+  // Both fields are replace-on-register: absent means old/rolled-back agent.
+  sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
+  sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -452,6 +462,10 @@ const HeartbeatBody = z.object({
   // S3 chunk sweep will not move a byte into the quarantine while any host
   // reports less than the current version.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  // Replace-on-every-beat Shared Volume compatibility signal. Absent means
+  // version 0 / unknown config, so rollback becomes ineligible within one beat.
+  sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
+  sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
 });
 
 const CompleteBody = z.object({
@@ -468,6 +482,135 @@ const CompleteBody = z.object({
     snapCaptureToken: z.string().min(1).max(80).optional(),
   }).optional(),
 });
+
+type ReplayVolumeAttachment = {
+  volumeId: string;
+  type: 'local' | 'shared';
+  mountPath: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+};
+
+function replayVolumeAttachmentManifest(value: unknown): ReplayVolumeAttachment[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: ReplayVolumeAttachment[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue;
+    const row = raw as Record<string, unknown>;
+    if ((row.type !== 'shared' && row.type !== 'local') || typeof row.volumeId !== 'string' || typeof row.mountPath !== 'string'
+      || typeof row.subpath !== 'string' || (row.mode !== 'rw' && row.mode !== 'ro')) continue;
+    // A completion payload is host-adjacent input.  Keep this deliberately
+    // conservative; the host agent repeats its stronger mount/subpath checks.
+    if (!/^[A-Za-z0-9_-]+$/.test(row.volumeId) || !/^\/[^\0\n\r]{1,1023}$/.test(row.mountPath)
+      || row.mountPath.includes('//') || row.mountPath.includes('/../') || row.mountPath.endsWith('/..')
+      || row.subpath.startsWith('/') || row.subpath.includes('..') || row.subpath.includes('\\')) continue;
+    const key = `${row.volumeId}\u0000${row.mountPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ volumeId: row.volumeId, type: row.type, mountPath: row.mountPath, subpath: row.subpath, mode: row.mode });
+  }
+  return out;
+}
+
+function replaySharedAttachmentManifest(value: unknown): ReplayVolumeAttachment[] {
+  return replayVolumeAttachmentManifest(value).filter((entry) => entry.type === 'shared');
+}
+
+/**
+ * Recreate absent Shared Volume attachment rows after a same-sandbox restore.
+ * The CP owns this truth: no host-local recovery file decides a tenant mount.
+ * For restore-from-backup, an equal row from the old host is deliberately put
+ * back to pending on the replacement host so it receives a new host-side FUSE
+ * chain instead of looking deceptively attached forever.
+ */
+async function replaySharedAttachmentsFromManifest(
+  hostId: string,
+  sandboxId: string,
+  manifestValue: unknown,
+  forceRemount: boolean,
+): Promise<string[]> {
+  const desired = replaySharedAttachmentManifest(manifestValue);
+  if (!desired.length) return [];
+  return db.transaction(async (tx) => {
+    const replayIds: string[] = [];
+    const live = await tx.execute(sql`
+      SELECT a.id, a.volume_id, a.mount_path, a.subpath, a.mode, a.host_id
+        FROM ${volumeAttachments} a
+        JOIN ${volumes} v ON v.id = a.volume_id
+       WHERE a.sandbox_id = ${sandboxId}
+         AND a.detached_at IS NULL
+         AND v.deleted_at IS NULL
+       FOR UPDATE OF a
+    `) as Array<{ id: string; volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro'; host_id: string | null }>;
+    const byMount = new Map(live.map((row) => [row.mount_path, row]));
+    for (const entry of desired) {
+      const current = byMount.get(entry.mountPath);
+      if (current && (current.volume_id !== entry.volumeId || current.subpath !== entry.subpath || current.mode !== entry.mode)) {
+        throw new Error(`volume restore attachment conflict at ${entry.mountPath}`);
+      }
+      if (current) {
+        if (forceRemount || current.host_id !== hostId) {
+          // Reuse the stable attachment id. A terminal historical command is
+          // not a mount-generation fence; the dispatcher below admits a new
+          // command after restore while still rejecting an unfinished one.
+          await tx.update(volumeAttachments).set({
+            hostId,
+            state: 'pending',
+            error: null,
+            operationCommandId: null,
+            attachedAt: null,
+            updatedAt: new Date(),
+          }).where(eq(volumeAttachments.id, current.id));
+          replayIds.push(current.id);
+        }
+        continue;
+      }
+      // Verify the volume is still a live Shared Volume of this sandbox's org
+      // before creating an active mount-path lease from historical metadata.
+      const [volume] = await tx.select({ id: volumes.id }).from(volumes)
+        .innerJoin(sandboxes, eq(sandboxes.id, sandboxId))
+        .where(and(
+          eq(volumes.id, entry.volumeId),
+          eq(volumes.type, 'shared'),
+          eq(volumes.orgId, sandboxes.orgId),
+          isNull(volumes.deletedAt),
+        )).limit(1);
+      if (!volume) throw new Error(`Shared Volume ${entry.volumeId} is no longer available for restore`);
+      const replayId = `vatt_${ulid()}`;
+      await tx.insert(volumeAttachments).values({
+        id: replayId,
+        volumeId: entry.volumeId,
+        sandboxId,
+        hostId,
+        mountPath: entry.mountPath,
+        subpath: entry.subpath,
+        mode: entry.mode,
+        state: 'pending',
+      });
+      replayIds.push(replayId);
+    }
+    return replayIds;
+  });
+}
+
+/**
+ * Dispatch create-time Shared Volume mounts only after the sandbox.create
+ * completion committed its `running` state.  `volume.shared_attach` performs
+ * a guest-vsock mount, so queuing it beside sandbox.create is a race: host
+ * command delivery is deliberately parallel and the attach may otherwise run
+ * before Cloud Hypervisor has a live guest.
+ *
+ * The attachment rows were admitted atomically with the sandbox row by
+ * sandboxesRoute.  This function is the durable handoff: it runs from the
+ * command-completion path (not an HTTP request worker), checks the committed
+ * sandbox/volume state again, and creates exactly one host command per pending
+ * attachment.  The command existence check is under an attachment-row lock so
+ * a completion retry cannot enqueue a duplicate mount.
+ */
+async function enqueueCreateTimeSharedAttachments(hostId: string, sandboxId: string): Promise<number> {
+  return dispatchPendingSharedVolumeAttachments({ hostId, sandboxId });
+}
 
 // Heartbeat template-warm candidates, cached per region for 60s. This query
 // (two correlated subqueries over sandboxes per ready template) was 52% of all
@@ -733,6 +876,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: body.metadata as any,
       secretPolicyV:      body.secretsV           ?? 0,
       casTrashV:          body.casTrashV          ?? 0,
+      sharedVolumeV:      body.sharedVolumeV      ?? 0,
+      sharedVolumeConfigFingerprint: body.sharedVolumeConfigFingerprint ?? null,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -775,6 +920,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // chunks-trash/ must stop the sweep, and a preserved value would let it
         // keep moving chunks somewhere that host will never look.
         casTrashV: body.casTrashV ?? 0,
+        // Same replace-on-register contract as the capability columns above.
+        // The fingerprint is a non-secret hash of endpoint/region/bucket/prefix;
+        // credentials are never accepted by this payload or persisted here.
+        sharedVolumeV: body.sharedVolumeV ?? 0,
+        sharedVolumeConfigFingerprint: body.sharedVolumeConfigFingerprint ?? null,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1078,6 +1228,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // agent without the fallback would otherwise keep a stale `1` on its row
     // and the sweep would go on moving chunks out from under it.
     upd.casTrashV = body.casTrashV ?? 0;
+
+    // ── Shared Volume mount/config capability ────────────────────────────────
+    // Dedicated columns because this signal must fall on rollback. A heartbeat
+    // from an older agent omits both fields and atomically writes 0/NULL beside
+    // last_heartbeat. Never put credentials or raw storage coordinates here.
+    upd.sharedVolumeV = body.sharedVolumeV ?? 0;
+    upd.sharedVolumeConfigFingerprint = body.sharedVolumeConfigFingerprint ?? null;
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
@@ -2117,14 +2274,39 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // makes the retry a genuinely new delivery; a stale ack or duplicate
       // complete for the old id then matches nothing, which is the safe no-op.
       const retryId = `cmd_${ulid()}`;
-      await db.update(hostCommands).set({
-        id: retryId,
-        status: 'pending',
-        pickedAt: null,
-        ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
-        attempts: attemptsAfter,
-        errorMessage: body.errorMessage,
-      }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+      const rotated = await db.transaction(async (tx) => {
+        const command = await tx.update(hostCommands).set({
+          id: retryId,
+          status: 'pending',
+          pickedAt: null,
+          ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
+          attempts: attemptsAfter,
+          errorMessage: body.errorMessage,
+        }).where(and(
+          eq(hostCommands.id, body.commandId),
+          eq(hostCommands.hostId, hostId),
+          sql`${hostCommands.finishedAt} IS NULL`,
+        )).returning({ id: hostCommands.id });
+        if (!command.length) return false;
+
+        // A volume attachment/snapshot stores the command id as its operation
+        // generation fence. Rotating only host_commands strands the owner on
+        // the vanished id, so its reconciler can never observe the retry's
+        // terminal result. Move every exact owner pointer in this transaction:
+        // the old generation and new generation are never visible separately.
+        await tx.update(volumeAttachments).set({
+          operationCommandId: retryId,
+          updatedAt: new Date(),
+        }).where(eq(volumeAttachments.operationCommandId, body.commandId));
+        await tx.update(volumes).set({
+          snapshotOperationRunId: retryId,
+        }).where(eq(volumes.snapshotOperationRunId, body.commandId));
+        return true;
+      });
+      // A concurrent completion may have finalized or already rotated the old
+      // id after our initial read. Acknowledge that stale report without waking
+      // the host or moving an owner fence a second time.
+      if (!rotated) return c.json({ ok: true, duplicate: true });
       wakeHost(hostId);
       console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       if (isBuild) {
@@ -2145,6 +2327,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a false-positive orphan.
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
+    let sandboxStateUpdatePlacementOwned = false;
+    const rebuildVolumeGraphOps = new Set([
+      'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
+      'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
+    ]);
     await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
@@ -2162,6 +2349,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sql`${hostCommands.finishedAt} IS NULL`,
       )).returning({ id: hostCommands.id });
       if (!finalized.length) { duplicateRace = true; return; }
+
+      // Lifecycle routes take the sandbox lock before touching attachment
+      // rows. Preserve that global order here too: completion used to update
+      // create-time Local attachments first and then the sandbox, which could
+      // deadlock against restore/clone admission (sandbox -> attachments).
+      if (body.sandboxStateUpdate?.sandboxId) {
+        const [lockedSandbox] = await tx.select({ hostId: sandboxes.hostId })
+          .from(sandboxes)
+          .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
+          .limit(1)
+          .for('update');
+        // Finalize the old command, but never let its state payload cross a
+        // placement generation. A late completion from source host A must not
+        // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
+        sandboxStateUpdatePlacementOwned = lockedSandbox?.hostId === hostId;
+      }
 
       // Bridge a successful exact materialization to placement immediately.
       // templatePresence arrives on the next heartbeat. Keeping this short-lived
@@ -2211,7 +2414,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }).where(eq(hosts.id, hostId));
       }
 
-      if (body.sandboxStateUpdate) {
+      if (body.sandboxStateUpdate && sandboxStateUpdatePlacementOwned) {
         const u = body.sandboxStateUpdate;
         const upd: any = { state: u.state };
         if (u.internalIp) upd.internalIp = u.internalIp;
@@ -2246,6 +2449,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // retaining that marker would cause a later stop/start to migrate for a
         // conflict that no longer exists. host_events remains the audit history.
         if (u.state === 'running') upd.errorMessage = null;
+        if (u.state === 'running' && origCmd?.op === 'sandbox.create') {
+          // Local disks in sandbox.create are mounted before the host reports
+          // running. Publish their attachment row and the legacy single-attach
+          // projection together with that causal completion, never at request
+          // admission time.
+          await tx.execute(sql`
+            UPDATE ${volumeAttachments} a
+               SET state = 'attached',
+                   attached_at = COALESCE(a.attached_at, NOW()),
+                   updated_at = NOW(),
+                   error = NULL
+              FROM ${volumes} v
+             WHERE a.volume_id = v.id
+               AND a.sandbox_id = ${u.sandboxId}
+               AND a.state = 'pending'
+               AND a.detached_at IS NULL
+               AND v.type = 'local'
+          `);
+          await tx.update(volumes).set({ state: 'attached', attachedAt: new Date() }).where(and(
+            eq(volumes.attachedTo, u.sandboxId),
+            eq(volumes.type, 'local'),
+          ));
+        }
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && u.snapCaptureToken) {
           // The async S3 publisher presents this exact command id. It is the
           // stop epoch: a late upload from an earlier stop cannot replace the
@@ -2380,11 +2606,46 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             }
           }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
-          // On delete OR failed-start: detach any attached volumes.
-          if (u.state === 'deleted' || u.state === 'failed-start') {
-            const { volumes } = await import('../db/schema');
+          // A deleted VM has no future replay target. An INITIAL create that
+          // never ran must also release the volume leases admitted with that
+          // create. A failed start/resume is different: failed-start remains a
+          // recoverable lifecycle state in this API, so its desired Local and
+          // Shared attachments must survive for the retry.
+          const failedInitialCreate = u.state === 'failed-start' && origCmd?.op === 'sandbox.create';
+          if (u.state === 'deleted' || failedInitialCreate) {
             await tx.update(volumes).set({ attachedTo: null, state: 'available' })
               .where(eq(volumes.attachedTo, u.sandboxId));
+            // Every live attachment lease must become terminal with the VM.
+            // Restricting this to pending rows left create-time Local rows as
+            // active ghosts after failed boot/deletion, permanently blocking
+            // reuse of their mount path.
+            await tx.execute(sql`
+              UPDATE ${volumeAttachments}
+                 SET state = ${u.state === 'deleted' ? 'detached' : 'failed'},
+                     error = ${u.state === 'deleted' ? null : 'initial sandbox creation failed before volume attachment completed'},
+                     detached_at = NOW(),
+                     updated_at = NOW()
+               WHERE sandbox_id = ${u.sandboxId}
+                 AND detached_at IS NULL
+                 AND (${u.state === 'deleted'} OR state = 'pending')
+            `);
+          } else if (u.state === 'failed-start' && origCmd) {
+            // `attached` described the previous CH graph.  A failed start can
+            // clean up the host's partial attachment metadata before a later
+            // retry succeeds, so leaving the CP row attached makes it invisible
+            // to the pending-only dispatcher forever.  Stable attachment ids
+            // survive; only the operation generation is rearmed.
+            //
+            // Fence on both the attachment and sandbox's CURRENT host. A late
+            // source-host completion after relocation must not disturb the
+            // target's attachment generation. Local and in-flight detach/hot-
+            // attach rows are deliberately outside this Shared+attached update.
+            await rearmAttachedSharedVolumeAttachments(tx, {
+              sandboxId: u.sandboxId,
+              hostId,
+              createdBefore: origCmd.createdAt,
+              error: SHARED_ATTACHMENT_REPLAY_ERROR,
+            });
           }
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. Any host-reported
@@ -2404,8 +2665,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // CH later finishes booting and posts 'running' here → two live CH for
         // one row. Guard run-transitions on the row STILL being on the reporting
         // host; if it moved, the stale completion is dropped (0 rows updated).
-        const runGuarded = u.state === 'running' &&
-          (origCmd?.op === 'sandbox.start' || origCmd?.op === 'sandbox.resume');
+        // Every running transition is host-authoritative, not only start and
+        // resume. A late clone/restore/restore-from-backup completion from a
+        // previous placement must never resurrect that host onto a row that
+        // has already moved elsewhere.
+        const runGuarded = u.state === 'running';
         const stopGuarded = u.state === 'stopped' && origCmd?.op === 'sandbox.stop';
         // Deleted-clobber guard: once deleted_at is stamped the row is a tombstone
         // (DELETE sets deleted_at NOW, before the host's async completions land).
@@ -2422,11 +2686,74 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         await tx.update(sandboxes).set(upd).where(updWhere);
+        const rearmSharedGraph = sandboxStateUpdatePlacementOwned
+          && !!origCmd
+          && rebuildVolumeGraphOps.has(origCmd.op)
+          && body.status === 'done'
+          && body.sandboxStateUpdate?.state === 'running'
+          && !!origCmd.sandboxId;
+        if (rearmSharedGraph) {
+          // A successful start/restore replaces the CH device graph. Commit
+          // that fact and its durable Shared-mount replay work atomically: a
+          // CP crash after publishing `running` must leave pending rows that
+          // the reconciler can dispatch, never `attached` rows for devices the
+          // new graph does not contain. The helper independently fences both
+          // the sandbox and attachment to this host and excludes attachments
+          // created after the lifecycle command was admitted.
+          await rearmAttachedSharedVolumeAttachments(tx, {
+            sandboxId: origCmd!.sandboxId!,
+            hostId,
+            createdBefore: origCmd!.createdAt,
+            error: null,
+          });
+        }
         const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         webhookSbxRow = sbxRow as any;
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
+
+    // Shared Volume handoff is intentionally after the completion transaction:
+    // the host must observe a committed running row before it receives a
+    // vsock-dependent attach command.  Restore paths first materialize any
+    // missing metadata from their snapshot/backup manifest; clone/fork already
+    // admitted pending rows alongside the child sandbox row.
+    const replayVolumeOps = new Set([
+      'sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup',
+      'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
+    ]);
+    if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
+        && sandboxStateUpdatePlacementOwned
+        && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
+      try {
+        if ((origCmd.op === 'sandbox.restore' || origCmd.op === 'sandbox.restore_from_backup')
+            && (origCmd.payload as any)?.volumeAttachmentsPreAdmitted !== true) {
+          // Rolling-upgrade compatibility for commands admitted by an older
+          // control plane. Current restore routes create fresh pending rows in
+          // the same transaction as the restore command, so replaying again
+          // here would supersede that generation after the sandbox is already
+          // visible as running.
+          await replaySharedAttachmentsFromManifest(
+            hostId,
+            origCmd.sandboxId,
+            (origCmd.payload as any)?.volumeAttachmentManifest,
+            // Both restore implementations replace/rebuild the CH device
+            // graph. A row that still says attached on the same host is desired
+            // metadata, not proof that the new guest has a live virtio-fs
+            // device; force it back through the attach command.
+            true,
+          );
+        }
+        await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId);
+      } catch (error: any) {
+        console.error(`[hosts] could not replay shared attachments for ${origCmd.sandboxId}: ${error?.message ?? error}`);
+        // Keep desired attachment rows pending and retryable. In particular,
+        // never terminalize every pending row on the sandbox here: that can
+        // include Local attachments and unrelated concurrent hot-attaches.
+        // The next successful lifecycle completion/reconciler pass retries
+        // Shared rows that still have no command for their attachment id.
+      }
+    }
 
     // host_events: record failed commands + sandbox failures to the
     // unified host-event timeline so operators can see "what happened
@@ -2586,6 +2913,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
           uniqueBytes: r.sizeBytes ?? 0,
+          volumeAttachmentManifest: replayVolumeAttachmentManifest(payload.volumeAttachmentManifest),
         }).onConflictDoNothing();
       }
     }
@@ -2600,6 +2928,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (r.s3Key)    upd.backupS3Key    = r.s3Key;
         if (r.s3ETag)   upd.backupS3Etag   = r.s3ETag;
         if (typeof r.sizeBytes === 'number') upd.backupSizeBytes = r.sizeBytes;
+        // Preserve metadata only.  Volume data remains in its own backing
+        // system and is never copied into sandbox backups.
+        upd.backupVolumeAttachmentManifest = replayVolumeAttachmentManifest((origCmd.payload as any)?.volumeAttachmentManifest);
       } else if (/not running on this host/i.test(String(body.errorMessage ?? ''))) {
         // The hourly backup racing auto-stop: interval fires the same minute the
         // sandbox stops (interval=60m, auto-stop=60m ⇒ deterministic collision).

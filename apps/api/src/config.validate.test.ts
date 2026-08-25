@@ -266,6 +266,7 @@ describe('the validation hook itself', () => {
       // all, and a typo that silently fell back to a default would either meter
       // nothing or meter everything.
       'billing.write_mode',
+      'flags.shared_volume_rw_mounts_enabled',
       // The two limits blobs decide customer quotas and are admin-editable, so
       // they get the same write-time shape check the money keys have. Without
       // one, a typo fell through to the defaults and looked applied.

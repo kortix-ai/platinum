@@ -7,6 +7,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import { sharedVolumeHostSqlGate } from './sharedVolumeHostCapability';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -334,6 +335,7 @@ async function tryAllocateOnAnyHost(
   requireS3Configured = false,
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
+  requiredSharedVolumeFingerprint: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -352,6 +354,7 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
         -- Some placements have no source-host fallback: a stopped sandbox on a
@@ -541,6 +544,7 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
      RETURNING id
   `);
   return (result as any[])[0];
@@ -586,6 +590,9 @@ export async function schedule(
     // A sandbox carrying bound org secrets must only land on a host whose
     // heartbeat advertises an enforced, live secrets datapath.
     minSecretPolicyV?: number;
+    // New Shared attachments may only land where the host reports the same
+    // non-secret endpoint/region/bucket/prefix identity as this CP.
+    requiredSharedVolumeFingerprint?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -603,9 +610,10 @@ export async function schedule(
   const requireS3Configured = req.requireS3Configured === true;
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
+  const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -616,7 +624,7 @@ export async function schedule(
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint,
     );
     if (!row) return null;
   }
@@ -633,6 +641,7 @@ export async function scheduleOnHost(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    requiredSharedVolumeFingerprint?: string | null;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -646,6 +655,7 @@ export async function scheduleOnHost(
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
+  const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -667,6 +677,7 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- A cordon must stop ALL new placement, not only free-choice scheduling.
@@ -702,6 +713,7 @@ export async function reserveCapacity(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    requiredSharedVolumeFingerprint?: string | null;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must
@@ -724,6 +736,7 @@ export async function reserveCapacity(
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
+  const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -747,6 +760,7 @@ export async function reserveCapacity(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the

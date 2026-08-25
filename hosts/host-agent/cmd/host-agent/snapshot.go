@@ -214,8 +214,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //   - egress is the policy the control plane replayed into this command (the
 //     CLONE's own on the clone path), nil when it sent none. A parameter, not a
 //     lookup: see the note above applyEgressPolicyToTap.
-func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire) (string, error) {
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire, supersededAttachmentIDs []string) (string, error) {
 	stopVM(sandboxID) // safe even if not running
+	if err := cleanupSupersededSharedVolumeAttachments(sandboxID, supersededAttachmentIDs); err != nil {
+		return "", fmt.Errorf("retire superseded shared-volume attachments before restore: %w", err)
+	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil {
@@ -1222,8 +1225,11 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 // InvalidSharedMemoryWithMergeable at parse time, so a single legacy snapshot
 // can fail every restore against it. Modest KSM-dedup loss for restore
 // correctness — the right trade.
-// `newVfsdSock` (optional) rewrites the virtio-fs vhost-user socket to point at the clone's
-// per-jail daemon instead of the builder's stale path (the snapshot bakes in absolute paths).
+// `newVfsdSock` (optional) rewrites the generic virtio-fs vhost-user socket
+// to point at the clone's per-jail daemon instead of the builder's stale path
+// (the snapshot bakes in absolute paths). Shared-volume devices are never
+// rewritten: they are hot-plugged after a guest is ready and must not be
+// rebound to the generic share daemon during clone/restore.
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, newVfsdSock ...string) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1256,6 +1262,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 			vs["socket"] = newVsockSock
 		}
 	}
+	stripSharedVolumeFSDevices(c)
 	// virtio-fs vhost-user socket: snapshot has the BUILDER's
 	// /var/platinum/data/vms/<builderId>/virtiofs.sock path; CH on restore
 	// tries to connect there and fails with "Cannot create virtio-fs device:
@@ -1319,6 +1326,86 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 		return nil, err
 	}
 	return out, nil
+}
+
+// stripSharedVolumeFSDevices removes only object-backed hot-plug devices from
+// a CH config.  The tag and socket forms are both checked because old snapshots
+// can predate the explicit id field.  Letting patchSnapshotConfig rewrite such
+// a socket to virtiofs.sock would bind a shared-volume tag to the generic jail
+// share on restore; a later add-fs then collides with the stale tag/device.
+//
+// This is deliberately conservative: the generic pt-share device remains for
+// the existing generic-share restore path, while every known shared-volume
+// representation is dropped. Cloud Hypervisor accepts a restored snapshot with
+// an fs device omitted; shared volumes are recreated only post-ready.
+func stripSharedVolumeFSDevices(c map[string]any) bool {
+	fsList, ok := c["fs"].([]any)
+	if !ok {
+		return false
+	}
+	filtered := make([]any, 0, len(fsList))
+	removed := false
+	for _, entry := range fsList {
+		fm, ok := entry.(map[string]any)
+		if ok && isSharedVolumeFSDevice(fm) {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	if !removed {
+		return false
+	}
+	if len(filtered) == 0 {
+		delete(c, "fs")
+	} else {
+		c["fs"] = filtered
+	}
+	return true
+}
+
+func isSharedVolumeFSDevice(device map[string]any) bool {
+	for _, key := range []string{"id", "tag"} {
+		if value, _ := device[key].(string); strings.HasPrefix(value, "ptsv-") {
+			return true
+		}
+	}
+	if socket, _ := device["socket"].(string); strings.Contains(filepath.Base(socket), "shared-volume-") {
+		return true
+	}
+	return false
+}
+
+// sanitizeSharedVolumeSnapshotConfig closes the final historical-snapshot
+// loophole after a successful pre-pause quiesce. Current pause code removes all
+// shared devices before asking CH to snapshot; this also strips a stale device
+// from a snapshot config created by an older agent, so it can never restore as
+// a generic-share binding. The caller treats a parse/write failure as an
+// explicit failed snapshot and resumes the guest instead of publishing it.
+func sanitizeSharedVolumeSnapshotConfig(cfgPath string) (bool, error) {
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false, fmt.Errorf("read snapshot config: %w", err)
+	}
+	var c map[string]any
+	if err := json.Unmarshal(b, &c); err != nil {
+		return false, fmt.Errorf("parse snapshot config: %w", err)
+	}
+	if !stripSharedVolumeFSDevices(c) {
+		return false, nil
+	}
+	out, err := json.Marshal(c)
+	if err != nil {
+		return false, fmt.Errorf("encode snapshot config: %w", err)
+	}
+	tmp := cfgPath + ".shared-volumes.new"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return false, fmt.Errorf("write sanitized snapshot config: %w", err)
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		return false, fmt.Errorf("install sanitized snapshot config: %w", err)
+	}
+	return true, nil
 }
 
 // prepGuestForSnapshot asks invm-agent to sync + drop_caches + zero-touch free RAM.

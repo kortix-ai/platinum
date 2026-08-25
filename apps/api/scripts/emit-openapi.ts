@@ -9,7 +9,14 @@
 //
 //   bun apps/api/scripts/emit-openapi.ts            # write apps/api/openapi.codegen.json
 //   bun apps/api/scripts/emit-openapi.ts --check    # fail if it would change (CI)
-import { COMPONENTS, REQUEST_BODIES, RESPONSES, QUERY_PARAMS } from '../src/openapi/registry';
+import {
+  COMPONENTS,
+  QUERY_PARAMS,
+  REQUEST_BODIES,
+  REQUEST_MEDIA_TYPES,
+  RESPONSES,
+  RESPONSE_MEDIA_TYPES,
+} from '../src/openapi/registry';
 
 const OUT = new URL('../openapi.codegen.json', import.meta.url).pathname;
 const check = process.argv.includes('--check');
@@ -24,7 +31,13 @@ const opId = (method: string, path: string) => {
 };
 
 // Every op mentioned by any registry map.
-const keys = [...new Set([...Object.keys(REQUEST_BODIES), ...Object.keys(RESPONSES), ...Object.keys(QUERY_PARAMS)])].sort();
+const keys = [...new Set([
+  ...Object.keys(REQUEST_BODIES),
+  ...Object.keys(REQUEST_MEDIA_TYPES),
+  ...Object.keys(RESPONSES),
+  ...Object.keys(RESPONSE_MEDIA_TYPES),
+  ...Object.keys(QUERY_PARAMS),
+])].sort();
 
 const paths: Record<string, Record<string, unknown>> = {};
 for (const key of keys) {
@@ -36,7 +49,8 @@ for (const key of keys) {
   const registered = RESPONSES[key];
   if (registered) {
     for (const [status, schema] of Object.entries(registered)) {
-      responses[status] = { description: 'OK', content: { 'application/json': { schema } } };
+      const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
+      responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
     }
   } else {
     responses['200'] = { description: 'OK' };
@@ -49,7 +63,7 @@ for (const key of keys) {
   (paths[path] ??= {})[m] = {
     operationId: opId(method, path),
     ...(parameters.length ? { parameters } : {}),
-    ...(body ? { requestBody: { content: { 'application/json': { schema: body } } } } : {}),
+    ...(body ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: body } } } } : {}),
     ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
     responses,
   };

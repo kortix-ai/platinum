@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, cfgBool, cfgNumber, cfgJson, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, cfgBool, cfgNumber, cfgJson, sharedVolumeLimits, K } from '../config';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -1793,6 +1793,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── Runtime config + feature flags (src/config.ts) ─────────────────────────
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
+
+  // Effective org policy is resolved server-side by the same function used by
+  // create/snapshot/attach admission; the admin UI never reimplements policy.
+  .get('/shared-volume-limits.json', (c) => {
+    const orgId = c.req.query('org_id')?.trim();
+    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
+    return c.json({ org_id: orgId, effective: sharedVolumeLimits(orgId) });
+  })
 
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}
   // Validated against the registry (type + bounds); unknown keys / out-of-bounds

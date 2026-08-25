@@ -76,6 +76,10 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       enrollmentPlan: boolean;
       regionalCacheEnabled: boolean;
       lifecycleClaimedAt: boolean;
+      volumeNameHasDefault: boolean;
+      volumeNameNotNull: boolean;
+      snapshotRunFencing: boolean;
+      attachmentCommandFencing: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -102,7 +106,24 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'regional_cache_enabled') as "regionalCacheEnabled",
         exists(select 1 from information_schema.columns
                 where table_schema = 'public' and table_name = 'sandboxes'
-                  and column_name = 'lifecycle_claimed_at') as "lifecycleClaimedAt"`;
+                  and column_name = 'lifecycle_claimed_at') as "lifecycleClaimedAt",
+        exists(
+          select 1
+            from pg_attribute a
+            join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+           where a.attrelid = 'volumes'::regclass
+             and a.attname = 'name'
+             and pg_get_expr(d.adbin, d.adrelid) like '%__legacy_volume_name__%'
+        ) as "volumeNameHasDefault",
+        (select attnotnull
+           from pg_attribute
+          where attrelid = 'volumes'::regclass and attname = 'name') as "volumeNameNotNull",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'volumes'
+                  and column_name = 'snapshot_operation_run_id') as "snapshotRunFencing",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'volume_attachments'
+                  and column_name = 'operation_command_id') as "attachmentCommandFencing"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -114,18 +135,41 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       enrollmentPlan: true,
       regionalCacheEnabled: true,
       lifecycleClaimedAt: true,
+      volumeNameHasDefault: false,
+      volumeNameNotNull: true,
+      snapshotRunFencing: true,
+      attachmentCommandFencing: true,
     });
+
+    // Simulate the old control plane during a rolling deploy or rollback: it
+    // inserts no name at all. The 0052 trigger must mint a deterministic label
+    // before 0053 makes the column non-null, otherwise every old create 500s.
+    await sql`INSERT INTO bauth_organization (id, name, slug)
+              VALUES ('org_legacy_volume_migration', 'legacy volume migration', 'legacy-volume-migration')`;
+    const [legacy] = await sql<{ name: string }[]>`
+      INSERT INTO volumes (id, org_id, size_gb, state)
+      VALUES ('vol_legacy_volume_migration', 'org_legacy_volume_migration', 1, 'available')
+      RETURNING name
+    `;
+    expect(legacy?.name).toBe('local-vol_legacy_volume_migration');
+
+    const [sentinel] = await sql<{ name: string }[]>`
+      INSERT INTO volumes (id, org_id, name, size_gb, state)
+      VALUES ('vol_user_named_sentinel', 'org_legacy_volume_migration', '__legacy_volume_name__', 1, 'available')
+      RETURNING name
+    `;
+    expect(sentinel?.name).toBe('__legacy_volume_name__');
   } finally {
     await sql.end();
   }
 }
 
-test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old draft schema', async () => {
+test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
   // Tripwire: this pins to the CURRENT final migration on purpose. A new
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787270227301);
+  expect(finalMigration.folderMillis).toBe(1787648800000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

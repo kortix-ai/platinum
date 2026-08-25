@@ -565,6 +565,7 @@ const useFetch = (path, token, ms) => {
   const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
   const load = useCallback(async () => {
+    if (!path) { setData(null); setErr(null); setLoading(false); return; }
     try { setData(await apiJSON(path, token)); setErr(null); }
     catch (e) { setErr(e.message); }
     finally { setLoading(false); }
@@ -3243,6 +3244,127 @@ const CAP_FIELDS = [
   ['maxCpu', 'max vCPU'], ['maxRamMb', 'max RAM·MB'], ['maxDiskGb', 'max disk·GB'],
 ];
 
+const SHARED_VOLUME_LIMIT_FIELDS = [
+  ['sharedVolumeMaxCount', 'volumes'], ['sharedVolumeMaxTotalGiB', 'aggregate GiB'],
+  ['sharedVolumeMaxSizeGiB', 'max GiB / volume'], ['sharedVolumeMaxSnapshotsPerVolume', 'snapshots / volume'],
+  ['sharedVolumeMaxMountedPerSandbox', 'mounted / sandbox'], ['sharedVolumeMaxRwAttachments', 'RW attachments'],
+  ['sharedVolumeCreatePerMinute', 'creates / minute'], ['sharedVolumeCreatePerHour', 'creates / hour'],
+  ['sharedVolumeSnapshotPerTenMinutes', 'snapshots / 10 min'], ['sharedVolumeSnapshotPerDay', 'snapshots / day'],
+];
+const SHARED_VOLUME_MASTER_SWITCHES = [
+  ['flags.shared_volume_creation_enabled', 'allow volume creation'], ['flags.shared_volume_rw_mounts_enabled', 'allow read-write mounts'],
+  ['flags.shared_volume_snapshots_enabled', 'allow snapshots'], ['flags.shared_volume_emergency_write_lock', 'emergency write lock'],
+];
+const SHARED_VOLUME_CLIENT_MAX = {
+  sharedVolumeMaxCount: 1000, sharedVolumeMaxTotalGiB: 65536, sharedVolumeMaxSizeGiB: 8192,
+  sharedVolumeMaxSnapshotsPerVolume: 100, sharedVolumeMaxMountedPerSandbox: 32,
+  sharedVolumeMaxRwAttachments: 1, sharedVolumeCreatePerMinute: 1000,
+  sharedVolumeCreatePerHour: 10000, sharedVolumeSnapshotPerTenMinutes: 1000,
+  sharedVolumeSnapshotPerDay: 10000,
+};
+
+const SharedVolumeLimitsView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const [tiers, setTiers] = useState(null);
+  const [overrides, setOverrides] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [orgQuery, setOrgQuery] = useState('');
+  const [selectedOrg, setSelectedOrg] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [masterValues, setMasterValues] = useState(null);
+  const { data: effectiveData, err: effectiveErr, reload: reloadEffective } = useFetch(selectedOrg ? '/internal/admin/shared-volume-limits.json?org_id=' + encodeURIComponent(selectedOrg) : null, token, 0);
+  const effective = effectiveData?.effective || null;
+
+  useEffect(() => {
+    if (!cfgData) return;
+    if (tiers === null) setTiers((cfgData.config || []).find((item) => item.key === 'limits.tiers')?.value || {});
+    if (overrides === null) setOverrides((cfgData.config || []).find((item) => item.key === 'limits.org_overrides')?.value || {});
+    if (masterValues === null) setMasterValues(Object.fromEntries(SHARED_VOLUME_MASTER_SWITCHES.map(([key]) => [key, (cfgData.config || []).find((item) => item.key === key)?.value === true])));
+  }, [cfgData, tiers, overrides, masterValues]);
+
+  const putKey = async (key, value, label) => {
+    setBusy(key); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
+  const validateDraft = () => {
+    for (const [field, label] of SHARED_VOLUME_LIMIT_FIELDS) {
+      const value = draft?.[field];
+      if (!Number.isSafeInteger(value) || value < 0) return `${label} must be a finite non-negative integer`;
+      if (value > SHARED_VOLUME_CLIENT_MAX[field]) return `${label} exceeds the hard safety maximum ${SHARED_VOLUME_CLIENT_MAX[field]}`;
+    }
+    if (draft.sharedVolumeMaxSizeGiB > draft.sharedVolumeMaxTotalGiB) return 'maximum GiB per volume cannot exceed aggregate GiB';
+    if (draft.sharedVolumeMaxRwAttachments > draft.sharedVolumeMaxMountedPerSandbox) return 'RW attachments cannot exceed mounted volumes per sandbox';
+    if (draft.sharedVolumeCreatePerMinute > draft.sharedVolumeCreatePerHour) return 'creates per minute cannot exceed creates per hour';
+    return null;
+  };
+  const saveTier = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const previous = tiers[editing] || {};
+    const increased = SHARED_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > Number(previous[field] || 0)) || (draft.sharedVolumeAllowRwMount && !previous.sharedVolumeAllowRwMount);
+    if (increased && !(await uiConfirm({ title: 'Increase Shared Volume limits?', subtitle: editing, body: 'This increases storage or write authority for every organization on this tier. The backend applies it immediately.', confirmLabel: 'Increase limits', tone: 'warn' }))) return;
+    const next = { ...tiers, [editing]: draft };
+    if (await putKey('limits.tiers', next, `${editing} Shared Volume limits`)) { setTiers(next); setEditing(null); await reloadEffective(); }
+  };
+  const saveOverride = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const next = { ...overrides, [selectedOrg]: { ...(overrides[selectedOrg] || {}), ...draft } };
+    if (await putKey('limits.org_overrides', next, 'organization override')) { setOverrides(next); setEditing(null); await reloadEffective(); }
+  };
+  const resetOverride = async () => {
+    const next = { ...overrides }; delete next[selectedOrg];
+    if (await putKey('limits.org_overrides', next, 'organization override reset')) { setOverrides(next); await reloadEffective(); }
+  };
+
+  if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const orgs = (orgsData || []).filter((org) => !orgQuery || `${org.name || ''} ${org.id}`.toLowerCase().includes(orgQuery.toLowerCase())).slice(0, 30);
+
+  return html`<div class="space-y-6">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+    <div class="rounded border border-zinc-800 bg-zinc-950/40 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">Shared Volumes</div>
+      <div class="text-[10px] text-zinc-600 mb-3">Hard backend policy. Zero disables; blank or unlimited values are rejected. RW stays globally off until mounted-write accounting is proven.</div>
+      <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2">${SHARED_VOLUME_MASTER_SWITCHES.map(([key, label]) => { const enabled = masterValues[key] === true; return html`
+        <button key=${key} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-amber-800 bg-amber-950/20' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === key}
+          onClick=${async () => { if (!enabled && !(await uiConfirm({ title: `Enable ${label}?`, body: 'This changes backend admission immediately and is audit logged.', confirmLabel: 'Enable', tone: 'warn' }))) return; if (await putKey(key, !enabled, label)) setMasterValues((values) => ({ ...values, [key]: !enabled })); }}>
+          <div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-amber-400' : 'text-zinc-600')}>${busy === key ? 'saving…' : (enabled ? 'enabled' : 'disabled')}</div>
+        </button>`; })}</div>
+    </div>
+    <div class="table-scroll rounded border border-zinc-800"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+      <th>tier</th><th>enabled</th>${SHARED_VOLUME_LIMIT_FIELDS.map(([, label]) => html`<th key=${label}>${label}</th>`)}<th></th>
+    </tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(tiers).map(([name, tier]) => html`<tr key=${name}>
+      <td class="font-mono text-zinc-200">${name}</td><td><span class=${'badge ' + (Number(tier.sharedVolumeMaxCount || 0) > 0 ? 'b-run' : 'b-mut')}>${Number(tier.sharedVolumeMaxCount || 0) > 0 ? 'yes' : 'no'}</span></td>
+      ${SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => html`<td key=${field} class="tabular-nums text-zinc-400">${tier[field] ?? 0}</td>`)}
+      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...tier }); }}>edit limits</button></td>
+    </tr>`)}</tbody></table></div>
+    <div class="rounded border border-zinc-800 p-3 space-y-3">
+      <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization override</div><div class="text-[10px] text-zinc-600">Search an organization, inspect the authoritative effective result, then override or reset it.</div></div>
+      <${Input} value=${orgQuery} placeholder="search organization…" onInput=${(e) => setOrgQuery(e.target.value)} />
+      <${Select} value=${selectedOrg} onChange=${(e) => setSelectedOrg(e.target.value)}><option value="">select organization…</option>${orgs.map((org) => html`<option key=${org.id} value=${org.id}>${org.name || org.id} · ${org.id}</option>`)}<//>
+      ${selectedOrg && html`<div class="rounded bg-zinc-950 border border-zinc-900 p-3">${effectiveErr && html`<div class="text-red-400 text-xs mb-2">${effectiveErr}</div>`}<div class="flex gap-2 items-center mb-3"><span class="font-mono text-xs text-zinc-300">${selectedOrg}</span><span class="badge b-mut">${effective?.tier || 'loading'}</span>
+        <button class="btn-secondary ml-auto" onClick=${() => { setDraft({ ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, effective?.[field] ?? 0])), sharedVolumeAllowRwMount: effective?.sharedVolumeAllowRwMount === true, ...(overrides[selectedOrg] || {}) }); setEditing('__org__'); }}>edit override</button><button class="btn-secondary" disabled=${!overrides[selectedOrg]} onClick=${resetOverride}>reset to tier defaults</button></div>
+        <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">${SHARED_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<div key=${field} class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">${label}</div><div class="text-sm tabular-nums text-zinc-200">${effective?.[field] ?? '—'}</div></div>`)}</div></div>`}
+    </div>
+    ${editing && html`<${Modal} title=${editing === '__org__' ? 'Organization Shared Volume override' : `${editing} · Shared Volume limits`} onClose=${() => setEditing(null)} wide>
+      <div class="grid sm:grid-cols-2 gap-x-4">${SHARED_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${label}><${Input} type="number" min="0" step="1" value=${draft?.[field] ?? ''} onInput=${(e) => setDraft((v) => ({ ...v, [field]: Number(e.target.value) }))} /><//>`)}</div>
+      <label class="flex items-center gap-2 text-xs text-zinc-300 mb-4"><input type="checkbox" checked=${draft?.sharedVolumeAllowRwMount === true} onChange=${(e) => setDraft((v) => ({ ...v, sharedVolumeAllowRwMount: e.target.checked }))} /> tier permits RW mounts</label>
+      <div class="text-[10px] text-amber-500 mb-3">RW also requires the global switch. Platinum keeps that switch off until the mounted-write gateway is quota-proven.</div>
+      <div class="flex justify-end gap-2"><button class="btn-secondary" onClick=${() => setEditing(null)}>cancel</button><button class="btn-primary" disabled=${busy} onClick=${editing === '__org__' ? saveOverride : saveTier}>save limits</button></div><//>`}
+  </div>`;
+};
+
 const OrgTiersView = ({ token }) => {
   const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
   const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
@@ -5772,7 +5894,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
-      case 'settings':  return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
+      case 'settings':  return html`<div class="space-y-6"><${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//><${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//></div>`;
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }
   };

@@ -246,6 +246,36 @@ const storageNamespaces = envs.map((env) => `${env.PT_S3_ENDPOINT}/${env.PT_S3_B
 if (new Set(storageNamespaces).size !== envs.length) {
   errors.push('PT_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
 }
+const volumeKeys = ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_PREFIX', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY'];
+const volumeNamespaces = [];
+for (let i = 0; i < envs.length; i++) {
+  const configured = volumeKeys.filter((key) => Boolean(envs[i][key]));
+  if (configured.length !== 0 && configured.length !== volumeKeys.length) {
+    errors.push(`${names[i]}.PT_VOLUME_S3_* must be either entirely unset or a complete configuration`);
+    continue;
+  }
+  if (configured.length === volumeKeys.length) {
+    const volumePrefix = String(envs[i].PT_VOLUME_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
+    const casPrefix = String(envs[i].PT_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!volumePrefix) errors.push(`${names[i]}.PT_VOLUME_S3_PREFIX must be nonempty`);
+    const sameStore = envs[i].PT_VOLUME_S3_ENDPOINT === envs[i].PT_S3_ENDPOINT
+      && envs[i].PT_VOLUME_S3_BUCKET === envs[i].PT_S3_BUCKET;
+    const overlapsCas = volumePrefix && casPrefix && (
+      volumePrefix === casPrefix
+      || volumePrefix.startsWith(`${casPrefix}/`)
+      || casPrefix.startsWith(`${volumePrefix}/`)
+    );
+    if (sameStore && overlapsCas) {
+      errors.push(`${names[i]}.PT_VOLUME_S3_PREFIX must not equal, contain, or be contained by PT_S3_PREFIX in the same bucket`);
+    }
+    volumeNamespaces.push(`${envs[i].PT_VOLUME_S3_ENDPOINT}/${envs[i].PT_VOLUME_S3_BUCKET}/${volumePrefix}`);
+  }
+}
+if (volumeNamespaces.length !== 0 && volumeNamespaces.length !== envs.length) {
+  errors.push('PT_VOLUME_S3_* must be configured in every release lane before enabling Shared Volumes');
+} else if (volumeNamespaces.length === envs.length && new Set(volumeNamespaces).size !== envs.length) {
+  errors.push('PT_VOLUME_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
+}
 if (errors.length) {
   for (const error of errors) console.error(`error: ${error}`);
   process.exit(1);

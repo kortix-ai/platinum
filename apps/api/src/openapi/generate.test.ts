@@ -7,6 +7,7 @@
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { generateOpenApi, routeCoverage, liveOps } from './generate';
+import { COMPONENTS, RESPONSES } from './registry';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -133,4 +134,85 @@ test('registry overlay degrades gracefully: unregistered op keeps generic 200 + 
   const fsx = s.paths['/v1/sandboxes/{id}/filesystem'].post; // no registry entry
   expect(fsx.requestBody).toBeUndefined();
   expect(fsx.responses['200']).toEqual({ description: 'OK' });
+});
+
+test('Shared Volume operations and schema disappear when the global beta gate is off', () => {
+  const volumes = new Hono()
+    .post('/', (c) => c.text('create'))
+    .post('/:id/attach', (c) => c.text('attach'))
+    .post('/:id/detach', (c) => c.text('detach'))
+    .get('/:id/files', (c) => c.text('list'))
+    .put('/:id/files', (c) => c.text('upload'))
+    .post('/:id/files/presign', (c) => c.text('presign'));
+  const app = new Hono()
+    .post('/v1/sandboxes', (c) => c.text('create'))
+    .route('/v1/volumes', volumes);
+  const s = generateOpenApi(app, ['/v1/volumes/{id}/files'], { sharedVolumes: false }) as any;
+
+  expect(s.paths['/v1/volumes/{id}/files']).toBeUndefined();
+  expect(s.paths['/v1/volumes/{id}/files/presign']).toBeUndefined();
+  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
+  expect(create.properties.type.enum).toEqual(['local']);
+  const attach = s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema;
+  expect(attach.properties.subpath).toBeUndefined();
+  expect(attach.properties.mode).toBeUndefined();
+  expect(s.components.schemas.VolumeAttachmentRequest.properties.mode.enum).toEqual(['rw']);
+  expect(s.components.schemas.VolumeAttachmentRequest.properties.subpath.enum).toEqual(['']);
+});
+
+test('Local Volume snapshot operations advertise their asynchronous response', () => {
+  for (const operation of [
+    'POST /v1/volumes/{id}/snapshots',
+    'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore',
+    'DELETE /v1/volumes/{id}/snapshots/{snapshotId}',
+  ]) {
+    expect(RESPONSES[operation]?.['202']).toBeDefined();
+  }
+});
+
+test('clone and fork advertise explicit volume policies and their receipts', () => {
+  const sandboxes = new Hono()
+    .post('/:id/clone', (c) => c.text('clone'))
+    .post('/:id/fork', (c) => c.text('fork'));
+  const s = generateOpenApi(new Hono().route('/v1/sandboxes', sandboxes)) as any;
+  const clone = s.paths['/v1/sandboxes/{id}/clone'].post;
+  const fork = s.paths['/v1/sandboxes/{id}/fork'].post;
+  expect(clone.requestBody.content['application/json'].schema.properties.volume_policy.enum).toEqual(['omit', 'reattach', 'clone']);
+  expect(fork.requestBody.content['application/json'].schema.properties.volume_policy.enum).toEqual(['omit', 'reattach', 'clone']);
+  expect(clone.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxCloneResult');
+  expect(fork.responses['409'].content['application/json'].schema.$ref).toBe('#/components/schemas/VolumePolicyError');
+});
+
+test('VolumeSnapshot includes its asynchronous restoring and deleting states', () => {
+  const states = (RESPONSES['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']?.['202'] as any).$ref;
+  expect(states).toBe('#/components/schemas/VolumeSnapshot');
+  const schema = COMPONENTS.VolumeSnapshot as any;
+  expect(schema.properties.state.enum).toContain('restoring');
+  expect(schema.properties.state.enum).toContain('deleting');
+});
+
+test('Shared Volume direct files declare streamed binary media, not JSON', () => {
+  const volumes = new Hono()
+    .put('/:id/files', (c) => c.text('uploaded'))
+    .get('/:id/files/download', (c) => c.text('bytes'));
+  const spec = generateOpenApi(new Hono().route('/v1/volumes', volumes)) as any;
+  const upload = spec.paths['/v1/volumes/{id}/files'].put;
+  expect(upload.requestBody.content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
+  expect(upload.requestBody.content['application/json']).toBeUndefined();
+  const download = spec.paths['/v1/volumes/{id}/files/download'].get;
+  expect(download.responses['200'].content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
+  expect(download.responses['200'].content['application/json']).toBeUndefined();
+});
+
+test('named volumes expose an exact case-insensitive lookup and download-only presign contract', () => {
+  const volumes = new Hono()
+    .get('/by-name', (c) => c.text('get by name'))
+    .post('/:id/files/presign', (c) => c.text('presign'));
+  const spec = generateOpenApi(new Hono().route('/v1/volumes', volumes)) as any;
+  const byName = spec.paths['/v1/volumes/by-name'].get;
+  expect(byName.parameters).toContainEqual(expect.objectContaining({ name: 'name', in: 'query', required: true }));
+  expect(byName.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/Volume');
+  const presign = spec.paths['/v1/volumes/{id}/files/presign'].post;
+  expect(presign.requestBody.content['application/json'].schema.properties.operation.enum).toEqual(['download']);
+  expect(presign.responses['200'].content['application/json'].schema.properties.operation.enum).toEqual(['download']);
 });

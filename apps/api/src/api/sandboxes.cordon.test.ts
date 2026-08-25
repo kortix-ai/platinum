@@ -11,10 +11,12 @@ let reservations: Array<{ hostId: string; request: Record<string, unknown> }> = 
 
 const selectChain: any = {
   from() { return this; },
+  innerJoin() { return this; },
   where() { return this; },
   orderBy() { return this; },
   offset() { return this; },
-  limit() { return Promise.resolve(selectQueue.shift() ?? []); },
+  limit() { return this; },
+  for() { return Promise.resolve(selectQueue.shift() ?? []); },
   then(onFulfilled: any, onRejected: any) {
     return Promise.resolve(selectQueue.shift() ?? []).then(onFulfilled, onRejected);
   },
@@ -28,7 +30,10 @@ mock.module('../db/client', () => ({
     }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
     execute: async () => [],
-    transaction: async (cb: any) => cb({}),
+    transaction: async (cb: any) => cb({
+      select: () => selectChain,
+      execute: async () => [],
+    }),
   },
   sql: {},
   url: '',
@@ -97,8 +102,9 @@ beforeEach(() => {
 });
 
 test('clone is marked as a new placement and refuses a cordoned host', async () => {
-  // loadSbx, then caller-supplied snapshot ownership.
-  selectQueue = [[source], [{ id: 'snap_source' }]];
+  // loadSbx, caller-supplied snapshot ownership, active attachment rows, then
+  // the pre-0052 Local Volume compatibility projection.
+  selectQueue = [[source], [{ id: 'snap_source' }], [], []];
 
   const response = await app.request('/sbx_source/clone', {
     method: 'POST',
@@ -110,14 +116,17 @@ test('clone is marked as a new placement and refuses a cordoned host', async () 
   expect(await response.json()).toMatchObject({ code: 'capacity' });
   expect(reservations).toEqual([{
     hostId: 'host_cordoned',
-    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true },
+    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true, requiredSharedVolumeFingerprint: null },
   }]);
 });
 
 test('fork is marked as a new placement and refuses a cordoned host', async () => {
   // loadSbx; the snapshot command and completion are stubbed above so the real
   // handler reaches its reservation without waiting 180 seconds.
-  selectQueue = [[source]];
+  selectQueue = [
+    [source], [], [], // unlocked source + current attachment truth
+    [source], // locked source; transaction attachment truth uses execute()
+  ];
 
   const response = await app.request('/sbx_source/fork', { method: 'POST' });
 
@@ -125,6 +134,6 @@ test('fork is marked as a new placement and refuses a cordoned host', async () =
   expect(await response.json()).toMatchObject({ code: 'capacity' });
   expect(reservations).toEqual([{
     hostId: 'host_cordoned',
-    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true },
+    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true, requiredSharedVolumeFingerprint: null },
   }]);
 });

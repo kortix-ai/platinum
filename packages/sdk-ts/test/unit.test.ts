@@ -8,13 +8,13 @@ import {
   PlatinumTimeoutError, PlatinumConnectionError,
 } from '../src/index.js';
 
-type Call = { method: string; url: URL; body?: string };
+type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
 
 /** fetch stub that records calls and answers from a route table. */
 function mockFetch(routes: (call: Call) => Response | Promise<Response>) {
   const calls: Call[] = [];
   const f = (async (url: any, init?: any) => {
-    const call: Call = { method: init?.method ?? 'GET', url: new URL(String(url)), body: init?.body };
+    const call: Call = { method: init?.method ?? 'GET', url: new URL(String(url)), body: init?.body, headers: new Headers(init?.headers) };
     calls.push(call);
     return routes(call);
   }) as typeof fetch;
@@ -70,6 +70,75 @@ describe('constructor', () => {
     } finally {
       if (prev === undefined) delete process.env.PT_API_URL; else process.env.PT_API_URL = prev;
     }
+  });
+});
+
+describe('Shared Volumes', () => {
+  test('serializes named create, explicit create-time attachment, and direct file APIs without dropping subpath/mode', async () => {
+    const { dn, calls } = client((call) => {
+      if (call.url.pathname === '/v1/volumes/vol_1/files/download') return new Response('dataset', { status: 200 });
+      return json(200, { id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available' });
+    });
+    await dn.volumes.create({ name: 'project-data', type: 'shared', size_gb: 20 });
+    await dn.volumes.resize('vol_1', 25);
+    await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' }] });
+    await dn.volumes.attach('vol_1', 'sbx_1', { mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
+    await dn.volumes.files.mkdir('vol_1', 'datasets');
+    const response = await dn.volumes.files.download('vol_1', 'datasets/a.txt');
+    expect(await response.text()).toBe('dataset');
+
+    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'project-data', type: 'shared', size_gb: 20 });
+    expect(JSON.parse(String(calls[1].body))).toEqual({ size_gb: 25 });
+    expect(JSON.parse(String(calls[2].body)).volumes).toEqual([
+      { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
+    ]);
+    expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
+    expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
+  });
+
+  test('streaming download preserves typed errors instead of returning a failed Response', async () => {
+    const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
+    await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  test('adds the known length without buffering byte-like uploads and rejects unbounded streams', async () => {
+    const { dn, calls } = client(() => json(200, { path: 'datasets/a.bin', size_bytes: 3 }));
+    const body = new Uint8Array([1, 2, 3]);
+    await dn.volumes.files.upload('vol_1', 'datasets/a.bin', body);
+    expect(calls[0].headers?.get('content-length')).toBe('3');
+    expect(calls[0].body).toBe(body);
+
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(body); controller.close(); } });
+    await expect(dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream))
+      .rejects.toMatchObject({ code: 'content_length_required' });
+    await dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream, { contentLength: 3 });
+    expect(calls[1].headers?.get('content-length')).toBe('3');
+    expect(calls[1].body).toBe(stream);
+  });
+
+  test('serializes explicit volume snapshot create, restore, list, and delete', async () => {
+    const { dn, calls } = client(() => json(200, { id: 'vsnap_1', volume_id: 'vol_1', state: 'ready' }));
+    await dn.volumes.snapshots.create('vol_1');
+    await dn.volumes.snapshots.list('vol_1');
+    await dn.volumes.snapshots.restore('vol_1', 'vsnap_1');
+    await dn.volumes.snapshots.delete('vol_1', 'vsnap_1');
+    expect(calls.map((call) => [call.method, call.url.pathname])).toEqual([
+      ['POST', '/v1/volumes/vol_1/snapshots'],
+      ['GET', '/v1/volumes/vol_1/snapshots'],
+      ['POST', '/v1/volumes/vol_1/snapshots/vsnap_1/restore'],
+      ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
+    ]);
+  });
+
+  test('surfaces asynchronous deletion and can request only in-progress tombstones', async () => {
+    const { dn, calls } = client((call) => call.method === 'DELETE'
+      ? json(202, { id: 'vol_1', state: 'deleting' })
+      : json(200, [{ id: 'vol_1', name: 'project', type: 'shared', state: 'deleting', deletion_started_at: '2026-08-24T00:00:00Z' }]));
+    await dn.volumes.list({ includeDeleting: true });
+    const deletion = await dn.volumes.delete('vol_1');
+    expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
+    expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
+    expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
   });
 });
 

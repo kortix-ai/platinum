@@ -19,7 +19,7 @@ import asyncio
 import json as _json
 import os
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union, cast
 
 import httpx
 
@@ -35,6 +35,8 @@ from . import (
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
+    _SHARE_TIMEOUT,
+    _shared_volume_upload_headers,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
     # table (_ProcStreamer), shared with the sync client so the two halves
@@ -99,7 +101,8 @@ class AsyncPlatinum:
     async def request(self, method: str, path: str, *,
                       json: Optional[dict[str, Any]] = None,
                       query: Optional[Dict[str, Any]] = None,
-                      content: Optional[_Bytes] = None,
+                      content: Optional[Any] = None,
+                      headers: Optional[Dict[str, str]] = None,
                       raw: bool = False,
                       timeout: Optional[float] = None) -> Any:
         """Async twin of Platinum.request — same semantics and error mapping."""
@@ -108,6 +111,8 @@ class AsyncPlatinum:
             kwargs["json"] = json
         if content is not None:
             kwargs["content"] = content
+        if headers is not None:
+            kwargs["headers"] = headers
         if query:
             params = {k: v for k, v in query.items() if v is not None and v != ""}
             if params:
@@ -158,6 +163,7 @@ class _AsyncSandboxes:
                      env: Optional[dict[str, Any]] = None,
                      env_vars: Optional[dict[str, Any]] = None,
                      volume_ids: Optional[List[str]] = None,
+                     volumes: Optional[List[dict[str, Any]]] = None,
                      ssh_keys: Optional[List[str]] = None,
                      language: Optional[str] = None,
                      parent_id: Optional[str] = None,
@@ -187,7 +193,7 @@ class _AsyncSandboxes:
         for k, v in (
             ("type", type), ("region", region), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids),
+            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
@@ -467,29 +473,128 @@ class _AsyncVolumes:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, size_gb: Optional[int] = None, mount_path: Optional[str] = None,
-                     sandbox_id: Optional[str] = None, host_id: Optional[str] = None) -> dict[str, Any]:
+    async def create(self, name: Optional[str] = None, *, type: str = "local", size_gb: Optional[int] = None,
+                     mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
+                     host_id: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
-                                     json=_compact({"size_gb": size_gb, "mount_path": mount_path,
+                                     json=_compact({"name": name, "type": type, "size_gb": size_gb, "mount_path": mount_path,
                                                     "sandbox_id": sandbox_id, "host_id": host_id})))
 
-    async def list(self, include_deleted: bool = False) -> list[dict[str, Any]]:
-        return cast("list[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
-                                     query={"include_deleted": "true" if include_deleted else None}))
+    async def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
+                                     query={"include_deleted": "true" if include_deleted else None,
+                                            "include_deleting": "true" if include_deleting else None}))
 
     async def get(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{volume_id}"))
 
+    async def get_by_name(self, name: str) -> dict[str, Any]:
+        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
+
+    async def rename(self, volume_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
+
+    async def resize(self, volume_id: str, size_gib: int) -> dict[str, Any]:
+        """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib}))
+
     async def delete(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
 
-    async def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
-                                     json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
+    async def attachments(self, volume_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{volume_id}/attachments"))
 
-    async def detach(self, volume_id: str) -> dict[str, Any]:
+    async def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
+                     subpath: Optional[str] = None, mode: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
+                                     json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
+                                                    "subpath": subpath, "mode": mode})))
+
+    async def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
+                     mount_path: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/volumes/{volume_id}/detach", json={}))
+            "POST", f"/v1/volumes/{volume_id}/detach", json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
+
+    async def create_snapshot(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={}))
+
+    async def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{volume_id}/snapshots"))
+
+    async def restore_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore", json={}))
+
+    async def delete_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
+
+    async def upload(self, volume_id: str, path: str, content: Any, *,
+                     content_type: Optional[str] = None, content_length: Optional[int] = None,
+                     timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """Upload bytes or an async stream without SDK buffering.
+
+        Byte payloads infer their length. Async iterators must pass
+        ``content_length`` because HTTP chunking cannot satisfy the server's
+        pre-admission quota check.
+        """
+        return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{volume_id}/files",
+                                     query={"path": path}, content=content,
+                                     headers=_shared_volume_upload_headers(content, content_type, content_length),
+                                     timeout=timeout))
+
+    async def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
+        return cast(bytes, await self._c.request("GET", f"/v1/volumes/{volume_id}/files/download",
+                                                 query={"path": path}, raw=True, timeout=timeout))
+
+    async def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
+                              timeout: float = _SHARE_TIMEOUT) -> AsyncIterator[bytes]:
+        """Yield a Shared Volume file without buffering it in the SDK."""
+        try:
+            async with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{volume_id}/files/download",
+                                             params={"path": path}, timeout=timeout) as response:
+                if response.status_code >= 400:
+                    try: body: Any = response.json()
+                    except Exception: body = response.text
+                    raise _error_from_response("GET", f"/v1/volumes/{volume_id}/files/download", response.status_code, body)
+                async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+                    yield chunk
+        except PlatinumError:
+            raise
+        except httpx.TimeoutException as e:
+            raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
+        except httpx.HTTPError as e:
+            raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
+
+    async def stat(self, volume_id: str, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{volume_id}/files/stat", query={"path": path}))
+
+    async def list_files(self, volume_id: str, *, path: Optional[str] = None,
+                         cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{volume_id}/files",
+                                     query={"path": path, "cursor": cursor, "limit": limit}))
+
+    async def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/mkdir", json={"path": path}))
+
+    async def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}/files",
+                                     json={"path": path, "recursive": recursive}))
+
+    async def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/copy",
+                                     json={"source_path": source_path, "destination_path": destination_path}))
+
+    async def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/move",
+                                     json={"source_path": source_path, "destination_path": destination_path}))
+
+    async def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
+                      content_type: Optional[str] = None) -> dict[str, Any]:
+        if operation != "download":
+            raise ValueError("Shared Volume upload presigns are disabled; use upload()")
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
+                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
+                                                    "content_type": content_type})))
 
 
 # ───────────────────────── sandbox handle ─────────────────────────
@@ -581,13 +686,13 @@ class AsyncSandbox:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
                                      json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    async def fork(self) -> dict[str, Any]:
+    async def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/fork", json={}))
+            "POST", f"/v1/sandboxes/{self.id}/fork", json=_compact({"volume_policy": volume_policy})))
 
-    async def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
+    async def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
-                                     json={"snapshot_id": snapshot_id} if snapshot_id else {}))
+                                     json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
 
     async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                        clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:

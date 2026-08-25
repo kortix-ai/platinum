@@ -30,13 +30,15 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
-import { sandboxes, hostCommands, volumes, hosts, auditEvents, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas } from './db/schema';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
+import { findVolumeMountPathCollision } from './volumeMountPaths';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import {
@@ -45,16 +47,32 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits } from './config';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState } from './billingFinalize';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
+import { openSharedVolumeStorage } from './sharedVolumeStorage';
+import {
+  dispatchPendingSharedVolumeAttachments,
+  moveSharedVolumeAttachmentsToHost,
+  repairLegacySharedVolumeReplayAttachments,
+  sharedVolumeAttachmentManifest,
+} from './sharedVolumeAttachmentDispatch';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
+// Object storage deletion is intentionally bounded. A control-plane reaper
+// must never turn one tenant's huge prefix into an unbounded request or hold
+// the 10-second fleet reconciliation loop hostage.
+export const SHARED_VOLUME_REAP_OBJECTS_PER_PAGE = 100;
+export const SHARED_VOLUME_REAP_VOLUMES_PER_PASS = 2;
+let sharedVolumeReapRunning = false;
+let sharedVolumeUsageReconcileRunning = false;
+let lastSharedVolumeUsageReconcileAt = 0;
+const SHARED_UPLOAD_STALE_MS = 60 * 60_000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
 // whatever it was doing as unrecoverable and fail it over. Intentionally longer
@@ -479,6 +497,501 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
   }
   if (s3Keys.length) void reapS3Keys(s3Keys);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
+}
+
+/**
+ * Reap tombstoned Shared Volume data a bounded page at a time.
+ *
+ * The database tombstone is the source of truth: a CP crash or an S3 outage
+ * leaves the row observable and eligible for the next pass. `removeVolumePage`
+ * always lists from the isolated prefix again, so partial deletes are safe to
+ * retry without persisting an invalidated S3 continuation token.
+ */
+export async function reapDeletedSharedVolumes(): Promise<void> {
+  if (sharedVolumeReapRunning) return;
+  sharedVolumeReapRunning = true;
+  try {
+    const namespaceFingerprint = configuredSharedVolumeFingerprint();
+    const candidates = await db.execute(sql`
+      SELECT v.id, v.org_id, v.storage_config_fingerprint
+        FROM ${volumes} v
+       WHERE v.type = 'shared'
+         AND v.deleted_at IS NOT NULL
+         AND v.deletion_completed_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM ${volumeAttachments} a
+            WHERE a.volume_id = v.id
+              AND a.detached_at IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM volume_write_leases w
+            WHERE w.volume_id = v.id
+              AND w.expires_at > NOW()
+         )
+       ORDER BY v.deletion_started_at NULLS FIRST, v.deleted_at
+       LIMIT ${SHARED_VOLUME_REAP_VOLUMES_PER_PASS}
+    `) as Array<{ id: string; org_id: string; storage_config_fingerprint: string | null }>;
+
+    for (const volume of candidates) {
+      if (!namespaceFingerprint || volume.storage_config_fingerprint !== namespaceFingerprint) {
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume storage configuration does not match the volume namespace'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+        continue;
+      }
+      const store = openSharedVolumeStorage(volume.org_id, volume.id);
+      if (!store) {
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume object storage is unavailable'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+        continue;
+      }
+      try {
+        // Snapshot generations live beneath the same stable volume namespace.
+        // Reap them with data; otherwise a deleted volume leaks immutable
+        // objects forever after the FK cascade removes its DB snapshots.
+        const result = await store.removeVolumePage(SHARED_VOLUME_REAP_OBJECTS_PER_PAGE);
+        if (result.remaining) {
+          // Progress is observable via a cleared error while the tombstone
+          // remains in state=deleted. A later cycle starts the next page.
+          await db.execute(sql`
+            UPDATE ${volumes}
+               SET deletion_error = NULL
+             WHERE id = ${volume.id}
+               AND deletion_completed_at IS NULL
+          `);
+        } else {
+          await db.transaction(async (tx) => {
+            // Provider deletion is the quota-release point. Keep snapshot rows
+            // charged until the volume namespace is confirmed empty, then make
+            // the snapshot tombstones and parent completion atomic.
+            // DESTROY(shared-volume-parent-reap-snapshots): the owning volume is
+            // already user-tombstoned and removeVolumePage just proved its
+            // complete provider namespace (live data plus generations) empty.
+            await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(and(
+              eq(volumeSnapshots.volumeId, volume.id),
+              sql`${volumeSnapshots.deletedAt} IS NULL`,
+            ));
+            await tx.execute(sql`
+              UPDATE ${volumes}
+                 SET deletion_completed_at = NOW(), deletion_error = NULL
+               WHERE id = ${volume.id}
+                 AND deletion_completed_at IS NULL
+            `);
+          });
+          console.log(`[reconciler] reaped shared volume ${volume.id}`);
+        }
+      } catch {
+        // Do not surface provider text: it can disclose endpoint/bucket
+        // topology. The stable message is enough for users/operators to see
+        // that deletion is pending and will be retried.
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume object deletion failed; retrying'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+      }
+    }
+    // Direct PUT stages outside the live object before atomic copy. If the CP
+    // dies between those steps, remove the orphan after an hour. This scans the
+    // one dedicated global staging prefix—not tenant data or snapshots.
+    const [anyShared] = await db.select({ id: volumes.id, orgId: volumes.orgId })
+      .from(volumes).where(eq(volumes.type, 'shared')).limit(1);
+    if (anyShared) {
+      const store = openSharedVolumeStorage(anyShared.orgId, anyShared.id);
+      if (store) await store.reapStaleUploads(new Date(Date.now() - SHARED_UPLOAD_STALE_MS));
+    }
+  } catch (error: any) {
+    console.warn(`[reconciler] shared-volume reaper failed: ${error?.message ?? 'unknown error'}`);
+  } finally {
+    sharedVolumeReapRunning = false;
+  }
+}
+
+/** Compare DB quota accounting with physical object-store bytes. Positive
+ * unexplained drift is repaired conservatively and can trip the global write
+ * lock. This runs out-of-band so provider latency cannot stall fleet health. */
+export async function reconcileSharedVolumeUsage(): Promise<void> {
+  if (sharedVolumeUsageReconcileRunning) return;
+  sharedVolumeUsageReconcileRunning = true;
+  try {
+    const orgRows = await selectSharedVolumeUsageOrgIds();
+    const threshold = cfgNumber(K.SHARED_VOLUME_RECONCILE_DRIFT_GIB) * 1024 ** 3;
+    for (const { org_id: orgId } of orgRows) {
+      try {
+        const rows = await db.select().from(volumes).where(and(
+          eq(volumes.orgId, orgId), eq(volumes.type, 'shared'),
+          sql`${volumes.deletionCompletedAt} IS NULL`,
+        ));
+        let actualBytes = 0;
+        let capBreach = false;
+        const limits = sharedVolumeLimits(orgId);
+        for (const volume of rows) {
+          const store = openSharedVolumeStorage(orgId, volume.id);
+          if (!store) throw new Error('shared volume object storage unavailable');
+          const [actual, live] = await Promise.all([store.physicalUsage(), store.usage()]);
+          actualBytes += actual.sizeBytes;
+          if (live.sizeBytes > Math.min(volume.sizeGb, limits.sharedVolumeMaxSizeGiB) * 1024 ** 3) capBreach = true;
+          // Repair the authoritative live-prefix projection. Snapshot and
+          // staged bytes remain separately accounted by their rows/reservations.
+          await db.update(volumes).set({ usageBytes: live.sizeBytes, objectCount: live.objectCount, usageUpdatedAt: new Date() }).where(eq(volumes.id, volume.id));
+        }
+        const accounted = await db.execute(sql`
+          SELECT
+            COALESCE((SELECT SUM(usage_bytes) FROM volumes WHERE org_id = ${orgId} AND type = 'shared' AND deletion_completed_at IS NULL), 0)::bigint
+            + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots WHERE org_id = ${orgId} AND type = 'shared' AND deleted_at IS NULL), 0)::bigint
+            + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations WHERE org_id = ${orgId} AND expires_at > NOW()), 0)::bigint AS bytes
+        `) as Array<{ bytes: string | number }>;
+        const accountedBytes = Number(accounted[0]?.bytes ?? 0);
+        const driftBytes = actualBytes - accountedBytes;
+        await db.insert(sharedVolumeUsageReconciliation).values({ orgId, accountedBytes, actualBytes, driftBytes, checkedAt: new Date(), error: null })
+          .onConflictDoUpdate({ target: sharedVolumeUsageReconciliation.orgId, set: { accountedBytes, actualBytes, driftBytes, checkedAt: new Date(), error: null } });
+        const aggregateBreach = actualBytes > limits.sharedVolumeMaxTotalGiB * 1024 ** 3;
+        if ((driftBytes > threshold || capBreach || aggregateBreach) && !cfgBool(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK)) {
+          await setConfig(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK, true, 'shared-volume-reconciler');
+          await auditRaw({ orgId, action: 'shared_volume.emergency_write_lock', actorType: 'system', resourceType: 'shared_volume_quota', metadata: { accounted_bytes: accountedBytes, actual_bytes: actualBytes, drift_bytes: driftBytes } }, { sync: true });
+          console.error(`[reconciler] Shared Volume drift ${driftBytes} bytes for org ${orgId}; emergency write lock enabled`);
+        }
+      } catch (error: any) {
+        await db.insert(sharedVolumeUsageReconciliation).values({ orgId, checkedAt: new Date(), error: 'reconciliation failed' })
+          .onConflictDoUpdate({ target: sharedVolumeUsageReconciliation.orgId, set: { checkedAt: new Date(), error: 'reconciliation failed' } });
+        console.warn(`[reconciler] Shared Volume usage reconciliation failed for org ${orgId}: ${error?.message ?? error}`);
+      }
+    }
+  } finally {
+    sharedVolumeUsageReconcileRunning = false;
+  }
+}
+
+/** Select a bounded, durable round-robin batch for provider reconciliation.
+ * Organizations without a recorded check run first; after each attempted
+ * reconciliation updates checked_at, the oldest checked organizations rotate
+ * to the front on the next pass. org_id makes equal timestamps deterministic. */
+export async function selectSharedVolumeUsageOrgIds(limit = 200): Promise<Array<{ org_id: string }>> {
+  return await db.execute(sql`
+    SELECT v.org_id
+      FROM ${volumes} v
+      LEFT JOIN ${sharedVolumeUsageReconciliation} r ON r.org_id = v.org_id
+     WHERE v.type = 'shared' AND v.deletion_completed_at IS NULL
+     GROUP BY v.org_id, r.checked_at
+     ORDER BY r.checked_at ASC NULLS FIRST, v.org_id ASC
+     LIMIT ${limit}
+  `) as Array<{ org_id: string }>;
+}
+
+/**
+ * Converge Shared Volume attachment rows from terminal host commands.
+ *
+ * The request path can return 202 after its bounded wait, but the command may
+ * complete immediately after. Matching the persisted attachment id carried in
+ * the host payload makes recovery independent of the original HTTP worker.
+ */
+export async function reconcileSharedVolumeAttachments(): Promise<void> {
+  // Rolling repair for rows written by the pre-replay state machine. Those
+  // rows advertised `attached` plus this exact error after a failed start, so
+  // neither terminal-command reconciliation nor the pending dispatcher could
+  // ever see them. Keep the repair exact, host-fenced, and bounded so unrelated
+  // attachment errors and one tenant's large attachment set cannot monopolize
+  // the fleet reconciliation cycle.
+  const repairedReplay = await repairLegacySharedVolumeReplayAttachments(db);
+  const attached = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'attached',
+           attached_at = COALESCE(a.attached_at, NOW()),
+           updated_at = NOW(),
+           error = NULL
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'pending'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_attach'
+       AND c.status = 'done'
+    RETURNING a.id
+  `);
+  const failedAttach = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'failed',
+           error = COALESCE(c.error_message, 'shared attach failed'),
+           detached_at = NOW(),
+           updated_at = NOW()
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'pending'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_attach'
+       AND c.status = 'failed'
+    RETURNING a.id
+  `);
+  const detached = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'detached', detached_at = NOW(), updated_at = NOW(), error = NULL
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'detaching'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_detach'
+       AND c.status = 'done'
+    RETURNING a.id
+  `);
+  const failedDetach = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'attached',
+           error = COALESCE(c.error_message, 'shared detach failed'),
+           updated_at = NOW()
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'detaching'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_detach'
+       AND c.status = 'failed'
+    RETURNING a.id
+  `);
+  const total = (attached as any[]).length + (failedAttach as any[]).length + (detached as any[]).length + (failedDetach as any[]).length;
+  // Local hot-attach/detach uses the same persisted attachment id. The HTTP
+  // request may return 202 before the host completes, so the reconciler must
+  // converge both the history row and the legacy Local Volume projection or a
+  // late success can leave a mounted disk looking available (and deletable).
+  const localTerminal = await db.execute(sql`
+    SELECT a.id AS attachment_id,
+           a.volume_id,
+           a.sandbox_id,
+           a.state AS attachment_state,
+           c.id AS command_id,
+           c.op,
+           c.status,
+           c.error_message,
+           c.result
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v ON v.id = a.volume_id AND v.type = 'local'
+      JOIN ${hostCommands} c ON c.payload->>'attachmentId' = a.id
+                            AND a.operation_command_id = c.id
+                            AND a.host_id = c.host_id
+     WHERE a.detached_at IS NULL
+       AND a.state IN ('pending', 'detaching')
+       AND c.op IN ('volume.attach', 'volume.detach')
+       AND c.status IN ('done', 'failed')
+     ORDER BY c.finished_at ASC
+     LIMIT 200
+  `) as Array<{
+    attachment_id: string;
+    volume_id: string;
+    sandbox_id: string;
+    attachment_state: string;
+    command_id: string;
+    op: string;
+    status: string;
+    error_message: string | null;
+    result: Record<string, unknown> | null;
+  }>;
+  for (const row of localTerminal) {
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM ${volumes} WHERE id = ${row.volume_id} FOR UPDATE`);
+      const locked = await tx.select({
+        state: volumeAttachments.state,
+        operationCommandId: volumeAttachments.operationCommandId,
+      }).from(volumeAttachments).where(eq(volumeAttachments.id, row.attachment_id)).for('update');
+      if (locked[0]?.state !== row.attachment_state || locked[0]?.operationCommandId !== row.command_id) return;
+      if (row.op === 'volume.attach' && row.attachment_state === 'pending') {
+        if (row.status === 'done') {
+          await tx.update(volumes).set({
+            state: 'attached',
+            attachedTo: row.sandbox_id,
+            attachedDevicePath: typeof row.result?.device_path === 'string' ? row.result.device_path : null,
+            attachedAt: new Date(),
+          }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'attaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'pending')));
+        } else {
+          await tx.update(volumes).set({ state: 'available', attachedTo: null, attachedDevicePath: null, attachedAt: null }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'attaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'failed', error: row.error_message ?? 'local attach failed', detachedAt: new Date(), updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'pending')));
+        }
+      } else if (row.op === 'volume.detach' && row.attachment_state === 'detaching') {
+        if (row.status === 'done') {
+          await tx.update(volumes).set({ state: 'available', attachedTo: null, attachedDevicePath: null, attachedAt: null }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'detaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching')));
+        } else {
+          await tx.update(volumes).set({ state: 'attached' }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'detaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'attached', error: row.error_message ?? 'local detach failed', updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching')));
+        }
+      }
+    });
+  }
+  const reconciledTotal = total + localTerminal.length + repairedReplay.length;
+  if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
+
+  // A lifecycle completion is only the fast handoff. CP restarts, command
+  // completion retries and a host move can all leave a valid desired row with
+  // no command. Dispatch a bounded batch every cycle; row locks plus host-local
+  // unfinished-command dedupe keep this idempotent across blue/green overlap.
+  const dispatched = await dispatchPendingSharedVolumeAttachments();
+  if (dispatched) console.log(`[reconciler] dispatched ${dispatched} pending shared-volume attachment(s)`);
+}
+
+/**
+ * Make interrupted snapshot operations observable without guessing that a
+ * partial multi-object restore is safe. Create can fail closed and release the
+ * live-data barrier; restore/delete retain it for an exact idempotent retry.
+ */
+export async function reconcileSharedVolumeSnapshotOperations(): Promise<void> {
+  const stale = await db.execute(sql`
+    SELECT id, snapshot_operation, snapshot_operation_id
+      FROM ${volumes}
+     WHERE type = 'shared'
+       AND deleted_at IS NULL
+       AND snapshotting_at < NOW() - INTERVAL '5 minutes'
+       AND snapshot_operation IS NOT NULL
+       AND snapshot_operation_id IS NOT NULL
+       AND snapshot_operation_error IS NULL
+     ORDER BY snapshotting_at
+     LIMIT 100
+  `) as Array<{ id: string; snapshot_operation: 'create' | 'restore' | 'delete'; snapshot_operation_id: string }>;
+
+  for (const candidate of stale) {
+    await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        SELECT snapshot_operation, snapshot_operation_id, snapshot_operation_error
+          FROM ${volumes}
+         WHERE id = ${candidate.id}
+           AND snapshotting_at < NOW() - INTERVAL '5 minutes'
+         FOR UPDATE
+      `) as Array<{
+        snapshot_operation: 'create' | 'restore' | 'delete' | null;
+        snapshot_operation_id: string | null;
+        snapshot_operation_error: string | null;
+      }>;
+      const row = rows[0];
+      if (!row || row.snapshot_operation_error !== null
+        || row.snapshot_operation !== candidate.snapshot_operation
+        || row.snapshot_operation_id !== candidate.snapshot_operation_id) return;
+
+      if (row.snapshot_operation === 'create') {
+        await tx.update(volumeSnapshots).set({
+          state: 'failed',
+          error: 'snapshot creation interrupted; create a new snapshot',
+        }).where(and(
+          eq(volumeSnapshots.id, row.snapshot_operation_id),
+          eq(volumeSnapshots.volumeId, candidate.id),
+          eq(volumeSnapshots.state, 'creating'),
+        ));
+        await tx.update(volumes).set({
+          snapshottingAt: null,
+          snapshotOperation: null,
+          snapshotOperationId: null,
+          snapshotOperationRunId: null,
+          snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.id));
+        return;
+      }
+
+      const operation = row.snapshot_operation === 'restore' ? 'restore' : 'deletion';
+      await tx.update(volumes).set({
+        snapshotOperationError: `${operation} interrupted; retry this exact snapshot before writing`,
+        snapshottingAt: new Date(),
+      }).where(eq(volumes.id, candidate.id));
+    });
+  }
+  if (stale.length) console.warn(`[reconciler] reconciled ${stale.length} interrupted shared-volume snapshot operation(s)`);
+}
+
+/** Converge asynchronous offline Local Volume snapshot host operations. */
+export async function reconcileLocalVolumeSnapshotOperations(): Promise<void> {
+  const terminal = await db.execute(sql`
+    SELECT v.id AS volume_id, v.snapshot_operation, v.snapshot_operation_id,
+           c.command_id, c.status, c.result
+      FROM ${volumes} v
+      JOIN LATERAL (
+        SELECT hc.id AS command_id, status, result
+          FROM ${hostCommands} hc
+         WHERE hc.payload->>'volumeId' = v.id
+           AND hc.payload->>'snapshotId' = v.snapshot_operation_id
+           AND hc.id = v.snapshot_operation_run_id
+           AND hc.op IN ('volume.local_snapshot', 'volume.local_restore', 'volume.local_snapshot_delete')
+           AND hc.status IN ('done', 'failed', 'timeout', 'cancelled')
+         ORDER BY hc.created_at DESC
+         LIMIT 1
+      ) c ON true
+     WHERE v.type = 'local'
+       AND v.deleted_at IS NULL
+       AND v.snapshot_operation IS NOT NULL
+       AND v.snapshot_operation_id IS NOT NULL
+     LIMIT 100
+  `) as Array<{
+    volume_id: string; snapshot_operation: 'create' | 'restore' | 'delete';
+    snapshot_operation_id: string; command_id: string; status: string;
+    result: Record<string, unknown> | null;
+  }>;
+
+  for (const candidate of terminal) {
+    await db.transaction(async (tx) => {
+      const locked = await tx.execute(sql`
+        SELECT snapshot_operation, snapshot_operation_id, snapshot_operation_run_id
+          FROM ${volumes}
+         WHERE id = ${candidate.volume_id}
+         FOR UPDATE
+      `) as Array<{ snapshot_operation: string | null; snapshot_operation_id: string | null; snapshot_operation_run_id: string | null }>;
+      if (locked[0]?.snapshot_operation !== candidate.snapshot_operation
+        || locked[0]?.snapshot_operation_id !== candidate.snapshot_operation_id
+        || locked[0]?.snapshot_operation_run_id !== candidate.command_id) return;
+
+      if (candidate.status === 'done') {
+        if (candidate.snapshot_operation === 'create') {
+          const size = Number(candidate.result?.sizeBytes ?? 0);
+          await tx.update(volumeSnapshots).set({
+            state: 'ready', sizeBytes: Number.isSafeInteger(size) && size >= 0 ? size : 0,
+            objectCount: 1, error: null, completedAt: new Date(),
+          }).where(and(
+            eq(volumeSnapshots.id, candidate.snapshot_operation_id),
+            eq(volumeSnapshots.volumeId, candidate.volume_id),
+          ));
+        } else if (candidate.snapshot_operation === 'delete') {
+          // DESTROY(local-volume-snapshot-generation-delete): this is the
+          // named offline Local Volume snapshot generation, not a sandbox.
+          await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date(), error: null }).where(and(
+            eq(volumeSnapshots.id, candidate.snapshot_operation_id),
+            eq(volumeSnapshots.volumeId, candidate.volume_id),
+          ));
+        }
+        await tx.update(volumes).set({
+          snapshottingAt: null, snapshotOperation: null,
+          snapshotOperationId: null, snapshotOperationRunId: null, snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.volume_id));
+        return;
+      }
+
+      if (candidate.snapshot_operation === 'create') {
+        await tx.update(volumeSnapshots).set({
+          state: 'failed', error: 'offline Local Volume snapshot failed',
+        }).where(and(
+          eq(volumeSnapshots.id, candidate.snapshot_operation_id),
+          eq(volumeSnapshots.volumeId, candidate.volume_id),
+        ));
+        await tx.update(volumes).set({
+          snapshottingAt: null, snapshotOperation: null,
+          snapshotOperationId: null, snapshotOperationRunId: null, snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.volume_id));
+      } else {
+        await tx.update(volumes).set({
+          snapshottingAt: new Date(),
+          snapshotOperationError: `offline Local Volume snapshot ${candidate.snapshot_operation} failed; retry this exact snapshot`,
+        }).where(eq(volumes.id, candidate.volume_id));
+      }
+    });
+  }
+  if (terminal.length) console.log(`[reconciler] reconciled ${terminal.length} Local Volume snapshot operation(s)`);
 }
 
 export function startReconciler(): void {
@@ -908,6 +1421,28 @@ export async function cordonUnhealthyHosts(): Promise<void> {
   }
 }
 
+/** Release a Local Volume only after its sandbox is terminally deleted.
+ * `failed-start` remains restartable and therefore retains exclusive ownership
+ * of the host-local ext4 image. */
+export async function reconcileTerminalLocalVolumeLeases(client: any = db): Promise<string[]> {
+  // DESTROY(local-volume-lease-release) — the matched literal describes the
+  // already-deleted sandbox; this statement only releases a Local Volume row.
+  const rows = await client.execute(sql`
+    UPDATE ${volumes} v
+       SET attached_to = NULL,
+           state = 'available',
+           attached_device_path = NULL,
+           attached_at = NULL
+      FROM ${sandboxes} s
+     WHERE v.attached_to = s.id
+       AND v.type = 'local'
+       AND v.state = 'attached'
+       AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
+     RETURNING v.id
+  `) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
   // hide them and the scheduler skip them. We capture the transition as a
@@ -1093,7 +1628,7 @@ async function cycle(): Promise<void> {
   const lostSbx = await db.execute(sql`
     SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
            s.gpus, s.region, s.org_id, s.backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min
+           s.last_backup_at, s.backup_interval_min, s.backup_volume_attachment_manifest
       FROM ${sandboxes} s
       JOIN hosts h ON h.id = s.host_id
      WHERE s.state IN ('running', 'starting', 'resuming')
@@ -1107,6 +1642,29 @@ async function cycle(): Promise<void> {
   for (const row of (lostSbx as any[])) {
     const sbxId = row.id as string;
     const hasBackup = !!row.backup_s3_key;
+    const backupManifest = hasBackup
+      ? recoveryVolumeManifest(row.backup_volume_attachment_manifest)
+      : [];
+    if (hasBackup && (!backupManifest || backupManifest.some((entry) => entry.type === 'local'))) {
+      const reason = !backupManifest
+        ? 'backup volume attachment manifest is missing or corrupt'
+        : 'a Local Volume is host-pinned and cannot be moved to a replacement host';
+      const upd = await db.execute(sql`
+        UPDATE ${sandboxes}
+           SET state = 'failed-start', stopped_at = NOW(),
+               error_message = ${`automatic host-loss restore refused: ${reason}; original host disk and backup kept for explicit recovery`}
+         WHERE id = ${sbxId}
+           AND host_id = ${row.host_id}
+           AND state IN ('running', 'starting', 'resuming')
+           AND deleted_at IS NULL
+         RETURNING id
+      `);
+      if ((upd as any[]).length) {
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: ${reason} — refusing automatic re-placement`);
+      }
+      continue;
+    }
     // Staleness gate: only fires when the sandbox is configured for periodic
     // backups (backup_interval_min > 0). One-shot backups (interval = 0, set
     // explicitly by the user) don't have a "staleness" concept — they were
@@ -1178,27 +1736,69 @@ async function cycle(): Promise<void> {
       const { templates: tpl } = await import('./db/schema');
       const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
       if (!tplRow) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
         continue;
       }
-      // Release the old host's capacity FIRST (it's never coming back).
+      // Retarget the sandbox, its stable Shared attachment identities, and the
+      // restore command as one commit. A host-loss recovery cannot otherwise
+      // restore a guest on the target while attachment rows still point at the
+      // lost host (or duplicate them after the completion arrives).
+      let claimed = false;
+      try {
+        claimed = await db.transaction(async (tx) => {
+          const [locked] = await tx.select({
+            hostId: sandboxes.hostId,
+            state: sandboxes.state,
+            deletedAt: sandboxes.deletedAt,
+            backupVolumeAttachmentManifest: sandboxes.backupVolumeAttachmentManifest,
+          })
+            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
+          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+          const lockedManifest = recoveryVolumeManifest(locked.backupVolumeAttachmentManifest);
+          if (!lockedManifest || !backupManifest || !recoveryManifestsEqual(lockedManifest, backupManifest)) {
+            throw new Error('backup volume attachment manifest changed before host-loss restore admission');
+          }
+          const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+          const volumeAttachmentManifest = await sharedVolumeAttachmentManifest(tx, sbxId);
+          const liveManifest = recoveryVolumeManifest(volumeAttachmentManifest);
+          if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+            throw new Error('current Shared Volume attachment set differs from the backup manifest');
+          }
+          await tx.update(sandboxes).set({
+            prevHostId: row.host_id,
+            hostId: sched.hostId,
+            vsockCid: sched.vsockCid,
+            internalIp: null,
+            state: 'restoring',
+            errorMessage: null,
+          }).where(eq(sandboxes.id, sbxId));
+          await enqueueHostCommand({
+            hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+            payload: {
+              sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+              kernelPath: (tplRow as any).kernelPath,
+              volumeAttachmentManifest,
+              volumeAttachmentsPreAdmitted: true,
+              supersededAttachmentIds,
+            },
+          }, tx);
+          return true;
+        });
+      } catch (error: any) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+        continue;
+      }
+      if (!claimed) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        continue;
+      }
+      // The previous host is past its loss grace, so release only after the
+      // target claim committed. The target reservation belongs to the restore.
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      await db.update(sandboxes).set({
-        prevHostId: row.host_id,
-        hostId: sched.hostId,
-        vsockCid: sched.vsockCid,
-        internalIp: null,
-        state: 'restoring',
-        errorMessage: null,
-      }).where(eq(sandboxes.id, sbxId));
-      await enqueueHostCommand({
-        hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-        payload: {
-          sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-          cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-          kernelPath: (tplRow as any).kernelPath,
-        },
-      });
+      wakeHost(sched.hostId);
       console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
     } else {
       // NO deletedAt. Marking it failed-start releases the capacity, which is
@@ -1596,26 +2196,37 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] swept ${(orphanVols as any[]).length} orphan pending volumes`);
   }
 
-  // 3.4) Detach volumes whose attached-to sandbox is dead (deleted /
-  // failed-start). hosts.ts's complete handler should do this on the
-  // state transition, but if a CH-died sandbox skipped that path (e.g. the
-  // synthetic-death notification raced or got dropped) the volume gets
-  // stranded in state=attached, attachedTo=<dead sbx> — un-deletable,
-  // un-re-attachable. Reconcile every cycle so it self-heals within 10s.
-  const strandedVols = await db.execute(sql`
-    UPDATE ${volumes} v
-       SET attached_to = NULL,
-           state = 'available',
-           attached_device_path = NULL,
-           attached_at = NULL
-      FROM ${sandboxes} s
-     WHERE v.attached_to = s.id
-       AND v.state = 'attached'
-       AND (s.deleted_at IS NOT NULL OR s.state IN ('deleted', 'failed-start'))
-     RETURNING v.id
-  `);
-  if ((strandedVols as any[]).length) {
-    console.log(`[reconciler] freed ${(strandedVols as any[]).length} stranded volumes`);
+  // Shared Volume deletion is explicitly asynchronous. The user-visible
+  // tombstone is committed by DELETE /v1/volumes/:id first; this bounded,
+  // idempotent pass eventually removes only that volume's isolated data
+  // namespace. It is deliberately detached from the control-loop await path:
+  // provider throttling must not delay host-loss/failover reconciliation.
+  void reapDeletedSharedVolumes();
+  if (Date.now() - lastSharedVolumeUsageReconcileAt >= 15 * 60_000) {
+    lastSharedVolumeUsageReconcileAt = Date.now();
+    void reconcileSharedVolumeUsage();
+  }
+
+  // An attach/detach request intentionally stops waiting after the command's
+  // visibility budget. The host can still complete after that HTTP response,
+  // so command completion—not request timing—is the authority for attachment
+  // state. This also releases a retry lease only after a definitive failure.
+  await reconcileSharedVolumeAttachments();
+
+  // A CP process can disappear after admitting a multi-object generation
+  // operation. Recover the admission state without ever declaring a partial
+  // restore consistent or writable.
+  await reconcileSharedVolumeSnapshotOperations();
+  await reconcileLocalVolumeSnapshotOperations();
+
+  // 3.4) Release Local Volume leases only when their sandbox is terminally
+  // deleted. `failed-start` is recoverable: sandbox.start replays the same CH
+  // disk graph, so clearing its DB lease while that sandbox can resume lets a
+  // second VM acquire the same ext4 image. Cloud Hypervisor then rejects the
+  // second writer (or, without its lock, both guests would corrupt the disk).
+  const strandedVols = await reconcileTerminalLocalVolumeLeases(db);
+  if (strandedVols.length) {
+    console.log(`[reconciler] freed ${strandedVols.length} terminal Local Volume lease(s)`);
   }
 
   // 3.4b) Detach volumes whose attached sandbox MOVED to a different host. v1
@@ -2347,11 +2958,61 @@ async function cycle(): Promise<void> {
     // at worst one duplicate backup command (the host serialises them on
     // archiveGate and both write the same S3 key), never a wedge.
     try {
-      await enqueueHostCommand({
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
-        payload: { sandboxId: row.id },
+      const queued = await db.transaction(async (tx) => {
+        const lockedSandbox = await tx.execute(sql`
+          SELECT id, host_id, state, deleted_at
+            FROM ${sandboxes}
+           WHERE id = ${row.id}
+           FOR UPDATE
+        `) as Array<{ id: string; host_id: string | null; state: string; deleted_at: Date | null }>;
+        const locked = lockedSandbox[0];
+        if (!locked || locked.deleted_at || locked.state !== 'running' || !locked.host_id) return null;
+        const busy = await tx.execute(sql`
+          SELECT 1
+           WHERE EXISTS (
+             SELECT 1 FROM ${volumeAttachments}
+              WHERE sandbox_id = ${row.id} AND detached_at IS NULL AND state <> 'attached'
+           ) OR EXISTS (
+             SELECT 1 FROM ${volumes}
+              WHERE attached_to = ${row.id} AND type = 'local' AND deleted_at IS NULL AND state <> 'attached'
+           ) OR EXISTS (
+             SELECT 1 FROM ${hostCommands}
+              WHERE sandbox_id = ${row.id} AND finished_at IS NULL
+                AND op IN ('volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach')
+           )
+        `) as Array<{ '?column?': number }>;
+        if (busy.length) {
+          // Defer rather than mark a backup failed. The next reconciler cycle
+          // will reclaim it once the attachment transition reaches a terminal
+          // state, preserving a point-in-time attachment manifest.
+          await tx.update(sandboxes).set({ backupState: null }).where(eq(sandboxes.id, row.id));
+          return null;
+        }
+        // Backups exclude volume bytes, but retain the exact attached metadata.
+        const [attachmentManifest] = await tx.execute(sql`
+          WITH attached AS (
+            SELECT a.volume_id AS "volumeId", v.type, a.mount_path AS "mountPath", a.subpath, a.mode
+              FROM ${volumeAttachments} a JOIN ${volumes} v ON v.id = a.volume_id
+             WHERE a.sandbox_id = ${row.id} AND a.detached_at IS NULL AND a.state = 'attached' AND v.deleted_at IS NULL
+            UNION ALL
+            SELECT v.id, v.type, COALESCE(v.mount_path, '/mnt/data'), '', 'rw'
+              FROM ${volumes} v
+             WHERE v.attached_to = ${row.id} AND v.type = 'local' AND v.state = 'attached' AND v.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM ${volumeAttachments} a WHERE a.volume_id=v.id AND a.sandbox_id=${row.id} AND a.detached_at IS NULL)
+          )
+          SELECT COALESCE(jsonb_agg(jsonb_build_object('volumeId', "volumeId", 'type', type, 'mountPath', "mountPath", 'subpath', subpath, 'mode', mode)), '[]'::jsonb) AS manifest
+            FROM attached
+        `) as Array<{ manifest: unknown }>;
+        await enqueueHostCommand({
+          hostId: locked.host_id, sandboxId: row.id, op: 'sandbox.backup',
+          payload: { sandboxId: row.id, volumeAttachmentManifest: attachmentManifest?.manifest ?? [] },
+        }, tx);
+        return locked.host_id;
       });
-      console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
+      if (queued) {
+        wakeHost(queued);
+        console.log(`[reconciler] backup queued: ${row.id} on ${queued}`);
+      }
     } catch (e: any) {
       console.warn(`[reconciler] backup enqueue failed for ${row.id} on ${row.host_id}: ${e?.message ?? e}`);
     }
@@ -3247,6 +3908,44 @@ const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
 // unbounded sweep tombstones rows whose deletes then rot in the queue.
 const AUTO_DELETE_PER_HOST = 16;
 
+type RecoveryVolumeAttachment = {
+  volumeId: string;
+  type: 'local' | 'shared';
+  mountPath: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+};
+
+// Backup manifests are historical JSON and therefore untrusted input. Automatic
+// recovery must never turn a corrupt row into a host command. This deliberately
+// accepts only the canonical shape emitted by sandbox backup capture.
+function recoveryVolumeManifest(value: unknown): RecoveryVolumeAttachment[] | null {
+  if (!Array.isArray(value)) return null;
+  const result: RecoveryVolumeAttachment[] = [];
+  const mounts = new Set<string>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') return null;
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.volumeId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(entry.volumeId)
+      || (entry.type !== 'local' && entry.type !== 'shared')
+      || typeof entry.mountPath !== 'string' || !entry.mountPath.startsWith('/')
+      || entry.mountPath.includes('//') || entry.mountPath.includes('\\')
+      || entry.mountPath.split('/').some((segment) => segment === '.' || segment === '..')
+      || typeof entry.subpath !== 'string' || entry.subpath.startsWith('/')
+      || entry.subpath.includes('//') || entry.subpath.includes('\\')
+      || entry.subpath.split('/').some((segment) => segment === '.' || segment === '..')
+      || (entry.mode !== 'rw' && entry.mode !== 'ro')
+      || findVolumeMountPathCollision(mounts, entry.mountPath) !== null) return null;
+    mounts.add(entry.mountPath);
+    result.push(entry as RecoveryVolumeAttachment);
+  }
+  return result.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
+}
+
+function recoveryManifestsEqual(a: RecoveryVolumeAttachment[], b: RecoveryVolumeAttachment[]): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /** How long after the reap a phantom stays eligible for automatic restore. */
 const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 
@@ -3277,8 +3976,9 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
-           s.backup_s3_key, s.last_backup_at, s.backup_interval_min, s.stopped_at
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+           s.backup_s3_key, s.backup_volume_attachment_manifest,
+           s.last_backup_at, s.backup_interval_min, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -3305,6 +4005,15 @@ export async function restorePhantomReaped(): Promise<void> {
 
   for (const row of (rows as any[])) {
     const sbxId = row.id as string;
+    const backupManifest = recoveryVolumeManifest(row.backup_volume_attachment_manifest);
+    if (!backupManifest) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: corrupt volume attachment manifest — refusing automatic restore`);
+      continue;
+    }
+    if (backupManifest.some((entry) => entry.type === 'local')) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: Local Volume requires its original host — refusing automatic re-placement`);
+      continue;
+    }
     // Same staleness rule as §1.5. interval = 0 (one-shot backup) has no
     // staleness concept — that backup was taken deliberately, so honour it.
     if (row.backup_interval_min > 0) {
@@ -3331,34 +4040,56 @@ export async function restorePhantomReaped(): Promise<void> {
       console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    // Stamp the fence and claim the row in ONE statement, re-checking the state
-    // we selected on. Two CPs (or a cycle overlapping itself) would otherwise
-    // both schedule the same sandbox and race two restores onto two hosts.
-    const claimed = await db.execute(sql`
-      UPDATE ${sandboxes}
-         SET state = 'restoring',
-             prev_host_id = host_id,
-             host_id = ${sched.hostId},
-             vsock_cid = ${sched.vsockCid},
-             internal_ip = NULL,
-             error_message = NULL,
-             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())
-       WHERE id = ${sbxId}
-         AND state = 'failed-start'
-         AND deleted_at IS NULL
-      RETURNING id
-    `);
-    if (!(claimed as any[]).length) continue;   // someone else got it
-
-    await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-    await enqueueHostCommand({
-      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-      payload: {
-        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-        kernelPath: (tplRow as any).kernelPath,
-      },
-    });
+    let claimed = false;
+    try {
+      await db.transaction(async (tx) => {
+        const locked = await tx.execute(sql`
+          SELECT state, host_id, stopped_at, backup_volume_attachment_manifest
+            FROM ${sandboxes}
+           WHERE id = ${sbxId} AND deleted_at IS NULL
+           FOR UPDATE
+        `) as any[];
+        const current = locked[0];
+        const lockedManifest = recoveryVolumeManifest(current?.backup_volume_attachment_manifest);
+        if (!current || current.state !== 'failed-start'
+          || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()
+          || !lockedManifest || !recoveryManifestsEqual(lockedManifest, backupManifest)) return;
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        const liveManifest = recoveryVolumeManifest(await sharedVolumeAttachmentManifest(tx, sbxId));
+        if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+          throw new Error('current Shared Volume attachment set differs from the backup manifest');
+        }
+        if (current.host_id) {
+          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest: backupManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
+          },
+        }, tx);
+        claimed = true;
+      });
+    } catch (error: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] phantom-restore ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+      continue;
+    }
+    if (!claimed) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      continue;
+    }
+    wakeHost(sched.hostId);
     const { recordHostEvent } = await import('./hostEvents');
     recordHostEvent({
       hostId: sched.hostId,
@@ -3992,8 +4723,9 @@ async function reconcileRestoringFailures(): Promise<void> {
          AND op = 'sandbox.restore_from_backup'
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
-           s.template_id, s.backup_s3_key, s.metadata, l.error_message
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+           s.template_id, s.backup_s3_key, s.backup_volume_attachment_manifest,
+           s.metadata, l.error_message
       FROM ${sandboxes} s
       JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
@@ -4014,6 +4746,23 @@ async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
+    const backupManifest = recoveryVolumeManifest(row.backup_volume_attachment_manifest);
+    if (!backupManifest || backupManifest.some((entry) => entry.type === 'local')) {
+      const reason = !backupManifest
+        ? 'backup volume attachment manifest is corrupt'
+        : 'Local Volume cannot be moved away from its original host during automatic restore retry';
+      await db.transaction(async (tx) => {
+        const ended = await tx.update(sandboxes).set({
+          state: 'failed-start', stoppedAt: new Date(),
+          errorMessage: `restore_from_backup stopped: ${reason}; backup kept for an explicit same-host recovery`,
+        }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'restoring'), eq(sandboxes.hostId, row.host_id)))
+          .returning({ id: sandboxes.id });
+        if (ended.length && row.host_id) {
+          await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+      });
+      continue;
+    }
     const md = (row.metadata ?? {}) as any;
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
@@ -4078,6 +4827,16 @@ async function reconcileRestoringFailures(): Promise<void> {
     // it; or a pending cmd on a host the row no longer references).
     try {
       await db.transaction(async (tx) => {
+        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
+          .from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
+        if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
+          throw new Error('sandbox restore generation changed before retry admission');
+        }
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, row.id, sched.hostId);
+        const liveManifest = recoveryVolumeManifest(await sharedVolumeAttachmentManifest(tx, row.id));
+        if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+          throw new Error('current Shared Volume attachment set differs from the backup manifest');
+        }
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
@@ -4096,6 +4855,9 @@ async function reconcileRestoringFailures(): Promise<void> {
             sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
             cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest: backupManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
           },
         }, tx);
       });
@@ -4103,6 +4865,7 @@ async function reconcileRestoringFailures(): Promise<void> {
       // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
       wakeHost(sched.hostId);
     } catch (e: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
     }
@@ -4947,8 +5710,9 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
-           s.region, s.backup_s3_key, s.last_backup_at, s.backup_interval_min
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+           s.region, s.backup_s3_key, s.backup_volume_attachment_manifest,
+           s.last_backup_at, s.backup_interval_min
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4968,6 +5732,17 @@ export async function restoreLostStopSnap(): Promise<void> {
 
   for (const row of (rows as any[])) {
     const sbxId = row.id as string;
+    const backupManifest = recoveryVolumeManifest(row.backup_volume_attachment_manifest);
+    if (!backupManifest) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: corrupt volume attachment manifest — refusing automatic restore`);
+      continue;
+    }
+    if (backupManifest.some((entry) => entry.type === 'local')) {
+      await db.update(sandboxes).set({
+        errorMessage: 'stop snapshot was lost; automatic backup restore was not attempted because a Local Volume is host-pinned. Use explicit same-host recovery.',
+      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start')));
+      continue;
+    }
     const intervalMin = Number(row.backup_interval_min ?? 0);
     const lastBackup = row.last_backup_at ? new Date(row.last_backup_at).getTime() : 0;
     const ageMs = Date.now() - lastBackup;
@@ -5005,26 +5780,47 @@ export async function restoreLostStopSnap(): Promise<void> {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    // Guarded on state so a concurrent user action (a delete, or a manual
-    // restore that already ran) is never overwritten by this sweep.
-    const upd = await db.execute(sql`
-      UPDATE ${sandboxes}
-         SET state = 'restoring', error_message = NULL,
-             prev_host_id = host_id, host_id = ${sched.hostId},
-             vsock_cid = ${sched.vsockCid}, internal_ip = NULL
-       WHERE id = ${sbxId} AND state = 'failed-start' AND deleted_at IS NULL
-      RETURNING id
-    `);
-    if (!(upd as any[]).length) continue;
-
-    await enqueueHostCommand({
-      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-      payload: {
-        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-        kernelPath: (tplRow as any).kernelPath,
-      },
-    });
+    let claimed = false;
+    try {
+      await db.transaction(async (tx) => {
+        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
+          .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
+        if (!locked || locked.state !== 'failed-start') return;
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        const liveManifest = recoveryVolumeManifest(await sharedVolumeAttachmentManifest(tx, sbxId));
+        if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+          throw new Error('current Shared Volume attachment set differs from the backup manifest');
+        }
+        if (locked.hostId) {
+          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
+          hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest: backupManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
+          },
+        }, tx);
+        claimed = true;
+      });
+    } catch (error: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+      continue;
+    }
+    if (!claimed) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      continue;
+    }
+    wakeHost(sched.hostId);
     recordHostEvent({
       hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
       message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,

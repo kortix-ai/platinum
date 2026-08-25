@@ -327,6 +327,12 @@ export const hosts = pgTable('hosts', {
   // asserting a reader that is no longer there. Absent ⇒ 0, every register and
   // every heartbeat.
   casTrashV: integer('cas_trash_v').notNull().default(0),
+  // Shared Volume mount capability and non-secret storage-identity hash.
+  // Both are replaced from every register/heartbeat. Missing fields mean an
+  // old/rolled-back agent, so the version falls to 0 and the fingerprint to
+  // NULL within one beat instead of preserving a stale compatible host.
+  sharedVolumeV: integer('shared_volume_v').notNull().default(0),
+  sharedVolumeConfigFingerprint: text('shared_volume_config_fingerprint'),
   // Regional L2 cache canary switch: does THIS host's heartbeat get real
   // endpoints, or an empty topology? A DEDICATED COLUMN, never a
   // `hosts.metadata` key, for the same reason proxyReachable (above) and
@@ -643,6 +649,14 @@ export const sandboxes = pgTable('sandboxes', {
   backupS3Key:        text('backup_s3_key'),
   backupS3Etag:       text('backup_s3_etag'),
   backupSizeBytes:    bigint('backup_size_bytes', { mode: 'number' }),
+  // The backup deliberately excludes attached volume bytes.  It does retain
+  // this immutable attachment manifest so restore-from-backup can replay the
+  // same Shared Volume mounts from control-plane authority.  Local Volume
+  // entries are retained for observability but restore refuses them unless a
+  // future freeze/detach implementation can prove their consistency.
+  backupVolumeAttachmentManifest: jsonb('backup_volume_attachment_manifest')
+    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
+    .notNull().default([]),
   // Per-sandbox backup interval. 0 disables continuous backup; the column
   // exists so org admins can override globally for compliance / cost reasons.
   backupIntervalMin:  integer('backup_interval_min').default(60),
@@ -848,6 +862,15 @@ export const hostCommands = pgTable('host_commands', {
 export const volumes = pgTable('volumes', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  // Immutable id addresses backing storage; this is the mutable, user-facing
+  // label.  The database enforces case-insensitive uniqueness among live rows.
+  // The DB-side legacy trigger turns this sentinel into local-<id> for an old
+  // control-plane binary during a rolling deploy/rollback. Current callers
+  // always provide a validated user-facing name.
+  name: text('name').notNull(),
+  // local keeps the pre-existing sparse ext4/virtio-blk behaviour.  shared is
+  // object-backed and deliberately has no host-local backing path.
+  type: text('type').notNull().default('local'), // local | shared
   // ON DELETE SET NULL: a soft-deleted volume still references its host
   // via FK; SET NULL keeps the audit row intact when the host is removed.
   // Live volumes block the host delete via the API handler's volume_count check.
@@ -855,6 +878,12 @@ export const volumes = pgTable('volumes', {
   sizeGb: integer('size_gb').notNull(),
   backingType: text('backing_type').notNull().default('local_nvme'), // 'local_nvme' | 'scaleway_sbs'
   backingPath: text('backing_path'),                                   // /var/platinum/data/volumes/<id>.ext4 once allocated
+  // Immutable non-secret identity of the endpoint/region/bucket/prefix that
+  // owned this Shared Volume at creation. Config drift must fail closed rather
+  // than silently remap the stable volume id into a different object namespace.
+  // NULL for Local Volumes and legacy Shared rows, which remain inaccessible
+  // until explicitly reconciled by a future operator migration.
+  storageConfigFingerprint: text('storage_config_fingerprint'),
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.
@@ -865,7 +894,73 @@ export const volumes = pgTable('volumes', {
   mountPath: text('mount_path').default('/mnt/data'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+  // Shared deletion is asynchronous: retain an observable tombstone while the
+  // isolated object namespace is being reaped.  Local rows leave these null.
+  deletionStartedAt: timestamp('deletion_started_at', { withTimezone: true }),
+  deletionCompletedAt: timestamp('deletion_completed_at', { withTimezone: true }),
+  deletionError: text('deletion_error'),
+  // Observable accounting is refreshed after every direct file API mutation.
+  // Mount-side writes bypass the control plane, so this is deliberately not a
+  // billing-grade hard quota until the host reports usage as well.
+  usageBytes: bigint('usage_bytes', { mode: 'number' }).notNull().default(0),
+  objectCount: integer('object_count').notNull().default(0),
+  usageUpdatedAt: timestamp('usage_updated_at', { withTimezone: true }),
+  // A short-lived, DB-authoritative write barrier used while a Shared Volume
+  // is copied to or restored from an immutable snapshot generation.
+  snapshottingAt: timestamp('snapshotting_at', { withTimezone: true }),
+  snapshotOperation: text('snapshot_operation'),
+  snapshotOperationId: text('snapshot_operation_id'),
+  snapshotOperationRunId: text('snapshot_operation_run_id'),
+  // A restore error deliberately retains the barrier: live data may be a
+  // partial multi-object generation until that exact restore is retried.
+  snapshotOperationError: text('snapshot_operation_error'),
+}, (t) => ({
+  // Soft-deleted names are reusable; live names are case-insensitive per org.
+  orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
+    .on(t.orgId, sql`lower(${t.name})`)
+    .where(sql`${t.deletedAt} is null`),
+  typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared')`),
+  snapshotOperationCk: check('volumes_snapshot_operation_ck', sql`
+    (${t.snapshotOperation} is null and ${t.snapshotOperationId} is null and ${t.snapshotOperationError} is null)
+    or
+    (${t.snapshotOperation} in ('create', 'restore', 'delete') and ${t.snapshotOperationId} is not null and ${t.snapshottingAt} is not null)
+  `),
+}));
+
+// Attachment history is independent from the old single-attach columns above.
+// Those columns remain the compatibility projection for local volumes while
+// shared volumes can be mounted concurrently on many sandbox/host pairs.
+export const volumeAttachments = pgTable('volume_attachments', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id, { onDelete: 'cascade' }),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  mountPath: text('mount_path').notNull(),
+  subpath: text('subpath').notNull().default(''),
+  mode: text('mode').notNull().default('rw'), // rw | ro
+  state: text('state').notNull().default('pending'), // pending | attached | detaching | detached | failed
+  error: text('error'),
+  operationCommandId: text('operation_command_id'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  attachedAt: timestamp('attached_at', { withTimezone: true }),
+  detachedAt: timestamp('detached_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // An attachment identity is idempotent while active; detached rows remain
+  // historical evidence and may be reattached later.
+  activeVolumeSandboxMountUq: uniqueIndex('volume_attachments_active_volume_sandbox_mount_uq')
+    .on(t.volumeId, t.sandboxId, t.mountPath)
+    .where(sql`${t.detachedAt} is null`),
+  // No two live volumes may claim the same guest mount path on one sandbox.
+  activeSandboxMountUq: uniqueIndex('volume_attachments_active_sandbox_mount_uq')
+    .on(t.sandboxId, t.mountPath)
+    .where(sql`${t.detachedAt} is null`),
+  volumeStateIdx: index('volume_attachments_volume_state_idx').on(t.volumeId, t.state),
+  sandboxStateIdx: index('volume_attachments_sandbox_state_idx').on(t.sandboxId, t.state),
+  operationCommandIdx: index('volume_attachments_operation_command_idx').on(t.operationCommandId).where(sql`${t.operationCommandId} is not null`),
+  modeCk: check('volume_attachments_mode_ck', sql`${t.mode} in ('rw', 'ro')`),
+  stateCk: check('volume_attachments_state_ck', sql`${t.state} in ('pending', 'attached', 'detaching', 'detached', 'failed')`),
+}));
 
 export const snapshots = pgTable('snapshots', {
   id: text('id').primaryKey(),
@@ -874,6 +969,12 @@ export const snapshots = pgTable('snapshots', {
   manifestSignature: text('manifest_signature').notNull(),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
   uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull(),
+  // Disk/memory snapshots never contain volume bytes.  The manifest is only
+  // attachment metadata, captured before the host snapshot command so a
+  // timeout-completion callback cannot lose it.
+  volumeAttachmentManifest: jsonb('volume_attachment_manifest')
+    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
+    .notNull().default([]),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),
@@ -974,6 +1075,79 @@ export const billingCustomers = pgTable('billing_customers', {
   createdAt:        timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+// Volume snapshots intentionally live independently from sandbox snapshots.
+// A `ready` Shared snapshot is an immutable S3 generation plus a manifest
+// written only after all source objects copied. Local snapshots are offline
+// verified ext4 reflinks retained on their pinned host.
+export const volumeSnapshots = pgTable('volume_snapshots', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  type: text('type').notNull(), // local | shared
+  state: text('state').notNull().default('creating'), // creating | ready | failed | deleted
+  manifestKey: text('manifest_key'),
+  objectCount: integer('object_count').notNull().default(0),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
+  // Physical storage includes immutable data objects and the manifest. Keep it
+  // separate from logical data size, which restore uses for volume accounting.
+  physicalBytes: bigint('physical_bytes', { mode: 'number' }).notNull().default(0),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  volumeCreatedIdx: index('volume_snapshots_volume_created_idx').on(t.volumeId, t.createdAt.desc()),
+  stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'failed', 'deleted')`),
+  typeCk: check('volume_snapshots_type_ck', sql`${t.type} in ('local', 'shared')`),
+}));
+
+// Bytes that have been admitted but are not yet reflected in volumes or
+// volume_snapshots. Reservations close the concurrent-upload/snapshot race:
+// every writer reserves under the org advisory lock before touching S3 and
+// releases only after durable accounting has been published (or the staged
+// prefix has been removed).
+export const sharedVolumeQuotaReservations = pgTable('shared_volume_quota_reservations', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').references(() => volumes.id, { onDelete: 'cascade' }),
+  kind: text('kind').notNull(), // upload | copy | snapshot | multipart
+  bytes: bigint('bytes', { mode: 'number' }).notNull(),
+  // Positive final growth of the live volume. `bytes` is physical aggregate
+  // reservation (including staging overlap); this independent delta closes
+  // cross-replica races against the logical per-volume maximum.
+  volumeBytes: bigint('volume_bytes', { mode: 'number' }).notNull().default(0),
+  objectCount: integer('object_count').notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  orgExpiryIdx: index('shared_volume_quota_reservations_org_expiry_idx').on(t.orgId, t.expiresAt),
+  nonNegativeCk: check('shared_volume_quota_reservations_nonnegative_ck', sql`${t.bytes} >= 0 AND ${t.volumeBytes} >= 0 AND ${t.objectCount} >= 0`),
+}));
+
+// Database-backed rate windows are intentionally not in-memory: multiple CP
+// replicas and blue-green overlap must share one organization bucket.
+export const sharedVolumeRateEvents = pgTable('shared_volume_rate_events', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  action: text('action').notNull(), // volume_create | snapshot_create
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgActionTimeIdx: index('shared_volume_rate_events_org_action_time_idx').on(t.orgId, t.action, t.createdAt.desc()),
+  actionCk: check('shared_volume_rate_events_action_ck', sql`${t.action} in ('volume_create', 'snapshot_create')`),
+}));
+
+// Reconciliation records the last actual object-store observation. The global
+// emergency lock is activated when unexplained positive drift crosses the
+// configured threshold; this row keeps the evidence operator-visible.
+export const sharedVolumeUsageReconciliation = pgTable('shared_volume_usage_reconciliation', {
+  orgId: text('org_id').primaryKey().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  accountedBytes: bigint('accounted_bytes', { mode: 'number' }).notNull().default(0),
+  actualBytes: bigint('actual_bytes', { mode: 'number' }).notNull().default(0),
+  driftBytes: bigint('drift_bytes', { mode: 'number' }).notNull().default(0),
+  checkedAt: timestamp('checked_at', { withTimezone: true }).defaultNow().notNull(),
+  error: text('error'),
+});
+
 // The org's live credit balance (µ$). Absent row == zero balance.
 export const creditAccounts = pgTable('credit_accounts', {
   orgId:                    text('org_id').primaryKey().references(() => bauthOrganization.id),
@@ -1020,6 +1194,15 @@ export const creditAccounts = pgTable('credit_accounts', {
   negativeSince:            timestamp('negative_since', { withTimezone: true }),
   updatedAt:                timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const volumeWriteLeases = pgTable('volume_write_leases', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  volumeExpiresIdx: index('volume_write_leases_volume_expires_idx').on(t.volumeId, t.expiresAt),
+}));
 
 // Per-user spend caps within an org (userSpendLimits.ts). Mirrors the per-org
 // limit columns on credit_accounts, keyed by (org_id, user_id). A row exists

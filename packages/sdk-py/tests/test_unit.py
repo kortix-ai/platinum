@@ -71,6 +71,102 @@ def test_share_removed_from_surface():
     assert not hasattr(AsyncSandbox(AsyncPlatinum(token="t", api_url="http://t"), "sbx_x"), "share")
 
 
+def test_shared_volumes_named_create_attachment_and_file_routes():
+    seen = []
+    def handler(req):
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, dict(req.url.params), body))
+        if req.url.path.endswith("/download"):
+            return httpx.Response(200, content=b"dataset")
+        return httpx.Response(200, json={"id": "vol_1", "name": "project", "type": "shared", "size_gb": 20, "state": "available"})
+    dn = make_client(handler)
+    dn.volumes.create("project", type="shared", size_gb=20)
+    dn.volumes.resize("vol_1", 25)
+    dn.sandboxes.create(template="pt-base", volumes=[{
+        "volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro",
+    }])
+    dn.volumes.attach("vol_1", "sbx_1", "/mnt/project", subpath="alice", mode="ro")
+    dn.volumes.mkdir("vol_1", "datasets")
+    assert dn.volumes.download("vol_1", "datasets/a") == b"dataset"
+    assert seen[0][3] == {"name": "project", "type": "shared", "size_gb": 20}
+    assert seen[1][3] == {"size_gb": 25}
+    assert seen[2][3]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
+    assert seen[3][3] == {"sandbox_id": "sbx_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}
+    assert seen[5][2]["path"] == "datasets/a"
+
+
+def test_async_shared_volumes_attachment_mapping():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content) if req.content else None)
+        return httpx.Response(200, json={"id": "sbx_1", "state": "running"})
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.sandboxes.create(template="pt-base", volumes=[{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}])
+    run(scenario())
+    assert seen[0]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
+
+
+def test_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
+    seen = []
+    def handler(req):
+        seen.append((dict(req.headers), req.content))
+        return httpx.Response(200, json={"path": "dataset.bin", "size_bytes": 3})
+
+    def chunks():
+        yield b"ab"
+        yield b"c"
+
+    dn = make_client(handler)
+    dn.volumes.upload("vol_1", "dataset.bin", b"abc")
+    assert seen[0][0]["content-length"] == "3"
+    assert seen[0][1] == b"abc"
+    dn.volumes.upload("vol_1", "stream.bin", chunks(), content_length=3)
+    assert seen[1][0]["content-length"] == "3"
+    assert seen[1][1] == b"abc"
+    with pytest.raises(ValueError, match="content_length"):
+        dn.volumes.upload("vol_1", "missing.bin", chunks())
+
+
+def test_async_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
+    seen = []
+    async def chunks():
+        yield b"ab"
+        yield b"c"
+
+    def handler(req):
+        seen.append((dict(req.headers), req.content))
+        return httpx.Response(200, json={"path": "dataset.bin", "size_bytes": 3})
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.volumes.upload("vol_1", "stream.bin", chunks(), content_length=3)
+            with pytest.raises(ValueError, match="content_length"):
+                await dn.volumes.upload("vol_1", "missing.bin", chunks())
+
+    run(scenario())
+    assert seen[0][0]["content-length"] == "3"
+    assert seen[0][1] == b"abc"
+
+
+def test_shared_volume_snapshot_routes_sync_and_async():
+    seen = []
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json={"id": "vsnap_1", "volume_id": "vol_1", "state": "ready"})
+    dn = make_client(handler)
+    dn.volumes.create_snapshot("vol_1")
+    dn.volumes.list_snapshots("vol_1")
+    dn.volumes.restore_snapshot("vol_1", "vsnap_1")
+    dn.volumes.delete_snapshot("vol_1", "vsnap_1")
+    assert seen == [
+        ("POST", "/v1/volumes/vol_1/snapshots"),
+        ("GET", "/v1/volumes/vol_1/snapshots"),
+        ("POST", "/v1/volumes/vol_1/snapshots/vsnap_1/restore"),
+        ("DELETE", "/v1/volumes/vol_1/snapshots/vsnap_1"),
+    ]
+
+
 # ── error mapping ──────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("status,code,cls", [

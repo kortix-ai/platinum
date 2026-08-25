@@ -147,6 +147,7 @@ func snapshotOrphanSweep() {
 		"casTrashV": cas.TrashWireVersion,
 		"secretsV":  secretsCapability(),
 	}
+	addSharedVolumeCapability(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		// Fail-closed: on ANY CP error we delete nothing this cycle.
 		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)
