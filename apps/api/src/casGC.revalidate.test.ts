@@ -26,6 +26,10 @@ import {
   quarantineInBatches, isNewReference,
   SAFETY_WINDOW_MS, DEDUP_REFRESH_MAX_AGE_MS, MAX_SWEEP_DURATION_MS,
   SWEEP_DURATION_ABORT, sweepDurationAbort,
+  MAX_QUARANTINE_PER_RUN, newQuarantinePlan, addToQuarantinePlan,
+  CAS_GC_CATCH_UP_DELAY_MS, nextCasGcSchedule,
+  newSweepLeaseGuard, SWEEP_LEASE_ABORT,
+  mergeQuarantineStop, quarantineStopKind,
 } from './casGC';
 
 const SHA = (n: number) => n.toString(16).padStart(64, '0');
@@ -241,4 +245,147 @@ test('the maximum sweep duration is an enforced fail-closed deadline', async () 
   expect(moved).toBe(1);
   expect(r.moved).toBe(1);
   expect(r.stoppedBy).toStartWith(SWEEP_DURATION_ABORT);
+});
+
+describe('the bucket sweep bounds phase 4 without weakening phase 3', () => {
+  test('the retained head is bounded, deterministic, and leaves the tail untouched', () => {
+    const plan = newQuarantinePlan();
+    addToQuarantinePlan(plan, 'chunks/00/a', 5, 100, 2);
+    addToQuarantinePlan(plan, 'chunks/00/b', 7, 101, 2);
+    addToQuarantinePlan(plan, 'chunks/00/c', 11, 102, 2);
+    addToQuarantinePlan(plan, 'chunks/00/d', 13, 103, 2);
+
+    // Full LIST classification totals remain complete; only phase 4 receives
+    // a stable lexical head. No candidate is moved or otherwise mutated here.
+    expect(plan.orphans).toBe(4);
+    expect(plan.bytesOrphan).toBe(36);
+    expect(plan.keys).toEqual(['chunks/00/a', 'chunks/00/b']);
+    expect(plan.sizes).toEqual([5, 7]);
+    expect(plan.mtimes).toEqual([100, 101]);
+    expect(plan.bytesPlanned).toBe(12);
+    expect(plan.orphans - plan.keys.length).toBe(2);
+  });
+
+  test('the production cap is a reviewed, bounded amount of quarantine work', () => {
+    expect(MAX_QUARANTINE_PER_RUN).toBe(350_000);
+    expect(MAX_QUARANTINE_PER_RUN).toBeLessThan(366_000); // prior 8.7h high-water
+    expect(MAX_QUARANTINE_PER_RUN).toBeGreaterThan(0);
+  });
+
+  test('an invalid cap refuses before it changes classification totals or candidates', () => {
+    const plan = newQuarantinePlan();
+    expect(() => addToQuarantinePlan(plan, 'chunks/00/a', 5, 100, 0))
+      .toThrow('invalid CAS GC quarantine candidate limit');
+    expect(plan).toEqual(newQuarantinePlan());
+  });
+});
+
+describe('bounded catch-up scheduling', () => {
+  const result = (ran: boolean, freed: number, deferred: number, stoppedEarly = false) =>
+    ({ ran, freed, deferred, stoppedEarly });
+
+  test('a normal run that made progress with backlog gets exactly one fresh catch-up', () => {
+    expect(CAS_GC_CATCH_UP_DELAY_MS).toBe(60 * 60 * 1000);
+    expect(nextCasGcSchedule(result(true, 1, 1), false)).toBe('catch-up');
+  });
+
+  test('no progress, abort, or no deferred backlog returns to daily scheduling', () => {
+    expect(nextCasGcSchedule(result(true, 0, 10), false)).toBe('daily');
+    expect(nextCasGcSchedule(result(false, 10, 10), false)).toBe('daily');
+    expect(nextCasGcSchedule(result(true, 10, 0), false)).toBe('daily');
+    expect(nextCasGcSchedule(undefined, false)).toBe('daily');
+  });
+
+  test('a catch-up result cannot schedule another catch-up', () => {
+    expect(nextCasGcSchedule(result(true, 10, 10), true)).toBe('daily');
+  });
+
+  test('a duration, lease, fleet, or final-fence stop always returns to daily scheduling', () => {
+    // The scheduler sees the normalized stoppedEarly bit, not a fragile
+    // substring of an operator-facing reason. Every safety stop is ineligible.
+    for (const cause of ['duration', 'lease', 'fleet gate', 'final fence']) {
+      expect(nextCasGcSchedule(result(true, 10, 10, true), false), cause).toBe('daily');
+    }
+  });
+});
+
+describe('sweep lease fencing', () => {
+  test('a renewal that cannot prove ownership permanently fences the run', async () => {
+    let attempts = 0;
+    const guard = newSweepLeaseGuard(async () => { attempts++; return false; });
+    expect(await guard.renew()).toBe(false);
+    expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+    expect(await guard.renew()).toBe(false);
+    expect(attempts).toBe(1); // no optimistic retry after a lost lease
+  });
+
+  test('local lease expiry refuses a post-stall mutation without another DB query', async () => {
+    let now = 0, calls = 0;
+    const guard = newSweepLeaseGuard(async () => { calls++; return true; }, () => now, 100);
+    now = 100;
+    expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+    expect(await guard.renew()).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  test('a renewal response arriving after the local TTL cannot resurrect the run', async () => {
+    let now = 0;
+    const guard = newSweepLeaseGuard(async () => { now = 101; return true; }, () => now, 100);
+    expect(await guard.renew()).toBe(false);
+    expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+  });
+
+  test('initial and renewed validity are measured from request start, never response time', async () => {
+    let now = 250;
+    // The successful initial claim began at t=0 but returned at t=250. Its
+    // database expiry cannot be inferred as 250 + TTL.
+    const guard = newSweepLeaseGuard(async () => true, () => now, 1_000, 0);
+    now = 1_000;
+    expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+
+    now = 800;
+    const renewed = newSweepLeaseGuard(async () => { now = 850; return true; }, () => now, 1_000, 0);
+    expect(await renewed.renew()).toBe(true);
+    now = 1_800; // request began at 800, despite response at 850
+    expect(renewed.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+  });
+
+  test('a failed per-batch lease renewal stops later batches before their movers run', async () => {
+    let renewals = 0, moves = 0;
+    const guard = newSweepLeaseGuard(async () => ++renewals === 1);
+    const r = await quarantineInBatches({
+      keys, sizes, batchSize: 500, concurrency: 4,
+      gate: async () => await guard.renew()
+        ? { ok: true }
+        : { ok: false, reason: guard.stopReason() ?? SWEEP_LEASE_ABORT },
+      move: async () => { moves++; return true; },
+    });
+    expect(moves).toBe(500);
+    expect(r.moved).toBe(500);
+    expect(r.stoppedBy).toStartWith(SWEEP_LEASE_ABORT);
+  });
+});
+
+describe('final source-delete fence reporting', () => {
+  const finalBatchStop = async (reason: string) => {
+    let finalDeleteStop: string | undefined;
+    const r = await quarantineInBatches({
+      keys: keys.slice(0, 2), sizes: sizes.slice(0, 2), batchSize: 2, concurrency: 1,
+      gate: async () => ({ ok: true }),
+      move: async () => { finalDeleteStop ??= reason; return false; },
+    });
+    return mergeQuarantineStop(r.stoppedBy, finalDeleteStop);
+  };
+
+  test('a final-batch deadline fence is retained as the duration stop', async () => {
+    const stoppedBy = await finalBatchStop(`${SWEEP_DURATION_ABORT}: test`);
+    expect(stoppedBy).toStartWith(SWEEP_DURATION_ABORT);
+    expect(quarantineStopKind(stoppedBy)).toBe('duration');
+  });
+
+  test('a final-batch lease fence is retained as the lease stop', async () => {
+    const stoppedBy = await finalBatchStop(`${SWEEP_LEASE_ABORT}: test`);
+    expect(stoppedBy).toStartWith(SWEEP_LEASE_ABORT);
+    expect(quarantineStopKind(stoppedBy)).toBe('lease');
+  });
 });

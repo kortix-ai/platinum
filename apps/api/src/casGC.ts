@@ -85,6 +85,21 @@ export const DEDUP_REFRESH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const MAX_SWEEP_DURATION_MS = 12 * 60 * 60 * 1000;
 export const SWEEP_DURATION_ABORT = 'maximum safe sweep duration exceeded';
 
+// A whole-bucket LIST is deliberately fail-closed: a single failed page means
+// *nothing* moves. On 2026-08-25 that list completed in ~56 minutes, but its
+// 2.34 M orphan backlog took the quarantine phase beyond the 12 h
+// LastModified-proof deadline. Keep the complete LIST and bound only the work
+// it licenses: 350k moves take ~7h at the observed 13.94 chunks/s. Together
+// with the ~56m full scan, that leaves roughly four hours of margin for
+// manifest reads and a substantial throughput regression. The lexical S3 LIST
+// order makes the retained head stable; successful moves vanish from tomorrow's
+// list, so the backlog drains in order without requiring a resumable cursor
+// whose validity we cannot prove.
+//
+// This is a code constant, not a production knob. Increasing destructive work
+// needs the same reviewed safety-budget evidence as changing the deadline.
+export const MAX_QUARANTINE_PER_RUN = 350_000;
+
 /**
  * The LastModified revalidation is only sound while a run finishes inside the
  * blind-window budget documented above. This used to be a tested constant but
@@ -842,17 +857,22 @@ export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
  * kept so callers that never classified the object are not forced to invent a
  * timestamp.
  *
+ * `allowDelete` is a synchronous final fence for run-scoped safety proofs such
+ * as deadline and lease ownership. It runs immediately before the irreversible
+ * source DELETE on BOTH copy paths. A refusal leaves both namespaces intact:
+ * this call may have copied the object, but withdrawing that copy after losing
+ * the run's proof would itself be an unlicensed destructive mutation.
+ *
  * Exported so this can be exercised against a real bucket — it is the only part
  * of the sweep that destroys anything.
  */
 export async function quarantineChunk(
   client: any, key: string, size: number, trashPrefix: string, cfg: S3Cfg,
-  classifiedMtimeMs?: number | null,
+  classifiedMtimeMs?: number | null, allowDelete?: () => string | undefined,
 ): Promise<boolean> {
   const trashKey = trashKeyFor(key, trashPrefix);
   const expect = typeof size === 'number' && size > 0 ? size : null;
   for (let attempt = 0; attempt < 3; attempt++) {
-    let copiedHere = false;
     try {
       const already = await client.file(trashKey).stat().catch(() => null);
       if (!already || (expect !== null && already.size !== expect)) {
@@ -861,7 +881,6 @@ export async function quarantineChunk(
         // OOM kills. Throws on any failure, which lands in the retry below with
         // the source still in place.
         const { etag: copyEtag } = await serverSideCopy(cfg, key, trashKey);
-        copiedHere = true;
         const landed = await client.file(trashKey).stat();
         // Same guarantee as before, one step shorter. The old path proved
         // landed.size === bytes.byteLength === expect; without the bytes we
@@ -906,22 +925,18 @@ export async function quarantineChunk(
         if (now !== classifiedMtimeMs) {
           console.warn(`[cas-gc-s3] ${key}: touched since classification (${
             new Date(classifiedMtimeMs).toISOString()} -> ${new Date(now).toISOString()}) — not deleting`);
-          // Take back the copy THIS call just made. It is a duplicate of an
-          // object we have, in the same breath, proved is still live: no reader
-          // can need it, because a reader only looks in the trash after missing
-          // under chunks/. Leaving it would grow chunks-trash/ by one permanent
-          // 1 MiB orphan for every race this guard catches — the guard paying a
-          // storage cost every time it works.
-          //
-          // Only when copiedHere. A trash object this call did NOT write may be
-          // the sole surviving copy from an earlier sweep, and deleting that is
-          // the one irreversible act this whole design exists to avoid.
-          if (copiedHere) {
-            await client.delete(trashKey).catch((e: any) =>
-              console.warn(`[cas-gc-s3] ${trashKey}: could not withdraw the copy: ${e?.message ?? e}`));
-          }
+          // Keep the trash copy even when THIS call made it. A stale run can
+          // reach this branch after another CP has taken the lease and begun
+          // trusting that trash object; withdrawing it is then a cross-run
+          // source delete and can leave the successor with zero copies. The
+          // duplicate is reversible and tiny compared with that loss mode.
           return false;
         }
+      }
+      const stop = allowDelete?.();
+      if (stop) {
+        console.warn(`[cas-gc-s3] ${key}: final delete fence refused: ${stop}`);
+        return false;
       }
       await client.delete(key);
       return true;
@@ -947,6 +962,9 @@ export type CasGcResult = {
   orphans: number;
   skippedFresh: number;
   freed: number; // chunks actually deleted (0 in dry-run)
+  // A safety gate or final source-delete fence stopped phase 4 early. This is
+  // not a clean drain and must never trigger an automatic catch-up pass.
+  stoppedEarly: boolean;
   // Orphans that became referenced again between classification and the move,
   // and were therefore left alone. This is the race counter: on the first night
   // after this shipped it should be NONZERO, because that is what the sweep was
@@ -955,10 +973,55 @@ export type CasGcResult = {
   // cas-quarantine-hit rate, which should fall as this rises.
   skippedRelive: number;
   bytesOrphan: number;
+  bytesPlanned: number;
   bytesFreed: number;
   otherBuckets: string[]; // snap buckets != configured bucket, left unswept
+  // Number of classified orphans retained for phase 4 this run.
+  planned: number;
+  // Full scan found more eligible chunks than this run was allowed to move.
+  // Deferred chunks remain in the live namespace and are reconsidered next run.
+  deferred: number;
   ms: number;
 };
+
+/**
+ * Complete classification totals plus the bounded, deterministic work head.
+ *
+ * `orphans` and `bytesOrphan` count EVERY eligible object from a completed
+ * LIST; only the first MAX_QUARANTINE_PER_RUN candidates are retained for
+ * phase 4. Keeping that distinction is important: silently stopping the LIST
+ * at the cap would weaken its fail-closed guarantee.
+ */
+export type QuarantinePlan = {
+  keys: string[];
+  sizes: number[];
+  mtimes: number[];
+  orphans: number;
+  bytesOrphan: number;
+  bytesPlanned: number;
+};
+
+export function newQuarantinePlan(): QuarantinePlan {
+  return { keys: [], sizes: [], mtimes: [], orphans: 0, bytesOrphan: 0, bytesPlanned: 0 };
+}
+
+/** Add a classified orphan while retaining only the stable, bounded work head. */
+export function addToQuarantinePlan(
+  plan: QuarantinePlan, key: string, size: number, mtime: number,
+  maxCandidates = MAX_QUARANTINE_PER_RUN,
+): void {
+  if (!Number.isInteger(maxCandidates) || maxCandidates < 1) {
+    throw new Error(`invalid CAS GC quarantine candidate limit: ${maxCandidates}`);
+  }
+  const safeSize = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
+  plan.orphans++;
+  plan.bytesOrphan += safeSize;
+  if (plan.keys.length >= maxCandidates) return;
+  plan.keys.push(key);
+  plan.sizes.push(safeSize);
+  plan.mtimes.push(mtime);
+  plan.bytesPlanned += safeSize;
+}
 
 /**
  * One global S3 CAS chunk sweep. Fail-closed: any enumeration error aborts with
@@ -984,10 +1047,13 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   // is why leader_lease exists; this is a second scope in that table.
   const holder = `cas-sweep-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
   let renew: ReturnType<typeof setInterval> | undefined;
+  let leaseGuard: SweepLeaseGuard | undefined;
   if (!opts.dryRun) {
+    const initialLeaseRequestStartedAt = Date.now();
     if (!(await claimSweepLease(holder))) {
       return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
         skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
+        stoppedEarly: false, bytesPlanned: 0, planned: 0, deferred: 0,
         reason: 'another cas sweep is already running', ms: Date.now() - t0 };
     }
     // The sweep is O(objects in the bucket) and a quarantine is four requests
@@ -996,11 +1062,17 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     // this process is alive to renew it: a CP killed mid-sweep stops renewing
     // and the next run takes over one TTL later, while a slow-but-healthy sweep
     // is never stolen from. unref'd so it cannot hold the process open.
-    renew = setInterval(() => { void claimSweepLease(holder); }, SWEEP_LEASE_RENEW_MS);
+    leaseGuard = newSweepLeaseGuard(
+      () => claimSweepLease(holder), Date.now, SWEEP_LEASE_MS, initialLeaseRequestStartedAt,
+    );
+    // The interval is supplemental. Phase 4 renews again before every batch
+    // and every source DELETE checks the guard, covering timer/event-loop/S3
+    // stalls without adding a database round-trip per object.
+    renew = setInterval(() => { void leaseGuard?.renew(); }, SWEEP_LEASE_RENEW_MS);
     renew.unref?.();
   }
   try {
-    const res = await runCasChunkGcInner(opts, t0);
+    const res = await runCasChunkGcInner(opts, t0, leaseGuard);
     // Dry runs classify without moving anything and are operator-triggered, so
     // they are not evidence about the nightly sweep's health either way.
     if (!opts.dryRun) memAbort = memAbortPolicy(memAbort.streak, res);
@@ -1022,6 +1094,55 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
 export const SWEEP_LEASE_SCOPE = 'cas-sweep';
 const SWEEP_LEASE_MS = 10 * 60 * 1000;
 const SWEEP_LEASE_RENEW_MS = 2 * 60 * 1000; // 5× headroom against the TTL
+export const SWEEP_LEASE_ABORT = 'sweep lease no longer held';
+
+export type SweepLeaseGuard = {
+  renew(): Promise<boolean>;
+  stopReason(): string | undefined;
+};
+
+/**
+ * Local proof that this run still owns the database lease.
+ *
+ * A timer alone is not proof: an event-loop stall can postpone it past the TTL,
+ * and a failed renewal previously vanished into `void`. Once ownership cannot
+ * be confirmed, the run is permanently fenced; it must not resume moving
+ * objects merely because a later query happens to succeed.
+ */
+export function newSweepLeaseGuard(
+  renewLease: () => Promise<boolean>, now: () => number = Date.now,
+  leaseMs: number = SWEEP_LEASE_MS, initialRequestStartedAt: number = now(),
+): SweepLeaseGuard {
+  // DB expiry is assigned while handling the request, never before its local
+  // start. requestStart + TTL is therefore a proven LOWER bound on expiry;
+  // responseTime + TTL would overstate it by the request's latency.
+  let validUntil = initialRequestStartedAt + leaseMs;
+  let lost: string | undefined;
+  const stopReason = () => {
+    if (!lost && now() >= validUntil) {
+      lost = `${SWEEP_LEASE_ABORT}: local validity expired before renewal`;
+    }
+    return lost;
+  };
+  return {
+    stopReason,
+    async renew() {
+      if (stopReason()) return false;
+      const requestStartedAt = now();
+      const held = await renewLease();
+      // The query itself can stall past the locally proven TTL. Do not let a
+      // late successful response resurrect a run that another CP was entitled
+      // to take over while we were waiting.
+      if (stopReason()) return false;
+      if (!held) {
+        lost = `${SWEEP_LEASE_ABORT}: renewal did not confirm ownership`;
+        return false;
+      }
+      validUntil = requestStartedAt + leaseMs;
+      return true;
+    },
+  };
+}
 
 /**
  * Claim or renew the sweep lease. True iff we hold it afterwards.
@@ -1134,10 +1255,30 @@ export async function quarantineInBatches(args: {
   return { moved, skippedRelive };
 }
 
-async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promise<CasGcResult> {
+/** A final source-delete fence is as terminal as a closed batch gate. */
+export function mergeQuarantineStop(
+  stoppedBy: string | undefined, finalDeleteStop: string | undefined,
+): string | undefined {
+  // Prefer the final fence: when it fired in the last batch there may be no
+  // next batch gate to report it, and it names the actual safety proof lost.
+  return finalDeleteStop ?? stoppedBy;
+}
+
+export type QuarantineStopKind = 'duration' | 'lease' | 'gate' | undefined;
+export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
+  if (!stop) return undefined;
+  if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';
+  if (stop.startsWith(SWEEP_LEASE_ABORT)) return 'lease';
+  return 'gate';
+}
+
+async function runCasChunkGcInner(
+  opts: { dryRun: boolean }, t0: number, leaseGuard?: SweepLeaseGuard,
+): Promise<CasGcResult> {
   const base: CasGcResult = {
     ran: false, dryRun: opts.dryRun, liveManifests: 0, liveChunks: 0, scanned: 0,
-    orphans: 0, skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
+    orphans: 0, skippedFresh: 0, freed: 0, stoppedEarly: false, skippedRelive: 0,
+    bytesOrphan: 0, bytesPlanned: 0, bytesFreed: 0, otherBuckets: [], planned: 0, deferred: 0, ms: 0,
   };
   const cfg = s3Cfg();
   if (!cfg) return { ...base, reason: 'S3 not configured (PT_S3_* unset)', ms: Date.now() - t0 };
@@ -1218,26 +1359,22 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   if (live.size === 0) {
     return { ...base, liveManifests: manifests.length, reason: 'live chunk set empty — refusing to sweep', ms: Date.now() - t0 };
   }
+  // Explicit phase boundary: when a duration alert arrives later, this tells
+  // operators whether manifest collection or S3 inventory consumed the budget.
+  console.log(`[cas-gc-s3] live-set: manifests=${manifests.length} chunks=${live.size} | ${Date.now() - t0}ms`);
 
-  // 3) List the single configured chunk store and classify orphans. Sweep ONLY
-  //    PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every host
-  //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a
-  //    manifest in any OTHER bucket is still protected.
+  // 3) List the complete configured chunk store and classify orphans. Sweep
+  //    ONLY PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every
+  //    host writes to. The whitelist is SHA-keyed, so a chunk here referenced
+  //    by a manifest in any OTHER bucket is still protected.
   const chunkPrefix = (cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/');
   // Sibling of chunks/, deliberately OUTSIDE the namespace a writer's dedup HEAD
   // can see (cas/upload.go builds its key as <prefix>/chunks/<sha[:2]>/<sha>).
   // That invisibility is what makes the quarantine unraceable.
   const trashPrefix = (cfg.prefix ? `${cfg.prefix}/chunks-trash/` : 'chunks-trash/');
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
-  const orphanKeys: string[] = [];
-  const orphanSizes: number[] = [];
-  // The mtime each orphan had WHEN IT WAS JUDGED. quarantineChunk re-reads the
-  // object's mtime in the instant before it deletes and refuses on any change,
-  // so this array is what turns "was an orphan hours ago" into "still is". 8 B
-  // per orphan — 3 MB at prod's worst night (366 k), alongside the key strings
-  // already held.
-  const orphanMtimes: number[] = [];
-  let scanned = 0, skippedFresh = 0, bytesOrphan = 0;
+  const plan = newQuarantinePlan();
+  let scanned = 0, skippedFresh = 0;
   let token: string | undefined;
   try {
     do {
@@ -1247,10 +1384,9 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
           reason: `${durationStop}; stopped after ${scanned} objects listed, nothing deleted`,
           ms: Date.now() - t0 };
       }
-      // Phase 3 runs for hours (prod: ~4.8 h over 4.98 M objects) at flat rss,
-      // so this is not guarding its own growth — it is guarding against the
-      // sweep still being here, holding its lease, while the REST of the CP
-      // walks toward the limit under load.
+      // Phase 3 runs for hours at flat rss, so this is not guarding its own
+      // growth — it is guarding against the sweep holding its lease while the
+      // REST of the CP walks toward the limit under load.
       const stop = sweepMemoryAbort(await readOwnMemory());
       if (stop) {
         return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
@@ -1268,16 +1404,24 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
         // Unknown/parse-failed mtime → treat as fresh (keep). Never delete on
         // missing metadata.
         if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
-        orphanKeys.push(key);
-        orphanSizes.push(typeof obj.size === 'number' ? obj.size : 0);
-        orphanMtimes.push(lm);
-        bytesOrphan += typeof obj.size === 'number' ? obj.size : 0;
+        addToQuarantinePlan(plan, key, typeof obj.size === 'number' ? obj.size : 0, lm);
       }
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
     } while (token);
   } catch (e: any) {
-    return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, reason: `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
+    return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+      reason: `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
+
+  // This is deliberately emitted BETWEEN the complete inventory and the first
+  // revalidation/move. A later duration alert can therefore distinguish slow
+  // S3 LIST/manifests from quarantine throughput without reconstructing a
+  // twelve-hour run from unrelated breadcrumbs.
+  console.log(
+    `[cas-gc-s3] classified: scanned=${scanned} eligible=${plan.orphans} ` +
+    `planned=${plan.keys.length} (${(plan.bytesPlanned / (1 << 30)).toFixed(2)} GiB) ` +
+    `deferred=${plan.orphans - plan.keys.length} | ${Date.now() - t0}ms`,
+  );
 
   // 4) QUARANTINE (unless dry-run), bounded concurrency.
   //
@@ -1336,7 +1480,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // follows it, including the ones after an agent rolls back mid-sweep or an
   // operator returns a quarantined host to service on an old build.
   let freed = 0, bytesFreed = 0, skippedRelive = 0, gateStop: string | undefined;
-  if (!opts.dryRun && orphanKeys.length) {
+  if (!opts.dryRun && plan.keys.length) {
     // SHAs that became live after phase 2 froze the set. Its own ShaPrefixSet
     // rather than adding to `live`: that one is sealed, and re-sealing the
     // 5.5 M-entry set on every batch would re-sort it 700 times a run.
@@ -1363,23 +1507,36 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
       }
       return relive;
     };
+    let finalDeleteStop: string | undefined;
+    const finalDeleteFence = () => {
+      const stop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
+      if (stop) finalDeleteStop ??= stop;
+      return stop;
+    };
     const res = await quarantineInBatches({
-      keys: orphanKeys, sizes: orphanSizes,
+      keys: plan.keys, sizes: plan.sizes,
       gate: async () => {
         const durationStop = sweepDurationAbort(t0);
         if (durationStop) return { ok: false, reason: durationStop };
+        // A lease loss is distinct from a host that cannot read quarantine: the
+        // former fences THIS run; the latter waits for a fleet rollout.
+        if (leaseGuard && !(await leaseGuard.renew())) {
+          return { ok: false, reason: leaseGuard.stopReason() ?? SWEEP_LEASE_ABORT };
+        }
         return fleetCanReadQuarantine();
       },
       revalidate,
       move: (key, size, idx) => quarantineChunk(defClient, key, size, trashPrefix, cfg,
-        orphanMtimes[idx] ?? null),
+        plan.mtimes[idx] ?? null,
+        finalDeleteFence),
     });
     freed = res.moved;
     skippedRelive = res.skippedRelive;
-    gateStop = res.stoppedBy;
-    const durationStop = gateStop?.startsWith(SWEEP_DURATION_ABORT) ?? false;
-    // Approximate freed bytes from orphan average (per-object size already summed).
-    bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
+    gateStop = mergeQuarantineStop(res.stoppedBy, finalDeleteStop);
+    const stopKind = quarantineStopKind(gateStop);
+    // Approximate freed bytes from the bounded candidate head, never from the
+    // full backlog: the deferred tail may have a very different size profile.
+    bytesFreed = plan.keys.length ? Math.round((plan.bytesPlanned * freed) / plan.keys.length) : 0;
     // Refused before moving anything: nothing happened, so it is an abort with a
     // reason, exactly as a bad credential is. Stopping PART WAY is not an abort —
     // the batches that ran were licensed by a gate that was open at the time, and
@@ -1387,9 +1544,11 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     if (gateStop && freed === 0) {
       return {
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
-        orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
-        otherBuckets: [...otherBuckets],
-        reason: durationStop ? gateStop : `quarantine gate closed: ${gateStop}`,
+        orphans: plan.orphans, skippedFresh, stoppedEarly: true, skippedRelive,
+        bytesOrphan: plan.bytesOrphan, bytesPlanned: plan.bytesPlanned,
+        otherBuckets: [...otherBuckets], planned: plan.keys.length, deferred: plan.orphans - plan.keys.length,
+        reason: stopKind === 'duration' || stopKind === 'lease'
+          ? gateStop : `quarantine gate closed: ${gateStop}`,
         ms: Date.now() - t0,
       };
     }
@@ -1401,20 +1560,26 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     liveManifests: manifests.length,
     liveChunks: live.size,
     scanned,
-    orphans: orphanKeys.length,
+    orphans: plan.orphans,
     skippedFresh,
     freed,
+    stoppedEarly: Boolean(gateStop),
     skippedRelive,
-    bytesOrphan,
+    bytesOrphan: plan.bytesOrphan,
+    bytesPlanned: plan.bytesPlanned,
     bytesFreed,
     otherBuckets: [...otherBuckets],
+    planned: plan.keys.length,
+    deferred: plan.orphans - plan.keys.length,
     ms: Date.now() - t0,
   };
   console.log(
     `[cas-gc-s3] ${opts.dryRun ? 'DRY-RUN (nothing deleted)' : 'swept'}: ` +
     `liveManifests=${result.liveManifests} liveChunks=${result.liveChunks} | ` +
-    `scanned=${scanned} orphans=${result.orphans} (${(bytesOrphan / 1 / (1 << 30)).toFixed(2)} GiB) ` +
-    `deleted=${freed} skippedFresh=${skippedFresh} skippedRelive=${skippedRelive} | ${result.ms}ms` +
+    `scanned=${scanned} orphans=${result.orphans} (${(plan.bytesOrphan / (1 << 30)).toFixed(2)} GiB) ` +
+    `planned=${plan.keys.length} (${(plan.bytesPlanned / (1 << 30)).toFixed(2)} GiB) ` +
+    `deferred=${result.deferred} deleted=${freed} ` +
+    `skippedFresh=${skippedFresh} skippedRelive=${skippedRelive} | ${result.ms}ms` +
     (gateStop ? ` | STOPPED EARLY: ${gateStop}` : '') +
     (otherBuckets.size ? ` | NOTE unswept other-bucket manifests: ${[...otherBuckets].join(',')}` : ''),
   );
@@ -1422,23 +1587,53 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // but the fleet regressed under it, and that is the same thing an operator has
   // to go fix. Reported here because the ran=true path never reaches reportAbort.
   if (gateStop) {
-    if (gateStop.startsWith(SWEEP_DURATION_ABORT)) {
+    if (quarantineStopKind(gateStop) === 'duration') {
       capabilityLost('cas.gc.duration',
-        `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${orphanKeys.length} moved): `
+        `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${plan.keys.length} planned moved): `
         + `${gateStop}. A run beyond this deadline outlives the LastModified refresh safety budget; investigate `
         + 'bucket LIST latency or backlog before increasing any limit.',
-        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+        { reason: gateStop, moved: freed, planned: plan.keys.length, deferred: result.deferred });
+    } else if (quarantineStopKind(gateStop) === 'lease') {
+      capabilityLost('cas.gc.lease',
+        `the S3 chunk sweep stopped after losing its database lease (${freed} of ${plan.keys.length} planned moved): `
+        + `${gateStop}. The run fenced itself before any further source deletes; the next fresh sweep will `
+        + 'rebuild its live set and retry the deferred backlog.',
+        { reason: gateStop, moved: freed, planned: plan.keys.length, deferred: result.deferred });
     } else {
       capabilityLost('cas.gc.gated',
-        `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
+        `the S3 chunk sweep stopped part way (${freed} of ${plan.keys.length} planned moved): ${gateStop}. `
         + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
-        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+        { reason: gateStop, moved: freed, planned: plan.keys.length, deferred: result.deferred });
     }
   }
   return result;
 }
 
 let started = false;
+
+// One extra pass is enough to turn a bounded daily drain into bounded catch-up
+// after an exceptional backlog, without rebuilding the old boot -> sweep ->
+// sweep feedback loop. It is deliberately a fresh run: fresh lease, fresh live
+// manifests, fresh complete LIST, and all the ordinary safety gates.
+export const CAS_GC_CATCH_UP_DELAY_MS = 60 * 60 * 1000;
+export type CasGcNextSchedule = 'daily' | 'catch-up';
+
+/**
+ * Decide the one timer that may follow a completed periodic run.
+ *
+ * A catch-up itself always returns to the wall-clock daily schedule. Likewise,
+ * an abort, a no-progress run, or a run with no deferred backlog gets no extra
+ * work: they cannot be repaired by retrying immediately.
+ */
+export function nextCasGcSchedule(
+  result: Pick<CasGcResult, 'ran' | 'freed' | 'deferred' | 'stoppedEarly'> | undefined,
+  wasCatchUp: boolean,
+): CasGcNextSchedule {
+  if (!wasCatchUp && result?.ran && !result.stoppedEarly && result.freed > 0 && result.deferred > 0) {
+    return 'catch-up';
+  }
+  return 'daily';
+}
 
 /** Leader-gated daily S3 chunk GC. Safe no-op until S3 is configured. */
 export function startCasChunkGc(): void {
@@ -1466,14 +1661,34 @@ export function startCasChunkGc(): void {
     return;
   }
   void preflightS3Access();
-  const tick = async () => {
+  // The only place a timer is armed. tick() schedules its successor only after
+  // it returns, so a slow full LIST cannot overlap a daily and a catch-up run.
+  const scheduleDaily = () => {
+    const wait = msUntilNextRun(Date.now(), GC_HOUR_UTC, GC_JITTER_MS);
+    const at = new Date(Date.now() + wait).toISOString().replace('T', ' ').slice(0, 16);
+    console.log(`[cas-gc-s3] next sweep ~${at}Z (in ${Math.round(wait / 60000)}m; daily at ${GC_HOUR_UTC}:00Z +jitter)`);
+    setTimeout(() => { void tick(false); }, wait).unref();
+  };
+  const scheduleCatchUp = () => {
+    console.log(`[cas-gc-s3] backlog remains after progress; one fresh catch-up in ${Math.round(CAS_GC_CATCH_UP_DELAY_MS / 60000)}m`);
+    setTimeout(() => { void tick(true); }, CAS_GC_CATCH_UP_DELAY_MS).unref();
+  };
+  const tick = async (wasCatchUp: boolean) => {
+    let res: CasGcResult | undefined;
     // Re-check leadership at fire time: runAsLeader started us, but a long-lived
     // timer must not run on a CP that has since lost the lease.
-    if (!isLeader()) return;
-    try {
-      const res = await runCasChunkGc({ dryRun: false });
-      if (!res.ran) reportAbort(res.reason);
-    } catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
+    if (isLeader()) {
+      try {
+        res = await runCasChunkGc({ dryRun: false });
+        if (!res.ran) reportAbort(res.reason);
+      } catch (e: any) {
+        console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`);
+      }
+    }
+    // A catch-up can never schedule another catch-up. The branch also covers a
+    // lost leader and a thrown/aborted run, each of which returns to daily.
+    if (nextCasGcSchedule(res, wasCatchUp) === 'catch-up') scheduleCatchUp();
+    else scheduleDaily();
   };
   // WALL CLOCK, NOT BOOT-RELATIVE. FIRST_RUN_DELAY_MS scheduled a heavy sweep 15
   // minutes after every process start — including every crash restart. Combined
@@ -1486,13 +1701,7 @@ export function startCasChunkGc(): void {
   //
   // Jitter so a fleet of CPs (or a redeploy of the same one) does not converge
   // on the same instant. The lease still decides who actually runs.
-  const reschedule = () => {
-    const wait = msUntilNextRun(Date.now(), GC_HOUR_UTC, GC_JITTER_MS);
-    const at = new Date(Date.now() + wait).toISOString().replace('T', ' ').slice(0, 16);
-    console.log(`[cas-gc-s3] next sweep ~${at}Z (in ${Math.round(wait / 60000)}m; daily at ${GC_HOUR_UTC}:00Z +jitter)`);
-    setTimeout(() => { void tick().finally(reschedule); }, wait).unref();
-  };
-  reschedule();
+  scheduleDaily();
 }
 
 // Losing to the lease is the ONE abort that is working as designed: another CP
@@ -1549,6 +1758,13 @@ function reportAbort(reason: string | undefined): void {
       + `${why}. Nothing is being reclaimed until those hosts run an agent whose materializer falls `
       + 'back to chunks-trash/ — sweeping first would make a misjudged chunk unrecoverable on exactly '
       + 'those hosts.',
+      { reason: why });
+    return;
+  }
+  if (why.startsWith(SWEEP_LEASE_ABORT)) {
+    capabilityLost('cas.gc.lease',
+      `the S3 chunk sweep refused to start quarantine because it no longer holds its database lease: ${why}. `
+      + 'No source objects were moved; the next fresh sweep will take a new lease and rebuild the live set.',
       { reason: why });
     return;
   }

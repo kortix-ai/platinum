@@ -201,6 +201,28 @@ test('already quarantined at the right size: no copy, source dropped', async () 
   expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
 });
 
+test('a final deadline fence leaves both copies intact after this call copied', async () => {
+  // CopyObject/stat may have stalled past the sweep budget. The final fence is
+  // after those awaits and before the only irreversible operation.
+  const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' } });
+  let copies = 0, pastDeadline = false;
+  __setCopyImpl(async () => { copies++; pastDeadline = true; return { etag: '"e1"' }; });
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG,
+    undefined, () => pastDeadline ? 'maximum safe sweep duration exceeded' : undefined)).toBe(false);
+  expect(copies).toBe(1);
+  expect(c.calls.deleted).toEqual([]); // source AND newly-copied trash survive
+});
+
+test('a final deadline fence also protects the already-quarantined path', async () => {
+  const c = fakeClient({ trashStat: { size: 1048576, etag: '"e1"' } });
+  let copies = 0;
+  __setCopyImpl(async () => { copies++; return { etag: '"e1"' }; });
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG,
+    undefined, () => 'maximum safe sweep duration exceeded')).toBe(false);
+  expect(copies).toBe(0);
+  expect(c.calls.deleted).toEqual([]);
+});
+
 test('a wrong-sized object already in trash is re-copied, not trusted', async () => {
   const c = fakeClient({ trashStat: { size: 12 }, landed: { size: 1048576, etag: '"e1"' } });
   let copies = 0;
@@ -239,20 +261,19 @@ test('THE RACE: a source touched since classification is not deleted', async () 
   // on to publish — the exact failure that left 27,866 prod chunks reachable
   // only through the trash.
   //
-  // The copy this call made is withdrawn: it duplicates an object we have just
-  // proved is still live, so no reader can need it, and keeping it would grow
-  // chunks-trash/ by a permanent 1 MiB orphan every time the guard works.
+  // Keep the copy. A new sweep may have taken the lease and started trusting
+  // this trash object while this stale sweep was waiting on the source stat;
+  // deleting it would let the two runs erase both copies.
   const c = fakeClient({
     trashStat: null, landed: { size: 1048576, etag: '"e1"' },
     sourceMtime: '2026-08-10T06:30:00.000Z',
   });
   __setCopyImpl(okCopy('"e1"'));
   expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);
-  expect(c.calls.deleted).not.toContain('p/chunks/ab/x');   // the source survives
-  expect(c.calls.deleted).toEqual(['p/chunks-trash/x/x']);  // and only the copy goes
+  expect(c.calls.deleted).toEqual([]); // source AND fresh trash copy survive
 });
 
-test('a copy this call did NOT make is never withdrawn', async () => {
+test('an already-present trash copy is never withdrawn after a touched source', async () => {
   // The already-in-trash path. That object may be the sole surviving copy from
   // an earlier sweep, and deleting it is the one irreversible act this whole
   // design exists to avoid — so a refusal here must leave everything alone.
