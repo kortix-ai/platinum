@@ -169,7 +169,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787644800000);
+  expect(finalMigration.folderMillis).toBe(1787648800000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

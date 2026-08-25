@@ -61,9 +61,16 @@ process.env.PT_S3_ENDPOINT   = S3_ENDPOINT;
 process.env.PT_S3_BUCKET     = 'pt-test';
 process.env.PT_S3_ACCESS_KEY = 'k';
 process.env.PT_S3_SECRET_KEY = 's';
+process.env.PT_VOLUME_S3_ENDPOINT = S3_ENDPOINT;
+process.env.PT_VOLUME_S3_REGION = 'test-region';
+process.env.PT_VOLUME_S3_BUCKET = 'pt-shared-test';
+process.env.PT_VOLUME_S3_PREFIX = 'shared-volumes-test';
+process.env.PT_VOLUME_S3_ACCESS_KEY = 'volume-k';
+process.env.PT_VOLUME_S3_SECRET_KEY = 'volume-s';
 
 const { sandboxesRoute } = await import('./api/sandboxes');
 const { K, cfgJson, loadConfig, resetConfig, setConfig } = await import('./config');
+const { configuredSharedVolumeFingerprint } = await import('./sharedVolumeHostCapability');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const P = process.pid;
@@ -136,6 +143,8 @@ beforeAll(async () => {
               SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
                   cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
                   proxy_reachable = true, last_heartbeat = now(),
+                  shared_volume_v = 1,
+                  shared_volume_config_fingerprint = ${configuredSharedVolumeFingerprint()},
                   metadata = jsonb_build_object(
                     'cpu_used_pct', 1.0::float,
                     'diskUsage', jsonb_build_object(
@@ -226,8 +235,8 @@ dbTest('restore pre-admits the stable Shared attachment identity before the host
   // the stable attachment identity for the supported read-only path.
   const manifest = [{ volumeId, type: 'shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'ro' }];
   await pg!`
-    INSERT INTO volumes (id, org_id, name, type, size_gb, backing_type, state)
-    VALUES (${volumeId}, ${ORG_A}, ${`restore-shared-${P}`}, 'shared', 10, 'shared_s3', 'available')
+    INSERT INTO volumes (id, org_id, name, type, size_gb, backing_type, state, storage_config_fingerprint)
+    VALUES (${volumeId}, ${ORG_A}, ${`restore-shared-${P}`}, 'shared', 10, 'shared_s3', 'available', ${configuredSharedVolumeFingerprint()})
   `;
   await pg!`UPDATE sandboxes
               SET backup_volume_attachment_manifest = ${pg!.json(manifest as any)}

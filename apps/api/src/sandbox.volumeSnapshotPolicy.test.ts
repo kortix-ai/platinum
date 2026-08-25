@@ -78,6 +78,6 @@ test('capture admission serializes attachment metadata without holding a transac
 test('historical attachment manifests fail closed instead of dropping malformed mounts', () => {
   const parser = route.slice(route.indexOf('function parseVolumeAttachmentManifest'), route.indexOf('async function currentVolumeAttachmentManifest'));
   expect(parser).toContain("throw new VolumePolicyError('volume_attachment_manifest_corrupt'");
-  expect(parser).toContain('seenMounts.has(mountPath)');
+  expect(parser).toContain('findVolumeMountPathCollision(seenMounts, mountPath)');
   expect(parser).not.toContain('if (!raw || typeof raw !== \'object\') continue');
 });

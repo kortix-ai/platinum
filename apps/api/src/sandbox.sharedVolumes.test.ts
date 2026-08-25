@@ -12,6 +12,7 @@ const sandboxes = src('api/sandboxes.ts');
 const hosts = src('api/hosts.ts');
 const volumes = src('api/volumes.ts');
 const dispatcher = src('sharedVolumeAttachmentDispatch.ts');
+const mountPaths = src('volumeMountPaths.ts');
 
 test('native create accepts explicit volume attachments while legacy ids remain local-only', () => {
   expect(sandboxes).toContain('volumes: z.array(z.object({');
@@ -70,7 +71,8 @@ test('shared attachment listing is available independently of legacy attached_to
 });
 
 test('Local and Shared attachments reserve one cross-type mount namespace', () => {
-  expect(volumes).toContain('localCollision');
+  expect(volumes).toContain('sandboxVolumeMountPathCollision');
+  expect(mountPaths).toContain('findVolumeMountPathCollision(rows.map');
   expect(volumes).toContain("state: 'pending'");
   expect(volumes).toContain('await tx.insert(volumeAttachments).values({');
   expect(sandboxes).toContain('await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`');
