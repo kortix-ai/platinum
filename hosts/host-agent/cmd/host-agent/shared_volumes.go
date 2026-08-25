@@ -1804,6 +1804,13 @@ func superviseSharedVolumeVirtiofsd(m *sharedVolumeMount, cpu, ramMb int) {
 		if !live {
 			return // explicit teardown/death/replacement removed the registry entry
 		}
+		// Legacy RW attachments predate quota-aware mounted-write accounting.
+		// Never respawn their transport: remediation owns the permanent drain and
+		// deliberately cannot route back through attachSharedVolumeLocked.
+		if m.Mode == "rw" {
+			go remediateSharedVolumeGuestSession(m)
+			return
+		}
 		if time.Since(windowStart) > respawnWindow {
 			windowStart, respawns = time.Now(), 0
 		}
@@ -2139,6 +2146,13 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 	}
 	if mode != "rw" && mode != "ro" {
 		return nil, fmt.Errorf("mode must be rw or ro")
+	}
+	// Defense in depth: the control plane rejects RW admission, but a stale,
+	// replayed, or forged host command must not bypass the quota boundary. RW
+	// can be enabled here only after a host-side gateway reserves every object
+	// and byte before the provider accepts it.
+	if mode == "rw" {
+		return nil, fmt.Errorf("read-write shared-volume mounts are disabled until quota-aware mounted-write accounting is available")
 	}
 	c, err := sharedVolumeConfigFromEnv()
 	if err != nil {
@@ -2695,6 +2709,24 @@ func sharedVolumeCurrentAndAttachedLocked(m *sharedVolumeMount) bool {
 	return !deleting
 }
 
+// drainLegacyReadWriteSharedVolumeLocked permanently retires an RW attachment
+// discovered by recovery or supervisor remediation. The caller owns the
+// attachment lifecycle lock. In particular, this helper has no rollback or
+// reattach path: an incomplete drain remains durable cleanup debt for retry.
+func drainLegacyReadWriteSharedVolumeLocked(m *sharedVolumeMount, guestLive bool) error {
+	if m == nil {
+		return nil
+	}
+	if err := detachSharedVolumeMountLocked(m, guestLive); err != nil {
+		return fmt.Errorf("drain disabled read-write shared-volume attachment %s: %w", m.AttachmentID, err)
+	}
+	unregisterSharedVolume(m)
+	if err := removeSharedVolumeAttachmentDir(m.AttachmentID); err != nil {
+		return fmt.Errorf("remove disabled read-write shared-volume attachment %s: %w", m.AttachmentID, err)
+	}
+	return nil
+}
+
 // remediateSharedVolumeGuestSession is intentionally asynchronous from the
 // supervisor's Wait loop. A new vhost-user listener lets CH survive the brief
 // disconnect, but virtio-fs does not guarantee that an existing guest mount
@@ -2724,6 +2756,12 @@ func remediateSharedVolumeGuestSession(m *sharedVolumeMount) {
 	// must win: never recreate an attachment once its cleanup tombstone is
 	// durable or its old generation has left the VM registry.
 	if !sharedVolumeCurrentAndAttachedLocked(m) {
+		return
+	}
+	if m.Mode == "rw" {
+		if err := drainLegacyReadWriteSharedVolumeLocked(m, true); err != nil {
+			reportSharedVolumeCleanupError(m, "disabled read-write virtiofsd remediation drain", err)
+		}
 		return
 	}
 	if err := detachSharedVolumeMountLocked(m, true); err != nil {
@@ -3021,6 +3059,39 @@ func recoverSharedVolumesForSandbox(sandboxID string) error {
 			v = &vmEntry{apiSock: v.apiSock, jailDir: v.jailDir, epoch: v.epoch}
 		}
 		vmsMu.Unlock()
+		// RW mounts are disabled until every mounted byte is admitted through a
+		// quota-aware gateway. Retire legacy persisted sessions even when their VM
+		// is no longer registered: rclone/FUSE processes may have survived the
+		// agent restart and must not be mistaken for harmless stopped metadata.
+		if meta.Mode == "rw" {
+			if !claimSharedVolumePending(meta.AttachmentID) {
+				recoveryErr = fmt.Errorf("attachment %s recovery is already in progress", meta.AttachmentID)
+				continue
+			}
+			attachmentLock := sharedVolumeAttachmentLock(meta.AttachmentID)
+			attachmentLock.Lock()
+			jailDir := filepath.Join(dataRoot, "vms", meta.SandboxID)
+			epoch := uint64(0)
+			if v != nil {
+				jailDir, epoch = v.jailDir, v.epoch
+			}
+			legacy := sharedVolumeMountFromMeta(meta, filepath.Join(root, entry.Name()), jailDir, epoch)
+			guestLive := v != nil && (meta.GuestMountMayExist || meta.DeviceMayExist)
+			if owner, active := activeSharedVolume(meta.AttachmentID); active {
+				legacy = owner.mount
+				guestLive = v != nil && activeSharedVolumeOwns(owner, meta.SandboxID, v.epoch)
+			}
+			err := drainLegacyReadWriteSharedVolumeLocked(legacy, guestLive)
+			attachmentLock.Unlock()
+			releaseSharedVolumePending(meta.AttachmentID)
+			if err != nil {
+				reportSharedVolumeCleanupError(legacy, "disabled read-write recovery drain", err)
+				recoveryErr = err
+			} else {
+				log.Printf("[host-agent] shared-volume recovery: disabled read-write attachment %s drained", meta.AttachmentID)
+			}
+			continue
+		}
 		if v == nil || v.apiSock == "" {
 			continue
 		} // stopped/deleted sandbox; CP reconciliation owns its record

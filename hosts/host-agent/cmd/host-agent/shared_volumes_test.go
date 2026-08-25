@@ -161,6 +161,64 @@ func TestSharedVolumeUnpublishableFuseIdentityReapsOwnedChild(t *testing.T) {
 	}
 }
 
+func TestSharedVolumeAttachRejectsReadWriteBeforeProviderOrGuestWork(t *testing.T) {
+	_, err := attachSharedVolume("vatt_rw_gate", "vol_rw_gate", "org_rw_gate", "sbx_rw_gate", "/mnt/project", "", "rw")
+	if err == nil || !strings.Contains(err.Error(), "quota-aware mounted-write accounting") {
+		t.Fatalf("attach rw error=%v, want hard mounted-write quota gate", err)
+	}
+}
+
+func TestSharedVolumeRecoveryPermanentlyDrainsLegacyReadWriteAttachments(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	recovery := funcBody(t, src, "func recoverSharedVolumesForSandbox(")
+	rwGate := strings.Index(recovery, `if meta.Mode == "rw"`)
+	missingVMSkip := strings.Index(recovery, `if v == nil || v.apiSock == ""`)
+	currentOwnerShortcut := strings.Index(recovery, "if owner, active := activeSharedVolume(meta.AttachmentID); active {")
+	replay := strings.Index(recovery, "attachSharedVolume(meta.AttachmentID")
+	if rwGate < 0 || missingVMSkip < 0 || currentOwnerShortcut < 0 || replay < 0 || rwGate > missingVMSkip || rwGate > currentOwnerShortcut || rwGate > replay {
+		t.Fatal("persisted RW recovery must drain before missing-VM skip, active-owner reuse, or replay")
+	}
+	rwBranch := recovery[rwGate:missingVMSkip]
+	if !strings.Contains(rwBranch, "drainLegacyReadWriteSharedVolumeLocked") || strings.Contains(rwBranch, "attachSharedVolumeLocked") {
+		t.Fatal("persisted RW recovery must use the permanent drain and never internal reattach")
+	}
+}
+
+func TestSharedVolumeSupervisorAndRemediationDrainLegacyReadWriteAttachments(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	supervisor := funcBody(t, src, "func superviseSharedVolumeVirtiofsd(")
+	rwGate := strings.Index(supervisor, `if m.Mode == "rw"`)
+	respawn := strings.Index(supervisor, "startSharedVolumeVirtiofsd(")
+	if rwGate < 0 || respawn < 0 || rwGate > respawn || !strings.Contains(supervisor[rwGate:respawn], "remediateSharedVolumeGuestSession(m)") {
+		t.Fatal("supervisor must send legacy RW sessions to remediation before respawning virtiofsd")
+	}
+
+	remediation := funcBody(t, src, "func remediateSharedVolumeGuestSession(")
+	rwGate = strings.Index(remediation, `if m.Mode == "rw"`)
+	replay := strings.Index(remediation, "attachSharedVolumeLocked(")
+	if rwGate < 0 || replay < 0 || rwGate > replay {
+		t.Fatal("remediation must reject legacy RW before internal reattach")
+	}
+	rwBranch := remediation[rwGate:replay]
+	if !strings.Contains(rwBranch, "drainLegacyReadWriteSharedVolumeLocked(m, true)") || !strings.Contains(rwBranch, "return") {
+		t.Fatal("remediation must permanently drain and return for legacy RW sessions")
+	}
+}
+
+func TestLegacyReadWriteDrainHasNoRollbackOrReattachPath(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func drainLegacyReadWriteSharedVolumeLocked(")
+	for _, want := range []string{"detachSharedVolumeMountLocked", "unregisterSharedVolume", "removeSharedVolumeAttachmentDir"} {
+		if !strings.Contains(fn, want) {
+			t.Fatalf("legacy RW drain lost required step %q", want)
+		}
+	}
+	for _, forbidden := range []string{"attachSharedVolumeLocked", "restoreSharedVolumeAfterFailedPauseLocked"} {
+		if strings.Contains(fn, forbidden) {
+			t.Fatalf("legacy RW drain unexpectedly contains recovery path %q", forbidden)
+		}
+	}
+}
+
 func TestSharedVolumeUnverifiedRCIdentityReapsOwnedChild(t *testing.T) {
 	m, cmd := newSharedVolumeOwnedFuseTestMount(t, "att_bad_rc_identity")
 	process := adoptSharedVolumeFuseProcess(m, cmd, "127.0.0.1:1")
