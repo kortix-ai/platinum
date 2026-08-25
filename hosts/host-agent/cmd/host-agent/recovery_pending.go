@@ -294,6 +294,9 @@ func pendingRetryOnce() {
 		vmsMu.Unlock()
 		if tracked {
 			dropPending(id)
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				log.Printf("[recover-retry] %s adopted elsewhere but shared-volume recovery is still pending: %v", id, err)
+			}
 			continue
 		}
 		p := pendingCopy(id)
@@ -316,6 +319,9 @@ func pendingRetryOnce() {
 			}
 			_ = os.Remove(q.apiSock)
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				log.Printf("[recover-retry] %s: post-exit shared-volume recovery is still pending: %v", id, err)
+			}
 			continue
 		}
 		// A longer probe budget than startup's 2 s: nothing is blocked on this.
@@ -327,6 +333,14 @@ func pendingRetryOnce() {
 			dropPending(id)
 			if pid > 0 {
 				go watchCHByPid(id, pid, v.epoch)
+			}
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				// Adoption remains successful. Persisted cleanup metadata and the
+				// periodic shared-volume debt pass retain ownership of any drain
+				// that could not complete in this attempt.
+				log.Printf("[recover-retry] %s adopted but shared-volume recovery is still pending: %v", id, err)
+				captureErr(fmt.Errorf("shared-volume recovery after pending VM adoption: %w", err),
+					"pendingRetry", map[string]string{"sandbox": id})
 			}
 			log.Printf("[recover-retry] %s adopted after %d attempts (ip=%s tap=%s)", id, p.attempts+1, v.ip, v.tapName)
 			continue

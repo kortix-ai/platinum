@@ -1250,6 +1250,12 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string
 	// above it is one edit away from being useless, and the next thing added to a
 	// resume is as likely to go at the top as anywhere else.
 	awaitSnapStaging(sandboxID)
+	// Serialize the stopped -> live transition with attachment recovery's guest
+	// namespace fence. A host-only legacy Shared Volume drain may proceed only
+	// after proving this sandbox has no CH; without this lock, a resume could
+	// launch CH in the gap between that /proc proof and helper teardown.
+	unlockVolumeNamespace := lockGuestVolumeMountNamespace(sandboxID)
+	defer unlockVolumeNamespace()
 	timing := newResumePhaseRecorder("stop_snapshot_resume", sandboxID, "metadata_read")
 	timing.startedAt = resumeStartedAt
 	timing.setPhaseMS("snapshot_fence", time.Since(resumeStartedAt))

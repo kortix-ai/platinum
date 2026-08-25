@@ -189,21 +189,97 @@ func TestSharedVolumeAttachRejectsReadWriteBeforeProviderOrGuestWork(t *testing.
 	if err == nil || !strings.Contains(err.Error(), "quota-aware mounted-write accounting") {
 		t.Fatalf("attach rw error=%v, want hard mounted-write quota gate", err)
 	}
+	_, err = attachSharedVolumeLocked("vatt_rw_recovery_gate", "vol_rw_recovery_gate", "org_rw_recovery_gate", strings.Repeat("a", 64), "sbx_rw_recovery_gate", "/mnt/project", "", "rw", sharedVolumeConfig{}, true)
+	if err == nil || !strings.Contains(err.Error(), "quota-aware mounted-write accounting") {
+		t.Fatalf("internal recovery attach rw error=%v, want hard mounted-write quota gate", err)
+	}
 }
 
 func TestSharedVolumeRecoveryPermanentlyDrainsLegacyReadWriteAttachments(t *testing.T) {
 	src := srcOf(t, "shared_volumes.go")
-	recovery := funcBody(t, src, "func recoverSharedVolumesForSandbox(")
-	rwGate := strings.Index(recovery, `if meta.Mode == "rw"`)
-	missingVMSkip := strings.Index(recovery, `if v == nil || v.apiSock == ""`)
-	currentOwnerShortcut := strings.Index(recovery, "if owner, active := activeSharedVolume(meta.AttachmentID); active {")
-	replay := strings.Index(recovery, "attachSharedVolume(meta.AttachmentID")
-	if rwGate < 0 || missingVMSkip < 0 || currentOwnerShortcut < 0 || replay < 0 || rwGate > missingVMSkip || rwGate > currentOwnerShortcut || rwGate > replay {
-		t.Fatal("persisted RW recovery must drain before missing-VM skip, active-owner reuse, or replay")
+	for _, declaration := range []string{"func recoverSharedVolumesForSandbox(", "func recoverSharedVolumeReservationLocked("} {
+		recovery := funcBody(t, src, declaration)
+		rwGate := strings.Index(recovery, `if meta.Mode == "rw"`)
+		missingVMSkip := strings.Index(recovery, `if v == nil || v.apiSock == ""`)
+		currentOwnerShortcut := strings.Index(recovery, "if owner, active := activeSharedVolume(meta.AttachmentID); active {")
+		replay := strings.Index(recovery, "recoverSharedVolumeReservation(reservation)")
+		if declaration == "func recoverSharedVolumeReservationLocked(" {
+			replay = strings.Index(recovery, "attachReservedSharedVolumeLocked(meta)")
+		}
+		if rwGate < 0 || missingVMSkip < 0 || replay < 0 || rwGate > missingVMSkip || rwGate > replay {
+			t.Fatalf("%s: persisted RW recovery must drain before missing-VM skip or replay", declaration)
+		}
+		if currentOwnerShortcut >= 0 && rwGate > currentOwnerShortcut {
+			t.Fatalf("%s: persisted RW recovery can reuse an active legacy writer", declaration)
+		}
+		rwBranch := recovery[rwGate:missingVMSkip]
+		if !strings.Contains(rwBranch, "drainLegacyReadWriteSharedVolumeLocked") || strings.Contains(rwBranch, "attachSharedVolumeLocked") {
+			t.Fatalf("%s: persisted RW recovery must use the permanent drain and never internal reattach", declaration)
+		}
 	}
-	rwBranch := recovery[rwGate:missingVMSkip]
-	if !strings.Contains(rwBranch, "drainLegacyReadWriteSharedVolumeLocked") || strings.Contains(rwBranch, "attachSharedVolumeLocked") {
-		t.Fatal("persisted RW recovery must use the permanent drain and never internal reattach")
+	lockedAttach := funcBody(t, src, "func attachSharedVolumeLocked(")
+	if !strings.Contains(lockedAttach, `if mode == "rw"`) {
+		t.Fatal("internal recovery/remount constructor can resurrect a disabled RW attachment")
+	}
+	recoveryHelper := funcBody(t, src, "func drainLegacyReadWriteSharedVolumeLockedForRecovery(")
+	for _, proof := range []string{"isPendingRecovery(meta.SandboxID)", "chPidForSock(", "!lookupOK", "pid > 0", "errSharedVolumeRecoveryDeferred"} {
+		if !strings.Contains(recoveryHelper, proof) {
+			t.Fatalf("legacy RW drain can mistake a live or unprobeable pending VM for dead; missing %q", proof)
+		}
+	}
+	pendingRetry := funcBody(t, srcOf(t, "recovery_pending.go"), "func pendingRetryOnce(")
+	track := strings.Index(pendingRetry, "trackVM(id, v)")
+	postAdoption := -1
+	if track >= 0 {
+		if offset := strings.Index(pendingRetry[track:], "recoverSharedVolumesForSandbox(id)"); offset >= 0 {
+			postAdoption = track + offset
+		}
+	}
+	if track < 0 || postAdoption < 0 || postAdoption < track {
+		t.Fatal("pending VM adoption does not trigger deferred shared-volume retirement")
+	}
+	periodic := funcBody(t, src, "func retrySharedVolumeCleanupDebt(")
+	if !strings.Contains(periodic, `meta.Mode != "rw"`) || !strings.Contains(periodic, "drainLegacyReadWriteSharedVolumeLockedForRecovery") {
+		t.Fatal("a deferred legacy RW drain has no periodic retry path")
+	}
+	resume := funcBody(t, srcOf(t, "pause.go"), "func loadAndResume(")
+	if !strings.Contains(resume, "lockGuestVolumeMountNamespace(sandboxID)") {
+		t.Fatal("sandbox resume can race a positive CH-absence proof and host-only shared-volume drain")
+	}
+}
+
+func TestSharedVolumeLegacyReadWriteRecoveryDefersPendingLiveVM(t *testing.T) {
+	oldDataRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = oldDataRoot })
+	const (
+		attachmentID = "att_pending_legacy_rw"
+		sandboxID    = "sbx_pending_legacy_rw"
+	)
+	attachmentDir := sharedVolumeAttachmentDir(attachmentID)
+	if err := os.MkdirAll(attachmentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(attachmentDir, "attachment.json")
+	if err := os.WriteFile(marker, []byte("pending legacy writer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addPending(sandboxID, &pendingVM{apiSock: filepath.Join(dataRoot, "vms", sandboxID, "api.sock")})
+	t.Cleanup(func() { dropPending(sandboxID) })
+	meta := sharedVolumeAttachmentMeta{
+		AttachmentID: attachmentID,
+		VolumeID:     "vol_pending_legacy_rw",
+		OrgID:        "org_pending_legacy_rw",
+		SandboxID:    sandboxID,
+		MountPath:    "/mnt/project",
+		Mode:         "rw",
+	}
+	mount, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, attachmentDir, nil)
+	if mount == nil || !errors.Is(err, errSharedVolumeRecoveryDeferred) {
+		t.Fatalf("pending legacy RW recovery=(mount=%v, err=%v), want fail-closed deferral", mount, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("pending live VM storage was torn down: %v", err)
 	}
 }
 
@@ -1985,8 +2061,13 @@ func TestSharedVolumeVirtiofsSupervisorMatchesDurableShareContract(t *testing.T)
 		t.Fatal("teardown must wait for the supervisor to reap virtiofsd, not race a second Wait")
 	}
 	persist := strings.Index(fn, "persist respawned virtiofsd identity")
-	remount := strings.Index(fn, "remediateSharedVolumeGuestSession(m)")
-	if persist < 0 || remount < 0 || persist > remount || !strings.Contains(fn[persist:remount], "close(m.virtiofsStop)") || !strings.Contains(fn[persist:remount], "cmd = newCmd") {
+	remountAfterPersist := -1
+	if persist >= 0 {
+		if offset := strings.Index(fn[persist:], "remediateSharedVolumeGuestSession(m)"); offset >= 0 {
+			remountAfterPersist = persist + offset
+		}
+	}
+	if persist < 0 || remountAfterPersist < 0 || !strings.Contains(fn[persist:remountAfterPersist], "close(m.virtiofsStop)") || !strings.Contains(fn[persist:remountAfterPersist], "cmd = newCmd") {
 		t.Fatal("virtiofsd replacement persistence failure can leave an unowned daemon or schedule a false remount")
 	}
 }
@@ -2231,7 +2312,7 @@ func TestSharedVolumeLegacyDrainedMetadataNormalizesBeforeFreshEpochProbe(t *tes
 	t.Cleanup(func() { dataRoot = oldDataRoot })
 	legacy := sharedVolumeAttachmentMeta{
 		AttachmentID: "att_legacy_drained", VolumeID: "vol_legacy_drained", OrgID: "org_legacy_drained",
-		NamespaceFingerprint: strings.Repeat("f", 64), SandboxID: "sbx_legacy_drained", MountPath: "/mnt/project", Mode: "rw",
+		NamespaceFingerprint: strings.Repeat("f", 64), SandboxID: "sbx_legacy_drained", MountPath: "/mnt/project", Mode: "ro",
 		CleanupPhase: "drained", GuestMountMayExist: true, DeviceMayExist: true, GuestMountID: "654", GuestDeviceID: "0:88",
 	}
 	dir := sharedVolumeAttachmentDir(legacy.AttachmentID)
@@ -2321,7 +2402,7 @@ func TestSharedVolumeStartupRedeliveryWaitsForDelayedMatchingActiveRecovery(t *t
 	fingerprint := strings.Repeat("a", 64)
 	meta := sharedVolumeAttachmentMeta{
 		AttachmentID: attachmentID, VolumeID: "vol_startup_success", OrgID: "org_startup_success",
-		NamespaceFingerprint: fingerprint, SandboxID: "sbx_startup_success", MountPath: "/mnt/project", Subpath: "users/alice", Mode: "rw",
+		NamespaceFingerprint: fingerprint, SandboxID: "sbx_startup_success", MountPath: "/mnt/project", Subpath: "users/alice", Mode: "ro",
 	}
 	mount := &sharedVolumeMount{
 		AttachmentID: attachmentID, VolumeID: meta.VolumeID, OrgID: meta.OrgID,

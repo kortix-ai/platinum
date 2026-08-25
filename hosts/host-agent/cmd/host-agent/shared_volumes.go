@@ -3626,6 +3626,13 @@ func requireNewSharedVolumeAttachmentState(attachmentID string) error {
 // virtiofs remediation so detach -> unregister -> reattach is one generation
 // rather than three independently interleavable operations.
 func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode string, c sharedVolumeConfig, recovery bool) (*sharedVolumeMount, error) {
+	// Every caller, including persisted recovery and internal remount paths, must
+	// cross the mounted-write quota boundary. Recovery drains legacy RW state
+	// before it can reach this constructor; never let a future call site silently
+	// resurrect it by passing recovery=true.
+	if mode == "rw" {
+		return nil, fmt.Errorf("read-write shared-volume mounts are disabled until quota-aware mounted-write accounting is available")
+	}
 	unlockNamespace := lockGuestVolumeMountNamespace(sandboxID)
 	defer unlockNamespace()
 	if !recovery {
@@ -4288,6 +4295,54 @@ func drainLegacyReadWriteSharedVolumeLocked(m *sharedVolumeMount, guestLive bool
 	return nil
 }
 
+var errSharedVolumeRecoveryDeferred = errors.New("shared-volume recovery deferred until VM liveness is known")
+
+// drainLegacyReadWriteSharedVolumeLockedForRecovery is shared by asynchronous
+// boot recovery and normal stop/start recovery. Both callers already own the
+// attachment claim and lifecycle lock, so this helper must not claim them
+// again. It drains even for an unregistered VM because helper processes and a
+// write-back cache may have survived the host-agent restart.
+func drainLegacyReadWriteSharedVolumeLockedForRecovery(meta sharedVolumeAttachmentMeta, attachmentDir string, v *vmEntry) (*sharedVolumeMount, error) {
+	unlockNamespace := lockGuestVolumeMountNamespace(meta.SandboxID)
+	defer unlockNamespace()
+	jailDir := filepath.Join(dataRoot, "vms", meta.SandboxID)
+	epoch := uint64(0)
+	if v != nil {
+		if v.jailDir != "" {
+			jailDir = v.jailDir
+		}
+		epoch = v.epoch
+	}
+	legacy := sharedVolumeMountFromMeta(meta, attachmentDir, jailDir, epoch)
+	// v == nil is not proof that the guest is dead. During startup a live CH
+	// whose first info probe failed is deliberately held in pendingVMs before it
+	// can be adopted into vms. Stopping rclone/virtiofsd in that window would
+	// pull storage out from under the running guest without first fencing its
+	// mounts, devices, or open files. Only the exact CH /proc lookup may prove
+	// absence; an unavailable /proc is unknown and therefore fails closed.
+	if v == nil {
+		if isPendingRecovery(meta.SandboxID) {
+			return legacy, fmt.Errorf("%w: sandbox %s is pending adoption", errSharedVolumeRecoveryDeferred, meta.SandboxID)
+		}
+		pid, lookupOK := chPidForSock(filepath.Join(jailDir, "api.sock"))
+		if !lookupOK {
+			return legacy, fmt.Errorf("%w: cannot prove cloud-hypervisor absence for sandbox %s", errSharedVolumeRecoveryDeferred, meta.SandboxID)
+		}
+		if pid > 0 {
+			return legacy, fmt.Errorf("%w: sandbox %s still has cloud-hypervisor pid %d", errSharedVolumeRecoveryDeferred, meta.SandboxID, pid)
+		}
+	}
+	guestLive := v != nil && (meta.GuestMountMayExist || meta.DeviceMayExist)
+	if owner, active := activeSharedVolume(meta.AttachmentID); active {
+		if owner.mount.AttachmentID != meta.AttachmentID || !sharedVolumeRecoveryIdentityMatches(meta, owner.mount.VolumeID, owner.mount.OrgID, owner.mount.NamespaceFingerprint, owner.mount.SandboxID, owner.mount.MountPath, owner.mount.Subpath, owner.mount.Mode) {
+			return legacy, fmt.Errorf("disabled read-write attachment %s conflicts with its active recovery owner", meta.AttachmentID)
+		}
+		legacy = owner.mount
+		guestLive = v != nil && activeSharedVolumeOwns(owner, meta.SandboxID, v.epoch)
+	}
+	return legacy, drainLegacyReadWriteSharedVolumeLocked(legacy, guestLive)
+}
+
 // remediateSharedVolumeGuestSession is intentionally asynchronous from the
 // supervisor's Wait loop. A new vhost-user listener lets CH survive the brief
 // disconnect, but virtio-fs does not guarantee that an existing guest mount
@@ -4672,9 +4727,9 @@ func recoverSharedVolumes(reservations []sharedVolumeRecoveryReservation) {
 }
 
 // retrySharedVolumeCleanupDebt is the bounded host-side reaper for records
-// left by an ambiguous attach. It never touches a sandbox with a live CH; once
-// confirmed absent, it retries the same rclone drain and only then removes the
-// root-only config/cache directory.
+// left by an ambiguous attach or a disabled legacy writer. Ordinary cleanup
+// debt is host-only after positive CH-absence proof. A tracked legacy RW guest
+// uses the full guest/device/open-file drain before helper teardown.
 func retrySharedVolumeCleanupDebt() {
 	root := filepath.Join(dataRoot, "shared-volumes", "attachments")
 	entries, err := os.ReadDir(root)
@@ -4685,22 +4740,53 @@ func retrySharedVolumeCleanupDebt() {
 		if !entry.IsDir() {
 			continue
 		}
-		meta, err := readSharedVolumeMeta(filepath.Join(root, entry.Name(), "attachment.json"))
-		if err != nil || !meta.CleanupRequired {
+		attachmentDir := filepath.Join(root, entry.Name())
+		meta, err := readSharedVolumeMeta(filepath.Join(attachmentDir, "attachment.json"))
+		if err != nil || (!meta.CleanupRequired && meta.Mode != "rw") {
 			continue
 		}
 		vmsMu.Lock()
 		live := vms[meta.SandboxID]
-		vmsMu.Unlock()
-		if live != nil || findCHPidForSock(filepath.Join(dataRoot, "vms", meta.SandboxID, "api.sock")) > 0 {
-			continue
+		if live != nil {
+			live = &vmEntry{apiSock: live.apiSock, jailDir: live.jailDir, epoch: live.epoch}
 		}
+		vmsMu.Unlock()
 		if !claimSharedVolumePending(meta.AttachmentID) {
 			continue
 		}
-		m := sharedVolumeMountFromMeta(meta, filepath.Join(root, entry.Name()), filepath.Join(dataRoot, "vms", meta.SandboxID), 0)
+		attachmentLock := sharedVolumeAttachmentLock(meta.AttachmentID)
+		attachmentLock.Lock()
+		if meta.Mode == "rw" {
+			m, drainErr := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, attachmentDir, live)
+			attachmentLock.Unlock()
+			releaseSharedVolumePending(meta.AttachmentID)
+			if drainErr != nil {
+				if !errors.Is(drainErr, errSharedVolumeRecoveryDeferred) {
+					reportSharedVolumeCleanupError(m, "periodic disabled read-write recovery drain", drainErr)
+				}
+				continue
+			}
+			log.Printf("[host-agent] shared-volume cleanup debt: disabled read-write attachment %s drained", meta.AttachmentID)
+			continue
+		}
+		// Cleanup debt for a non-RW attachment is host-only. Like the legacy RW
+		// path above, require positive hypervisor absence rather than reading a
+		// failed /proc scan as death.
+		if live != nil {
+			attachmentLock.Unlock()
+			releaseSharedVolumePending(meta.AttachmentID)
+			continue
+		}
+		pid, lookupOK := chPidForSock(filepath.Join(dataRoot, "vms", meta.SandboxID, "api.sock"))
+		if !lookupOK || pid > 0 {
+			attachmentLock.Unlock()
+			releaseSharedVolumePending(meta.AttachmentID)
+			continue
+		}
+		m := sharedVolumeMountFromMeta(meta, attachmentDir, filepath.Join(dataRoot, "vms", meta.SandboxID), 0)
 		if err := detachSharedVolumeMountAfterGuestDeath(m); err != nil {
 			reportSharedVolumeCleanupError(m, "periodic attach cleanup debt", err)
+			attachmentLock.Unlock()
 			releaseSharedVolumePending(meta.AttachmentID)
 			continue
 		}
@@ -4708,6 +4794,7 @@ func retrySharedVolumeCleanupDebt() {
 		if err := removeSharedVolumeAttachmentDir(meta.AttachmentID); err != nil {
 			log.Printf("[host-agent] shared-volume cleanup debt: remove %s: %v", meta.AttachmentID, err)
 		}
+		attachmentLock.Unlock()
 		releaseSharedVolumePending(meta.AttachmentID)
 	}
 }
@@ -4769,22 +4856,13 @@ func recoverSharedVolumesForSandbox(sandboxID string) error {
 			}
 			attachmentLock := sharedVolumeAttachmentLock(meta.AttachmentID)
 			attachmentLock.Lock()
-			jailDir := filepath.Join(dataRoot, "vms", meta.SandboxID)
-			epoch := uint64(0)
-			if v != nil {
-				jailDir, epoch = v.jailDir, v.epoch
-			}
-			legacy := sharedVolumeMountFromMeta(meta, filepath.Join(root, entry.Name()), jailDir, epoch)
-			guestLive := v != nil && (meta.GuestMountMayExist || meta.DeviceMayExist)
-			if owner, active := activeSharedVolume(meta.AttachmentID); active {
-				legacy = owner.mount
-				guestLive = v != nil && activeSharedVolumeOwns(owner, meta.SandboxID, v.epoch)
-			}
-			err := drainLegacyReadWriteSharedVolumeLocked(legacy, guestLive)
+			legacy, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, filepath.Join(root, entry.Name()), v)
 			attachmentLock.Unlock()
 			releaseSharedVolumePending(meta.AttachmentID)
 			if err != nil {
-				reportSharedVolumeCleanupError(legacy, "disabled read-write recovery drain", err)
+				if !errors.Is(err, errSharedVolumeRecoveryDeferred) {
+					reportSharedVolumeCleanupError(legacy, "disabled read-write recovery drain", err)
+				}
 				recoveryErr = err
 			} else {
 				log.Printf("[host-agent] shared-volume recovery: disabled read-write attachment %s drained", meta.AttachmentID)
@@ -4861,6 +4939,20 @@ func recoverSharedVolumeReservationLocked(reservation sharedVolumeRecoveryReserv
 		v = &vmEntry{apiSock: v.apiSock, jailDir: v.jailDir, epoch: v.epoch}
 	}
 	vmsMu.Unlock()
+	// Boot recovery is a separate path from recoverSharedVolumesForSandbox.
+	// Retire legacy RW state here before the missing-VM skip, active-owner reuse,
+	// cleanup normalization, or reserved reattach can preserve it.
+	if meta.Mode == "rw" {
+		legacy, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, reservation.attachmentDir, v)
+		if err != nil {
+			if !errors.Is(err, errSharedVolumeRecoveryDeferred) {
+				reportSharedVolumeCleanupError(legacy, "disabled read-write startup recovery drain", err)
+			}
+			return nil, err
+		}
+		log.Printf("[host-agent] shared-volume startup recovery: disabled read-write attachment %s drained", meta.AttachmentID)
+		return nil, nil
+	}
 	if v == nil || v.apiSock == "" {
 		return nil, nil // stopped/deleted sandbox; CP reconciliation owns its record
 	}
