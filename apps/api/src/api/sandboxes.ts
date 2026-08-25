@@ -63,8 +63,14 @@ import { proveBackupObject } from '../s3';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import { validateGuestMountPath } from './volumes';
+import { findVolumeMountPathCollision, sandboxVolumeMountPathCollision } from '../volumeMountPaths';
 import { SharedVolumePathError, openSharedVolumeStorage, validateRelativePath } from '../sharedVolumeStorage';
 import { assertMountedVolumeCountInTransaction, assertSharedAttachLimitsInTransaction, sharedVolumeLimitResponse } from '../sharedVolumeQuota';
+import {
+  configuredSharedVolumeFingerprint,
+  hostSupportsSharedVolumeConfig,
+  sharedVolumeStorageBindingMatches,
+} from '../sharedVolumeHostCapability';
 import { moveSharedVolumeAttachmentsToHost } from '../sharedVolumeAttachmentDispatch';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
@@ -1144,8 +1150,9 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
     catch { throw new VolumePolicyError('volume_attachment_manifest_corrupt', `stored volume attachment mount path is invalid: ${mountPath}`); }
     try { validateRelativePath(subpath, { allowEmpty: true }); }
     catch { throw new VolumePolicyError('volume_attachment_manifest_corrupt', 'stored volume attachment subpath is invalid'); }
-    if (seenMounts.has(mountPath)) {
-      throw new VolumePolicyError('volume_attachment_manifest_corrupt', `stored volume attachment manifest collides at ${mountPath}`);
+    const collision = findVolumeMountPathCollision(seenMounts, mountPath);
+    if (collision) {
+      throw new VolumePolicyError('volume_attachment_manifest_corrupt', `stored volume attachment manifest paths ${collision} and ${mountPath} overlap`);
     }
     seenMounts.add(mountPath);
     out.push({ volumeId, type, mountPath, subpath, mode });
@@ -1172,14 +1179,14 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
       isNull(volumeAttachments.detachedAt),
       isNull(volumes.deletedAt),
     ));
-  const out = parseVolumeAttachmentManifest(rows.map((r) => ({
+  const raw = rows.map((r) => ({
     volumeId: r.volumeId,
     type: r.type,
     mountPath: r.mountPath,
     subpath: r.subpath,
     mode: r.mode,
-  })));
-  const seen = new Set(out.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
+  }));
+  const seen = new Set(raw.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
   const legacy = await db.select({
     volumeId: volumes.id,
     type: volumes.type,
@@ -1190,12 +1197,12 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     isNull(volumes.deletedAt),
   ));
   for (const row of legacy) {
-    const entry = parseVolumeAttachmentManifest([{
+    const entry = {
       volumeId: row.volumeId, type: row.type, mountPath: row.mountPath ?? '/mnt/data', subpath: '', mode: 'rw',
-    }])[0];
-    if (entry && !seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) out.push(entry);
+    } as const;
+    if (!seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) raw.push(entry);
   }
-  return out.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
+  return parseVolumeAttachmentManifest(raw);
 }
 
 /**
@@ -1248,6 +1255,27 @@ class VolumePolicyError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
+async function requiredSharedVolumeFingerprintForSandbox(sandboxId: string): Promise<string | null> {
+  const rows = await db.select({ storageConfigFingerprint: volumes.storageConfigFingerprint })
+    .from(volumeAttachments)
+    .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sandboxId),
+      isNull(volumeAttachments.detachedAt),
+      eq(volumes.type, 'shared'),
+      isNull(volumes.deletedAt),
+    ));
+  if (!rows.length) return null;
+  const current = configuredSharedVolumeFingerprint();
+  if (!current || rows.some((row) => row.storageConfigFingerprint !== current)) {
+    throw new VolumePolicyError(
+      'shared_volume_storage_mismatch',
+      'Shared Volume storage configuration does not match this sandbox attachment namespace',
+    );
+  }
+  return current;
+}
+
 /** Validate a requested reattach against the live volume rows before a child exists. */
 async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentManifestEntry[]) {
   const shared = manifest.filter((entry) => entry.type === 'shared');
@@ -1276,6 +1304,10 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
   if (rows.some((row) => row.snapshottingAt !== null)) {
     throw new VolumePolicyError('volume_snapshot_busy', 'one or more Shared Volumes has a snapshot operation in progress; retry after it completes');
   }
+  const currentFingerprint = configuredSharedVolumeFingerprint();
+  if (!currentFingerprint || rows.some((row) => !sharedVolumeStorageBindingMatches(row, currentFingerprint))) {
+    throw new VolumePolicyError('shared_volume_storage_mismatch', 'one or more Shared Volumes belongs to a different storage namespace');
+  }
   return shared;
 }
 
@@ -1300,7 +1332,7 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
     throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
   }
   const ids = [...new Set(shared.map((entry) => entry.volumeId))];
-  const rows = await tx.select({ id: volumes.id, snapshottingAt: volumes.snapshottingAt }).from(volumes).where(and(
+  const rows = await tx.select({ id: volumes.id, snapshottingAt: volumes.snapshottingAt, storageConfigFingerprint: volumes.storageConfigFingerprint }).from(volumes).where(and(
     inArray(volumes.id, ids),
     eq(volumes.orgId, orgId),
     eq(volumes.type, 'shared'),
@@ -1315,6 +1347,10 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
   const limits = sharedVolumeLimits(orgId);
   if (shared.length > limits.sharedVolumeMaxMountedPerSandbox) throw new VolumePolicyError('shared_volume_mounted_limit', `reattach exceeds the ${limits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit`);
   if (shared.some((entry) => entry.mode === 'rw') && !limits.allowRwMount) throw new VolumePolicyError('shared_volume_rw_mount_disabled', 'read-write Shared Volume reattach is disabled');
+  const currentFingerprint = configuredSharedVolumeFingerprint();
+  if (!currentFingerprint || rows.some((row: { storageConfigFingerprint: string | null }) => row.storageConfigFingerprint !== currentFingerprint)) {
+    throw new VolumePolicyError('shared_volume_storage_mismatch', 'one or more Shared Volumes belongs to a different storage namespace');
+  }
   return shared;
 }
 
@@ -1333,6 +1369,14 @@ async function preAdmitSharedRestoreAttachments(
 ): Promise<string[]> {
   const desired = await lockedSharedReattachPlans(tx, orgId, manifest);
   if (!desired.length) return [];
+  const namespaceFingerprint = configuredSharedVolumeFingerprint();
+  const [targetHost] = await tx.select({
+    sharedVolumeV: hosts.sharedVolumeV,
+    sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+  }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  if (!hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)) {
+    throw new VolumePolicyError('shared_volume_host_incompatible', 'target host is not configured for this Shared Volume namespace');
+  }
   const supersededAttachmentIds: string[] = [];
   const live = await tx.execute(sqlExpr`
     SELECT id, volume_id, mount_path, subpath, mode
@@ -1362,6 +1406,10 @@ async function preAdmitSharedRestoreAttachments(
       }).where(and(eq(volumeAttachments.id, current.id), isNull(volumeAttachments.detachedAt)));
       supersededAttachmentIds.push(current.id);
       continue;
+    }
+    const collision = await sandboxVolumeMountPathCollision(tx, sandboxId, entry.mountPath);
+    if (collision) {
+      throw new VolumePolicyError('volume_restore_attachment_conflict', `volume attachment at ${entry.mountPath} overlaps active mount ${collision}`);
     }
     await tx.insert(volumeAttachments).values({
       id: `vatt_${ulid()}`,
@@ -1935,8 +1983,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (legacyVolumeIds.has(attachment.volume_id) || explicitVolumeIds.has(attachment.volume_id)) {
         return c.json({ error: 'a volume may only be attached once per sandbox', code: 'duplicate_volume_attachment', volume_id: attachment.volume_id }, 400);
       }
-      if (guestMountPaths.has(attachment.mount_path)) {
-        return c.json({ error: 'two volumes cannot use the same mount_path', code: 'volume_mount_path_collision', mount_path: attachment.mount_path }, 409);
+      const collision = findVolumeMountPathCollision(guestMountPaths, attachment.mount_path);
+      if (collision) {
+        return c.json({ error: 'volume mount paths cannot be equal or nested', code: 'volume_mount_path_collision', mount_path: attachment.mount_path, conflicting_mount_path: collision }, 409);
       }
       try {
         validateGuestMountPath(attachment.mount_path);
@@ -2450,6 +2499,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // a pending Shared attachment behind.
       let vols: { id: string; backingPath: string; mountPath: string }[] = [];
       let sharedVolumePlans: { volumeId: string; organizationId: string; mountPath: string; subpath: string; mode: 'rw' | 'ro' }[] = [];
+      let sharedVolumeFingerprint: string | null = null;
       const localVolumeIds: string[] = [];
       let pinnedHostId: string | null = null;
       if (body.volume_ids.length > 0 || body.volumes.length > 0) {
@@ -2478,7 +2528,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           try { validateGuestMountPath(mountPath); }
           catch (error) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: error instanceof Error ? error.message : 'invalid mount path' }; return false; }
           if (!v.backingPath || v.state !== 'available' || v.snapshottingAt) { outcome = { kind: 'volume_bad', volId: v.id, state: v.snapshottingAt ? 'snapshotting' : v.state }; return false; }
-          if (claimedMountPaths.has(mountPath)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${mountPath} is already claimed by another volume` }; return false; }
+          const collision = findVolumeMountPathCollision(claimedMountPaths, mountPath);
+          if (collision) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${mountPath} overlaps ${collision}` }; return false; }
           if (v.hostId) volHosts.add(v.hostId);
           vols.push({ id: v.id, backingPath: v.backingPath, mountPath });
           localVolumeIds.push(v.id);
@@ -2500,11 +2551,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) { outcome = { kind: 'shared_volumes_disabled' }; return; }
           if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
           if (v.snapshottingAt && attachment.mode === 'rw') { outcome = { kind: 'volume_bad', volId: v.id, state: 'snapshotting' }; return; }
-          if (!openSharedVolumeStorage(v.orgId, v.id)) { outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id }; return; }
+          const currentFingerprint = configuredSharedVolumeFingerprint();
+          if (!currentFingerprint || !sharedVolumeStorageBindingMatches(v, currentFingerprint) || !openSharedVolumeStorage(v.orgId, v.id)) {
+            outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id };
+            return;
+          }
+          sharedVolumeFingerprint = currentFingerprint;
           const sharedLimits = sharedVolumeLimits(auth.orgId);
           if (attachment.mode === 'rw' && !sharedLimits.allowRwMount) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'read-write Shared Volume mounts are disabled; select read-only' }; return; }
           if (vols.length + sharedVolumePlans.length >= sharedLimits.sharedVolumeMaxMountedPerSandbox) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `sandbox exceeds the ${sharedLimits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit` }; return; }
-          if (claimedMountPaths.has(attachment.mount_path)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} is already claimed by another volume` }; return; }
+          const collision = findVolumeMountPathCollision(claimedMountPaths, attachment.mount_path);
+          if (collision) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} overlaps ${collision}` }; return; }
           sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
           claimedMountPaths.add(attachment.mount_path);
         }
@@ -2555,12 +2612,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV,
+            requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
             preferSnapshotName, minSecretPolicyV,
+            requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
@@ -3276,7 +3335,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // young — otherwise this answers from a cache the host only refreshes every
     // 30s, which is what made a 6s-ready sandbox report not-ready for 30s.
     // Single-sandbox GET only: the LIST endpoint must never fan out guest RPCs.
-    return c.json(withPublicRegion(await freshenReadinessIfPending(sbx as any)));
+    const fresh = await freshenReadinessIfPending(sbx as any);
+    const volumeAttachments = await currentVolumeAttachmentManifest(sbx.id);
+    return c.json({
+      ...withPublicRegion(fresh),
+      volume_attachments: volumeAttachments.map((attachment) => ({
+        volume_id: attachment.volumeId,
+        type: attachment.type,
+        mount_path: attachment.mountPath,
+        subpath: attachment.subpath,
+        mode: attachment.mode,
+      })),
+    });
   })
 
   // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`
@@ -4446,6 +4516,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
       throw e;
     }
+    const requiredSharedVolumeFingerprint = backupManifest.some((entry) => entry.type === 'shared')
+      ? configuredSharedVolumeFingerprint()
+      : null;
 
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
     //
@@ -4501,6 +4574,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
       gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
       family, minSecretPolicyV,
+      requiredSharedVolumeFingerprint,
     });
     if (!sched) {
       return minSecretPolicyV
@@ -4698,6 +4772,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
     }
+    let requiredSharedVolumeFingerprint: string | null;
+    try { requiredSharedVolumeFingerprint = await requiredSharedVolumeFingerprintForSandbox(id); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
     // Serialize concurrent starts: atomically claim the transition so only one
     // caller proceeds. Without this, N concurrent /start each reserve capacity
     // AND enqueue a start command (verified: 4 concurrent → +8 cpu reserved on a
@@ -4749,7 +4829,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const origAlive = origHost && origHost.state === 'ready'
           && origHost.lastHeartbeat
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
-          && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
+          && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
+          && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint));
         if (!origAlive) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
@@ -4767,9 +4848,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV,
+              requiredSharedVolumeFingerprint,
             });
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
+        }
+      }
+      if (requiredSharedVolumeFingerprint) {
+        const [selectedHost] = await db.select({
+          sharedVolumeV: hosts.sharedVolumeV,
+          sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+        }).from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+        if (!hostSupportsSharedVolumeConfig(selectedHost, requiredSharedVolumeFingerprint)) {
+          await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json({ error: 'no compatible host is configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible', state: 'stopped' }, 503);
         }
       }
       if (targetHostId !== sbx.hostId) {
@@ -4831,7 +4924,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const origAlive = origHost && origHost.state === 'ready'
         && origHost.lastHeartbeat
         && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
-        && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
+        && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
+        && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint));
       const refsFresh = !!(sbx.snapRefsUploadedAt
         && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
@@ -4910,6 +5004,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             family: origHost?.family || null,
             minSecretPolicyV,
+            requiredSharedVolumeFingerprint,
             // Without this the scheduler is free to hand back the very host we
             // are re-placing AWAY FROM, and it does: the host still has the
             // capacity and the template locality that make it the best score.
@@ -5033,6 +5128,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ok = await reserveCapacity(fresh!.hostId!, {
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
         gpus: fresh!.gpus ?? 0, minSecretPolicyV,
+        requiredSharedVolumeFingerprint,
       });
       if (!ok) {
         // Roll the state claim back before 503ing. Returning with the row
@@ -5174,6 +5270,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const pv = await poolViolation(db, auth.orgId, newCpu, newRam, newDisk, id);
       if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
     }
+    let requiredSharedVolumeFingerprint: string | null;
+    try { requiredSharedVolumeFingerprint = await requiredSharedVolumeFingerprintForSandbox(id); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return err(c, 503, e.code, e.message);
+      throw e;
+    }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).
     const claimed = await db.execute(sqlExpr`
@@ -5191,7 +5293,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const ok = await reserveCapacity(sbx.hostId!, {
       cpu: newCpu, ramMb: newRam, diskGb: newDisk,
-      gpus: sbx.gpus ?? 0, minSecretPolicyV,
+      gpus: sbx.gpus ?? 0, minSecretPolicyV, requiredSharedVolumeFingerprint,
     });
     if (!ok) {
       await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
@@ -5573,6 +5675,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw e;
       }
     }
+    const requiredSharedVolumeFingerprint = sharedReattach.length ? configuredSharedVolumeFingerprint() : null;
 
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
@@ -5583,6 +5686,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ramMb: sbx.ramMb,
       diskGb: sbx.diskGb,
       newPlacement: true,
+      requiredSharedVolumeFingerprint,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
@@ -5703,6 +5807,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw e;
       }
     }
+    const requiredSharedVolumeFingerprint = sharedReattach.length ? configuredSharedVolumeFingerprint() : null;
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
@@ -5768,6 +5873,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ramMb: sbx.ramMb,
       diskGb: sbx.diskGb,
       newPlacement: true,
+      requiredSharedVolumeFingerprint,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
@@ -5939,6 +6045,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to resume sandboxes', code: 'insufficient_credits' }, 402);
     }
+    let requiredSharedVolumeFingerprint: string | null;
+    try { requiredSharedVolumeFingerprint = await requiredSharedVolumeFingerprintForSandbox(id); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     const resumeClaim = await db.execute(sqlExpr`
@@ -5973,6 +6085,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             family, minSecretPolicyV,
             requiredVsockCid: sbx.vsockCid,
+            requiredSharedVolumeFingerprint,
           });
           if (sched) targetHostId = sched.hostId;
         } catch {}
@@ -5986,6 +6099,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
+      }
+      if (requiredSharedVolumeFingerprint) {
+        const [targetHost] = await db.select({
+          sharedVolumeV: hosts.sharedVolumeV,
+          sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+        }).from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+        if (!hostSupportsSharedVolumeConfig(targetHost, requiredSharedVolumeFingerprint)) {
+          await db.update(sandboxes).set({ state: 'archived' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json({ error: 'no compatible host is configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible', state: 'archived' }, 503);
+        }
       }
       if (minSecretPolicyV) {
         const [targetHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
@@ -6059,7 +6183,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
         || srcHost.proxyReachable === false
-        || Number(srcHost.secretPolicyV ?? 0) < minSecretPolicyV;
+        || Number(srcHost.secretPolicyV ?? 0) < minSecretPolicyV
+        || (!!requiredSharedVolumeFingerprint && !hostSupportsSharedVolumeConfig(srcHost, requiredSharedVolumeFingerprint));
       if (cantStartHere) {
         // Pin the auto-migrate target to the source's snapshot-compatibility
         // family. Without this, /resume on a saturated source could re-home
@@ -6111,6 +6236,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                -- cold-fetch path would quietly become the only one.
                AND COALESCE((h.metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
                AND COALESCE(h.proxy_reachable, true)
+               AND ${requiredSharedVolumeFingerprint
+                 ? sqlExpr`h.shared_volume_v >= 1 AND h.shared_volume_config_fingerprint = ${requiredSharedVolumeFingerprint}`
+                 : sqlExpr`true`}
                AND ${sourceUnavailable
                  ? sqlExpr`COALESCE(h.metadata->>'s3Configured', 'false') = 'true'`
                  : sqlExpr`true`}
@@ -6125,6 +6253,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0, minSecretPolicyV,
               requiredVsockCid: sbx.vsockCid,
+              requiredSharedVolumeFingerprint,
             });
             if (placement) {
               sched = placement;
@@ -6151,6 +6280,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requireS3Configured: sourceUnavailable,
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
+            requiredSharedVolumeFingerprint,
           });
         }
         if (sched && sched.hostId !== sbx.hostId) {
@@ -6241,6 +6371,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
         return c.json(SECRETS_UNSUPPORTED_BODY, 503);
+      }
+    }
+    if (requiredSharedVolumeFingerprint) {
+      const [freshHost] = await db.select({
+        sharedVolumeV: hosts.sharedVolumeV,
+        sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+      }).from(hosts).where(eq(hosts.id, fresh!.hostId!)).limit(1);
+      if (!hostSupportsSharedVolumeConfig(freshHost, requiredSharedVolumeFingerprint)) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({ error: 'sandbox host is not configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible', state: 'stopped' }, 503);
       }
     }
     await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));

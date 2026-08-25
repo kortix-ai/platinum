@@ -456,6 +456,10 @@ export class SharedVolumeStorage {
     if (!await this.file(sourcePath).exists()) throw new SharedVolumeNotFoundError('source object not found');
     const source = this.key(sourcePath);
     const destination = this.key(destinationPath);
+    // CopyObject-to-self is provider-specific and a move-to-self must never
+    // reach its destructive source-delete phase. Treat both as an idempotent
+    // no-op after proving that the source exists.
+    if (source === destination) return;
     const url = this.objectUrl(destination);
     const copySource = `/${this.cfg.bucket}/${encodeKey(source)}`;
     const response = await this.signer.fetch(url, { method: 'PUT', headers: { 'x-amz-copy-source': copySource } });
@@ -463,6 +467,12 @@ export class SharedVolumeStorage {
   }
 
   async move(sourcePath: string, destinationPath: string): Promise<void> {
+    const source = this.key(sourcePath);
+    const destination = this.key(destinationPath);
+    if (source === destination) {
+      if (!await this.file(sourcePath).exists()) throw new SharedVolumeNotFoundError('source object not found');
+      return;
+    }
     await this.copy(sourcePath, destinationPath);
     await this.remove(sourcePath);
   }

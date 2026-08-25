@@ -1,0 +1,46 @@
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const src = (path: string) => readFileSync(join(import.meta.dir, path), 'utf8');
+const migration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0060_shared_volume_host_capability.sql'), 'utf8');
+const storageBindingMigration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0061_shared_volume_storage_binding.sql'), 'utf8');
+const hostsRoute = src('api/hosts.ts');
+const scheduler = src('scheduler.ts');
+const sandboxes = src('api/sandboxes.ts');
+const volumes = src('api/volumes.ts');
+const dispatch = src('sharedVolumeAttachmentDispatch.ts');
+const reconciler = src('reconciler.ts');
+
+test('migration makes old and rolled-back hosts ineligible without touching Local Volumes', () => {
+  expect(migration).toContain('"shared_volume_v" integer DEFAULT 0 NOT NULL');
+  expect(migration).toContain('"shared_volume_config_fingerprint" text');
+  expect(storageBindingMigration).toContain('"storage_config_fingerprint" text');
+  expect(migration).toContain("'^[0-9a-f]{64}$'");
+  expect(migration).not.toContain('ACCESS_KEY');
+  expect(migration).not.toContain('SECRET_KEY');
+  expect(storageBindingMigration).not.toContain('SECRET_KEY');
+});
+
+test('register and heartbeat replace absent capability with v0/null', () => {
+  expect(hostsRoute.match(/sharedVolumeV:\s*body\.sharedVolumeV\s*\?\?\s*0/g)?.length).toBeGreaterThanOrEqual(2);
+  expect(hostsRoute.match(/sharedVolumeConfigFingerprint:\s*body\.sharedVolumeConfigFingerprint\s*\?\?\s*null/g)?.length).toBeGreaterThanOrEqual(2);
+  expect(hostsRoute).toContain('upd.sharedVolumeV = body.sharedVolumeV ?? 0');
+  expect(hostsRoute).toContain('upd.sharedVolumeConfigFingerprint = body.sharedVolumeConfigFingerprint ?? null');
+});
+
+test('new Shared placement, hot attach, replay, and host moves all fail closed', () => {
+  expect(scheduler.match(/sharedVolumeHostSqlGate\(requiredSharedVolumeFingerprint\)/g)?.length).toBeGreaterThanOrEqual(3);
+  expect(sandboxes).toContain('requiredSharedVolumeFingerprint: sharedVolumeFingerprint');
+  expect(volumes).toContain('hostSupportsSharedVolumeConfig(hostCapability, namespaceFingerprint)');
+  expect(volumes).toContain('namespaceFingerprint }');
+  expect(dispatch).toContain('h.shared_volume_config_fingerprint = ${namespaceFingerprint}');
+  expect(dispatch).toContain('v.storage_config_fingerprint = ${namespaceFingerprint}');
+  expect(dispatch).toContain('hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)');
+});
+
+test('volume data and destructive cleanup stay bound to the creation namespace', () => {
+  expect(volumes).toContain('storageConfigFingerprint });');
+  expect(volumes).toContain('sharedVolumeStorageBindingMatches(volume, storageConfigFingerprint)');
+  expect(reconciler).toContain('volume.storage_config_fingerprint !== namespaceFingerprint');
+});

@@ -92,7 +92,7 @@ async function enforceRate(tx: Tx, orgId: string, action: RateAction, limits: Sh
 
 /** Atomically admits and creates a Shared Volume row. */
 export async function createSharedVolumeWithLimits(input: {
-  id: string; orgId: string; name: string; sizeGiB: number;
+  id: string; orgId: string; name: string; sizeGiB: number; storageConfigFingerprint: string;
 }): Promise<void> {
   await db.transaction(async (tx) => {
     await lockOrg(tx, input.orgId);
@@ -111,6 +111,7 @@ export async function createSharedVolumeWithLimits(input: {
     await tx.insert(volumes).values({
       id: input.id, orgId: input.orgId, name: input.name, type: 'shared',
       sizeGb: input.sizeGiB, state: 'available', backingType: 'shared_s3', mountPath: null,
+      storageConfigFingerprint: input.storageConfigFingerprint,
     });
   });
 }

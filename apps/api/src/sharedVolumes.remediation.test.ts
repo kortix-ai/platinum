@@ -142,3 +142,13 @@ test('failed Shared snapshot generations are run-fenced and cleanable', () => {
   expect(admission).toContain("operation === 'delete'");
   expect(admission).toContain("inArray(volumeSnapshots.state, ['ready', 'failed'])");
 });
+
+test('direct Shared uploads reject the transport ceiling before streaming to S3', () => {
+  const upload = volumesRoute.slice(
+    volumesRoute.indexOf(".put('/:id/files'"),
+    volumesRoute.indexOf(".get('/:id/files/download'"),
+  );
+  expect(upload).toContain('contentLength > MAX_REQUEST_BODY_BYTES');
+  expect(upload).toContain("code: 'payload_too_large'");
+  expect(upload.indexOf('contentLength > MAX_REQUEST_BODY_BYTES')).toBeLessThan(upload.indexOf('shared.store.putStaged'));
+});

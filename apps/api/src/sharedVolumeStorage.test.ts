@@ -85,6 +85,27 @@ describe('Shared Volume path confinement', () => {
   });
 });
 
+describe('Shared Volume copy and move', () => {
+  test('same-path copy and move are non-destructive no-ops', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let deleted = false;
+    let signed = false;
+    (storage as any).client = { file: () => ({
+      exists: async () => true,
+      delete: async () => { deleted = true; },
+    }) };
+    (storage as any).signer = { fetch: async () => {
+      signed = true;
+      return new Response(null, { status: 200 });
+    } };
+
+    await expect(storage.copy('dataset.bin', 'dataset.bin')).resolves.toBeUndefined();
+    await expect(storage.move('dataset.bin', 'dataset.bin')).resolves.toBeUndefined();
+    expect(signed).toBe(false);
+    expect(deleted).toBe(false);
+  });
+});
+
 describe('Shared Volume destructive reaping', () => {
   test('rechecks the namespace and deletes only one bounded page', async () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');

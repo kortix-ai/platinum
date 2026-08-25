@@ -7,11 +7,16 @@
 // migration move an attachment without minting a second mount-path lease.
 
 import { db } from './db/client';
-import { hostCommands, sandboxes, volumeAttachments, volumes } from './db/schema';
+import { hostCommands, hosts, sandboxes, volumeAttachments, volumes } from './db/schema';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { sharedVolumeEnabledOrgIds, sharedVolumeLimits } from './config';
+import {
+  configuredSharedVolumeFingerprint,
+  hostSupportsSharedVolumeConfig,
+  SHARED_VOLUME_HOST_WIRE_VERSION,
+} from './sharedVolumeHostCapability';
 
 export const SHARED_ATTACHMENT_DISPATCH_LIMIT = 64;
 export const SHARED_ATTACHMENT_REPLAY_REPAIR_LIMIT = 64;
@@ -127,6 +132,8 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
   const limit = Math.max(1, Math.min(options.limit ?? SHARED_ATTACHMENT_DISPATCH_LIMIT, SHARED_ATTACHMENT_DISPATCH_LIMIT));
   const enabledOrgIds = sharedVolumeEnabledOrgIds();
   if (!enabledOrgIds.length) return 0;
+  const namespaceFingerprint = configuredSharedVolumeFingerprint();
+  if (!namespaceFingerprint) return 0;
   const wake = new Set<string>();
   const queued = await db.transaction(async (tx) => {
     const rows = await tx.execute(sql`
@@ -146,6 +153,9 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
          AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
+         AND h.shared_volume_v >= ${SHARED_VOLUME_HOST_WIRE_VERSION}
+         AND h.shared_volume_config_fingerprint = ${namespaceFingerprint}
+         AND v.storage_config_fingerprint = ${namespaceFingerprint}
          AND v.org_id IN (${sql.join(enabledOrgIds.map((orgId) => sql`${orgId}`), sql`, `)})
          AND (${options.hostId ?? null}::text IS NULL OR a.host_id = ${options.hostId ?? null})
          AND (${options.sandboxId ?? null}::text IS NULL OR a.sandbox_id = ${options.sandboxId ?? null})
@@ -229,6 +239,7 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
           mountPath: row.mount_path,
           subpath: row.subpath,
           mode: row.mode,
+          namespaceFingerprint,
         },
       }, tx);
       await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() })
@@ -254,7 +265,7 @@ export async function moveSharedVolumeAttachmentsToHost(
   targetHostId: string,
 ): Promise<string[]> {
   const rows = await tx.execute(sql`
-    SELECT a.id, a.state, v.snapshotting_at
+    SELECT a.id, a.state, v.snapshotting_at, v.storage_config_fingerprint
       FROM ${volumeAttachments} a
       JOIN ${volumes} v ON v.id = a.volume_id
      WHERE a.sandbox_id = ${sandboxId}
@@ -262,10 +273,21 @@ export async function moveSharedVolumeAttachmentsToHost(
        AND v.type = 'shared'
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
-  `) as Array<{ id: string; state: string; snapshotting_at: Date | null }>;
+  `) as Array<{ id: string; state: string; snapshotting_at: Date | null; storage_config_fingerprint: string | null }>;
   if (!rows.length) return [];
   if (rows.some((row) => row.snapshotting_at !== null)) {
     throw new Error('cannot move sandbox while a Shared Volume snapshot operation is in progress');
+  }
+  const namespaceFingerprint = configuredSharedVolumeFingerprint();
+  if (!namespaceFingerprint || rows.some((row) => row.storage_config_fingerprint !== namespaceFingerprint)) {
+    throw new Error('cannot move sandbox: Shared Volume storage namespace does not match current control-plane configuration');
+  }
+  const [targetHost] = await tx.select({
+    sharedVolumeV: hosts.sharedVolumeV,
+    sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+  }).from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+  if (!hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)) {
+    throw new Error('cannot move sandbox: target host is not configured for this Shared Volume namespace');
   }
   const transitioning = rows.find((row) => row.state !== 'pending' && row.state !== 'attached');
   if (transitioning) {

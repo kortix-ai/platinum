@@ -428,6 +428,20 @@
       "when": 1787644800000,
       "tag": "0060_shared_volume_hard_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1787646800000,
+      "tag": "0061_shared_volume_host_capability",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1787648800000,
+      "tag": "0062_shared_volume_storage_binding",
+      "breakpoints": true
     }
   ]
 }

@@ -27,6 +27,11 @@ import {
   sharedSnapshotManifestReservationBytes,
   sharedVolumeLimitResponse,
 } from '../sharedVolumeQuota';
+import {
+  configuredSharedVolumeFingerprint,
+  hostSupportsSharedVolumeConfig,
+  sharedVolumeStorageBindingMatches,
+} from '../sharedVolumeHostCapability';
 import { wakeHost } from '../commandWake';
 import {
   publicSharedVolumeFileEntry,
@@ -35,6 +40,8 @@ import {
   publicVolumeAttachment,
   sharedVolumeDownloadHeaders,
 } from './volumeApiModels';
+import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
 
 // Keep this aligned with hostCommandPolicy's volume.shared_* visibility
 // budget. A shorter HTTP wait is not a failure: the command can still finish
@@ -172,9 +179,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
       // Validate the dedicated configuration before admitting an otherwise
       // unusable object-backed resource. No host or CAS state is touched.
-      if (!openSharedVolumeStorage(auth.orgId, id)) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
+      const storageConfigFingerprint = configuredSharedVolumeFingerprint();
+      if (!storageConfigFingerprint || !openSharedVolumeStorage(auth.orgId, id)) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
       try {
-        await createSharedVolumeWithLimits({ id, orgId: auth.orgId, name, sizeGiB: body.size_gb });
+        await createSharedVolumeWithLimits({ id, orgId: auth.orgId, name, sizeGiB: body.size_gb, storageConfigFingerprint });
       } catch (error) {
         const limited = sharedVolumeLimitResponse(error);
         if (limited) return c.json(limited.body, limited.status as any);
@@ -262,6 +270,19 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         let attachCmdId: string;
         try {
           attachCmdId = await db.transaction(async (tx) => {
+            const lockedSandbox = await tx.execute(sqlExpr`
+              SELECT id, state, host_id, deleted_at
+                FROM ${sandboxes}
+               WHERE id = ${body.sandbox_id!}
+               FOR UPDATE
+            `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
+            const sandboxRow = lockedSandbox[0];
+            if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || sandboxRow.host_id !== host.id) {
+              throw new Error('volume_auto_attach_sandbox_changed');
+            }
+            if (await sandboxVolumeMountPathCollision(tx, sandboxRow.id, body.mount_path)) {
+              throw new Error('volume_mount_path_collision');
+            }
             await tx.update(volumes).set({
               state: 'attaching', attachedTo: body.sandbox_id, mountPath: body.mount_path,
             }).where(and(eq(volumes.id, id), eq(volumes.state, 'available')));
@@ -284,7 +305,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             return operationCommandId;
           });
         } catch (error: any) {
-          const collision = error?.code === '23505';
+          const collision = error?.code === '23505' || error?.message === 'volume_mount_path_collision';
           const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id, state: 'available' as const };
           return c.json({ ...baseResp, auto_attach: { ok: false, error_code: collision ? 'MOUNT_PATH_COLLISION' : 'ATTACH_DISPATCH_FAILED', detail: collision ? 'mount path is already attached on this sandbox' : 'attach could not be queued; the volume remains available' } }, 207);
         }
@@ -475,6 +496,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id: snapshotId, volume_id: v.id, state: 'creating' }, 202);
     }
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    const storageConfigFingerprint = configuredSharedVolumeFingerprint();
+    if (!sharedVolumeStorageBindingMatches(v, storageConfigFingerprint)) return c.json({ error: 'shared volume storage configuration does not match the volume namespace', code: 'shared_volume_storage_mismatch' }, 503);
     const snapshotId = `vsnap_${ulid()}`;
     let reservationId: string;
     try {
@@ -549,6 +572,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id: snapshotId, volume_id: v.id, state: 'restoring' }, 202);
     }
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    const storageConfigFingerprint = configuredSharedVolumeFingerprint();
+    if (!sharedVolumeStorageBindingMatches(v, storageConfigFingerprint)) return c.json({ error: 'shared volume storage configuration does not match the volume namespace', code: 'shared_volume_storage_mismatch' }, 503);
     const snapshotId = c.req.param('snapshotId');
     const [restoreSnapshot] = await db.select({ sizeBytes: volumeSnapshots.sizeBytes }).from(volumeSnapshots).where(and(
       eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.state, 'ready'), isNull(volumeSnapshots.deletedAt),
@@ -610,6 +635,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'local_volume.snapshot_delete_requested', v.id, c);
       return c.json({ id: snapshotId, state: 'deleting' }, 202);
     }
+    const storageConfigFingerprint = configuredSharedVolumeFingerprint();
+    if (!sharedVolumeStorageBindingMatches(v, storageConfigFingerprint)) return c.json({ error: 'shared volume storage configuration does not match the volume namespace', code: 'shared_volume_storage_mismatch' }, 503);
     // A failed create can have copied a prefix before publishing its manifest.
     // It is never restorable, but must be removable through the same run-fenced
     // generation deletion path as a ready snapshot. Leaving it forever would
@@ -668,6 +695,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const rawLength = c.req.header('content-length');
       const contentLength = rawLength === undefined ? NaN : Number(rawLength);
       if (!Number.isSafeInteger(contentLength) || contentLength < 0) return c.json({ error: 'direct shared uploads require a valid Content-Length for quota admission' }, 411);
+      // Reject before Bun starts streaming. Exceeding maxRequestBodySize at the
+      // transport layer aborts the upstream S3 write and otherwise surfaces as
+      // a misleading 500 instead of the explicit private-beta upload limit.
+      if (contentLength > MAX_REQUEST_BODY_BYTES) {
+        return c.json({ error: 'direct shared upload exceeds the control-plane request limit', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+      }
       let reservationId: string | undefined;
       const written = await withSharedWriteLease(shared.volume.id, async () => {
         const [usage, old] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
@@ -926,6 +959,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [sharedSbx] = await db.select().from(sandboxes).where(and(eq(sandboxes.id, sharedBody.sandbox_id), orgScope(auth, sandboxes))).limit(1);
       if (!sharedSbx || sharedSbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
       if (sharedSbx.state !== 'running' || !sharedSbx.hostId) return c.json({ error: 'sandbox not running', state: sharedSbx.state }, 409);
+      const namespaceFingerprint = configuredSharedVolumeFingerprint();
+      if (!sharedVolumeStorageBindingMatches(v, namespaceFingerprint)) return c.json({ error: 'shared volume storage configuration does not match the volume namespace', code: 'shared_volume_storage_mismatch' }, 503);
       const sharedHostId = sharedSbx.hostId;
       const attachmentId = `vatt_${ulid()}`;
       // Serialize admission with shared deletion. A stale pre-transaction read
@@ -943,6 +978,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || !sandboxRow.host_id) {
           return { kind: 'sandbox' as const, state: sandboxRow?.state ?? 'missing' };
         }
+        const [hostCapability] = await tx.select({
+          sharedVolumeV: hosts.sharedVolumeV,
+          sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+        }).from(hosts).where(eq(hosts.id, sandboxRow.host_id)).limit(1);
+        if (!hostSupportsSharedVolumeConfig(hostCapability, namespaceFingerprint)) return { kind: 'host_incompatible' as const };
         if (await sandboxVolumeCaptureInFlight(tx, sharedSbx.id)) return { kind: 'capture_busy' as const };
         const locked = await tx.execute(sqlExpr`
           SELECT id, deleted_at, snapshotting_at
@@ -955,15 +995,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await assertSharedAttachLimitsInTransaction(tx, {
           orgId: v.orgId, volumeId: v.id, sandboxId: sharedSbx.id, mode: sharedBody.mode,
         });
-        const localCollision = await tx.select({ id: volumes.id }).from(volumes).where(and(
-          eq(volumes.attachedTo, sharedSbx.id),
-          eq(volumes.mountPath, sharedBody.mount_path),
-          sqlExpr`${volumes.deletedAt} is null`,
-        )).limit(1);
-        if (localCollision.length > 0) return { kind: 'collision' as const };
+        if (await sandboxVolumeMountPathCollision(tx, sharedSbx.id, sharedBody.mount_path)) return { kind: 'collision' as const };
         try {
           const [inserted] = await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sandboxRow.host_id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' }).returning();
-          const commandId = await enqueueHostCommand({ hostId: sandboxRow.host_id, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } }, tx);
+          const commandId = await enqueueHostCommand({ hostId: sandboxRow.host_id, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, namespaceFingerprint } }, tx);
           const [attachment] = await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId)).returning();
           return { kind: 'ok' as const, commandId, attachment: attachment ?? inserted! };
         } catch (error: any) {
@@ -980,6 +1015,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
       if (admitted.kind === 'limit') return c.json(admitted.limited.body, admitted.limited.status as any);
       if (admitted.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: admitted.state }, 409);
+      if (admitted.kind === 'host_incompatible') return c.json({ error: 'sandbox host is not configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible' }, 409);
       if (admitted.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
       if (admitted.kind === 'snapshotting') return c.json({ error: 'shared volume is snapshotting; read/write attachments are temporarily blocked' }, 409);
@@ -1042,13 +1078,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
       if (locked[0].snapshotting_at) return 'snapshotting' as const;
       if (locked[0].state !== 'available') return 'unavailable' as const;
-      const legacyCollision = await tx.select({ id: volumes.id }).from(volumes).where(and(
-        eq(volumes.attachedTo, sbx.id),
-        eq(volumes.mountPath, body.mount_path),
-        sqlExpr`${volumes.id} <> ${v.id}`,
-        sqlExpr`${volumes.deletedAt} is null`,
-      )).limit(1);
-      if (legacyCollision.length > 0) return 'collision' as const;
+      if (await sandboxVolumeMountPathCollision(tx, sbx.id, body.mount_path)) return 'collision' as const;
       try {
         await tx.insert(volumeAttachments).values({
           id: attachmentId,
@@ -1716,6 +1746,8 @@ async function sharedStorageFor(c: any): Promise<Response | { volume: typeof vol
   if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
   if (!sharedVolumesEnabled(volume.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
   if (volume.type !== 'shared') return c.json({ error: 'direct file APIs require a shared volume' }, 409);
+  const storageConfigFingerprint = configuredSharedVolumeFingerprint();
+  if (!sharedVolumeStorageBindingMatches(volume, storageConfigFingerprint)) return c.json({ error: 'shared volume storage configuration does not match the volume namespace', code: 'shared_volume_storage_mismatch' }, 503);
   // An admin may operate on another org's row; storage identity must remain
   // the row owner's namespace, never the administrator's org.
   const store = openSharedVolumeStorage(volume.orgId, volume.id);

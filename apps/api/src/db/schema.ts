@@ -327,6 +327,12 @@ export const hosts = pgTable('hosts', {
   // asserting a reader that is no longer there. Absent ⇒ 0, every register and
   // every heartbeat.
   casTrashV: integer('cas_trash_v').notNull().default(0),
+  // Shared Volume mount capability and non-secret storage-identity hash.
+  // Both are replaced from every register/heartbeat. Missing fields mean an
+  // old/rolled-back agent, so the version falls to 0 and the fingerprint to
+  // NULL within one beat instead of preserving a stale compatible host.
+  sharedVolumeV: integer('shared_volume_v').notNull().default(0),
+  sharedVolumeConfigFingerprint: text('shared_volume_config_fingerprint'),
   // Regional L2 cache canary switch: does THIS host's heartbeat get real
   // endpoints, or an empty topology? A DEDICATED COLUMN, never a
   // `hosts.metadata` key, for the same reason proxyReachable (above) and
@@ -872,6 +878,12 @@ export const volumes = pgTable('volumes', {
   sizeGb: integer('size_gb').notNull(),
   backingType: text('backing_type').notNull().default('local_nvme'), // 'local_nvme' | 'scaleway_sbs'
   backingPath: text('backing_path'),                                   // /var/platinum/data/volumes/<id>.ext4 once allocated
+  // Immutable non-secret identity of the endpoint/region/bucket/prefix that
+  // owned this Shared Volume at creation. Config drift must fail closed rather
+  // than silently remap the stable volume id into a different object namespace.
+  // NULL for Local Volumes and legacy Shared rows, which remain inaccessible
+  // until explicitly reconciled by a future operator migration.
+  storageConfigFingerprint: text('storage_config_fingerprint'),
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.

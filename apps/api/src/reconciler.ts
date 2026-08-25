@@ -37,6 +37,8 @@ import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
+import { findVolumeMountPathCollision } from './volumeMountPaths';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import {
@@ -509,8 +511,9 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
   if (sharedVolumeReapRunning) return;
   sharedVolumeReapRunning = true;
   try {
+    const namespaceFingerprint = configuredSharedVolumeFingerprint();
     const candidates = await db.execute(sql`
-      SELECT v.id, v.org_id
+      SELECT v.id, v.org_id, v.storage_config_fingerprint
         FROM ${volumes} v
        WHERE v.type = 'shared'
          AND v.deleted_at IS NOT NULL
@@ -527,9 +530,18 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
          )
        ORDER BY v.deletion_started_at NULLS FIRST, v.deleted_at
        LIMIT ${SHARED_VOLUME_REAP_VOLUMES_PER_PASS}
-    `) as Array<{ id: string; org_id: string }>;
+    `) as Array<{ id: string; org_id: string; storage_config_fingerprint: string | null }>;
 
     for (const volume of candidates) {
+      if (!namespaceFingerprint || volume.storage_config_fingerprint !== namespaceFingerprint) {
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume storage configuration does not match the volume namespace'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+        continue;
+      }
       const store = openSharedVolumeStorage(volume.org_id, volume.id);
       if (!store) {
         await db.execute(sql`
@@ -3945,7 +3957,7 @@ function recoveryVolumeManifest(value: unknown): RecoveryVolumeAttachment[] | nu
       || entry.subpath.includes('//') || entry.subpath.includes('\\')
       || entry.subpath.split('/').some((segment) => segment === '.' || segment === '..')
       || (entry.mode !== 'rw' && entry.mode !== 'ro')
-      || mounts.has(entry.mountPath)) return null;
+      || findVolumeMountPathCollision(mounts, entry.mountPath) !== null) return null;
     mounts.add(entry.mountPath);
     result.push(entry as RecoveryVolumeAttachment);
   }

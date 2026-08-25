@@ -84,6 +84,11 @@ const RegisterBody = z.object({
   // on every register (0 included) so a rolled-back agent loses the capability
   // on restart. See hosts.cas_trash_v in db/schema.ts.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared Volume host runtime wire version and the SHA-256 identity of its
+  // endpoint/region/bucket/prefix. The fingerprint contains no credential.
+  // Both fields are replace-on-register: absent means old/rolled-back agent.
+  sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
+  sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -457,6 +462,10 @@ const HeartbeatBody = z.object({
   // S3 chunk sweep will not move a byte into the quarantine while any host
   // reports less than the current version.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  // Replace-on-every-beat Shared Volume compatibility signal. Absent means
+  // version 0 / unknown config, so rollback becomes ineligible within one beat.
+  sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
+  sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
 });
 
 const CompleteBody = z.object({
@@ -867,6 +876,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: body.metadata as any,
       secretPolicyV:      body.secretsV           ?? 0,
       casTrashV:          body.casTrashV          ?? 0,
+      sharedVolumeV:      body.sharedVolumeV      ?? 0,
+      sharedVolumeConfigFingerprint: body.sharedVolumeConfigFingerprint ?? null,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -909,6 +920,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // chunks-trash/ must stop the sweep, and a preserved value would let it
         // keep moving chunks somewhere that host will never look.
         casTrashV: body.casTrashV ?? 0,
+        // Same replace-on-register contract as the capability columns above.
+        // The fingerprint is a non-secret hash of endpoint/region/bucket/prefix;
+        // credentials are never accepted by this payload or persisted here.
+        sharedVolumeV: body.sharedVolumeV ?? 0,
+        sharedVolumeConfigFingerprint: body.sharedVolumeConfigFingerprint ?? null,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1212,6 +1228,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // agent without the fallback would otherwise keep a stale `1` on its row
     // and the sweep would go on moving chunks out from under it.
     upd.casTrashV = body.casTrashV ?? 0;
+
+    // ── Shared Volume mount/config capability ────────────────────────────────
+    // Dedicated columns because this signal must fall on rollback. A heartbeat
+    // from an older agent omits both fields and atomically writes 0/NULL beside
+    // last_heartbeat. Never put credentials or raw storage coordinates here.
+    upd.sharedVolumeV = body.sharedVolumeV ?? 0;
+    upd.sharedVolumeConfigFingerprint = body.sharedVolumeConfigFingerprint ?? null;
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
