@@ -42,6 +42,23 @@ export function isTransientDbConnectionError(err: unknown): boolean {
 }
 
 /**
+ * PostgreSQL canceled a statement after the role's server-side timeout.
+ *
+ * SQLSTATE 57014 also covers an explicit pg_cancel_backend(), so prefer the
+ * canonical message as the second half of the check. postgres.js preserves
+ * both fields on PostgresError. A timeout is retryable infrastructure pressure,
+ * not a deterministic application 500.
+ */
+export function isStatementTimeoutDbError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string } | null | undefined;
+  const message = String(e?.message ?? err ?? '').trim();
+  // An explicit, different SQLSTATE is authoritative. This prevents a caller
+  // error that merely quotes PostgreSQL's text from being buried as infra.
+  if (e?.code && e.code !== '57014') return false;
+  return /^canceling statement due to statement timeout$/i.test(message);
+}
+
+/**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.
  *
  * Without this every failing statement is its own exception — different SQL,
@@ -52,5 +69,6 @@ export function isTransientDbConnectionError(err: unknown): boolean {
 export function infraFingerprint(err: unknown): string | null {
   if (isReadOnlyDbError(err)) return 'db-read-only';
   if (isTransientDbConnectionError(err)) return 'db-connection-transient';
+  if (isStatementTimeoutDbError(err)) return 'db-statement-timeout';
   return null;
 }

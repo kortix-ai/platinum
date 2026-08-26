@@ -14,6 +14,7 @@ import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { SpawnAdmissionBusyError, spawnAdmissionCounters } from './spawnAdmission';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -78,7 +79,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
-import { isReadOnlyDbError } from './dbErrors';
+import { isReadOnlyDbError, isStatementTimeoutDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
@@ -317,6 +318,10 @@ app.onError((err: any, c: any) => {
     c.header('Retry-After', '1');
     return c.json({ error: 'overloaded, retry', code: 'overloaded' }, 503);
   }
+  if (err instanceof SpawnAdmissionBusyError || err?.name === 'SpawnAdmissionBusyError') {
+    c.header('Retry-After', '1');
+    return c.json({ error: 'sandbox create queue is busy, retry', code: 'overloaded' }, 503);
+  }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
   // Transient DB pooler drop — PlanetScale/PSBouncer reaps a pooled connection
@@ -368,6 +373,20 @@ app.onError((err: any, c: any) => {
       captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
     } catch { /* enrichment must never mask the original error */ }
     return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
+  }
+  // Server-side statement_timeout is the database refusing work it could not
+  // finish under current contention. The pool monitor already raises the
+  // incident-level capability alert. Report this too, but through the stable
+  // db-statement-timeout fingerprint in observability.ts and at warning level;
+  // a timeout without a saturated probe must remain visible. Answer 503 so
+  // idempotent SDK retries do the right thing instead of treating it as a bug.
+  if (isStatementTimeoutDbError(err)) {
+    console.warn(`[server] ${c.req.method} ${path} database statement timed out under contention → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbStatementTimeout: true });
+    } catch { /* enrichment must never mask the original error */ }
+    return c.json({ error: 'database busy, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
@@ -1962,6 +1981,11 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_ratelimit_denied_total counter`,
     ...Object.entries(rateLimitCounters()).map(([reason, n]) => `platinum_ratelimit_denied_total{reason="${reason}"} ${n}`),
     ...Object.entries(authSemaphoreCounters()).map(([lane, n]) => `platinum_ratelimit_denied_total{reason="authsem_${lane}"} ${n}`),
+    `platinum_ratelimit_denied_total{reason="spawn_admission"} ${spawnAdmissionCounters().shed}`,
+    `# HELP platinum_spawn_admission Number of active and waiting keyed sandbox-create admissions`,
+    `# TYPE platinum_spawn_admission gauge`,
+    `platinum_spawn_admission{state="active"} ${spawnAdmissionCounters().active}`,
+    `platinum_spawn_admission{state="waiting"} ${spawnAdmissionCounters().waiting}`,
     ...hostLines,
     ...memLines,
     ...allocLines,

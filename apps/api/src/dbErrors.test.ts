@@ -7,7 +7,12 @@
 // is why the message fallback is anchored rather than a substring search.
 
 import { test, expect, describe } from 'bun:test';
-import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint } from './dbErrors';
+import {
+  isReadOnlyDbError,
+  isStatementTimeoutDbError,
+  isTransientDbConnectionError,
+  infraFingerprint,
+} from './dbErrors';
 
 const pgErr = (code: string, message: string) => Object.assign(new Error(message), { code });
 
@@ -69,6 +74,27 @@ describe('transient connection loss', () => {
   });
 });
 
+describe('statement timeout', () => {
+  test('recognises the production postgres.js error', () => {
+    expect(isStatementTimeoutDbError(
+      pgErr('57014', 'canceling statement due to statement timeout'))).toBe(true);
+  });
+
+  test('recognises the canonical message when the driver omitted SQLSTATE', () => {
+    expect(isStatementTimeoutDbError(
+      new Error('canceling statement due to statement timeout'))).toBe(true);
+  });
+
+  test('does not conflate another kind of cancellation or quoted caller text', () => {
+    expect(isStatementTimeoutDbError(
+      pgErr('57014', 'canceling statement due to user request'))).toBe(false);
+    expect(isStatementTimeoutDbError(
+      pgErr('22P02', 'canceling statement due to statement timeout'))).toBe(false);
+    expect(isStatementTimeoutDbError(
+      new Error('worker failed: canceling statement due to statement timeout'))).toBe(false);
+  });
+});
+
 describe('grouping one incident into one alert', () => {
   test('every read-only error shares a fingerprint', () => {
     // The whole point: a fifteen-minute window across six subsystems produces
@@ -85,6 +111,11 @@ describe('grouping one incident into one alert', () => {
   test('connection drops group separately from read-only', () => {
     expect(infraFingerprint(pgErr('CONNECTION_ENDED', 'x'))).toBe('db-connection-transient');
     expect(infraFingerprint(pgErr('25006', 'x'))).toBe('db-read-only');
+  });
+
+  test('statement timeouts have their own stable fingerprint', () => {
+    expect(infraFingerprint(
+      pgErr('57014', 'canceling statement due to statement timeout'))).toBe('db-statement-timeout');
   });
 
   test('a genuine bug gets NO fingerprint, so its natural grouping is kept', () => {

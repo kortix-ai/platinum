@@ -132,6 +132,19 @@ describe('shipping real errors', () => {
     await settle(obs);
     expect(parseItems().events[0].hasUserPii).toBe(false);
   });
+
+  test('statement timeouts stay visible but group as warning-level infrastructure', async () => {
+    const timeout = Object.assign(
+      new Error('canceling statement due to statement timeout'),
+      { code: '57014' },
+    );
+    obs.captureException(timeout, { path: '/v1/sandboxes' });
+    await settle(obs);
+    const event = parseItems().events[0].raw;
+    expect(event.level).toBe('warning');
+    expect(event.fingerprint).toEqual(['db-statement-timeout']);
+    expect(event.tags.infra).toBe('db-statement-timeout');
+  });
 });
 
 // ─── ignoreErrors: the noise filter ──────────────────────────────────────────

@@ -52,6 +52,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
+import { withSpawnAdmission } from '../spawnAdmission';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
@@ -1022,9 +1023,15 @@ async function exposePorts(
 // Server-side wait for `POST /v1/sandboxes?wait_for_state=running` (and
 // /start, /stop, /archive could opt in too). Holds the HTTP response until
 // the row reaches `target`, a terminal-failure state, or `wait_timeout_ms`
-// elapses (capped at 60s). Local DB reads are ~1ms so a 50ms tick is fine
-// and removes the cross-Atlantic poll loop from every caller.
+// elapses (capped at 60s). Polling used to run every 50ms. At the observed
+// 157 concurrent blocking creates that alone could issue 3,140 point reads/s
+// into an eight-connection request pool. 500ms still notices a completed boot
+// promptly (250ms average added response latency) while cutting that amplifier
+// by 10x. This is deliberately a DB poll rather than process-local notification:
+// a different CP process may receive the host completion during a blue-green
+// overlap.
 const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
+const SANDBOX_STATE_POLL_MS = 500;
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
@@ -1039,7 +1046,7 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
     if (!s) return state;
     state = s.state;
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
-    await Bun.sleep(50);
+    await Bun.sleep(SANDBOX_STATE_POLL_MS);
   }
   return state;
 }
@@ -2403,8 +2410,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     let outcome!: SpawnOutcome;
 
-    try {
-    await withRetry(() => db.transaction(async (tx) => {
+    // The PostgreSQL advisory lock below is the cross-process correctness fence,
+    // but waiting for it from inside db.transaction() reserves a request-pool
+    // connection. The keyed local gate makes the common same-process wait happen
+    // BEFORE any connection is checked out; its bounded queue sheds a runaway
+    // client instead of allowing one org to consume all eight connections.
+    const spawnLockKey = auth.role === 'admin'
+      ? null
+      : `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
+    const runSpawnTransaction = () => withRetry(() => db.transaction(async (tx) => {
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -2429,8 +2443,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // 'any' rather than '' for an unpinned create, so the key is readable in
       // pg_locks and cannot collide with a region literally named ''.
       if (auth.role !== 'admin') {
-        const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
-        await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
+        await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey!}))`);
 
         // Concurrent-duplicate resolution. The advisory lock serializes us
         // AFTER the winner committed, so the winner's key row is visible here.
@@ -2958,6 +2971,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
     }), { alsoRetry: isVsockCidCollision });
+    try {
+      await (spawnLockKey
+        ? withSpawnAdmission(spawnLockKey, c.req.raw.signal, runSpawnTransaction)
+        : runSpawnTransaction());
     } catch (e: any) {
       // The in-transaction secrets re-check refusing (see the binding INSERTs).
       // Answered with the SAME status and code the unlocked pre-check produces,
@@ -3128,7 +3145,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             return;
           }
           if (s?.state === 'failed-start' || s?.deletedAt) return;
-          await Bun.sleep(50);
+          // Share the bounded state-poll cadence with maybeWait above. When a
+          // create also carries SSH keys, the old pair of 50ms loops doubled
+          // the point-read amplification for the same sandbox.
+          await Bun.sleep(SANDBOX_STATE_POLL_MS);
         }
         console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
       })().catch(() => {});
