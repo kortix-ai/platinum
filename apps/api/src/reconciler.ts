@@ -4636,11 +4636,43 @@ export async function reconcileOrphanedReplicas(): Promise<void> {
      USING ${sandboxes} s
      WHERE s.id = r.sandbox_id
        AND (s.deleted_at IS NOT NULL
-            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL))
-    RETURNING r.sandbox_id, r.host_id
+            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL)
+            -- SUPERSEDED GENERATION. This is the reclamation hosts.ts's
+            -- snap-refs publish defers to us: "prior sandbox_replicas rows for
+            -- THIS sandbox at the prior snap_version remain but are filtered out
+            -- by the /resume scheduler's current-version join... safe reclamation
+            -- needs its own fenced lifecycle PR. This is why replica creation
+            -- defaults to disabled below."
+            --
+            -- The fence is that staleness is MONOTONIC and irreversible.
+            -- snap_version only ever moves forward (both the publish and the
+            -- "cleared" pointer-invalidation do snap_version + 1), and the sole
+            -- consumer — the cross-host resume scheduler in sandboxes.ts —
+            -- selects on "r.snap_version = (SELECT snap_version FROM sandboxes)".
+            -- So a row at a STRICTLY lower version can never be selected again,
+            -- which is exactly the selection-vs-reaping race that made deleting
+            -- these unsafe at publish time. Here there is nothing left to race.
+            --
+            -- Strictly "<", never "<>": a row somehow AHEAD of its sandbox means
+            -- a version went backwards, which is a bug to investigate, not disk
+            -- to reclaim. Leave it and let it show up.
+            --
+            -- Measured on prod 2026-08-26: all 21 surviving replica rows were
+            -- stale, holding 318 GB of peer-cached jaildirs (145G ams-1 /
+            -- 162G ams-2 / 11G ams-3) for boxes owned elsewhere. Six of them sat
+            -- on the box's OWN current host — the rebalancer migrates a stopped
+            -- box onto a host that already warm-cached it, and the now-redundant
+            -- replica row was never cleaned up. Those are safe too: the host
+            -- reaps a jaildir only when it is in neither the owned nor the
+            -- replica set, so ownership keeps the directory.
+            OR r.snap_version < s.snap_version)
+    RETURNING r.sandbox_id, r.host_id, r.snap_version, s.snap_version AS current_version,
+              (s.deleted_at IS NOT NULL OR s.state = 'archived') AS gone_row
   `) as any[];
   if (gone.length) {
-    console.log(`[reconciler] released ${gone.length} warm-replica claim(s) on archived/deleted sandboxes — ` +
+    const stale = gone.filter((g: any) => !g.gone_row).length;
+    console.log(`[reconciler] released ${gone.length} warm-replica claim(s) ` +
+      `(${gone.length - stale} archived/deleted, ${stale} superseded generation) — ` +
       `their jaildirs are now reapable`);
   }
 }

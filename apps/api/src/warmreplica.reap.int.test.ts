@@ -131,6 +131,87 @@ dbTest('the reconciler releases orphaned replica claims, and only those', async 
   expect(left.has(local), 'a local-only archive keeps its warm copy').toBe(true);
 });
 
+// ── 2026-08-26: the SUPERSEDED-generation half ──────────────────────────────
+//
+// The clause above releases a claim when the SANDBOX is gone. It said nothing
+// about a claim on a live sandbox at a generation that no longer exists, and
+// hosts.ts's snap-refs publish explicitly deferred that: "prior sandbox_replicas
+// rows for THIS sandbox at the prior snap_version remain but are filtered out by
+// the /resume scheduler's current-version join... safe reclamation needs its own
+// fenced lifecycle PR. This is why replica creation defaults to disabled below."
+//
+// Measured on prod 2026-08-26: ALL 21 surviving replica rows were stale, holding
+// 318 GB of peer-cached jaildirs (145G ams-1 / 162G ams-2 / 11G ams-3). Six sat
+// on the box's OWN host — the rebalancer migrates a stopped box onto a host that
+// already warm-cached it and the redundant row is never cleaned up.
+//
+// The fence the deferred PR needed: staleness is MONOTONIC. snap_version only
+// moves forward (publish and `cleared` both do snap_version + 1) and the only
+// consumer selects on equality, so a strictly-lower row can never be chosen
+// again. There is no selection-vs-reaping race left to lose.
+
+/** A sandbox at `current`, with a replica claim registered at `replica`. */
+async function warmedAtVersion(current: number, replica: number): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId: ownerHost }, { state: 'stopped' });
+  await pg!`UPDATE sandboxes SET state = 'stopped', deleted_at = NULL,
+                                 snap_version = ${current} WHERE id = ${id}`;
+  await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version)
+            VALUES (${id}, ${replicaHost}, ${replica})
+            ON CONFLICT (sandbox_id, host_id) DO UPDATE SET snap_version = ${replica}`;
+  return id;
+}
+
+const replicaRowsLeft = async (ids: string[]): Promise<Set<string>> =>
+  new Set((await pg!`SELECT sandbox_id FROM sandbox_replicas WHERE sandbox_id = ANY(${ids})`)
+    .map((r: any) => r.sandbox_id));
+
+dbTest('a SUPERSEDED-generation claim on a live sandbox is released', async () => {
+  // The 318 GB case. The box is alive and stopped, so the sandbox-gone clause
+  // never fires — but the resume scheduler joins on snap_version equality, so
+  // this row has been unselectable since the moment the version moved.
+  const stale = await warmedAtVersion(7, 3);
+  const { reconcileOrphanedReplicas } = await import('./reconciler');
+  await reconcileOrphanedReplicas();
+  expect(await replicaRowsLeft([stale])).not.toContain(stale);
+});
+
+dbTest('a CURRENT-generation claim on a stopped sandbox is kept — this is the fast path', async () => {
+  // The other side, and what keeps this a fix rather than a purge: reaping a
+  // current claim turns the next cross-host resume back into a ~190 s S3 fetch.
+  const live = await warmedAtVersion(7, 7);
+  const { reconcileOrphanedReplicas } = await import('./reconciler');
+  await reconcileOrphanedReplicas();
+  expect(await replicaRowsLeft([live])).toContain(live);
+});
+
+dbTest('a claim AHEAD of its sandbox is kept, not reclaimed', async () => {
+  // snap_version going backwards is a bug to investigate, not disk to reclaim.
+  // Strictly `<`, never `<>` — this is the test that pins the difference.
+  const ahead = await warmedAtVersion(3, 9);
+  const { reconcileOrphanedReplicas } = await import('./reconciler');
+  await reconcileOrphanedReplicas();
+  expect(await replicaRowsLeft([ahead])).toContain(ahead);
+});
+
+dbTest('releasing a superseded claim does not strand the OWNING host\'s directory', async () => {
+  // Six of the 21 prod rows were on the box's own host. Releasing those must not
+  // make the host reap the jaildir it is actively serving: the reap decision is
+  // "in neither the owned nor the replica set", so ownership alone keeps it.
+  const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId: ownerHost }, { state: 'stopped' });
+  await pg!`UPDATE sandboxes SET state = 'stopped', deleted_at = NULL, snap_version = 12 WHERE id = ${id}`;
+  await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version)
+            VALUES (${id}, ${ownerHost}, 4)
+            ON CONFLICT (sandbox_id, host_id) DO UPDATE SET snap_version = 4`;
+
+  const { reconcileOrphanedReplicas } = await import('./reconciler');
+  await reconcileOrphanedReplicas();
+  expect(await replicaRowsLeft([id]), 'the redundant self-claim should be released').not.toContain(id);
+
+  const { keepableJailDirs } = await import('./api/hosts');
+  const keep = await keepableJailDirs([id], ownerHost);
+  expect(keep.has(id), 'the owning host must still keep the directory it serves').toBe(true);
+});
+
 // ── source contract ─────────────────────────────────────────────────────────
 
 test('the reap clause filters replica state — not just the owning-host clause', () => {
