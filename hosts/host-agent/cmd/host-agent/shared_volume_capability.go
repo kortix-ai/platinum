@@ -181,10 +181,11 @@ func sharedVolumeRcloneCompatible() bool {
 	if versionErr == nil {
 		firstLine := strings.TrimSpace(strings.SplitN(string(versionOut), "\n", 2)[0])
 		if firstLine == "rclone "+sharedVolumeRcloneVersion {
-			helpOut, helpErr := sharedVolumeRcloneCommandOutput(ctx, path, "mount", "--help")
-			valid = helpErr == nil &&
-				bytes.Contains(helpOut, []byte("--vfs-handle-caching")) &&
-				bytes.Contains(helpOut, []byte("--rc-addr"))
+			mountHelpOut, mountHelpErr := sharedVolumeRcloneCommandOutput(ctx, path, "mount", "--help")
+			globalHelpOut, globalHelpErr := sharedVolumeRcloneCommandOutput(ctx, path, "help", "flags")
+			valid = mountHelpErr == nil && globalHelpErr == nil &&
+				bytes.Contains(mountHelpOut, []byte("--vfs-handle-caching")) &&
+				bytes.Contains(globalHelpOut, []byte("--rc-addr"))
 		}
 	}
 	sharedVolumeRcloneProbe.path = path

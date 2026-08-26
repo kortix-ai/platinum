@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,14 +81,21 @@ func TestSharedVolumeRcloneCompatibilityPinsVersionFlagsAndCaches(t *testing.T) 
 	sharedVolumeRcloneStat = os.Stat
 
 	version := "rclone v1.60.1\n"
-	help := "--vfs-handle-caching\n--rc-addr\n"
+	mountHelp := "--vfs-handle-caching\n"
+	globalHelp := "--rc-addr\n"
 	calls := 0
 	sharedVolumeRcloneCommandOutput = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		calls++
 		if len(args) == 1 && args[0] == "version" {
 			return []byte(version), nil
 		}
-		return []byte(help), nil
+		if len(args) == 2 && args[0] == "mount" && args[1] == "--help" {
+			return []byte(mountHelp), nil
+		}
+		if len(args) == 2 && args[0] == "help" && args[1] == "flags" {
+			return []byte(globalHelp), nil
+		}
+		return nil, errors.New("unexpected rclone probe")
 	}
 	if sharedVolumeRcloneCompatible() {
 		t.Fatal("legacy rclone 1.60 was accepted")
@@ -101,18 +109,27 @@ func TestSharedVolumeRcloneCompatibilityPinsVersionFlagsAndCaches(t *testing.T) 
 	if !sharedVolumeRcloneCompatible() {
 		t.Fatal("pinned rclone 1.75 with required flags was rejected")
 	}
-	if calls != 2 {
-		t.Fatalf("probe calls=%d want version+help", calls)
+	if calls != 3 {
+		t.Fatalf("probe calls=%d want version+mount-help+global-help", calls)
 	}
-	if !sharedVolumeRcloneCompatible() || calls != 2 {
+	if !sharedVolumeRcloneCompatible() || calls != 3 {
 		t.Fatalf("unchanged rclone identity must use cached compatible result; calls=%d", calls)
 	}
 
 	sharedVolumeRcloneProbe.Lock()
 	sharedVolumeRcloneProbe.path = ""
 	sharedVolumeRcloneProbe.Unlock()
-	help = "--rc-addr\n"
+	mountHelp = ""
 	if sharedVolumeRcloneCompatible() {
 		t.Fatal("rclone missing --vfs-handle-caching was accepted")
+	}
+
+	sharedVolumeRcloneProbe.Lock()
+	sharedVolumeRcloneProbe.path = ""
+	sharedVolumeRcloneProbe.Unlock()
+	mountHelp = "--vfs-handle-caching\n"
+	globalHelp = ""
+	if sharedVolumeRcloneCompatible() {
+		t.Fatal("rclone missing --rc-addr was accepted")
 	}
 }
