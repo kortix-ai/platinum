@@ -271,6 +271,29 @@ func podmanGraphRoot() string {
 	return strings.TrimSpace(string(out))
 }
 
+// dataDiskGiB reports the data disk's free and total capacity in GiB.
+//
+// Local Volume admission on the control plane sizes against these numbers, so
+// they are deliberately measured from the same statfs the eviction gates use
+// rather than from anything the scheduler believes it handed out. ok=false
+// means "we could not measure it", and the control plane fails admission
+// closed for this host rather than guessing.
+func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err != nil {
+		return 0, 0, false
+	}
+	const giB = 1 << 30
+	total := int64(st.Blocks) * int64(st.Bsize)
+	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
+	// to a guest volume.
+	avail := int64(st.Bavail) * int64(st.Bsize)
+	if total <= 0 || avail < 0 {
+		return 0, 0, false
+	}
+	return avail / giB, total / giB, true
+}
+
 func freePctOf(path string) int64 {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {

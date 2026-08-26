@@ -14,7 +14,15 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath } from '../sharedVolumeStorage';
-import { sharedVolumesEnabled, sharedVolumeLimits } from '../config';
+import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled } from '../config';
+import {
+  admitLocalVolumeCreate,
+  assertLocalSnapshotAdmissionInTransaction,
+  assertLocalMountedLimitInTransaction,
+  bindLocalVolumeReservation,
+  localVolumeLimitResponse,
+  releaseLocalVolumeReservation,
+} from '../localVolumeQuota';
 import {
   admitSharedSnapshot,
   assertMountedVolumeCountInTransaction,
@@ -198,14 +206,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id, name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
     }
 
-    if (body.size_gb > 500) return c.json({ error: 'Local Volume size cannot exceed 500 GiB' }, 400);
-
     try { validateGuestMountPath(body.mount_path); }
     catch (error) { return sharedFileError(c, error); }
 
-    // Resolve target host: explicit host_id > sandbox_id's host > scheduler pick.
-    // Either explicit id must belong to this org (admin bypasses).
-    let host: { id: string } | undefined;
+    // Resolve the PREFERRED host: explicit host_id > sandbox_id's host >
+    // scheduler pick. A preference is not an admission: whichever host we end
+    // up naming still has to survive the capacity gate below, under that
+    // host's advisory lock, before any row is written.
+    let preferHostId: string | undefined;
     if (body.sandbox_id) {
       const [sbx] = await db.select().from(sandboxes).where(and(
         eq(sandboxes.id, body.sandbox_id),
@@ -213,28 +221,55 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       )).limit(1);
       if (!sbx) return c.json({ error: 'sandbox not found', sandbox_id: body.sandbox_id }, 404);
       if (!sbx.hostId) return c.json({ error: 'sandbox has no host yet', sandbox_id: body.sandbox_id, state: sbx.state }, 409);
-      host = { id: sbx.hostId };
+      preferHostId = sbx.hostId;
     } else if (body.host_id) {
       const [h] = await db.select().from(hosts).where(and(eq(hosts.id, body.host_id), eq(hosts.state, 'ready'))).limit(1);
       if (!h) return c.json({ error: 'host not ready', host_id: body.host_id }, 409);
-      host = { id: h.id };
-    } else {
-      [host] = await db.select().from(hosts)
-        .where(and(eq(hosts.state, 'ready'), sqlExpr`extract(epoch from now() - last_heartbeat) < 30`))
-        .limit(1);
+      preferHostId = h.id;
     }
-    if (!host) return c.json({ error: 'no host' }, 503);
 
+    // Org policy + physical host capacity + the pending row, in ONE
+    // transaction. Two replicas racing for the last slot cannot both win it:
+    // the org lock serializes the caps and the host lock serializes the disk.
+    let admission: Awaited<ReturnType<typeof admitLocalVolumeCreate>>;
+    let duplicateName = false;
     try {
-      await db.insert(volumes).values({
-        id, orgId: auth.orgId, hostId: host.id,
-        name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
-        state: 'pending',
+      admission = await admitLocalVolumeCreate({
+        orgId: auth.orgId,
+        userId: auth.userId ?? null,
+        isAdmin: auth.role === 'admin',
+        sizeGb: body.size_gb,
+        preferHostId,
+        insertPending: async (tx, hostId) => {
+          try {
+            await tx.insert(volumes).values({
+              id, orgId: auth.orgId, hostId,
+              name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
+              state: 'pending',
+            });
+          } catch (error) {
+            if (isDuplicateVolumeName(error)) { duplicateName = true; }
+            throw error;
+          }
+        },
       });
     } catch (error) {
-      if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+      if (duplicateName) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+      const limited = localVolumeLimitResponse(error);
+      if (limited) return c.json(limited.body, limited.status as any);
       throw error;
     }
+    const host = { id: admission.hostId };
+    // Bind the reservation to the row it produced. Until this lands the
+    // reservation is anonymous but still counted, so a crash here over-counts
+    // (safe) rather than under-counting (an overcommitted host).
+    await bindLocalVolumeReservation(admission.reservationId, id);
+
+    const releaseReservation = async () => {
+      await releaseLocalVolumeReservation(admission.reservationId).catch((error) => {
+        console.error(`[local-volumes] could not release reservation ${admission.reservationId}: ${String(error)}`);
+      });
+    };
 
     // Enqueue allocation command. Per-op policy gives volume.create
     // a 60s visibility timeout and 3 max attempts (transient virtio races).
@@ -251,16 +286,23 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // by the reconciler's orphan sweep.
     const cCmd = await waitForCommand(cmdId, 30_000);
     if (!cCmd) {
+      // The row is gone, so release the capacity it was holding. A host that
+      // completes the command later has its orphan file reaped by the sweep.
       await db.delete(volumes).where(eq(volumes.id, id));
+      await releaseReservation();
       return c.json({ error: 'volume create timed out' }, 504);
     }
     if (cCmd.status === 'failed') {
       await db.delete(volumes).where(eq(volumes.id, id));
+      await releaseReservation();
       return c.json({ error: 'volume create failed', detail: cCmd.errorMessage }, 500);
     }
     const cResult = (cCmd.result ?? {}) as any;
     const backingPath = cResult.path as string;
     await db.update(volumes).set({ state: 'available', backingPath }).where(eq(volumes.id, id));
+    // The durable row now carries this volume's declared capacity in both the
+    // org and host accounting, so the admission reservation has done its job.
+    await releaseReservation();
     await audit(auth, 'volume.create', id, c);
 
     // Chain attach when sandbox_id was provided AND that sandbox is running.
@@ -499,7 +541,16 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
     if (v.type === 'local') {
       const snapshotId = `vsnap_${ulid()}`;
-      const admitted = await beginLocalSnapshot(v.id, 'create', snapshotId);
+      // Only CREATE is admission-gated. Restore and delete stay open so a
+      // revoked grant or an exhausted quota never traps existing data.
+      let admitted: Awaited<ReturnType<typeof beginLocalSnapshot>>;
+      try {
+        admitted = await beginLocalSnapshot(v.id, 'create', snapshotId, { userId: auth.userId ?? null });
+      } catch (error) {
+        const limited = localVolumeLimitResponse(error);
+        if (limited) return c.json(limited.body, limited.status as any);
+        throw error;
+      }
       if (admitted.kind !== 'ok') return localSnapshotAdmissionError(c, admitted.kind);
       wakeHost(admitted.hostId);
       await audit(auth, 'local_volume.snapshot_create', v.id, c);
@@ -1050,6 +1101,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'shared_volume.attach', v.id, c);
       return c.json(publicVolumeAttachment(attached[0]!));
     }
+    // A NEW Local attachment is a grant-gated operation. Detach, delete, list
+    // and snapshot reads deliberately are not: revoking a grant must never
+    // strand an organization's existing data.
+    if (!localVolumesEnabled(v.orgId, auth.role === 'admin')) {
+      return c.json({ error: 'Local Volumes are not enabled for this organization', code: 'local_volume_creation_disabled' }, 403);
+    }
     if (v.state !== 'available') return c.json({ error: 'volume not available', state: v.state, attached_to: v.attachedTo }, 409);
     if (!v.backingPath) return c.json({ error: 'volume has no backing file (was create successful?)' }, 409);
 
@@ -1079,6 +1136,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (sandboxRow.host_id !== v.hostId) return 'different_host' as const;
       if (await sandboxVolumeCaptureInFlight(tx, sbx.id)) return 'capture_busy' as const;
       await assertMountedVolumeCountInTransaction(tx, auth.orgId, sbx.id);
+      // Local Volumes carry their own, stricter per-sandbox ceiling: each one
+      // is a virtio-blk device backed by this host's disk, not a shared object
+      // namespace. Enforced on this transaction so the count and the
+      // attachment insert are one decision.
+      await assertLocalMountedLimitInTransaction(tx, { orgId: v.orgId, sandboxId: sbx.id });
       const locked = await tx.execute(sqlExpr`
         SELECT id, state, deleted_at, snapshotting_at
           FROM ${volumes}
@@ -1121,7 +1183,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
       await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
       return { kind: 'ok' as const, commandId };
+    }).catch((error) => {
+      const limited = localVolumeLimitResponse(error);
+      if (limited) return { kind: 'limit' as const, limited };
+      throw error;
     });
+    if (typeof admitted === 'object' && admitted.kind === 'limit') return c.json(admitted.limited.body, admitted.limited.status as any);
     if (admitted === 'sandbox') return c.json({ error: 'sandbox not running' }, 409);
     if (admitted === 'different_host') return c.json({ error: 'volume on different host' }, 409);
     if (admitted === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
@@ -1413,10 +1480,11 @@ async function beginLocalSnapshot(
   volumeId: string,
   operation: SharedSnapshotOperation,
   snapshotId: string,
+  actor?: { userId?: string | null },
 ): Promise<{ kind: 'ok'; hostId: string } | { kind: LocalSnapshotAdmission }> {
   return db.transaction(async (tx) => {
     const rows = await tx.execute(sqlExpr`
-      SELECT id, org_id, type, state, host_id, backing_path, attached_to,
+      SELECT id, org_id, type, state, host_id, backing_path, attached_to, size_gb,
              deleted_at, snapshotting_at, snapshot_operation,
              snapshot_operation_id, snapshot_operation_error
         FROM ${volumes}
@@ -1424,7 +1492,7 @@ async function beginLocalSnapshot(
        FOR UPDATE
     `) as Array<{
       id: string; org_id: string; type: string; state: string; host_id: string | null;
-      backing_path: string | null; attached_to: string | null; deleted_at: Date | null;
+      backing_path: string | null; attached_to: string | null; size_gb: number | null; deleted_at: Date | null;
       snapshotting_at: Date | null; snapshot_operation: SharedSnapshotOperation | null;
       snapshot_operation_id: string | null; snapshot_operation_error: string | null;
     }>;
@@ -1459,8 +1527,20 @@ async function beginLocalSnapshot(
     }
 
     if (operation === 'create') {
+      // A Local snapshot is a SECOND full-size allocation on this volume's own
+      // host. Admit it under the same org and host locks a create takes, then
+      // stamp the host and declared size so the row itself carries the
+      // capacity and the reaper can release it.
+      await assertLocalSnapshotAdmissionInTransaction(tx, {
+        orgId: volume.org_id,
+        userId: actor?.userId ?? null,
+        volumeId,
+        hostId: volume.host_id,
+        sizeGb: volume.size_gb ?? 0,
+      });
       await tx.insert(volumeSnapshots).values({
         id: snapshotId, volumeId, orgId: volume.org_id, type: 'local', state: 'creating',
+        hostId: volume.host_id, sizeGb: volume.size_gb ?? 0,
       });
     }
     await tx.update(volumes).set({

@@ -1474,6 +1474,15 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			body := map[string]any{"ownedSandboxes": owned}
 			addSharedVolumeCapability(body)
+			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
+			// scheduler handed out; Local Volume admission needs what the
+			// filesystem actually reports after templates, CAS chunks and guest
+			// writes. Omitted entirely when it cannot be measured, so the control
+			// plane sees stale/absent telemetry and fails closed.
+			if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
+				body["dataDiskFreeGb"] = freeGiB
+				body["dataDiskTotalGb"] = totalGiB
+			}
 			// Stamp the snapshot-compatibility family on every heartbeat. The
 			// register-time field is the canonical source on bootstrap; this
 			// line is the "in-place upgrade" path — a host that registered

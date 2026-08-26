@@ -218,8 +218,12 @@ export async function assertHostCapacityInTransaction(
       COALESCE((SELECT SUM(size_gb)::int FROM volume_snapshots
                  WHERE host_id = ${input.hostId} AND type = 'local'
                    AND deleted_at IS NULL), 0) AS snapshot_gb,
+      -- Only UNBOUND reservations. Once a reservation is bound to the row it
+      -- produced, that row is what carries the capacity; counting both would
+      -- charge every create twice for the life of the reservation.
       COALESCE((SELECT SUM(size_gb)::int FROM local_volume_quota_reservations
-                 WHERE host_id = ${input.hostId} AND expires_at > NOW()), 0) AS reserved_gb
+                 WHERE host_id = ${input.hostId} AND expires_at > NOW()
+                   AND volume_id IS NULL), 0) AS reserved_gb
   `) as Array<{ volume_gb: number; snapshot_gb: number; reserved_gb: number }>;
   const c = committed[0];
   const committedGb = Number(c?.volume_gb ?? 0) + Number(c?.snapshot_gb ?? 0) + Number(c?.reserved_gb ?? 0);
@@ -347,46 +351,37 @@ export async function releaseLocalVolumeReservation(reservationId: string): Prom
 }
 
 /**
- * Snapshot admission. A Local snapshot is a second full-size allocation on the
- * volume's own host, so it takes both the org policy and the host capacity
- * decision — the same two gates as a create.
+ * Snapshot admission, on the CALLER's transaction.
+ *
+ * A Local snapshot is a second full-size allocation on the volume's own host,
+ * so it takes both gates a create takes. Running on the caller's transaction
+ * means the snapshot row is inserted under the same locks that admitted it and
+ * then carries the capacity itself — there is no window needing a reservation.
  */
-export async function admitLocalSnapshot(input: {
-  orgId: string;
-  userId?: string | null;
-  volumeId: string;
-  hostId: string;
-  sizeGb: number;
-  isAdmin: boolean;
-}): Promise<{ reservationId: string; limits: LocalVolumeLimits }> {
-  return db.transaction(async (tx) => {
-    await lockOrg(tx, input.orgId);
-    await cleanExpired(tx, input.orgId);
-    const limits = localVolumeLimits(input.orgId);
-    if (!limits.allowSnapshots || limits.localVolumeMaxSnapshotsPerVolume <= 0) {
-      throw new LocalVolumeLimitError('local_volume_snapshots_disabled', 'Local Volume snapshots are disabled for this organization', 403);
-    }
-    const existing = await tx.execute(sql`
-      SELECT count(*)::int AS count FROM volume_snapshots
-       WHERE volume_id = ${input.volumeId} AND type = 'local' AND deleted_at IS NULL
-    `) as Array<{ count: number }>;
-    if (Number(existing[0]?.count ?? 0) >= limits.localVolumeMaxSnapshotsPerVolume) {
-      throw new LocalVolumeLimitError('local_volume_snapshot_count', `volume has reached its ${limits.localVolumeMaxSnapshotsPerVolume} snapshot limit`);
-    }
-    const usage = await orgUsage(tx, input.orgId);
-    if (usage.declaredGb + input.sizeGb > limits.localVolumeMaxTotalGiB) {
-      throw new LocalVolumeLimitError('local_volume_max_total', `snapshot would exceed the ${limits.localVolumeMaxTotalGiB} GiB aggregate Local Volume limit`, 413);
-    }
-    await enforceRate(tx, { orgId: input.orgId, userId: input.userId, action: 'snapshot_create' }, limits);
-    await assertHostCapacityInTransaction(tx, { hostId: input.hostId, requestedGb: input.sizeGb, limits });
-    const reservationId = `lvres_${ulid()}`;
-    await tx.insert(localVolumeQuotaReservations).values({
-      id: reservationId, orgId: input.orgId, volumeId: null, hostId: input.hostId,
-      kind: 'snapshot', sizeGb: input.sizeGb,
-      expiresAt: new Date(Date.now() + LOCAL_VOLUME_RESERVATION_TTL_S * 1000),
-    });
-    return { reservationId, limits };
-  });
+export async function assertLocalSnapshotAdmissionInTransaction(
+  tx: Tx,
+  input: { orgId: string; userId?: string | null; volumeId: string; hostId: string; sizeGb: number },
+): Promise<LocalVolumeLimits> {
+  await lockOrg(tx, input.orgId);
+  await cleanExpired(tx, input.orgId);
+  const limits = localVolumeLimits(input.orgId);
+  if (!limits.allowSnapshots || limits.localVolumeMaxSnapshotsPerVolume <= 0) {
+    throw new LocalVolumeLimitError('local_volume_snapshots_disabled', 'Local Volume snapshots are disabled for this organization', 403);
+  }
+  const existing = await tx.execute(sql`
+    SELECT count(*)::int AS count FROM volume_snapshots
+     WHERE volume_id = ${input.volumeId} AND type = 'local' AND deleted_at IS NULL
+  `) as Array<{ count: number }>;
+  if (Number(existing[0]?.count ?? 0) >= limits.localVolumeMaxSnapshotsPerVolume) {
+    throw new LocalVolumeLimitError('local_volume_snapshot_count', `volume has reached its ${limits.localVolumeMaxSnapshotsPerVolume} snapshot limit`);
+  }
+  const usage = await orgUsage(tx, input.orgId);
+  if (usage.declaredGb + input.sizeGb > limits.localVolumeMaxTotalGiB) {
+    throw new LocalVolumeLimitError('local_volume_max_total', `snapshot would exceed the ${limits.localVolumeMaxTotalGiB} GiB aggregate Local Volume limit`, 413);
+  }
+  await enforceRate(tx, { orgId: input.orgId, userId: input.userId, action: 'snapshot_create' }, limits);
+  await assertHostCapacityInTransaction(tx, { hostId: input.hostId, requestedGb: input.sizeGb, limits });
+  return limits;
 }
 
 /**

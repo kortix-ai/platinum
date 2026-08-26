@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
@@ -241,6 +241,11 @@ const HeartbeatBody = z.object({
   // The scheduler uses it to refuse new placements when the host is
   // genuinely saturated, regardless of overcommit math.
   cpuUsedPct: z.number().min(0).max(100).optional(),
+  // Observed data-disk capacity in GiB. Local Volume admission sizes against
+  // these; absent means the agent could not measure them, and admission fails
+  // closed for this host rather than assuming space it cannot see.
+  dataDiskFreeGb: z.number().int().min(0).max(4_000_000).optional(),
+  dataDiskTotalGb: z.number().int().min(0).max(4_000_000).optional(),
   // Steal slice of cpu_used_pct, reported separately so the dashboard can
   // show "99% on this host, BUT 93 of those points are hypervisor steal
   // (noisy neighbour)" rather than letting an operator misread it as
@@ -1235,6 +1240,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // last_heartbeat. Never put credentials or raw storage coordinates here.
     upd.sharedVolumeV = body.sharedVolumeV ?? 0;
     upd.sharedVolumeConfigFingerprint = body.sharedVolumeConfigFingerprint ?? null;
+
+    // Only stamp reported_at when this beat actually carried a measurement.
+    // An agent that STOPS reporting must go stale (and be refused) rather than
+    // keep a last-known-good free figure forever — the same failure mode the
+    // cpu_used_pct `else delete` below exists to prevent.
+    if (body.dataDiskFreeGb !== undefined && body.dataDiskTotalGb !== undefined) {
+      upd.dataDiskFreeGb = body.dataDiskFreeGb;
+      upd.dataDiskTotalGb = body.dataDiskTotalGb;
+      upd.dataDiskReportedAt = new Date();
+    }
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
@@ -2349,6 +2364,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sql`${hostCommands.finishedAt} IS NULL`,
       )).returning({ id: hostCommands.id });
       if (!finalized.length) { duplicateRace = true; return; }
+
+      // Local Volume capacity is released HERE, not when the delete was
+      // requested. Until the host confirms the sparse file is gone, the disk
+      // is still holding those bytes, so the row keeps counting against both
+      // the organization aggregate and the host's free-space admission. A
+      // delete storm therefore cannot hand out capacity nothing has freed.
+      if (origCmd?.op === 'volume.delete' && body.status === 'done') {
+        const deletedVolumeId = (origCmd.payload as any)?.volumeId;
+        if (typeof deletedVolumeId === 'string' && deletedVolumeId) {
+          await tx.update(volumes).set({ deletionCompletedAt: new Date(), deletionError: null })
+            .where(and(eq(volumes.id, deletedVolumeId), sql`${volumes.deletionCompletedAt} IS NULL`));
+          await tx.delete(localVolumeQuotaReservations)
+            .where(eq(localVolumeQuotaReservations.volumeId, deletedVolumeId));
+        }
+      }
 
       // Lifecycle routes take the sandbox lock before touching attachment
       // rows. Preserve that global order here too: completion used to update
