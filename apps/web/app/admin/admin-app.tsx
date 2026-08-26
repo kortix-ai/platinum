@@ -3263,6 +3263,207 @@ const SHARED_VOLUME_CLIENT_MAX = {
   sharedVolumeSnapshotPerDay: 10000,
 };
 
+
+// ── Local Volume limits ──────────────────────────────────────────────────────
+// A Local Volume is a sparse file on ONE host's data disk, so these caps are
+// scheduling authority over physical capacity rather than a billing dial. The
+// panel therefore shows live usage against every cap and warns when a lowered
+// limit has left an organization above it (existing data is never deleted; new
+// allocation simply stops).
+const LOCAL_VOLUME_LIMIT_FIELDS = [
+  ['localVolumeMaxCount', 'volumes'], ['localVolumeMaxTotalGiB', 'aggregate GiB'],
+  ['localVolumeMaxSizeGiB', 'max GiB per volume'], ['localVolumeMaxSnapshotsPerVolume', 'snapshots per volume'],
+  ['localVolumeMaxMountedPerSandbox', 'mounted per sandbox'], ['localVolumeCreatePerMinute', 'creates / minute'],
+  ['localVolumeCreatePerHour', 'creates / hour'], ['localVolumeSnapshotPerTenMinutes', 'snapshots / 10 min'],
+  ['localVolumeSnapshotPerDay', 'snapshots / day'],
+];
+const LOCAL_VOLUME_MASTER_SWITCHES = [
+  ['flags.local_volumes_enabled', 'local volumes enabled'],
+  ['flags.local_volume_creation_enabled', 'allow volume creation'],
+];
+const LOCAL_VOLUME_HOST_FLOORS = [
+  ['limits.local_volume_host_min_free_gib', 'host min free GiB', 0, 16384],
+  ['limits.local_volume_host_min_free_pct', 'host min free %', 0, 90],
+];
+const LOCAL_VOLUME_CLIENT_MAX = {
+  localVolumeMaxCount: 100, localVolumeMaxTotalGiB: 1024, localVolumeMaxSizeGiB: 500,
+  localVolumeMaxSnapshotsPerVolume: 20, localVolumeMaxMountedPerSandbox: 16,
+  localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100,
+  localVolumeSnapshotPerTenMinutes: 10, localVolumeSnapshotPerDay: 100,
+};
+
+const LocalVolumeLimitsView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const { data: hostCap } = useFetch('/internal/admin/local-volume-host-capacity.json', token, 15000);
+  const [tiers, setTiers] = useState(null);
+  const [overrides, setOverrides] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [orgQuery, setOrgQuery] = useState('');
+  const [selectedOrg, setSelectedOrg] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [masterValues, setMasterValues] = useState(null);
+  const [floors, setFloors] = useState(null);
+  const { data: effectiveData, err: effectiveErr, reload: reloadEffective } =
+    useFetch(selectedOrg ? '/internal/admin/local-volume-limits.json?org_id=' + encodeURIComponent(selectedOrg) : null, token, 0);
+  const effective = effectiveData?.effective || null;
+  const usage = effectiveData?.usage || null;
+  const granted = effectiveData?.granted === true;
+
+  useEffect(() => {
+    if (!cfgData) return;
+    const cfg = cfgData.config || [];
+    if (tiers === null) setTiers(cfg.find((item) => item.key === 'limits.tiers')?.value || {});
+    if (overrides === null) setOverrides(cfg.find((item) => item.key === 'limits.org_overrides')?.value || {});
+    if (masterValues === null) setMasterValues(Object.fromEntries(LOCAL_VOLUME_MASTER_SWITCHES.map(([key]) => [key, cfg.find((item) => item.key === key)?.value === true])));
+    if (floors === null) setFloors(Object.fromEntries(LOCAL_VOLUME_HOST_FLOORS.map(([key]) => [key, Number(cfg.find((item) => item.key === key)?.value ?? 0)])));
+  }, [cfgData, tiers, overrides, masterValues, floors]);
+
+  const putKey = async (key, value, label) => {
+    setBusy(key); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
+  const validateDraft = () => {
+    for (const [field, label] of LOCAL_VOLUME_LIMIT_FIELDS) {
+      const value = draft?.[field];
+      if (!Number.isSafeInteger(value) || value < 0) return `${label} must be a finite non-negative integer`;
+      if (value > LOCAL_VOLUME_CLIENT_MAX[field]) return `${label} exceeds the hard safety maximum ${LOCAL_VOLUME_CLIENT_MAX[field]}`;
+    }
+    if (draft.localVolumeMaxSizeGiB > draft.localVolumeMaxTotalGiB) return 'max GiB per volume cannot exceed aggregate GiB';
+    if (draft.localVolumeCreatePerMinute > draft.localVolumeCreatePerHour) return 'creates per minute cannot exceed creates per hour';
+    if (draft.localVolumeSnapshotPerTenMinutes > draft.localVolumeSnapshotPerDay) return 'snapshots per 10 minutes cannot exceed snapshots per day';
+    return null;
+  };
+  // Merge, never replace: limits.tiers and limits.org_overrides carry unrelated
+  // Shared Volume and sandbox fields that this panel must not clobber.
+  const saveTier = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const previous = tiers[editing] || {};
+    const increased = LOCAL_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > Number(previous[field] || 0))
+      || (draft.localVolumeAllowCreate && !previous.localVolumeAllowCreate);
+    if (increased && !(await uiConfirm({ title: 'Increase Local Volume limits?', subtitle: editing, body: 'This hands every organization on this tier more capacity on physical hosts. The backend applies it immediately.', confirmLabel: 'Increase limits', tone: 'warn' }))) return;
+    const next = { ...tiers, [editing]: { ...previous, ...draft } };
+    if (await putKey('limits.tiers', next, `${editing} Local Volume limits`)) { setTiers(next); setEditing(null); await reloadEffective(); }
+  };
+  const saveOverride = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const next = { ...overrides, [selectedOrg]: { ...(overrides[selectedOrg] || {}), ...draft } };
+    if (await putKey('limits.org_overrides', next, 'organization override')) { setOverrides(next); setEditing(null); await reloadEffective(); }
+  };
+  const resetOverride = async () => {
+    const current = { ...(overrides[selectedOrg] || {}) };
+    for (const [field] of LOCAL_VOLUME_LIMIT_FIELDS) delete current[field];
+    delete current.localVolumeAllowCreate;
+    const next = { ...overrides };
+    if (Object.keys(current).length) next[selectedOrg] = current; else delete next[selectedOrg];
+    if (await putKey('limits.org_overrides', next, 'Local Volume override reset')) { setOverrides(next); await reloadEffective(); }
+  };
+  const setGrant = async (value) => {
+    if (value && !(await uiConfirm({ title: 'Grant Local Volumes?', subtitle: selectedOrg, body: 'This organization will be able to reserve capacity on physical hosts, within its tier limits.', confirmLabel: 'Grant', tone: 'warn' }))) return;
+    const next = { ...overrides, [selectedOrg]: { ...(overrides[selectedOrg] || {}), localVolumes: value } };
+    if (await putKey('limits.org_overrides', next, value ? 'Local Volume grant' : 'Local Volume revocation')) { setOverrides(next); await reloadEffective(); }
+  };
+
+  if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null || floors === null) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const orgs = (orgsData || []).filter((org) => !orgQuery || `${org.name || ''} ${org.id}`.toLowerCase().includes(orgQuery.toLowerCase())).slice(0, 30);
+
+  return html`<div class="space-y-6">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+    <div class="rounded border border-zinc-800 bg-zinc-950/40 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">Local Volumes</div>
+      <div class="text-[10px] text-zinc-600 mb-3">Sparse files on one host's data disk. <b class="text-zinc-400">Zero disables creation</b> — it never means unlimited. Turning the master switch on grants nobody anything until an organization is granted below.</div>
+      <div class="grid sm:grid-cols-2 gap-2">${LOCAL_VOLUME_MASTER_SWITCHES.map(([key, label]) => { const enabled = masterValues[key] === true; return html`
+        <button key=${key} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-amber-800 bg-amber-950/20' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === key}
+          onClick=${async () => { if (!enabled && !(await uiConfirm({ title: `Enable ${label}?`, body: 'This changes backend admission immediately and is audit logged.', confirmLabel: 'Enable', tone: 'warn' }))) return; if (await putKey(key, !enabled, label)) setMasterValues((values) => ({ ...values, [key]: !enabled })); }}>
+          <div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-amber-400' : 'text-zinc-600')}>${busy === key ? 'saving…' : (enabled ? 'enabled' : 'disabled')}</div>
+        </button>`; })}</div>
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mt-4 mb-1">host headroom</div>
+      <div class="text-[10px] text-zinc-600 mb-2">Free space that must remain on a host data disk after a reservation. The stricter of the two wins. Missing or stale host telemetry refuses admission outright.</div>
+      <div class="grid sm:grid-cols-2 gap-2">${LOCAL_VOLUME_HOST_FLOORS.map(([key, label, min, max]) => html`
+        <div key=${key} class="border border-zinc-800 rounded px-3 py-2">
+          <div class="text-[9px] uppercase text-zinc-600 mb-1">${label}</div>
+          <div class="flex gap-2">
+            <${Input} type="number" min=${String(min)} max=${String(max)} step="1" value=${floors[key]} onInput=${(e) => setFloors((v) => ({ ...v, [key]: Number(e.target.value) }))} />
+            <button class="btn-secondary" disabled=${busy === key} onClick=${async () => {
+              const value = Number(floors[key]);
+              if (!Number.isSafeInteger(value) || value < min || value > max) { setMsg({ ok: false, text: `${label} must be between ${min} and ${max}` }); return; }
+              await putKey(key, value, label);
+            }}>save</button>
+          </div>
+        </div>`)}</div>
+    </div>
+
+    <div class="table-scroll rounded border border-zinc-800"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+      <th>tier</th><th>creation</th>${LOCAL_VOLUME_LIMIT_FIELDS.map(([, label]) => html`<th key=${label}>${label}</th>`)}<th></th>
+    </tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(tiers).map(([name, tier]) => html`<tr key=${name}>
+      <td class="font-mono text-zinc-200">${name}</td>
+      <td><span class=${'badge ' + (tier.localVolumeAllowCreate === true && Number(tier.localVolumeMaxCount || 0) > 0 ? 'b-run' : 'b-mut')}>${tier.localVolumeAllowCreate === true && Number(tier.localVolumeMaxCount || 0) > 0 ? 'allowed' : 'disabled'}</span></td>
+      ${LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => html`<td key=${field} class="tabular-nums text-zinc-400">${tier[field] ?? 0}</td>`)}
+      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, Number(tier[field] ?? 0)])), localVolumeAllowCreate: tier.localVolumeAllowCreate === true }); }}>edit limits</button></td>
+    </tr>`)}</tbody></table></div>
+
+    <div class="rounded border border-zinc-800 p-3 space-y-3">
+      <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant &amp; override</div><div class="text-[10px] text-zinc-600">Local Volumes are opt-in per organization. Revoking a grant stops new creates and attachments; listing, detaching, snapshot restore and deletion stay available so no data is stranded.</div></div>
+      <${Input} value=${orgQuery} placeholder="search organization…" onInput=${(e) => setOrgQuery(e.target.value)} />
+      <${Select} value=${selectedOrg} onChange=${(e) => setSelectedOrg(e.target.value)}><option value="">select organization…</option>${orgs.map((org) => html`<option key=${org.id} value=${org.id}>${org.name || org.id} · ${org.id}</option>`)}<//>
+      ${selectedOrg && html`<div class="rounded bg-zinc-950 border border-zinc-900 p-3">
+        ${effectiveErr && html`<div class="text-red-400 text-xs mb-2">${effectiveErr}</div>`}
+        <div class="flex gap-2 items-center mb-3 flex-wrap">
+          <span class="font-mono text-xs text-zinc-300">${selectedOrg}</span>
+          <span class="badge b-mut">${effective?.tier || 'loading'}</span>
+          <span class=${'badge ' + (granted ? 'b-run' : 'b-mut')}>${granted ? 'granted' : 'not granted'}</span>
+          <button class="btn-secondary ml-auto" disabled=${busy} onClick=${() => setGrant(!granted)}>${granted ? 'revoke local volumes' : 'grant local volumes'}</button>
+          <button class="btn-secondary" onClick=${() => { setDraft({ ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, effective?.[field] ?? 0])), localVolumeAllowCreate: effective?.localVolumeAllowCreate === true }); setEditing('__org__'); }}>edit override</button>
+          <button class="btn-secondary" disabled=${!overrides[selectedOrg]} onClick=${resetOverride}>reset to tier defaults</button>
+        </div>
+        ${usage?.over_limit && html`<div class="text-[11px] px-3 py-2 rounded border border-amber-900 bg-amber-950/30 text-amber-300 mb-3">This organization is already above a configured cap (${usage.count} volumes / ${usage.declared_gb} GiB declared). Existing data is untouched; new allocation is blocked until usage falls below the limit or the limit is raised.</div>`}
+        <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-2 mb-3">
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">volumes used</div><div class="text-sm tabular-nums text-zinc-200">${usage?.count ?? '—'} / ${effective?.localVolumeMaxCount ?? '—'}</div></div>
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">declared GiB</div><div class="text-sm tabular-nums text-zinc-200">${usage?.declared_gb ?? '—'} / ${effective?.localVolumeMaxTotalGiB ?? '—'}</div></div>
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">remaining volumes</div><div class="text-sm tabular-nums text-zinc-200">${usage?.remaining_count ?? '—'}</div></div>
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">remaining GiB</div><div class="text-sm tabular-nums text-zinc-200">${usage?.remaining_gb ?? '—'}</div></div>
+        </div>
+        <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">${LOCAL_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<div key=${field} class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">${label}</div><div class="text-sm tabular-nums text-zinc-200">${effective?.[field] ?? '—'}</div></div>`)}</div>
+      </div>`}
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">host capacity</div>
+      <div class="text-[10px] text-zinc-600 mb-2">Observed free space against what Local Volumes have declared on each host. A host with stale telemetry is refused, not guessed at.</div>
+      <div class="table-scroll rounded border border-zinc-900"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th>host</th><th>state</th><th>free GiB</th><th>total GiB</th><th>declared</th><th>snapshots</th><th>reserved</th><th>telemetry</th>
+      </tr></thead><tbody class="divide-y divide-zinc-900">${(hostCap?.hosts || []).map((h) => { const stale = h.telemetry_age_s === null || Number(h.telemetry_age_s) > 120; return html`<tr key=${h.id}>
+        <td class="font-mono text-zinc-300">${h.id}</td><td class="text-zinc-400">${h.state}</td>
+        <td class="tabular-nums text-zinc-200">${h.data_disk_free_gb ?? '—'}</td>
+        <td class="tabular-nums text-zinc-400">${h.data_disk_total_gb ?? '—'}</td>
+        <td class="tabular-nums text-zinc-400">${h.volume_gb}</td>
+        <td class="tabular-nums text-zinc-400">${h.snapshot_gb}</td>
+        <td class="tabular-nums text-zinc-400">${h.reserved_gb}</td>
+        <td><span class=${'badge ' + (stale ? 'b-err' : 'b-run')}>${stale ? 'stale — refused' : `${h.telemetry_age_s}s`}</span></td>
+      </tr>`; })}</tbody></table></div>
+    </div>
+
+    ${editing && html`<${Modal} title=${editing === '__org__' ? 'Organization Local Volume override' : `${editing} · Local Volume limits`} onClose=${() => setEditing(null)} wide>
+      <div class="text-[10px] text-zinc-500 mb-3">Zero disables the operation. Values above the hard safety ceiling are rejected by the backend as well as here.</div>
+      <div class="grid sm:grid-cols-2 gap-x-4">${LOCAL_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${`${label} · max ${LOCAL_VOLUME_CLIENT_MAX[field]}`}><${Input} type="number" min="0" step="1" value=${draft?.[field] ?? ''} onInput=${(e) => setDraft((v) => ({ ...v, [field]: Number(e.target.value) }))} /><//>`)}</div>
+      <label class="flex items-center gap-2 text-xs text-zinc-300 mb-4"><input type="checkbox" checked=${draft?.localVolumeAllowCreate === true} onChange=${(e) => setDraft((v) => ({ ...v, localVolumeAllowCreate: e.target.checked }))} /> tier permits Local Volume creation</label>
+      <div class="text-[10px] text-amber-500 mb-3">Creation also requires the global switch and an explicit per-organization grant.</div>
+      <div class="flex justify-end gap-2"><button class="btn-secondary" onClick=${() => setEditing(null)}>cancel</button><button class="btn-primary" disabled=${busy} onClick=${editing === '__org__' ? saveOverride : saveTier}>save limits</button></div><//>`}
+  </div>`;
+};
+
 const SharedVolumeLimitsView = ({ token }) => {
   const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
   const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
@@ -5894,7 +6095,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
-      case 'settings':  return html`<div class="space-y-6"><${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//><${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//></div>`;
+      case 'settings':  return html`<div class="space-y-6"><${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//><${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//><${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//></div>`;
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }
   };

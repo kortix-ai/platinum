@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, cfgBool, cfgNumber, cfgJson, sharedVolumeLimits, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, cfgBool, cfgNumber, cfgJson, sharedVolumeLimits, localVolumesEnabled, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -1800,6 +1800,54 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const orgId = c.req.query('org_id')?.trim();
     if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
     return c.json({ org_id: orgId, effective: sharedVolumeLimits(orgId) });
+  })
+
+  // Effective Local Volume policy for one organization, plus what it is
+  // currently holding. `over_limit` is what lets the Admin panel warn instead
+  // of silently producing an org that can never allocate again: lowering a cap
+  // below current usage blocks NEW allocations and deletes nothing.
+  .get('/local-volume-limits.json', async (c) => {
+    const orgId = c.req.query('org_id')?.trim();
+    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
+    const { localVolumeUsage } = await import('../localVolumeQuota');
+    const usage = await localVolumeUsage(orgId);
+    return c.json({
+      org_id: orgId,
+      granted: localVolumesEnabled(orgId, false),
+      effective: usage.limits,
+      hard_ceilings: LOCAL_VOLUME_HARD_CEILINGS,
+      usage: {
+        count: usage.count,
+        declared_gb: usage.declaredGb,
+        remaining_count: usage.remainingCount,
+        remaining_gb: usage.remainingGb,
+        over_limit: usage.overLimit,
+      },
+    });
+  })
+
+  // Per-host Local Volume capacity, so an operator can see WHY admission is
+  // refusing before a customer reports it. Deliberately admin-only: it exposes
+  // fleet disk topology that no tenant response ever includes.
+  .get('/local-volume-host-capacity.json', async (c) => {
+    const rows = await db.execute(sql`
+      SELECT h.id, h.state, h.data_disk_free_gb, h.data_disk_total_gb,
+             EXTRACT(EPOCH FROM (NOW() - h.data_disk_reported_at))::int AS telemetry_age_s,
+             COALESCE((SELECT SUM(size_gb)::int FROM volumes
+                        WHERE host_id = h.id AND type = 'local'
+                          AND deletion_completed_at IS NULL), 0) AS volume_gb,
+             COALESCE((SELECT SUM(size_gb)::int FROM volume_snapshots
+                        WHERE host_id = h.id AND type = 'local'
+                          AND deleted_at IS NULL), 0) AS snapshot_gb,
+             COALESCE((SELECT SUM(size_gb)::int FROM local_volume_quota_reservations
+                        WHERE host_id = h.id AND expires_at > NOW()
+                          AND volume_id IS NULL), 0) AS reserved_gb
+        FROM hosts h
+       WHERE h.state <> 'gone'
+       ORDER BY h.id
+       LIMIT 200
+    `) as Array<Record<string, unknown>>;
+    return c.json({ hosts: rows });
   })
 
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}
