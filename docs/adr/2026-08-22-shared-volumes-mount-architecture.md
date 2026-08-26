@@ -1,6 +1,7 @@
 # ADR: Shared Volume mount architecture
 
-Status: accepted for the private beta.
+Status: accepted for the read-only private beta. The mounted read/write
+extension is blocked pending a durable mutation-identity protocol.
 
 Shared Volumes are object-backed filesystems, not block devices. Object storage
 under `PT_VOLUME_S3_*` is authoritative and is isolated from CAS. Each volume
@@ -11,7 +12,7 @@ The guest never receives object-store credentials.
 
 | Design | Credential isolation | Hot attach and reconnect | Kernel/runtime needs | Cache consistency and performance | Decision |
 | --- | --- | --- | --- | --- | --- |
-| Host object-FUSE + virtio-fs | Long-lived S3 credentials remain in a root-only host file; each guest sees only one attachment directory | Cloud Hypervisor `add-fs`; host metadata and CP attachment rows replay the chain after agent/VM restart | host FUSE3, rclone, virtiofsd, guest virtio-fs | Extra FUSE + virtio-fs hop; bounded VFS cache gives whole-object last-writer-wins rather than coherent POSIX caching | Selected: it is the only currently implemented path that satisfies hot attach without guest credentials |
+| Host object-FUSE + virtio-fs | Long-lived S3 credentials remain in a root-only host file; each guest sees only one attachment directory | Cloud Hypervisor `add-fs`; host metadata and CP attachment rows replay the chain after agent/VM restart | host FUSE3, rclone, virtiofsd, guest virtio-fs | Extra FUSE + virtio-fs hop; the current supported mount is read-only | Selected for read-only hot attach without guest credentials |
 | Authenticated guest FUSE over vsock, S3 on host | Host keeps S3 credentials, but a new privileged file protocol and guest client become security-critical | Protocol could reconnect, but neither replay nor hot-plug exists in the current guest agent | new guest FUSE client plus a versioned, authenticated vsock filesystem protocol | Could centralize cache policy; every filesystem operation crosses the new RPC boundary | Rejected for beta: materially larger new trusted surface and no proven reconnect implementation |
 | Proven S3 FUSE with short-lived prefix credentials in guest | Guest receives credentials. Prefix scope reduces blast radius but does not prevent exfiltration during the lease | Client-dependent; expiry, refresh, clock skew, and restore replay become guest-visible failure modes | guest FUSE package and network egress to S3 | One fewer host/guest hop, with the selected client's object-store cache semantics | Rejected: violates the requirement that guests never hold object-store credentials |
 
@@ -31,20 +32,19 @@ credential file rather than command-line secrets.
 
 ## Semantics
 
-Shared Volumes may be mounted concurrently across hosts. They provide
-object-store consistency, not database/block-device/POSIX transactional
-semantics. Concurrent writes to one path are last-writer-wins; rename/copy are
-not cross-object atomic. Readers can observe an earlier or later completed
-object, never an advertised atomic multi-file transaction. Caches must use
-bounded TTL/invalidation and reconnect after transient S3 faults.
+Shared Volumes may be mounted read-only concurrently across hosts. Mutations use
+the direct file API. Mounted read/write is unavailable: the existing rclone S3
+request shape cannot distinguish a same-path, same-size new write from a retry
+after a lost response. The control plane therefore cannot safely make quota
+reservation commit idempotent.
 
 The current rclone mount uses a per-attachment loopback cache filesystem under
 the Platinum data root, bounded to 10 GiB. Closed handles and inactive cache
 entries are evicted on a one-second cadence; this bounds the measured
 close-then-reopen visibility path but does not invalidate a still-open file.
-`close()` can precede S3 durability. Clean detach/stop fences guest file
-descriptors across mount namespaces, drains rclone's upload queue, and only then
-removes the backend. Abrupt host loss can lose that final write-back window.
+Clean detach/stop fences guest file descriptors across mount namespaces and only
+then removes the backend. The write-back observations below describe the
+disabled prototype, not a supported durability contract.
 
 Each attachment has an owned and waited rclone process plus a supervised
 virtiofsd transport. rclone runs in a bounded systemd scope; host admission
@@ -81,16 +81,18 @@ reflink capture; hosts without reflink support return an explicit error.
 | --- | --- | --- |
 | rclone exits or its FUSE mount disappears | guest I/O fails and attachment health no longer matches the published mount identity | the sole waiter records the exit; recovery validates the owned process, RC endpoint, source, mount id, and operation generation before adoption or replacement |
 | virtiofsd exits or its vhost-user socket disappears | the guest virtio-fs mount stops serving | the supervised per-attachment daemon is restarted only for its current attachment generation; stale supervisors cannot publish over a replacement |
-| S3 is unavailable during a write or detach | operations fail or detach remains pending rather than claiming durability | dirty VFS cache is retained; teardown polls the attachment's RC upload queue and refuses destructive cleanup on the bounded drain timeout |
+| S3 is unavailable during a read or detach | reads fail and detach remains pending rather than discarding owned state | teardown refuses destructive cleanup when it cannot prove the attachment is drained |
 | host data disk approaches exhaustion | a new attachment is denied before allocating cache | each attachment uses a 10 GiB ext4 cache boundary beneath `DATA_ROOT`; admission reserves 20 GiB host free space and never falls back to root's rclone cache |
 | host-agent restarts | running VMs continue, while attachment state may briefly be reconciling | heartbeat/poll start first; bounded background recovery re-adopts only kernel- and identity-proven mounts and reconciles the control plane |
 | Cloud Hypervisor device hot-plug races lifecycle rebuild | attach may return pending or be replayed after guest readiness | stable attachment ids, explicit device ids, operation generations, and host fencing make stale completion inert; lifecycle replay reconstructs current rows only |
-| two writers update one object | one whole object wins; no merge or lock is promised | last-writer-wins is the published contract; databases, SQLite, lockfiles, and transactional multi-file workloads are unsupported |
-| a tenant writes through the guest mount beyond `size_gb` | S3 usage can exceed the advertised direct-API capacity during private beta | direct APIs enforce quota and report usage, but mount writes bypass that admission; access remains private-beta gated until a host/provider-enforced quota and billing meter ship |
+| an API, stale command, or recovered attachment requests `rw` | the request fails before provider or guest work | config, control-plane admission, both host constructors, and startup recovery remain fail-closed |
+| a future gateway retries an ambiguous PUT | same-size writes can alias without a durable mutation identity | do not advertise gateway v1 or enable RW until the provider outcome and reservation can be recovered without guessing |
 
 The per-attachment disk cache is a hard filesystem boundary. rclone and
-virtiofsd run in validated, generation-specific transient scopes, each with a
-512 MiB hard memory limit and bounded task count, and recovery preserves cleanup
-ownership until the exact process group and cgroup are empty. The private beta
-still retains conservative attachment limits and host monitoring until broader
-workload and fault-injection measurements justify expansion.
+virtiofsd run in validated, generation-specific transient scopes. rclone has a
+512 MiB hard memory limit and both have bounded task counts; virtiofsd does not
+yet have a separate hard memory limit and is contained only by the aggregate VM
+slice. Recovery preserves cleanup ownership until the exact process group and
+cgroup are empty. The private beta retains conservative attachment limits and
+host monitoring until broader workload and fault-injection measurements justify
+expansion.

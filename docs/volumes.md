@@ -18,15 +18,13 @@ Volumes are feature-gated per org. Manage them in the [dashboard](https://platin
 ## Constraints
 
 - Local Volumes attach to one sandbox at a time and only on their pinned host.
-- Shared Volumes can attach to multiple sandboxes and hosts. Every attachment has its own mount path, optional confined `subpath`, and `rw` or `ro` mode.
-- Concurrent Shared writes to the same file are last-writer-wins at whole-object granularity. There is no locking or cross-file transaction. A close-then-reopen from a second sandbox was measured visible within three seconds on the private-beta test path; still-open file descriptors are not invalidated. Use one writer per path.
-- `close()` is acknowledged through the host write cache before the object is necessarily durable in S3. Clean stop/detach drains and verifies the cache; an abrupt host loss can lose that window. This is not database storage.
+- Shared Volumes can attach read-only to multiple sandboxes and hosts. Every attachment has its own mount path and optional confined `subpath`. The API accepts `mode` for compatibility, but currently rejects `rw`.
 - The S3 mount has no real symlinks, hard links, device nodes, advisory locks, or transactional rename. Workloads such as `npm install` that rely on symlinks are unsupported on Shared Volumes.
 - Sandbox snapshots/backups retain attachment metadata, not volume contents. Use explicit volume snapshots for volume data.
 
-## Measured private-beta baseline
+## Historical prototype baseline
 
-Measured on 2026-08-24 in one 1-vCPU KVM sandbox mounting Local and Shared simultaneously, with Shared backed by Scaleway Object Storage in `fr-par`. Each cell is 30 guest-side samples in milliseconds. These are guest-visible close/read latencies with a warm mount and a small `date` timing-harness overhead; Shared write-back durability completes asynchronously, so these numbers are not durable-S3 commit latency and are not projections for other hosts or regions.
+Measured on 2026-08-24 in one 1-vCPU KVM sandbox mounting Local and a now-disabled Shared RW prototype simultaneously, with Shared backed by Scaleway Object Storage in `fr-par`. Each cell is 30 guest-side samples in milliseconds. These are design evidence only, not supported-current behavior or durable-S3 commit latency, and are not projections for other hosts or regions.
 
 | Operation | Local p50 / p95 / p99 | Shared p50 / p95 / p99 |
 |---|---:|---:|
@@ -41,7 +39,7 @@ Measured on 2026-08-24 in one 1-vCPU KVM sandbox mounting Local and Shared simul
 |---|---|---|---|
 | `name` | string | — | Required, unique case-insensitively per organization. Rename does not move data. |
 | `type` | `local` \| `shared` | `local` | Choose behavior above. Shared is private beta per organization. |
-| `size_gb` | int 1–500 | `1` | Local allocation size. For Shared it is an observable private-beta soft limit: direct uploads are admitted against it, but mounted writes are not yet a billing-grade hard quota. |
+| `size_gb` | int 1–500 | `1` | Local allocation size. Shared direct-file mutations are admitted against it; mounted writes are unavailable. |
 | `mount_path` | string | `/mnt/data` | Local Volume default mount point. Shared paths belong to attachments. |
 | `sandbox_id` | string | — | Local only: place the volume on that sandbox's host and auto-attach if it runs. |
 
@@ -82,7 +80,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",
     volumes: [
       { volume_id: local.id, mount_path: "/mnt/database", mode: "rw" },
-      { volume_id: shared.id, mount_path: "/mnt/project", subpath: "users/alice", mode: "rw" },
+      { volume_id: shared.id, mount_path: "/mnt/project", subpath: "users/alice", mode: "ro" },
     ],
   },
   { waitForRunning: true },
@@ -170,7 +168,16 @@ capacity) or 429 (rate). None of them expose host paths or fleet capacity.
 
 ## Shared Volume file API and quota boundary
 
-Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
+Use the direct file API while a Shared Volume is unmounted or mounted read-only. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active.
+
+Mounted read/write Shared Volumes are unavailable. The Admin flag is rejected,
+control-plane admission returns `shared_volume_rw_mount_disabled`, and hosts
+reject stale or replayed RW commands and drain legacy RW recovery state. Normal
+rclone `UNSIGNED-PAYLOAD` PUTs do not provide a collision-safe logical mutation
+identity: a same-path, same-size new write cannot be distinguished from a retry
+after a lost response. Without that identity, quota reservations can be leaked
+or double-committed. Use the direct file API for writes and `ro` mounts for
+shared access.
 
 The host caps new Shared attachment processes from physical memory (one slot
 per 16 GiB, clamped to 1-32) in addition to the 10 GiB hard cache image and
@@ -182,9 +189,8 @@ Recursive directory deletion first enumerates the complete subtree without
 mutating it, then deletes with bounded concurrency. It is capped at 10,000
 objects per request; a larger subtree returns
 `shared_directory_delete_too_large` before deleting anything. Delete smaller
-subtrees or use a mounted Shared Volume for a larger cleanup. Whole-volume
-deletion is separate: it tombstones immediately and uses the asynchronous,
-bounded object reaper.
+subtrees in bounded calls, or delete the whole volume through its separate
+asynchronous bounded reaper; a read-only mount cannot perform cleanup.
 
 ```ts
 // Byte-like bodies infer the length. A ReadableStream needs the known byte count
@@ -210,13 +216,17 @@ pt volume files upload vol_… ./train.jsonl --path datasets/train.jsonl
 pt volume files download vol_… datasets/train.jsonl ./train-copy.jsonl
 ```
 
-Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Upload larger datasets through a mounted Shared Volume until a quota-aware multipart upload API ships.
+Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Direct uploads above the control-plane request limit are unsupported; split the dataset or wait for a quota-aware multipart API rather than using a mounted write path.
 
 ## Attach to a running sandbox
 
-Local attach requires a running sandbox on the volume's pinned host. Shared attach may target any eligible host and may mount the same volume concurrently into multiple sandboxes. The request returns `200` when the host completed promptly or `202` while the durable attachment command continues.
+Local attach requires a running sandbox on the volume's pinned host. Shared
+read-only attach may target any eligible host and may mount the same volume into
+multiple sandboxes. Shared `rw` attach returns a fail-closed error. The request
+returns `200` when a supported attach completed promptly or `202` while the
+durable attachment command continues.
 
-Shared detach is fail-closed. It first performs a normal guest unmount. An active writer, open file, working directory, or bind mount can reject detach. The attachment and host backend remain live. Close the handles and retry. The host persists the guest kernel mount identity before unmount. It waits for descriptors with that identity, including renamed or unlinked files. Shared attach and detach are not automatically replayed after a definitive host error. The caller controls the retry.
+Shared detach is fail-closed. It first performs a normal guest unmount. An open file, working directory, or bind mount can reject detach. The attachment and host backend remain live. Close the handles and retry. The host persists the guest kernel mount identity before unmount. It waits for descriptors with that identity, including renamed or unlinked files. Shared attach and detach are not automatically replayed after a definitive host error. The caller controls the retry.
 
 Attachments survive `stop` and `start`. The volume comes back mounted. When you delete the sandbox, the volume returns to `available` with data intact. An initial create that never boots releases its admitted leases; a failed restart remains retryable and retains its Local Volume lease while Shared attachments are rearmed for replay.
 

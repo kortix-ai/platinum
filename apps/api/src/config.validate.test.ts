@@ -238,6 +238,11 @@ describe('newly bounded billing numbers', () => {
 });
 
 describe('the validation hook itself', () => {
+  test('mounted Shared Volume RW cannot be enabled by config', () => {
+    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, false)).toBeNull();
+    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, true)).toContain('durable mutation identity');
+  });
+
   test('coarse type checks still run before the shape validator', () => {
     expect(check('flags.billing_enforced', 'true')).toContain('boolean');
     expect(check('github.app_id', 42)).toContain('string');

@@ -203,6 +203,12 @@ func sharedVolumeRcloneCompatible() bool {
 func addSharedVolumeCapability(body map[string]any) {
 	version, fingerprint := sharedVolumeCapabilityForBeat()
 	body["sharedVolumeV"] = version
+	// Mounted writes remain unavailable until the host gateway can assign a
+	// durable logical identity to every mutation and recover ambiguous provider
+	// outcomes. Reporting v0/null makes that absence explicit and retractable on
+	// every register and heartbeat; it never reuses the RO storage fingerprint.
+	body["sharedVolumeWriteGatewayV"] = 0
+	body["sharedVolumeWriteGatewayFingerprint"] = nil
 	if fingerprint == "" {
 		body["sharedVolumeConfigFingerprint"] = nil
 		return

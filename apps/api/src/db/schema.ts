@@ -344,6 +344,11 @@ export const hosts = pgTable('hosts', {
   // NULL within one beat instead of preserving a stale compatible host.
   sharedVolumeV: integer('shared_volume_v').notNull().default(0),
   sharedVolumeConfigFingerprint: text('shared_volume_config_fingerprint'),
+  // Separate, replace-on-beat capability for the future quota-aware write
+  // gateway. Version 0 / NULL means mounted writes are unavailable; the RO
+  // storage capability above must never imply write authority.
+  sharedVolumeWriteGatewayV: integer('shared_volume_write_gateway_v').notNull().default(0),
+  sharedVolumeWriteGatewayFingerprint: text('shared_volume_write_gateway_fingerprint'),
   // Regional L2 cache canary switch: does THIS host's heartbeat get real
   // endpoints, or an empty topology? A DEDICATED COLUMN, never a
   // `hosts.metadata` key, for the same reason proxyReachable (above) and

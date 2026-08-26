@@ -89,6 +89,8 @@ const RegisterBody = z.object({
   // Both fields are replace-on-register: absent means old/rolled-back agent.
   sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
   sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  sharedVolumeWriteGatewayV: z.number().int().min(0).max(1_000_000).optional(),
+  sharedVolumeWriteGatewayFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -472,6 +474,8 @@ const HeartbeatBody = z.object({
   // version 0 / unknown config, so rollback becomes ineligible within one beat.
   sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
   sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  sharedVolumeWriteGatewayV: z.number().int().min(0).max(1_000_000).optional(),
+  sharedVolumeWriteGatewayFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
 });
 
 const CompleteBody = z.object({
@@ -884,6 +888,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       casTrashV:          body.casTrashV          ?? 0,
       sharedVolumeV:      body.sharedVolumeV      ?? 0,
       sharedVolumeConfigFingerprint: body.sharedVolumeConfigFingerprint ?? null,
+      sharedVolumeWriteGatewayV: body.sharedVolumeWriteGatewayV ?? 0,
+      sharedVolumeWriteGatewayFingerprint: body.sharedVolumeWriteGatewayFingerprint ?? null,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -931,6 +937,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // credentials are never accepted by this payload or persisted here.
         sharedVolumeV: body.sharedVolumeV ?? 0,
         sharedVolumeConfigFingerprint: body.sharedVolumeConfigFingerprint ?? null,
+        sharedVolumeWriteGatewayV: body.sharedVolumeWriteGatewayV ?? 0,
+        sharedVolumeWriteGatewayFingerprint: body.sharedVolumeWriteGatewayFingerprint ?? null,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1241,6 +1249,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // last_heartbeat. Never put credentials or raw storage coordinates here.
     upd.sharedVolumeV = body.sharedVolumeV ?? 0;
     upd.sharedVolumeConfigFingerprint = body.sharedVolumeConfigFingerprint ?? null;
+    upd.sharedVolumeWriteGatewayV = body.sharedVolumeWriteGatewayV ?? 0;
+    upd.sharedVolumeWriteGatewayFingerprint = body.sharedVolumeWriteGatewayFingerprint ?? null;
 
     // Only stamp reported_at when this beat actually carried a measurement.
     // An agent that STOPS reporting must go stale (and be refused) rather than

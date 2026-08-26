@@ -84,6 +84,9 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       localVolumeHostTelemetry: number;
       localSnapshotHostBinding: boolean;
       localVolumeReservationUnique: boolean;
+      sharedVolumeWriteGatewayVersion: boolean;
+      sharedVolumeWriteGatewayFingerprint: boolean;
+      sharedVolumeWriteGatewayConstraint: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -145,7 +148,25 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
         -- the same host capacity.
         exists(select 1 from pg_indexes
                 where schemaname = 'public'
-                  and indexname = 'local_volume_quota_reservations_volume_uq') as "localVolumeReservationUnique"`;
+                  and indexname = 'local_volume_quota_reservations_volume_uq') as "localVolumeReservationUnique",
+        -- 0064 (Shared Volume write gateway capability): legacy hosts must
+        -- remain explicitly v0/null until a future, fully implemented gateway
+        -- can advertise a validated capability fingerprint.
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'hosts'
+                  and column_name = 'shared_volume_write_gateway_v'
+                  and data_type = 'integer' and is_nullable = 'NO'
+                  and column_default = '0') as "sharedVolumeWriteGatewayVersion",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'hosts'
+                  and column_name = 'shared_volume_write_gateway_fingerprint'
+                  and data_type = 'text' and is_nullable = 'YES') as "sharedVolumeWriteGatewayFingerprint",
+        exists(select 1 from pg_constraint
+                where conname = 'hosts_shared_volume_write_gateway_fingerprint_ck'
+                  and conrelid = 'hosts'::regclass and contype = 'c'
+                  and pg_get_constraintdef(oid) like '%shared_volume_write_gateway_v%'
+                  and pg_get_constraintdef(oid) like '%shared_volume_write_gateway_fingerprint%'
+                  and pg_get_constraintdef(oid) like '%[0-9a-f]{64}%') as "sharedVolumeWriteGatewayConstraint"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -165,6 +186,9 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       localSnapshotHostBinding: true,
       localVolumeReservationUnique: true,
       attachmentCommandFencing: true,
+      sharedVolumeWriteGatewayVersion: true,
+      sharedVolumeWriteGatewayFingerprint: true,
+      sharedVolumeWriteGatewayConstraint: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -195,7 +219,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787650800000);
+  expect(finalMigration.folderMillis).toBe(1787792400000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

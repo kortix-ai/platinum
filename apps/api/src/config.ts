@@ -672,7 +672,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // merely because the legacy product is on.
   'flags.shared_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PRIVATE BETA Shared Volumes. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].sharedVolumes=true grant.' },
   'flags.shared_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume creation switch. Reads and deletes remain available while disabled.' },
-  'flags.shared_volume_rw_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Master read-write mount switch. Keep OFF until quota-aware mounted writes are proven end to end.', validate: (value) => value === true ? 'read-write Shared Volume mounts cannot be enabled until the quota-aware mounted-write gateway is implemented and proven end to end' : null },
+  'flags.shared_volume_rw_mounts_enabled': {
+    type: 'boolean', default: false, category: 'flags',
+    description: 'Unavailable: mounted Shared Volume read/write must remain OFF until the host gateway has durable mutation identity and recovery proof.',
+    validate: (value) => value === true
+      ? 'read-write Shared Volume mounts cannot be enabled until the host gateway has durable mutation identity and recovery proof'
+      : null,
+  },
   'flags.shared_volume_snapshots_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume snapshot creation switch. Snapshot reads/deletes remain available while disabled.' },
   'flags.shared_volume_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency Shared Volume write/snapshot lock. Reads, detach, and deletes remain available.' },
   'limits.shared_volume_reconcile_drift_gib': { type: 'number', default: 1, min: 1, max: 1024, category: 'limits', description: 'Unexplained actual-vs-accounted Shared Volume growth that activates the emergency write lock.' },
@@ -1450,7 +1456,11 @@ export function sharedVolumeLimits(orgId: string): SharedVolumeLimits {
     sharedVolumeSnapshotPerTenMinutes: numeric('sharedVolumeSnapshotPerTenMinutes'),
     sharedVolumeSnapshotPerDay: numeric('sharedVolumeSnapshotPerDay'),
     allowCreate: cfgBool(K.SHARED_VOLUME_CREATION_ENABLED) && !emergencyWriteLock,
-    allowRwMount: cfgBool(K.SHARED_VOLUME_RW_MOUNTS_ENABLED) && tierAllowsRw && !emergencyWriteLock,
+    // Defense in depth: config validation rejects true, but admission must not
+    // depend on every caller having used the validated write path. Normal
+    // rclone UNSIGNED-PAYLOAD PUTs do not carry a collision-safe logical
+    // operation identity, so mounted writes remain unavailable.
+    allowRwMount: false,
     allowSnapshots: cfgBool(K.SHARED_VOLUME_SNAPSHOTS_ENABLED) && !emergencyWriteLock,
     emergencyWriteLock,
   };

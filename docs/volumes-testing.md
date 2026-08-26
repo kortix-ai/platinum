@@ -136,16 +136,23 @@ org/volume namespace.
 
 ## 6. Shared Volume mount matrix
 
+Mounted RW is currently unavailable. First prove that the Admin flag, API,
+stale host commands, both host constructors, and persisted recovery all fail
+closed. Run the RW cases below only after a versioned host gateway has durable
+mutation identity and ambiguous-outcome recovery; they are release gates, not
+claims about current behavior.
+
 1. Attach `rw` to a running sandbox at `/mnt/shared`; verify API attachment
    state, host metadata, rclone mount, dedicated cache filesystem, virtiofsd,
    Cloud Hypervisor fs device, and guest mount.
 2. Write in the guest, close the file, then poll the direct API from a separate
    client until its checksum appears. Write through the API and prove the guest
    sees it after the documented cache window.
-3. Attach the same volume `rw` to a second sandbox, ideally on another host.
-   Distinct-file writes must become visible both ways. Same-path concurrent
-   writes must demonstrate/document whole-object last-writer-wins; never claim
-   transactional or lock semantics.
+3. Keep the same volume `ro` in a second sandbox while the first owns the sole
+   future `rw` attachment. Prove the reader sees a completed write. Detach and
+   swap roles, then prove the former reader can write and the former writer can
+   read. Race two `rw` requests and prove exactly one wins; never claim
+   multi-writer support.
 4. Attach `ro`; reads work and create/write/rename/delete fail. Confirm host-side
    `--read-only`, not merely guest mount flags.
 5. Attach a confined subpath. It exposes only that prefix. Test sibling access,
@@ -154,9 +161,9 @@ org/volume namespace.
 6. Verify unsupported semantics: no hard links, device nodes, advisory locks,
    or transactional multi-file rename; document expected symlink-dependent
    workload failures instead of silently corrupting them.
-7. Detach with dirty writes. The API must wait for rclone RC VFS stats to drain;
-   the object checksum must exist before success. On timeout, preserve the cache
-   and process for recovery rather than acknowledge data loss.
+7. Reject quota before S3 accepts bytes and return a deterministic filesystem
+   error from flush/close. Detach must preserve every ambiguous reservation and
+   provider operation for recovery rather than acknowledge data loss.
 8. Detach/reattach repeatedly and prove Cloud Hypervisor removes the exact fs
    device id; no PCI/fs-device, mount, process, loop device, or directory leak.
 9. Stop/start and pause/resume three times. The attachment is reconstructed only

@@ -258,17 +258,7 @@ export async function assertSharedAttachLimits(input: {
     await lockOrg(tx, input.orgId);
     const limits = sharedVolumeLimits(input.orgId);
     if (input.mode === 'rw') {
-      // Public RW remains fail-closed until the mounted-write gateway reports
-      // and reserves every physical byte before S3 accepts it.
-      if (limits.emergencyWriteLock || !limits.allowRwMount || limits.sharedVolumeMaxRwAttachments <= 0) {
-        throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are disabled; use a read-only mount or direct API writes');
-      }
-      const rw = await tx.execute(sql`
-        SELECT count(*)::int AS count FROM volume_attachments
-         WHERE volume_id = ${input.volumeId} AND mode = 'rw'
-           AND detached_at IS NULL AND state IN ('pending', 'attached', 'detaching')
-      `) as Array<{ count: number }>;
-      if (Number(rw[0]?.count ?? 0) >= limits.sharedVolumeMaxRwAttachments) throw new SharedVolumeLimitError('shared_volume_rw_attachment_limit', 'volume already has the maximum read-write attachments');
+      throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are unavailable; use a read-only mount or direct API writes', 503);
     }
     const mounted = await tx.execute(sql`
       SELECT count(*)::int AS count FROM volume_attachments
@@ -287,15 +277,7 @@ export async function assertSharedAttachLimitsInTransaction(tx: Tx, input: {
   await lockOrg(tx, input.orgId);
   const limits = sharedVolumeLimits(input.orgId);
   if (input.mode === 'rw') {
-    if (limits.emergencyWriteLock || !limits.allowRwMount || limits.sharedVolumeMaxRwAttachments <= 0) {
-      throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are disabled; use a read-only mount or direct API writes');
-    }
-    const rw = await tx.execute(sql`
-      SELECT count(*)::int AS count FROM volume_attachments
-       WHERE volume_id = ${input.volumeId} AND mode = 'rw'
-         AND detached_at IS NULL AND state IN ('pending', 'attached', 'detaching')
-    `) as Array<{ count: number }>;
-    if (Number(rw[0]?.count ?? 0) >= limits.sharedVolumeMaxRwAttachments) throw new SharedVolumeLimitError('shared_volume_rw_attachment_limit', 'volume already has the maximum read-write attachments');
+    throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are unavailable; use a read-only mount or direct API writes', 503);
   }
   const mounted = await tx.execute(sql`
     SELECT count(*)::int AS count FROM volume_attachments

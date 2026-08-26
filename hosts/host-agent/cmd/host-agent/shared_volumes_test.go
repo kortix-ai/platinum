@@ -186,12 +186,23 @@ func TestSharedVolumeUnpublishableFuseIdentityReapsOwnedChild(t *testing.T) {
 
 func TestSharedVolumeAttachRejectsReadWriteBeforeProviderOrGuestWork(t *testing.T) {
 	_, err := attachSharedVolume("vatt_rw_gate", "vol_rw_gate", "org_rw_gate", "", "sbx_rw_gate", "/mnt/project", "", "rw")
-	if err == nil || !strings.Contains(err.Error(), "quota-aware mounted-write accounting") {
+	if err == nil || !strings.Contains(err.Error(), "durable mutation identity and recovery proof") {
 		t.Fatalf("attach rw error=%v, want hard mounted-write quota gate", err)
 	}
 	_, err = attachSharedVolumeLocked("vatt_rw_recovery_gate", "vol_rw_recovery_gate", "org_rw_recovery_gate", strings.Repeat("a", 64), "sbx_rw_recovery_gate", "/mnt/project", "", "rw", sharedVolumeConfig{}, true)
-	if err == nil || !strings.Contains(err.Error(), "quota-aware mounted-write accounting") {
+	if err == nil || !strings.Contains(err.Error(), "durable mutation identity and recovery proof") {
 		t.Fatalf("internal recovery attach rw error=%v, want hard mounted-write quota gate", err)
+	}
+}
+
+func TestSharedVolumeCapabilityExplicitlyRetractsWriteGateway(t *testing.T) {
+	body := map[string]any{}
+	addSharedVolumeCapability(body)
+	if got := body["sharedVolumeWriteGatewayV"]; got != 0 {
+		t.Fatalf("write gateway version=%v, want explicit v0", got)
+	}
+	if got, exists := body["sharedVolumeWriteGatewayFingerprint"]; !exists || got != nil {
+		t.Fatalf("write gateway fingerprint=%v exists=%v, want explicit nil", got, exists)
 	}
 }
 

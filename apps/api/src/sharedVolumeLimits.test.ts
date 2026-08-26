@@ -3,7 +3,15 @@ import { beforeAll, expect, mock, test } from 'bun:test';
 let cfgRows: Array<{ key: string; value: unknown }> = [];
 mock.module('./db/client', () => {
   const chain: any = { from() { return Promise.resolve(cfgRows); } };
-  return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
+  return {
+    db: {
+      select: () => chain,
+      execute: async () => [],
+      transaction: async (fn: (tx: any) => Promise<unknown>) => fn({ execute: async () => [] }),
+    },
+    sql: (s: any) => s,
+    url: '',
+  };
 });
 
 const { K, loadConfig, sharedVolumeLimits, SHARED_VOLUME_TIER_DEFAULTS, validateTiers, validateOrgOverrides } = await import('./config');
@@ -73,4 +81,24 @@ test('RW remains fail-closed by default even for an RW-capable paid tier', async
   await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4' } } }]);
   expect(sharedVolumeLimits(ORG).sharedVolumeAllowRwMount).toBeTrue();
   expect(sharedVolumeLimits(ORG).allowRwMount).toBeFalse();
+});
+
+test('RW remains fail-closed even if an invalid legacy config row contains true', async () => {
+  await seed([
+    { key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4' } } },
+    { key: K.SHARED_VOLUME_RW_MOUNTS_ENABLED, value: true },
+  ]);
+  expect(sharedVolumeLimits(ORG).allowRwMount).toBeFalse();
+});
+
+test('RW attachment admission fails before attachment-count work', async () => {
+  const { assertSharedAttachLimits } = await import('./sharedVolumeQuota');
+  let error: any;
+  try {
+    await assertSharedAttachLimits({ orgId: ORG, volumeId: 'vol_rw_gate', sandboxId: 'sbx_rw_gate', mode: 'rw' });
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error?.code).toBe('shared_volume_rw_mount_disabled');
+  expect(error?.status).toBe(503);
 });

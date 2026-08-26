@@ -3487,7 +3487,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, namespaceFingerprint, san
 	// can be enabled here only after a host-side gateway reserves every object
 	// and byte before the provider accepts it.
 	if mode == "rw" {
-		return nil, fmt.Errorf("read-write shared-volume mounts are disabled until quota-aware mounted-write accounting is available")
+		return nil, fmt.Errorf("read-write shared-volume mounts are unavailable until the host gateway has durable mutation identity and recovery proof")
 	}
 	if !validSharedVolumeNamespaceFingerprint(namespaceFingerprint) {
 		return nil, fmt.Errorf("shared-volume namespace fingerprint is invalid")
@@ -3631,7 +3631,7 @@ func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprin
 	// before it can reach this constructor; never let a future call site silently
 	// resurrect it by passing recovery=true.
 	if mode == "rw" {
-		return nil, fmt.Errorf("read-write shared-volume mounts are disabled until quota-aware mounted-write accounting is available")
+		return nil, fmt.Errorf("read-write shared-volume mounts are unavailable until the host gateway has durable mutation identity and recovery proof")
 	}
 	unlockNamespace := lockGuestVolumeMountNamespace(sandboxID)
 	defer unlockNamespace()
