@@ -1904,6 +1904,29 @@ function assertAttachSetPlaceable(
   }
 }
 
+// One atomic admission primitive for both public stop spellings.  Exported so
+// the integration test can race real PostgreSQL transactions without routing
+// through auth/cache setup that is unrelated to this invariant.
+export async function claimAndEnqueueSandboxStop(id: string, hostId: string): Promise<string | null> {
+  const commandId = await db.transaction(async (tx) => {
+    const claim = await tx.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
+    if (!(claim as any[]).length) return null;
+    return enqueueHostCommand({
+      hostId,
+      sandboxId: id,
+      op: 'sandbox.stop',
+      payload: { sandboxId: id },
+    }, tx);
+  });
+  if (commandId) {
+    // Both happen after commit: readers cannot refill the exec cache from the
+    // pre-claim row, and the host cannot observe a wake before its command exists.
+    invalidateSbx(id);
+    wakeHost(hostId);
+  }
+  return commandId;
+}
+
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
@@ -4740,17 +4763,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
-    // Atomic claim — serialize concurrent stops (else N stop-commands enqueued
-    // + N capacity releases on a single sandbox). Loser sees non-running → 409.
-    const stopClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
-    if (!(stopClaim as any[]).length) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
-    invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
-    await enqueueHostCommand({
-      hostId: sbx.hostId!,
-      sandboxId: id,
-      op: 'sandbox.stop',
-      payload: { sandboxId: id },
-    });
+    // Claim + command are one database fact.  Keeping only the UPDATE atomic
+    // left a committed `stopping` row with the previous terminal lifecycle
+    // command still latest until the INSERT below landed.  The reconciler can
+    // select exactly that transient shape, ping the still-live guest, and queue
+    // a second stop.  In production that duplicate waited behind the first
+    // stop's S3 upload, then its late failure changed an already-stopped row
+    // back to running.  A statement snapshot must now see either running with
+    // no new command, or stopping with its pending stop command -- never half.
+    const stopCommandId = await claimAndEnqueueSandboxStop(id, sbx.hostId!);
+    if (!stopCommandId) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
     await audit(auth, 'sandbox.stop', id, c);
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
@@ -6027,13 +6049,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
-    const pauseClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
-    if (!(pauseClaim as any[]).length) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
-    invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.stop',
-      payload: { sandboxId: id },
-    });
+    // Same claim+enqueue invariant as /stop above.  /pause is an alias that
+    // emits the identical host operation, so leaving it split would preserve
+    // the same reconciler race through a second public route.
+    const pauseCommandId = await claimAndEnqueueSandboxStop(id, sbx.hostId!);
+    if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     await audit(auth, 'sandbox.pause', id, c);
     return c.json({ id, state: 'stopping' });
   })

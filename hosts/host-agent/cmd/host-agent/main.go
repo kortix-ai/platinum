@@ -3560,6 +3560,12 @@ func handle(ctx context.Context, c hostCommand) {
 				// cmd_failed + 'not running on this host' host_events.
 				log.Printf("[host-agent] sandbox.stop %s: not running here — no-op (already stopped)", p.SandboxID)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
+			} else if errors.Is(err, errStopSuperseded) {
+				// A newer boot owns this id.  Finalize the stale command without a
+				// state payload: stopped would clobber the new run, while failed /
+				// running would resurrect an old one.  The current lifecycle command
+				// alone owns convergence.
+				log.Printf("[host-agent] sandbox.stop %s: stale command superseded by newer boot — no-op", p.SandboxID)
 			} else {
 				errMsg = err.Error()
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}

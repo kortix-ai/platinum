@@ -2345,6 +2345,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
+    let sandboxStateUpdateCausallyOwned = false;
     const rebuildVolumeGraphOps = new Set([
       'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
       'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
@@ -2387,7 +2388,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
       if (body.sandboxStateUpdate?.sandboxId) {
-        const [lockedSandbox] = await tx.select({ hostId: sandboxes.hostId })
+        const [lockedSandbox] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state })
           .from(sandboxes)
           .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
           .limit(1)
@@ -2396,6 +2397,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // placement generation. A late completion from source host A must not
         // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
         sandboxStateUpdatePlacementOwned = lockedSandbox?.hostId === hostId;
+        sandboxStateUpdateCausallyOwned = sandboxStateUpdatePlacementOwned
+          && (origCmd?.op !== 'sandbox.stop'
+            || lockedSandbox?.state === 'stopping'
+            || lockedSandbox?.state === 'migrating');
       }
 
       // Bridge a successful exact materialization to placement immediately.
@@ -2446,7 +2451,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }).where(eq(hosts.id, hostId));
       }
 
-      if (body.sandboxStateUpdate && sandboxStateUpdatePlacementOwned) {
+      if (body.sandboxStateUpdate && sandboxStateUpdateCausallyOwned) {
         const u = body.sandboxStateUpdate;
         const upd: any = { state: u.state };
         if (u.internalIp) upd.internalIp = u.internalIp;
@@ -2703,6 +2708,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // has already moved elsewhere.
         const runGuarded = u.state === 'running';
         const stopGuarded = u.state === 'stopped' && origCmd?.op === 'sandbox.stop';
+        // A stop completion is causal only while the row is still waiting for a
+        // stop (or a migration's source-stop).  In production two stop commands
+        // raced: the first completed and wrote `stopped`; 68 seconds later the
+        // duplicate failed and its stateUpdate=`running` resurrected the row even
+        // though the host no longer owned a VM.  Host placement alone cannot
+        // distinguish those generations because both commands target the same
+        // host.  Once another path has converged or advanced the row, finalize
+        // the old command for audit but drop its stale state payload.
+        const stopCausalGuard = origCmd?.op === 'sandbox.stop';
         // Deleted-clobber guard: once deleted_at is stamped the row is a tombstone
         // (DELETE sets deleted_at NOW, before the host's async completions land).
         // A late NON-'deleted' completion — e.g. a 'stopped' from a stop cmd that
@@ -2715,9 +2729,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const deletedClobberGuard = u.state !== 'deleted';
         const conds = [eq(sandboxes.id, u.sandboxId)];
         if (runGuarded || stopGuarded) conds.push(eq(sandboxes.hostId, hostId));
+        if (stopCausalGuard) conds.push(inArray(sandboxes.state, ['stopping', 'migrating']));
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
-        await tx.update(sandboxes).set(upd).where(updWhere);
+        const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
+          .returning({ id: sandboxes.id });
+        // The command row is still finalized above, but every effect below
+        // (capacity release, billing flush, attachment replay, webhooks) belongs
+        // to the state transition.  A stale stop that lost the causal guard must
+        // not double-release capacity merely because its guarded UPDATE matched
+        // zero rows.
+        if (!appliedState.length) return;
         const rearmSharedGraph = sandboxStateUpdatePlacementOwned
           && !!origCmd
           && rebuildVolumeGraphOps.has(origCmd.op)

@@ -160,3 +160,58 @@ func TestStopSentinelDistinctFromGenericError(t *testing.T) {
 		t.Fatalf("unrelated errors must NOT match the sentinel")
 	}
 }
+
+func TestStopOwnershipAfterUploadWaitTreatsCompletedDuplicateAsAlreadyStopped(t *testing.T) {
+	const id = "sbx_duplicate_stop_wait"
+	expected := &vmEntry{epoch: 41}
+	vmsMu.Lock()
+	vms[id] = expected
+	delete(vms, id) // the first stop completed while this command waited
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+	})
+
+	err := validateStopOwnershipAfterWait(id, expected)
+	if !errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("completed duplicate stop must be idempotent, got %v", err)
+	}
+}
+
+func TestStopOwnershipAfterUploadWaitNeverTargetsNewBoot(t *testing.T) {
+	const id = "sbx_superseded_stop_wait"
+	expected := &vmEntry{epoch: 41}
+	replacement := &vmEntry{epoch: 42}
+	vmsMu.Lock()
+	vms[id] = replacement
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+	})
+
+	err := validateStopOwnershipAfterWait(id, expected)
+	if !errors.Is(err, errStopSuperseded) {
+		t.Fatalf("stale stop must yield to the replacement boot, got %v", err)
+	}
+	if errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("replacement boot must not be reported stopped: %v", err)
+	}
+}
+
+func TestStopOwnershipRevalidatedAfterUploadLock(t *testing.T) {
+	src, err := os.ReadFile("pause.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	lockAt := strings.Index(body, "mu.Lock()")
+	checkAt := strings.Index(body, "validateStopOwnershipAfterWait(sandboxID, v)")
+	quiesceAt := strings.Index(body, "quiesceSharedVolumesForPause(sandboxID, v)")
+	if lockAt < 0 || checkAt < lockAt || quiesceAt < checkAt {
+		t.Fatalf("stop ownership must be revalidated after the upload wait and before shared-volume/VM mutation (lock=%d check=%d quiesce=%d)", lockAt, checkAt, quiesceAt)
+	}
+}

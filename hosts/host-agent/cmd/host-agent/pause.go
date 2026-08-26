@@ -52,6 +52,12 @@ import (
 // pause failures (snapshot error on a LIVE VM) still return a real error.
 var errAlreadyStopped = fmt.Errorf("sandbox not running on this host (already stopped)")
 
+// errStopSuperseded means a stop waited behind an earlier pause/upload and the
+// sandbox id now names a different boot generation.  It is neither success for
+// the new VM nor failure of the old one: the command handler finalizes it as a
+// no-op with no sandbox state payload, so it cannot stop/resurrect the new boot.
+var errStopSuperseded = fmt.Errorf("sandbox stop superseded by a newer boot")
+
 // snapUploadLocks: per-sandbox mutex serializing pauseAndSave +
 // its spawned S3-upload goroutine. Rapid /stop+/resume cycles
 // previously raced: pause N's async uploader was still reading
@@ -92,6 +98,20 @@ var snapUploadLocks sync.Map // sandboxID -> *sync.Mutex
 func getSnapUploadLock(sandboxID string) *sync.Mutex {
 	mu, _ := snapUploadLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
+	vmsMu.Lock()
+	current := vms[sandboxID]
+	stillOurs := current == expected && current != nil && current.epoch == expected.epoch
+	vmsMu.Unlock()
+	if stillOurs {
+		return nil
+	}
+	if current == nil {
+		return fmt.Errorf("%w: %s stop completed while this command waited", errAlreadyStopped, sandboxID)
+	}
+	return fmt.Errorf("%w: %s", errStopSuperseded, sandboxID)
 }
 
 // snapStagingLocks: the /start fence, and the other half of the
@@ -633,6 +653,16 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			mu.Unlock()
 		}
 	}()
+
+	// `v` was captured before the upload mutex.  A duplicate stop can wait here
+	// for the first stop's asynchronous S3 upload (69 s in the production
+	// incident); by the time it enters, that first stop has removed vms[id].
+	// Continuing with the stale apiSock is unsafe, and reporting a hard failure
+	// lets a late completion change an already-stopped row back to running.
+	// Revalidate immediately after the wait, before any guest or snapshot I/O.
+	if err := validateStopOwnershipAfterWait(sandboxID, v); err != nil {
+		return err
+	}
 
 	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
 	// get DISK-ONLY stop semantics: CH v52 can't reliably re-snapshot a
