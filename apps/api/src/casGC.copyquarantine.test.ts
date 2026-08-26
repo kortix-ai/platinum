@@ -13,6 +13,7 @@
 import { test, expect, afterEach } from 'bun:test';
 import {
   normalizeEtag, msUntilNextRun, dailyJitterMs, quarantineChunk, __setCopyImpl, type CopyFn,
+  newSweepLeaseGuard, SWEEP_LEASE_ABORT,
 } from './casGC';
 
 afterEach(() => __setCopyImpl(null));
@@ -221,6 +222,20 @@ test('a final deadline fence also protects the already-quarantined path', async 
     undefined, () => 'maximum safe sweep duration exceeded')).toBe(false);
   expect(copies).toBe(0);
   expect(c.calls.deleted).toEqual([]);
+});
+
+test('an expired old sweep cannot delete after a successor may take its lease', async () => {
+  // The old run begins with a 100ms proof, then stalls during CopyObject until
+  // the DB lease can be acquired by a new run. Its final delete must fail closed.
+  let now = 0;
+  const oldRun = newSweepLeaseGuard(async () => true, () => now, 100, now);
+  const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' } });
+  __setCopyImpl(async () => { now = 100; return { etag: '"e1"' }; });
+
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG,
+    undefined, oldRun.stopReason)).toBe(false);
+  expect(oldRun.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+  expect(c.calls.deleted).toEqual([]); // successor can trust trash; live source also survives
 });
 
 test('a wrong-sized object already in trash is re-copied, not trusted', async () => {

@@ -26,8 +26,6 @@ import {
   quarantineInBatches, isNewReference,
   SAFETY_WINDOW_MS, DEDUP_REFRESH_MAX_AGE_MS, MAX_SWEEP_DURATION_MS,
   SWEEP_DURATION_ABORT, sweepDurationAbort,
-  MAX_QUARANTINE_PER_RUN, newQuarantinePlan, addToQuarantinePlan,
-  CAS_GC_CATCH_UP_DELAY_MS, nextCasGcSchedule,
   newSweepLeaseGuard, SWEEP_LEASE_ABORT,
   mergeQuarantineStop, quarantineStopKind,
 } from './casGC';
@@ -245,68 +243,6 @@ test('the maximum sweep duration is an enforced fail-closed deadline', async () 
   expect(moved).toBe(1);
   expect(r.moved).toBe(1);
   expect(r.stoppedBy).toStartWith(SWEEP_DURATION_ABORT);
-});
-
-describe('the bucket sweep bounds phase 4 without weakening phase 3', () => {
-  test('the retained head is bounded, deterministic, and leaves the tail untouched', () => {
-    const plan = newQuarantinePlan();
-    addToQuarantinePlan(plan, 'chunks/00/a', 5, 100, 2);
-    addToQuarantinePlan(plan, 'chunks/00/b', 7, 101, 2);
-    addToQuarantinePlan(plan, 'chunks/00/c', 11, 102, 2);
-    addToQuarantinePlan(plan, 'chunks/00/d', 13, 103, 2);
-
-    // Full LIST classification totals remain complete; only phase 4 receives
-    // a stable lexical head. No candidate is moved or otherwise mutated here.
-    expect(plan.orphans).toBe(4);
-    expect(plan.bytesOrphan).toBe(36);
-    expect(plan.keys).toEqual(['chunks/00/a', 'chunks/00/b']);
-    expect(plan.sizes).toEqual([5, 7]);
-    expect(plan.mtimes).toEqual([100, 101]);
-    expect(plan.bytesPlanned).toBe(12);
-    expect(plan.orphans - plan.keys.length).toBe(2);
-  });
-
-  test('the production cap is a reviewed, bounded amount of quarantine work', () => {
-    expect(MAX_QUARANTINE_PER_RUN).toBe(350_000);
-    expect(MAX_QUARANTINE_PER_RUN).toBeLessThan(366_000); // prior 8.7h high-water
-    expect(MAX_QUARANTINE_PER_RUN).toBeGreaterThan(0);
-  });
-
-  test('an invalid cap refuses before it changes classification totals or candidates', () => {
-    const plan = newQuarantinePlan();
-    expect(() => addToQuarantinePlan(plan, 'chunks/00/a', 5, 100, 0))
-      .toThrow('invalid CAS GC quarantine candidate limit');
-    expect(plan).toEqual(newQuarantinePlan());
-  });
-});
-
-describe('bounded catch-up scheduling', () => {
-  const result = (ran: boolean, freed: number, deferred: number, stoppedEarly = false) =>
-    ({ ran, freed, deferred, stoppedEarly });
-
-  test('a normal run that made progress with backlog gets exactly one fresh catch-up', () => {
-    expect(CAS_GC_CATCH_UP_DELAY_MS).toBe(60 * 60 * 1000);
-    expect(nextCasGcSchedule(result(true, 1, 1), false)).toBe('catch-up');
-  });
-
-  test('no progress, abort, or no deferred backlog returns to daily scheduling', () => {
-    expect(nextCasGcSchedule(result(true, 0, 10), false)).toBe('daily');
-    expect(nextCasGcSchedule(result(false, 10, 10), false)).toBe('daily');
-    expect(nextCasGcSchedule(result(true, 10, 0), false)).toBe('daily');
-    expect(nextCasGcSchedule(undefined, false)).toBe('daily');
-  });
-
-  test('a catch-up result cannot schedule another catch-up', () => {
-    expect(nextCasGcSchedule(result(true, 10, 10), true)).toBe('daily');
-  });
-
-  test('a duration, lease, fleet, or final-fence stop always returns to daily scheduling', () => {
-    // The scheduler sees the normalized stoppedEarly bit, not a fragile
-    // substring of an operator-facing reason. Every safety stop is ineligible.
-    for (const cause of ['duration', 'lease', 'fleet gate', 'final fence']) {
-      expect(nextCasGcSchedule(result(true, 10, 10, true), false), cause).toBe('daily');
-    }
-  });
 });
 
 describe('sweep lease fencing', () => {
