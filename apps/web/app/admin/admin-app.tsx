@@ -4115,6 +4115,10 @@ const ConfigView = ({ token }) => {
   const [edits, setEdits] = useState({});
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
+  // Category chip + free-text filter. Both are view-only: nothing is ever
+  // removed from `cfg`, so every key stays one click from reachable.
+  const [cat, setCat] = useState('__all__');
+  const [query, setQuery] = useState('');
   const cfg = data?.config || [];
 
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
@@ -4215,19 +4219,51 @@ const ConfigView = ({ token }) => {
     </div>`)}
   </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  // Categories come from the API, never a hard-coded list: a new config
+  // category must never be able to make its keys unreachable in this panel.
   const cats = [...new Set(cfg.map(c => c.category))];
+  const needle = query.trim().toLowerCase();
+  // Search spans EVERY category, so a key you can name is one type away no
+  // matter which chip is selected.
+  const matches = (item) => !needle
+    || item.key.toLowerCase().includes(needle)
+    || String(item.description || '').toLowerCase().includes(needle);
+  const visibleCats = needle
+    ? cats.filter((cat) => cfg.some((c) => c.category === cat && matches(c)))
+    : (cat === '__all__' ? cats : cats.filter((c) => c === cat));
+  const hitCount = cfg.filter(matches).length;
 
   return html`
     <div class="space-y-4">
       ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
-      ${cats.map(cat => html`
-        <div key=${cat}>
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 px-1">${cat}</div>
+
+      <div class="flex flex-col gap-2 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm py-2 -mt-2">
+        <div class="flex items-center gap-2">
+          <input type="search" value=${query} placeholder="filter by key or description…" spellcheck=${false}
+            class="input font-mono" style=${{ width: '100%', maxWidth: '24rem' }}
+            onInput=${(e) => setQuery(e.target.value)} />
+          ${needle && html`<span class="text-[11px] text-zinc-500 whitespace-nowrap">${hitCount} match${hitCount === 1 ? '' : 'es'}</span>`}
+          ${needle && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300" onClick=${() => setQuery('')}>clear</button>`}
+        </div>
+        <div class="tabs-scroll flex items-stretch gap-1">
+          <button class=${'px-2.5 py-1 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
+            + (cat === '__all__' && !needle ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300')}
+            onClick=${() => { setCat('__all__'); setQuery(''); }}>all · ${cfg.length}</button>
+          ${cats.map((c) => html`<button key=${c}
+            class=${'px-2.5 py-1 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
+              + (cat === c && !needle ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300')}
+            onClick=${() => { setCat(c); setQuery(''); }}>${c} · ${cfg.filter((i) => i.category === c).length}</button>`)}
+        </div>
+      </div>
+      ${needle && hitCount === 0 && html`<div class="text-xs text-zinc-500 px-1 py-6 text-center">No config key matches “${query}”.</div>`}
+      ${visibleCats.map(catName => html`
+        <div key=${catName}>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 px-1">${catName}</div>
           <!-- is-prose: the key column carries a sentence of description, so this
                one gets a plain min-width floor and wraps, not max-content. -->
           <div class="table-scroll is-prose">
           <table class="w-full text-xs"><tbody>
-            ${cfg.filter(c => c.category === cat).map(item => {
+            ${cfg.filter(c => c.category === catName && matches(c)).map(item => {
               const draft = edits[item.key];
               const changed = draft !== undefined;
               const cur = changed ? draft : item.value;
@@ -5960,7 +5996,11 @@ const NAV = [
     { id: 'audit',     label: 'audit' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
-  { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
+  { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
+    { id: 'shared-volumes', label: 'shared volumes' },
+    { id: 'local-volumes',  label: 'local volumes' },
+    { id: 'runtime',        label: 'runtime config' },
+  ] },
 ];
 
 // ── URL hash ↔ nav state ─────────────────────────────────────────────────
@@ -6095,7 +6135,34 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
-      case 'settings':  return html`<div class="space-y-6"><${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//><${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//><${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//></div>`;
+      case 'settings': {
+        // One page, three sections, reachable horizontally. The sidebar and the
+        // mobile strip already route these (NAV.settings.subs); this strip is
+        // what makes them reachable on desktop without hunting the rail, and it
+        // shares the same navigate() so the hash stays deep-linkable.
+        const SETTINGS_SUBS = [
+          { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
+          { id: 'local-volumes',  label: 'local volumes',  hint: 'host disk · hard limits' },
+          { id: 'runtime',        label: 'runtime config', hint: 'flags · limits · pricing' },
+        ];
+        const current = SETTINGS_SUBS.find((s) => s.id === activeSub)?.id ?? 'shared-volumes';
+        return html`<div class="space-y-4">
+          <div class="hidden md:flex tabs-scroll items-stretch gap-1 border-b border-zinc-800 pb-px">
+            ${SETTINGS_SUBS.map((s) => html`
+              <button key=${s.id} onClick=${() => navigate('settings', s.id)}
+                title=${s.hint}
+                class=${'px-3 py-2 text-xs whitespace-nowrap shrink-0 border-b-2 -mb-px transition-colors '
+                  + (current === s.id
+                    ? 'border-brand-500 text-brand-400'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-200')}>
+                ${s.label}
+              </button>`)}
+          </div>
+          ${current === 'shared-volumes' && html`<${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//>`}
+          ${current === 'local-volumes'  && html`<${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//>`}
+          ${current === 'runtime'        && html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
+        </div>`;
+      }
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }
   };
