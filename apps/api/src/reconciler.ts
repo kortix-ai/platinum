@@ -2477,34 +2477,7 @@ async function cycle(): Promise<void> {
 
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
-
-  // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
-  // retention policy about the ARCHIVE; this purges a live S3 backup with it.
-  const delRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET deleted_at = NOW(), state = 'deleted'
-     WHERE state = 'archived'
-       AND deleted_at IS NULL
-       AND auto_delete_days > 0
-       AND COALESCE(stopped_at, created_at) < NOW() - (auto_delete_days || ' days')::INTERVAL
-     RETURNING id, host_id
-  `);
-  for (const row of (delRows as any[])) {
-    // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
-    // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
-    // host never got a sandbox.delete, so a large stateful stop-snap or any
-    // explicit snapshot blob leaked on host disk forever (root cause of the
-    // ~226 GB orphan-snapshot pileup on prod .121). Idempotent + host-side
-    // RemoveAll is ID-scoped, so re-enqueue on a redelivered cycle is safe.
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-auto-delete-days',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
-    }
-    console.log(`[reconciler] auto-delete: ${row.id}`);
-  }
+  await enforceAutoDelete();
 
   // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
   // balance has been below zero longer than the grace window get their running
@@ -3930,6 +3903,11 @@ async function reconcileProvisioningRows(): Promise<void> {
 // the gentle, bounded drain starts before the emergency that cannot help.
 const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
 
+// Max sandbox.delete rows the auto_delete_days sweep may have outstanding per
+// host. 4x the host's ?max=4 poll batch — see enforceAutoDelete for why an
+// unbounded sweep tombstones rows whose deletes then rot in the queue.
+const AUTO_DELETE_PER_HOST = 16;
+
 type RecoveryVolumeAttachment = {
   volumeId: string;
   type: 'local' | 'shared';
@@ -4217,6 +4195,88 @@ export async function enforceAutoArchive(): Promise<void> {
       payload: { sandboxId: row.id },
     });
     console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+}
+
+// Enforce auto_delete_days: an archived box past its retention window is
+// tombstoned and its on-disk homes purged.
+//
+// BOUNDED PER HOST, for the same reason enforceAutoArchive above is, and it is
+// worth spelling out because the failure mode is quieter here.
+//
+// The sweep used to be a single unbounded UPDATE — the only lifecycle sweep in
+// this cycle without a cap (auto-archive takes 4/host, reapNeverUsedTemplates 20,
+// the stuck-row scans 50 and 400). One org switching auto_delete_days off 0 makes
+// every archived row it has ever accumulated eligible in the SAME tick: measured
+// 2026-08-25 on kortix-dev, flipping that knob to 2 would have tombstoned 1,171
+// rows at once and queued 524/329/318 sandbox.delete commands against three hosts
+// holding one in-flight command each.
+//
+// That queue does not merely drain slowly, it rots. The host claims 4 per poll
+// (?max=4, hosts.ts), while the stuck-command reaper measures the visibility
+// window from COALESCE(picked_at, created_at) — created_at for a row still
+// pending. So a sandbox.delete that waits longer than its 120 s visibility is
+// reaped BEFORE the host ever sees it, and with maxAttempts 2 the tail of a
+// 500-deep queue burns both attempts and lands 'failed'. The rows are tombstoned
+// either way, so the disk those deletes were sent to reclaim is never reclaimed
+// and no longer has a live row pointing at it — the orphan-jaildir shape, arrived
+// at by a sweep that looked like it succeeded.
+//
+// 16/host = 4x the host's poll batch, so the host always has the next few polls
+// queued and the backlog is never deeper than four polls (~seconds) against a
+// 120 s window. A delete is a RemoveAll, not an S3 upload, so it can run wider
+// than the archive cap. Hardcoded (project rule: no slop env knobs); at the 10 s
+// cycle this drains ~96/host/min, so even a five-figure backlog is minutes, not a
+// storm. Oldest-archived first, so nothing starves behind newer rows.
+//
+// Host-less rows (host_id IS NULL) skip the cap: they enqueue no command, so
+// there is no queue to protect and no reason to slow-walk a pure DB tombstone.
+export async function enforceAutoDelete(): Promise<void> {
+  // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
+  // retention policy about the ARCHIVE; this purges a live S3 backup with it.
+  const delRows = await db.execute(sql`
+    WITH inflight AS (
+      SELECT host_id, COUNT(*) AS n
+        FROM ${hostCommands}
+       WHERE op = 'sandbox.delete'
+         AND status IN ('pending', 'in_progress')
+       GROUP BY host_id
+    ), eligible AS (
+      SELECT s.id, s.host_id,
+             ROW_NUMBER() OVER (
+               PARTITION BY s.host_id
+               ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
+             ) AS rn
+        FROM ${sandboxes} s
+       WHERE s.state = 'archived'
+         AND s.deleted_at IS NULL
+         AND s.auto_delete_days > 0
+         AND COALESCE(s.stopped_at, s.created_at) < NOW() - (s.auto_delete_days || ' days')::INTERVAL
+    )
+    UPDATE ${sandboxes} s
+       SET deleted_at = NOW(), state = 'deleted'
+      FROM eligible e
+      LEFT JOIN inflight i ON i.host_id = e.host_id
+     WHERE s.id = e.id
+       AND (e.host_id IS NULL
+            OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
+     RETURNING s.id, s.host_id
+  `);
+  for (const row of (delRows as any[])) {
+    // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
+    // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
+    // host never got a sandbox.delete, so a large stateful stop-snap or any
+    // explicit snapshot blob leaked on host disk forever (root cause of the
+    // ~226 GB orphan-snapshot pileup on prod .121). Idempotent + host-side
+    // RemoveAll is ID-scoped, so re-enqueue on a redelivered cycle is safe.
+    if (row.host_id) {
+      await enqueueHostCommand({
+        destroys: 'reconciler-auto-delete-days',
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
+        payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
+    console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 }
 
