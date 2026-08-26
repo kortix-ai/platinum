@@ -294,6 +294,43 @@ func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
 	return avail / giB, total / giB, true
 }
 
+// localVolumeAllocatedGiB reports the bytes Local Volume backing files are
+// ACTUALLY occupying, using st_blocks rather than apparent size.
+//
+// This is the other half of dataDiskGiB(). A Local Volume is sparse: a 50 GiB
+// volume with 2 GiB written consumes 2 GiB. Observed free space already
+// reflects those 2 GiB, so admission that also subtracts the full 50 GiB
+// declared would charge the written part twice and shrink a host's usable
+// capacity every time a volume filled. Reporting what is really allocated lets
+// the control plane reserve only the UNWRITTEN remainder.
+func localVolumeAllocatedGiB() (int64, bool) {
+	dir := filepath.Join(dataRoot, "volumes")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, true // no volumes yet is a real answer, not a failure
+		}
+		return 0, false
+	}
+	var blocks int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			return 0, false
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, false
+		}
+		// st_blocks is always in 512-byte units, independent of st_blksize.
+		blocks += st.Blocks * 512
+	}
+	return blocks / (1 << 30), true
+}
+
 func freePctOf(path string) int64 {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {

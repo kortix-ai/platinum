@@ -62,6 +62,11 @@ CREATE INDEX IF NOT EXISTS "local_volume_rate_events_user_action_time_idx"
 ALTER TABLE "hosts" ADD COLUMN IF NOT EXISTS "data_disk_free_gb" integer;
 ALTER TABLE "hosts" ADD COLUMN IF NOT EXISTS "data_disk_total_gb" integer;
 ALTER TABLE "hosts" ADD COLUMN IF NOT EXISTS "data_disk_reported_at" timestamp with time zone;
+-- Bytes Local Volume backing files ACTUALLY occupy (st_blocks, not apparent
+-- size). Observed free space already reflects these, so admission reserves
+-- only the declared-but-unwritten remainder rather than charging the written
+-- part twice.
+ALTER TABLE "hosts" ADD COLUMN IF NOT EXISTS "local_volume_allocated_gb" integer;
 
 -- Local Volume snapshots reserve a second full-size allocation on the same
 -- host until they are deleted. Without a host binding the reaper cannot

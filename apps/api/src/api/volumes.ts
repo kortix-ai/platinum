@@ -330,6 +330,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             if (await sandboxVolumeMountPathCollision(tx, sandboxRow.id, body.mount_path)) {
               throw new Error('volume_mount_path_collision');
             }
+            // The same ceiling the explicit /attach route takes. Without it,
+            // create-with-sandbox_id was a way to mount past the per-sandbox
+            // limit simply by creating volumes attached rather than attaching
+            // them afterwards.
+            await assertLocalMountedLimitInTransaction(tx, { orgId: auth.orgId, sandboxId: sandboxRow.id });
             await tx.update(volumes).set({
               state: 'attaching', attachedTo: body.sandbox_id, mountPath: body.mount_path,
             }).where(and(eq(volumes.id, id), eq(volumes.state, 'available')));
@@ -354,6 +359,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         } catch (error: any) {
           const collision = error?.code === '23505' || error?.message === 'volume_mount_path_collision';
           const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id, state: 'available' as const };
+          // The volume itself was created; only the chained attach was refused.
+          // Report the real reason instead of a generic dispatch failure.
+          const limited = localVolumeLimitResponse(error);
+          if (limited) return c.json({ ...baseResp, auto_attach: { ok: false, error_code: limited.body.code.toUpperCase(), detail: limited.body.error } }, 207);
           return c.json({ ...baseResp, auto_attach: { ok: false, error_code: collision ? 'MOUNT_PATH_COLLISION' : 'ATTACH_DISPATCH_FAILED', detail: collision ? 'mount path is already attached on this sandbox' : 'attach could not be queued; the volume remains available' } }, 207);
         }
         const aCmd = await waitForCommand(attachCmdId, 30_000);

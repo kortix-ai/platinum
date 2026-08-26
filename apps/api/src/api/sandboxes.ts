@@ -36,7 +36,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2388,6 +2388,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'shared_volume_legacy_attach_unsupported'; volId: string }
       | { kind: 'shared_volume_attachment_unsupported'; volId: string; detail: string }
       | { kind: 'shared_volumes_disabled' }
+      | { kind: 'local_volumes_disabled' }
+      | { kind: 'local_volume_mounted_limit'; limit: number }
       | { kind: 'shared_volume_storage_unavailable'; volId: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
@@ -2512,8 +2514,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const rowsById = new Map(rows.map((row) => [row.id, row]));
         const volHosts = new Set<string>();
         const claimedMountPaths = new Set<string>();
+        // Local Volume policy at create time. The Shared branch below already
+        // takes its grant and its limits here; Local took neither, so both
+        // `volume_ids` and `volumes[]` were a way to mount Local Volumes for an
+        // organization that was never granted them, and past the per-sandbox
+        // ceiling that POST /v1/volumes/:id/attach enforces.
+        const localLimits = localVolumeLimits(auth.orgId);
+        let localMountBudget = localLimits.localVolumeMaxMountedPerSandbox;
         const admitLocal = (v: typeof volumes.$inferSelect, mountPath: string, explicit: boolean, subpath = '', mode: 'rw' | 'ro' = 'rw'): boolean => {
           if (v.orgId !== auth.orgId || v.deletedAt) { outcome = { kind: 'volume_not_found', volId: v.id }; return false; }
+          if (!localVolumesEnabled(auth.orgId, auth.role === 'admin')) { outcome = { kind: 'local_volumes_disabled' }; return false; }
+          if (localMountBudget <= 0) { outcome = { kind: 'local_volume_mounted_limit', limit: localLimits.localVolumeMaxMountedPerSandbox }; return false; }
           // `volume_ids` is the original virtio-blk shorthand. Shared
           // volumes deliberately have no backingPath and may be attached to
           // many sandboxes, so treating one as a local disk both emits an
@@ -2534,6 +2545,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           vols.push({ id: v.id, backingPath: v.backingPath, mountPath });
           localVolumeIds.push(v.id);
           claimedMountPaths.add(mountPath);
+          localMountBudget -= 1;
           return true;
         };
         for (const volumeId of body.volume_ids) {
@@ -3072,6 +3084,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'shared_volume_attachment_unsupported') {
       return c.json({ error: outcome.detail, code: 'volume_attachment_unsupported', volume_id: outcome.volId }, 400);
+    }
+    if (outcome.kind === 'local_volumes_disabled') {
+      return c.json({ error: 'Local Volumes are not enabled for this organization', code: 'local_volume_creation_disabled' }, 403);
+    }
+    if (outcome.kind === 'local_volume_mounted_limit') {
+      return c.json({ error: `sandbox has reached its ${outcome.limit} mounted Local Volume limit`, code: 'local_volume_mounted_limit' }, 409);
     }
     if (outcome.kind === 'shared_volumes_disabled') {
       return c.json({ error: 'shared volumes are not enabled for this organization', code: 'shared_volumes_disabled' }, 404);

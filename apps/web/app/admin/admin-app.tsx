@@ -3285,6 +3285,34 @@ const LOCAL_VOLUME_HOST_FLOORS = [
   ['limits.local_volume_host_min_free_gib', 'host min free GiB', 0, 16384],
   ['limits.local_volume_host_min_free_pct', 'host min free %', 0, 90],
 ];
+// Mirror of LOCAL_VOLUME_TIER_DEFAULTS in apps/api/src/config.ts. The tiers
+// config in the database carries no localVolume* fields until someone edits
+// one, so rendering `tier[field] ?? 0` showed every tier as fully disabled
+// while the backend was really applying these. Zero here has to mean "the
+// operator set zero", never "nobody has written this yet".
+const LOCAL_VOLUME_TIER_FALLBACK = {
+  free:       { localVolumeMaxCount: 0,  localVolumeMaxTotalGiB: 0,    localVolumeMaxSizeGiB: 0,   localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 0, localVolumeCreatePerMinute: 0, localVolumeCreatePerHour: 0,  localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,  localVolumeAllowCreate: false },
+  t1:         { localVolumeMaxCount: 1,  localVolumeMaxTotalGiB: 5,    localVolumeMaxSizeGiB: 5,   localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 1, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 3,  localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,  localVolumeAllowCreate: true },
+  t2:         { localVolumeMaxCount: 2,  localVolumeMaxTotalGiB: 20,   localVolumeMaxSizeGiB: 10,  localVolumeMaxSnapshotsPerVolume: 1, localVolumeMaxMountedPerSandbox: 2, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 5,  localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 2,  localVolumeAllowCreate: true },
+  pro:        { localVolumeMaxCount: 2,  localVolumeMaxTotalGiB: 20,   localVolumeMaxSizeGiB: 10,  localVolumeMaxSnapshotsPerVolume: 1, localVolumeMaxMountedPerSandbox: 2, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 5,  localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 2,  localVolumeAllowCreate: true },
+  t3:         { localVolumeMaxCount: 5,  localVolumeMaxTotalGiB: 100,  localVolumeMaxSizeGiB: 25,  localVolumeMaxSnapshotsPerVolume: 2, localVolumeMaxMountedPerSandbox: 4, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10, localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,  localVolumeAllowCreate: true },
+  t4:         { localVolumeMaxCount: 10, localVolumeMaxTotalGiB: 250,  localVolumeMaxSizeGiB: 50,  localVolumeMaxSnapshotsPerVolume: 3, localVolumeMaxMountedPerSandbox: 6, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10, localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,  localVolumeAllowCreate: true },
+  enterprise: { localVolumeMaxCount: 20, localVolumeMaxTotalGiB: 1000, localVolumeMaxSizeGiB: 100, localVolumeMaxSnapshotsPerVolume: 5, localVolumeMaxMountedPerSandbox: 8, localVolumeCreatePerMinute: 2, localVolumeCreatePerHour: 20, localVolumeSnapshotPerTenMinutes: 2, localVolumeSnapshotPerDay: 10, localVolumeAllowCreate: true },
+};
+// What the backend will apply for this tier+field right now, and whether that
+// value is configured or inherited — the table marks inherited values so an
+// operator can tell "explicitly 0" from "never set".
+const localTierValue = (name, tier, field) => {
+  const configured = tier?.[field];
+  if (typeof configured === 'number') return { value: configured, inherited: false };
+  const fb = LOCAL_VOLUME_TIER_FALLBACK[name] ?? LOCAL_VOLUME_TIER_FALLBACK.free;
+  return { value: Number(fb[field] ?? 0), inherited: true };
+};
+const localTierAllowsCreate = (name, tier) => {
+  if (typeof tier?.localVolumeAllowCreate === 'boolean') return tier.localVolumeAllowCreate;
+  return (LOCAL_VOLUME_TIER_FALLBACK[name] ?? LOCAL_VOLUME_TIER_FALLBACK.free).localVolumeAllowCreate;
+};
+
 const LOCAL_VOLUME_CLIENT_MAX = {
   localVolumeMaxCount: 100, localVolumeMaxTotalGiB: 1024, localVolumeMaxSizeGiB: 500,
   localVolumeMaxSnapshotsPerVolume: 20, localVolumeMaxMountedPerSandbox: 16,
@@ -3409,10 +3437,11 @@ const LocalVolumeLimitsView = ({ token }) => {
       <th>tier</th><th>creation</th>${LOCAL_VOLUME_LIMIT_FIELDS.map(([, label]) => html`<th key=${label}>${label}</th>`)}<th></th>
     </tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(tiers).map(([name, tier]) => html`<tr key=${name}>
       <td class="font-mono text-zinc-200">${name}</td>
-      <td><span class=${'badge ' + (tier.localVolumeAllowCreate === true && Number(tier.localVolumeMaxCount || 0) > 0 ? 'b-run' : 'b-mut')}>${tier.localVolumeAllowCreate === true && Number(tier.localVolumeMaxCount || 0) > 0 ? 'allowed' : 'disabled'}</span></td>
-      ${LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => html`<td key=${field} class="tabular-nums text-zinc-400">${tier[field] ?? 0}</td>`)}
-      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, Number(tier[field] ?? 0)])), localVolumeAllowCreate: tier.localVolumeAllowCreate === true }); }}>edit limits</button></td>
+      <td><span class=${'badge ' + (localTierAllowsCreate(name, tier) && localTierValue(name, tier, 'localVolumeMaxCount').value > 0 ? 'b-run' : 'b-mut')}>${localTierAllowsCreate(name, tier) && localTierValue(name, tier, 'localVolumeMaxCount').value > 0 ? 'allowed' : 'disabled'}</span></td>
+      ${LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => { const v = localTierValue(name, tier, field); return html`<td key=${field} class=${'tabular-nums ' + (v.inherited ? 'text-zinc-600' : 'text-zinc-300')} title=${v.inherited ? 'inherited from the built-in tier default' : 'set in limits.tiers'}>${v.value}${v.inherited ? '*' : ''}</td>`; })}
+      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, localTierValue(name, tier, field).value])), localVolumeAllowCreate: localTierAllowsCreate(name, tier) }); }}>edit limits</button></td>
     </tr>`)}</tbody></table></div>
+    <div class="text-[10px] text-zinc-600 px-1">* inherited from the built-in tier default — not yet written to <span class="font-mono">limits.tiers</span>. Editing a tier persists every field shown.</div>
 
     <div class="rounded border border-zinc-800 p-3 space-y-3">
       <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant &amp; override</div><div class="text-[10px] text-zinc-600">Local Volumes are opt-in per organization. Revoking a grant stops new creates and attachments; listing, detaching, snapshot restore and deletion stay available so no data is stranded.</div></div>

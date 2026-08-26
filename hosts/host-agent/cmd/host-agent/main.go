@@ -1482,6 +1482,14 @@ func heartbeatLoop(ctx context.Context) {
 			if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
 				body["dataDiskFreeGb"] = freeGiB
 				body["dataDiskTotalGb"] = totalGiB
+				// Bytes Local Volume files really occupy. Free space already
+				// reflects these, so the control plane reserves only the
+				// declared-but-unwritten remainder instead of charging the
+				// written part twice. Reported together with free/total: a
+				// partial answer would make that subtraction wrong.
+				if usedGiB, ok := localVolumeAllocatedGiB(); ok {
+					body["localVolumeAllocatedGb"] = usedGiB
+				}
 			}
 			// Stamp the snapshot-compatibility family on every heartbeat. The
 			// register-time field is the canonical source on bootstrap; this

@@ -154,7 +154,12 @@ export type HostCapacityCandidate = {
   hostId: string;
   freeGb: number;
   totalGb: number;
+  /** Declared GiB of every Local Volume, snapshot and reservation on this host. */
   committedGb: number;
+  /** Of that, the GiB the filesystem has already materialized. */
+  allocatedGb: number;
+  /** The unwritten remainder — the only part still to be reserved. */
+  unbackedGb: number;
   headroomGb: number;
 };
 
@@ -163,16 +168,21 @@ export type HostCapacityCandidate = {
  *
  * The formula, all in GiB:
  *
- *   projectedFree = observedFree - unbackedCommitments - requested
+ *   unbacked      = max(0, declaredOnHost - alreadyAllocatedOnHost)
+ *   projectedFree = observedFree - unbacked - requested
  *   required      = max(minFreeGiB, totalGb * minFreePct / 100)
  *   admitted      ⟺ projectedFree >= required
  *
- * `observedFree` is what the agent's last heartbeat measured. `unbacked`
- * commitments are declared bytes the filesystem has NOT yet materialized:
- * pending create reservations, and volumes/snapshots whose sparse files are
- * allocated but mostly unwritten. Subtracting both is deliberately
- * pessimistic — sparse files are exactly the case where "free space today"
- * overstates "free space once these are written".
+ * `observedFree` is what the agent's last heartbeat measured, and it ALREADY
+ * reflects every byte a sparse volume has actually written. So subtracting the
+ * full declared size on top of it would charge the written part twice, and a
+ * host whose volumes filled up would keep shrinking its own usable capacity
+ * until it refused everything. Only the declared-but-unwritten remainder is a
+ * real future claim, so only that is reserved.
+ *
+ * `alreadyAllocatedOnHost` is st_blocks over the backing files, reported by the
+ * agent. When a host is too old to report it we treat it as zero, which falls
+ * back to the fully-pessimistic behaviour rather than over-admitting.
  *
  * Shared Volumes are intentionally NOT counted: their bytes live in the object
  * store, and their bounded per-attachment cache is a separate, capped budget.
@@ -184,7 +194,7 @@ export async function assertHostCapacityInTransaction(
   await lockHost(tx, input.hostId);
   const rows = await tx.execute(sql`
     SELECT id, state,
-           data_disk_free_gb, data_disk_total_gb,
+           data_disk_free_gb, data_disk_total_gb, local_volume_allocated_gb,
            EXTRACT(EPOCH FROM (NOW() - data_disk_reported_at))::int AS telemetry_age_s,
            EXTRACT(EPOCH FROM (NOW() - last_heartbeat))::int AS heartbeat_age_s
       FROM ${hosts}
@@ -193,6 +203,7 @@ export async function assertHostCapacityInTransaction(
   `) as Array<{
     id: string; state: string;
     data_disk_free_gb: number | null; data_disk_total_gb: number | null;
+    local_volume_allocated_gb: number | null;
     telemetry_age_s: number | null; heartbeat_age_s: number | null;
   }>;
   const host = rows[0];
@@ -230,12 +241,17 @@ export async function assertHostCapacityInTransaction(
 
   const totalGb = Number(host.data_disk_total_gb);
   const freeGb = Number(host.data_disk_free_gb);
+  // Written bytes are already missing from freeGb; reserve only what has been
+  // promised and not yet written. Clamped at zero so an over-reporting agent
+  // can never manufacture capacity.
+  const allocatedGb = Math.max(0, Number(host.local_volume_allocated_gb ?? 0));
+  const unbackedGb = Math.max(0, committedGb - allocatedGb);
   const headroomGb = Math.max(input.limits.hostMinFreeGiB, Math.ceil(totalGb * input.limits.hostMinFreePct / 100));
-  const projectedFree = freeGb - committedGb - input.requestedGb;
+  const projectedFree = freeGb - unbackedGb - input.requestedGb;
   if (projectedFree < headroomGb) {
     throw new LocalVolumeLimitError('local_volume_host_capacity', 'no eligible host has capacity for this Local Volume', 503);
   }
-  return { hostId: input.hostId, freeGb, totalGb, committedGb, headroomGb };
+  return { hostId: input.hostId, freeGb, totalGb, committedGb, allocatedGb, unbackedGb, headroomGb };
 }
 
 /**

@@ -39,6 +39,11 @@ secrets/
 
 # Dependencies
 node_modules/
+# …and as a plain entry too. The trailing slash above matches a DIRECTORY only,
+# so a `node_modules` SYMLINK (the usual "borrow deps from another checkout"
+# trick) sailed past it and got committed, breaking every CI job that runs
+# `bun install` with ENOENT.
+node_modules
 .bun/
 target/        # Rust
 dist/

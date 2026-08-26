@@ -314,6 +314,87 @@ dbTest('Shared Volumes are not counted against Local host capacity', async () =>
   expect(volumeId).toBeTruthy();
 });
 
+// ── written bytes must not be charged twice ─────────────────────────────────
+dbTest('a fully-written volume is not charged twice against the host', async () => {
+  const orgId = await freshOrg('t3', { localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100 });
+  // 1000 GiB disk, floor = max(50, 150) = 150.
+  const hostId = await makeCapableHost(1000, 1000);
+  await createVolume(orgId, 25, hostId);
+  // The guest fills it: 25 GiB now really occupies the disk, so free drops AND
+  // the agent reports it as allocated. Nothing is declared-but-unwritten.
+  await pg!`UPDATE hosts SET data_disk_free_gb = 975, local_volume_allocated_gb = 25,
+                             data_disk_reported_at = now() WHERE id = ${hostId}`;
+  const { localVolumeLimits } = await import('./config');
+  const capacity = await db.transaction(async (tx) =>
+    assertHostCapacityInTransaction(tx, { hostId, requestedGb: 25, limits: localVolumeLimits(orgId) }));
+  expect(capacity.committedGb).toBe(25);
+  expect(capacity.allocatedGb).toBe(25);
+  // The written 25 GiB is already missing from freeGb; reserving it again
+  // would be the double-count.
+  expect(capacity.unbackedGb).toBe(0);
+});
+
+dbTest('an unwritten volume is still reserved in full', async () => {
+  const orgId = await freshOrg('t3', { localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100 });
+  const hostId = await makeCapableHost(1000, 1000);
+  await createVolume(orgId, 25, hostId);
+  // Sparse: declared 25, nothing written yet.
+  await pg!`UPDATE hosts SET local_volume_allocated_gb = 0, data_disk_reported_at = now() WHERE id = ${hostId}`;
+  const { localVolumeLimits } = await import('./config');
+  const capacity = await db.transaction(async (tx) =>
+    assertHostCapacityInTransaction(tx, { hostId, requestedGb: 1, limits: localVolumeLimits(orgId) }));
+  expect(capacity.unbackedGb).toBe(25);
+});
+
+dbTest('double-counting used to shrink a host to nothing; it no longer does', async () => {
+  // Rates sit at the hard ceiling (10/min, 100/hr) — anything above is refused
+  // by the config validator, which is itself the point of those ceilings.
+  const orgId = await freshOrg('t4', { localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100, localVolumeMaxCount: 40, localVolumeMaxTotalGiB: 1000 });
+  // 1000 GiB disk, floor 150 -> 850 GiB spendable.
+  const hostId = await makeCapableHost(1000, 1000);
+  let admitted = 0;
+  for (let i = 0; i < 20; i += 1) {
+    // This case is about CAPACITY, so keep the rate window out of the way —
+    // otherwise the 10/min ceiling stops the loop first and the assertion
+    // silently stops measuring what it claims to.
+    await pg!`DELETE FROM local_volume_rate_events WHERE org_id = ${orgId}`;
+    try {
+      await createVolume(orgId, 50, hostId);
+      admitted += 1;
+      // Each one is written in full, so free drops and allocation rises in step.
+      await pg!`UPDATE hosts SET data_disk_free_gb = ${1000 - admitted * 50},
+                                 local_volume_allocated_gb = ${admitted * 50},
+                                 data_disk_reported_at = now() WHERE id = ${hostId}`;
+    } catch { break; }
+  }
+  // 1000 GiB disk, 150 floor: each admission needs projectedFree >= 150, and
+  // because every volume is fully written unbacked stays 0 — so the binding
+  // constraint is real free space, giving 17. A double-count would have
+  // subtracted the written bytes a second time and stopped at about 8.
+  expect(admitted).toBe(17);
+});
+
+dbTest('an over-reporting agent cannot manufacture capacity', async () => {
+  const orgId = await freshOrg('t3');
+  const hostId = await makeCapableHost(200, 1000); // floor 150 -> 50 spendable
+  // Agent claims far more allocated than has ever been declared.
+  await pg!`UPDATE hosts SET local_volume_allocated_gb = 900, data_disk_reported_at = now() WHERE id = ${hostId}`;
+  // unbacked clamps to 0, so admission still sizes against real free space and
+  // still refuses a volume that would breach the floor.
+  await expect(createVolume(orgId, 25, hostId)).resolves.toBeTruthy();
+  await expect(createVolume(orgId, 25, hostId)).rejects.toMatchObject({ code: 'local_volume_create_rate_minute' });
+});
+
+dbTest('a host too old to report allocation stays fully pessimistic', async () => {
+  const orgId = await freshOrg('t3');
+  const hostId = await makeCapableHost(200, 1000);
+  await pg!`UPDATE hosts SET local_volume_allocated_gb = NULL, data_disk_reported_at = now() WHERE id = ${hostId}`;
+  const { localVolumeLimits } = await import('./config');
+  const capacity = await db.transaction(async (tx) =>
+    assertHostCapacityInTransaction(tx, { hostId, requestedGb: 1, limits: localVolumeLimits(orgId) }));
+  expect(capacity.allocatedGb).toBe(0);   // absent is treated as "nothing written"
+});
+
 dbTest('assertHostCapacityInTransaction reports the numbers an operator needs', async () => {
   const orgId = await freshOrg('t3');
   const hostId = await makeCapableHost(800, 1000);

@@ -195,6 +195,9 @@ export const hosts = pgTable('hosts', {
   dataDiskFreeGb: integer('data_disk_free_gb'),
   dataDiskTotalGb: integer('data_disk_total_gb'),
   dataDiskReportedAt: timestamp('data_disk_reported_at', { withTimezone: true }),
+  // What Local Volume files really occupy, so admission can reserve the
+  // unwritten remainder instead of double-counting written bytes.
+  localVolumeAllocatedGb: integer('local_volume_allocated_gb'),
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
   metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number }>().default({}),

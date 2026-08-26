@@ -246,6 +246,7 @@ const HeartbeatBody = z.object({
   // closed for this host rather than assuming space it cannot see.
   dataDiskFreeGb: z.number().int().min(0).max(4_000_000).optional(),
   dataDiskTotalGb: z.number().int().min(0).max(4_000_000).optional(),
+  localVolumeAllocatedGb: z.number().int().min(0).max(4_000_000).optional(),
   // Steal slice of cpu_used_pct, reported separately so the dashboard can
   // show "99% on this host, BUT 93 of those points are hypervisor steal
   // (noisy neighbour)" rather than letting an operator misread it as
@@ -1248,6 +1249,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.dataDiskFreeGb !== undefined && body.dataDiskTotalGb !== undefined) {
       upd.dataDiskFreeGb = body.dataDiskFreeGb;
       upd.dataDiskTotalGb = body.dataDiskTotalGb;
+      upd.localVolumeAllocatedGb = body.localVolumeAllocatedGb ?? null;
       upd.dataDiskReportedAt = new Date();
     }
 
