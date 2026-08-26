@@ -28,6 +28,21 @@ test('Settings sub-tabs are registered in NAV so the hash deep-links them', () =
   }
 });
 
+test('runtime config is the first tab, and the default matches it', () => {
+  // Fixed window forward from the declaration: `const current =` also appears
+  // earlier in the file, so an indexOf-to-indexOf slice runs backwards and
+  // silently matches nothing.
+  const start = source.indexOf('const SETTINGS_SUBS');
+  const subs = source.slice(start, start + 420);
+  const order = [...subs.matchAll(/id: '([a-z-]+)'/g)].map((m) => m[1]);
+  assert.deepEqual(order, ['runtime', 'shared-volumes', 'local-volumes']);
+  // Landing on #settings must open the tab the strip marks active.
+  assert.match(source, /\?\? SETTINGS_SUBS\[0\]\.id/);
+  const nav = source.slice(source.indexOf("id: 'settings'"), source.indexOf("id: 'settings'") + 400);
+  const navOrder = [...nav.matchAll(/id: '([a-z-]+)'/g)].map((m) => m[1]).filter((id) => id !== 'settings');
+  assert.equal(navOrder[0], 'runtime', 'NAV must agree with the strip on which tab is first');
+});
+
 test('the tab strip navigates rather than holding private state', () => {
   // navigate() is what keeps the sidebar, the mobile strip and the URL hash in
   // agreement. A local useState here would silently desync all three.

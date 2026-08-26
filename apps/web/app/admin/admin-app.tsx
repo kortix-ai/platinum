@@ -5997,9 +5997,9 @@ const NAV = [
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
+    { id: 'runtime',        label: 'runtime config' },
     { id: 'shared-volumes', label: 'shared volumes' },
     { id: 'local-volumes',  label: 'local volumes' },
-    { id: 'runtime',        label: 'runtime config' },
   ] },
 ];
 
@@ -6141,11 +6141,13 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         // what makes them reachable on desktop without hunting the rail, and it
         // shares the same navigate() so the hash stays deep-linkable.
         const SETTINGS_SUBS = [
+          { id: 'runtime',        label: 'runtime config', hint: 'flags · limits · pricing' },
           { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
           { id: 'local-volumes',  label: 'local volumes',  hint: 'host disk · hard limits' },
-          { id: 'runtime',        label: 'runtime config', hint: 'flags · limits · pricing' },
         ];
-        const current = SETTINGS_SUBS.find((s) => s.id === activeSub)?.id ?? 'shared-volumes';
+        // Keep this fallback aligned with SETTINGS_SUBS[0] and NAV.settings.subs[0],
+        // or landing on #settings shows one tab while another reads as active.
+        const current = SETTINGS_SUBS.find((s) => s.id === activeSub)?.id ?? SETTINGS_SUBS[0].id;
         return html`<div class="space-y-4">
           <div class="hidden md:flex tabs-scroll items-stretch gap-1 border-b border-zinc-800 pb-px">
             ${SETTINGS_SUBS.map((s) => html`
