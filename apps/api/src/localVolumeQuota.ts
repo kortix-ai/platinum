@@ -156,8 +156,10 @@ export type HostCapacityCandidate = {
   totalGb: number;
   /** Declared GiB of every Local Volume, snapshot and reservation on this host. */
   committedGb: number;
-  /** Of that, the GiB the filesystem has already materialized. */
+  /** Of that, the GiB the filesystem has materialized, clamped to committedGb. */
   allocatedGb: number;
+  /** What the agent reported before clamping — orphan debris shows up as the gap. */
+  reportedAllocatedGb: number;
   /** The unwritten remainder — the only part still to be reserved. */
   unbackedGb: number;
   headroomGb: number;
@@ -244,14 +246,22 @@ export async function assertHostCapacityInTransaction(
   // Written bytes are already missing from freeGb; reserve only what has been
   // promised and not yet written. Clamped at zero so an over-reporting agent
   // can never manufacture capacity.
-  const allocatedGb = Math.max(0, Number(host.local_volume_allocated_gb ?? 0));
+  // Clamp to what this host has actually been PROMISED. The agent reports the
+  // whole volumes directory, which also contains orphans — a backing file whose
+  // row was hard-deleted, or debris from a failed create. Left unclamped, that
+  // debris inflates `allocated`, drives `unbacked` to zero, and cancels the
+  // reservation for volumes that genuinely have not been written yet — exactly
+  // the over-admission that ends in host ENOSPC. Orphans are the disk reaper's
+  // job; they must never buy admission here.
+  const reportedAllocatedGb = Math.max(0, Number(host.local_volume_allocated_gb ?? 0));
+  const allocatedGb = Math.min(reportedAllocatedGb, committedGb);
   const unbackedGb = Math.max(0, committedGb - allocatedGb);
   const headroomGb = Math.max(input.limits.hostMinFreeGiB, Math.ceil(totalGb * input.limits.hostMinFreePct / 100));
   const projectedFree = freeGb - unbackedGb - input.requestedGb;
   if (projectedFree < headroomGb) {
     throw new LocalVolumeLimitError('local_volume_host_capacity', 'no eligible host has capacity for this Local Volume', 503);
   }
-  return { hostId: input.hostId, freeGb, totalGb, committedGb, allocatedGb, unbackedGb, headroomGb };
+  return { hostId: input.hostId, freeGb, totalGb, committedGb, allocatedGb, reportedAllocatedGb, unbackedGb, headroomGb };
 }
 
 /**
@@ -380,6 +390,14 @@ export async function assertLocalSnapshotAdmissionInTransaction(
 ): Promise<LocalVolumeLimits> {
   await lockOrg(tx, input.orgId);
   await cleanExpired(tx, input.orgId);
+  // The grant, not just the tier. allowSnapshots only reflects the global
+  // switch and the tier; without this an organization whose Local Volume grant
+  // was revoked could still allocate a second full-size copy on the host.
+  // Snapshot RESTORE and DELETE deliberately stay open — revoking access must
+  // never trap an organization's existing data.
+  if (!localVolumesEnabled(input.orgId, false)) {
+    throw new LocalVolumeLimitError('local_volume_creation_disabled', 'Local Volumes are not enabled for this organization', 403);
+  }
   const limits = localVolumeLimits(input.orgId);
   if (!limits.allowSnapshots || limits.localVolumeMaxSnapshotsPerVolume <= 0) {
     throw new LocalVolumeLimitError('local_volume_snapshots_disabled', 'Local Volume snapshots are disabled for this organization', 403);

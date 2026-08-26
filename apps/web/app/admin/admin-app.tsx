@@ -3543,7 +3543,12 @@ const SharedVolumeLimitsView = ({ token }) => {
     const previous = tiers[editing] || {};
     const increased = SHARED_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > Number(previous[field] || 0)) || (draft.sharedVolumeAllowRwMount && !previous.sharedVolumeAllowRwMount);
     if (increased && !(await uiConfirm({ title: 'Increase Shared Volume limits?', subtitle: editing, body: 'This increases storage or write authority for every organization on this tier. The backend applies it immediately.', confirmLabel: 'Increase limits', tone: 'warn' }))) return;
-    const next = { ...tiers, [editing]: draft };
+    // MERGE, never replace. `draft` holds only the Shared fields, so assigning
+    // it wholesale deleted every localVolume* key in the same tier bundle —
+    // and a deleted key silently falls back to the built-in default, which can
+    // be LARGER than the cap the operator had set. Editing one product's
+    // limits must never move the other's.
+    const next = { ...tiers, [editing]: { ...previous, ...draft } };
     if (await putKey('limits.tiers', next, `${editing} Shared Volume limits`)) { setTiers(next); setEditing(null); await reloadEffective(); }
   };
   const saveOverride = async () => {
@@ -3553,8 +3558,14 @@ const SharedVolumeLimitsView = ({ token }) => {
     if (await putKey('limits.org_overrides', next, 'organization override')) { setOverrides(next); setEditing(null); await reloadEffective(); }
   };
   const resetOverride = async () => {
-    const next = { ...overrides }; delete next[selectedOrg];
-    if (await putKey('limits.org_overrides', next, 'organization override reset')) { setOverrides(next); await reloadEffective(); }
+    // Drop only the SHARED keys. Deleting the whole entry also discarded this
+    // organization's tier pin, its Local Volume grant and its Local caps.
+    const current = { ...(overrides[selectedOrg] || {}) };
+    for (const [field] of SHARED_VOLUME_LIMIT_FIELDS) delete current[field];
+    delete current.sharedVolumeAllowRwMount;
+    const next = { ...overrides };
+    if (Object.keys(current).length) next[selectedOrg] = current; else delete next[selectedOrg];
+    if (await putKey('limits.org_overrides', next, 'Shared Volume override reset')) { setOverrides(next); await reloadEffective(); }
   };
 
   if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null) return html`<div class="p-4"><${Spinner} /></div>`;

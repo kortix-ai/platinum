@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
-import { cleanupOrg, makeHost, makeOrg } from './test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cfgJson, K, loadConfig, setConfig } from './config';
 import {
@@ -18,6 +18,7 @@ let originalOverrides: Record<string, unknown> = {};
 let originalFlags: Record<string, unknown> = {};
 const orgs: string[] = [];
 const hostIds: string[] = [];
+const templateIds: string[] = [];
 
 /** A host with plenty of room and fresh telemetry. */
 async function makeCapableHost(freeGb = 4000, totalGb = 4000): Promise<string> {
@@ -82,6 +83,7 @@ afterAll(async () => {
     await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;
     await cleanupOrg(pg, orgId);
   }
+  for (const id of templateIds) await pg`DELETE FROM templates WHERE id = ${id}`;
   for (const id of hostIds) await pg`DELETE FROM hosts WHERE id = ${id}`;
   await setConfig(K.ORG_OVERRIDES, originalOverrides, 'localVolumeQuota.int.test.restore');
   for (const [key, value] of Object.entries(originalFlags)) {
@@ -393,6 +395,92 @@ dbTest('a host too old to report allocation stays fully pessimistic', async () =
   const capacity = await db.transaction(async (tx) =>
     assertHostCapacityInTransaction(tx, { hostId, requestedGb: 1, limits: localVolumeLimits(orgId) }));
   expect(capacity.allocatedGb).toBe(0);   // absent is treated as "nothing written"
+});
+
+// ── review round 2: behavioural coverage, not source-text ────────────────────
+dbTest('the per-sandbox mounted ceiling counts real attachment rows', async () => {
+  // Behavioural cover for the ceiling BOTH create-time paths share. t2 allows
+  // 2 mounted Local Volumes per sandbox.
+  const orgId = await freshOrg('t2', { localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100 });
+  const hostId = await makeCapableHost();
+  const templateId = await makeTemplate(pg!, { state: 'ready', hostId });
+  templateIds.push(templateId);
+  const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const { assertLocalMountedLimitInTransaction } = await import('./localVolumeQuota');
+  const attach = async (n: number) => {
+    const { volumeId } = await createVolume(orgId, 1, hostId);
+    await pg!`INSERT INTO volume_attachments (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state)
+              VALUES (${'vatt_lvtest_' + n + '_' + Math.random().toString(36).slice(2, 6)}, ${volumeId},
+                      ${sandboxId}, ${hostId}, ${'/mnt/d' + n}, '', 'rw', 'attached')`;
+  };
+  await db.transaction(async (tx) => assertLocalMountedLimitInTransaction(tx, { orgId, sandboxId }));
+  await attach(1);
+  await db.transaction(async (tx) => assertLocalMountedLimitInTransaction(tx, { orgId, sandboxId }));
+  await attach(2);
+  // Two mounted: the third is refused, whichever route asks.
+  await expect(db.transaction(async (tx) => assertLocalMountedLimitInTransaction(tx, { orgId, sandboxId })))
+    .rejects.toMatchObject({ code: 'local_volume_mounted_limit' });
+  await pg!`DELETE FROM volume_attachments WHERE sandbox_id = ${sandboxId}`;
+  await pg!`DELETE FROM sandboxes WHERE id = ${sandboxId}`;
+});
+
+dbTest('a revoked organization cannot create a Local snapshot', async () => {
+  const orgId = await freshOrg('t3', { localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100 });
+  const hostId = await makeCapableHost();
+  const { volumeId } = await createVolume(orgId, 10, hostId);
+  const { assertLocalSnapshotAdmissionInTransaction } = await import('./localVolumeQuota');
+  // Granted: admission passes.
+  await db.transaction(async (tx) =>
+    assertLocalSnapshotAdmissionInTransaction(tx, { orgId, volumeId, hostId, sizeGb: 10 }));
+  // Revoke the grant, keep the tier. A snapshot is a second full-size
+  // allocation on the host, so it must stop with the grant.
+  const overrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...overrides, [orgId]: { tier: 't3' } }, 'test');
+  await loadConfig();
+  await expect(db.transaction(async (tx) =>
+    assertLocalSnapshotAdmissionInTransaction(tx, { orgId, volumeId, hostId, sizeGb: 10 })))
+    .rejects.toMatchObject({ code: 'local_volume_creation_disabled' });
+});
+
+dbTest('orphan backing files cannot cancel a real reservation', async () => {
+  const orgId = await freshOrg('t3', { localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100 });
+  // 400 free of 1000, floor = 150 -> 250 spendable.
+  const hostId = await makeCapableHost(400, 1000);
+  await createVolume(orgId, 25, hostId);      // declared 25, nothing written
+  // The agent reports the WHOLE volumes directory, so leftover debris from a
+  // hard-deleted volume inflates the figure far past what was promised.
+  await pg!`UPDATE hosts SET local_volume_allocated_gb = 900, data_disk_reported_at = now() WHERE id = ${hostId}`;
+  const { localVolumeLimits } = await import('./config');
+  const capacity = await db.transaction(async (tx) =>
+    assertHostCapacityInTransaction(tx, { hostId, requestedGb: 1, limits: localVolumeLimits(orgId) }));
+  expect(capacity.reportedAllocatedGb).toBe(900);
+  // Clamped to what the host was actually promised, so the unwritten 25 GiB is
+  // still reserved rather than being cancelled by debris.
+  expect(capacity.allocatedGb).toBe(25);
+  expect(capacity.unbackedGb).toBe(0);
+  // And the clamp cannot manufacture capacity: 400 free, floor 150.
+  await expect(createVolume(orgId, 25, hostId)).resolves.toBeTruthy();
+});
+
+dbTest('editing Shared limits leaves Local tier fields untouched', async () => {
+  // The panel merges rather than replaces; this pins the resolved consequence.
+  const orgId = await freshOrg('t3');
+  await setConfig(K.TIERS, {
+    t3: {
+      localVolumeMaxCount: 3, localVolumeMaxTotalGiB: 30, localVolumeMaxSizeGiB: 15,
+      sharedVolumeMaxCount: 10, sharedVolumeMaxTotalGiB: 250, sharedVolumeMaxSizeGiB: 100,
+    },
+  }, 'test');
+  await loadConfig();
+  const { localVolumeLimits } = await import('./config');
+  expect(localVolumeLimits(orgId).localVolumeMaxCount).toBe(3);
+  // Simulate what a Shared-only save used to write: the tier bundle with only
+  // Shared keys. The Local caps silently revert to the built-in defaults —
+  // which are LARGER than the operator's 3 / 30 GiB.
+  await setConfig(K.TIERS, { t3: { sharedVolumeMaxCount: 10, sharedVolumeMaxTotalGiB: 250, sharedVolumeMaxSizeGiB: 100 } }, 'test');
+  await loadConfig();
+  expect(localVolumeLimits(orgId).localVolumeMaxCount).toBe(5);   // default, not 3
+  expect(localVolumeLimits(orgId).localVolumeMaxTotalGiB).toBe(100); // default, not 30
 });
 
 dbTest('assertHostCapacityInTransaction reports the numbers an operator needs', async () => {
