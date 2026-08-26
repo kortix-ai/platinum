@@ -80,6 +80,10 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       volumeNameNotNull: boolean;
       snapshotRunFencing: boolean;
       attachmentCommandFencing: boolean;
+      localVolumeQuotaTables: number;
+      localVolumeHostTelemetry: number;
+      localSnapshotHostBinding: boolean;
+      localVolumeReservationUnique: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -123,7 +127,25 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'snapshot_operation_run_id') as "snapshotRunFencing",
         exists(select 1 from information_schema.columns
                 where table_schema = 'public' and table_name = 'volume_attachments'
-                  and column_name = 'operation_command_id') as "attachmentCommandFencing"`;
+                  and column_name = 'operation_command_id') as "attachmentCommandFencing",
+        -- 0063 (Local Volume abuse limits): the admission tables, the host
+        -- data-disk telemetry admission sizes against, and the snapshot host
+        -- binding that lets a Local snapshot be counted and released.
+        (select count(*)::int from pg_class
+          where relname in ('local_volume_quota_reservations', 'local_volume_rate_events')
+            and relkind = 'r') as "localVolumeQuotaTables",
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public' and table_name = 'hosts'
+            and column_name in ('data_disk_free_gb', 'data_disk_total_gb',
+                                'data_disk_reported_at', 'local_volume_allocated_gb')) as "localVolumeHostTelemetry",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'volume_snapshots'
+                  and column_name = 'host_id') as "localSnapshotHostBinding",
+        -- One live reservation per volume, or a retry stacks a second claim on
+        -- the same host capacity.
+        exists(select 1 from pg_indexes
+                where schemaname = 'public'
+                  and indexname = 'local_volume_quota_reservations_volume_uq') as "localVolumeReservationUnique"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -138,6 +160,10 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       volumeNameHasDefault: false,
       volumeNameNotNull: true,
       snapshotRunFencing: true,
+      localVolumeQuotaTables: 2,
+      localVolumeHostTelemetry: 4,
+      localSnapshotHostBinding: true,
+      localVolumeReservationUnique: true,
       attachmentCommandFencing: true,
     });
 
@@ -169,7 +195,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787648800000);
+  expect(finalMigration.folderMillis).toBe(1787650800000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
