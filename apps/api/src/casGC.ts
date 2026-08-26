@@ -987,10 +987,14 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   let leaseGuard: SweepLeaseGuard | undefined;
   if (!opts.dryRun) {
     const initialLeaseRequestStartedAt = performance.now();
-    if (!(await claimSweepLease(holder))) {
+    const initialLease = await sweepLeaseRequest(holder);
+    if (initialLease !== 'held') {
       return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
         skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
-        reason: 'another cas sweep is already running', ms: Date.now() - t0 };
+        reason: initialLease === 'lost'
+          ? 'another cas sweep is already running'
+          : 'sweep lease could not be confirmed (database request failed)',
+        ms: Date.now() - t0 };
     }
     // The sweep is O(objects in the bucket) and a quarantine is four requests
     // where a delete was one, so its runtime has no useful upper bound to pick a
@@ -999,12 +1003,12 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     // and the next run takes over one TTL later, while a slow-but-healthy sweep
     // is never stolen from. unref'd so it cannot hold the process open.
     leaseGuard = newSweepLeaseGuard(
-      () => claimSweepLease(holder), () => performance.now(), SWEEP_LEASE_MS,
+      () => sweepLeaseRequest(holder), () => performance.now(), SWEEP_LEASE_MS,
       initialLeaseRequestStartedAt,
     );
-    // The interval is supplemental. Phase 4 renews again before every batch
-    // and every source DELETE checks the guard, covering timer/event-loop/S3
-    // stalls without adding a database round-trip per object.
+    // Keep the existing timer cadence. The guard coalesces a slow query with the
+    // next tick, tolerates a transient unknown result while the previous local
+    // proof remains valid, and every source DELETE checks that proof.
     renew = setInterval(() => { void leaseGuard?.renew(); }, SWEEP_LEASE_RENEW_MS);
     renew.unref?.();
   }
@@ -1032,6 +1036,7 @@ export const SWEEP_LEASE_SCOPE = 'cas-sweep';
 const SWEEP_LEASE_MS = 10 * 60 * 1000;
 const SWEEP_LEASE_RENEW_MS = 2 * 60 * 1000; // 5× headroom against the TTL
 export const SWEEP_LEASE_ABORT = 'sweep lease no longer held';
+export type SweepLeaseStatus = 'held' | 'lost' | 'unknown';
 
 export type SweepLeaseGuard = {
   renew(): Promise<boolean>;
@@ -1042,12 +1047,12 @@ export type SweepLeaseGuard = {
  * Local proof that this run still owns the database lease.
  *
  * A timer alone is not proof: an event-loop stall can postpone it past the TTL,
- * and a failed renewal previously vanished into `void`. Once ownership cannot
- * be confirmed, the run is permanently fenced; it must not resume moving
- * objects merely because a later query happens to succeed.
+ * and a failed renewal previously vanished into `void`. A confirmed competing
+ * holder, local proof expiry, or clock regression permanently fences the run.
+ * An unknown DB result gets retries only inside the already-proven TTL.
  */
 export function newSweepLeaseGuard(
-  renewLease: () => Promise<boolean>, now: () => number = () => performance.now(),
+  renewLease: () => Promise<SweepLeaseStatus>, now: () => number = () => performance.now(),
   leaseMs: number = SWEEP_LEASE_MS, initialRequestStartedAt: number = now(),
 ): SweepLeaseGuard {
   // DB expiry is assigned while handling the request, never before its local
@@ -1056,6 +1061,7 @@ export function newSweepLeaseGuard(
   let validUntil = initialRequestStartedAt + leaseMs;
   let lastObservedAt = initialRequestStartedAt;
   let lost: string | undefined;
+  let inFlight: Promise<boolean> | undefined;
   const sampleNow = () => {
     const current = now();
     // Production uses performance.now(), but keep the proof fail-closed even if
@@ -1074,23 +1080,36 @@ export function newSweepLeaseGuard(
     }
     return lost;
   };
+  const runRenewal = async () => {
+    if (stopReason()) return false;
+    const requestStartedAt = sampleNow();
+    if (lost) return false;
+    const status = await renewLease();
+    // The query itself can stall past the locally proven TTL. Do not let a
+    // late successful response resurrect a run that another CP was entitled
+    // to take over while we were waiting.
+    if (stopReason()) return false;
+    if (status === 'lost') {
+      lost = `${SWEEP_LEASE_ABORT}: database confirmed another holder`;
+      return false;
+    }
+    // A failed request proves neither loss nor renewal. Keep using the prior
+    // lower bound and let the 2m timer retry; final deletes stop at its 10m
+    // expiry if the database stays unavailable.
+    if (status === 'unknown') return true;
+    // Defensive even though renewals are coalesced: completion order can never
+    // move the locally proven expiry backwards.
+    validUntil = Math.max(validUntil, requestStartedAt + leaseMs);
+    return true;
+  };
   return {
     stopReason,
-    async renew() {
-      if (stopReason()) return false;
-      const requestStartedAt = sampleNow();
-      if (lost) return false;
-      const held = await renewLease();
-      // The query itself can stall past the locally proven TTL. Do not let a
-      // late successful response resurrect a run that another CP was entitled
-      // to take over while we were waiting.
-      if (stopReason()) return false;
-      if (!held) {
-        lost = `${SWEEP_LEASE_ABORT}: renewal did not confirm ownership`;
-        return false;
+    renew() {
+      if (stopReason()) return Promise.resolve(false);
+      if (!inFlight) {
+        inFlight = runRenewal().finally(() => { inFlight = undefined; });
       }
-      validUntil = requestStartedAt + leaseMs;
-      return true;
+      return inFlight;
     },
   };
 }
@@ -1103,7 +1122,7 @@ export function newSweepLeaseGuard(
  * `holder` is minted per RUN rather than per process, so two sweeps started in
  * one CP contend with each other exactly as two CPs would.
  */
-export async function claimSweepLease(holder: string): Promise<boolean> {
+export async function sweepLeaseRequest(holder: string): Promise<SweepLeaseStatus> {
   const ttl = `${Math.round(SWEEP_LEASE_MS / 1000)} seconds`;
   try {
     const rows = await sql<{ holder: string }[]>`
@@ -1119,13 +1138,16 @@ export async function claimSweepLease(holder: string): Promise<boolean> {
            OR leader_lease.expires_at < now()
       RETURNING holder
     `;
-    return rows.length > 0 && rows[0]!.holder === holder;
+    return rows.length > 0 && rows[0]!.holder === holder ? 'held' : 'lost';
   } catch (e: any) {
-    // Fail CLOSED. Not knowing whether anyone else is sweeping is not a licence
-    // to sweep: the sweep moves objects, and it runs again tomorrow anyway.
-    console.warn(`[cas-gc-s3] lease claim failed (not sweeping this run): ${e?.message ?? e}`);
-    return false;
+    console.warn(`[cas-gc-s3] lease request failed (ownership unknown): ${e?.message ?? e}`);
+    return 'unknown';
   }
+}
+
+/** Compatibility/test helper: true only when the database positively confirms ownership. */
+export async function claimSweepLease(holder: string): Promise<boolean> {
+  return (await sweepLeaseRequest(holder)) === 'held';
 }
 
 /**
@@ -1464,11 +1486,11 @@ async function runCasChunkGcInner(
       gate: async () => {
         const durationStop = sweepDurationAbort(t0);
         if (durationStop) return { ok: false, reason: durationStop };
-        // A lease loss is distinct from a host that cannot read quarantine: the
-        // former fences THIS run; the latter waits for a fleet rollout.
-        if (leaseGuard && !(await leaseGuard.renew())) {
-          return { ok: false, reason: leaseGuard.stopReason() ?? SWEEP_LEASE_ABORT };
-        }
+        // Timer renewals own database traffic; batches only consult the local
+        // lower-bound proof. The final per-object fence repeats this check after
+        // every awaited copy/stat and immediately before the source DELETE.
+        const leaseStop = leaseGuard?.stopReason();
+        if (leaseStop) return { ok: false, reason: leaseStop };
         return fleetCanReadQuarantine();
       },
       revalidate,

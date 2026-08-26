@@ -246,9 +246,9 @@ test('the maximum sweep duration is an enforced fail-closed deadline', async () 
 });
 
 describe('sweep lease fencing', () => {
-  test('a renewal that cannot prove ownership permanently fences the run', async () => {
+  test('a renewal that confirms another holder permanently fences the run', async () => {
     let attempts = 0;
-    const guard = newSweepLeaseGuard(async () => { attempts++; return false; });
+    const guard = newSweepLeaseGuard(async () => { attempts++; return 'lost'; });
     expect(await guard.renew()).toBe(false);
     expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
     expect(await guard.renew()).toBe(false);
@@ -257,7 +257,7 @@ describe('sweep lease fencing', () => {
 
   test('local lease expiry refuses a post-stall mutation without another DB query', async () => {
     let now = 0, calls = 0;
-    const guard = newSweepLeaseGuard(async () => { calls++; return true; }, () => now, 100);
+    const guard = newSweepLeaseGuard(async () => { calls++; return 'held'; }, () => now, 100);
     now = 100;
     expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
     expect(await guard.renew()).toBe(false);
@@ -266,7 +266,7 @@ describe('sweep lease fencing', () => {
 
   test('a backwards clock step permanently fences the run', async () => {
     let now = 1_000, calls = 0;
-    const guard = newSweepLeaseGuard(async () => { calls++; return true; }, () => now, 100, now);
+    const guard = newSweepLeaseGuard(async () => { calls++; return 'held'; }, () => now, 100, now);
     now = 999;
     expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
     now = 1_001;
@@ -276,7 +276,7 @@ describe('sweep lease fencing', () => {
 
   test('a renewal response arriving after the local TTL cannot resurrect the run', async () => {
     let now = 0;
-    const guard = newSweepLeaseGuard(async () => { now = 101; return true; }, () => now, 100);
+    const guard = newSweepLeaseGuard(async () => { now = 101; return 'held'; }, () => now, 100);
     expect(await guard.renew()).toBe(false);
     expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
   });
@@ -285,30 +285,54 @@ describe('sweep lease fencing', () => {
     let now = 250;
     // The successful initial claim began at t=0 but returned at t=250. Its
     // database expiry cannot be inferred as 250 + TTL.
-    const guard = newSweepLeaseGuard(async () => true, () => now, 1_000, 0);
+    const guard = newSweepLeaseGuard(async () => 'held', () => now, 1_000, 0);
     now = 1_000;
     expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
 
     now = 800;
-    const renewed = newSweepLeaseGuard(async () => { now = 850; return true; }, () => now, 1_000, 0);
+    const renewed = newSweepLeaseGuard(async () => { now = 850; return 'held'; }, () => now, 1_000, 0);
     expect(await renewed.renew()).toBe(true);
     now = 1_800; // request began at 800, despite response at 850
     expect(renewed.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
   });
 
-  test('a failed per-batch lease renewal stops later batches before their movers run', async () => {
-    let renewals = 0, moves = 0;
-    const guard = newSweepLeaseGuard(async () => ++renewals === 1);
-    const r = await quarantineInBatches({
-      keys, sizes, batchSize: 500, concurrency: 4,
-      gate: async () => await guard.renew()
-        ? { ok: true }
-        : { ok: false, reason: guard.stopReason() ?? SWEEP_LEASE_ABORT },
-      move: async () => { moves++; return true; },
-    });
-    expect(moves).toBe(500);
-    expect(r.moved).toBe(500);
-    expect(r.stoppedBy).toStartWith(SWEEP_LEASE_ABORT);
+  test('a transient database failure keeps the prior proof and can recover', async () => {
+    let now = 0, attempts = 0;
+    const guard = newSweepLeaseGuard(
+      async () => ++attempts === 1 ? 'unknown' : 'held', () => now, 100, now,
+    );
+    now = 20;
+    expect(await guard.renew()).toBe(true);
+    expect(guard.stopReason()).toBeUndefined();
+    now = 40;
+    expect(await guard.renew()).toBe(true);
+    now = 120; // second request began at 40, proving validity through 140
+    expect(guard.stopReason()).toBeUndefined();
+  });
+
+  test('repeated unknown renewals still fence when the previous proof expires', async () => {
+    let now = 0;
+    const guard = newSweepLeaseGuard(async () => 'unknown', () => now, 100, now);
+    now = 20;
+    expect(await guard.renew()).toBe(true);
+    now = 100;
+    expect(guard.stopReason()).toStartWith(SWEEP_LEASE_ABORT);
+  });
+
+  test('overlapping timer ticks share one request and cannot rewind validity', async () => {
+    let now = 20, calls = 0;
+    let finish!: (status: 'held') => void;
+    const pending = new Promise<'held'>((resolve) => { finish = resolve; });
+    const guard = newSweepLeaseGuard(async () => { calls++; return pending; }, () => now, 100, 0);
+    const first = guard.renew();
+    now = 30;
+    const second = guard.renew();
+    expect(calls).toBe(1);
+    finish('held');
+    expect(await first).toBe(true);
+    expect(await second).toBe(true);
+    now = 119;
+    expect(guard.stopReason()).toBeUndefined();
   });
 });
 

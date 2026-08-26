@@ -228,7 +228,7 @@ test('an expired old sweep cannot delete after a successor may take its lease', 
   // The old run begins with a 100ms proof, then stalls during CopyObject until
   // the DB lease can be acquired by a new run. Its final delete must fail closed.
   let now = 0;
-  const oldRun = newSweepLeaseGuard(async () => true, () => now, 100, now);
+  const oldRun = newSweepLeaseGuard(async () => 'held', () => now, 100, now);
   const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' } });
   __setCopyImpl(async () => { now = 100; return { etag: '"e1"' }; });
 
