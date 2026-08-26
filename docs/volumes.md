@@ -104,6 +104,70 @@ Private-beta Shared snapshots are capped at 10,000 objects and a 16 MiB manifest
 
 Local snapshots require the volume to be detached. The host proves no process holds the stable backing inode, runs read-only `e2fsck`, captures an atomic reflink beneath `volume-snapshots/<volume-id>/<snapshot-id>/`, and verifies the captured ext4 image before marking it ready. Restore uses the same offline checks and atomically replaces the stable backing path. A host filesystem without reflink support returns an explicit failure.
 
+## Local Volume limits
+
+A Local Volume is a sparse ext4 file on one host's data disk, so its declared
+size is a claim on physical capacity every sandbox on that host shares. Limits
+are tier-configurable and enforced at admission.
+
+| Limit | free | t1 | t2 / pro | t3 | t4 | enterprise |
+| --- | --- | --- | --- | --- | --- | --- |
+| volumes | 0 | 1 | 2 | 5 | 10 | 20 |
+| aggregate GiB | 0 | 5 | 20 | 100 | 250 | 1000 |
+| max GiB per volume | 0 | 5 | 10 | 25 | 50 | 100 |
+| snapshots per volume | 0 | 0 | 1 | 2 | 3 | 5 |
+| mounted per sandbox | 0 | 1 | 2 | 4 | 6 | 8 |
+| creates / minute · hour | 0 | 1 · 3 | 1 · 5 | 1 · 10 | 1 · 10 | 2 · 20 |
+| snapshots / 10 min · day | 0 | 0 | 1 · 2 | 1 · 5 | 1 · 5 | 2 · 10 |
+
+> **Zero disables an operation.** It never means unlimited. An organization on
+> `free` cannot create a Local Volume at all.
+
+Local Volumes are **opt-in per organization**: `flags.volumes_enabled` alone
+grants nothing. Creation and new attachments additionally require
+`flags.local_volumes_enabled` and an explicit
+`limits.org_overrides[<orgId>].localVolumes = true`. Revoking that grant stops
+new creates and attachments only — listing, detaching, downloading, snapshot
+restore and deletion stay available so no data is stranded.
+
+Admin configuration cannot exceed the hard ceilings: 100 volumes, 1024 GiB
+aggregate, 500 GiB per volume, 20 snapshots per volume, 16 mounted per sandbox,
+10 creates/minute, 100 creates/hour, 10 snapshots/10 minutes, 100 snapshots/day.
+
+Lowering a limit below current usage blocks new allocation and deletes nothing.
+
+### Host capacity
+
+Sparse allocation means a volume admitted today can fill a disk next week, so
+admission reserves the **declared** size rather than the written size:
+
+```
+projectedFree = observedFree - declaredButUnwritten - requested
+required      = max(local_volume_host_min_free_gib, total × local_volume_host_min_free_pct / 100)
+admitted      ⟺ projectedFree ≥ required
+```
+
+`observedFree` comes from the host agent's heartbeat, not from what the
+scheduler believes it handed out. Defaults are 50 GiB and 15%; the stricter of
+the two wins. A host whose disk telemetry is missing or older than 120 seconds
+is refused, never estimated. Shared Volumes are not counted here — their bytes
+live in the object store and their per-attachment cache is separately capped.
+
+Capacity is released when the host **confirms** the backing file is gone, not
+when a delete is requested.
+
+### Errors
+
+`local_volume_creation_disabled` · `local_volume_max_size` ·
+`local_volume_max_count` · `local_volume_max_total` ·
+`local_volume_create_rate_minute` · `local_volume_create_rate_hour` ·
+`local_volume_snapshot_count` · `local_volume_snapshot_rate_ten_minutes` ·
+`local_volume_snapshot_rate_day` · `local_volume_host_capacity` ·
+`local_volume_mounted_limit`
+
+Returned as 403 (not granted), 409 (count or mount ceiling), 413 (size or
+capacity) or 429 (rate). None of them expose host paths or fleet capacity.
+
 ## Shared Volume file API and quota boundary
 
 Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
