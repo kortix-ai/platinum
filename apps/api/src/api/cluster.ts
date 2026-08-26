@@ -16,6 +16,7 @@ import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
@@ -255,9 +256,12 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // stop running sandboxes now → reconciler cold-migrates them off.
       for (const s of running) {
         try {
-          await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id));
-          await enqueueHostCommand({ hostId: id, sandboxId: s.id, op: 'sandbox.stop', payload: { sandboxId: s.id } });
-          forced.push(s.id);
+          const commandId = await claimAndEnqueueSandboxStop(db, {
+            sandboxId: s.id,
+            hostId: id,
+            extraWhere: eq(sandboxes.hostId, id),
+          });
+          if (commandId) forced.push(s.id);
         } catch { /* best-effort */ }
       }
     } else if (mode === 'scheduled') {

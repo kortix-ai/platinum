@@ -6,7 +6,8 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { claimAndEnqueueSandboxStop } from './sandboxes';
+import { db } from '../db/client';
+import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -35,7 +36,7 @@ afterAll(async () => {
 
 dbTest('concurrent stop admissions commit one stopping row with one command', async () => {
   const results = await Promise.all(
-    Array.from({ length: 8 }, () => claimAndEnqueueSandboxStop(sandboxId, hostId)),
+    Array.from({ length: 8 }, () => claimAndEnqueueSandboxStop(db, { sandboxId, hostId })),
   );
   expect(results.filter(Boolean)).toHaveLength(1);
 

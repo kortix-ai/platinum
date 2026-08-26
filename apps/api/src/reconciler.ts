@@ -41,6 +41,7 @@ import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability'
 import { findVolumeMountPathCollision } from './volumeMountPaths';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -3392,9 +3393,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
   // concurrent user /stop or auto-stop loses cleanly), then enqueue the stop.
   // ANY() takes an explicit text[] literal — binding a bare JS array throws
   // with this driver (same idiom as hosts.ts / scheduler.ts).
-  const rows = await db.execute(sql`
-    UPDATE ${sandboxes} SET state = 'stopping'
-     WHERE state = 'running'
+  const stopEligible = sql`
+         state = 'running'
        AND deleted_at IS NULL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
        AND org_id <> ${BUILDER_ORG_ID}
@@ -3408,18 +3408,17 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
             AND COALESCE(o.metadata->>'internal', '') <> 'true'
             ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
        )
-     RETURNING id, host_id, org_id
+  `;
+  const rows = await db.execute(sql`
+    SELECT id, host_id, org_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
   for (const row of (rows as any[])) {
-    // Per-row isolation: one dead/foreign host row must not abort the
-    // remaining stops (the state is already claimed either way; the host-agent
-    // reconciles a stopping row with no live command on its next sweep).
     try {
       if (row.host_id) {
-        await enqueueHostCommand({
-          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-          payload: { sandboxId: row.id },
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
         });
+        if (!commandId) continue;
       }
     } catch (e: any) {
       console.warn(`[reconciler] credits-exhausted stop enqueue failed for ${row.id}: ${e.message}`);
@@ -3451,9 +3450,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
 // does NOT bump on conflict — otherwise an operator editing the reason would
 // silently hand the org a fresh grace window every time.
 export async function reapSuspendedOrgs(): Promise<void> {
-  const rows = await db.execute(sql`
-    UPDATE ${sandboxes} SET state = 'stopping'
-     WHERE state = 'running'
+  const stopEligible = sql`
+         state = 'running'
        AND deleted_at IS NULL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
        AND org_id <> ${BUILDER_ORG_ID}
@@ -3464,17 +3462,17 @@ export async function reapSuspendedOrgs(): Promise<void> {
             AND s.expires_at > now()
             AND s.suspended_at < NOW() - (s.cleanup_grace_hours || ' hours')::INTERVAL
        )
-     RETURNING id, host_id, org_id
+  `;
+  const rows = await db.execute(sql`
+    SELECT id, host_id, org_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
   for (const row of (rows as any[])) {
-    // Per-row isolation, same reasoning as the reaper above: one dead or foreign
-    // host row must not abort the remaining stops.
     try {
       if (row.host_id) {
-        await enqueueHostCommand({
-          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-          payload: { sandboxId: row.id },
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
         });
+        if (!commandId) continue;
       }
     } catch (e: any) {
       console.warn(`[reconciler] suspension-cleanup stop enqueue failed for ${row.id}: ${e.message}`);
@@ -3542,24 +3540,24 @@ export async function enforceIdleStop(): Promise<void> {
   //      repeatedly-resumed-but-idle box stops one window after its LAST resume
   //      instead of running forever. COALESCE(started_at, created_at) covers
   //      legacy rows that never recorded a started_at.
-  const stopRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'stopping'
-     WHERE state = 'running'
+  const stopEligible = sql`
+         state = 'running'
        AND deleted_at IS NULL
        AND auto_stop_minutes > 0
        AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
        AND ${sandboxRegionScope()}
-     RETURNING id, host_id
+  `;
+  const stopRows = await db.execute(sql`
+    SELECT id, host_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
   for (const row of (stopRows as any[])) {
     if (!row.host_id) continue;
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-      payload: { sandboxId: row.id },
+    const commandId = await claimAndEnqueueSandboxStop(db, {
+      sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
     });
+    if (!commandId) continue;
     console.log(`[reconciler] auto-stop: ${row.id}`);
   }
 }
@@ -3640,12 +3638,12 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
       try {
         // Claim it the way /stop does, so a racing user action or a second
         // reconcile cycle is a no-op instead of a double stop.
-        const claimed = await db.execute(sql`
-          UPDATE ${sandboxes} SET state = 'stopping'
-           WHERE id = ${newest} AND state IN ('running', 'starting') AND deleted_at IS NULL
-          RETURNING id`);
-        if ((claimed as any[]).length) {
-          await enqueueHostCommand({ hostId: d.host_id as string, sandboxId: newest, op: 'sandbox.stop', payload: { sandboxId: newest } });
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: newest,
+          hostId: d.host_id as string,
+          fromStates: ['running', 'starting'],
+        });
+        if (commandId) {
           healed = true;
         }
       } catch (e: any) {
@@ -3734,8 +3732,14 @@ export async function reconcileDrainingHosts(): Promise<void> {
     `);
     for (const s of (due as any[])) {
       try {
-        await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id as string));
-        await enqueueHostCommand({ hostId: dh.id, sandboxId: s.id as string, op: 'sandbox.stop', payload: { sandboxId: s.id } });
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: s.id as string,
+          hostId: dh.id,
+          extraWhere: sql`${sandboxes.hostId} = ${dh.id}
+            AND ${sandboxes.metadata}#>>'{maintenance,restartAfter}' ~ '^[0-9]+$'
+            AND (${sandboxes.metadata}#>>'{maintenance,restartAfter}')::bigint <= ${nowSec}`,
+        });
+        if (!commandId) continue;
         console.log(`[reconciler] drain ${dh.id}: maintenance deadline reached for ${s.id} — stopping to evacuate`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} deadline-stop failed: ${e.message}`);

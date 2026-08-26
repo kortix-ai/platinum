@@ -86,6 +86,7 @@ import {
   unplacedBindings, withDerivedRules,
 } from './network';
 import type { AuthCtx } from '../auth';
+import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -1902,29 +1903,6 @@ function assertAttachSetPlaceable(
       'header_already_bound', 409, { hosts },
     );
   }
-}
-
-// One atomic admission primitive for both public stop spellings.  Exported so
-// the integration test can race real PostgreSQL transactions without routing
-// through auth/cache setup that is unrelated to this invariant.
-export async function claimAndEnqueueSandboxStop(id: string, hostId: string): Promise<string | null> {
-  const commandId = await db.transaction(async (tx) => {
-    const claim = await tx.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
-    if (!(claim as any[]).length) return null;
-    return enqueueHostCommand({
-      hostId,
-      sandboxId: id,
-      op: 'sandbox.stop',
-      payload: { sandboxId: id },
-    }, tx);
-  });
-  if (commandId) {
-    // Both happen after commit: readers cannot refill the exec cache from the
-    // pre-claim row, and the host cannot observe a wake before its command exists.
-    invalidateSbx(id);
-    wakeHost(hostId);
-  }
-  return commandId;
 }
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -4771,8 +4749,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stop's S3 upload, then its late failure changed an already-stopped row
     // back to running.  A statement snapshot must now see either running with
     // no new command, or stopping with its pending stop command -- never half.
-    const stopCommandId = await claimAndEnqueueSandboxStop(id, sbx.hostId!);
+    const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId! });
     if (!stopCommandId) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
+    invalidateSbx(id); // transaction committed before cache invalidation and host wake
     await audit(auth, 'sandbox.stop', id, c);
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
@@ -6052,8 +6031,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Same claim+enqueue invariant as /stop above.  /pause is an alias that
     // emits the identical host operation, so leaving it split would preserve
     // the same reconciler race through a second public route.
-    const pauseCommandId = await claimAndEnqueueSandboxStop(id, sbx.hostId!);
+    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId! });
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
+    invalidateSbx(id);
     await audit(auth, 'sandbox.pause', id, c);
     return c.json({ id, state: 'stopping' });
   })
