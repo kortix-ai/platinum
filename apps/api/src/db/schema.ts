@@ -187,6 +187,14 @@ export const hosts = pgTable('hosts', {
   cpuAllocated: integer('cpu_allocated').notNull().default(0),
   ramAllocatedMb: integer('ram_allocated_mb').notNull().default(0),
   diskAllocatedGb: integer('disk_allocated_gb').notNull().default(0),
+  // Observed data-disk state, replaced from every heartbeat. disk_allocated_gb
+  // is what the SCHEDULER handed out; these two are what the filesystem
+  // actually reports, which is the only number Local Volume admission can
+  // safely reserve against. NULL = an agent too old to report it, and
+  // admission fails closed for that host rather than guessing.
+  dataDiskFreeGb: integer('data_disk_free_gb'),
+  dataDiskTotalGb: integer('data_disk_total_gb'),
+  dataDiskReportedAt: timestamp('data_disk_reported_at', { withTimezone: true }),
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
   metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number }>().default({}),
@@ -1092,6 +1100,11 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   // separate from logical data size, which restore uses for volume accounting.
   physicalBytes: bigint('physical_bytes', { mode: 'number' }).notNull().default(0),
   error: text('error'),
+  // A LOCAL snapshot is a second full-size allocation on the same host until it
+  // is deleted. Bind it to that host and record the declared size so host
+  // admission can count it and the reaper can release it.
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  sizeGb: integer('size_gb').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
@@ -1147,6 +1160,42 @@ export const sharedVolumeUsageReconciliation = pgTable('shared_volume_usage_reco
   checkedAt: timestamp('checked_at', { withTimezone: true }).defaultNow().notNull(),
   error: text('error'),
 });
+
+// ── Local Volume abuse limits ────────────────────────────────────────────────
+// A Local Volume is a sparse ext4 file on ONE host's data disk. Its DECLARED
+// size is a claim on physical capacity every other sandbox on that box shares,
+// so admission reserves against the host before the row is durable, not after
+// the host reports back.
+export const localVolumeQuotaReservations = pgTable('local_volume_quota_reservations', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').references(() => volumes.id, { onDelete: 'cascade' }),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'cascade' }),
+  kind: text('kind').notNull(), // create | snapshot
+  sizeGb: integer('size_gb').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  orgExpiryIdx: index('local_volume_quota_reservations_org_expiry_idx').on(t.orgId, t.expiresAt),
+  hostExpiryIdx: index('local_volume_quota_reservations_host_expiry_idx').on(t.hostId, t.expiresAt),
+  sizeCk: check('local_volume_quota_reservations_size_ck', sql`${t.sizeGb} >= 0`),
+  kindCk: check('local_volume_quota_reservations_kind_ck', sql`${t.kind} in ('create', 'snapshot')`),
+}));
+
+// Shared with the Shared Volume design: rate windows live in the database, not
+// in memory, because several CP replicas (and a blue-green overlap) must share
+// one organization bucket. user_id additionally bounds a single authenticated
+// actor inside a large org.
+export const localVolumeRateEvents = pgTable('local_volume_rate_events', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  userId: text('user_id'),
+  action: text('action').notNull(), // volume_create | snapshot_create
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgActionTimeIdx: index('local_volume_rate_events_org_action_time_idx').on(t.orgId, t.action, t.createdAt.desc()),
+  actionCk: check('local_volume_rate_events_action_ck', sql`${t.action} in ('volume_create', 'snapshot_create')`),
+}));
 
 // The org's live credit balance (µ$). Absent row == zero balance.
 export const creditAccounts = pgTable('credit_accounts', {

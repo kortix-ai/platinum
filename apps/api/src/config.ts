@@ -138,6 +138,10 @@ const TIER_NUMERIC_FIELDS = new Set([
   'sharedVolumeMaxSnapshotsPerVolume', 'sharedVolumeMaxMountedPerSandbox',
   'sharedVolumeMaxRwAttachments', 'sharedVolumeCreatePerMinute',
   'sharedVolumeCreatePerHour', 'sharedVolumeSnapshotPerTenMinutes', 'sharedVolumeSnapshotPerDay',
+  'localVolumeMaxCount', 'localVolumeMaxSizeGiB', 'localVolumeMaxTotalGiB',
+  'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
+  'localVolumeCreatePerMinute', 'localVolumeCreatePerHour',
+  'localVolumeSnapshotPerTenMinutes', 'localVolumeSnapshotPerDay',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -146,7 +150,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // flags.volumes_enabled descriptions). A validator that only understood numbers
 // would reject the documented dark-launch value {"apps": false}.
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
-const TIER_BOOLEAN_FIELDS = new Set(['sharedVolumeAllowRwMount']);
+const TIER_BOOLEAN_FIELDS = new Set(['sharedVolumeAllowRwMount', 'localVolumeAllowCreate']);
 
 /**
  * Why unknown fields are ACCEPTED here.
@@ -162,6 +166,46 @@ const TIER_BOOLEAN_FIELDS = new Set(['sharedVolumeAllowRwMount']);
  * So: validate the VALUE of fields we know, and the overall shape. Do not
  * pretend to own the field set.
  */
+/**
+ * Outer bound on what Admin configuration may express for Local Volumes.
+ *
+ * A tier default can be lowered freely; nothing may raise a cap past these.
+ * They exist because the Admin panel is a live write path into scheduling
+ * authority over physical host disks: a fat-fingered 100000 in a tier bundle
+ * must be refused at the config gate, not discovered when a host fills.
+ */
+export const LOCAL_VOLUME_HARD_CEILINGS = {
+  localVolumeMaxCount: 100,
+  localVolumeMaxTotalGiB: 1_024,
+  localVolumeMaxSizeGiB: 500,
+  localVolumeMaxSnapshotsPerVolume: 20,
+  localVolumeMaxMountedPerSandbox: 16,
+  localVolumeCreatePerMinute: 10,
+  localVolumeCreatePerHour: 100,
+  localVolumeSnapshotPerTenMinutes: 10,
+  localVolumeSnapshotPerDay: 100,
+} as const;
+
+function localVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
+  const num = (f: string) => (typeof bundle[f] === 'number' ? bundle[f] as number : undefined);
+  const perVolume = num('localVolumeMaxSizeGiB');
+  const total = num('localVolumeMaxTotalGiB');
+  if (perVolume !== undefined && total !== undefined && perVolume > total) {
+    return `${at}.localVolumeMaxSizeGiB cannot exceed localVolumeMaxTotalGiB`;
+  }
+  const perMinute = num('localVolumeCreatePerMinute');
+  const perHour = num('localVolumeCreatePerHour');
+  if (perMinute !== undefined && perHour !== undefined && perMinute > perHour) {
+    return `${at}.localVolumeCreatePerMinute cannot exceed localVolumeCreatePerHour`;
+  }
+  const snapTen = num('localVolumeSnapshotPerTenMinutes');
+  const snapDay = num('localVolumeSnapshotPerDay');
+  if (snapTen !== undefined && snapDay !== undefined && snapTen > snapDay) {
+    return `${at}.localVolumeSnapshotPerTenMinutes cannot exceed localVolumeSnapshotPerDay`;
+  }
+  return null;
+}
+
 function checkLimitField(at: string, field: string, raw: unknown): string | null {
   if (TIER_BOOLEAN_FIELDS.has(field)) {
     if (typeof raw === 'boolean') return null;
@@ -177,6 +221,21 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
       return `${at}.${field} must be a non-negative safe integer, got ${j(raw)}`;
     }
     const maximums: Record<string, number> = {
+      // Local Volumes are sparse files on ONE host's data disk. Unlike a
+      // Shared Volume (whose bytes live in an object store that no single
+      // sandbox host has to survive), an over-generous Local cap is a direct
+      // route to filling a box and taking every sandbox on it down with it.
+      // These ceilings are the outer bound Admin configuration may express;
+      // per-tier defaults sit far below them.
+      localVolumeMaxCount: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxCount,
+      localVolumeMaxSizeGiB: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxSizeGiB,
+      localVolumeMaxTotalGiB: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxTotalGiB,
+      localVolumeMaxSnapshotsPerVolume: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxSnapshotsPerVolume,
+      localVolumeMaxMountedPerSandbox: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxMountedPerSandbox,
+      localVolumeCreatePerMinute: LOCAL_VOLUME_HARD_CEILINGS.localVolumeCreatePerMinute,
+      localVolumeCreatePerHour: LOCAL_VOLUME_HARD_CEILINGS.localVolumeCreatePerHour,
+      localVolumeSnapshotPerTenMinutes: LOCAL_VOLUME_HARD_CEILINGS.localVolumeSnapshotPerTenMinutes,
+      localVolumeSnapshotPerDay: LOCAL_VOLUME_HARD_CEILINGS.localVolumeSnapshotPerDay,
       sharedVolumeMaxCount: 1_000,
       sharedVolumeMaxSizeGiB: 8_192,
       sharedVolumeMaxTotalGiB: 65_536,
@@ -213,6 +272,60 @@ function sharedVolumeBundleError(at: string, bundle: Record<string, unknown>): s
   }
   return null;
 }
+
+/**
+ * Per-tier Local Volume policy.
+ *
+ * Deliberately far more conservative than the Shared Volume table above. A
+ * Local Volume is a sparse ext4 file pinned to ONE host's data disk: its
+ * declared size is scheduling authority over physical capacity that every
+ * other sandbox on that box shares, and a snapshot is a second full-size
+ * reservation. Zero always means DISABLED, never unlimited.
+ */
+export const LOCAL_VOLUME_TIER_DEFAULTS = {
+  free: {
+    localVolumeMaxCount: 0, localVolumeMaxTotalGiB: 0, localVolumeMaxSizeGiB: 0,
+    localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 0,
+    localVolumeCreatePerMinute: 0, localVolumeCreatePerHour: 0,
+    localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,
+    localVolumeAllowCreate: false,
+  },
+  t1: {
+    localVolumeMaxCount: 1, localVolumeMaxTotalGiB: 5, localVolumeMaxSizeGiB: 5,
+    localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 1,
+    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 3,
+    localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,
+    localVolumeAllowCreate: true,
+  },
+  t2: {
+    localVolumeMaxCount: 2, localVolumeMaxTotalGiB: 20, localVolumeMaxSizeGiB: 10,
+    localVolumeMaxSnapshotsPerVolume: 1, localVolumeMaxMountedPerSandbox: 2,
+    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 5,
+    localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 2,
+    localVolumeAllowCreate: true,
+  },
+  t3: {
+    localVolumeMaxCount: 5, localVolumeMaxTotalGiB: 100, localVolumeMaxSizeGiB: 25,
+    localVolumeMaxSnapshotsPerVolume: 2, localVolumeMaxMountedPerSandbox: 4,
+    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10,
+    localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,
+    localVolumeAllowCreate: true,
+  },
+  t4: {
+    localVolumeMaxCount: 10, localVolumeMaxTotalGiB: 250, localVolumeMaxSizeGiB: 50,
+    localVolumeMaxSnapshotsPerVolume: 3, localVolumeMaxMountedPerSandbox: 6,
+    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10,
+    localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,
+    localVolumeAllowCreate: true,
+  },
+  enterprise: {
+    localVolumeMaxCount: 20, localVolumeMaxTotalGiB: 1_000, localVolumeMaxSizeGiB: 100,
+    localVolumeMaxSnapshotsPerVolume: 5, localVolumeMaxMountedPerSandbox: 8,
+    localVolumeCreatePerMinute: 2, localVolumeCreatePerHour: 20,
+    localVolumeSnapshotPerTenMinutes: 2, localVolumeSnapshotPerDay: 10,
+    localVolumeAllowCreate: true,
+  },
+} as const;
 
 export const SHARED_VOLUME_TIER_DEFAULTS = {
   free: {
@@ -276,7 +389,8 @@ export function validateTiers(v: unknown): string | null {
       const bad = checkLimitField(at, field, raw);
       if (bad) return bad;
     }
-    const contradictory = sharedVolumeBundleError(at, bundle as Record<string, unknown>);
+    const contradictory = sharedVolumeBundleError(at, bundle as Record<string, unknown>)
+      ?? localVolumeBundleError(at, bundle as Record<string, unknown>);
     if (contradictory) return contradictory;
   }
   return null;
@@ -311,7 +425,8 @@ export function validateOrgOverrides(v: unknown): string | null {
       const bad = checkLimitField(at, field, raw);
       if (bad) return bad;
     }
-    const contradictory = sharedVolumeBundleError(at, entry as Record<string, unknown>);
+    const contradictory = sharedVolumeBundleError(at, entry as Record<string, unknown>)
+      ?? localVolumeBundleError(at, entry as Record<string, unknown>);
     if (contradictory) return contradictory;
   }
   return null;
@@ -561,6 +676,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.shared_volume_snapshots_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume snapshot creation switch. Snapshot reads/deletes remain available while disabled.' },
   'flags.shared_volume_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency Shared Volume write/snapshot lock. Reads, detach, and deletes remain available.' },
   'limits.shared_volume_reconcile_drift_gib': { type: 'number', default: 1, min: 1, max: 1024, category: 'limits', description: 'Unexplained actual-vs-accounted Shared Volume growth that activates the emergency write lock.' },
+  // Local Volumes get their own gate for the same reason Shared Volumes do:
+  // flags.volumes_enabled is an old, broadly-on switch, and Local Volume
+  // creation is scheduling authority over a physical host disk. This one is
+  // opt-IN per org (limits.org_overrides[orgId].localVolumes=true) rather than
+  // opt-out, so turning the master switch on grants nobody anything by itself.
+  'flags.local_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Local Volume creation and new attachments. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].localVolumes=true grant. OFF still allows list, detach, snapshot read, download and delete so no data is stranded.' },
+  'flags.local_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Local Volume creation/snapshot switch. Reads, detaches and deletes remain available while disabled.' },
+  'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
+  'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -854,6 +978,10 @@ export const K = {
   SHARED_VOLUME_SNAPSHOTS_ENABLED: 'flags.shared_volume_snapshots_enabled',
   SHARED_VOLUME_EMERGENCY_WRITE_LOCK: 'flags.shared_volume_emergency_write_lock',
   SHARED_VOLUME_RECONCILE_DRIFT_GIB: 'limits.shared_volume_reconcile_drift_gib',
+  LOCAL_VOLUMES_ENABLED: 'flags.local_volumes_enabled',
+  LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
+  LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
+  LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -1327,6 +1455,94 @@ export function sharedVolumeLimits(orgId: string): SharedVolumeLimits {
     emergencyWriteLock,
   };
 }
+
+export type LocalVolumeLimits = {
+  tier: string;
+  localVolumeMaxCount: number;
+  localVolumeMaxSizeGiB: number;
+  localVolumeMaxTotalGiB: number;
+  localVolumeMaxSnapshotsPerVolume: number;
+  localVolumeMaxMountedPerSandbox: number;
+  localVolumeCreatePerMinute: number;
+  localVolumeCreatePerHour: number;
+  localVolumeSnapshotPerTenMinutes: number;
+  localVolumeSnapshotPerDay: number;
+  localVolumeAllowCreate: boolean;
+  /** Tier permission AND the global switch AND the per-org grant. */
+  allowCreate: boolean;
+  allowSnapshots: boolean;
+  /** Host admission floors, resolved here so one call site sees the whole policy. */
+  hostMinFreeGiB: number;
+  hostMinFreePct: number;
+};
+
+/**
+ * Local Volumes are a SECOND explicit gate beneath flags.volumes_enabled.
+ *
+ * Turning the volume master switch on must not silently hand every existing
+ * organization the ability to reserve capacity on a physical host. Unlike
+ * volumesEnabled() (which is opt-OUT: `volumes !== false`), this is opt-IN.
+ *
+ * Deliberately NOT admin-bypassed: an operator browsing another org must not
+ * be able to provision host storage the org itself was never granted. Reads,
+ * detach and delete do not call this — revoking a grant strands no data.
+ */
+export function localVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.LOCAL_VOLUMES_ENABLED)) return false;
+  void isAdmin;
+  try {
+    const map = cfgJson<Record<string, { localVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.localVolumes === true;
+  } catch { return false; }
+}
+
+/** Same resolution order as sharedVolumeLimits: explicit override > tier bundle > code default. */
+export function localVolumeLimits(orgId: string): LocalVolumeLimits {
+  const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
+  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
+  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
+  // `pro` is an alias of t2 in the shared table; keep the two products aligned
+  // so an org does not silently get a different Local posture than Shared.
+  const fallbackKey = tier === 'pro' ? 't2' : tier;
+  const fallback = LOCAL_VOLUME_TIER_DEFAULTS[fallbackKey as keyof typeof LOCAL_VOLUME_TIER_DEFAULTS]
+    ?? LOCAL_VOLUME_TIER_DEFAULTS.free;
+  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier] : {};
+  const numeric = (field: keyof typeof LOCAL_VOLUME_TIER_DEFAULTS.free): number => {
+    const direct = entry[field];
+    if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0) return direct;
+    const inherited = base[field];
+    if (typeof inherited === 'number' && Number.isSafeInteger(inherited) && inherited >= 0) return inherited;
+    return Number(fallback[field]);
+  };
+  // Clamp to the hard ceiling on READ too, not only on write. A tier bundle
+  // persisted before a ceiling existed must not keep out-scaling it.
+  const capped = (field: keyof typeof LOCAL_VOLUME_HARD_CEILINGS): number =>
+    Math.min(numeric(field as keyof typeof LOCAL_VOLUME_TIER_DEFAULTS.free), LOCAL_VOLUME_HARD_CEILINGS[field]);
+  const tierAllowsCreate = typeof entry.localVolumeAllowCreate === 'boolean'
+    ? entry.localVolumeAllowCreate
+    : typeof base.localVolumeAllowCreate === 'boolean'
+      ? base.localVolumeAllowCreate
+      : fallback.localVolumeAllowCreate;
+  const globalCreate = cfgBool(K.LOCAL_VOLUME_CREATION_ENABLED);
+  return {
+    tier,
+    localVolumeMaxCount: capped('localVolumeMaxCount'),
+    localVolumeMaxSizeGiB: capped('localVolumeMaxSizeGiB'),
+    localVolumeMaxTotalGiB: capped('localVolumeMaxTotalGiB'),
+    localVolumeMaxSnapshotsPerVolume: capped('localVolumeMaxSnapshotsPerVolume'),
+    localVolumeMaxMountedPerSandbox: capped('localVolumeMaxMountedPerSandbox'),
+    localVolumeCreatePerMinute: capped('localVolumeCreatePerMinute'),
+    localVolumeCreatePerHour: capped('localVolumeCreatePerHour'),
+    localVolumeSnapshotPerTenMinutes: capped('localVolumeSnapshotPerTenMinutes'),
+    localVolumeSnapshotPerDay: capped('localVolumeSnapshotPerDay'),
+    localVolumeAllowCreate: tierAllowsCreate,
+    allowCreate: globalCreate && tierAllowsCreate,
+    allowSnapshots: globalCreate && tierAllowsCreate,
+    hostMinFreeGiB: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_GIB),
+    hostMinFreePct: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_PCT),
+  };
+}
+
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else
 // the global default. Same resolution shape as orgLimits(); never throws.

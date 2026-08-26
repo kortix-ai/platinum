@@ -442,6 +442,13 @@
       "when": 1787648800000,
       "tag": "0062_shared_volume_storage_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1787650800000,
+      "tag": "0063_local_volume_limits",
+      "breakpoints": true
     }
   ]
 }
