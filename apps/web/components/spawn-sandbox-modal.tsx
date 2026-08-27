@@ -75,7 +75,7 @@ export interface SpawnSandboxModalProps {
   templates?: Template[];
   regions?: Region[];
   volumes?: Volume[];
-  /** Private-beta capability, supplied by /v1/auth/me. */
+  /** Shared Volume capability, supplied by /v1/auth/me. */
   sharedVolumesEnabled?: boolean;
   secrets?: Secret[];
   gpuEnabled?: boolean;
@@ -610,14 +610,11 @@ export function SpawnSandboxModal({
         ),
       ),
 
-      // Shared volumes are deliberately absent until both server-side gates
-      // grant the private beta. They are portable and multi-attachable, so do
-      // not apply the legacy local-host pinning rule here.
+      // Shared volumes are absent until the server-side gates grant access.
+      // They are portable and multi-attachable, so do not apply the legacy
+      // local-host pinning rule here.
       sharedVolumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
-        h('div', { className: 'flex items-center justify-between' },
-          h('span', { className: labelCls }, `Shared Volumes (${sharedAttachments.length} selected)`),
-          h('span', { className: 'text-[10px] text-sky-400' }, 'private beta'),
-        ),
+        h('span', { className: labelCls }, `Shared Volumes (${sharedAttachments.length} selected)`),
         h('div', { className: 'border border-sky-900/60 bg-sky-950/15 px-3 py-2 text-[10px] text-sky-200 leading-snug' },
           'Portable, multi-sandbox storage. Concurrent writes to the same path are last-writer-wins. Not for databases.'),
         h('div', { className: 'border border-zinc-800 max-h-64 overflow-auto divide-y divide-zinc-900' },

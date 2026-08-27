@@ -918,6 +918,27 @@ const Ico = {
     h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
   ]),
 };
+
+// The volume chooser needs a larger, quieter glyph than the 16px action icons
+// above. Keep the same Platinum/Lucide line language, but let the number of
+// people explain the storage relationship before the user reads the copy:
+// one sandbox for Local, multiple sandboxes for Shared.
+const VolumePeopleIcon = ({ shared = false }) => h('svg', {
+  viewBox: '0 0 48 48', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+  width: 42, height: 42, 'aria-hidden': 'true',
+}, shared
+  ? [
+      h('circle', { key: 'lh', cx: 16, cy: 15, r: 5 }),
+      h('circle', { key: 'rh', cx: 32, cy: 15, r: 5 }),
+      h('path', { key: 'lb', d: 'M5 39v-2c0-6.1 4.9-11 11-11s11 4.9 11 11v2' }),
+      h('path', { key: 'rb', d: 'M21 30.2A10.9 10.9 0 0 1 32 26c6.1 0 11 4.9 11 11v2' }),
+    ]
+  : [
+      h('circle', { key: 'h', cx: 24, cy: 15, r: 6 }),
+      h('path', { key: 'b', d: 'M11 39v-2c0-7.2 5.8-13 13-13s13 5.8 13 13v2' }),
+    ]);
+
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
     onClick, disabled,
@@ -7125,13 +7146,27 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
         h('input', { value: name, onChange: e => setName(e.target.value), className: 'input', placeholder: 'project-data', maxLength: 128, autoFocus: true }),
         h('span', { className: 'text-[11px] text-zinc-600' }, 'Required. Unique within this organization.'),
       ),
-      h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
-        h('button', { type: 'button', onClick: () => setType('local'), className: 'text-left border px-3 py-3 ' + (type === 'local' ? 'border-zinc-400 bg-zinc-900' : 'border-zinc-800 hover:border-zinc-700') },
-          h('div', { className: 'text-zinc-100 text-[13px]' }, 'Local Volume'),
-          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Fast · host-pinned · one sandbox · suitable for databases')),
-        sharedEnabled && h('button', { type: 'button', onClick: () => setType('shared'), className: 'text-left border px-3 py-3 ' + (type === 'shared' ? 'border-sky-500 bg-sky-950/30' : 'border-zinc-800 hover:border-zinc-700') },
-          h('div', { className: 'text-sky-200 text-[13px]' }, 'Shared Volume'),
-          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Portable · multi-sandbox · cross-host · slower · not for databases')),
+      h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-2', role: 'group', 'aria-label': 'Volume type' },
+        h('button', {
+          type: 'button', onClick: () => setType('local'), 'aria-pressed': type === 'local',
+          className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 ' +
+            (type === 'local' ? 'border-zinc-400 bg-zinc-900' : 'border-zinc-800 hover:border-zinc-600 hover:bg-zinc-950/60'),
+        },
+          h('div', { className: 'flex items-start justify-between gap-3' },
+            h('span', { className: type === 'local' ? 'text-zinc-100' : 'text-zinc-500 group-hover:text-zinc-300' }, h(VolumePeopleIcon)),
+            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (type === 'local' ? 'text-zinc-300' : 'text-zinc-600') }, 'one sandbox')),
+          h('div', { className: 'text-zinc-100 text-[13px] mt-3' }, 'Local Volume'),
+          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Fast, host-pinned storage for databases and single-sandbox workloads.')),
+        sharedEnabled && h('button', {
+          type: 'button', onClick: () => setType('shared'), 'aria-pressed': type === 'shared',
+          className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 ' +
+            (type === 'shared' ? 'border-sky-500 bg-sky-950/30' : 'border-zinc-800 hover:border-sky-800 hover:bg-sky-950/10'),
+        },
+          h('div', { className: 'flex items-start justify-between gap-3' },
+            h('span', { className: type === 'shared' ? 'text-sky-300' : 'text-zinc-500 group-hover:text-sky-300' }, h(VolumePeopleIcon, { shared: true })),
+            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (type === 'shared' ? 'text-sky-300' : 'text-zinc-600') }, 'many sandboxes')),
+          h('div', { className: type === 'shared' ? 'text-sky-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'Shared Volume'),
+          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Portable storage that multiple sandboxes can mount across hosts.')),
       ),
       type === 'shared' && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 text-sky-200 text-[11px] px-3 py-2 leading-relaxed' },
         'Concurrent writes to the same path use last-writer-wins. Do not use this for databases, SQLite, lockfiles, or transactional workloads.'),
