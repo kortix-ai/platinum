@@ -47,6 +47,12 @@ credentials in `envVars` give the sandbox full access to whatever they can reach
 | failover after killing the owner | 11.8 s |
 | resident cell cost | ~1.25 MiB RAM, **0 KiB host disk** |
 
+> **Durability warning.** `CELLD_NODES=2` peers both nodes on *guest loopback*, so they
+> share one failure domain. Measured: `SIGKILL` to both lost **37.2% of acknowledged
+> writes** (1,070 of 2,874). A single node with bucket acks lost **0 of 34** — but writes
+> at 6/s instead of 479/s. Use `CELLD_NODES=1` where losing an acked write is
+> unacceptable. See [PEERING.md](PEERING.md) for the fix.
+
 Cell state lives in the node's tmpfs plus the bucket, so cells cost RAM while resident
 and nothing durable on host NVMe. That is the opposite of a stopped microVM, which holds
 its stop-snap on disk until it is archived.
