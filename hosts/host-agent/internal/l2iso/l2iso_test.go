@@ -449,3 +449,84 @@ func TestRulesetIsAcceptedByNft(t *testing.T) {
 		}
 	}
 }
+
+// ── peer pairs (infra/celld/PEERING.md) ─────────────────────────────────────
+// A cell runtime acks a durable write once every follower has the segment on
+// disk. Co-locating both followers in ONE microVM makes them share a failure
+// domain: measured on dev, killing that VM lost 37.2% of ACKNOWLEDGED writes.
+// These lock the properties that let guests peer WITHOUT weakening the default.
+
+func TestPeerAllowPrecedesTheDrop(t *testing.T) {
+	// ORDER IS THE MECHANISM. nft evaluates in order under a policy-accept
+	// chain: allow-then-drop peers, drop-then-allow silently never peers.
+	for _, tc := range []struct{ name, doc, allow, drop string }{
+		{"bridge", L2Ruleset(),
+			"iifname . oifname @" + SetPeerPairs,
+			"iifname \"" + TapPrefix + "\" oifname \"" + TapPrefix + "\""},
+		{"routed", L3Ruleset(),
+			"ip saddr . ip daddr @" + SetPeerIPs,
+			"iifname \"" + BridgeIface + "\" oifname \"" + BridgeIface + "\""},
+	} {
+		a, d := strings.Index(tc.doc, tc.allow), strings.Index(tc.doc, tc.drop)
+		if a < 0 {
+			t.Fatalf("%s: peer allow rule is gone — cell runners cannot peer", tc.name)
+		}
+		if d < 0 {
+			t.Fatalf("%s: cross-tenant DROP is gone — isolation lost", tc.name)
+		}
+		if a > d {
+			t.Fatalf("%s: allow at %d comes AFTER drop at %d; peering can never match", tc.name, a, d)
+		}
+	}
+}
+
+func TestPeerSetsShipEmpty(t *testing.T) {
+	// The allow is only ever as wide as the set, so the set must be DECLARED
+	// and never seeded here. An element in the generated document would be a
+	// standing cross-tenant hole on every host that applies it.
+	doc := L2Ruleset() + L3Ruleset()
+	for _, s := range []string{SetPeerPairs, SetPeerIPs} {
+		if !strings.Contains(doc, "add set") || !strings.Contains(doc, s) {
+			t.Fatalf("set %s is not declared", s)
+		}
+		if strings.Contains(doc, "add element") {
+			t.Fatalf("ruleset seeds elements; %s must start empty", s)
+		}
+	}
+	// Empty set == today's behaviour: the unconditional drops are untouched.
+	if !strings.Contains(L2Ruleset(), "counter name "+CounterXtenant+" drop") {
+		t.Fatal("bridge cross-tenant drop no longer ends in drop")
+	}
+	if !strings.Contains(L3Ruleset(), "counter name "+CounterXtenantRouted+" drop") {
+		t.Fatal("routed cross-tenant drop no longer ends in drop")
+	}
+}
+
+func TestPeerTrafficIsSeparatelyCounted(t *testing.T) {
+	// c_peer rising while c_xtenant stays flat is what a healthy peering looks
+	// like; a nonzero c_peer on a host with no pairs is a bug. Both must exist.
+	doc := L2Ruleset() + L3Ruleset()
+	for _, c := range []string{CounterPeer, CounterPeerRouted, CounterXtenant, CounterXtenantRouted} {
+		if !strings.Contains(doc, "add counter") || !strings.Contains(doc, c) {
+			t.Fatalf("counter %s missing — an allowed pair would be unauditable", c)
+		}
+	}
+}
+
+func TestAntispoofStillBindsEveryTap(t *testing.T) {
+	// Peering lets two named TAPs talk; it must not let either impersonate a
+	// third. Anti-spoof is unchanged and still binds each TAP to its IP and MAC.
+	rules := AntispoofRules(ModeEnforce)
+	if len(rules) != 3 {
+		t.Fatalf("expected 3 anti-spoof rules, got %d", len(rules))
+	}
+	joined := strings.Join(rules, "\n")
+	for _, want := range []string{"ip saddr != @" + SetTapIP, "arp saddr ip != @" + SetTapIP, "ether saddr != @" + SetTapMAC} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("anti-spoof lost %q", want)
+		}
+	}
+	if strings.Contains(joined, SetPeerPairs) || strings.Contains(joined, SetPeerIPs) {
+		t.Fatal("anti-spoof must not consult the peer sets")
+	}
+}

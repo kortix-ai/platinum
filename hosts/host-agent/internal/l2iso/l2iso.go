@@ -41,6 +41,25 @@ const (
 	BridgeTable = "pt_l2_v1"
 	SetTapIP    = "tap_ip"
 	SetTapMAC   = "tap_mac"
+	// SetPeerPairs / SetPeerIPs are the ONLY way guest-to-guest traffic is ever
+	// permitted, and they are EMPTY unless the control plane explicitly seeds
+	// them. An empty set is byte-for-byte today's behaviour: the two drops below
+	// are unchanged and still catch everything.
+	//
+	// Membership is an explicit ORDERED PAIR of interfaces (and of addresses, on
+	// the routed side), both directions seeded separately. There is deliberately
+	// no "same tenant" predicate in the datapath — the agent cannot know an org,
+	// and a wildcard here would be a cross-tenant hole. The CP decides who may
+	// pair and writes elements, exactly as it does for tap_ip / tap_mac.
+	//
+	// Why this exists: a cell runtime (runtimes.ts) acknowledges a durable write
+	// once every follower holds the segment on disk. Co-locating both followers
+	// in ONE microVM makes them share a failure domain — measured on dev, killing
+	// that VM lost 37.2% of ACKNOWLEDGED writes (1070 of 2874). Peering across
+	// microVMs is the only arrangement that is both fast and durable. See
+	// infra/celld/PEERING.md for the measurements and the rollout steps.
+	SetPeerPairs = "peer_pairs"
+	SetPeerIPs   = "peer_ips"
 	// NOT "fwd": that is a reserved word in the nft parser (it is the verdict
 	// keyword used by `fwd to <dev>`), so `add chain bridge pt_l2_v1 fwd {...}`
 	// fails with "unexpected fwd, expecting string or last" and the WHOLE
@@ -84,6 +103,11 @@ const (
 const (
 	CounterXtenant       = "c_xtenant"
 	CounterXtenantRouted = "c_xtenant_routed"
+	// CounterPeer / CounterPeerRouted make an allowed pair auditable: c_peer
+	// rising while c_xtenant stays flat is exactly what a healthy peering looks
+	// like, and a nonzero c_peer on a host that should have no pairs is a bug.
+	CounterPeer          = "c_peer"
+	CounterPeerRouted    = "c_peer_routed"
 	CounterSpoofIP       = "c_spoof_ip"
 	CounterSpoofARP      = "c_spoof_arp"
 	CounterSpoofMAC      = "c_spoof_mac"
@@ -145,7 +169,8 @@ func L2Ruleset() string {
 	p("add table bridge %s", BridgeTable)
 	p("add set bridge %s %s { type ifname . ipv4_addr ; }", BridgeTable, SetTapIP)
 	p("add set bridge %s %s { type ifname . ether_addr ; }", BridgeTable, SetTapMAC)
-	for _, c := range []string{CounterXtenant, CounterSpoofIP, CounterSpoofARP, CounterSpoofMAC} {
+	p("add set bridge %s %s { type ifname . ifname ; }", BridgeTable, SetPeerPairs)
+	for _, c := range []string{CounterXtenant, CounterPeer, CounterSpoofIP, CounterSpoofARP, CounterSpoofMAC} {
 		p("add counter bridge %s %s", BridgeTable, c)
 	}
 	p("add chain bridge %s %s { type filter hook prerouting priority %d ; policy accept ; }",
@@ -153,6 +178,11 @@ func L2Ruleset() string {
 	p("add chain bridge %s %s { type filter hook forward priority %d ; policy accept ; }",
 		BridgeTable, FwdChain, FwdPriority)
 	p("flush chain bridge %s %s", BridgeTable, FwdChain)
+	// ORDER IS THE MECHANISM. nft evaluates in order and the chain policy is
+	// accept, so this allow must precede the drop; with the set empty it matches
+	// nothing and the drop below is reached for every frame, as today.
+	p("add rule bridge %s %s iifname . oifname @%s counter name %s accept",
+		BridgeTable, FwdChain, SetPeerPairs, CounterPeer)
 	p("add rule bridge %s %s iifname %q oifname %q counter name %s drop",
 		BridgeTable, FwdChain, TapPrefix, TapPrefix, CounterXtenant)
 	return b.String()
@@ -165,10 +195,15 @@ func L3Ruleset() string {
 	var b strings.Builder
 	p := func(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
 	p("add table inet %s", FilterTable)
+	p("add set inet %s %s { type ipv4_addr . ipv4_addr ; }", FilterTable, SetPeerIPs)
 	p("add counter inet %s %s", FilterTable, CounterXtenantRouted)
+	p("add counter inet %s %s", FilterTable, CounterPeerRouted)
 	p("add chain inet %s %s { type filter hook forward priority %d ; policy accept ; }",
 		FilterTable, XtenantChain, XtenantPriority)
 	p("flush chain inet %s %s", FilterTable, XtenantChain)
+	// Same ordering rule as the bridge layer, and the same empty-set default.
+	p("add rule inet %s %s ip saddr . ip daddr @%s counter name %s accept",
+		FilterTable, XtenantChain, SetPeerIPs, CounterPeerRouted)
 	p("add rule inet %s %s iifname %q oifname %q counter name %s drop",
 		FilterTable, XtenantChain, BridgeIface, BridgeIface, CounterXtenantRouted)
 	return b.String()
