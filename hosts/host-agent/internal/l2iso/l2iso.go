@@ -106,11 +106,11 @@ const (
 	// CounterPeer / CounterPeerRouted make an allowed pair auditable: c_peer
 	// rising while c_xtenant stays flat is exactly what a healthy peering looks
 	// like, and a nonzero c_peer on a host that should have no pairs is a bug.
-	CounterPeer          = "c_peer"
-	CounterPeerRouted    = "c_peer_routed"
-	CounterSpoofIP       = "c_spoof_ip"
-	CounterSpoofARP      = "c_spoof_arp"
-	CounterSpoofMAC      = "c_spoof_mac"
+	CounterPeer       = "c_peer"
+	CounterPeerRouted = "c_peer_routed"
+	CounterSpoofIP    = "c_spoof_ip"
+	CounterSpoofARP   = "c_spoof_arp"
+	CounterSpoofMAC   = "c_spoof_mac"
 )
 
 // Mode selects how the ANTI-SPOOF rules behave. The two cross-tenant drops are
@@ -677,4 +677,153 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// Peer-pair reconciliation (infra/celld/PEERING.md)
+// ---------------------------------------------------------------------------
+
+// PeerGroup is one set of sandboxes the CONTROL PLANE has decided may talk to
+// each other — in practice the cell runners of a single org on this host.
+//
+// The agent deliberately does not compute membership. It cannot see an org, a
+// runtime or a sandbox state, and inferring any of those from a TAP name would
+// be exactly the cross-tenant hole this package exists to close. The CP sends
+// groups; the agent only turns them into elements and withdraws what is no
+// longer sent.
+type PeerGroup struct {
+	// ID is opaque and used only for logging.
+	ID      string
+	Members []Binding
+}
+
+// PeerPlan is the work needed to make the peer sets agree with the CP's groups.
+type PeerPlan struct {
+	AddPairs []PeerElem // bridge peer_pairs: ifname . ifname
+	DelPairs []PeerElem
+	AddIPs   []PeerElem // inet peer_ips: ipv4_addr . ipv4_addr
+	DelIPs   []PeerElem
+}
+
+// PeerElem is one ordered pair. Both directions are separate elements, because
+// nft concatenations are ordered and a reply is a distinct forward decision.
+type PeerElem struct{ A, B string }
+
+// Empty reports whether the plan changes nothing.
+func (p PeerPlan) Empty() bool {
+	return len(p.AddPairs)+len(p.DelPairs)+len(p.AddIPs)+len(p.DelIPs) == 0
+}
+
+// AddPeerPairArgs / DelPeerPairArgs build the bridge-family element argv.
+func AddPeerPairArgs(e PeerElem) []string {
+	return []string{"add", "element", "bridge", BridgeTable, SetPeerPairs,
+		fmt.Sprintf("{ %q . %q }", e.A, e.B)}
+}
+func DelPeerPairArgs(e PeerElem) []string {
+	return []string{"delete", "element", "bridge", BridgeTable, SetPeerPairs,
+		fmt.Sprintf("{ %q . %q }", e.A, e.B)}
+}
+
+// AddPeerIPArgs / DelPeerIPArgs build the routed-layer element argv.
+func AddPeerIPArgs(e PeerElem) []string {
+	return []string{"add", "element", "inet", FilterTable, SetPeerIPs,
+		fmt.Sprintf("{ %s . %s }", e.A, e.B)}
+}
+func DelPeerIPArgs(e PeerElem) []string {
+	return []string{"delete", "element", "inet", FilterTable, SetPeerIPs,
+		fmt.Sprintf("{ %s . %s }", e.A, e.B)}
+}
+
+// DesiredPeerElems expands groups into the ordered pairs they authorise.
+//
+// Rules, all of them load-bearing:
+//   - only members of the SAME group are paired; groups never cross
+//   - both directions, as separate elements
+//   - never a self-pair: a TAP talking to itself is not a thing, and emitting
+//     one would put a wildcard-looking element in an allowlist
+//   - a member missing its TAP (bridge layer) or IP (routed layer) is skipped
+//     for that layer rather than guessed at
+//   - a group of fewer than two usable members authorises nothing
+//
+// Output is sorted so a plan is deterministic and diffable.
+func DesiredPeerElems(groups []PeerGroup) (pairs []PeerElem, ips []PeerElem) {
+	seenPair := map[PeerElem]bool{}
+	seenIP := map[PeerElem]bool{}
+	for _, g := range groups {
+		taps := make([]string, 0, len(g.Members))
+		addrs := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
+			if m.Tap != "" {
+				taps = append(taps, m.Tap)
+			}
+			if m.IP != "" {
+				addrs = append(addrs, m.IP)
+			}
+		}
+		emit := func(vals []string, seen map[PeerElem]bool, out *[]PeerElem) {
+			for _, a := range vals {
+				for _, b := range vals {
+					if a == b { // no self-pair
+						continue
+					}
+					e := PeerElem{A: a, B: b}
+					if seen[e] {
+						continue
+					}
+					seen[e] = true
+					*out = append(*out, e)
+				}
+			}
+		}
+		emit(taps, seenPair, &pairs)
+		emit(addrs, seenIP, &ips)
+	}
+	sortPeerElems(pairs)
+	sortPeerElems(ips)
+	return pairs, ips
+}
+
+func sortPeerElems(v []PeerElem) {
+	sort.Slice(v, func(i, j int) bool {
+		if v[i].A != v[j].A {
+			return v[i].A < v[j].A
+		}
+		return v[i].B < v[j].B
+	})
+}
+
+// ReconcilePeers computes the element deltas for both peer sets.
+//
+// AUTHORITATIVE, and fail-CLOSED in the direction that matters: any element the
+// CP no longer authorises is DELETED, including every element when the CP sends
+// no groups at all. There is no "leave it if we are unsure" branch here, and
+// that asymmetry is deliberate — the anti-spoof reconciler tolerates an unknown
+// TAP because deleting one would blackhole a live guest, whereas a stale peer
+// element does the opposite: it keeps a hole open after the CP has closed it.
+func ReconcilePeers(groups []PeerGroup, actualPairs, actualIPs []PeerElem) PeerPlan {
+	wantPairs, wantIPs := DesiredPeerElems(groups)
+	var p PeerPlan
+	diff := func(want, actual []PeerElem, add, del *[]PeerElem) {
+		w := make(map[PeerElem]bool, len(want))
+		for _, e := range want {
+			w[e] = true
+		}
+		have := make(map[PeerElem]bool, len(actual))
+		for _, e := range actual {
+			have[e] = true
+			if !w[e] {
+				*del = append(*del, e)
+			}
+		}
+		for _, e := range want {
+			if !have[e] {
+				*add = append(*add, e)
+			}
+		}
+		sortPeerElems(*add)
+		sortPeerElems(*del)
+	}
+	diff(wantPairs, actualPairs, &p.AddPairs, &p.DelPairs)
+	diff(wantIPs, actualIPs, &p.AddIPs, &p.DelIPs)
+	return p
 }

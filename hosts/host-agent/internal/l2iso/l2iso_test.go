@@ -530,3 +530,114 @@ func TestAntispoofStillBindsEveryTap(t *testing.T) {
 		t.Fatal("anti-spoof must not consult the peer sets")
 	}
 }
+
+// ── peer reconciliation ─────────────────────────────────────────────────────
+
+func TestDesiredPeerElemsPairsOnlyWithinAGroup(t *testing.T) {
+	groups := []PeerGroup{
+		{ID: "orgA", Members: []Binding{{Tap: "pt-a", IP: "10.42.1.1"}, {Tap: "pt-b", IP: "10.42.1.2"}}},
+		{ID: "orgB", Members: []Binding{{Tap: "pt-c", IP: "10.42.1.3"}}},
+	}
+	pairs, ips := DesiredPeerElems(groups)
+	// orgA yields both directions; orgB has one member and authorises nothing.
+	want := []PeerElem{{"pt-a", "pt-b"}, {"pt-b", "pt-a"}}
+	if len(pairs) != len(want) {
+		t.Fatalf("pairs = %v, want %v", pairs, want)
+	}
+	for i := range want {
+		if pairs[i] != want[i] {
+			t.Fatalf("pairs = %v, want %v", pairs, want)
+		}
+	}
+	for _, e := range pairs {
+		if e.A == "pt-c" || e.B == "pt-c" {
+			t.Fatalf("orgB member leaked into a pair: %v", e)
+		}
+		if e.A == e.B {
+			t.Fatalf("self-pair emitted: %v", e)
+		}
+	}
+	if len(ips) != 2 || ips[0] != (PeerElem{"10.42.1.1", "10.42.1.2"}) {
+		t.Fatalf("ips = %v", ips)
+	}
+}
+
+func TestDesiredPeerElemsNeverCrossesGroups(t *testing.T) {
+	// The property that makes this safe to ship: two orgs on one host, each with
+	// a real pair, must produce ZERO cross-org elements.
+	groups := []PeerGroup{
+		{ID: "orgA", Members: []Binding{{Tap: "pt-a1", IP: "10.42.1.1"}, {Tap: "pt-a2", IP: "10.42.1.2"}}},
+		{ID: "orgB", Members: []Binding{{Tap: "pt-b1", IP: "10.42.2.1"}, {Tap: "pt-b2", IP: "10.42.2.2"}}},
+	}
+	pairs, ips := DesiredPeerElems(groups)
+	if len(pairs) != 4 || len(ips) != 4 {
+		t.Fatalf("want 4 pairs and 4 ips, got %d/%d", len(pairs), len(ips))
+	}
+	for _, e := range pairs {
+		if strings.HasPrefix(e.A, "pt-a") != strings.HasPrefix(e.B, "pt-a") {
+			t.Fatalf("CROSS-TENANT PAIR EMITTED: %v", e)
+		}
+	}
+	for _, e := range ips {
+		if strings.HasPrefix(e.A, "10.42.1.") != strings.HasPrefix(e.B, "10.42.1.") {
+			t.Fatalf("CROSS-TENANT IP PAIR EMITTED: %v", e)
+		}
+	}
+}
+
+func TestReconcilePeersWithdrawsEverythingWhenCPSendsNothing(t *testing.T) {
+	// A stale peer element keeps a hole open after the CP has closed it, so the
+	// no-groups case must delete, never "leave it alone".
+	actualPairs := []PeerElem{{"pt-a", "pt-b"}, {"pt-b", "pt-a"}}
+	actualIPs := []PeerElem{{"10.42.1.1", "10.42.1.2"}}
+	p := ReconcilePeers(nil, actualPairs, actualIPs)
+	if len(p.DelPairs) != 2 || len(p.DelIPs) != 1 {
+		t.Fatalf("expected every element withdrawn, got %+v", p)
+	}
+	if len(p.AddPairs) != 0 || len(p.AddIPs) != 0 {
+		t.Fatalf("nothing should be added: %+v", p)
+	}
+}
+
+func TestReconcilePeersIsAuthoritativeAndIdempotent(t *testing.T) {
+	groups := []PeerGroup{{ID: "o", Members: []Binding{
+		{Tap: "pt-a", IP: "10.42.1.1"}, {Tap: "pt-b", IP: "10.42.1.2"}}}}
+	// From empty: adds both directions.
+	p := ReconcilePeers(groups, nil, nil)
+	if len(p.AddPairs) != 2 || len(p.AddIPs) != 2 {
+		t.Fatalf("first pass: %+v", p)
+	}
+	// Applied: the next pass is a no-op.
+	p2 := ReconcilePeers(groups, p.AddPairs, p.AddIPs)
+	if !p2.Empty() {
+		t.Fatalf("second pass should be empty, got %+v", p2)
+	}
+	// A member leaves: its elements are withdrawn, the survivor keeps nothing
+	// (a lone member authorises no pair).
+	p3 := ReconcilePeers([]PeerGroup{{ID: "o", Members: []Binding{{Tap: "pt-a", IP: "10.42.1.1"}}}},
+		p.AddPairs, p.AddIPs)
+	if len(p3.DelPairs) != 2 || len(p3.AddPairs) != 0 {
+		t.Fatalf("departure should withdraw both directions: %+v", p3)
+	}
+	// An element the CP never authorised is deleted even mid-membership.
+	rogue := append(append([]PeerElem{}, p.AddPairs...), PeerElem{"pt-a", "pt-evil"})
+	p4 := ReconcilePeers(groups, rogue, p.AddIPs)
+	if len(p4.DelPairs) != 1 || p4.DelPairs[0] != (PeerElem{"pt-a", "pt-evil"}) {
+		t.Fatalf("rogue element not withdrawn: %+v", p4)
+	}
+}
+
+func TestPeerElementArgsAreQuotedForNft(t *testing.T) {
+	// ifnames must be quoted (they contain '-'); addresses must NOT be.
+	a := strings.Join(AddPeerPairArgs(PeerElem{"pt-a", "pt-b"}), " ")
+	if !strings.Contains(a, `{ "pt-a" . "pt-b" }`) {
+		t.Fatalf("bridge element not quoted: %s", a)
+	}
+	i := strings.Join(AddPeerIPArgs(PeerElem{"10.42.1.1", "10.42.1.2"}), " ")
+	if !strings.Contains(i, `{ 10.42.1.1 . 10.42.1.2 }`) {
+		t.Fatalf("routed element wrongly quoted: %s", i)
+	}
+	if !strings.Contains(strings.Join(DelPeerPairArgs(PeerElem{"pt-a", "pt-b"}), " "), "delete element bridge") {
+		t.Fatal("delete argv is not a delete")
+	}
+}
