@@ -102,6 +102,10 @@ test('the generated host env carries the dedicated credentials but gate checks b
   for (const key of ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY', 'PT_VOLUME_S3_PREFIX']) {
     expect(installer).toContain(key);
   }
+  expect(installer).toContain('configuredVolumeHostValues.length !== volumeHostKeys.length');
+  expect(installer).toContain('Shared Volume storage configuration is incomplete');
+  expect(installer).toContain(".replaceAll('$', '\\\\$')");
+  expect(installer).toContain('PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0');
 });
 
 test('host provisioning permits only the Shared Volume FUSE mount boundary through AppArmor', () => {

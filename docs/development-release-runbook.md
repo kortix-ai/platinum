@@ -163,6 +163,13 @@ applies both migration systems, and starts the inactive color. It only swaps
 traffic after health and exact-version checks pass. A broken incoming color
 leaves the old color serving.
 
+Canonical host rolls use the same selected profile only to render the complete
+six-key `PT_VOLUME_S3_*` host carrier. The carrier is transferred root-only and
+merged into `/etc/platinum/host.env` before each health-gated restart; it does
+not copy the rest of the control-plane environment and does not enable the RW
+gateway advertisement. Partial Shared Volume storage configuration fails the
+roll before a host is touched.
+
 The post-deploy smoke checks:
 
 - `/health` returns `200` with `status: ok`;

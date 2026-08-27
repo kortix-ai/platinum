@@ -153,6 +153,20 @@ Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
 `deploy-cp.yml` maps `main → dev`, `staging → staging`, and `prod → prod`.
 The workflow never guesses an environment from a host alias.
 
+The same encrypted lane profile is also the source of truth for the six
+`PT_VOLUME_S3_*` values used by host agents. `deploy-hosts.yml` decrypts only
+those six values into a temporary 0600 carrier, sends it over the authenticated
+SSH channel, and atomically merges only those keys into
+`/etc/platinum/host.env` before the gated agent restart. Values are never
+printed, unrelated per-host settings are preserved, and a partial configuration
+aborts the rollout. A lane with no Shared Volume storage configured is reported
+and skipped; its hosts continue advertising `shared_volume_v=0`.
+
+Fresh hosts receive the same complete six-key set through the authenticated
+bootstrap installer. Both paths leave
+`PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0`; storage readiness never enables
+RW admission. A watched, explicit canary rollout remains required for that.
+
 ## Check a box for drift
 
 ```bash
@@ -193,8 +207,10 @@ genuinely exposed, rotate the **values** too.
 
 ## Not covered here
 
-- **Sandbox hosts.** Host agents get their config from the bootstrap-token
-  install flow, per node, not from these profiles.
+- **Other per-host settings.** Enrollment identity, control-plane URL, region,
+  zone, and machine-specific values still come from the bootstrap-token install
+  flow. Only the six Shared Volume object-storage values are refreshed from the
+  encrypted lane profile during later canonical host rollouts.
 - **The web app.** `apps/web` has no secrets. Vercel sets public API and site
   origins per branch. Add a separate encrypted profile if the web app gains secrets.
 
