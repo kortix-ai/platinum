@@ -65,6 +65,7 @@ observed spool was 16,086 bytes. Upload/checker concurrency was one.
 | `cd apps/api && bun run env:check` | pass; profile/key isolation checks passed, decryption unavailable without a vault session |
 | API `tsc --noEmit -p tsconfig.json` | pass |
 | 26 Shared Volume, quota, scheduler, migration and lifecycle test files, one Bun process per file | 264 pass, 0 fail |
+| `find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test` in `apps/api` | pass after adding explicit machine-data-plane audit-ratchet entries for all seven host-only gateway routes |
 | `regional-cache-migration.int.test.ts` against PostgreSQL 16 | 1 pass, 0 fail; complete migration chain and 0065 assertions |
 | `bun run db:migrate` twice on the disposable database | pass; idempotent |
 | repository `scripts/test-isolated.sh` | 4,793 pass, 27 fail; remaining failures are unrelated existing integration failures (24 group-A plus auto-top-up 1 and refunds 2), so this is not claimed green |
