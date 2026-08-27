@@ -64,6 +64,15 @@ const ALLOWED: Route[] = [
   // does NOT fail loudly — the host leaves every recovered sandbox marked
   // unhydrated and every substituting request for it fails closed, forever.
   'POST /internal/hosts/:hostId/egress-policies',
+  // Quota-aware Shared Volume writer protocol. These remain additionally
+  // bound to the caller's own host id and attachment/capability generation.
+  'POST /internal/hosts/:hostId/shared-volume-rw/open',
+  'POST /internal/hosts/:hostId/shared-volume-rw/activate',
+  'POST /internal/hosts/:hostId/shared-volume-rw/reserve',
+  'POST /internal/hosts/:hostId/shared-volume-rw/commit',
+  'POST /internal/hosts/:hostId/shared-volume-rw/abort',
+  'POST /internal/hosts/:hostId/shared-volume-rw/recover',
+  'POST /internal/hosts/:hostId/shared-volume-rw/close',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
 ].map((spec) => {

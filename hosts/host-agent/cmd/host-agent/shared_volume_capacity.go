@@ -12,8 +12,15 @@ const (
 	sharedVolumeVirtiofsdMemoryMaxMiB    = int64(512)
 	sharedVolumeHelperMemoryBudgetFactor = int64(16)
 	sharedVolumeMemoryPerAttachmentSlot  = (sharedVolumeRcloneMemoryMaxMiB + sharedVolumeVirtiofsdMemoryMaxMiB) * (1 << 20) * sharedVolumeHelperMemoryBudgetFactor
-	sharedVolumeMinAttachmentSlots       = 1
-	sharedVolumeMaxAttachmentSlots       = 32
+	// Linux MemTotal excludes firmware/kernel-reserved memory. On nominal 32 GiB
+	// metal that routinely reports about 30.4 GiB, raw floor(total/16 GiB) loses
+	// the second 1 GiB helper slot solely to accounting overhead. Bound the
+	// admission calculation (not any helper MemoryMax) by a small fixed slack.
+	// At the earliest new boundary (30 GiB -> two slots), helpers remain capped
+	// at 2 GiB / 30 GiB = 6.67% of actual reported memory.
+	sharedVolumeHostMemoryAccountingSlackBytes = int64(2 << 30)
+	sharedVolumeMinAttachmentSlots             = 1
+	sharedVolumeMaxAttachmentSlots             = 32
 )
 
 // sharedVolumeAttachmentLimitForMemory keeps aggregate helper MemoryMax below
@@ -23,7 +30,17 @@ const (
 // prevents one beta organization from reaching it merely by multiplying
 // otherwise-valid attachments.
 func sharedVolumeAttachmentLimitForMemory(totalBytes int64) int {
-	limit := int(totalBytes / sharedVolumeMemoryPerAttachmentSlot)
+	accountedBytes := totalBytes
+	if accountedBytes > 0 {
+		// Clamp addition at MaxInt64: malformed/absurd meminfo must not wrap into
+		// a negative value that accidentally changes capacity admission.
+		if accountedBytes > (1<<63-1)-sharedVolumeHostMemoryAccountingSlackBytes {
+			accountedBytes = 1<<63 - 1
+		} else {
+			accountedBytes += sharedVolumeHostMemoryAccountingSlackBytes
+		}
+	}
+	limit := int(accountedBytes / sharedVolumeMemoryPerAttachmentSlot)
 	if limit < sharedVolumeMinAttachmentSlots {
 		return sharedVolumeMinAttachmentSlots
 	}

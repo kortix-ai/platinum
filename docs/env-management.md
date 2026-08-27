@@ -116,6 +116,16 @@ Adding a *new* key: set it in the profile, add it to `.env.example` with a
 one-line description, and use it in code. `env:set` on a key that isn't in
 `.env.example` is fine but leaves the surface undocumented.
 
+Mounted-RW Shared Volumes additionally require `PT_GATEWAY_OBJECT_HASH_KEY` on
+the control plane. It is an independent, stable HMAC key used to blind object
+targets in the accounting ledger; it is not an S3 credential and must not be
+reused for auth, CAS, or `PT_VOLUME_S3_*`. A missing key keeps write-gateway v1
+fail-closed. Rotate by moving the old value into the JSON array in
+`PT_GATEWAY_OBJECT_HASH_PREVIOUS_KEYS` while installing the new active key,
+closing every old capability, then removing the previous key only after no
+operation or recovery row references its version. Never replace it in place
+while a mounted writer or ambiguous reservation exists.
+
 ## How prod gets it
 
 `infra/deploy-bundle.sh` renders the profile onto the box before the blue-green

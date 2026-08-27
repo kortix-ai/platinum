@@ -65,7 +65,7 @@ import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } f
 import { validateGuestMountPath } from './volumes';
 import { findVolumeMountPathCollision, sandboxVolumeMountPathCollision } from '../volumeMountPaths';
 import { SharedVolumePathError, openSharedVolumeStorage, validateRelativePath } from '../sharedVolumeStorage';
-import { assertMountedVolumeCountInTransaction, assertSharedAttachLimitsInTransaction, sharedVolumeLimitResponse } from '../sharedVolumeQuota';
+import { assertMountedVolumeCountInTransaction, assertSharedAttachLimitsInTransaction, lockSharedVolumeOrgInTransaction, sharedVolumeLimitResponse } from '../sharedVolumeQuota';
 import {
   configuredSharedVolumeFingerprint,
   hostSupportsSharedVolumeConfig,
@@ -2506,6 +2506,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const localVolumeIds: string[] = [];
       let pinnedHostId: string | null = null;
       if (body.volume_ids.length > 0 || body.volumes.length > 0) {
+        // Establish Shared quota's canonical org -> volume lock order before
+        // the volume FOR UPDATE below. Taking this for local-only requests is
+        // harmless and prevents mixed Local/Shared creates from inverting the
+        // gateway reservation order.
+        await lockSharedVolumeOrgInTransaction(tx, auth.orgId);
         const requestedVolumeIds = [...body.volume_ids, ...body.volumes.map((attachment) => attachment.volume_id)];
         const rows = await tx.select().from(volumes).where(
           and(
@@ -2621,11 +2626,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
           ? poolPref.snapshotName : null;
       const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
+      const requireSharedVolumeWriteGateway = sharedVolumePlans.some((attachment) => attachment.mode === 'rw');
       const placement = pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
+            requireSharedVolumeWriteGateway,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
@@ -2633,6 +2640,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             preferTemplateId: tpl.id,
             preferSnapshotName, minSecretPolicyV,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
+            requireSharedVolumeWriteGateway,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 

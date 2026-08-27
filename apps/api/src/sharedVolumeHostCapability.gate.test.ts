@@ -42,9 +42,12 @@ test('register and heartbeat replace absent capability with v0/null', () => {
 
 test('new Shared placement, hot attach, replay, and host moves all fail closed', () => {
   expect(scheduler.match(/sharedVolumeHostSqlGate\(requiredSharedVolumeFingerprint\)/g)?.length).toBeGreaterThanOrEqual(3);
+  expect(scheduler.match(/sharedVolumeWriteGatewayHostSqlGate\(requiredSharedVolumeFingerprint\)/g)?.length).toBeGreaterThanOrEqual(3);
   expect(sandboxes).toContain('requiredSharedVolumeFingerprint: sharedVolumeFingerprint');
+  expect(sandboxes).toContain('requireSharedVolumeWriteGateway = sharedVolumePlans.some');
+  expect(sandboxes.match(/requireSharedVolumeWriteGateway,/g)?.length).toBeGreaterThanOrEqual(2);
   expect(volumes).toContain('hostSupportsSharedVolumeConfig(hostCapability, namespaceFingerprint)');
-  expect(volumes).toContain('namespaceFingerprint }');
+  expect(volumes).toContain('namespaceFingerprint, ...(sharedBody.mode === \'rw\' ? { rwGateway:');
   expect(dispatch).toContain('h.shared_volume_config_fingerprint = ${namespaceFingerprint}');
   expect(dispatch).toContain('v.storage_config_fingerprint = ${namespaceFingerprint}');
   expect(dispatch).toContain('hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)');

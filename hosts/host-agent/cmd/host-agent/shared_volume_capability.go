@@ -203,10 +203,9 @@ func sharedVolumeRcloneCompatible() bool {
 func addSharedVolumeCapability(body map[string]any) {
 	version, fingerprint := sharedVolumeCapabilityForBeat()
 	body["sharedVolumeV"] = version
-	// Mounted writes remain unavailable until the host gateway can assign a
-	// durable logical identity to every mutation and recover ambiguous provider
-	// outcomes. Reporting v0/null makes that absence explicit and retractable on
-	// every register and heartbeat; it never reuses the RO storage fingerprint.
+	// Explicit opt-in is required in addition to every ordinary Shared runtime
+	// prerequisite. The shipped/default environment reports v0/null, so landing
+	// this binary cannot admit mounted writes on its own.
 	body["sharedVolumeWriteGatewayV"] = 0
 	body["sharedVolumeWriteGatewayFingerprint"] = nil
 	if fingerprint == "" {
@@ -214,4 +213,13 @@ func addSharedVolumeCapability(body map[string]any) {
 		return
 	}
 	body["sharedVolumeConfigFingerprint"] = fingerprint
+	if version == sharedVolumeHostWireVersion && os.Geteuid() == 0 && os.Getenv("PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1") == "1" {
+		cfg, err := sharedVolumeConfigFromEnv()
+		if err == nil {
+			if gatewayFingerprint, gatewayErr := sharedVolumeWriteGatewayFingerprint(cfg); gatewayErr == nil {
+				body["sharedVolumeWriteGatewayV"] = sharedVolumeWriteGatewayVersion
+				body["sharedVolumeWriteGatewayFingerprint"] = gatewayFingerprint
+			}
+		}
+	}
 }

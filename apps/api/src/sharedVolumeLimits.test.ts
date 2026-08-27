@@ -77,22 +77,23 @@ test('snapshot manifest reservation accounts for physical metadata bytes', async
   expect(() => sharedSnapshotManifestReservationBytes(-1)).toThrow();
 });
 
-test('RW remains fail-closed by default even for an RW-capable paid tier', async () => {
+test('RW private beta remains denied for every tier without an explicit org grant', async () => {
   await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4' } } }]);
-  expect(sharedVolumeLimits(ORG).sharedVolumeAllowRwMount).toBeTrue();
+  expect(sharedVolumeLimits(ORG).sharedVolumeAllowRwMount).toBeFalse();
   expect(sharedVolumeLimits(ORG).allowRwMount).toBeFalse();
 });
 
-test('RW remains fail-closed even if an invalid legacy config row contains true', async () => {
+test('RW requires both the explicit global switch and an explicit org grant', async () => {
   await seed([
-    { key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4' } } },
+    { key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4', sharedVolumeAllowRwMount: true } } },
     { key: K.SHARED_VOLUME_RW_MOUNTS_ENABLED, value: true },
   ]);
-  expect(sharedVolumeLimits(ORG).allowRwMount).toBeFalse();
+  expect(sharedVolumeLimits(ORG).allowRwMount).toBeTrue();
 });
 
-test('RW attachment admission fails before attachment-count work', async () => {
+test('RW attachment admission is default-off and requires the explicit two-part grant', async () => {
   const { assertSharedAttachLimits } = await import('./sharedVolumeQuota');
+  await seed([]);
   let error: any;
   try {
     await assertSharedAttachLimits({ orgId: ORG, volumeId: 'vol_rw_gate', sandboxId: 'sbx_rw_gate', mode: 'rw' });
@@ -101,4 +102,9 @@ test('RW attachment admission fails before attachment-count work', async () => {
   }
   expect(error?.code).toBe('shared_volume_rw_mount_disabled');
   expect(error?.status).toBe(503);
+  await seed([
+    { key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4', sharedVolumeAllowRwMount: true } } },
+    { key: K.SHARED_VOLUME_RW_MOUNTS_ENABLED, value: true },
+  ]);
+  await expect(assertSharedAttachLimits({ orgId: ORG, volumeId: 'vol_rw_gate', sandboxId: 'sbx_rw_gate', mode: 'rw' })).resolves.toBeUndefined();
 });

@@ -87,6 +87,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeWriteGatewayVersion: boolean;
       sharedVolumeWriteGatewayFingerprint: boolean;
       sharedVolumeWriteGatewayConstraint: boolean;
+      sharedVolumeGatewayLedgerTables: number;
+      sharedVolumeGatewayReservationColumns: number;
+      sharedVolumeOneLiveRwIndex: boolean;
+      sharedVolumeGatewayDeleteFence: boolean;
+      sharedVolumeGatewayRateAction: boolean;
+      sharedVolumeGatewayHashKeyVersion: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -166,7 +172,27 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and conrelid = 'hosts'::regclass and contype = 'c'
                   and pg_get_constraintdef(oid) like '%shared_volume_write_gateway_v%'
                   and pg_get_constraintdef(oid) like '%shared_volume_write_gateway_fingerprint%'
-                  and pg_get_constraintdef(oid) like '%[0-9a-f]{64}%') as "sharedVolumeWriteGatewayConstraint"`;
+                  and pg_get_constraintdef(oid) like '%[0-9a-f]{64}%') as "sharedVolumeWriteGatewayConstraint",
+        -- 0065: durable capability/operation/target/multipart state, durable
+        -- reservation binding, and the database-enforced one-writer ceiling.
+        (select count(*)::int from pg_class
+          where relname in ('shared_volume_rw_capabilities', 'shared_volume_rw_operations',
+                            'shared_volume_rw_targets', 'shared_volume_rw_multipart_uploads',
+                            'shared_volume_rw_multipart_parts') and relkind = 'r') as "sharedVolumeGatewayLedgerTables",
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public' and table_name = 'shared_volume_quota_reservations'
+            and column_name in ('durable', 'attachment_id', 'capability_generation',
+                                'operation_key', 'state')) as "sharedVolumeGatewayReservationColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public' and indexname = 'volume_attachments_one_live_rw_per_volume_uq') as "sharedVolumeOneLiveRwIndex",
+        exists(select 1 from pg_trigger
+          where tgname = 'shared_volume_gateway_reservation_delete_fence' and not tgisinternal) as "sharedVolumeGatewayDeleteFence",
+        exists(select 1 from pg_constraint
+          where conname = 'shared_volume_rate_events_action_ck'
+            and pg_get_constraintdef(oid) like '%gateway_mutation%') as "sharedVolumeGatewayRateAction",
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public' and table_name = 'shared_volume_rw_capabilities'
+            and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -189,6 +215,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeWriteGatewayVersion: true,
       sharedVolumeWriteGatewayFingerprint: true,
       sharedVolumeWriteGatewayConstraint: true,
+      sharedVolumeGatewayLedgerTables: 5,
+      sharedVolumeGatewayReservationColumns: 5,
+      sharedVolumeOneLiveRwIndex: true,
+      sharedVolumeGatewayDeleteFence: true,
+      sharedVolumeGatewayRateAction: true,
+      sharedVolumeGatewayHashKeyVersion: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -219,7 +251,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787792400000);
+  expect(finalMigration.folderMillis).toBe(1787896800000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

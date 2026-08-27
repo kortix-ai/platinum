@@ -7,7 +7,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
-import { sharedVolumeHostSqlGate } from './sharedVolumeHostCapability';
+import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -336,6 +336,7 @@ async function tryAllocateOnAnyHost(
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
   requiredSharedVolumeFingerprint: string | null = null,
+  requireSharedVolumeWriteGateway = false,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -355,6 +356,7 @@ async function tryAllocateOnAnyHost(
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+        AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
         -- Some placements have no source-host fallback: a stopped sandbox on a
@@ -545,6 +547,7 @@ async function tryAllocateOnAnyHost(
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
      RETURNING id
   `);
   return (result as any[])[0];
@@ -593,6 +596,9 @@ export async function schedule(
     // New Shared attachments may only land where the host reports the same
     // non-secret endpoint/region/bucket/prefix identity as this CP.
     requiredSharedVolumeFingerprint?: string | null;
+    // Any create-time RW attachment requires the exact v1 gateway/fingerprint
+    // during atomic placement, not only during later command dispatch.
+    requireSharedVolumeWriteGateway?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -611,9 +617,10 @@ export async function schedule(
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
+  const requireSharedVolumeWriteGateway = req.requireSharedVolumeWriteGateway === true;
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -624,7 +631,7 @@ export async function schedule(
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway,
     );
     if (!row) return null;
   }
@@ -642,6 +649,7 @@ export async function scheduleOnHost(
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
     requiredSharedVolumeFingerprint?: string | null;
+    requireSharedVolumeWriteGateway?: boolean;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -678,6 +686,7 @@ export async function scheduleOnHost(
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${req.requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- A cordon must stop ALL new placement, not only free-choice scheduling.

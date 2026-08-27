@@ -15,7 +15,10 @@ import { sharedVolumeEnabledOrgIds, sharedVolumeLimits } from './config';
 import {
   configuredSharedVolumeFingerprint,
   hostSupportsSharedVolumeConfig,
+  hostSupportsSharedVolumeWriteGateway,
+  sharedVolumeWriteGatewayFingerprint,
   SHARED_VOLUME_HOST_WIRE_VERSION,
+  SHARED_VOLUME_WRITE_GATEWAY_WIRE_VERSION,
 } from './sharedVolumeHostCapability';
 
 export const SHARED_ATTACHMENT_DISPATCH_LIMIT = 64;
@@ -31,6 +34,7 @@ type PendingAttachment = {
   subpath: string;
   mode: 'rw' | 'ro';
   org_id: string;
+  gateway_fingerprint: string | null;
 };
 
 /**
@@ -134,11 +138,13 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
   if (!enabledOrgIds.length) return 0;
   const namespaceFingerprint = configuredSharedVolumeFingerprint();
   if (!namespaceFingerprint) return 0;
+  const writeGatewayFingerprint = sharedVolumeWriteGatewayFingerprint(namespaceFingerprint);
   const wake = new Set<string>();
   const queued = await db.transaction(async (tx) => {
     const rows = await tx.execute(sql`
       SELECT a.id, a.volume_id, a.sandbox_id, a.host_id, a.mount_path, a.subpath,
-             a.mode, v.org_id
+             a.mode, v.org_id,
+             h.shared_volume_write_gateway_fingerprint AS gateway_fingerprint
         FROM ${volumeAttachments} a
         JOIN ${volumes} v ON v.id = a.volume_id
         JOIN ${sandboxes} s ON s.id = a.sandbox_id
@@ -155,6 +161,10 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
          AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
          AND h.shared_volume_v >= ${SHARED_VOLUME_HOST_WIRE_VERSION}
          AND h.shared_volume_config_fingerprint = ${namespaceFingerprint}
+         AND (a.mode <> 'rw' OR (
+           h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_WIRE_VERSION}
+           AND h.shared_volume_write_gateway_fingerprint = ${writeGatewayFingerprint}
+         ))
          AND v.storage_config_fingerprint = ${namespaceFingerprint}
          AND v.org_id IN (${sql.join(enabledOrgIds.map((orgId) => sql`${orgId}`), sql`, `)})
          AND (${options.hostId ?? null}::text IS NULL OR a.host_id = ${options.hostId ?? null})
@@ -240,6 +250,7 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
           subpath: row.subpath,
           mode: row.mode,
           namespaceFingerprint,
+          ...(row.mode === 'rw' ? { rwGateway: { capabilityFingerprint: row.gateway_fingerprint } } : {}),
         },
       }, tx);
       await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() })
@@ -265,7 +276,7 @@ export async function moveSharedVolumeAttachmentsToHost(
   targetHostId: string,
 ): Promise<string[]> {
   const rows = await tx.execute(sql`
-    SELECT a.id, a.state, v.snapshotting_at, v.storage_config_fingerprint
+    SELECT a.id, a.state, a.mode, v.snapshotting_at, v.storage_config_fingerprint
       FROM ${volumeAttachments} a
       JOIN ${volumes} v ON v.id = a.volume_id
      WHERE a.sandbox_id = ${sandboxId}
@@ -273,7 +284,7 @@ export async function moveSharedVolumeAttachmentsToHost(
        AND v.type = 'shared'
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
-  `) as Array<{ id: string; state: string; snapshotting_at: Date | null; storage_config_fingerprint: string | null }>;
+  `) as Array<{ id: string; state: string; mode: 'ro' | 'rw'; snapshotting_at: Date | null; storage_config_fingerprint: string | null }>;
   if (!rows.length) return [];
   if (rows.some((row) => row.snapshotting_at !== null)) {
     throw new Error('cannot move sandbox while a Shared Volume snapshot operation is in progress');
@@ -285,9 +296,14 @@ export async function moveSharedVolumeAttachmentsToHost(
   const [targetHost] = await tx.select({
     sharedVolumeV: hosts.sharedVolumeV,
     sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+    sharedVolumeWriteGatewayV: hosts.sharedVolumeWriteGatewayV,
+    sharedVolumeWriteGatewayFingerprint: hosts.sharedVolumeWriteGatewayFingerprint,
   }).from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
   if (!hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)) {
     throw new Error('cannot move sandbox: target host is not configured for this Shared Volume namespace');
+  }
+  if (rows.some((row) => row.mode === 'rw') && !hostSupportsSharedVolumeWriteGateway(targetHost, namespaceFingerprint)) {
+    throw new Error('cannot move sandbox: target host does not advertise the exact Shared Volume write gateway capability');
   }
   const transitioning = rows.find((row) => row.state !== 'pending' && row.state !== 'attached');
   if (transitioning) {

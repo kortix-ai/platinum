@@ -1474,6 +1474,12 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			body := map[string]any{"ownedSandboxes": owned}
 			addSharedVolumeCapability(body)
+			// Aggregate, non-secret Shared Volume gateway telemetry. This is sent
+			// on every beat, including when no RW attachment is mounted, so a
+			// rollback or disabled gateway cannot leave stale activity/capacity
+			// values in hosts.metadata. The snapshot contains no tenant IDs,
+			// object names, provider coordinates, credentials, headers, or data.
+			body["sharedVolumeGatewayMetrics"] = sharedVolumeGatewayMetricSnapshot()
 			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 			// scheduler handed out; Local Volume admission needs what the
 			// filesystem actually reports after templates, CAS chunks and guest
@@ -4297,12 +4303,19 @@ func handle(ctx context.Context, c hostCommand) {
 			MountPath            string `json:"mountPath"`
 			Subpath              string `json:"subpath"`
 			Mode                 string `json:"mode"`
+			RWGateway            *struct {
+				CapabilityFingerprint string `json:"capabilityFingerprint"`
+			} `json:"rwGateway,omitempty"`
 		}
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid shared-volume attach payload"
 			break
 		}
-		m, err := attachSharedVolume(p.AttachmentID, p.VolumeID, p.OrganizationID, p.NamespaceFingerprint, p.SandboxID, p.MountPath, p.Subpath, p.Mode)
+		gatewaySession := sharedVolumeWriteGatewaySession{}
+		if p.RWGateway != nil {
+			gatewaySession.CapabilityFingerprint = p.RWGateway.CapabilityFingerprint
+		}
+		m, err := attachSharedVolumeWithGateway(p.AttachmentID, p.VolumeID, p.OrganizationID, p.NamespaceFingerprint, p.SandboxID, p.MountPath, p.Subpath, p.Mode, gatewaySession)
 		if err != nil {
 			errMsg = err.Error()
 		} else {

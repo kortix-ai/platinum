@@ -186,11 +186,11 @@ func TestSharedVolumeUnpublishableFuseIdentityReapsOwnedChild(t *testing.T) {
 
 func TestSharedVolumeAttachRejectsReadWriteBeforeProviderOrGuestWork(t *testing.T) {
 	_, err := attachSharedVolume("vatt_rw_gate", "vol_rw_gate", "org_rw_gate", "", "sbx_rw_gate", "/mnt/project", "", "rw")
-	if err == nil || !strings.Contains(err.Error(), "durable mutation identity and recovery proof") {
+	if err == nil || !strings.Contains(err.Error(), "missing a fresh quota-gateway capability") {
 		t.Fatalf("attach rw error=%v, want hard mounted-write quota gate", err)
 	}
 	_, err = attachSharedVolumeLocked("vatt_rw_recovery_gate", "vol_rw_recovery_gate", "org_rw_recovery_gate", strings.Repeat("a", 64), "sbx_rw_recovery_gate", "/mnt/project", "", "rw", sharedVolumeConfig{}, true)
-	if err == nil || !strings.Contains(err.Error(), "durable mutation identity and recovery proof") {
+	if err == nil || !strings.Contains(err.Error(), "without a fresh quota-gateway capability") {
 		t.Fatalf("internal recovery attach rw error=%v, want hard mounted-write quota gate", err)
 	}
 }
@@ -206,26 +206,31 @@ func TestSharedVolumeCapabilityExplicitlyRetractsWriteGateway(t *testing.T) {
 	}
 }
 
-func TestSharedVolumeRecoveryPermanentlyDrainsLegacyReadWriteAttachments(t *testing.T) {
+func TestSharedVolumeRecoveryDrainsLegacyReadWriteAndOnlyReplaysV1GatewayState(t *testing.T) {
 	src := srcOf(t, "shared_volumes.go")
 	for _, declaration := range []string{"func recoverSharedVolumesForSandbox(", "func recoverSharedVolumeReservationLocked("} {
 		recovery := funcBody(t, src, declaration)
 		rwGate := strings.Index(recovery, `if meta.Mode == "rw"`)
-		missingVMSkip := strings.Index(recovery, `if v == nil || v.apiSock == ""`)
 		currentOwnerShortcut := strings.Index(recovery, "if owner, active := activeSharedVolume(meta.AttachmentID); active {")
 		replay := strings.Index(recovery, "recoverSharedVolumeReservation(reservation)")
 		if declaration == "func recoverSharedVolumeReservationLocked(" {
 			replay = strings.Index(recovery, "attachReservedSharedVolumeLocked(meta)")
 		}
-		if rwGate < 0 || missingVMSkip < 0 || replay < 0 || rwGate > missingVMSkip || rwGate > replay {
+		gatewayGate := strings.Index(recovery, "sharedVolumeGatewayRecoverySession(meta)")
+		legacyDrain := strings.Index(recovery, "drainLegacyReadWriteSharedVolumeLockedForRecovery")
+		missingVMSkip := -1
+		if replay >= 0 {
+			missingVMSkip = strings.LastIndex(recovery[:replay], `if v == nil || v.apiSock == ""`)
+		}
+		if rwGate < 0 || gatewayGate < rwGate || legacyDrain < gatewayGate || missingVMSkip < legacyDrain || replay < missingVMSkip {
 			t.Fatalf("%s: persisted RW recovery must drain before missing-VM skip or replay", declaration)
 		}
 		if currentOwnerShortcut >= 0 && rwGate > currentOwnerShortcut {
 			t.Fatalf("%s: persisted RW recovery can reuse an active legacy writer", declaration)
 		}
 		rwBranch := recovery[rwGate:missingVMSkip]
-		if !strings.Contains(rwBranch, "drainLegacyReadWriteSharedVolumeLocked") || strings.Contains(rwBranch, "attachSharedVolumeLocked") {
-			t.Fatalf("%s: persisted RW recovery must use the permanent drain and never internal reattach", declaration)
+		if !strings.Contains(rwBranch, "gatewayErr") || !strings.Contains(rwBranch, "drainLegacyReadWriteSharedVolumeLocked") {
+			t.Fatalf("%s: persisted RW recovery must distinguish durable v1 state and permanently drain legacy state", declaration)
 		}
 	}
 	lockedAttach := funcBody(t, src, "func attachSharedVolumeLocked(")
@@ -256,6 +261,123 @@ func TestSharedVolumeRecoveryPermanentlyDrainsLegacyReadWriteAttachments(t *test
 	resume := funcBody(t, srcOf(t, "pause.go"), "func loadAndResume(")
 	if !strings.Contains(resume, "lockGuestVolumeMountNamespace(sandboxID)") {
 		t.Fatal("sandbox resume can race a positive CH-absence proof and host-only shared-volume drain")
+	}
+}
+
+func TestSharedVolumePeriodicCleanupKeepsHealthyV1GatewayWriter(t *testing.T) {
+	oldDataRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = oldDataRoot })
+	const attachmentID = "att_v1_periodic_cleanup"
+	attachmentDir := sharedVolumeAttachmentDir(attachmentID)
+	if err := os.MkdirAll(attachmentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := sharedVolumeAttachmentMeta{
+		AttachmentID: attachmentID, VolumeID: "vol_v1_periodic_cleanup", OrgID: "org_v1_periodic_cleanup", SandboxID: "sbx_v1_periodic_cleanup",
+		MountPath: "/mnt/shared", Mode: "rw", CleanupRequired: true,
+		WriteGatewaySessionID: "cap_v1", WriteGatewayGeneration: "1", WriteGatewayFingerprint: strings.Repeat("a", 64),
+	}
+	state := sharedVolumeWriteGatewayState{
+		SessionID: "cap_v1", CapabilityID: "cap_v1", Generation: "1", CapabilityFingerprint: strings.Repeat("a", 64),
+		AccessKey: "local-access", SecretKey: "local-secret", Address: "127.0.0.1:12345",
+		SpoolDir: sharedVolumeGatewaySpoolDir(attachmentID),
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attachmentDir, "attachment.json"), metaJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedVolumeGatewayStatePath(attachmentID), stateJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// This is a behavioral regression test, not a source marker: repeated
+	// periodic debt passes must leave a valid v1 attachment and its WAL in place.
+	retrySharedVolumeCleanupDebt()
+	retrySharedVolumeCleanupDebt()
+	if _, err := os.Stat(filepath.Join(attachmentDir, "attachment.json")); err != nil {
+		t.Fatalf("periodic cleanup drained healthy v1 metadata: %v", err)
+	}
+	if _, err := os.Stat(sharedVolumeGatewayStatePath(attachmentID)); err != nil {
+		t.Fatalf("periodic cleanup drained healthy v1 gateway WAL: %v", err)
+	}
+	if _, err := sharedVolumeGatewayRecoverySession(meta); err != nil {
+		t.Fatalf("healthy v1 recovery session no longer validates: %v", err)
+	}
+	// The virtiofs crash path uses the same two-record proof before choosing a
+	// gateway remount over the permanent legacy drain.
+	mount := &sharedVolumeMount{AttachmentID: attachmentID, VolumeID: meta.VolumeID, OrgID: meta.OrgID, SandboxID: meta.SandboxID, Mode: "rw"}
+	session, err := sharedVolumeGatewaySessionForVirtiofsRemediation(mount)
+	if err != nil || session.SessionID != meta.WriteGatewaySessionID || session.Generation != meta.WriteGatewayGeneration {
+		t.Fatalf("valid v1 virtiofs remediation was not admitted: session=%#v err=%v", session, err)
+	}
+	mount.VolumeID = "vol_wrong"
+	if _, err := sharedVolumeGatewaySessionForVirtiofsRemediation(mount); err == nil {
+		t.Fatal("virtiofs remediation accepted mismatched active attachment metadata")
+	}
+}
+
+func TestSharedVolumeGracefulRestartPreservesOnlyValidV1GatewaySpool(t *testing.T) {
+	oldDataRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = oldDataRoot })
+	const attachmentID = "att_v1_graceful_restart"
+	attachmentDir := sharedVolumeAttachmentDir(attachmentID)
+	if err := os.MkdirAll(attachmentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := sharedVolumeAttachmentMeta{
+		AttachmentID: attachmentID, VolumeID: "vol_v1_graceful_restart", OrgID: "org_v1_graceful_restart", SandboxID: "sbx_v1_graceful_restart",
+		MountPath: "/mnt/shared", Mode: "rw", WriteGatewaySessionID: "cap_restart", WriteGatewayGeneration: "7", WriteGatewayFingerprint: strings.Repeat("b", 64),
+	}
+	state := sharedVolumeWriteGatewayState{
+		SessionID: "cap_restart", CapabilityID: "cap_restart", Generation: "7", CapabilityFingerprint: strings.Repeat("b", 64),
+		AccessKey: "local-access", SecretKey: "local-secret", Address: "127.0.0.1:12345", SpoolDir: sharedVolumeGatewaySpoolDir(attachmentID),
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedVolumeMetaPath(attachmentID), metaJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedVolumeGatewayStatePath(attachmentID), stateJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mount := &sharedVolumeMount{
+		AttachmentID: attachmentID, VolumeID: meta.VolumeID, OrgID: meta.OrgID, SandboxID: meta.SandboxID, Mode: "rw",
+		// A stale in-memory value must be replaced only after the durable proof
+		// succeeds. It cannot select a different CP generation during restart.
+		WriteGatewaySession: sharedVolumeWriteGatewaySession{SessionID: "stale", Generation: "0"},
+	}
+	for attempt := 0; attempt != 2; attempt++ {
+		session, ok := preserveSharedVolumeGatewayForRestart(mount)
+		if !ok {
+			t.Fatalf("valid v1 writer was not preserved on graceful restart attempt %d", attempt+1)
+		}
+		if session.SessionID != meta.WriteGatewaySessionID || session.Generation != meta.WriteGatewayGeneration || mount.WriteGatewaySession != session || !mount.preserveGatewaySpool {
+			t.Fatalf("graceful restart did not retain exact durable generation: session=%#v mount=%#v preserve=%v", session, mount.WriteGatewaySession, mount.preserveGatewaySpool)
+		}
+		if _, err := os.Stat(sharedVolumeGatewayStatePath(attachmentID)); err != nil {
+			t.Fatalf("graceful restart discarded durable gateway state: %v", err)
+		}
+	}
+
+	legacy := &sharedVolumeMount{AttachmentID: "att_legacy_graceful_restart", VolumeID: meta.VolumeID, OrgID: meta.OrgID, SandboxID: meta.SandboxID, Mode: "rw"}
+	if _, ok := preserveSharedVolumeGatewayForRestart(legacy); ok || legacy.preserveGatewaySpool {
+		t.Fatal("graceful restart preserved a writer without valid v1 durable state")
 	}
 }
 
@@ -1436,6 +1558,40 @@ func TestSharedVolumeRCSocketIsPrivateUnixTransport(t *testing.T) {
 	args := sharedVolumeFuseArgs(sharedVolumeConfig{Bucket: "bucket"}, "orgs/o/volumes/v/data", "/mnt/fuse", "/root/rclone.conf", "/cache", socket, false)
 	if got := sharedVolumeArgValue(args, "--rc-addr"); got != "unix://"+socket || strings.Contains(got, "127.0.0.1") {
 		t.Fatalf("rclone RC address=%q want Unix socket only", got)
+	}
+}
+
+func TestSharedVolumeRCStatsAcceptsVFSOffAndDrainStillFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "rclone.rc.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"inUse":1,"metadataCache":{"dirs":1,"files":0}}`))
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stats, err := sharedVolumeRCStats(ctx, socket)
+	if err != nil {
+		t.Fatalf("VFS-off RC readiness: %v", err)
+	}
+	if stats.DiskCache != nil {
+		t.Fatalf("VFS-off stats unexpectedly reported disk cache: %#v", stats.DiskCache)
+	}
+
+	original := sharedVolumeRCStatsFn
+	sharedVolumeRCStatsFn = func(context.Context, string) (sharedVolumeVFSStats, error) { return stats, nil }
+	t.Cleanup(func() { sharedVolumeRCStatsFn = original })
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer drainCancel()
+	if err := waitForSharedVolumeRcloneDrain(drainCtx, "att_vfs_off", socket); err == nil || !strings.Contains(err.Error(), "omitted disk cache") {
+		t.Fatalf("RO/direct-S3 drain accepted missing disk cache: %v", err)
 	}
 }
 

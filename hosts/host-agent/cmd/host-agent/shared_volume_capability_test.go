@@ -9,18 +9,27 @@ import (
 )
 
 func TestSharedVolumeConfigFingerprintStableVector(t *testing.T) {
-	fingerprint, err := sharedVolumeConfigFingerprint(sharedVolumeConfig{
+	c := sharedVolumeConfig{
 		Endpoint: "HTTPS://S3.Example.Test:443/base/",
 		Region:   "fr-par",
 		Bucket:   "volume-bucket",
 		Prefix:   "/shared-v1/",
-	})
+	}
+	fingerprint, err := sharedVolumeConfigFingerprint(c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const want = "2fe13072970a7300bfdd5e28419fe4e9596ea94b5957cb9ef0ef770bc0071bfd"
 	if fingerprint != want {
 		t.Fatalf("fingerprint=%q want %q", fingerprint, want)
+	}
+	gatewayFingerprint, err := sharedVolumeWriteGatewayFingerprint(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const gatewayWant = "195f3886ae5ba8c63157653d6f8a21b274705ebdfb97795644fc765a8ee8cb52"
+	if gatewayFingerprint != gatewayWant {
+		t.Fatalf("write gateway fingerprint=%q want %q", gatewayFingerprint, gatewayWant)
 	}
 }
 

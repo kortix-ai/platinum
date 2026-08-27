@@ -61,6 +61,7 @@ import {
   repairLegacySharedVolumeReplayAttachments,
   sharedVolumeAttachmentManifest,
 } from './sharedVolumeAttachmentDispatch';
+import { revokeOrphanedOpeningSharedVolumeGateways } from './sharedVolumeWriteGateway';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -635,6 +636,17 @@ export async function reconcileSharedVolumeUsage(): Promise<void> {
         let capBreach = false;
         const limits = sharedVolumeLimits(orgId);
         for (const volume of rows) {
+          const activeWriter = await db.execute(sql`
+            SELECT 1
+              FROM shared_volume_rw_capabilities c
+             WHERE c.volume_id = ${volume.id}
+               AND c.state IN ('open', 'closing')
+             LIMIT 1
+          `) as Array<{ '?column?': number }>;
+          // A provider list can race a mounted commit. Never overwrite the
+          // ledger's exact delta with a stale projection while the RW epoch is
+          // live; the next idle pass repairs any residual drift.
+          if (activeWriter.length) continue;
           const store = openSharedVolumeStorage(orgId, volume.id);
           if (!store) throw new Error('shared volume object storage unavailable');
           const [actual, live] = await Promise.all([store.physicalUsage(), store.usage()]);
@@ -648,7 +660,10 @@ export async function reconcileSharedVolumeUsage(): Promise<void> {
           SELECT
             COALESCE((SELECT SUM(usage_bytes) FROM volumes WHERE org_id = ${orgId} AND type = 'shared' AND deletion_completed_at IS NULL), 0)::bigint
             + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots WHERE org_id = ${orgId} AND type = 'shared' AND deleted_at IS NULL), 0)::bigint
-            + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations WHERE org_id = ${orgId} AND expires_at > NOW()), 0)::bigint AS bytes
+            + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations
+                         WHERE org_id = ${orgId}
+                           AND ((durable AND state IN ('active', 'ambiguous'))
+                             OR (NOT durable AND state = 'active' AND expires_at > NOW()))), 0)::bigint AS bytes
         `) as Array<{ bytes: string | number }>;
         const accountedBytes = Number(accounted[0]?.bytes ?? 0);
         const driftBytes = actualBytes - accountedBytes;
@@ -695,6 +710,8 @@ export async function selectSharedVolumeUsageOrgIds(limit = 200): Promise<Array<
  * the host payload makes recovery independent of the original HTTP worker.
  */
 export async function reconcileSharedVolumeAttachments(): Promise<void> {
+  const revokedOpenings = await revokeOrphanedOpeningSharedVolumeGateways();
+  if (revokedOpenings) console.warn(`[reconciler] revoked ${revokedOpenings} terminal zero-operation Shared Volume gateway opening(s)`);
   // Rolling repair for rows written by the pre-replay state machine. Those
   // rows advertised `attached` plus this exact error after a failed start, so
   // neither terminal-command reconciliation nor the pending dispatcher could

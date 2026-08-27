@@ -238,9 +238,9 @@ describe('newly bounded billing numbers', () => {
 });
 
 describe('the validation hook itself', () => {
-  test('mounted Shared Volume RW cannot be enabled by config', () => {
+  test('mounted Shared Volume RW switch is boolean and default-off', () => {
     expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, false)).toBeNull();
-    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, true)).toContain('durable mutation identity');
+    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, true)).toBeNull();
   });
 
   test('coarse type checks still run before the shape validator', () => {
@@ -271,7 +271,6 @@ describe('the validation hook itself', () => {
       // all, and a typo that silently fell back to a default would either meter
       // nothing or meter everything.
       'billing.write_mode',
-      'flags.shared_volume_rw_mounts_enabled',
       // The two limits blobs decide customer quotas and are admin-editable, so
       // they get the same write-time shape check the money keys have. Without
       // one, a typo fell through to the defaults and looked applied.

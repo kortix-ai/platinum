@@ -420,6 +420,21 @@ export class SharedVolumeStorage {
       }
       cursor = page.nextCursor;
     } while (cursor);
+
+    // The host gateway uses an operation-scoped staging object outside the
+    // tenant-visible prefix. It normally deletes synchronously, but a crash or
+    // lost DELETE response must remain visible to physical drift accounting.
+    const gatewayStagingPrefix = `${this.cfg.prefix}/.platinum-gateway/staging/${this.volumeId}/`;
+    cursor = undefined;
+    do {
+      const page = await this.listRecursive(gatewayStagingPrefix, cursor, 1000);
+      for (const entry of page.entries) {
+        if (!entry.key.startsWith(gatewayStagingPrefix)) continue;
+        sizeBytes += entry.size;
+        objectCount += 1;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
     return { sizeBytes, objectCount };
   }
 

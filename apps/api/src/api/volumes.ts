@@ -27,6 +27,7 @@ import {
   admitSharedSnapshot,
   assertMountedVolumeCountInTransaction,
   assertSharedAttachLimitsInTransaction,
+  lockSharedVolumeOrgInTransaction,
   createSharedVolumeWithLimits,
   refreshSharedVolumeReservation,
   releaseSharedVolumeReservation,
@@ -38,6 +39,7 @@ import {
 import {
   configuredSharedVolumeFingerprint,
   hostSupportsSharedVolumeConfig,
+  hostSupportsSharedVolumeWriteGateway,
   sharedVolumeStorageBindingMatches,
 } from '../sharedVolumeHostCapability';
 import { wakeHost } from '../commandWake';
@@ -1038,6 +1040,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // read `v`, then we would insert a live attachment and enqueue a mount
       // for a deleted volume.
       const admitted = await db.transaction(async (tx) => {
+        // Gateway mutations use org -> volume -> attachment. Establish the
+        // same order before taking sandbox/volume row locks or an attach can
+        // deadlock with a concurrent reservation.
+        await lockSharedVolumeOrgInTransaction(tx, v.orgId);
         const lockedSandbox = await tx.execute(sqlExpr`
           SELECT id, state, host_id, deleted_at
             FROM ${sandboxes}
@@ -1051,8 +1057,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const [hostCapability] = await tx.select({
           sharedVolumeV: hosts.sharedVolumeV,
           sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+          sharedVolumeWriteGatewayV: hosts.sharedVolumeWriteGatewayV,
+          sharedVolumeWriteGatewayFingerprint: hosts.sharedVolumeWriteGatewayFingerprint,
         }).from(hosts).where(eq(hosts.id, sandboxRow.host_id)).limit(1);
         if (!hostSupportsSharedVolumeConfig(hostCapability, namespaceFingerprint)) return { kind: 'host_incompatible' as const };
+        if (sharedBody.mode === 'rw' && !hostSupportsSharedVolumeWriteGateway(hostCapability, namespaceFingerprint)) return { kind: 'host_write_gateway_incompatible' as const };
         if (await sandboxVolumeCaptureInFlight(tx, sharedSbx.id)) return { kind: 'capture_busy' as const };
         const locked = await tx.execute(sqlExpr`
           SELECT id, deleted_at, snapshotting_at
@@ -1068,7 +1077,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (await sandboxVolumeMountPathCollision(tx, sharedSbx.id, sharedBody.mount_path)) return { kind: 'collision' as const };
         try {
           const [inserted] = await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sandboxRow.host_id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' }).returning();
-          const commandId = await enqueueHostCommand({ hostId: sandboxRow.host_id, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, namespaceFingerprint } }, tx);
+          const commandId = await enqueueHostCommand({ hostId: sandboxRow.host_id, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, namespaceFingerprint, ...(sharedBody.mode === 'rw' ? { rwGateway: { capabilityFingerprint: hostCapability.sharedVolumeWriteGatewayFingerprint } } : {}) } }, tx);
           const [attachment] = await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId)).returning();
           return { kind: 'ok' as const, commandId, attachment: attachment ?? inserted! };
         } catch (error: any) {
@@ -1086,6 +1095,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'limit') return c.json(admitted.limited.body, admitted.limited.status as any);
       if (admitted.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: admitted.state }, 409);
       if (admitted.kind === 'host_incompatible') return c.json({ error: 'sandbox host is not configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible' }, 409);
+      if (admitted.kind === 'host_write_gateway_incompatible') return c.json({ error: 'sandbox host does not advertise the exact Shared Volume write gateway capability', code: 'shared_volume_write_gateway_incompatible' }, 409);
       if (admitted.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
       if (admitted.kind === 'snapshotting') return c.json({ error: 'shared volume is snapshotting; read/write attachments are temporarily blocked' }, 409);
@@ -1777,6 +1787,12 @@ async function withSharedWriteLease<T>(volumeId: string, fn: (guard: () => Promi
     `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
     if (!rows[0] || rows[0].deleted_at) throw new SharedVolumeNotFoundError('volume not found');
     if (rows[0].snapshotting_at) throw new SharedVolumeSnapshotBusyError();
+    const mountedWriter = await tx.execute(sqlExpr`
+      SELECT 1 FROM shared_volume_rw_capabilities
+       WHERE volume_id = ${volumeId} AND state IN ('opening', 'open', 'closing')
+       LIMIT 1
+    `) as Array<{ '?column?': number }>;
+    if (mountedWriter.length) throw new SharedVolumeWriteBusyError();
     await tx.delete(volumeWriteLeases).where(and(
       eq(volumeWriteLeases.volumeId, volumeId),
       sqlExpr`${volumeWriteLeases.expiresAt} <= NOW()`,
@@ -1791,7 +1807,8 @@ async function withSharedWriteLease<T>(volumeId: string, fn: (guard: () => Promi
     // Direct mutations are deliberately serialized for private beta. Quota
     // admission reads exact S3 usage inside this lease; allowing two uploads
     // to read the same starting usage lets both independently fit and jointly
-    // exceed size_gb. Mounted writes remain explicitly advisory/unmetered.
+    // exceed size_gb. A live mounted writer is mutually exclusive with this
+    // lease and reserves through the durable gateway ledger instead.
     if (active.length) throw new SharedVolumeWriteBusyError();
     await tx.insert(volumeWriteLeases).values({
       id: leaseId,
@@ -1820,6 +1837,12 @@ async function withSharedWriteLease<T>(volumeId: string, fn: (guard: () => Promi
          FOR UPDATE
       `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
       if (!rows[0] || rows[0].deleted_at || rows[0].snapshotting_at) return false;
+      const mountedWriter = await tx.execute(sqlExpr`
+        SELECT 1 FROM shared_volume_rw_capabilities
+         WHERE volume_id = ${volumeId} AND state IN ('opening', 'open', 'closing')
+         LIMIT 1
+      `) as Array<{ '?column?': number }>;
+      if (mountedWriter.length) return false;
       const renewed = await tx.update(volumeWriteLeases)
         .set({ expiresAt: new Date(Date.now() + leaseMs) })
         .where(and(

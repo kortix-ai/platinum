@@ -343,25 +343,25 @@ export const SHARED_VOLUME_TIER_DEFAULTS = {
   t2: {
     sharedVolumeMaxCount: 3, sharedVolumeMaxTotalGiB: 50, sharedVolumeMaxSizeGiB: 25,
     sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
     sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
   },
   t3: {
     sharedVolumeMaxCount: 10, sharedVolumeMaxTotalGiB: 250, sharedVolumeMaxSizeGiB: 100,
     sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
     sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
   },
   t4: {
     sharedVolumeMaxCount: 20, sharedVolumeMaxTotalGiB: 1024, sharedVolumeMaxSizeGiB: 250,
     sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
     sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
   },
   enterprise: {
     sharedVolumeMaxCount: 50, sharedVolumeMaxTotalGiB: 5120, sharedVolumeMaxSizeGiB: 500,
     sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: true,
+    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
     sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
   },
 } as const;
@@ -674,10 +674,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.shared_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume creation switch. Reads and deletes remain available while disabled.' },
   'flags.shared_volume_rw_mounts_enabled': {
     type: 'boolean', default: false, category: 'flags',
-    description: 'Unavailable: mounted Shared Volume read/write must remain OFF until the host gateway has durable mutation identity and recovery proof.',
-    validate: (value) => value === true
-      ? 'read-write Shared Volume mounts cannot be enabled until the host gateway has durable mutation identity and recovery proof'
-      : null,
+    description: 'Global admission switch for the versioned host-local Shared Volume write gateway. OFF by default and still requires exact fresh host capability plus per-org/tier permission.',
   },
   'flags.shared_volume_snapshots_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume snapshot creation switch. Snapshot reads/deletes remain available while disabled.' },
   'flags.shared_volume_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency Shared Volume write/snapshot lock. Reads, detach, and deletes remain available.' },
@@ -1456,11 +1453,7 @@ export function sharedVolumeLimits(orgId: string): SharedVolumeLimits {
     sharedVolumeSnapshotPerTenMinutes: numeric('sharedVolumeSnapshotPerTenMinutes'),
     sharedVolumeSnapshotPerDay: numeric('sharedVolumeSnapshotPerDay'),
     allowCreate: cfgBool(K.SHARED_VOLUME_CREATION_ENABLED) && !emergencyWriteLock,
-    // Defense in depth: config validation rejects true, but admission must not
-    // depend on every caller having used the validated write path. Normal
-    // rclone UNSIGNED-PAYLOAD PUTs do not carry a collision-safe logical
-    // operation identity, so mounted writes remain unavailable.
-    allowRwMount: false,
+    allowRwMount: cfgBool(K.SHARED_VOLUME_RW_MOUNTS_ENABLED) && tierAllowsRw && !emergencyWriteLock,
     allowSnapshots: cfgBool(K.SHARED_VOLUME_SNAPSHOTS_ENABLED) && !emergencyWriteLock,
     emergencyWriteLock,
   };

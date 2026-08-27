@@ -11,6 +11,11 @@ import { hosts } from './db/schema';
 import { sharedVolumeS3Cfg, type SharedVolumeS3Cfg } from './sharedVolumeStorage';
 
 export const SHARED_VOLUME_HOST_WIRE_VERSION = 1;
+export const SHARED_VOLUME_WRITE_GATEWAY_WIRE_VERSION = 1;
+export const SHARED_VOLUME_WRITE_GATEWAY_ATTACHMENT_SPOOL_BYTES = 1_073_741_824;
+export const SHARED_VOLUME_WRITE_GATEWAY_PART_MAX_BYTES = 268_435_456;
+export const SHARED_VOLUME_WRITE_GATEWAY_HOST_SPOOL_BYTES = 4_294_967_296;
+export const SHARED_VOLUME_WRITE_GATEWAY_HOST_MAX_UPLOADS = 8;
 
 export function canonicalSharedVolumeEndpoint(endpoint: string): string | null {
   const raw = endpoint.trim();
@@ -49,7 +54,26 @@ export function configuredSharedVolumeFingerprint(env: Record<string, string | u
 export type SharedVolumeHostCapability = {
   sharedVolumeV?: number | null;
   sharedVolumeConfigFingerprint?: string | null;
+  sharedVolumeWriteGatewayV?: number | null;
+  sharedVolumeWriteGatewayFingerprint?: string | null;
 };
+
+export function sharedVolumeWriteGatewayFingerprint(storageFingerprint: string | null): string | null {
+  if (!storageFingerprint || !/^[0-9a-f]{64}$/.test(storageFingerprint)) return null;
+  const material = `sv-write-gateway-v=1|storage=${storageFingerprint}|loopback=1|virtual-multipart=1|vfs=off|upload-cutoff=0|transfers=1|upload-concurrency=1|attachment-spool=${SHARED_VOLUME_WRITE_GATEWAY_ATTACHMENT_SPOOL_BYTES}|part-max=${SHARED_VOLUME_WRITE_GATEWAY_PART_MAX_BYTES}|host-spool=${SHARED_VOLUME_WRITE_GATEWAY_HOST_SPOOL_BYTES}|host-uploads=${SHARED_VOLUME_WRITE_GATEWAY_HOST_MAX_UPLOADS}`;
+  return createHash('sha256').update(material, 'utf8').digest('hex');
+}
+
+export function hostSupportsSharedVolumeWriteGateway(
+  host: SharedVolumeHostCapability | null | undefined,
+  storageFingerprint: string | null,
+): boolean {
+  const expected = sharedVolumeWriteGatewayFingerprint(storageFingerprint);
+  return !!expected
+    && hostSupportsSharedVolumeConfig(host, storageFingerprint)
+    && host?.sharedVolumeWriteGatewayV === SHARED_VOLUME_WRITE_GATEWAY_WIRE_VERSION
+    && host?.sharedVolumeWriteGatewayFingerprint === expected;
+}
 
 export type SharedVolumeStorageBinding = {
   storageConfigFingerprint?: string | null;
@@ -76,4 +100,14 @@ export function sharedVolumeHostSqlGate(expectedFingerprint: string | null) {
   if (!expectedFingerprint) return sql`false`;
   return sql`${hosts.sharedVolumeV} >= ${SHARED_VOLUME_HOST_WIRE_VERSION}
     AND ${hosts.sharedVolumeConfigFingerprint} = ${expectedFingerprint}`;
+}
+
+/** Placement gate for the enabled RW datapath. RO callers deliberately use
+ * only sharedVolumeHostSqlGate so legacy compatible RO capacity is preserved. */
+export function sharedVolumeWriteGatewayHostSqlGate(storageFingerprint: string | null) {
+  const gatewayFingerprint = sharedVolumeWriteGatewayFingerprint(storageFingerprint);
+  if (!gatewayFingerprint) return sql`false`;
+  return sql`${sharedVolumeHostSqlGate(storageFingerprint)}
+    AND ${hosts.sharedVolumeWriteGatewayV} = ${SHARED_VOLUME_WRITE_GATEWAY_WIRE_VERSION}
+    AND ${hosts.sharedVolumeWriteGatewayFingerprint} = ${gatewayFingerprint}`;
 }

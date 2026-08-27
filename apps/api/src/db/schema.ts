@@ -915,9 +915,9 @@ export const volumes = pgTable('volumes', {
   deletionStartedAt: timestamp('deletion_started_at', { withTimezone: true }),
   deletionCompletedAt: timestamp('deletion_completed_at', { withTimezone: true }),
   deletionError: text('deletion_error'),
-  // Observable accounting is refreshed after every direct file API mutation.
-  // Mount-side writes bypass the control plane, so this is deliberately not a
-  // billing-grade hard quota until the host reports usage as well.
+  // Observable accounting is refreshed after direct API mutations and after a
+  // provider-confirmed mounted-write gateway commit. File bytes never traverse
+  // the control plane; only quota reservations and logical deltas do.
   usageBytes: bigint('usage_bytes', { mode: 'number' }).notNull().default(0),
   objectCount: integer('object_count').notNull().default(0),
   usageUpdatedAt: timestamp('usage_updated_at', { withTimezone: true }),
@@ -957,6 +957,11 @@ export const volumeAttachments = pgTable('volume_attachments', {
   state: text('state').notNull().default('pending'), // pending | attached | detaching | detached | failed
   error: text('error'),
   operationCommandId: text('operation_command_id'),
+  // A RW delivery gets a fresh session/generation. They are deliberately
+  // independent of the attachment id so a stale command cannot regain write
+  // authority after detach, move, or recovery.
+  gatewaySessionId: text('gateway_session_id'),
+  gatewayGeneration: bigint('gateway_generation', { mode: 'number' }).notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   attachedAt: timestamp('attached_at', { withTimezone: true }),
   detachedAt: timestamp('detached_at', { withTimezone: true }),
@@ -974,6 +979,7 @@ export const volumeAttachments = pgTable('volume_attachments', {
   volumeStateIdx: index('volume_attachments_volume_state_idx').on(t.volumeId, t.state),
   sandboxStateIdx: index('volume_attachments_sandbox_state_idx').on(t.sandboxId, t.state),
   operationCommandIdx: index('volume_attachments_operation_command_idx').on(t.operationCommandId).where(sql`${t.operationCommandId} is not null`),
+  gatewaySessionUq: uniqueIndex('volume_attachments_gateway_session_uq').on(t.gatewaySessionId).where(sql`${t.gatewaySessionId} is not null`),
   modeCk: check('volume_attachments_mode_ck', sql`${t.mode} in ('rw', 'ro')`),
   stateCk: check('volume_attachments_state_ck', sql`${t.state} in ('pending', 'attached', 'detaching', 'detached', 'failed')`),
 }));
@@ -1138,11 +1144,118 @@ export const sharedVolumeQuotaReservations = pgTable('shared_volume_quota_reserv
   // cross-replica races against the logical per-volume maximum.
   volumeBytes: bigint('volume_bytes', { mode: 'number' }).notNull().default(0),
   objectCount: integer('object_count').notNull().default(0),
+  // Durable rows represent an S3 outcome that might already exist. They never
+  // age out: a timeout is accounted until provider evidence resolves it.
+  durable: boolean('durable').notNull().default(false),
+  attachmentId: text('attachment_id'),
+  capabilityGeneration: text('capability_generation'),
+  operationKey: text('operation_key'),
+  state: text('state').notNull().default('active'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
 }, (t) => ({
   orgExpiryIdx: index('shared_volume_quota_reservations_org_expiry_idx').on(t.orgId, t.expiresAt),
+  gatewayOperationUq: uniqueIndex('shared_volume_quota_reservations_gateway_operation_uq')
+    .on(t.attachmentId, t.capabilityGeneration, t.operationKey)
+    .where(sql`${t.attachmentId} is not null and ${t.operationKey} is not null`),
   nonNegativeCk: check('shared_volume_quota_reservations_nonnegative_ck', sql`${t.bytes} >= 0 AND ${t.volumeBytes} >= 0 AND ${t.objectCount} >= 0`),
+}));
+
+// The CP stores authorization/accounting facts only. Object bytes, S3
+// credentials and signed headers remain on the host-local gateway.
+export const sharedVolumeRwCapabilities = pgTable('shared_volume_rw_capabilities', {
+  id: text('id').primaryKey(),
+  hostId: text('host_id').notNull(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'restrict' }),
+  attachmentId: text('attachment_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  generation: text('generation').notNull(),
+  storageConfigFingerprint: text('storage_config_fingerprint').notNull(),
+  gatewayFingerprint: text('gateway_fingerprint').notNull(),
+  objectHashKeyVersion: text('object_hash_key_version').notNull(),
+  state: text('state').notNull().default('opening'),
+  openedAt: timestamp('opened_at', { withTimezone: true }).defaultNow().notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  attachmentGenerationUq: uniqueIndex('shared_volume_rw_capabilities_generation_uq').on(t.attachmentId, t.generation),
+  oneOpenVolumeUq: uniqueIndex('shared_volume_rw_capabilities_one_open_volume_uq').on(t.volumeId).where(sql`${t.state} in ('opening', 'open', 'closing')`),
+}));
+
+export const sharedVolumeRwOperations = pgTable('shared_volume_rw_operations', {
+  id: text('id').primaryKey(),
+  capabilityId: text('capability_id').notNull().references(() => sharedVolumeRwCapabilities.id, { onDelete: 'restrict' }),
+  hostId: text('host_id').notNull(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'restrict' }),
+  attachmentId: text('attachment_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  generation: text('generation').notNull(),
+  operationKey: text('operation_key').notNull(),
+  kind: text('kind').notNull(),
+  // HMAC of the canonical key, never the tenant object path.
+  objectKey: text('object_key').notNull(),
+  // CP-issued virtual multipart identity. It is intentionally not a provider
+  // upload id: the host flushes the bounded spool as one staged PutObject.
+  uploadKey: text('upload_key'),
+  state: text('state').notNull().default('reserved'),
+  reservationId: text('reservation_id').references(() => sharedVolumeQuotaReservations.id, { onDelete: 'restrict' }),
+  requestedBytes: bigint('requested_bytes', { mode: 'number' }).notNull().default(0),
+  requestedObjectDelta: integer('requested_object_delta').notNull().default(0),
+  actualBytesDelta: bigint('actual_bytes_delta', { mode: 'number' }),
+  actualObjectDelta: integer('actual_object_delta'),
+  providerRequestId: text('provider_request_id'),
+  completionManifest: jsonb('completion_manifest').$type<Array<{ partNumber: number; etag: string }>>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+}, (t) => ({
+  identityUq: uniqueIndex('shared_volume_rw_operations_identity_uq').on(t.attachmentId, t.generation, t.operationKey),
+  capabilityStateIdx: index('shared_volume_rw_operations_capability_state_idx').on(t.capabilityId, t.state),
+}));
+
+// The target owner is intentionally separate from operation idempotency: after
+// a lost provider response, a new same-path write is refused until recovery
+// resolves the old evidence instead of overwriting it.
+export const sharedVolumeRwTargets = pgTable('shared_volume_rw_targets', {
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'restrict' }),
+  targetHash: text('target_hash').notNull(),
+  operationId: text('operation_id').notNull().references(() => sharedVolumeRwOperations.id, { onDelete: 'restrict' }),
+  attachmentId: text('attachment_id').notNull(),
+  generation: text('generation').notNull(),
+  state: text('state').notNull().default('reserved'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.targetHash] }) }));
+
+export const sharedVolumeRwMultipartUploads = pgTable('shared_volume_rw_multipart_uploads', {
+  capabilityId: text('capability_id').notNull().references(() => sharedVolumeRwCapabilities.id, { onDelete: 'restrict' }),
+  uploadKey: text('upload_key').notNull(),
+  targetHash: text('target_hash').notNull(),
+  oldSizeBytes: bigint('old_size_bytes', { mode: 'number' }).notNull().default(0),
+  oldObjectExists: boolean('old_object_exists').notNull().default(false),
+  state: text('state').notNull().default('creating'),
+  createOperationId: text('create_operation_id').notNull().references(() => sharedVolumeRwOperations.id, { onDelete: 'restrict' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.capabilityId, t.uploadKey] }),
+}));
+
+export const sharedVolumeRwMultipartParts = pgTable('shared_volume_rw_multipart_parts', {
+  capabilityId: text('capability_id').notNull().references(() => sharedVolumeRwCapabilities.id, { onDelete: 'restrict' }),
+  uploadKey: text('upload_key').notNull(),
+  partNumber: integer('part_number').notNull(),
+  attempt: integer('attempt').notNull().default(1),
+  isCurrent: boolean('is_current').notNull().default(false),
+  operationId: text('operation_id').notNull().references(() => sharedVolumeRwOperations.id, { onDelete: 'restrict' }),
+  reservationId: text('reservation_id').references(() => sharedVolumeQuotaReservations.id, { onDelete: 'restrict' }),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+  state: text('state').notNull().default('reserved'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.capabilityId, t.uploadKey, t.partNumber, t.attempt] }),
+  currentUq: uniqueIndex('shared_volume_rw_multipart_parts_current_uq').on(t.capabilityId, t.uploadKey, t.partNumber).where(sql`${t.isCurrent}`),
 }));
 
 // Database-backed rate windows are intentionally not in-memory: multiple CP
@@ -1150,11 +1263,11 @@ export const sharedVolumeQuotaReservations = pgTable('shared_volume_quota_reserv
 export const sharedVolumeRateEvents = pgTable('shared_volume_rate_events', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
-  action: text('action').notNull(), // volume_create | snapshot_create
+  action: text('action').notNull(), // volume_create | snapshot_create | gateway_mutation
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgActionTimeIdx: index('shared_volume_rate_events_org_action_time_idx').on(t.orgId, t.action, t.createdAt.desc()),
-  actionCk: check('shared_volume_rate_events_action_ck', sql`${t.action} in ('volume_create', 'snapshot_create')`),
+  actionCk: check('shared_volume_rate_events_action_ck', sql`${t.action} in ('volume_create', 'snapshot_create', 'gateway_mutation')`),
 }));
 
 // Reconciliation records the last actual object-store observation. The global

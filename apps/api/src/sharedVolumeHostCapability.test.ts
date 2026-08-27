@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import {
   canonicalSharedVolumeEndpoint,
   configuredSharedVolumeFingerprint,
+  hostSupportsSharedVolumeWriteGateway,
   hostSupportsSharedVolumeConfig,
   sharedVolumeConfigFingerprintFromCfg,
+  sharedVolumeWriteGatewayFingerprint,
   sharedVolumeStorageBindingMatches,
 } from './sharedVolumeHostCapability';
 
@@ -29,6 +31,18 @@ describe('Shared Volume host/config fingerprint', () => {
     };
     expect(configuredSharedVolumeFingerprint({ ...base, PT_VOLUME_S3_ACCESS_KEY: 'first', PT_VOLUME_S3_SECRET_KEY: 'one' }))
       .toBe(configuredSharedVolumeFingerprint({ ...base, PT_VOLUME_S3_ACCESS_KEY: 'second', PT_VOLUME_S3_SECRET_KEY: 'two' }));
+  });
+
+  test('write-gateway fingerprint pins every v1 safety/resource control', () => {
+    const storage = sharedVolumeConfigFingerprintFromCfg(cfg)!;
+    const gateway = sharedVolumeWriteGatewayFingerprint(storage)!;
+    expect(gateway).toBe('195f3886ae5ba8c63157653d6f8a21b274705ebdfb97795644fc765a8ee8cb52');
+    expect(hostSupportsSharedVolumeWriteGateway({
+      sharedVolumeV: 1,
+      sharedVolumeConfigFingerprint: storage,
+      sharedVolumeWriteGatewayV: 1,
+      sharedVolumeWriteGatewayFingerprint: gateway,
+    }, storage)).toBeTrue();
   });
 
   test('fails closed on absent, rolled-back, mismatched hosts and volumes', () => {

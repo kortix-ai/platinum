@@ -18,7 +18,7 @@ Volumes are feature-gated per org. Manage them in the [dashboard](https://platin
 ## Constraints
 
 - Local Volumes attach to one sandbox at a time and only on their pinned host.
-- Shared Volumes can attach read-only to multiple sandboxes and hosts. Every attachment has its own mount path and optional confined `subpath`. The API accepts `mode` for compatibility, but currently rejects `rw`.
+- Shared Volumes can attach read-only to multiple sandboxes and hosts. Private-beta mounted writes allow at most one pending or active `rw` attachment per volume, which may coexist with `ro` readers. Every attachment has its own mount path and optional confined `subpath`.
 - The S3 mount has no real symlinks, hard links, device nodes, advisory locks, or transactional rename. Workloads such as `npm install` that rely on symlinks are unsupported on Shared Volumes.
 - Sandbox snapshots/backups retain attachment metadata, not volume contents. Use explicit volume snapshots for volume data.
 
@@ -39,7 +39,7 @@ Measured on 2026-08-24 in one 1-vCPU KVM sandbox mounting Local and a now-disabl
 |---|---|---|---|
 | `name` | string | — | Required, unique case-insensitively per organization. Rename does not move data. |
 | `type` | `local` \| `shared` | `local` | Choose behavior above. Shared is private beta per organization. |
-| `size_gb` | int 1–500 | `1` | Local allocation size. Shared direct-file mutations are admitted against it; mounted writes are unavailable. |
+| `size_gb` | int 1–500 | `1` | Local allocation size. Shared direct-file and mounted mutations are admitted against it. |
 | `mount_path` | string | `/mnt/data` | Local Volume default mount point. Shared paths belong to attachments. |
 | `sandbox_id` | string | — | Local only: place the volume on that sandbox's host and auto-attach if it runs. |
 
@@ -170,20 +170,34 @@ capacity) or 429 (rate). None of them expose host paths or fleet capacity.
 
 Use the direct file API while a Shared Volume is unmounted or mounted read-only. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active.
 
-Mounted read/write Shared Volumes are unavailable. The Admin flag is rejected,
-control-plane admission returns `shared_volume_rw_mount_disabled`, and hosts
-reject stale or replayed RW commands and drain legacy RW recovery state. Normal
-rclone `UNSIGNED-PAYLOAD` PUTs do not provide a collision-safe logical mutation
-identity: a same-path, same-size new write cannot be distinguished from a retry
-after a lost response. Without that identity, quota reservations can be leaked
-or double-committed. Use the direct file API for writes and `ro` mounts for
-shared access.
+Mounted read/write is a default-off private beta. Admission requires the global
+Admin switch, an explicit organization/tier grant, and a fresh host advertising
+the exact write-gateway v1 fingerprint. Even if a configured tier contains a
+higher number, the hard protocol ceiling is one pending or active writer per
+volume. This is not multi-writer support.
+
+For an admitted writer, bytes flow from virtiofs through rclone to a root-only
+loopback gateway and bounded durable spool, then directly to the configured
+Shared Volume S3 bucket. Provider credentials never enter the sandbox or RW
+rclone process, and file bytes never transit the control plane. The control
+plane atomically reserves growth and object count before the provider accepts
+bytes, then commits the actual logical delta from provider evidence. Reads do
+not contact quota accounting; a control-plane outage therefore leaves reads
+available while new writes fail closed.
+
+The v1 filesystem contract is sequential create/truncate/write/fsync/close,
+copy/rename, and delete. It is not a general POSIX filesystem: random or append
+writes, mmap durability, hard links, locks, transactional rename, databases,
+SQLite, and package-manager trees that require symlinks remain unsupported.
+Quota or emergency-lock rejection surfaces as filesystem `EIO` at the write or
+fsync durability boundary, and rejected bytes are never published to readers.
 
 The host caps new Shared attachment processes from physical memory (one slot
-per 16 GiB, clamped to 1-32) in addition to the 10 GiB hard cache image and
-20 GiB host free-space floor. Existing retained-cache attachments keep their
-reservation across restart even when a host is over the current cap; new
-attachments fail explicitly until old slots drain.
+per 16 GiB, clamped to 1-32, with at most 2 GiB of bounded hardware-accounting
+slack) in addition to the 10 GiB hard cache image and 20 GiB host free-space
+floor. Existing retained-cache attachments keep their reservation across
+restart even when a host is over the current cap; new attachments fail
+explicitly until old slots drain.
 
 Recursive directory deletion first enumerates the complete subtree without
 mutating it, then deletes with bounded concurrency. It is capped at 10,000
@@ -216,15 +230,20 @@ pt volume files upload vol_… ./train.jsonl --path datasets/train.jsonl
 pt volume files download vol_… datasets/train.jsonl ./train-copy.jsonl
 ```
 
-Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Direct uploads above the control-plane request limit are unsupported; split the dataset or wait for a quota-aware multipart API rather than using a mounted write path.
+Presigned **downloads** are supported. Presigned direct uploads remain disabled:
+they would bypass snapshot barriers and quota admission. Direct API uploads
+above the control-plane request limit are unsupported; use an explicitly
+admitted v1 mounted writer for sequential filesystem workloads, or split the
+dataset.
 
 ## Attach to a running sandbox
 
 Local attach requires a running sandbox on the volume's pinned host. Shared
 read-only attach may target any eligible host and may mount the same volume into
-multiple sandboxes. Shared `rw` attach returns a fail-closed error. The request
-returns `200` when a supported attach completed promptly or `202` while the
-durable attachment command continues.
+multiple sandboxes. Shared `rw` attach additionally requires every private-beta
+gate and the exact fresh write-gateway v1 capability; otherwise it fails closed.
+The request returns `200` when a supported attach completed promptly or `202`
+while the durable attachment command continues.
 
 Shared detach is fail-closed. It first performs a normal guest unmount. An open file, working directory, or bind mount can reject detach. The attachment and host backend remain live. Close the handles and retry. The host persists the guest kernel mount identity before unmount. It waits for descriptors with that identity, including renamed or unlinked files. Shared attach and detach are not automatically replayed after a definitive host error. The caller controls the retry.
 

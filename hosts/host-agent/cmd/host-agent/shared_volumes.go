@@ -126,6 +126,16 @@ type sharedVolumeMount struct {
 	SocketPath           string
 	RCSocket             string
 	Epoch                uint64
+	// WriteGateway is populated only by the capability-gated RW constructor.
+	// Keeping it on the mount makes startSharedVolumeFuse refuse direct-S3 RW
+	// even if a caller accidentally bypasses admission.
+	WriteGatewaySession sharedVolumeWriteGatewaySession
+	WriteGateway        *sharedVolumeWriteGateway
+	// preserveGatewaySpool is set only while replacing a crash-stale v1 writer or
+	// fencing a graceful host restart. It keeps the mounted quota image through
+	// host/FUSE teardown so the next gateway instance can reconcile its root-only
+	// WAL before re-exposure.
+	preserveGatewaySpool bool
 
 	// cleanupMu serializes explicit detach, VM teardown, recovery, and graceful
 	// agent shutdown for this attachment.  Holding vmsMu while waiting for a
@@ -204,28 +214,31 @@ type sharedVolumeVirtiofsProcess struct {
 // agent restart so the host can recreate its FUSE/virtio-fs plumbing using the
 // host's own PT_VOLUME_S3_* settings, never a serialized secret.
 type sharedVolumeAttachmentMeta struct {
-	AttachmentID         string `json:"attachment_id"`
-	VolumeID             string `json:"volume_id"`
-	OrgID                string `json:"organization_id"`
-	NamespaceFingerprint string `json:"namespaceFingerprint,omitempty"`
-	SandboxID            string `json:"sandbox_id"`
-	MountPath            string `json:"mount_path"`
-	Subpath              string `json:"subpath"`
-	Mode                 string `json:"mode"`
-	FusePID              int    `json:"fuse_pid,omitempty"`
-	FuseStart            uint64 `json:"fuse_start_ticks,omitempty"`
-	FuseScope            string `json:"fuse_scope,omitempty"`
-	VirtiofsPID          int    `json:"virtiofs_pid,omitempty"`
-	VirtiofsStart        uint64 `json:"virtiofs_start_ticks,omitempty"`
-	VirtiofsScope        string `json:"virtiofs_scope,omitempty"`
-	RCSocket             string `json:"rclone_rc_socket,omitempty"`
-	CleanupPhase         string `json:"cleanup_phase,omitempty"`
-	CleanupRequired      bool   `json:"cleanup_required,omitempty"`
-	DeviceMayExist       bool   `json:"device_may_exist,omitempty"`
-	GuestMountMayExist   bool   `json:"guest_mount_may_exist,omitempty"`
-	GuestDetached        bool   `json:"guest_detached,omitempty"`
-	GuestMountID         string `json:"guest_mount_id,omitempty"`
-	GuestDeviceID        string `json:"guest_device_id,omitempty"`
+	AttachmentID            string `json:"attachment_id"`
+	VolumeID                string `json:"volume_id"`
+	OrgID                   string `json:"organization_id"`
+	NamespaceFingerprint    string `json:"namespaceFingerprint,omitempty"`
+	SandboxID               string `json:"sandbox_id"`
+	MountPath               string `json:"mount_path"`
+	Subpath                 string `json:"subpath"`
+	Mode                    string `json:"mode"`
+	FusePID                 int    `json:"fuse_pid,omitempty"`
+	FuseStart               uint64 `json:"fuse_start_ticks,omitempty"`
+	FuseScope               string `json:"fuse_scope,omitempty"`
+	VirtiofsPID             int    `json:"virtiofs_pid,omitempty"`
+	VirtiofsStart           uint64 `json:"virtiofs_start_ticks,omitempty"`
+	VirtiofsScope           string `json:"virtiofs_scope,omitempty"`
+	RCSocket                string `json:"rclone_rc_socket,omitempty"`
+	CleanupPhase            string `json:"cleanup_phase,omitempty"`
+	CleanupRequired         bool   `json:"cleanup_required,omitempty"`
+	DeviceMayExist          bool   `json:"device_may_exist,omitempty"`
+	GuestMountMayExist      bool   `json:"guest_mount_may_exist,omitempty"`
+	GuestDetached           bool   `json:"guest_detached,omitempty"`
+	GuestMountID            string `json:"guest_mount_id,omitempty"`
+	GuestDeviceID           string `json:"guest_device_id,omitempty"`
+	WriteGatewaySessionID   string `json:"write_gateway_session_id,omitempty"`
+	WriteGatewayGeneration  string `json:"write_gateway_generation,omitempty"`
+	WriteGatewayFingerprint string `json:"write_gateway_fingerprint,omitempty"`
 }
 
 var sharedVolumeMu sync.Mutex
@@ -730,6 +743,37 @@ func teardownSharedVolumeCacheQuota(hostMount string) error {
 	return nil
 }
 
+// unmountSharedVolumeCacheQuotaPreservingImage detaches the quota filesystem
+// without deleting its backing image.  It is used only while a valid v1 writer
+// is being remounted after a transport failure: the image contains the
+// root-only multipart WAL which must be reconciled before another rclone or
+// guest can see the attachment.
+func unmountSharedVolumeCacheQuotaPreservingImage(hostMount string) error {
+	cacheDir := sharedVolumeCacheDir(hostMount)
+	_, _, mounted, err := sharedVolumeMountState(cacheDir)
+	if err != nil {
+		return fmt.Errorf("inspect shared-volume cache mount before preserving gateway spool: %w", err)
+	}
+	if mounted {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, unmountErr := exec.CommandContext(ctx, "umount", cacheDir).CombinedOutput()
+		timedOut := ctx.Err() == context.DeadlineExceeded
+		cancel()
+		if timedOut {
+			return fmt.Errorf("unmount shared-volume cache quota while preserving gateway spool timed out")
+		}
+		if unmountErr != nil {
+			return fmt.Errorf("unmount shared-volume cache quota while preserving gateway spool: %w: %s", unmountErr, strings.TrimSpace(string(out)))
+		}
+	}
+	if err := requireSharedVolumeMountAbsent(cacheDir, "preserving shared-volume gateway spool"); err != nil {
+		return err
+	}
+	// The ordinary cache directory is just the mount point.  Removing it is
+	// safe; cache.ext4 remains beside it and is remounted by the next attach.
+	return os.RemoveAll(cacheDir)
+}
+
 func sharedVolumeMetaPath(attachmentID string) string {
 	return filepath.Join(sharedVolumeAttachmentDir(attachmentID), "attachment.json")
 }
@@ -762,6 +806,7 @@ func writeSharedVolumeMeta(m *sharedVolumeMount) error {
 		RCSocket: fuse.rcSocket, CleanupPhase: m.cleanupPhase,
 		CleanupRequired: m.cleanupRequired, DeviceMayExist: m.deviceMayExist, GuestMountMayExist: m.guestMountMayExist,
 		GuestDetached: m.guestDetached, GuestMountID: m.guestMountID, GuestDeviceID: m.guestDeviceID,
+		WriteGatewaySessionID: m.WriteGatewaySession.SessionID, WriteGatewayGeneration: m.WriteGatewaySession.Generation, WriteGatewayFingerprint: m.WriteGatewaySession.CapabilityFingerprint,
 	}
 	return persistSharedVolumeMetaLocked(meta)
 }
@@ -1172,6 +1217,24 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 	if err := prepareSharedVolumeCacheQuota(hostMount, allowLegacyCache); err != nil {
 		return err
 	}
+	if m.WriteGateway != nil {
+		// The spool lives inside the per-attachment ext4 quota image, not beside
+		// it on the host root. The image is the actual hard disk boundary for
+		// dirty multipart bytes and survives rclone restarts with the mount.
+		m.WriteGateway.state.SpoolDir = sharedVolumeGatewaySpoolDir(m.AttachmentID)
+		if err := os.MkdirAll(m.WriteGateway.state.SpoolDir, 0o700); err != nil {
+			return fmt.Errorf("create write-gateway quota spool: %w", err)
+		}
+		if err := m.WriteGateway.persist(); err != nil {
+			return fmt.Errorf("persist write-gateway quota spool: %w", err)
+		}
+		// The quota image is mounted now, so this is the first point at which
+		// every durable virtual-multipart WAL record is visible. Reconcile CP and
+		// provider evidence before rclone can expose the writer again.
+		if err := m.WriteGateway.recoverVirtualMultipart(context.Background()); err != nil {
+			return fmt.Errorf("recover write-gateway spool before rclone start: %w", err)
+		}
+	}
 	rcSocket, err := prepareSharedVolumeRCSocket(hostMount)
 	if err != nil {
 		return err
@@ -1198,6 +1261,21 @@ func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, h
 		return fmt.Errorf("persist shared-volume rclone spawn intent: %w", err)
 	}
 	args := sharedVolumeFuseArgs(c, source, hostMount, configPath, cacheDir, rcSocket, readOnly)
+	// The current attachment constructors still reject RW commands fail-closed.
+	// Keep the eventual gateway launch shape here, however, so no later caller
+	// can accidentally start an RW rclone with the RO VFS/direct-S3 arguments.
+	if m.Mode == "rw" {
+		if m.WriteGateway == nil {
+			return fmt.Errorf("read-write shared-volume mount has no quota gateway")
+		}
+		if err := writeSharedVolumeWriteGatewayRcloneConfig(configPath, c, m.WriteGateway); err != nil {
+			return fmt.Errorf("write shared-volume gateway rclone config: %w", err)
+		}
+		args = sharedVolumeWriteGatewayFuseArgs(c, source, hostMount, configPath, cacheDir, rcSocket)
+		if err := requireSharedVolumeWriteGatewayRuntime(c, m.WriteGateway.state.CapabilityFingerprint); err != nil {
+			return fmt.Errorf("recheck shared-volume RW gateway before rclone exec: %w", err)
+		}
+	}
 	// This is deliberately the last admission check before starting the FUSE
 	// process. A host whose endpoint/bucket/prefix changed since the CP selected
 	// it must retain recovery state rather than attach a namespace it was not
@@ -2157,9 +2235,9 @@ func sharedVolumeRCStats(ctx context.Context, socket string) (sharedVolumeVFSSta
 	if err := sharedVolumeRCCall(ctx, socket, "/vfs/stats", &stats); err != nil {
 		return sharedVolumeVFSStats{}, err
 	}
-	if stats.DiskCache == nil {
-		return sharedVolumeVFSStats{}, fmt.Errorf("rclone RC vfs/stats omitted diskCache")
-	}
+	// VFS-off mounts intentionally omit diskCache. Callers that require a
+	// write-back queue (the existing RO/direct-S3 path) enforce its presence;
+	// gateway RW uses this response only as an authenticated RC readiness proof.
 	return stats, nil
 }
 
@@ -2387,6 +2465,9 @@ func waitForSharedVolumeRcloneDrain(ctx context.Context, attachmentID, addr stri
 		stats, err := sharedVolumeRCStatsFn(ctx, addr)
 		if err == nil {
 			disk := stats.DiskCache
+			if disk == nil {
+				return fmt.Errorf("shared-volume attachment %s rclone VFS stats omitted disk cache; preserving rclone and cache", attachmentID)
+			}
 			if disk.ErroredFiles != 0 {
 				return fmt.Errorf("shared-volume attachment %s rclone VFS has %d errored file(s); preserving rclone and cache", attachmentID, disk.ErroredFiles)
 			}
@@ -2436,6 +2517,24 @@ func flushSharedVolumeHost(m *sharedVolumeMount) error {
 	process := snapshotSharedVolumeFuseProcess(m)
 	if err := verifySharedVolumeRCProcessIdentity(ctx, m, process); err != nil {
 		return fmt.Errorf("shared-volume attachment %s RC identity: %w", m.AttachmentID, err)
+	}
+	if m.Mode == "rw" {
+		if m.WriteGateway == nil {
+			return fmt.Errorf("shared-volume attachment %s RW flush has no quota gateway", m.AttachmentID)
+		}
+		// Gateway v1 has VFS caching off: guest close is synchronous with the
+		// loopback proxy, whose durable spool and CP ledger own recovery. Still
+		// query the exact rclone RC endpoint and reject any surprise disk cache;
+		// silently draining a cache here would reintroduce acknowledged bytes
+		// outside the quota-aware spool.
+		stats, err := sharedVolumeRCStatsFn(ctx, process.rcSocket)
+		if err != nil {
+			return fmt.Errorf("shared-volume attachment %s read RW rclone RC stats: %w", m.AttachmentID, err)
+		}
+		if stats.DiskCache != nil {
+			return fmt.Errorf("shared-volume attachment %s RW rclone unexpectedly has a VFS disk cache; preserving state", m.AttachmentID)
+		}
+		return nil
 	}
 	return waitForSharedVolumeRcloneDrain(ctx, m.AttachmentID, process.rcSocket)
 }
@@ -2704,10 +2803,24 @@ func unmountSharedVolumeHostAfterFlush(m *sharedVolumeMount) error {
 	if err := stopSharedVolumeFuse(m); err != nil {
 		return err
 	}
-	if err := teardownSharedVolumeCacheQuota(m.HostMount); err != nil {
+	if m.WriteGateway != nil {
+		// rclone is now stopped, so no request can add a new spool record. Resolve
+		// the durable WAL while its quota filesystem is still mounted; otherwise a
+		// lost CP response could be hidden by an apparently clean transport drain.
+		if err := m.WriteGateway.recoverVirtualMultipart(context.Background()); err != nil {
+			return fmt.Errorf("recover write gateway before cache teardown: %w", err)
+		}
+	}
+	if m.preserveGatewaySpool && m.Mode == "rw" {
+		if err := unmountSharedVolumeCacheQuotaPreservingImage(m.HostMount); err != nil {
+			return err
+		}
+	} else if err := teardownSharedVolumeCacheQuota(m.HostMount); err != nil {
 		return err
 	}
-	releaseSharedVolumeCacheBudget(m.AttachmentID)
+	if !m.preserveGatewaySpool {
+		releaseSharedVolumeCacheBudget(m.AttachmentID)
+	}
 	_ = os.Remove(m.ConfigPath)
 	_ = os.Remove(m.SocketPath)
 	_ = os.Remove(m.HostMount)
@@ -2886,9 +2999,10 @@ func superviseSharedVolumeVirtiofsd(m *sharedVolumeMount, cpu, ramMb int) {
 		if !live {
 			return // explicit teardown/death/replacement removed the registry entry
 		}
-		// Legacy RW attachments predate quota-aware mounted-write accounting.
-		// Never respawn their transport: remediation owns the permanent drain and
-		// deliberately cannot route back through attachSharedVolumeLocked.
+		// RW may be either a legacy record or a valid quota-gateway v1 writer.
+		// The remediation worker revalidates metadata plus the root-only gateway
+		// WAL under the attachment lock before deciding: legacy state drains; v1
+		// quiesces, resolves its WAL, and remounts through the gateway.
 		if m.Mode == "rw" {
 			go remediateSharedVolumeGuestSession(m)
 			return
@@ -3078,6 +3192,17 @@ func drainSharedVolumeWith(m *sharedVolumeMount, ops sharedVolumeDrainOps) error
 // upload queue drained first; only then can the vhost-user backend and FUSE
 // mount disappear.
 func drainSharedVolumeHost(m *sharedVolumeMount) error {
+	if m != nil && m.preserveGatewaySpool && m.Mode == "rw" {
+		// A crash-stale v1 writer uses rclone with VFS off. Its only dirty bytes
+		// are already fsync'd in the root-only quota-image spool, so restarting a
+		// dead rclone merely to run the ordinary VFS flush would be both useless
+		// and unsafe (the old loopback gateway credential is intentionally dead).
+		m.cleanupPhase = "gateway-spool-preserved"
+		if err := writeSharedVolumeMeta(m); err != nil {
+			return err
+		}
+		return unmountSharedVolumeHostAfterFlush(m)
+	}
 	if err := recoverMissingSharedVolumeFuseForDrain(m); err != nil {
 		return err
 	}
@@ -3139,6 +3264,17 @@ func discardFailedSharedVolumeAttach(m *sharedVolumeMount) error {
 			}
 		}
 		_ = stopSharedVolumeVirtiofsd(m)
+		if m.WriteGateway != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			closeErr := m.WriteGateway.close(ctx)
+			cancel()
+			if closeErr != nil {
+				// A failed close means CP still owns durable reservations. Preserve
+				// config, quota image, and root-only WAL for recovery instead of
+				// converting an uncertain write into an unrecoverable cleanup.
+				return fmt.Errorf("close shared-volume write gateway during rollback: %w", closeErr)
+			}
+		}
 		if err := teardownSharedVolumeCacheQuota(m.HostMount); err != nil {
 			return fmt.Errorf("remove unmounted shared-volume cache quota: %w", err)
 		}
@@ -3468,6 +3604,10 @@ func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (
 // detach and supervisor remediation use the same lock, so an old generation
 // can never be looked up, then torn down after a replacement is published.
 func attachSharedVolume(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode string) (*sharedVolumeMount, error) {
+	return attachSharedVolumeWithGateway(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode, sharedVolumeWriteGatewaySession{})
+}
+
+func attachSharedVolumeWithGateway(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode string, gatewaySession sharedVolumeWriteGatewaySession) (*sharedVolumeMount, error) {
 	for label, value := range map[string]string{"attachment_id": attachmentID, "volume_id": volumeID, "organization_id": orgID, "sandbox_id": sandboxID} {
 		if err := validateSharedID(label, value); err != nil {
 			return nil, err
@@ -3487,7 +3627,9 @@ func attachSharedVolume(attachmentID, volumeID, orgID, namespaceFingerprint, san
 	// can be enabled here only after a host-side gateway reserves every object
 	// and byte before the provider accepts it.
 	if mode == "rw" {
-		return nil, fmt.Errorf("read-write shared-volume mounts are unavailable until the host gateway has durable mutation identity and recovery proof")
+		if !validSharedVolumeWriteGatewayFingerprint(gatewaySession.CapabilityFingerprint) {
+			return nil, fmt.Errorf("read-write shared-volume mount is missing a fresh quota-gateway capability fingerprint")
+		}
 	}
 	if !validSharedVolumeNamespaceFingerprint(namespaceFingerprint) {
 		return nil, fmt.Errorf("shared-volume namespace fingerprint is invalid")
@@ -3514,7 +3656,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, namespaceFingerprint, san
 	attachmentLock := sharedVolumeAttachmentLock(attachmentID)
 	attachmentLock.Lock()
 	defer attachmentLock.Unlock()
-	return attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode, c, false)
+	return attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode, c, false, gatewaySession)
 }
 
 func sharedVolumeRecoveryIdentityMatches(meta sharedVolumeAttachmentMeta, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode string) bool {
@@ -3625,13 +3767,20 @@ func requireNewSharedVolumeAttachmentState(attachmentID string) error {
 // work/teardown/snapshot admission guards.  It is intentionally shared with
 // virtiofs remediation so detach -> unregister -> reattach is one generation
 // rather than three independently interleavable operations.
-func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode string, c sharedVolumeConfig, recovery bool) (*sharedVolumeMount, error) {
+func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprint, sandboxID, mountPath, subpath, mode string, c sharedVolumeConfig, recovery bool, gatewaySessions ...sharedVolumeWriteGatewaySession) (*sharedVolumeMount, error) {
 	// Every caller, including persisted recovery and internal remount paths, must
 	// cross the mounted-write quota boundary. Recovery drains legacy RW state
 	// before it can reach this constructor; never let a future call site silently
 	// resurrect it by passing recovery=true.
-	if mode == "rw" {
-		return nil, fmt.Errorf("read-write shared-volume mounts are unavailable until the host gateway has durable mutation identity and recovery proof")
+	var gatewaySession sharedVolumeWriteGatewaySession
+	if len(gatewaySessions) > 1 {
+		return nil, fmt.Errorf("invalid shared-volume RW gateway session count")
+	}
+	if len(gatewaySessions) == 1 {
+		gatewaySession = gatewaySessions[0]
+	}
+	if mode == "rw" && !validSharedVolumeWriteGatewayFingerprint(gatewaySession.CapabilityFingerprint) {
+		return nil, fmt.Errorf("read-write shared-volume mount is disabled without a fresh quota-gateway capability")
 	}
 	unlockNamespace := lockGuestVolumeMountNamespace(sandboxID)
 	defer unlockNamespace()
@@ -3691,14 +3840,34 @@ func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprin
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		return nil, fmt.Errorf("create shared-volume attachment directory: %w", err)
 	}
-	if err := writeSharedVolumeRcloneConfig(configPath, c); err != nil {
+	m := &sharedVolumeMount{AttachmentID: attachmentID, VolumeID: volumeID, OrgID: orgID, NamespaceFingerprint: namespaceFingerprint, SandboxID: sandboxID, MountPath: mountPath, Subpath: subpath, Mode: mode, Tag: sharedVolumeTag(attachmentID), Source: sharedVolumeSource(c, orgID, volumeID, subpath), HostMount: hostMount, ConfigPath: configPath, SocketPath: socketPath, Epoch: epoch, WriteGatewaySession: gatewaySession, cleanupRequired: true, cleanupPhase: "assembling"}
+	if mode == "rw" {
+		gateway, gatewayErr := newSharedVolumeWriteGateway(context.Background(), c, sharedVolumeGatewayAttachment{OrgID: orgID, VolumeID: volumeID, AttachmentID: attachmentID, SandboxID: sandboxID, Subpath: subpath}, gatewaySession)
+		if gatewayErr != nil {
+			return nil, gatewayErr
+		}
+		m.WriteGateway = gateway
+		m.WriteGatewaySession = sharedVolumeWriteGatewaySession{SessionID: gateway.state.SessionID, Generation: gateway.state.Generation, CapabilityFingerprint: gateway.state.CapabilityFingerprint}
+		// This root-only WAL is written before rclone sees its synthetic
+		// credentials. A restart cannot silently fall back to direct S3.
+		if gatewayErr := gateway.persist(); gatewayErr != nil {
+			_ = gateway.close(context.Background())
+			return nil, fmt.Errorf("persist shared-volume write gateway: %w", gatewayErr)
+		}
+		if gatewayErr := writeSharedVolumeWriteGatewayRcloneConfig(configPath, c, gateway); gatewayErr != nil {
+			_ = gateway.close(context.Background())
+			return nil, gatewayErr
+		}
+	} else if err := writeSharedVolumeRcloneConfig(configPath, c); err != nil {
 		return nil, fmt.Errorf("write shared-volume credential config: %w", err)
 	}
-	m := &sharedVolumeMount{AttachmentID: attachmentID, VolumeID: volumeID, OrgID: orgID, NamespaceFingerprint: namespaceFingerprint, SandboxID: sandboxID, MountPath: mountPath, Subpath: subpath, Mode: mode, Tag: sharedVolumeTag(attachmentID), Source: sharedVolumeSource(c, orgID, volumeID, subpath), HostMount: hostMount, ConfigPath: configPath, SocketPath: socketPath, Epoch: epoch, cleanupRequired: true, cleanupPhase: "assembling"}
 	// Persist the credential-free cleanup record and attachment owner BEFORE a
 	// child is spawned. Every later failure can now be retried by recovery; it
 	// cannot strand a root-only rclone config/process outside all ownership.
 	if err := writeSharedVolumeMeta(m); err != nil {
+		if m.WriteGateway != nil {
+			_ = m.WriteGateway.close(context.Background())
+		}
 		_ = os.Remove(configPath)
 		return nil, fmt.Errorf("persist shared-volume assembling metadata: %w", err)
 	}
@@ -3745,6 +3914,16 @@ func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprin
 	if err := writeSharedVolumeMeta(m); err != nil {
 		rollbackSharedVolumeAttach(m, "virtiofsd identity persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume virtiofsd identity: %w", err)
+	}
+	if m.WriteGateway != nil {
+		// Opening only reserves a capability. Activate it after the durable local
+		// gateway, rclone, and virtiofsd identities exist, but before any device is
+		// added to the guest. Recovery repeats this idempotently, so a stale or
+		// partial attach can never expose RW bytes before CP admission is live.
+		if err := m.WriteGateway.activate(); err != nil {
+			rollbackSharedVolumeAttach(m, "write gateway activation rollback")
+			return nil, fmt.Errorf("activate shared-volume write gateway: %w", err)
+		}
 	}
 	// The supervisor waits for atomic publication, so an early exit cannot race
 	// an unowned child during add-fs/guest mount.
@@ -4036,6 +4215,24 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 	}
 	if err := drainSharedVolumeHost(m); err != nil {
 		return err
+	}
+	if m.WriteGateway != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		var err error
+		if m.preserveGatewaySpool && m.Mode == "rw" {
+			// A virtiofs transport remediation keeps the CP capability open. The
+			// following attach reopens the same attachment/generation only after its
+			// durable spool has recovered; closing here would make that replay stale.
+			err = m.WriteGateway.stopLocal(ctx)
+		} else {
+			err = m.WriteGateway.close(ctx)
+		}
+		cancel()
+		if err != nil {
+			// Do not discard spool state or report a clean detach while CP has
+			// not fenced the capability; recovery retains all reservations.
+			return fmt.Errorf("close shared-volume write gateway: %w", err)
+		}
 	}
 	m.drained = true
 	m.cleanupPhase = "drained"
@@ -4374,11 +4571,24 @@ func remediateSharedVolumeGuestSession(m *sharedVolumeMount) {
 	if !sharedVolumeCurrentAndAttachedLocked(m) {
 		return
 	}
+	var gatewaySession sharedVolumeWriteGatewaySession
 	if m.Mode == "rw" {
-		if err := drainLegacyReadWriteSharedVolumeLocked(m, true); err != nil {
-			reportSharedVolumeCleanupError(m, "disabled read-write virtiofsd remediation drain", err)
+		// The supervisor must never infer that an RW mount is legacy from its
+		// mode alone. Re-read both durable records before touching the guest: a
+		// valid v1 attachment is remounted through the gateway; missing or mismatched
+		// state is the only legacy case and is permanently drained.
+		var err error
+		gatewaySession, err = sharedVolumeGatewaySessionForVirtiofsRemediation(m)
+		if err != nil {
+			if drainErr := drainLegacyReadWriteSharedVolumeLocked(m, true); drainErr != nil {
+				reportSharedVolumeCleanupError(m, "legacy read-write virtiofsd remediation drain", drainErr)
+			}
+			return
 		}
-		return
+		// Retain cache.ext4 and the active CP capability across this transport-only
+		// replacement. startSharedVolumeFuse reconciles the root-only WAL before
+		// it starts rclone, and only then can the new virtiofsd reach the guest.
+		m.preserveGatewaySpool = true
 	}
 	if err := detachSharedVolumeMountLocked(m, true); err != nil {
 		if sharedVolumeGuestWasDetached(m) {
@@ -4395,8 +4605,17 @@ func remediateSharedVolumeGuestSession(m *sharedVolumeMount) {
 		reportSharedVolumeCleanupError(m, "virtiofsd guest remount configuration", err)
 		return
 	}
-	if _, err := attachSharedVolumeLocked(m.AttachmentID, m.VolumeID, m.OrgID, m.NamespaceFingerprint, m.SandboxID, m.MountPath, m.Subpath, m.Mode, c, true); err != nil {
-		reportSharedVolumeCleanupError(m, "virtiofsd guest remount attach", err)
+	var attachErr error
+	if m.Mode == "rw" {
+		attachErr = func() error {
+			_, err := attachSharedVolumeLocked(m.AttachmentID, m.VolumeID, m.OrgID, m.NamespaceFingerprint, m.SandboxID, m.MountPath, m.Subpath, m.Mode, c, true, gatewaySession)
+			return err
+		}()
+	} else {
+		_, attachErr = attachSharedVolumeLocked(m.AttachmentID, m.VolumeID, m.OrgID, m.NamespaceFingerprint, m.SandboxID, m.MountPath, m.Subpath, m.Mode, c, true)
+	}
+	if attachErr != nil {
+		reportSharedVolumeCleanupError(m, "virtiofsd guest remount attach", attachErr)
 	}
 }
 
@@ -4566,6 +4785,12 @@ func quiesceSharedVolumesForPause(sandboxID string, v *vmEntry) error {
 	for _, m := range mounts {
 		if !claimSharedVolumePending(m.AttachmentID) {
 			return fmt.Errorf("shared-volume attachment %s is changing while pause requested; refusing a stale snapshot", m.AttachmentID)
+		}
+		if m.Mode == "rw" {
+			// Pause is nonterminal: its persisted attachment is reattached when
+			// the sandbox starts again. Preserve only a proven v1 capability/WAL;
+			// legacy state follows the ordinary terminal drain.
+			_, _ = preserveSharedVolumeGatewayForRestart(m)
 		}
 		err := detachSharedVolumeMount(m, true)
 		if err != nil {
@@ -4757,6 +4982,15 @@ func retrySharedVolumeCleanupDebt() {
 		attachmentLock := sharedVolumeAttachmentLock(meta.AttachmentID)
 		attachmentLock.Lock()
 		if meta.Mode == "rw" {
+			// A healthy v1 writer is intentionally not cleanup debt merely because
+			// it is RW. Its root-only state/WAL is the recovery authority and must
+			// survive repeated periodic passes until its owning sandbox recovery or
+			// explicit detach completes. Only metadata that cannot prove v1 is legacy.
+			if _, gatewayErr := sharedVolumeGatewayRecoverySession(meta); gatewayErr == nil {
+				attachmentLock.Unlock()
+				releaseSharedVolumePending(meta.AttachmentID)
+				continue
+			}
 			m, drainErr := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, attachmentDir, live)
 			attachmentLock.Unlock()
 			releaseSharedVolumePending(meta.AttachmentID)
@@ -4845,29 +5079,37 @@ func recoverSharedVolumesForSandbox(sandboxID string) error {
 			v = &vmEntry{apiSock: v.apiSock, jailDir: v.jailDir, epoch: v.epoch}
 		}
 		vmsMu.Unlock()
-		// RW mounts are disabled until every mounted byte is admitted through a
-		// quota-aware gateway. Retire legacy persisted sessions even when their VM
-		// is no longer registered: rclone/FUSE processes may have survived the
-		// agent restart and must not be mistaken for harmless stopped metadata.
+		// Legacy RW metadata has no durable quota identity and is permanently
+		// drained. A v1 gateway record is recovered below through the normal
+		// reservation path; it remains fail-closed until its quota-image spool and
+		// CP outstanding operations reconcile successfully.
 		if meta.Mode == "rw" {
-			if !claimSharedVolumePending(meta.AttachmentID) {
-				recoveryErr = fmt.Errorf("attachment %s recovery is already in progress", meta.AttachmentID)
+			if _, gatewayErr := sharedVolumeGatewayRecoverySession(meta); gatewayErr == nil {
+				if v == nil || v.apiSock == "" {
+					// Do not expose a writer without its live guest. The persisted WAL
+					// remains for the later sandbox recovery/CP cleanup path.
+					continue
+				}
+			} else {
+				if !claimSharedVolumePending(meta.AttachmentID) {
+					recoveryErr = fmt.Errorf("attachment %s recovery is already in progress", meta.AttachmentID)
+					continue
+				}
+				attachmentLock := sharedVolumeAttachmentLock(meta.AttachmentID)
+				attachmentLock.Lock()
+				legacy, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, filepath.Join(root, entry.Name()), v)
+				attachmentLock.Unlock()
+				releaseSharedVolumePending(meta.AttachmentID)
+				if err != nil {
+					if !errors.Is(err, errSharedVolumeRecoveryDeferred) {
+						reportSharedVolumeCleanupError(legacy, "disabled read-write recovery drain", err)
+					}
+					recoveryErr = err
+				} else {
+					log.Printf("[host-agent] shared-volume recovery: disabled read-write attachment %s drained", meta.AttachmentID)
+				}
 				continue
 			}
-			attachmentLock := sharedVolumeAttachmentLock(meta.AttachmentID)
-			attachmentLock.Lock()
-			legacy, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, filepath.Join(root, entry.Name()), v)
-			attachmentLock.Unlock()
-			releaseSharedVolumePending(meta.AttachmentID)
-			if err != nil {
-				if !errors.Is(err, errSharedVolumeRecoveryDeferred) {
-					reportSharedVolumeCleanupError(legacy, "disabled read-write recovery drain", err)
-				}
-				recoveryErr = err
-			} else {
-				log.Printf("[host-agent] shared-volume recovery: disabled read-write attachment %s drained", meta.AttachmentID)
-			}
-			continue
 		}
 		if v == nil || v.apiSock == "" {
 			continue
@@ -4940,18 +5182,21 @@ func recoverSharedVolumeReservationLocked(reservation sharedVolumeRecoveryReserv
 	}
 	vmsMu.Unlock()
 	// Boot recovery is a separate path from recoverSharedVolumesForSandbox.
-	// Retire legacy RW state here before the missing-VM skip, active-owner reuse,
-	// cleanup normalization, or reserved reattach can preserve it.
+	// Retire only legacy RW state before the missing-VM skip, active-owner reuse,
+	// cleanup normalization, or reserved reattach can preserve it. A v1 record
+	// must instead retain its quota-image spool until CP reconciliation.
 	if meta.Mode == "rw" {
-		legacy, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, reservation.attachmentDir, v)
-		if err != nil {
-			if !errors.Is(err, errSharedVolumeRecoveryDeferred) {
-				reportSharedVolumeCleanupError(legacy, "disabled read-write startup recovery drain", err)
+		if _, gatewayErr := sharedVolumeGatewayRecoverySession(meta); gatewayErr != nil {
+			legacy, err := drainLegacyReadWriteSharedVolumeLockedForRecovery(meta, reservation.attachmentDir, v)
+			if err != nil {
+				if !errors.Is(err, errSharedVolumeRecoveryDeferred) {
+					reportSharedVolumeCleanupError(legacy, "disabled read-write startup recovery drain", err)
+				}
+				return nil, err
 			}
-			return nil, err
+			log.Printf("[host-agent] shared-volume startup recovery: disabled legacy read-write attachment %s drained", meta.AttachmentID)
+			return nil, nil
 		}
-		log.Printf("[host-agent] shared-volume startup recovery: disabled read-write attachment %s drained", meta.AttachmentID)
-		return nil, nil
 	}
 	if v == nil || v.apiSock == "" {
 		return nil, nil // stopped/deleted sandbox; CP reconciliation owns its record
@@ -4966,6 +5211,11 @@ func recoverSharedVolumeReservationLocked(reservation sharedVolumeRecoveryReserv
 		vmsMu.Unlock()
 		if currentOwns {
 			return owner.mount, nil
+		}
+		if meta.Mode == "rw" {
+			if _, gatewayErr := sharedVolumeGatewayRecoverySession(meta); gatewayErr == nil {
+				owner.mount.preserveGatewaySpool = true
+			}
 		}
 		if err := detachSharedVolumeForRecoveryLocked(owner.mount, false); err != nil {
 			reportSharedVolumeCleanupError(owner.mount, "recovery stale active cleanup", err)
@@ -4992,6 +5242,9 @@ func recoverSharedVolumeReservationLocked(reservation sharedVolumeRecoveryReserv
 	}
 
 	stale := sharedVolumeMountFromMeta(meta, reservation.attachmentDir, v.jailDir, v.epoch)
+	if meta.Mode == "rw" {
+		stale.preserveGatewaySpool = true
+	}
 	if err := detachSharedVolumeForRecoveryLocked(stale, true); err != nil {
 		reportSharedVolumeCleanupError(stale, "recovery stale cleanup", err)
 		return nil, err // never replace a mount whose acknowledged writes did not drain
@@ -5013,7 +5266,71 @@ func attachReservedSharedVolumeLocked(meta sharedVolumeAttachmentMeta) (*sharedV
 	if err != nil {
 		return nil, err
 	}
+	if meta.Mode == "rw" {
+		session, err := sharedVolumeGatewayRecoverySession(meta)
+		if err != nil {
+			return nil, err
+		}
+		return attachSharedVolumeLocked(meta.AttachmentID, meta.VolumeID, meta.OrgID, meta.NamespaceFingerprint, meta.SandboxID, meta.MountPath, meta.Subpath, meta.Mode, c, true, session)
+	}
 	return attachSharedVolumeLocked(meta.AttachmentID, meta.VolumeID, meta.OrgID, meta.NamespaceFingerprint, meta.SandboxID, meta.MountPath, meta.Subpath, meta.Mode, c, true)
+}
+
+// sharedVolumeGatewayRecoverySession distinguishes a v1 writer from legacy RW
+// metadata. Legacy sessions are permanently drained; a v1 session can recover
+// only when the credential-free attachment metadata and root-only state WAL
+// agree and the spool location is exactly the quota-image mountpoint.
+func sharedVolumeGatewayRecoverySession(meta sharedVolumeAttachmentMeta) (sharedVolumeWriteGatewaySession, error) {
+	if meta.Mode != "rw" || meta.WriteGatewaySessionID == "" || meta.WriteGatewayGeneration == "" || !validSharedVolumeWriteGatewayFingerprint(meta.WriteGatewayFingerprint) {
+		return sharedVolumeWriteGatewaySession{}, fmt.Errorf("missing v1 shared-volume gateway recovery metadata")
+	}
+	state, err := readSharedVolumeWriteGatewayState(meta.AttachmentID)
+	if err != nil {
+		return sharedVolumeWriteGatewaySession{}, err
+	}
+	wantSpool := sharedVolumeGatewaySpoolDir(meta.AttachmentID)
+	if state.SessionID != meta.WriteGatewaySessionID || state.Generation != meta.WriteGatewayGeneration || state.CapabilityFingerprint != meta.WriteGatewayFingerprint || state.SpoolDir == "" || filepath.Clean(state.SpoolDir) != filepath.Clean(wantSpool) {
+		return sharedVolumeWriteGatewaySession{}, fmt.Errorf("v1 shared-volume gateway recovery state does not match attachment metadata")
+	}
+	return sharedVolumeWriteGatewaySession{SessionID: state.SessionID, Generation: state.Generation, CapabilityFingerprint: state.CapabilityFingerprint}, nil
+}
+
+// sharedVolumeGatewaySessionForVirtiofsRemediation verifies durable v1 state
+// against the active attachment before a crashed virtiofs transport is allowed
+// to remount RW.
+func sharedVolumeGatewaySessionForVirtiofsRemediation(m *sharedVolumeMount) (sharedVolumeWriteGatewaySession, error) {
+	if m == nil || m.Mode != "rw" {
+		return sharedVolumeWriteGatewaySession{}, fmt.Errorf("not a read-write shared-volume attachment")
+	}
+	meta, err := readSharedVolumeMeta(sharedVolumeMetaPath(m.AttachmentID))
+	if err != nil {
+		return sharedVolumeWriteGatewaySession{}, err
+	}
+	if meta.AttachmentID != m.AttachmentID || meta.SandboxID != m.SandboxID || meta.VolumeID != m.VolumeID || meta.OrgID != m.OrgID {
+		return sharedVolumeWriteGatewaySession{}, fmt.Errorf("write gateway remediation metadata does not match active attachment")
+	}
+	return sharedVolumeGatewayRecoverySession(meta)
+}
+
+// preserveSharedVolumeGatewayForRestart proves that a running writer is the
+// durable v1 gateway before graceful shutdown treats it as restartable.  The
+// proof is intentionally the same one used by virtiofs remediation: metadata
+// and the root-only state must agree before we retain either its spool or CP
+// capability.  Missing or mismatched state is legacy and follows the ordinary
+// drain/close path instead of being silently revived on the next agent boot.
+func preserveSharedVolumeGatewayForRestart(m *sharedVolumeMount) (sharedVolumeWriteGatewaySession, bool) {
+	if m == nil {
+		return sharedVolumeWriteGatewaySession{}, false
+	}
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
+	session, err := sharedVolumeGatewaySessionForVirtiofsRemediation(m)
+	if err != nil {
+		return sharedVolumeWriteGatewaySession{}, false
+	}
+	m.preserveGatewaySpool = true
+	m.WriteGatewaySession = session
+	return session, true
 }
 
 func sharedVolumeMountFromMeta(meta sharedVolumeAttachmentMeta, attachmentDir, jailDir string, epoch uint64) *sharedVolumeMount {
@@ -5024,8 +5341,9 @@ func sharedVolumeMountFromMeta(meta sharedVolumeAttachmentMeta, attachmentDir, j
 		SocketPath: filepath.Join(jailDir, "shared-volume-"+sharedVolumeTag(meta.AttachmentID)+".sock"), Epoch: epoch,
 		FusePID: meta.FusePID, FuseStart: meta.FuseStart, FuseScope: meta.FuseScope,
 		VirtiofsPID: meta.VirtiofsPID, VirtiofsStart: meta.VirtiofsStart, VirtiofsScope: meta.VirtiofsScope,
-		RCSocket:        meta.RCSocket,
-		cleanupRequired: meta.CleanupRequired, cleanupPhase: meta.CleanupPhase,
+		RCSocket:            meta.RCSocket,
+		WriteGatewaySession: sharedVolumeWriteGatewaySession{SessionID: meta.WriteGatewaySessionID, Generation: meta.WriteGatewayGeneration, CapabilityFingerprint: meta.WriteGatewayFingerprint},
+		cleanupRequired:     meta.CleanupRequired, cleanupPhase: meta.CleanupPhase,
 		deviceMayExist: meta.DeviceMayExist, guestMountMayExist: meta.GuestMountMayExist,
 		guestDetached: meta.GuestDetached || meta.CleanupPhase == "guest-unmounted" || meta.CleanupPhase == "device-removed",
 		guestMountID:  meta.GuestMountID, guestDeviceID: meta.GuestDeviceID,
@@ -5114,6 +5432,11 @@ func shutdownSharedVolumes() {
 		wg.Add(1)
 		go func(m *sharedVolumeMount) {
 			defer wg.Done()
+			if m.Mode == "rw" {
+				if _, ok := preserveSharedVolumeGatewayForRestart(m); ok {
+					log.Printf("[host-agent] graceful shutdown: preserving valid v1 shared-volume writer %s for fenced recovery", m.AttachmentID)
+				}
+			}
 			vmsMu.Lock()
 			v := vms[m.SandboxID]
 			guestLive := v != nil && v.epoch == m.Epoch && v.sharedVolumes[m.AttachmentID] == m

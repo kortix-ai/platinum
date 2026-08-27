@@ -38,6 +38,7 @@ import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
+import { sharedVolumeWriteGatewayMetricSnapshot } from './sharedVolumeWriteGateway';
 import { secretsRoute } from './api/secrets';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
@@ -1859,7 +1860,18 @@ app.get('/v1/capacity', async (c) => {
 app.get('/metrics', async (c) => {
   const who = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
   if (who?.role !== 'admin') return c.text('# /metrics requires the admin token\n', 401);
-  const { hosts: hostsT, sandboxes: sbxT, hostCommands: hcT, billingEvents } = await import('./db/schema');
+  const {
+    hosts: hostsT,
+    sandboxes: sbxT,
+    hostCommands: hcT,
+    billingEvents,
+    volumes: volumesT,
+    sharedVolumeQuotaReservations: sharedVolumeReservationsT,
+    sharedVolumeRwCapabilities: sharedVolumeCapabilitiesT,
+    sharedVolumeRwOperations: sharedVolumeOperationsT,
+    sharedVolumeRwMultipartUploads: sharedVolumeUploadsT,
+    sharedVolumeUsageReconciliation: sharedVolumeReconciliationT,
+  } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
   const hRows = await db.execute(sqlExpr`
     SELECT
@@ -1881,21 +1893,41 @@ app.get('/metrics', async (c) => {
       -- reader in billing.ts applies.
       (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                                 ELSE quantity * unit_price_micros END), 0)::bigint
-         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
+         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
+      (SELECT COALESCE(SUM(usage_bytes), 0)::bigint
+         FROM ${volumesT} WHERE type = 'shared' AND deleted_at IS NULL) AS shared_volume_used_bytes,
+      (SELECT COALESCE(SUM(bytes), 0)::bigint
+         FROM ${sharedVolumeReservationsT}
+        WHERE durable AND state IN ('active', 'ambiguous')) AS shared_volume_reserved_bytes,
+      (SELECT count(*)::int FROM ${sharedVolumeCapabilitiesT}
+        WHERE state IN ('open', 'closing')) AS shared_volume_gateway_capabilities,
+      (SELECT count(*)::int FROM ${sharedVolumeOperationsT}
+        WHERE state = 'ambiguous') AS shared_volume_gateway_ambiguous_operations,
+      (SELECT COALESCE(SUM(drift_bytes), 0)::bigint
+         FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_drift_bytes,
+      (SELECT COALESCE(MAX(ABS(drift_bytes)), 0)::bigint
+         FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_max_abs_drift_bytes
   `);
   const m = (hRows as any[])[0] ?? {};
+  const sharedVolumeGatewayCounters = sharedVolumeWriteGatewayMetricSnapshot();
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
   // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
   const perHost = await db.execute(sqlExpr`
-    SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
+    SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb, metadata,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
            COALESCE((metadata->>'mem_used_pct')::float, -1) AS mem_used_pct,
            COALESCE((metadata->>'load1')::float, -1)        AS load1,
            extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
       FROM ${hostsT}
      WHERE state <> 'lost'
+  `);
+  const sharedVolumeMultipartRows = await db.execute(sqlExpr`
+    SELECT state, count(*)::int AS count
+      FROM ${sharedVolumeUploadsT}
+     GROUP BY state
+     ORDER BY state
   `);
   const hostLines: string[] = [
     `# HELP aec_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
@@ -1922,6 +1954,28 @@ app.get('/metrics', async (c) => {
     `# HELP aec_host_heartbeat_age_s Seconds since the host-agent's last heartbeat`,
     `# TYPE aec_host_heartbeat_age_s gauge`,
   ];
+  const gatewayHostLines: string[] = [
+    `# HELP platinum_shared_volume_gateway_host_requests_total Host-local Shared Volume gateway requests since agent start`,
+    `# TYPE platinum_shared_volume_gateway_host_requests_total counter`,
+    `# HELP platinum_shared_volume_gateway_host_errors_total Host-local Shared Volume gateway server/provider errors since agent start`,
+    `# TYPE platinum_shared_volume_gateway_host_errors_total counter`,
+    `# HELP platinum_shared_volume_gateway_host_rejected_writes_total Host-local Shared Volume gateway rejected mutations since agent start`,
+    `# TYPE platinum_shared_volume_gateway_host_rejected_writes_total counter`,
+    `# HELP platinum_shared_volume_gateway_host_latency_micros_total Host-local Shared Volume gateway request latency in microseconds since agent start`,
+    `# TYPE platinum_shared_volume_gateway_host_latency_micros_total counter`,
+    `# HELP platinum_shared_volume_gateway_host_active_uploads Current durable virtual multipart uploads on the host`,
+    `# TYPE platinum_shared_volume_gateway_host_active_uploads gauge`,
+    `# HELP platinum_shared_volume_gateway_host_spool_bytes Current durable virtual multipart spool bytes on the host`,
+    `# TYPE platinum_shared_volume_gateway_host_spool_bytes gauge`,
+    `# HELP platinum_shared_volume_gateway_host_cache_bytes Current attachment cache filesystem bytes on the host`,
+    `# TYPE platinum_shared_volume_gateway_host_cache_bytes gauge`,
+    `# HELP platinum_shared_volume_gateway_host_metrics_age_s Seconds since the host-agent gateway metrics sample`,
+    `# TYPE platinum_shared_volume_gateway_host_metrics_age_s gauge`,
+  ];
+  const boundedMetric = (value: unknown): number => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return 0;
+    return value;
+  };
   for (const r of perHost as any[]) {
     const lbl = `{host_id="${r.id}",ip="${r.public_ip}"}`;
     hostLines.push(`aec_host_cpu_used_pct${lbl} ${r.cpu_used_pct}`);
@@ -1930,6 +1984,24 @@ app.get('/metrics', async (c) => {
     allocLines.push(`aec_host_cpu_alloc_ratio${lbl} ${ratio}`);
     loadLines.push(`aec_host_load1${lbl} ${r.load1}`);
     hbLines.push(`aec_host_heartbeat_age_s${lbl} ${r.hb_age_s ?? -1}`);
+    const gateway = r.metadata?.sharedVolumeGatewayMetrics;
+    const gatewayRequests = boundedMetric(gateway?.requests);
+    const gatewayErrors = boundedMetric(gateway?.errors);
+    const gatewayRejected = boundedMetric(gateway?.rejectedWrites);
+    const gatewayLatency = boundedMetric(gateway?.latencyMicros);
+    const gatewayActive = boundedMetric(gateway?.activeUploads);
+    const gatewaySpool = boundedMetric(gateway?.spoolBytes);
+    const gatewayCache = boundedMetric(gateway?.cacheBytes);
+    const gatewayAt = typeof r.metadata?.sharedVolumeGatewayMetricsAt === 'string' ? Date.parse(r.metadata.sharedVolumeGatewayMetricsAt) : NaN;
+    const gatewayAge = Number.isFinite(gatewayAt) ? Math.max(0, Math.floor((Date.now() - gatewayAt) / 1000)) : -1;
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_requests_total${lbl} ${gatewayRequests}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_errors_total${lbl} ${gatewayErrors}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_rejected_writes_total${lbl} ${gatewayRejected}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_latency_micros_total${lbl} ${gatewayLatency}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_active_uploads${lbl} ${gatewayActive}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_spool_bytes${lbl} ${gatewaySpool}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_cache_bytes${lbl} ${gatewayCache}`);
+    gatewayHostLines.push(`platinum_shared_volume_gateway_host_metrics_age_s${lbl} ${gatewayAge}`);
   }
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
@@ -1955,6 +2027,36 @@ app.get('/metrics', async (c) => {
     `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
     `# TYPE aec_billing_micros_last_hour counter`,
     `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    `# HELP platinum_shared_volume_used_bytes Logical bytes currently accounted to live Shared Volumes`,
+    `# TYPE platinum_shared_volume_used_bytes gauge`,
+    `platinum_shared_volume_used_bytes ${m.shared_volume_used_bytes ?? 0}`,
+    `# HELP platinum_shared_volume_gateway_reserved_bytes Durable bytes held by active or ambiguous mounted-write reservations`,
+    `# TYPE platinum_shared_volume_gateway_reserved_bytes gauge`,
+    `platinum_shared_volume_gateway_reserved_bytes ${m.shared_volume_reserved_bytes ?? 0}`,
+    `# HELP platinum_shared_volume_gateway_capabilities Open or closing mounted-write capabilities`,
+    `# TYPE platinum_shared_volume_gateway_capabilities gauge`,
+    `platinum_shared_volume_gateway_capabilities ${m.shared_volume_gateway_capabilities ?? 0}`,
+    `# HELP platinum_shared_volume_gateway_ambiguous_operations Mounted-write operations awaiting provider evidence`,
+    `# TYPE platinum_shared_volume_gateway_ambiguous_operations gauge`,
+    `platinum_shared_volume_gateway_ambiguous_operations ${m.shared_volume_gateway_ambiguous_operations ?? 0}`,
+    `# HELP platinum_shared_volume_gateway_events_total Control-plane mounted-write gateway events since process start`,
+    `# TYPE platinum_shared_volume_gateway_events_total counter`,
+    `platinum_shared_volume_gateway_events_total{event="reservation"} ${sharedVolumeGatewayCounters.reservations}`,
+    `platinum_shared_volume_gateway_events_total{event="commit"} ${sharedVolumeGatewayCounters.commits}`,
+    `platinum_shared_volume_gateway_events_total{event="abort"} ${sharedVolumeGatewayCounters.aborts}`,
+    `platinum_shared_volume_gateway_events_total{event="ambiguous"} ${sharedVolumeGatewayCounters.ambiguous}`,
+    `# HELP platinum_shared_volume_gateway_rejected_writes_total Mounted-write admission rejections by bounded policy reason since process start`,
+    `# TYPE platinum_shared_volume_gateway_rejected_writes_total counter`,
+    ...Object.entries(sharedVolumeGatewayCounters.rejected).map(([reason, count]) => `platinum_shared_volume_gateway_rejected_writes_total{reason="${reason}"} ${count}`),
+    `# HELP platinum_shared_volume_gateway_multipart_uploads Durable virtual multipart uploads by state`,
+    `# TYPE platinum_shared_volume_gateway_multipart_uploads gauge`,
+    ...(sharedVolumeMultipartRows as any[]).map((row) => `platinum_shared_volume_gateway_multipart_uploads{state="${row.state}"} ${row.count}`),
+    `# HELP platinum_shared_volume_reconciliation_drift_bytes Signed aggregate provider minus accounted Shared Volume bytes`,
+    `# TYPE platinum_shared_volume_reconciliation_drift_bytes gauge`,
+    `platinum_shared_volume_reconciliation_drift_bytes ${m.shared_volume_reconciliation_drift_bytes ?? 0}`,
+    `# HELP platinum_shared_volume_reconciliation_max_abs_drift_bytes Largest absolute per-organization Shared Volume reconciliation drift`,
+    `# TYPE platinum_shared_volume_reconciliation_max_abs_drift_bytes gauge`,
+    `platinum_shared_volume_reconciliation_max_abs_drift_bytes ${m.shared_volume_reconciliation_max_abs_drift_bytes ?? 0}`,
     // Admission-control counters. These are what an operator reads before
     // flipping PT_PREAUTH_MODE from log to enforce: a non-zero reason="internal"
     // or a large reason="preauth_default" means the defaults are wrong.
@@ -1967,6 +2069,7 @@ app.get('/metrics', async (c) => {
     ...allocLines,
     ...loadLines,
     ...hbLines,
+    ...gatewayHostLines,
     ``,
   ];
   return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });

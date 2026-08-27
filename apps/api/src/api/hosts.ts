@@ -45,6 +45,11 @@ import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import {
+  abortSharedVolumeGatewayMutation, activateSharedVolumeWriteGateway, closeSharedVolumeWriteGateway,
+  commitSharedVolumeGatewayMutation, openSharedVolumeWriteGateway,
+  recoverSharedVolumeGatewayMutation, reserveSharedVolumeGatewayMutation,
+} from '../sharedVolumeWriteGateway';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -220,6 +225,20 @@ function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid
 }
 
 const HeartbeatCounter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+// Aggregate host-local RW gateway telemetry. Counters are process-lifetime;
+// gauges are sampled from attachment roots. It intentionally has no tenant,
+// object, endpoint, credential, header, or file-content fields.
+const SharedVolumeGatewayMetrics = z.object({
+  requests: HeartbeatCounter,
+  readRequests: HeartbeatCounter,
+  writeRequests: HeartbeatCounter,
+  errors: HeartbeatCounter,
+  rejectedWrites: HeartbeatCounter,
+  latencyMicros: HeartbeatCounter,
+  activeUploads: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  spoolBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  cacheBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
 
 const HeartbeatBody = z.object({
   cpuAllocated: z.number().int().optional(),
@@ -476,6 +495,10 @@ const HeartbeatBody = z.object({
   sharedVolumeConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   sharedVolumeWriteGatewayV: z.number().int().min(0).max(1_000_000).optional(),
   sharedVolumeWriteGatewayFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  // Sent on every heartbeat by gateway-capable agents. The handler explicitly
+  // removes the metadata keys when this field is absent so an older/rolled
+  // back agent cannot leave stale gateway activity looking current.
+  sharedVolumeGatewayMetrics: SharedVolumeGatewayMetrics.optional(),
 });
 
 const CompleteBody = z.object({
@@ -491,6 +514,25 @@ const CompleteBody = z.object({
     errorMessage: z.string().optional(),
     snapCaptureToken: z.string().min(1).max(80).optional(),
   }).optional(),
+});
+
+// These host-self routes carry only durable authorization/accounting facts.
+// S3 bytes, credentials and signed headers stay inside the loopback gateway.
+const SharedVolumeRwGatewayIdentityBody = z.object({
+  hostId: z.string().optional(),
+  organizationId: z.string().min(1).max(160),
+  volumeId: z.string().min(1).max(160),
+  sandboxId: z.string().min(1).max(160),
+  subpath: z.string().max(1024),
+  attachmentId: z.string().min(1).max(160),
+  capabilityGeneration: z.string().min(1).max(160),
+  sessionId: z.string().min(1).max(160),
+});
+const SharedVolumeRwGatewayMutationBody = SharedVolumeRwGatewayIdentityBody.extend({
+  spoolId: z.string().min(1).max(160),
+  hostRequestId: z.string().min(1).max(160),
+  operationId: z.string().min(1).max(160).optional(),
+  reservationId: z.string().min(1).max(160).nullable().optional(),
 });
 
 type ReplayVolumeAttachment = {
@@ -1266,10 +1308,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
+      if (body.sharedVolumeGatewayMetrics !== undefined) {
+        md.sharedVolumeGatewayMetrics = body.sharedVolumeGatewayMetrics;
+        md.sharedVolumeGatewayMetricsAt = new Date().toISOString();
+      }
       if (body.regionalCache !== undefined) {
         md.regionalCache = body.regionalCache;
         md.regionalCacheAt = new Date().toISOString();
@@ -1409,6 +1455,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+    // Unlike ordinary diagnostic metadata, gateway telemetry must be able to
+    // go DOWN on rollback. An older/rolled-back agent omits the optional
+    // object, so remove the last sample and timestamp atomically. Guarding on
+    // the same heartbeat-owned capability column prevents an overlapping
+    // fresh v1 heartbeat from being erased after it has re-advertised v1.
+    if (body.sharedVolumeGatewayMetrics === undefined) {
+      await db.update(hosts).set({
+        metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'sharedVolumeGatewayMetrics' - 'sharedVolumeGatewayMetricsAt'`,
+      }).where(and(
+        eq(hosts.id, id),
+        eq(hosts.sharedVolumeWriteGatewayV, 0),
+        // Once the rollback sample is gone, legacy heartbeats must not create
+        // a second metadata UPDATE every five seconds forever.
+        sql`${hosts.metadata} ? 'sharedVolumeGatewayMetrics'`,
+      ));
+    }
 
     // A DECAYED /dev means this host cannot be trusted with new work.
     //
@@ -3178,6 +3240,74 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     return c.json({ ok: true });
+  })
+
+  // Host-local Shared Volume RW gateway. All routes are host-self bound; the
+  // body cannot substitute the identity authenticated by the host credential.
+  .post('/:id/shared-volume-rw/open', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = z.object({ hostId: z.string().optional(), organizationId: z.string().min(1).max(160), volumeId: z.string().min(1).max(160), sandboxId: z.string().min(1).max(160), subpath: z.string().max(1024), attachmentId: z.string().min(1).max(160), capabilityFingerprint: z.string().regex(/^[0-9a-f]{64}$/) }).parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json(await openSharedVolumeWriteGateway({ ...body, hostId }));
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway open', code: error?.code ?? 'shared_volume_gateway_open_failed' }, error?.status ?? 400); }
+  })
+  .post('/:id/shared-volume-rw/activate', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = SharedVolumeRwGatewayIdentityBody.parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json(await activateSharedVolumeWriteGateway({ ...body, hostId }));
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway activation', code: error?.code ?? 'shared_volume_gateway_activate_failed' }, error?.status ?? 400); }
+  })
+  .post('/:id/shared-volume-rw/reserve', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = SharedVolumeRwGatewayMutationBody.extend({
+        kind: z.enum(['put', 'copy', 'delete', 'multipart_create', 'multipart_upload_part', 'multipart_complete', 'multipart_abort']),
+        objectKey: z.string().min(1).max(1024), sourceKey: z.string().min(1).max(1024).optional(),
+        requestedBytes: z.number().int().nonnegative(), requestedObjectDelta: z.number().int().nonnegative(),
+        virtualUploadId: z.string().min(1).max(160).optional(), partNumber: z.number().int().min(1).max(10_000).optional(), providerInflight: z.boolean().optional(),
+        completionParts: z.array(z.object({ partNumber: z.number().int().min(1).max(10_000), etag: z.string().min(1).max(256) })).min(1).max(10_000).optional(),
+        existingBytes: z.number().int().nonnegative().optional(), existingObject: z.boolean().optional(),
+      }).parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json(await reserveSharedVolumeGatewayMutation({ ...body, hostId }));
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway reservation', code: error?.code ?? 'shared_volume_gateway_reserve_failed' }, error?.status ?? 400); }
+  })
+  .post('/:id/shared-volume-rw/commit', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = SharedVolumeRwGatewayMutationBody.extend({
+        operationId: z.string().min(1).max(160), actualBytesDelta: z.number().int(), actualObjectDelta: z.number().int(), providerRequestId: z.string().max(512).optional(), providerEvidence: z.boolean().optional(), virtualUploadId: z.string().min(1).max(160).optional(),
+      }).parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json(await commitSharedVolumeGatewayMutation({ ...body, hostId }));
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway commit', code: error?.code ?? 'shared_volume_gateway_commit_failed' }, error?.status ?? 400); }
+  })
+  .post('/:id/shared-volume-rw/abort', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = SharedVolumeRwGatewayMutationBody.extend({ operationId: z.string().min(1).max(160), ambiguous: z.boolean().optional(), providerNotApplied: z.boolean().optional() }).parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json(await abortSharedVolumeGatewayMutation({ ...body, hostId }));
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway abort', code: error?.code ?? 'shared_volume_gateway_abort_failed' }, error?.status ?? 400); }
+  })
+  .post('/:id/shared-volume-rw/recover', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = SharedVolumeRwGatewayIdentityBody.extend({ spoolId: z.string().min(1).max(160).optional() }).parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json({ operations: await recoverSharedVolumeGatewayMutation({ ...body, hostId }) });
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway recovery', code: error?.code ?? 'shared_volume_gateway_recover_failed' }, error?.status ?? 400); }
+  })
+  .post('/:id/shared-volume-rw/close', async (c) => {
+    const hostId = c.req.param('id'); const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    try {
+      const body = SharedVolumeRwGatewayIdentityBody.parse(await c.req.json());
+      if (body.hostId && body.hostId !== hostId) return c.json({ error: 'body host id does not match authenticated host' }, 403);
+      return c.json(await closeSharedVolumeWriteGateway({ ...body, hostId }));
+    } catch (error: any) { return c.json({ error: error?.message ?? 'invalid gateway close', code: error?.code ?? 'shared_volume_gateway_close_failed' }, error?.status ?? 400); }
   })
 
   // Incremental BUILD-LOG STREAM (2026-07-22). The host-agent POSTs build output

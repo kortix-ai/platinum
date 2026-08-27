@@ -33,6 +33,14 @@ async function lockOrg(tx: Tx, orgId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'shared-volume-quota:' + orgId}, 0))`);
 }
 
+/** Establish the canonical Shared Volume lock order before a caller locks a
+ * sandbox, volume, attachment, or capability row. Advisory locks are
+ * transaction-scoped and reentrant, so the admission helper may safely call
+ * this again after its caller has established the order. */
+export async function lockSharedVolumeOrgInTransaction(tx: Tx, orgId: string): Promise<void> {
+  await lockOrg(tx, orgId);
+}
+
 async function accountedBytes(tx: Tx, orgId: string): Promise<number> {
   const rows = await tx.execute(sql`
     SELECT
@@ -43,7 +51,9 @@ async function accountedBytes(tx: Tx, orgId: string): Promise<number> {
                    WHERE org_id = ${orgId} AND type = 'shared'
                      AND deleted_at IS NULL), 0)::bigint
       + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations
-                   WHERE org_id = ${orgId} AND expires_at > NOW()), 0)::bigint
+                   WHERE org_id = ${orgId}
+                     AND ((durable AND state IN ('active', 'ambiguous'))
+                       OR (NOT durable AND state = 'active' AND expires_at > NOW()))), 0)::bigint
       AS total
   `) as Array<{ total: string | number }>;
   return Number(rows[0]?.total ?? 0);
@@ -52,6 +62,7 @@ async function accountedBytes(tx: Tx, orgId: string): Promise<number> {
 async function cleanExpired(tx: Tx, orgId: string): Promise<void> {
   await tx.delete(sharedVolumeQuotaReservations).where(and(
     eq(sharedVolumeQuotaReservations.orgId, orgId),
+    eq(sharedVolumeQuotaReservations.durable, false),
     sql`${sharedVolumeQuotaReservations.expiresAt} <= NOW()`,
   ));
   await tx.delete(sharedVolumeRateEvents).where(and(
@@ -132,7 +143,9 @@ export async function resizeSharedVolumeWithLimits(input: { orgId: string; volum
     const pendingRows = await tx.execute(sql`
       SELECT COALESCE(SUM(volume_bytes), 0)::bigint AS total
         FROM shared_volume_quota_reservations
-       WHERE volume_id = ${input.volumeId} AND expires_at > NOW()
+       WHERE volume_id = ${input.volumeId}
+         AND ((durable AND state IN ('active', 'ambiguous'))
+           OR (NOT durable AND state = 'active' AND expires_at > NOW()))
     `) as Array<{ total: string | number }>;
     if (Number(row.usage_bytes) + Number(pendingRows[0]?.total ?? 0) > input.sizeGiB * GIB) {
       throw new SharedVolumeLimitError('shared_volume_resize_below_usage', 'volume cannot be resized below current usage plus admitted in-flight growth');
@@ -173,7 +186,9 @@ export async function reserveSharedVolumeBytes(input: {
       const pendingRows = await tx.execute(sql`
         SELECT COALESCE(SUM(volume_bytes), 0)::bigint AS total
           FROM shared_volume_quota_reservations
-         WHERE volume_id = ${input.volumeId} AND expires_at > NOW()
+         WHERE volume_id = ${input.volumeId}
+           AND ((durable AND state IN ('active', 'ambiguous'))
+             OR (NOT durable AND state = 'active' AND expires_at > NOW()))
       `) as Array<{ total: string | number }>;
       const pending = Number(pendingRows[0]?.total ?? 0);
       const volumeMaximum = Math.min(volume.size_gb, limits.sharedVolumeMaxSizeGiB) * GIB;
@@ -258,7 +273,17 @@ export async function assertSharedAttachLimits(input: {
     await lockOrg(tx, input.orgId);
     const limits = sharedVolumeLimits(input.orgId);
     if (input.mode === 'rw') {
-      throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are unavailable; use a read-only mount or direct API writes', 503);
+      if (!limits.allowRwMount || limits.sharedVolumeMaxRwAttachments <= 0) {
+        throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are disabled for this organization', 503);
+      }
+      const writers = await tx.execute(sql`
+        SELECT count(*)::int AS count FROM volume_attachments
+         WHERE volume_id = ${input.volumeId} AND mode = 'rw'
+           AND detached_at IS NULL AND state IN ('pending', 'attached', 'detaching')
+      `) as Array<{ count: number }>;
+      // MVP invariant: configurable values can disable RW but can never admit
+      // more than one live/pending writer for a Shared Volume.
+      if (Number(writers[0]?.count ?? 0) >= 1) throw new SharedVolumeLimitError('shared_volume_rw_attachment_limit', 'volume already has an active or pending read-write attachment');
     }
     const mounted = await tx.execute(sql`
       SELECT count(*)::int AS count FROM volume_attachments
@@ -277,7 +302,15 @@ export async function assertSharedAttachLimitsInTransaction(tx: Tx, input: {
   await lockOrg(tx, input.orgId);
   const limits = sharedVolumeLimits(input.orgId);
   if (input.mode === 'rw') {
-    throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are unavailable; use a read-only mount or direct API writes', 503);
+    if (!limits.allowRwMount || limits.sharedVolumeMaxRwAttachments <= 0) {
+      throw new SharedVolumeLimitError('shared_volume_rw_mount_disabled', 'read-write Shared Volume mounts are disabled for this organization', 503);
+    }
+    const writers = await tx.execute(sql`
+      SELECT count(*)::int AS count FROM volume_attachments
+       WHERE volume_id = ${input.volumeId} AND mode = 'rw'
+         AND detached_at IS NULL AND state IN ('pending', 'attached', 'detaching')
+    `) as Array<{ count: number }>;
+    if (Number(writers[0]?.count ?? 0) >= 1) throw new SharedVolumeLimitError('shared_volume_rw_attachment_limit', 'volume already has an active or pending read-write attachment');
   }
   const mounted = await tx.execute(sql`
     SELECT count(*)::int AS count FROM volume_attachments
