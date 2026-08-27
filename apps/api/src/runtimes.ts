@@ -112,6 +112,43 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
       volumes: false, gpu: false, resize: false, customImage: false,
     },
   },
+  // PLANNED — structure only, same rules as `wasm` above.
+  //
+  // A DURABLE CELL: a named, single-threaded V8 isolate with a private SQLite
+  // database, continuously replicated to object storage (celld's model, which
+  // is Cloudflare's Durable Objects). Deliberately a SEPARATE key from `wasm`:
+  // that entry describes an EPHEMERAL backend (hasPersistentDisk false, no
+  // pause/resume, no snapshot) and a cell is the opposite — durability is the
+  // entire point. Reusing it would put a lie in the capability table that the
+  // scheduler and biller then read. `wasm` stays unclaimed for a Wasmtime/Spin
+  // -class backend where the wasm sandbox IS the isolation boundary; here wasm
+  // would run INSIDE V8 and is a language option, not a boundary.
+  //
+  // Isolation is 'v8-isolate' — strictly weaker than a microVM, so a cell
+  // runtime is only safe when every cell on one runner belongs to ONE tenant
+  // (celld's own docs: "not safe for hostile multi-tenant use"). The tenant
+  // boundary stays the hypervisor; runnerKind 'isolate' keeps these off every
+  // host until one explicitly advertises that runner.
+  //
+  // Capabilities measured against celld v0.3.0, 2026-08-27:
+  //   pauseResume  hibernate → wake, 0.99 ms warm read
+  //   snapshot     FALSE on purpose — LTX replication already IS a continuous
+  //                snapshot; a second VM-level one would be a stale duplicate
+  //   exec/pty     a cell is not a shell
+  //   files        storage is a SQLite handle, not a filesystem
+  cell: {
+    key: 'cell',
+    label: 'Durable cell',
+    status: 'planned',
+    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — registered type, backend not yet implemented (create returns 501).',
+    runnerKind: 'isolate',
+    isolation: 'v8-isolate',
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'requests'] },
+    capabilities: {
+      exec: false, pty: false, files: false, snapshot: false, pauseResume: true,
+      volumes: false, gpu: false, resize: false, customImage: false,
+    },
+  },
 };
 
 export const knownRuntime     = (k: string): boolean => Object.prototype.hasOwnProperty.call(RUNTIMES, k);

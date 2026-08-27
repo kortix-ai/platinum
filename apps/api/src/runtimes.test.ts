@@ -63,3 +63,56 @@ test('runnerKindForRuntime / runtimeCapabilities lookups', () => {
 test('STRUCTURE ONLY: no backend is wired (BACKENDS empty) — guards against half-baked dispatch', () => {
   expect(Object.keys(BACKENDS).length).toBe(0);
 });
+
+// ── durable cells (celld) ───────────────────────────────────────────────────
+// Registered 2026-08-27 after a measured spike against celld v0.3.0. These lock
+// the two things that make the entry meaningful rather than decorative: it is
+// gated exactly like wasm, and its capability shape is the OPPOSITE of wasm's
+// because durability is the product.
+
+test('cell is registered but PLANNED — create gates 501, never boots as a microVM', () => {
+  expect(knownRuntime('cell')).toBe(true);
+  expect(runtimeAvailable('cell')).toBe(false);
+  expect(RUNTIMES.cell.runnerKind).not.toBe('microvm');
+});
+
+test('a cell is DURABLE — the whole reason it is not the wasm entry', () => {
+  const cell = RUNTIMES.cell, wasm = RUNTIMES.wasm;
+  expect(cell.resources.hasPersistentDisk, 'a cell keeps its SQLite across stop').toBe(true);
+  expect(wasm.resources.hasPersistentDisk, 'the wasm entry is ephemeral').toBe(false);
+  expect(cell.capabilities.pauseResume, 'hibernate/wake is the fast path').toBe(true);
+  expect(wasm.capabilities.pauseResume).toBe(false);
+  // If these ever converge, one of the two entries has lost its meaning.
+  expect(cell.resources.hasPersistentDisk).not.toBe(wasm.resources.hasPersistentDisk);
+});
+
+test('a cell declares no shell and no second snapshot mechanism', () => {
+  const caps = RUNTIMES.cell.capabilities;
+  expect(caps.exec, 'a cell is not a shell').toBe(false);
+  expect(caps.pty).toBe(false);
+  expect(caps.files, 'storage is a SQLite handle, not a filesystem').toBe(false);
+  expect(caps.snapshot, 'LTX replication already is the continuous snapshot').toBe(false);
+  expect(caps.gpu).toBe(false);
+  expect(caps.volumes).toBe(false);
+});
+
+test('a cell is metered as an isolate, not as a microVM', () => {
+  const r = RUNTIMES.cell.resources;
+  expect(r.cpuUnit).toBe('cpu-ms');
+  expect(r.billed).toContain('requests');
+  expect(RUNTIMES.microvm.resources.cpuUnit).toBe('vcpu');
+  expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
+});
+
+test('a cell lands on no host until an isolate runner advertises itself', () => {
+  expect(hostSupportsRuntime({ metadata: null }, 'cell')).toBe(false);
+  expect(hostSupportsRuntime({ metadata: { runnerKinds: ['microvm'] } }, 'cell')).toBe(false);
+  expect(hostSupportsRuntime({ metadata: { runnerKinds: ['microvm', 'isolate'] } }, 'cell')).toBe(true);
+  expect(runnerKindForRuntime('cell')).toBe('isolate');
+});
+
+test('v8-isolate is weaker than the microVM boundary — never the default', () => {
+  expect(RUNTIMES.cell.isolation).toBe('v8-isolate');
+  expect(RUNTIMES.cell.isDefault).toBeUndefined();
+  expect(RUNTIMES.microvm.isolation).toBe('kvm-microvm');
+});
