@@ -1,0 +1,38 @@
+{
+  "base_image": "python:3.12-slim",
+  "steps": [
+    {
+      "op": "apt",
+      "packages": [
+        "ca-certificates",
+        "curl",
+        "iproute2",
+        "procps"
+      ]
+    },
+    {
+      "op": "run",
+      "cmd": "set -eu; V=$(curl -fsSL https://api.github.com/repos/denoland/celld/releases/latest | python3 -c 'import sys,json;print(json.load(sys.stdin)[\"tag_name\"])'); curl -fsSL \"https://github.com/denoland/celld/releases/download/$V/celld-x86_64-unknown-linux-gnu.gz\" -o /tmp/c.gz; gunzip -c /tmp/c.gz > /usr/local/bin/celld; chmod 0755 /usr/local/bin/celld; rm -f /tmp/c.gz; /usr/local/bin/celld --version"
+    },
+    {
+      "op": "copy",
+      "dst": "/usr/local/bin/celld-boot",
+      "mode": "0755",
+      "content_b64": "IyEvYmluL3NoCiMgcHQtY2VsbGQgYm9vdCDigJQgZXZlcnkgbGluZSBoZXJlIGV4aXN0cyBiZWNhdXNlIGEgc3Bpa2UgZm91bmQgaXQgdGhlIGhhcmQgd2F5LgpzZXQgLWUKTE9HPS92YXIvbG9nL2NlbGxkLWJvb3QubG9nOyBleGVjID4+IiRMT0ciIDI+JjEKZWNobyAiW2Jvb3RdICQoZGF0ZSAtSXMpIHN0YXJ0aW5nIgoKIyAoMSkgcHQtYmFzZSBndWVzdHMgY29tZSB1cCB3aXRoIGV0aDAgRE9XTiBhbmQgdW5jb25maWd1cmVkLiBUaGUgTUFDIGVuY29kZXMgdGhlCiMgICAgIENQLWFzc2lnbmVkIDEwLjQyLngueSwgc28gZGVyaXZlIHRoZSBhZGRyZXNzIGZyb20gaXQgcmF0aGVyIHRoYW4gZ3Vlc3NpbmcuCmlmICEgaXAgLTQgYWRkciBzaG93IGV0aDAgMj4vZGV2L251bGwgfCBncmVwIC1xICdpbmV0ICc7IHRoZW4KICBNQUM9JChjYXQgL3N5cy9jbGFzcy9uZXQvZXRoMC9hZGRyZXNzIDI+L2Rldi9udWxsIHx8IGVjaG8gIiIpCiAgSEk9JChwcmludGYgJyVkJyAweCQoZWNobyAiJE1BQyIgfCBjdXQgLWQ6IC1mNSkgMj4vZGV2L251bGwgfHwgZWNobyAwKQogIExPPSQocHJpbnRmICclZCcgMHgkKGVjaG8gIiRNQUMiIHwgY3V0IC1kOiAtZjYpIDI+L2Rldi9udWxsIHx8IGVjaG8gMCkKICBpZiBbICIkSEkiICE9IDAgXSB8fCBbICIkTE8iICE9IDAgXTsgdGhlbgogICAgaXAgYWRkciBhZGQgIjEwLjQyLiRISS4kTE8vMTYiIGRldiBldGgwIDI+L2Rldi9udWxsIHx8IHRydWUKICAgIGlwIGxpbmsgc2V0IGV0aDAgdXAgMj4vZGV2L251bGwgfHwgdHJ1ZQogICAgaXAgcm91dGUgYWRkIGRlZmF1bHQgdmlhIDEwLjQyLjAuMSAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgICBlY2hvICJbYm9vdF0gZXRoMCAtPiAxMC40Mi4kSEkuJExPIgogIGZpCmZpCgojICg3KSBjZWxsZCBjYXBzIHJlc2lkZW5jeSBvZmYgdGhlIGZkIGxpbWl0OiA0MDk2IGZkcyA9PiBvbmx5IH41MTIgY2VsbHMuCnVsaW1pdCAtbiAiJHtDRUxMRF9OT0ZJTEU6LTgxOTJ9IiAyPi9kZXYvbnVsbCB8fCB0cnVlCmVjaG8gIltib290XSBub2ZpbGU9JCh1bGltaXQgLW4pIgoKOiAiJHtDRUxMRF9CVUNLRVQ6P0NFTExEX0JVQ0tFVCBpcyByZXF1aXJlZH0iCjogIiR7QVdTX0FDQ0VTU19LRVlfSUQ6P2J1Y2tldCBjcmVkZW50aWFscyBhcmUgcmVxdWlyZWR9IgpOT0RFUz0iJHtDRUxMRF9OT0RFUzotMn0iCkJBU0VfUE9SVD0iJHtDRUxMRF9CQVNFX1BPUlQ6LTgwODB9IgpJTlRfUE9SVD0iJHtDRUxMRF9JTlRfQkFTRV9QT1JUOi04MDkwfSIKCiMgKDYpIFRIRSAzNnggT05FLiBDby1sb2NhdGVkIG5vZGVzIE1VU1QgZ2V0IGRpc3RpbmN0IENFTExEX05PREUgdmFsdWVzIG9yIG9uZQojICAgICBldmljdHMgdGhlIG90aGVyIGFzIGEgImdyYXkgZm9sbG93ZXIiLCBmbGVldCBhY2tzIGNvbGxhcHNlIHRvIGJ1Y2tldCBhY2tzCiMgICAgIGFuZCBldmVyeSBkdXJhYmxlIHdyaXRlIGdvZXMgZnJvbSB+NG1zIHRvIH4xNjVtcyDigJQgd2l0aCBvbmx5IGEgV0FSTiBpbiB0aGUgbG9nLgppPTAKd2hpbGUgWyAiJGkiIC1sdCAiJE5PREVTIiBdOyBkbwogIExQPSQoKEJBU0VfUE9SVCArIGkpKTsgSVA9JCgoSU5UX1BPUlQgKyBpKSkKICBpZiBbICIkTk9ERVMiIC1ndCAxIF07IHRoZW4KICAgIENFTExEX05PREU9IiR7Q0VMTERfTk9ERV9QUkVGSVg6LWNlbGx9LSRpIiBcCiAgICBzZXRzaWQgY2VsbGQgLS1idWNrZXQgIiRDRUxMRF9CVUNLRVQiICR7Q0VMTERfRU5EUE9JTlQ6Ky0tZW5kcG9pbnQgIiRDRUxMRF9FTkRQT0lOVCJ9ICR7Q0VMTERfUkVHSU9OOistLXJlZ2lvbiAiJENFTExEX1JFR0lPTiJ9IFwKICAgICAgLS1saXN0ZW4gIjAuMC4wLjA6JExQIiAtLWludGVybmFsLWxpc3RlbiAiMTI3LjAuMC4xOiRJUCIgLS1hZHZlcnRpc2UgIjEyNy4wLjAuMTokSVAiIFwKICAgICAgPj4iL3Zhci9sb2cvY2VsbGQtJGkubG9nIiAyPiYxIDwvZGV2L251bGwgJgogIGVsc2UKICAgIENFTExEX05PREU9IiR7Q0VMTERfTk9ERV9QUkVGSVg6LWNlbGx9LSRpIiBcCiAgICBzZXRzaWQgY2VsbGQgLS1idWNrZXQgIiRDRUxMRF9CVUNLRVQiICR7Q0VMTERfRU5EUE9JTlQ6Ky0tZW5kcG9pbnQgIiRDRUxMRF9FTkRQT0lOVCJ9ICR7Q0VMTERfUkVHSU9OOistLXJlZ2lvbiAiJENFTExEX1JFR0lPTiJ9IFwKICAgICAgLS1saXN0ZW4gIjAuMC4wLjA6JExQIiA+PiIvdmFyL2xvZy9jZWxsZC0kaS5sb2ciIDI+JjEgPC9kZXYvbnVsbCAmCiAgZmkKICBlY2hvICJbYm9vdF0gbm9kZSAkaSBsaXN0ZW49JExQIGludGVybmFsPSRJUCIKICBpPSQoKGkgKyAxKSkKICBzbGVlcCAyCmRvbmUKCiMgUGVlcmluZyBoYXBwZW5zIG9uIEdVRVNUIGxvb3BiYWNrIG9ubHkg4oCUIHRoZSBob3N0IGJyaWRnZSBkcm9wcyBwdC0qIHRvIHB0LSoKIyB1bmNvbmRpdGlvbmFsbHksIHNvIGEgY3Jvc3MtVk0gZmxlZXQgaXMgbm90IHBvc3NpYmxlIGFuZCBpcyBub3QgYXR0ZW1wdGVkLgplY2hvICJbYm9vdF0gJE5PREVTIG5vZGUocykgc3RhcnRlZDsgcGVlcmluZyBvbiBndWVzdCBsb29wYmFjayIKdGFpbCAtZiAvZGV2L251bGwK"
+    },
+    {
+      "op": "env",
+      "key": "CELLD_NODES",
+      "value": "2"
+    },
+    {
+      "op": "env",
+      "key": "CELLD_NOFILE",
+      "value": "8192"
+    }
+  ],
+  "entrypoint": "/usr/local/bin/celld-boot",
+  "default_cpu": 2,
+  "default_ram_mb": 4096,
+  "default_disk_gb": 10
+}
