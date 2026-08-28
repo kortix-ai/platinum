@@ -2630,7 +2630,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const placement = pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-            gpus: body.gpus, minSecretPolicyV,
+            gpus: body.gpus, minSecretPolicyV, runtime,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
           }, tx)
@@ -2638,7 +2638,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
-            preferSnapshotName, minSecretPolicyV,
+            preferSnapshotName, minSecretPolicyV, runtime,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
           }, tx);
