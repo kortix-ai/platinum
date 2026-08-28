@@ -19,15 +19,21 @@ package main
 // here: without it "two nodes can own one cell", in celld's own words.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
 )
 
 func TestCellS3LiveThroughRealCelld(t *testing.T) {
@@ -107,4 +113,130 @@ func TestCellS3LiveThroughRealCelld(t *testing.T) {
 		t.Fatalf("celld did not get past storage setup (err=%v):\n%s", runErr, log)
 	}
 	t.Logf("PASS: celld's conditional-write storage probe succeeded THROUGH the gateway")
+}
+
+// TestCellS3LiveLatencyOverhead measures what the gateway costs, against the
+// same provider, same object size, same process — the only difference being
+// whether the request goes straight out or through the re-signing proxy.
+//
+// The claim in infra/celld/CREDENTIALS.md was that one loopback hop is ~0.6% of
+// a Scaleway PUT, because the provider's durable-commit cost is ~90 ms and does
+// not vary with payload size. This test is what makes that a measurement rather
+// than an argument.
+func TestCellS3LiveLatencyOverhead(t *testing.T) {
+	if os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("live probe: set PT_CELL_LIVE=1 with PT_S3_* in the environment")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" || cfg.AccessKey == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	n := 25
+	if v := os.Getenv("PT_CELL_LIVE_N"); v != "" {
+		fmt.Sscanf(v, "%d", &n)
+	}
+	org := fmt.Sprintf("lat_%d", time.Now().UnixNano())
+	t.Cleanup(func() { t.Logf("prefix to clean: %s", cellS3Prefix(org)) })
+
+	resetCellS3(t)
+	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 2 * time.Minute}}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	id, err := mintCellS3Identity("sbx_lat", org, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 64 KiB: the size a celld LTX segment lands near, and the size the earlier
+	// decomposition showed costs the same as one byte.
+	payload := make([]byte, 64<<10)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	direct := runLatencySamples(t, n, func(i int) (int, error) {
+		return putDirectToProvider(cfg, fmt.Sprintf("%slat/direct-%d", cellS3Prefix(org), i), payload)
+	})
+	viaGw := runLatencySamples(t, n, func(i int) (int, error) {
+		return putThroughGateway(t, ln.Addr().String(), id, cfg, fmt.Sprintf("lat/gw-%d", i), payload)
+	})
+
+	t.Logf("PUT %d KiB x %d", len(payload)>>10, n)
+	t.Logf("  direct to provider   p50=%.1fms p90=%.1fms min=%.1fms", direct.p50, direct.p90, direct.min)
+	t.Logf("  through the gateway  p50=%.1fms p90=%.1fms min=%.1fms", viaGw.p50, viaGw.p90, viaGw.min)
+	delta := viaGw.p50 - direct.p50
+	t.Logf("  ADDED BY THE GATEWAY p50 %+.1fms (%+.1f%% of the direct p50)", delta, 100*delta/direct.p50)
+}
+
+type latSummary struct{ p50, p90, min float64 }
+
+func runLatencySamples(t *testing.T, n int, do func(int) (int, error)) latSummary {
+	t.Helper()
+	ms := make([]float64, 0, n)
+	for i := 0; i < n; i++ {
+		start := time.Now()
+		status, err := do(i)
+		el := float64(time.Since(start).Microseconds()) / 1000.0
+		if err != nil {
+			t.Fatalf("sample %d: %v", i, err)
+		}
+		if status < 200 || status >= 300 {
+			t.Fatalf("sample %d: status %d", i, status)
+		}
+		ms = append(ms, el)
+	}
+	sort.Float64s(ms)
+	return latSummary{p50: ms[len(ms)/2], p90: ms[(len(ms)*9)/10], min: ms[0]}
+}
+
+func putDirectToProvider(cfg cellS3Config, key string, body []byte) (int, error) {
+	endpoint, err := canonicalSharedVolumeEndpoint(cfg.Endpoint)
+	if err != nil {
+		return 0, err
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return 0, err
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/" + cfg.Bucket + "/" + key
+	req, err := http.NewRequest(http.MethodPut, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.ContentLength = int64(len(body))
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signer.SignV4(*req, cfg.AccessKey, cfg.SecretKey, "", cfg.Region)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+// putThroughGateway signs as the GUEST would, so the measured path includes the
+// gateway's own signature verification, not only its forwarding.
+func putThroughGateway(t *testing.T, addr string, id *cellS3Identity, cfg cellS3Config, key string, body []byte) (int, error) {
+	t.Helper()
+	target := "http://" + addr + "/" + cfg.Bucket + "/" + key
+	req, err := http.NewRequest(http.MethodPut, target, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.ContentLength = int64(len(body))
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signer.SignV4(*req, id.AccessKey, id.SecretKey, "", cfg.Region)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
 }

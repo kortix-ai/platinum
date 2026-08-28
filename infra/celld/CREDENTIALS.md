@@ -91,16 +91,34 @@ Two properties this buys that the other options do not:
 - **No new privilege for the control plane.** Options 1 and 2 both required the
   CP to gain a capability it does not have today.
 
-### What it costs, measured rather than assumed
+### What it costs — both halves now measured
 
-One extra hop, guest → host loopback. Already measured during the spike:
-**0.57 ms TCP** guest-side. Against Scaleway's fixed durable-commit cost of
-**~90 ms per PUT** — decomposed earlier as not network (0.17 ms RTT), not TLS
-(8 ms) and not transfer (1 B and 64 KiB cost the same) — the added hop is 0.6%
-of the operation it rides on.
+The added cost is one network hop plus the gateway's own work, and they were
+measured separately because only one of them varies by host.
 
-And it does not touch the fast path at all: the 5.09 ms cross-VM fleet-acked
-write never reaches S3. Only LTX segment upload does.
+| | | |
+|---|---:|---|
+| guest → host hop | **0.57 ms** | measured on the dev host during the spike |
+| gateway itself | **0.03 ms** | 200 × 64 KiB PUT, local upstream, p50 delta |
+| **total added** | **~0.6 ms** | |
+| Scaleway durable commit | **~90 ms** | fixed per PUT, decomposed below |
+| **overhead** | **~0.67%** | |
+
+The provider's 90 ms is not network (0.17 ms RTT), not TLS (8 ms) and not
+transfer (1 B and 64 KiB cost the same) — it is a fixed durable-commit cost, so
+the overhead fraction does not improve with smaller writes or worsen with larger
+ones.
+
+The gateway's own 0.03 ms is deliberately measured against a LOCAL upstream. An
+end-to-end measurement including a real Scaleway PUT read +16.7 ms p50 from a
+laptop — but the direct p90 moved 281 ms in the same run, so that number
+describes the link, not the gateway. Isolating it gives a figure that transfers
+to any host. `TestGatewayOverheadIsSmallEnoughToIgnore` keeps it honest: it
+fails if the gateway ever adds more than 5 ms to a loopback PUT, which is what
+buffering a body or recomputing a hash would cost.
+
+And none of it touches the fast path: the 5.09 ms cross-VM fleet-acked write
+never reaches S3. Only LTX segment upload does.
 
 ### What it is NOT
 

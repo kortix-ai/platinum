@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
 )
 
 // End to end through a fake provider: what actually reaches the bucket, and
@@ -606,5 +611,71 @@ func TestGatewayReencodesTheNamespaceExactlyOnce(t *testing.T) {
 	}
 	if parsed.Contents[0].ETag != `"abc"` || parsed.Contents[0].Size != 9 {
 		t.Fatalf("neighbouring fields damaged: %+v", parsed.Contents[0])
+	}
+}
+
+// What the gateway ITSELF costs: SigV4 verification, key scoping, re-signing
+// and one loopback hop, with no provider in the path.
+//
+// Against a LOCAL fake upstream on purpose. A measurement that includes a real
+// Scaleway PUT is dominated by that PUT's variance — measured from a laptop it
+// read +16.7 ms p50 while the direct p90 itself moved 281 ms, which says
+// nothing about the gateway and everything about the link. Isolating it gives a
+// number that transfers to any host, and the provider cost applies separately:
+// ~90 ms fixed durable-commit per PUT, measured earlier from a host in the same
+// datacentre as the bucket.
+func TestGatewayOverheadIsSmallEnoughToIgnore(t *testing.T) {
+	resetCellS3(t)
+	payload := make([]byte, 64<<10) // the size a celld LTX segment lands near
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"x"`)
+		w.WriteHeader(200)
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_perf", "org_1", "")
+
+	gwSrv := httptest.NewServer(g)
+	t.Cleanup(gwSrv.Close)
+
+	const n = 200
+	sample := func(target, ak, sk string) float64 {
+		ms := make([]float64, 0, n)
+		for i := 0; i < n; i++ {
+			req, err := http.NewRequest(http.MethodPut, target+fmt.Sprintf("/bkt/log/%d.ltx", i), bytes.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = int64(len(payload))
+			req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+			signer.SignV4(*req, ak, sk, "", cellS3TestRegion)
+			start := time.Now()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			ms = append(ms, float64(time.Since(start).Microseconds())/1000.0)
+		}
+		sort.Float64s(ms)
+		return ms[len(ms)/2]
+	}
+
+	direct := sample(fp.URL, "PROVIDERAK", "PROVIDERSK")
+	viaGw := sample(gwSrv.URL, id.AccessKey, id.SecretKey)
+	added := viaGw - direct
+	t.Logf("PUT 64 KiB x %d, local upstream — direct p50=%.2fms via-gateway p50=%.2fms ADDED=%+.2fms", n, direct, viaGw, added)
+	t.Logf("  against the ~90ms Scaleway durable-commit cost that is %+.2f%% of a real PUT", 100*added/90.0)
+
+	// Loose on purpose: a regression guard, not a benchmark. A gateway that
+	// started buffering bodies or recomputing hashes would blow past this by an
+	// order of magnitude; ordinary scheduler noise will not.
+	if added > 5.0 {
+		t.Fatalf("the gateway added %.2fms p50 to a loopback PUT — something is buffering or re-hashing", added)
 	}
 }
