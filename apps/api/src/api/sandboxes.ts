@@ -1447,7 +1447,12 @@ function manifestsConflict(current: VolumeAttachmentManifestEntry[], target: Vol
 // to find internal_ip + assert state=running; under burst that's a DB roundtrip
 // per request. 1 s TTL is short enough that state changes (stop/start/delete)
 // surface within a second across all clients.
-type CacheEntry = { row: any; expires: number };
+// The row type, not `any`. A cache entry typed loosely makes every consumer of
+// loadSbxCached untyped too — which is how the capability gate came to read
+// `(sbx as any).runtime`, where a typo would have passed undefined and the gate
+// would have read that as microVM and never fired.
+type SandboxRow = typeof sandboxes.$inferSelect;
+type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
 
@@ -1953,7 +1958,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Absent or deleted rows are the routes' own 404 to give, with their own
     // wording. This gate only speaks about runtimes.
     if (!sbx) return next();
-    const refusal = runtimeRefusal(path, (sbx as any).runtime);
+    const refusal = runtimeRefusal(path, sbx.runtime);
     if (refusal) return c.json(refusal.body, refusal.status);
     return next();
   })
@@ -4710,7 +4715,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
       gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
       // Re-place onto a host that can RUN this backend, not merely fit it.
-      runtime: (sbx as any).runtime,
+      runtime: sbx.runtime,
       family, minSecretPolicyV,
       requiredSharedVolumeFingerprint,
     });
@@ -4984,7 +4989,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               gpus: sbx.gpus ?? 0,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
               // Re-place onto a host that can RUN this backend, not merely fit it.
-              runtime: (sbx as any).runtime,
+              runtime: sbx.runtime,
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV,
@@ -5143,7 +5148,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
-            runtime: (sbx as any).runtime,
+            runtime: sbx.runtime,
             family: origHost?.family || null,
             minSecretPolicyV,
             requiredSharedVolumeFingerprint,
@@ -6225,7 +6230,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
-            runtime: (sbx as any).runtime,
+            runtime: sbx.runtime,
             family, minSecretPolicyV,
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
@@ -6398,7 +6403,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // A warm replica is still a NAMED host that has to be able to run
               // this backend. The replica was chosen for its warm rootfs, which
               // says nothing about which runners the host advertises.
-              runtime: (sbx as any).runtime,
+              runtime: sbx.runtime,
               requiredVsockCid: sbx.vsockCid,
               requiredSharedVolumeFingerprint,
             });
@@ -6414,7 +6419,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
-            runtime: (sbx as any).runtime,
+            runtime: sbx.runtime,
             family, minSecretPolicyV,
             // When the source is only unusable FOR THIS BOX — its guest address
             // is held by a live neighbour — the host is otherwise healthy and
