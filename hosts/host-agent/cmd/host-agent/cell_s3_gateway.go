@@ -93,7 +93,8 @@ func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, erro
 			return nil, fmt.Errorf("cell s3: sandbox %s already bound to org %s", sandboxID, existing.OrgID)
 		}
 		existing.GuestIP = guestIP
-		return existing, nil
+		snapshot := *existing
+		return &snapshot, nil
 	}
 	ak, err := cellS3RandomToken(16)
 	if err != nil {
@@ -112,7 +113,11 @@ func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, erro
 	}
 	cellS3ByAccessKey[id.AccessKey] = id
 	cellS3BySandbox[sandboxID] = id
-	return id, nil
+	// A snapshot here too, for the same reason as lookup: the caller keeps this
+	// for the life of a spawn, and bindCellS3IdentityIP is about to mutate the
+	// record it came from.
+	snapshot := *id
+	return &snapshot, nil
 }
 
 // releaseCellS3Identity revokes a sandbox's credential. Called from teardown for
@@ -133,10 +138,27 @@ func releaseCellS3Identity(sandboxID string) {
 // lookupCellS3Identity resolves an access key id. Returns nil for unknown keys
 // — the caller must answer identically for "no such key" and "wrong signature",
 // or the gateway becomes an oracle for which sandboxes exist.
+//
+// RETURNS A SNAPSHOT, NOT THE LIVE RECORD, and that is a bug fix rather than a
+// style choice. Returning the map's pointer let a caller read GuestIP after the
+// lock was gone, while bindCellS3IdentityIP wrote that same field under the
+// write lock — a real data race, confirmed by the detector once a test finally
+// ran the two paths at the same time.
+//
+// The window is narrow in production (a guest authenticating while its own
+// spawn binds its address) but it is on the authorisation path, and a torn
+// string compare is not a failure mode worth reasoning about. Copying under the
+// lock removes the sharing entirely: nothing outside this file's mutex ever
+// holds a pointer into the registry.
 func lookupCellS3Identity(accessKey string) *cellS3Identity {
 	cellS3Mu.RLock()
 	defer cellS3Mu.RUnlock()
-	return cellS3ByAccessKey[accessKey]
+	id, ok := cellS3ByAccessKey[accessKey]
+	if !ok {
+		return nil
+	}
+	snapshot := *id
+	return &snapshot
 }
 
 func cellS3RandomToken(n int) (string, error) {

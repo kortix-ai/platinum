@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -416,6 +417,97 @@ func TestCellS3SourceIPStripsThePort(t *testing.T) {
 		r.RemoteAddr = addr
 		if got := cellS3SourceIP(r); got != want {
 			t.Fatalf("%q -> %q, want %q", addr, got, want)
+		}
+	}
+}
+
+// ── concurrency ─────────────────────────────────────────────────────────────
+
+// The gateway serves every cell on the host from one registry, while spawn and
+// teardown mutate it. CI runs `go test -race`, but the race detector only sees
+// what a test actually runs concurrently — and every other test in this file is
+// single-goroutine, so the shared state has never been exercised.
+//
+// The specific worry: lookupCellS3Identity returns a POINTER under RLock, and
+// the caller then reads fields from it after the lock is gone, while
+// bindCellS3IdentityIP writes one of those fields under the write lock.
+func TestCellS3RegistryUnderConcurrentUse(t *testing.T) {
+	resetCellS3(t)
+	const n = 24
+	ids := make([]*cellS3Identity, 0, n)
+	for i := 0; i < n; i++ {
+		id, err := mintCellS3Identity(fmt.Sprintf("sbx_%02d", i), fmt.Sprintf("org_%02d", i%4), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	now := time.Now().UTC()
+
+	// Readers: the request path, authenticating continuously.
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				id := ids[k%len(ids)]
+				r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+				r.RemoteAddr = "10.42.0.5:1"
+				_, _ = authenticateCellS3(r, cellS3TestRegion, now)
+				_ = lookupCellS3Identity(id.AccessKey)
+			}
+		}(i)
+	}
+	// Writers: spawn binding an address, and teardown revoking.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				sid := fmt.Sprintf("sbx_%02d", (k*6+j)%n)
+				bindCellS3IdentityIP(sid, fmt.Sprintf("10.42.0.%d", j%250+1))
+				if j%17 == 0 {
+					releaseCellS3Identity(sid)
+					_, _ = mintCellS3Identity(sid, fmt.Sprintf("org_%02d", (k*6+j)%4), "")
+				}
+			}
+		}(i)
+	}
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	// Whatever survived must still be internally consistent: the two indexes
+	// cannot disagree, or a released credential keeps resolving.
+	cellS3Mu.RLock()
+	defer cellS3Mu.RUnlock()
+	for ak, id := range cellS3ByAccessKey {
+		if id.AccessKey != ak {
+			t.Fatalf("access-key index points at %q under key %q", id.AccessKey, ak)
+		}
+		if other, ok := cellS3BySandbox[id.SandboxID]; !ok || other.AccessKey != id.AccessKey {
+			t.Fatalf("the two indexes disagree about %s", id.SandboxID)
+		}
+	}
+	for sid, id := range cellS3BySandbox {
+		if id.SandboxID != sid {
+			t.Fatalf("sandbox index points at %q under key %q", id.SandboxID, sid)
+		}
+		if other, ok := cellS3ByAccessKey[id.AccessKey]; !ok || other.SandboxID != id.SandboxID {
+			t.Fatalf("a live identity is missing from the access-key index: %s", sid)
 		}
 	}
 }
