@@ -1,14 +1,19 @@
 #!/bin/sh
 # pt-celld boot — every line here exists because a spike found it the hard way.
 set -e
-LOG=/var/log/celld-boot.log; exec >>"$LOG" 2>&1
+# Log root is overridable ONLY so this script can be exercised without a guest
+# (infra/celld/test/boot_test.sh). It defaults to the real path and nothing in
+# the image sets it.
+LOG_DIR="${CELLD_LOG_DIR:-/var/log}"
+NET_SYSFS="${CELLD_NET_SYSFS:-/sys/class/net}"
+LOG="$LOG_DIR/celld-boot.log"; exec >>"$LOG" 2>&1
 echo "[boot] $(date -Is) starting"
 
 # (1) pt-base guests come up with eth0 DOWN and unconfigured. The MAC encodes the
 #     CP-assigned 10.42.x.y, so derive the address from it rather than guessing.
 GUEST_IP=""
 if ! ip -4 addr show eth0 2>/dev/null | grep -q 'inet '; then
-  MAC=$(cat /sys/class/net/eth0/address 2>/dev/null || echo "")
+  MAC=$(cat "$NET_SYSFS/eth0/address" 2>/dev/null || echo "")
   HI=$(printf '%d' 0x$(echo "$MAC" | cut -d: -f5) 2>/dev/null || echo 0)
   LO=$(printf '%d' 0x$(echo "$MAC" | cut -d: -f6) 2>/dev/null || echo 0)
   if [ "$HI" != 0 ] || [ "$LO" != 0 ]; then
@@ -81,15 +86,19 @@ PREFIX="${CELLD_NODE_PREFIX:-$(echo "${GUEST_IP:-local}" | tr '.' '-')}"
 i=0
 while [ "$i" -lt "$NODES" ]; do
   LP=$((BASE_PORT + i)); IP=$((INT_PORT + i))
-  CELLD_NODE="$PREFIX-$i" \
+  # NODE_ID is a variable and not only a command prefix: a prefix is invisible to
+  # the echo below, so the boot log named every node "" — the one line an
+  # operator reads to find out which node this guest actually is.
+  NODE_ID="$PREFIX-$i"
+  CELLD_NODE="$NODE_ID" \
   setsid celld --bucket "$CELLD_BUCKET" \
     ${CELLD_ENDPOINT:+--endpoint "$CELLD_ENDPOINT"} \
     ${CELLD_REGION:+--region "$CELLD_REGION"} \
     --listen "0.0.0.0:$LP" \
     --internal-listen "$INTERNAL_BIND:$IP" \
     --advertise "$ADVERTISE_HOST:$IP" \
-    >>"/var/log/celld-$i.log" 2>&1 </dev/null &
-  echo "[boot] node $CELLD_NODE listen=$LP internal=$INTERNAL_BIND:$IP advertise=$ADVERTISE_HOST:$IP"
+    >>"$LOG_DIR/celld-$i.log" 2>&1 </dev/null &
+  echo "[boot] node $NODE_ID listen=$LP internal=$INTERNAL_BIND:$IP advertise=$ADVERTISE_HOST:$IP"
   i=$((i + 1))
   sleep 2
 done
