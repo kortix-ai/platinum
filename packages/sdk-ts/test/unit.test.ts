@@ -5,7 +5,7 @@ import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -93,6 +93,11 @@ describe('Shared Volumes', () => {
       { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
     ]);
     expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
+    // Local/object-FUSE requests preserve their established no-header
+    // behavior; the SDK must never fabricate a non-durable retry key.
+    expect(calls[0].headers?.get('idempotency-key')).toBeNull();
+    expect(calls[1].headers?.get('idempotency-key')).toBeNull();
+    expect(calls[3].headers?.get('idempotency-key')).toBeNull();
     expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
   });
 
@@ -139,6 +144,80 @@ describe('Shared Volumes', () => {
     expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
     expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
     expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
+  });
+
+  test('models JuiceFS create/reconcile/restore-fork operations with one stable caller recovery key', async () => {
+    const { dn, calls } = client((call) => {
+      if (call.url.pathname === '/v1/volume-operations/op_1') {
+        return json(200, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'succeeded', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', completed_at: '2026-08-28T00:00:01Z', poll_after_ms: null });
+      }
+      if (call.url.pathname.endsWith('/usage/reconcile')) {
+        return json(202, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'dispatched', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', poll_after_ms: 1 });
+      }
+      if (call.url.pathname.endsWith('/restore')) {
+        return json(202, { operation: { id: 'op_restore', operation_id: 'op_restore', kind: 'restore', state: 'dispatched', created_at: '2026-08-28T00:00:00Z' }, target_volume_id: 'vol_fork', source_volume_id: 'vol_j', snapshot_id: 'vsnap_1' });
+      }
+      return json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' });
+    });
+    const created = await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 }, { idempotencyKey: 'recover-create-1' });
+    expect(created).toMatchObject({ driver: 'juicefs', inode_quota: 1000, operation_id: 'op_create' });
+    const reconcile = await dn.volumes.usage.reconcile('vol_j', { idempotencyKey: 'recover-usage-1' });
+    expect(reconcile.operation_id).toBe('op_1');
+    const finished = await dn.volumes.operations.wait('op_1', { timeoutMs: 100 });
+    expect(finished.state).toBe('succeeded');
+    const restored = await dn.volumes.snapshots.restore('vol_j', 'vsnap_1', { name: 'j-fork', idempotencyKey: 'recover-restore-1' });
+    expect(restored).toMatchObject({ target_volume_id: 'vol_fork', source_volume_id: 'vol_j' });
+    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
+    expect(calls[0].headers?.get('idempotency-key')).toBe('recover-create-1');
+    expect(calls[1].headers?.get('idempotency-key')).toBe('recover-usage-1');
+    expect(calls[3].headers?.get('idempotency-key')).toBe('recover-restore-1');
+  });
+
+  test('stops polling on a manual-required JuiceFS receipt without treating it as a completed mutation', async () => {
+    const { dn } = client(() => json(200, {
+      id: 'op_manual', operation_id: 'op_manual', kind: 'attach', state: 'uncertain',
+      manual_required: true, manual_resolution: 'attachment_transport', poll_after_ms: null,
+      created_at: '2026-08-28T00:00:00Z',
+    }));
+    await expect(dn.volumes.operations.wait('op_manual', { timeoutMs: 100 }))
+      .rejects.toMatchObject({ name: 'JuicefsManualRecoveryRequiredError', code: 'juicefs_manual_recovery_required', operation: { id: 'op_manual', manual_required: true } });
+  });
+
+  test('models the complete public JuiceFS Git workspace lifecycle without a path or remote', async () => {
+    const { dn, calls } = client((call) => {
+      if (call.url.pathname === '/v1/git-projects') return json(200, [{ id: 'proj_1', default_branch: 'main', quota_bytes: 1, inode_quota: 1, logical_bytes: 4, logical_inodes: 1, usage_reconciled_at: null, state: 'ready', created_at: 't', updated_at: 't' }]);
+      if (call.url.pathname === '/v1/git-projects/proj_1/usage/reconcile') return json(202, { project_id: 'proj_1', operation: { id: 'op_git_usage', kind: 'git_project_usage', state: 'dispatched', created_at: 't', updated_at: 't' } });
+      if (call.url.pathname.endsWith('/workspaces') && call.method === 'GET') return json(200, [{ id: 'jfgw_1', state: 'ready' }]);
+      if (call.url.pathname.endsWith('/merges') && call.method === 'GET') return json(200, [{ id: 'jfgm_1', state: 'conflicted', conflict_code: 'git_conflict' }]);
+      if (call.url.pathname === '/v1/volumes/vol_j/git/workspaces') return json(202, { workspace_id: 'jfgw_1', operation: { id: 'op_git_create', kind: 'git_workspace_create', state: 'dispatched', created_at: 't', updated_at: 't' } });
+      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'GET') return json(200, { id: 'jfgw_1', project_id: 'proj_1', volume_id: 'vol_j', sandbox_id: 'sbx_1', attachment_id: 'vatt_1', branch: 'feature', base_commit: null, head_commit: null, head_tree: null, state: 'ready', generation: 1, retention_until: null, last_checkpoint_at: null, created_at: 't', updated_at: 't' });
+      if (call.url.pathname.endsWith('/status')) return json(503, { error: 'Git workspace read did not complete within the bounded host wait', code: 'git_read_unavailable' });
+      if (/\/v1\/git-workspaces\/jfgw_1\/(diff|log|branches)$/.test(call.url.pathname)) return json(200, { [call.url.pathname.split('/').at(-1)!]: 'safe-output' });
+      if (call.url.pathname.endsWith('/checkpoints') && call.method === 'GET') return json(200, [{ id: 'jfgcp_1', state: 'ready' }]);
+      if (call.url.pathname.endsWith('/checkpoints')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_checkpoint', kind: 'git_checkpoint', state: 'dispatched', created_at: 't', updated_at: 't' } });
+      if (call.url.pathname.endsWith('/restore')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_restore', kind: 'git_restore', state: 'dispatched', created_at: 't', updated_at: 't' } });
+      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'DELETE') return json(202, { operation: { id: 'op_git_delete', kind: 'git_workspace_delete', state: 'dispatched', created_at: 't', updated_at: 't' } });
+      if (call.url.pathname.endsWith('/merge')) return json(202, { merge_id: 'jfgm_1', operation: { id: 'op_git_merge', kind: 'git_merge', state: 'dispatched', created_at: 't', updated_at: 't' } });
+      throw new Error(`unexpected ${call.method} ${call.url.pathname}`);
+    });
+    expect((await dn.volumes.git.projects.list())[0].logical_bytes).toBe(4);
+    const usage = await dn.volumes.git.projects.usage.reconcile('proj_1', { idempotencyKey: 'git-usage' });
+    expect(usage).toMatchObject({ project_id: 'proj_1', operation: { kind: 'git_project_usage' } });
+    expect((await dn.volumes.git.projects.workspaces('proj_1'))[0].id).toBe('jfgw_1');
+    expect((await dn.volumes.git.projects.merges('proj_1'))[0].conflict_code).toBe('git_conflict');
+    expect((await dn.volumes.git.workspaces.create('vol_j', { projectId: 'proj_1', sandboxId: 'sbx_1', branch: 'feature', mountPath: '/mnt/git' }, { idempotencyKey: 'git-create' })).workspace_id).toBe('jfgw_1');
+    await dn.volumes.git.workspaces.get('jfgw_1');
+    await expect(dn.volumes.git.workspaces.status('jfgw_1')).rejects.toMatchObject({ status: 503, code: 'git_read_unavailable' });
+    await dn.volumes.git.workspaces.diff('jfgw_1'); await dn.volumes.git.workspaces.log('jfgw_1'); await dn.volumes.git.workspaces.branches('jfgw_1');
+    await dn.volumes.git.workspaces.checkpoints.list('jfgw_1');
+    await dn.volumes.git.workspaces.checkpoints.create('jfgw_1', { message: 'checkpoint' }, { idempotencyKey: 'git-checkpoint' });
+    await dn.volumes.git.workspaces.restore('jfgw_1', 'jfgcp_1', { idempotencyKey: 'git-restore' });
+    await dn.volumes.git.workspaces.delete('jfgw_1', { retentionDays: 0, idempotencyKey: 'git-delete' });
+    await dn.volumes.git.projects.merge('proj_1', { sourceBranch: 'feature', targetBranch: 'main' }, { idempotencyKey: 'git-merge' });
+    expect(calls.filter((c) => c.method !== 'GET').map((c) => c.headers?.get('idempotency-key'))).toEqual(['git-usage', 'git-create', 'git-checkpoint', 'git-restore', 'git-delete', 'git-merge']);
+    expect(JSON.stringify(calls)).not.toContain('remote');
+    expect(JSON.stringify(calls)).not.toContain('gitdir');
+    expect(JSON.stringify(calls)).not.toContain('command_id');
   });
 });
 

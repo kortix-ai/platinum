@@ -40,7 +40,7 @@ __all__ = [
     # errors
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
-    "PlatinumTimeoutError", "PlatinumConnectionError",
+    "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
     "ALL_TRAFFIC",
     "serialize_network",
 ]
@@ -84,6 +84,22 @@ def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
     if content_type:
         headers["content-type"] = content_type
     return headers
+
+
+def _volume_idempotency_headers(idempotency_key: Optional[str] = None) -> dict[str, str]:
+    """Return a caller-owned lifecycle key, never a process-local fallback.
+
+    JuiceFS/Git routes reject an absent header, which makes the caller retain
+    the only safe retry identity across process restarts and lost responses.
+    Local/object-FUSE callers may omit it and preserve their existing API
+    behavior without an invented key.
+    """
+    if idempotency_key is None:
+        return {}
+    key = idempotency_key.strip()
+    if not key:
+        raise ValueError("idempotency_key must not be empty")
+    return {"idempotency-key": key}
 
 
 class PlatinumError(Exception):
@@ -145,6 +161,20 @@ class PlatinumTimeoutError(PlatinumError):
 
     def __init__(self, body: Any, message: str, code: str = "client_timeout"):
         super().__init__(0, body, message, code)
+
+
+class JuicefsManualRecoveryRequiredError(PlatinumError):
+    """A JuiceFS host could not prove a post-side-effect outcome.
+
+    ``operation`` is the safe public receipt. The durable control-plane fence
+    remains active; callers must not submit a fresh mutation to recover it.
+    """
+
+    def __init__(self, operation: dict[str, Any]):
+        super().__init__(0, operation,
+                         "JuiceFS operation requires manual recovery; its lifecycle fence remains active",
+                         "juicefs_manual_recovery_required")
+        self.operation = operation
 
 
 class PlatinumConnectionError(PlatinumError):
@@ -545,10 +575,12 @@ class _Volumes:
 
     def __init__(self, client: "Platinum"):
         self._c = client
+        self.git = _GitWorkspaces(client)
 
-    def create(self, name: Optional[str] = None, *, type: str = "local", size_gb: Optional[int] = None,
+    def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
+               size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
                mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
-               host_id: Optional[str] = None) -> dict[str, Any]:
+               host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Create a named Local or Shared Volume.
 
         ``mount_path``/host selection apply to Local Volumes. Attach Shared
@@ -556,8 +588,10 @@ class _Volumes:
         to ``sandboxes.create``.
         """
         return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"name": name, "type": type, "size_gb": size_gb, "mount_path": mount_path,
-                                              "sandbox_id": sandbox_id, "host_id": host_id})))
+                               json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                                              "inode_quota": inode_quota, "mount_path": mount_path,
+                                              "sandbox_id": sandbox_id, "host_id": host_id}),
+                               headers=_volume_idempotency_headers(idempotency_key)))
 
     def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
@@ -575,47 +609,93 @@ class _Volumes:
         """Rename without moving the backing disk or Shared Volume objects."""
         return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
 
-    def resize(self, volume_id: str, size_gib: int) -> dict[str, Any]:
-        """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib}))
+    def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Resize a cap. JuiceFS returns a durable asynchronous operation."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib},
+                               headers=_volume_idempotency_headers(idempotency_key)))
 
-    def delete(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
+    def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}",
+                               headers=_volume_idempotency_headers(idempotency_key)))
 
     def attachments(self, volume_id: str) -> List[dict[str, Any]]:
         """List all attachments (Shared Volumes can have many)."""
         return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{volume_id}/attachments"))
 
     def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
-               subpath: Optional[str] = None, mode: Optional[str] = None) -> dict[str, Any]:
-        """Hot-attach. Shared Volumes accept a confined ``subpath`` and ``rw``/``ro`` mode."""
+               subpath: Optional[str] = None, mode: Optional[str] = None,
+               *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Hot-attach with mount path/subpath/mode. JuiceFS returns an operation."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
                                json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
-                                              "subpath": subpath, "mode": mode})))
+                                              "subpath": subpath, "mode": mode}),
+                               headers=_volume_idempotency_headers(idempotency_key)))
 
     def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
-               mount_path: Optional[str] = None) -> dict[str, Any]:
+               mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Detach. Shared Volume calls select an attachment with sandbox + path."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
+                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
+                               headers=_volume_idempotency_headers(idempotency_key)))
 
-    def create_snapshot(self, volume_id: str) -> dict[str, Any]:
+    def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Create an explicit volume snapshot.
 
         Shared snapshots require no active read/write attachments. Local
         snapshots use an offline verified capture and require detachment.
         """
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={},
+                               headers=_volume_idempotency_headers(idempotency_key)))
 
     def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{volume_id}/snapshots"))
 
-    def restore_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
-        """Restore a quiesced Shared snapshot. Multi-object restores are not POSIX-transactional."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore", json={}))
+    def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
+                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Restore a snapshot. JuiceFS always forks a new target volume."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore",
+                               json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
 
-    def delete_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
+    def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}",
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/usage/reconcile", json={},
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_operation(self, operation_id: str, *, wait_ms: int = 0,
+                      timeout: Optional[float] = None) -> dict[str, Any]:
+        """Read one durable JuiceFS operation; server-side wait is capped at 5 s."""
+        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
+            raise ValueError("wait_ms must be an integer from 0 through 5000")
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/volume-operations/{operation_id}",
+            query={"wait_ms": wait_ms}, timeout=timeout))
+
+    def wait_operation(self, operation_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
+        """Poll until a JuiceFS operation is terminal without resubmitting it."""
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0 or timeout > 3600:
+            raise ValueError("timeout must be a number from 0 through 3600 seconds")
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{operation_id} did not reach a terminal state within {timeout}s")
+            operation = self.get_operation(
+                operation_id, wait_ms=min(5_000, max(0, int(remaining * 1000))),
+                # Never let the normal SDK request timeout extend a caller's
+                # bounded operation wait. Polling does not re-submit a write.
+                timeout=max(0.001, remaining),
+            )
+            if operation.get("state") == "uncertain" and operation.get("manual_required") is True:
+                raise JuicefsManualRecoveryRequiredError(operation)
+            if operation.get("state") in {"succeeded", "failed", "cancelled"}:
+                return operation
+            delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
+            if delay > 0:
+                time.sleep(delay)
 
     def upload(self, volume_id: str, path: str, content: Any, *,
                content_type: Optional[str] = None, content_length: Optional[int] = None,
@@ -692,6 +772,101 @@ class _Volumes:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
                                json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                               "content_type": content_type})))
+
+
+class _GitWorkspaces:
+    """Development-gated public Git workspace contract over JuiceFS.
+
+    No method exposes a host path, bare repository, remote URL, gitdir, or
+    credential. Guests write plain project files; checkpoints, restores, and
+    merges are durable host-side operations. Project usage reconciliation is a
+    separate observe-only operation over the hidden canonical bare repository.
+    """
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def list_projects(self) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/git-projects"))
+
+    def project_workspaces(self, project_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{project_id}/workspaces"))
+
+    def project_merges(self, project_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{project_id}/merges"))
+
+    def reconcile_project_usage(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-projects/{project_id}/usage/reconcile", json={},
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def delete_project(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Durably purge a project after every workspace has been deleted.
+
+        Host receipt proof—not this request—releases the hidden bare Git
+        repository quota. Reuse the supplied key if the HTTP response is lost.
+        """
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/git-projects/{project_id}", json={},
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def create_workspace(self, volume_id: str, project_id: str, sandbox_id: str, *,
+                         branch: Optional[str] = None, base_commit: Optional[str] = None,
+                         mount_path: Optional[str] = None,
+                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/volumes/{volume_id}/git/workspaces",
+            json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
+                           "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_workspace(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}"))
+
+    def status(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/status"))
+
+    def diff(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/diff"))
+
+    def log(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/log"))
+
+    def branches(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/branches"))
+
+    def list_checkpoints(self, workspace_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/checkpoints"))
+
+    def checkpoint(self, workspace_id: str, *, expected_head: Optional[str] = None,
+                   message: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-workspaces/{workspace_id}/checkpoints",
+            json=_compact({"expected_head": expected_head, "message": message}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def restore(self, workspace_id: str, checkpoint_id: str, *, expected_head: Optional[str] = None,
+                idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-workspaces/{workspace_id}/restore",
+            json=_compact({"checkpoint_id": checkpoint_id, "expected_head": expected_head}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def delete_workspace(self, workspace_id: str, *, retention_days: Optional[int] = None,
+                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/git-workspaces/{workspace_id}",
+            json=_compact({"retention_days": retention_days}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def merge(self, project_id: str, source_branch: str, target_branch: str, *,
+              expected_target: Optional[str] = None, message: Optional[str] = None,
+              idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-projects/{project_id}/merge",
+            json=_compact({"source_branch": source_branch, "target_branch": target_branch,
+                           "expected_target": expected_target, "message": message}),
+            headers=_volume_idempotency_headers(idempotency_key)))
 
 
 # ───────────────────────── org secrets ─────────────────────────

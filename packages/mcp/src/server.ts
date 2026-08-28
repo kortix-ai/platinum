@@ -21,7 +21,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError,
+  Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, JuicefsManualRecoveryRequiredError,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -280,6 +280,39 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // them under that hard scope.
   const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
   const volumeIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid volume id');
+  // Every mutation requires a caller-owned key. A process-local cache cannot
+  // survive an MCP reconnect/restart, so silently generating one here would
+  // turn a lost tool response into a duplicate filesystem mutation.
+  const idempotencyKeySchema = z.string().uuid().describe('Required stable mutation key. Reuse this exact value after a timeout, reconnect, or lost response.');
+  const juicefsOperationSchema = z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough();
+  const volumeOperationKey = (tool: string, request: Record<string, unknown>, supplied: string) => {
+    if (supplied) return supplied;
+    throw new Error(`${tool} requires idempotency_key`);
+  };
+  const retainVolumeOperationKey = (tool: string, request: Record<string, unknown>, key: string, result: unknown) => {
+    // Intentionally no process-local settlement. The caller owns `key` and
+    // must preserve it through reconnects; a 202 is only admission, never a
+    // completion acknowledgment.
+    void tool; void request; void key; void result;
+  };
+  const settleObservedVolumeOperationKey = (operation: any) => {
+    // `manual_required` is a durable exceptional observation, not a CP
+    // completion. Stop retaining the MCP convenience key so an agent cannot
+    // accidentally spin retries, while leaving the server-side resource fence
+    // entirely untouched for an operator to resolve.
+    void operation;
+  };
+  const operationResult = <T extends Record<string, unknown>>(key: string, value: T) => ({ ...value, idempotency_key: key });
+
+  /** Direct file APIs are object-FUSE only. This explicit preflight keeps a
+   * future MCP tool from translating a JuiceFS pathname into object storage;
+   * an absent/legacy driver is intentionally not enough to proceed. */
+  async function requireObjectFuseVolume(volumeId: string): Promise<void> {
+    const volume = await client.volumes.get(volumeId);
+    if (volume.driver !== 'object_fuse') {
+      throw new Error(`direct file tools require driver=object_fuse; volume ${volumeId} uses ${volume.driver ?? 'an unknown driver'}. Use a mounted JuiceFS volume for POSIX file operations.`);
+    }
+  }
 
   // ── target resolution ────────────────────────────────────────────────────
   // ONE centralized resolver every sandbox-bound tool calls as its FIRST await.
@@ -1123,42 +1156,61 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_create', {
-    title: 'Create volume snapshot', description: 'Create an explicit volume snapshot. Shared Volume writers and Local Volume attachments must be detached.',
-    inputSchema: { volume_id: volumeIdSchema },
-    outputSchema: { snapshot: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
+    title: 'Create volume checkpoint', description: 'Create an explicit volume snapshot/checkpoint. JuiceFS freezes mounted writers behind a durable lease and returns a nested operation receipt.',
+    inputSchema: { volume_id: volumeIdSchema, idempotency_key: idempotencyKeySchema },
+    outputSchema: { snapshot: z.union([
+      z.object({ id: z.string(), state: z.string() }).passthrough(),
+      z.object({ id: z.string(), volume_id: z.string(), driver: z.literal('juicefs'), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(),
+    ]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id }) => {
-    try { const snapshot = await client.volumes.snapshots.create(volume_id); return { content: [text(`created volume snapshot ${snapshot.id} (${snapshot.state})`)], structuredContent: { snapshot } }; }
+  }, async ({ volume_id, idempotency_key }) => {
+    const intent = { volume_id }; const key = volumeOperationKey('volume_snapshot_create', intent, idempotency_key);
+    try {
+      const snapshot = await client.volumes.snapshots.create(volume_id, { idempotencyKey: key });
+      retainVolumeOperationKey('volume_snapshot_create', intent, key, snapshot);
+      const state = 'operation' in snapshot ? snapshot.operation.state : snapshot.state;
+      return { content: [text(`created volume checkpoint ${snapshot.id} (${state}); retry key ${key}`)], structuredContent: operationResult(key, { snapshot }) };
+    }
     catch (e) { return errResult(e); }
   });
 
-  if (canVolumeRegister('write')) server.registerTool('volume_snapshot_restore', {
-    title: 'Restore volume snapshot', description: 'Restore an offline Local snapshot or replace detached Shared Volume data from an immutable generation. Shared multi-object restore is not atomic.',
-    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
-    outputSchema: { result: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
+  // Fork restore creates a new JuiceFS volume/generation. That is a storage
+  // management action, not ordinary in-guest write access.
+  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_restore', {
+    title: 'Restore volume snapshot', description: 'Restore an offline Local snapshot or fork a new JuiceFS volume from a checkpoint. JuiceFS never overwrites the source.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128), name: z.string().trim().min(1).max(128).optional(), idempotency_key: idempotencyKeySchema },
+    outputSchema: { result: z.object({}).passthrough(), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id, snapshot_id }) => {
-    try { const result = await client.volumes.snapshots.restore(volume_id, snapshot_id); return { content: [text(`restored ${volume_id} from ${snapshot_id}`)], structuredContent: { result } }; }
+  }, async ({ volume_id, snapshot_id, name, idempotency_key }) => {
+    const intent = { volume_id, snapshot_id, name: name ?? null }; const key = volumeOperationKey('volume_snapshot_restore', intent, idempotency_key);
+    try { const result = await client.volumes.snapshots.restore(volume_id, snapshot_id, { name, idempotencyKey: key }); retainVolumeOperationKey('volume_snapshot_restore', intent, key, result); return { content: [text(`restore requested from ${snapshot_id}; retry key ${key}`)], structuredContent: operationResult(key, { result }) }; }
     catch (e) { return errResult(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_delete', {
     title: 'Delete volume snapshot', description: 'Irreversibly delete one explicit volume snapshot generation.',
-    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
-    outputSchema: { result: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128), idempotency_key: idempotencyKeySchema },
+    outputSchema: { result: z.object({}).passthrough(), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id, snapshot_id }) => {
-    try { const result = await client.volumes.snapshots.delete(volume_id, snapshot_id); return { content: [text(`deleted volume snapshot ${snapshot_id}`)], structuredContent: { result } }; }
+  }, async ({ volume_id, snapshot_id, idempotency_key }) => {
+    const intent = { volume_id, snapshot_id }; const key = volumeOperationKey('volume_snapshot_delete', intent, idempotency_key);
+    try { const result = await client.volumes.snapshots.delete(volume_id, snapshot_id, { idempotencyKey: key }); retainVolumeOperationKey('volume_snapshot_delete', intent, key, result); return { content: [text(`deleted volume snapshot ${snapshot_id}; retry key ${key}`)], structuredContent: operationResult(key, { result }) }; }
     catch (e) { return errResult(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
-    title: 'Create volume', description: 'Create a named Local Volume (fast, host-pinned, one writable sandbox) or Shared Volume (portable, multi-attach, not for databases).',
-    inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), size_gb: z.number().int().min(1).max(8192).default(1) },
-    outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough() },
+    title: 'Create volume', description: 'Create a Local Volume, object-FUSE Shared Volume, or separately gated JuiceFS Shared Volume. JuiceFS requires inode_quota and returns a durable operation.',
+    inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), driver: z.enum(['local', 'object_fuse', 'juicefs']).optional(), size_gb: z.number().int().min(1).max(8192).default(1), inode_quota: z.number().int().min(1).max(100_000_000).optional(), idempotency_key: idempotencyKeySchema },
+    outputSchema: { volume: z.union([z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, type, size_gb }) => {
-    try { const volume = await client.volumes.create({ name, type, size_gb }); return { content: [text(`created ${type} volume ${volume.name} (${volume.id})`)], structuredContent: { volume } }; }
+  }, async ({ name, type, driver, size_gb, inode_quota, idempotency_key }) => {
+    const intent = { name, type, driver: driver ?? null, size_gb, inode_quota: inode_quota ?? null }; const key = volumeOperationKey('volume_create', intent, idempotency_key);
+    try {
+      const volume = await client.volumes.create({ name, type, driver, size_gb, inode_quota }, { idempotencyKey: key });
+      retainVolumeOperationKey('volume_create', intent, key, volume);
+      const label = 'name' in volume ? volume.name : volume.id;
+      return { content: [text(`created ${driver ?? type} volume ${label} (${volume.id}); retry key ${key}`)], structuredContent: operationResult(key, { volume }) };
+    }
     catch (e) { return errResult(e); }
   });
 
@@ -1178,66 +1230,180 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (canVolumeRegister('manage')) server.registerTool('volume_resize', {
     title: 'Resize Shared Volume',
     description: 'Change a Shared Volume logical size cap. Shrinking below current physical usage is rejected.',
-    inputSchema: { volume_id: volumeIdSchema, size_gib: z.number().int().min(1).max(8192) },
-    outputSchema: { result: z.object({ id: z.string(), size_gb: z.number().int() }) },
+    inputSchema: { volume_id: volumeIdSchema, size_gib: z.number().int().min(1).max(8192), idempotency_key: idempotencyKeySchema },
+    outputSchema: { result: z.union([z.object({ id: z.string(), size_gb: z.number().int() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, size_gib }) => {
+  }, async ({ volume_id, size_gib, idempotency_key }) => {
+    const intent = { volume_id, size_gib }; const key = volumeOperationKey('volume_resize', intent, idempotency_key);
     try {
-      const result = await client.volumes.resize(volume_id, size_gib);
-      return { content: [text(`resized volume ${volume_id} to ${result.size_gb} GiB`)], structuredContent: { result } };
+      const result = await client.volumes.resize(volume_id, size_gib, { idempotencyKey: key });
+      retainVolumeOperationKey('volume_resize', intent, key, result);
+      return { content: [text(`resize requested for volume ${volume_id}; retry key ${key}`)], structuredContent: operationResult(key, { result }) };
     } catch (e) { return errResult(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_delete', {
     title: 'Delete volume',
     description: 'Delete a Local or Shared Volume. Shared data is tombstoned first and reaped asynchronously; active attachments are rejected.',
-    inputSchema: { volume_id: volumeIdSchema },
-    outputSchema: { volume: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    inputSchema: { volume_id: volumeIdSchema, idempotency_key: idempotencyKeySchema },
+    outputSchema: { volume: z.union([z.object({ id: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id }) => {
+  }, async ({ volume_id, idempotency_key }) => {
+    const intent = { volume_id }; const key = volumeOperationKey('volume_delete', intent, idempotency_key);
     try {
-      const volume = await client.volumes.delete(volume_id);
-      return { content: [text(`deletion queued for volume ${volume_id} (${volume.state})`)], structuredContent: { volume } };
+      const volume = await client.volumes.delete(volume_id, { idempotencyKey: key });
+      retainVolumeOperationKey('volume_delete', intent, key, volume);
+      return { content: [text(`deletion queued for volume ${volume_id} (${volume.state}); retry key ${key}`)], structuredContent: operationResult(key, { volume }) };
     } catch (e) { return errResult(e); }
   });
 
   if (canRegister('manage', 'volume_attach')) server.registerTool('volume_attach', {
     title: 'Attach volume', description: 'Hot-attach a named volume to a running sandbox. Shared Volume subpath and ro/rw mode are enforced at the mount boundary.',
-    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128), mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw') },
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128), mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw'), idempotency_key: idempotencyKeySchema },
     outputSchema: { attachment: z.union([
       z.object({ id: z.string(), state: z.string(), sandbox_id: z.string(), mount_path: z.string() }).passthrough(),
       z.object({ id: z.string(), attachment_id: z.string(), sandbox_id: z.string(), mount_path: z.string(), state: z.string().optional() }).passthrough(),
-    ]) },
+      juicefsOperationSchema,
+    ]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, sandbox_id, mount_path, subpath, mode }) => {
+  }, async ({ volume_id, sandbox_id, mount_path, subpath, mode, idempotency_key }) => {
+    const intent = { volume_id, sandbox_id, mount_path, subpath: subpath ?? null, mode }; const key = volumeOperationKey('volume_attach', intent, idempotency_key);
     try {
       const notes: string[] = [];
       const { id } = await resolveSandbox(sandbox_id, 'net', notes);
-      const attachment = await client.volumes.attach(volume_id, id, { mountPath: mount_path, subpath, mode });
+      const attachment = await client.volumes.attach(volume_id, id, { mountPath: mount_path, subpath, mode, idempotencyKey: key });
+      retainVolumeOperationKey('volume_attach', intent, key, attachment);
       const local = 'attachment_id' in attachment;
       const attachmentId = local ? attachment.attachment_id : attachment.id;
-      const attachmentMode = local ? 'rw' : attachment.mode;
-      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} attachment ${attachmentId}: ${id}:${mount_path} (${attachmentMode}, ${attachment.state ?? 'attached'})`)], structuredContent: { attachment } };
+      const attachmentMode = local ? 'rw' : ('mode' in attachment ? attachment.mode : 'pending');
+      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} attachment ${attachmentId}: ${id}:${mount_path} (${attachmentMode}, ${attachment.state ?? 'attached'}); retry key ${key}`)], structuredContent: operationResult(key, { attachment }) };
     }
     catch (e) { return errResult(e, { sandboxId: sandbox_id }); }
   });
 
   if (canRegister('manage', 'volume_detach')) server.registerTool('volume_detach', {
     title: 'Detach volume', description: 'Detach a volume. For Shared Volumes select the exact sandbox and mount path.',
-    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128).optional(), mount_path: z.string().min(1).max(255).optional() },
-    outputSchema: { attachment: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128).optional(), mount_path: z.string().min(1).max(255).optional(), idempotency_key: idempotencyKeySchema },
+    outputSchema: { attachment: z.union([z.object({ id: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id, sandbox_id, mount_path }) => {
+  }, async ({ volume_id, sandbox_id, mount_path, idempotency_key }) => {
+    const intent = { volume_id, sandbox_id: sandbox_id ?? null, mount_path: mount_path ?? null }; const key = volumeOperationKey('volume_detach', intent, idempotency_key);
     try {
       const notes: string[] = [];
       const selectedSandbox = sandbox_id === undefined
         ? (confined ? (await resolveSandbox(undefined, 'net', notes)).id : undefined)
         : (await resolveSandbox(sandbox_id, 'net', notes)).id;
-      const attachment = await client.volumes.detach(volume_id, { sandboxId: selectedSandbox, mountPath: mount_path });
-      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} detached ${attachment.id} (${attachment.state})`)], structuredContent: { attachment } };
+      const attachment = await client.volumes.detach(volume_id, { sandboxId: selectedSandbox, mountPath: mount_path, idempotencyKey: key });
+      retainVolumeOperationKey('volume_detach', intent, key, attachment);
+      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} detached ${attachment.id} (${attachment.state}); retry key ${key}`)], structuredContent: operationResult(key, { attachment }) };
     }
     catch (e) { return errResult(e, { sandboxId: sandbox_id }); }
   });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_usage_reconcile', {
+    title: 'Reconcile JuiceFS usage',
+    description: 'Queue a read-only JuiceFS logical-byte/inode reconciliation. It returns a durable operation; use volume_operation_wait to observe completion.',
+    inputSchema: { volume_id: volumeIdSchema, idempotency_key: idempotencyKeySchema },
+    outputSchema: { operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough(), idempotency_key: z.string().uuid() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, idempotency_key }) => {
+    const intent = { volume_id }; const key = volumeOperationKey('volume_usage_reconcile', intent, idempotency_key);
+    try {
+      const operation = await client.volumes.usage.reconcile(volume_id, { idempotencyKey: key });
+      retainVolumeOperationKey('volume_usage_reconcile', intent, key, operation);
+      return { content: [text(`usage reconciliation queued for ${volume_id} (${operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { operation }) };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_operation_get', {
+    title: 'Get JuiceFS operation',
+    description: 'Read a durable JuiceFS lifecycle operation. wait_ms uses one bounded server-side long poll (0-5000 ms).',
+    inputSchema: { operation_id: z.string().min(1).max(128), wait_ms: z.number().int().min(0).max(5_000).default(0) },
+    outputSchema: { operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ operation_id, wait_ms }) => {
+    try {
+      const operation = await client.volumes.operations.get(operation_id, { waitMs: wait_ms });
+      settleObservedVolumeOperationKey(operation);
+      return { content: [text(JSON.stringify(operation, null, 2))], structuredContent: { operation } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_operation_wait', {
+    title: 'Wait for JuiceFS operation',
+    description: 'Poll a durable JuiceFS operation until succeeded, failed, or cancelled. This never resubmits the mutation.',
+    inputSchema: { operation_id: z.string().min(1).max(128), timeout_ms: z.number().int().min(1).max(3_600_000).default(60_000) },
+    outputSchema: { operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ operation_id, timeout_ms }) => {
+    try {
+      const operation = await client.volumes.operations.wait(operation_id, { timeoutMs: timeout_ms });
+      settleObservedVolumeOperationKey(operation);
+      return { content: [text(JSON.stringify(operation, null, 2))], structuredContent: { operation } };
+    } catch (e) {
+      if (e instanceof JuicefsManualRecoveryRequiredError) {
+        const operation = e.operation as any;
+        settleObservedVolumeOperationKey(operation);
+        return {
+          content: [text(`JuiceFS operation ${operation?.id ?? operation_id} requires manual recovery; the server-side fence remains active.`)],
+          structuredContent: { operation },
+          // This is a settled exceptional outcome, never a successful wait:
+          // an agent must not proceed as if the fenced mutation completed.
+          isError: true,
+        };
+      }
+      return errResult(e);
+    }
+  });
+
+  // Git is a distinct JuiceFS capability. These tools intentionally mirror
+  // only its public project/workspace contract; the SDK and MCP never receive
+  // a host path, gitdir, remote, or credential. Every mutation requires one
+  // caller-owned retry key that survives an MCP reconnect/lost tool response.
+  if (canVolumeRegister('read')) server.registerTool('volume_git_projects_list', {
+    title: 'List JuiceFS Git projects', description: 'List visible Git projects, including host-reconciled logical byte and inode usage.',
+    inputSchema: {}, outputSchema: { projects: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async () => { try { const projects = await client.volumes.git.projects.list(); return { content: [text(JSON.stringify(projects, null, 2))], structuredContent: { projects } }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('read')) server.registerTool('volume_git_project_workspaces', {
+    title: 'List Git project workspaces', description: 'List lifecycle projections for one Git project.', inputSchema: { project_id: z.string().min(1).max(128) }, outputSchema: { workspaces: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ project_id }) => { try { const workspaces = await client.volumes.git.projects.workspaces(project_id); return { content: [text(JSON.stringify(workspaces, null, 2))], structuredContent: { workspaces } }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('read')) server.registerTool('volume_git_project_merges', {
+    title: 'List Git project merges', description: 'List durable merge outcomes, including persisted conflict codes.', inputSchema: { project_id: z.string().min(1).max(128) }, outputSchema: { merges: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ project_id }) => { try { const merges = await client.volumes.git.projects.merges(project_id); return { content: [text(JSON.stringify(merges, null, 2))], structuredContent: { merges } }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('manage')) server.registerTool('volume_git_project_usage_reconcile', {
+    title: 'Reconcile Git project usage', description: 'Queue one durable reconciliation of the project’s hidden canonical Git storage. Fetch the project after the operation settles for tenant-visible logical usage; no repository path or remote is returned.', inputSchema: { project_id: z.string().min(1).max(128), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ project_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ project_id, idempotency_key }) => { const intent = { project_id }; const key = volumeOperationKey('volume_git_project_usage_reconcile', intent, idempotency_key); try { const result = await client.volumes.git.projects.usage.reconcile(project_id, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_usage_reconcile', intent, key, result); return { content: [text(`Git project usage reconciliation queued for ${project_id} (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('manage')) server.registerTool('volume_git_project_delete', {
+    title: 'Delete JuiceFS Git project', description: 'Purge the hidden canonical Git repository after every active or retained workspace is deleted. A host receipt proves quota release.',
+    inputSchema: { project_id: z.string().min(1).max(128), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ project_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ project_id, idempotency_key }) => { const intent = { project_id }; const key = volumeOperationKey('volume_git_project_delete', intent, idempotency_key); try { const result = await client.volumes.git.projects.delete(project_id, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_delete', intent, key, result); return { content: [text(`Git project delete requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('manage')) server.registerTool('volume_git_workspace_create', {
+    title: 'Create JuiceFS Git workspace', description: 'Create one guest project-file export and durable host-side Git workspace; no .git or remote is exposed.',
+    inputSchema: { volume_id: volumeIdSchema, project_id: z.string().min(1).max(128), sandbox_id: z.string().min(1).max(128), branch: z.string().min(1).max(255).optional(), base_commit: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), mount_path: z.string().min(2).max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ workspace_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, project_id, sandbox_id, branch, base_commit, mount_path, idempotency_key }) => { const intent = { volume_id, project_id, sandbox_id, branch: branch ?? null, base_commit: base_commit ?? null, mount_path: mount_path ?? null }; const key = volumeOperationKey('volume_git_workspace_create', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.create(volume_id, { projectId: project_id, sandboxId: sandbox_id, branch, baseCommit: base_commit, mountPath: mount_path }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_create', intent, key, result); return { content: [text(`Git workspace ${result.workspace_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('read')) server.registerTool('volume_git_workspace_get', {
+    title: 'Get Git workspace', description: 'Read a Git workspace lifecycle projection.', inputSchema: { workspace_id: z.string().min(1).max(128) }, outputSchema: { workspace: z.object({ id: z.string(), state: z.string() }).passthrough() }, annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ workspace_id }) => { try { const workspace = await client.volumes.git.workspaces.get(workspace_id); return { content: [text(JSON.stringify(workspace, null, 2))], structuredContent: { workspace } }; } catch (e) { return errResult(e); } });
+  for (const mode of ['status', 'diff', 'log', 'branches'] as const) {
+    if (canVolumeRegister('read')) server.registerTool(`volume_git_workspace_${mode}`, {
+      title: `Read Git workspace ${mode}`, description: `Read sanitized Git ${mode}. Retryable 503 means the bounded host read did not finish; no command receipt or host identifier is exposed.`, inputSchema: { workspace_id: z.string().min(1).max(128) }, outputSchema: { result: z.object({ [mode]: z.string() }).passthrough() }, annotations: { readOnlyHint: true, idempotentHint: true },
+    }, async ({ workspace_id }) => { try { const result = await client.volumes.git.workspaces[mode](workspace_id); return { content: [text(JSON.stringify(result, null, 2))], structuredContent: { result } }; } catch (e) { return errResult(e); } });
+  }
+  if (canVolumeRegister('read')) server.registerTool('volume_git_workspace_checkpoints', {
+    title: 'List Git workspace checkpoints', description: 'List immutable checkpoints for a Git workspace.', inputSchema: { workspace_id: z.string().min(1).max(128) }, outputSchema: { checkpoints: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ workspace_id }) => { try { const checkpoints = await client.volumes.git.workspaces.checkpoints.list(workspace_id); return { content: [text(JSON.stringify(checkpoints, null, 2))], structuredContent: { checkpoints } }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('manage')) server.registerTool('volume_git_workspace_checkpoint', {
+    title: 'Checkpoint Git workspace', description: 'Stage and checkpoint guest project files through one durable host-side operation.', inputSchema: { workspace_id: z.string().min(1).max(128), expected_head: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ checkpoint_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ workspace_id, expected_head, message, idempotency_key }) => { const intent = { workspace_id, expected_head: expected_head ?? null, message: message ?? null }; const key = volumeOperationKey('volume_git_workspace_checkpoint', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.checkpoints.create(workspace_id, { expectedHead: expected_head, message }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_checkpoint', intent, key, result); return { content: [text(`Git checkpoint ${result.checkpoint_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('write')) server.registerTool('volume_git_workspace_restore', {
+    title: 'Restore Git workspace checkpoint', description: 'Restore a Git workspace to an immutable checkpoint through one durable host operation.', inputSchema: { workspace_id: z.string().min(1).max(128), checkpoint_id: z.string().min(1).max(128), expected_head: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ checkpoint_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ workspace_id, checkpoint_id, expected_head, idempotency_key }) => { const intent = { workspace_id, checkpoint_id, expected_head: expected_head ?? null }; const key = volumeOperationKey('volume_git_workspace_restore', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.restore(workspace_id, checkpoint_id, { expectedHead: expected_head, idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_restore', intent, key, result); return { content: [text(`Git restore ${checkpoint_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('manage')) server.registerTool('volume_git_workspace_delete', {
+    title: 'Delete Git workspace', description: 'Delete or retain a Git workspace only after its attachment fence is satisfied.', inputSchema: { workspace_id: z.string().min(1).max(128), retention_days: z.number().int().min(0).max(365).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ workspace_id, retention_days, idempotency_key }) => { const intent = { workspace_id, retention_days: retention_days ?? null }; const key = volumeOperationKey('volume_git_workspace_delete', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.delete(workspace_id, { retentionDays: retention_days, idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_delete', intent, key, result); return { content: [text(`Git workspace delete requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
+  if (canVolumeRegister('write')) server.registerTool('volume_git_project_merge', {
+    title: 'Merge Git project branch', description: 'Request one durable host-side Git project merge; inspect project merges for persisted conflict results.', inputSchema: { project_id: z.string().min(1).max(128), source_branch: z.string().min(1).max(255), target_branch: z.string().min(1).max(255), expected_target: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ merge_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ project_id, source_branch, target_branch, expected_target, message, idempotency_key }) => { const intent = { project_id, source_branch, target_branch, expected_target: expected_target ?? null, message: message ?? null }; const key = volumeOperationKey('volume_git_project_merge', intent, idempotency_key); try { const result = await client.volumes.git.projects.merge(project_id, { sourceBranch: source_branch, targetBranch: target_branch, expectedTarget: expected_target, message }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_merge', intent, key, result); return { content: [text(`Git merge ${result.merge_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
 
   if (canVolumeRegister('read')) server.registerTool('volume_files_list', {
     title: 'List Shared Volume files', description: 'List a Shared Volume directory, paginated. File paths are confined to the volume.',
@@ -1245,7 +1411,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: { path: z.string(), entries: z.array(z.object({ path: z.string() }).passthrough()), next_cursor: z.string().nullable() },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ volume_id, path, cursor, limit }) => {
-    try { const page = await client.volumes.files.list(volume_id, { path, cursor, limit }); return { content: [text(page.entries.length ? page.entries.map((e) => e.path).join('\n') : 'Empty directory.')], structuredContent: page }; }
+    try { await requireObjectFuseVolume(volume_id); const page = await client.volumes.files.list(volume_id, { path, cursor, limit }); return { content: [text(page.entries.length ? page.entries.map((e) => e.path).join('\n') : 'Empty directory.')], structuredContent: page }; }
     catch (e) { return errResult(e); }
   });
 
@@ -1255,7 +1421,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: { file: z.object({ path: z.string(), size_bytes: z.number() }).passthrough() },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ volume_id, path }) => {
-    try { const file = await client.volumes.files.stat(volume_id, path); return { content: [text(JSON.stringify(file, null, 2))], structuredContent: { file } }; }
+    try { await requireObjectFuseVolume(volume_id); const file = await client.volumes.files.stat(volume_id, path); return { content: [text(JSON.stringify(file, null, 2))], structuredContent: { file } }; }
     catch (e) { return errResult(e); }
   });
 
@@ -1264,7 +1430,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024) },
     outputSchema: { path: z.string(), type: z.string() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, path }) => {
-    try { const result = await client.volumes.files.mkdir(volume_id, path); return { content: [text(`created directory ${result.path}`)], structuredContent: result }; }
+    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.mkdir(volume_id, path); return { content: [text(`created directory ${result.path}`)], structuredContent: result }; }
     catch (e) { return errResult(e); }
   });
 
@@ -1312,6 +1478,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, path, content, encoding, content_type }) => {
     try {
+      await requireObjectFuseVolume(volume_id);
       let body: string | Uint8Array = content;
       if (encoding === 'base64') {
         if (content.length > VOLUME_FILE_B64_MAX_CHARS || !/^[A-Za-z0-9+/]*={0,2}$/.test(content) || content.length % 4 !== 0) {
@@ -1334,6 +1501,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, async ({ volume_id, path, encoding }) => {
     try {
+      await requireObjectFuseVolume(volume_id);
       const response = await client.volumes.files.download(volume_id, path);
       const bytes = await readVolumeResponse(response, VOLUME_FILE_MAX);
       const content = encoding === 'base64'
@@ -1348,7 +1516,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), recursive: z.boolean().default(false) },
     outputSchema: { path: z.string(), deleted: z.number(), recursive: z.boolean() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, path, recursive }) => {
-    try { const result = await client.volumes.files.delete(volume_id, path, { recursive }); return { content: [text(`deleted ${result.deleted} object(s) at ${result.path}`)], structuredContent: result }; }
+    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.delete(volume_id, path, { recursive }); return { content: [text(`deleted ${result.deleted} object(s) at ${result.path}`)], structuredContent: result }; }
     catch (e) { return errResult(e); }
   });
 
@@ -1357,7 +1525,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: { volume_id: volumeIdSchema, source_path: z.string().min(1).max(1024), destination_path: z.string().min(1).max(1024) },
     outputSchema: { result: z.object({}).passthrough() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, source_path, destination_path }) => {
-    try { const result = await client.volumes.files.copy(volume_id, source_path, destination_path); return { content: [text(`copied ${source_path} → ${destination_path}`)], structuredContent: { result } }; }
+    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.copy(volume_id, source_path, destination_path); return { content: [text(`copied ${source_path} → ${destination_path}`)], structuredContent: { result } }; }
     catch (e) { return errResult(e); }
   });
 
@@ -1366,7 +1534,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: { volume_id: volumeIdSchema, source_path: z.string().min(1).max(1024), destination_path: z.string().min(1).max(1024) },
     outputSchema: { result: z.object({}).passthrough() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, source_path, destination_path }) => {
-    try { const result = await client.volumes.files.move(volume_id, source_path, destination_path); return { content: [text(`moved ${source_path} → ${destination_path} (non-atomic)`)], structuredContent: { result } }; }
+    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.move(volume_id, source_path, destination_path); return { content: [text(`moved ${source_path} → ${destination_path} (non-atomic)`)], structuredContent: { result } }; }
     catch (e) { return errResult(e); }
   });
 
@@ -1376,6 +1544,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: { path: z.string(), operation: z.string(), url: z.string(), expires_in: z.number() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, path, operation, expires_in, content_type }) => {
     try {
+      await requireObjectFuseVolume(volume_id);
       const result = await client.volumes.files.presign(volume_id, { path, operation, expiresIn: expires_in, contentType: content_type });
       return { content: [text(`${operation} URL for ${path}; expires in ${result.expires_in}s\n${result.url}`)], structuredContent: result };
     } catch (e) { return errResult(e); }

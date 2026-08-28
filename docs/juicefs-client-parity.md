@@ -1,0 +1,60 @@
+# JuiceFS public-client parity
+
+JuiceFS is an independently gated Shared Volume driver. Discover it from
+`GET /v1/auth/me` at `features.juicefsVolumesEnabled`; do not infer it from
+`sharedVolumesEnabled`. When the global gate is off, the public OpenAPI
+document omits the JuiceFS-only operation/reconciliation namespaces and does
+not advertise `driver: juicefs`.
+
+## Durable lifecycle contract
+
+Create a JuiceFS volume with `type: "shared"`, `driver: "juicefs"`, a byte
+quota (`size_gb`), and the required logical inode quota (`inode_quota`). The
+public volume projection reports logical bytes/inodes, reconciliation drift,
+last reconciliation time, generation, and the write-lock state.
+
+JuiceFS lifecycle mutations require `Idempotency-Key`; a missing key is a 400
+with `code: "idempotency_key_required"`. The caller creates and durably
+persists one key before transport I/O, reuses it only to recover that same
+request after a lost response, and never reuses it for a changed operation.
+The public SDKs, CLI, and MCP never generate a process-local fallback because
+it would be lost across a restart or disconnected tool invocation.
+
+The lifecycle endpoints return durable asynchronous operations where relevant.
+Read one at `GET /v1/volume-operations/{id}?wait_ms=0..5000`; terminal states
+are `succeeded`, `failed`, and `cancelled`. Client-side wait helpers are
+bounded and only poll — they never submit the mutation again.
+
+| Surface | JuiceFS operations |
+|---|---|
+| TypeScript SDK | `volumes.create`, `resize`, `attach`, `detach`, `delete`, `usage.reconcile`, `snapshots.create/restore/delete`, `operations.get/wait` |
+| Python SDK | Sync and `AsyncPlatinum` mirrors: `volumes.create`, `resize`, `attach`, `detach`, `delete`, `reconcile_usage`, snapshot methods, `get_operation/wait_operation` |
+| CLI | `pt volume create --driver juicefs --inode-quota ... [--idempotency-key ...] [--wait]`; `usage reconcile`; `operations get/wait`; `snapshots` and `checkpoints` aliases, including restore-fork wait |
+| MCP | `volume_create`, lifecycle/attach tools, checkpoint/restore tools, `volume_usage_reconcile`, and `volume_operation_get/wait` |
+
+Checkpoint creation requires the driver’s writer-safety conditions. Restoring a
+JuiceFS checkpoint is fork-only: it returns an asynchronous operation and a
+`target_volume_id`; it never overwrites the source volume.
+
+## Direct files and Git
+
+The volume file API is object-FUSE only. MCP preflights the volume driver and
+refuses direct-file tools unless it is explicitly `object_fuse`; JuiceFS uses
+its POSIX mount workflow instead. This avoids translating POSIX paths into
+object operations.
+
+Git workspaces are a second, independently discovered JuiceFS capability:
+`features.juicefsGitWorkspacesEnabled`. When disabled, Git paths and models are
+omitted from OpenAPI. When enabled, the SDKs mirror projects, workspaces,
+status/diff/log/branches, checkpoints, restore, delete, merge, and
+`POST /v1/git-projects/{projectId}/usage/reconcile`. CLI commands are under
+`pt volume git`; MCP mirrors them as `volume_git_*` tools. Every Git mutation
+uses the same idempotency-key rule as volume lifecycle mutations.
+
+The four Git read endpoints return content only on 200. A bounded host-read
+timeout or failure is a retryable 503, not a 202 receipt: there is no public
+command identifier or polling token. TypeScript and Python raise their normal
+typed 5xx error; CLI and MCP surface the same error. Callers may retry the
+same read endpoint with their own bounded policy. Public clients never accept
+or return a repository path,
+remote URL, gitdir, credential, or storage coordinate.

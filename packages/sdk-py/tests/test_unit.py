@@ -27,6 +27,7 @@ from platinum import (
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
+    JuicefsManualRecoveryRequiredError,
     Process,
     ProcessEvent,
     ProcessLogs,
@@ -165,6 +166,139 @@ def test_shared_volume_snapshot_routes_sync_and_async():
         ("POST", "/v1/volumes/vol_1/snapshots/vsnap_1/restore"),
         ("DELETE", "/v1/volumes/vol_1/snapshots/vsnap_1"),
     ]
+
+
+def test_juicefs_sync_surface_sends_stable_recovery_keys_and_polls_operations():
+    seen = []
+    polls = 0
+
+    def handler(req):
+        nonlocal polls
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, body, req.headers.get("idempotency-key")))
+        if req.url.path == "/v1/volume-operations/jop_1":
+            polls += 1
+            return httpx.Response(200, json={
+                "id": "jop_1", "operation_id": "jop_1", "kind": "usage",
+                "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0,
+            })
+        return httpx.Response(202, json={"id": "jop_1", "operation_id": "jop_1", "kind": "usage", "state": "dispatched"})
+
+    dn = make_client(handler)
+    dn.volumes.create("project", type="shared", driver="juicefs", size_gb=20, inode_quota=1000,
+                      idempotency_key="create-recovery")
+    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
+    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
+    dn.volumes.restore_snapshot("vol_1", "vsnap_1", name="fork", idempotency_key="restore-recovery")
+    operation = dn.volumes.wait_operation("jop_1", timeout=1)
+
+    assert seen[0][2] == {"name": "project", "type": "shared", "driver": "juicefs", "size_gb": 20, "inode_quota": 1000}
+    assert [call[3] for call in seen[:4]] == ["create-recovery", "usage-recovery", "usage-recovery", "restore-recovery"]
+    assert operation["state"] == "succeeded"
+    assert seen[-1][1] == "/v1/volume-operations/jop_1"
+    assert seen[-1][3] is None
+
+
+def test_juicefs_async_surface_sends_one_key_and_polls_operations():
+    seen = []
+    polls = 0
+
+    def handler(req):
+        nonlocal polls
+        seen.append((req.method, req.url.path, req.headers.get("idempotency-key")))
+        if req.url.path == "/v1/volume-operations/jop_2":
+            polls += 1
+            return httpx.Response(200, json={
+                "id": "jop_2", "operation_id": "jop_2", "kind": "checkpoint",
+                "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0,
+            })
+        return httpx.Response(202, json={"id": "jop_2", "operation_id": "jop_2", "kind": "checkpoint", "state": "dispatched"})
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.volumes.create("project", type="shared", driver="juicefs", size_gb=20, inode_quota=1000,
+                                    idempotency_key="create-recovery")
+            await dn.volumes.create_snapshot("vol_1", idempotency_key="checkpoint-recovery")
+            await dn.volumes.create_snapshot("vol_1", idempotency_key="checkpoint-recovery")
+            return await dn.volumes.wait_operation("jop_2", timeout=1)
+
+    operation = run(scenario())
+    assert operation["state"] == "succeeded"
+    assert seen[0][2] == "create-recovery"
+    assert [call[2] for call in seen[1:3]] == ["checkpoint-recovery", "checkpoint-recovery"]
+    assert seen[-1][1] == "/v1/volume-operations/jop_2"
+    assert seen[-1][2] is None
+
+
+def test_juicefs_wait_surfaces_manual_recovery_without_claiming_terminal_completion():
+    def handler(req):
+        assert req.url.path == "/v1/volume-operations/jop_manual"
+        return httpx.Response(200, json={
+            "id": "jop_manual", "operation_id": "jop_manual", "kind": "attach",
+            "state": "uncertain", "manual_required": True,
+            "manual_resolution": "attachment_transport", "poll_after_ms": None,
+        })
+
+    with pytest.raises(JuicefsManualRecoveryRequiredError) as raised:
+        make_client(handler).volumes.wait_operation("jop_manual", timeout=1)
+    assert raised.value.operation["manual_required"] is True
+    assert raised.value.code == "juicefs_manual_recovery_required"
+
+
+def test_juicefs_git_sync_and_async_surface_has_only_public_workspace_contract():
+    seen = []
+    def handler(req):
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, body, req.headers.get("idempotency-key")))
+        if req.method == "GET":
+            if req.url.path == "/v1/git-projects":
+                return httpx.Response(200, json=[{"id": "proj_1", "logical_bytes": 7, "logical_inodes": 2}])
+            if req.url.path.endswith("/status"): return httpx.Response(200, json={"status": "clean"})
+            if req.url.path.endswith("/checkpoints"): return httpx.Response(200, json=[{"id": "jfgcp_1", "state": "ready"}])
+            if req.url.path.endswith("/merges"): return httpx.Response(200, json=[{"id": "jfgm_1", "state": "conflicted"}])
+            return httpx.Response(200, json={"id": "jfgw_1", "state": "ready"})
+        if req.url.path.endswith("/git/workspaces"):
+            return httpx.Response(202, json={"workspace_id": "jfgw_1", "operation": {"id": "op_create", "kind": "git_workspace_create", "state": "dispatched"}})
+        if req.url.path.endswith("/usage/reconcile"):
+            return httpx.Response(202, json={"project_id": "proj_1", "operation": {"id": "op_usage", "kind": "git_project_usage", "state": "dispatched"}})
+        if req.url.path.endswith("/checkpoints"):
+            return httpx.Response(202, json={"checkpoint_id": "jfgcp_1", "operation": {"id": "op_checkpoint", "kind": "git_checkpoint", "state": "dispatched"}})
+        if req.url.path.endswith("/restore"):
+            return httpx.Response(202, json={"checkpoint_id": "jfgcp_1", "operation": {"id": "op_restore", "kind": "git_restore", "state": "dispatched"}})
+        if req.method == "DELETE":
+            return httpx.Response(202, json={"operation": {"id": "op_delete", "kind": "git_workspace_delete", "state": "dispatched"}})
+        return httpx.Response(202, json={"merge_id": "jfgm_1", "operation": {"id": "op_merge", "kind": "git_merge", "state": "dispatched"}})
+
+    dn = make_client(handler)
+    assert dn.volumes.git.list_projects()[0]["logical_bytes"] == 7
+    usage = dn.volumes.git.reconcile_project_usage("proj_1", idempotency_key="git-usage")
+    assert usage["project_id"] == "proj_1"
+    assert usage["operation"]["kind"] == "git_project_usage"
+    assert dn.volumes.git.create_workspace("vol_j", "proj_1", "sbx_1", branch="feature", mount_path="/mnt/git", idempotency_key="git-create")["workspace_id"] == "jfgw_1"
+    dn.volumes.git.get_workspace("jfgw_1"); assert dn.volumes.git.status("jfgw_1") == {"status": "clean"}; dn.volumes.git.diff("jfgw_1"); dn.volumes.git.log("jfgw_1"); dn.volumes.git.branches("jfgw_1")
+    unavailable = make_client(lambda req: httpx.Response(503, json={"error": "Git workspace read did not complete within the bounded host wait", "code": "git_read_unavailable"}))
+    with pytest.raises(ServerError) as unavailable_error:
+        unavailable.volumes.git.status("jfgw_1")
+    assert unavailable_error.value.code == "git_read_unavailable"
+    dn.volumes.git.list_checkpoints("jfgw_1"); dn.volumes.git.checkpoint("jfgw_1", message="checkpoint", idempotency_key="git-checkpoint")
+    dn.volumes.git.restore("jfgw_1", "jfgcp_1", idempotency_key="git-restore"); dn.volumes.git.delete_workspace("jfgw_1", retention_days=0, idempotency_key="git-delete")
+    dn.volumes.git.project_workspaces("proj_1"); dn.volumes.git.project_merges("proj_1"); dn.volumes.git.merge("proj_1", "feature", "main", idempotency_key="git-merge")
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as async_dn:
+            assert (await async_dn.volumes.git.list_projects())[0]["id"] == "proj_1"
+            await async_dn.volumes.git.reconcile_project_usage("proj_1", idempotency_key="async-git-usage")
+            await async_dn.volumes.git.create_workspace("vol_j", "proj_1", "sbx_1", idempotency_key="async-git-create")
+            await async_dn.volumes.git.status("jfgw_1")
+            await async_dn.volumes.git.checkpoint("jfgw_1", idempotency_key="async-git-checkpoint")
+            await async_dn.volumes.git.restore("jfgw_1", "jfgcp_1", idempotency_key="async-git-restore")
+            await async_dn.volumes.git.delete_workspace("jfgw_1", idempotency_key="async-git-delete")
+            await async_dn.volumes.git.merge("proj_1", "feature", "main", idempotency_key="async-git-merge")
+    run(scenario())
+    keys = [row[3] for row in seen if row[3]]
+    assert keys == ["git-usage", "git-create", "git-checkpoint", "git-restore", "git-delete", "git-merge", "async-git-usage", "async-git-create", "async-git-checkpoint", "async-git-restore", "async-git-delete", "async-git-merge"]
+    assert "remote" not in json.dumps(seen)
+    assert "gitdir" not in json.dumps(seen)
 
 
 # ── error mapping ──────────────────────────────────────────────────────────

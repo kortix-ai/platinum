@@ -28,6 +28,7 @@ from . import (
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
+    JuicefsManualRecoveryRequiredError,
     ProcessEvent,
     ProcessLogs,
     Template,
@@ -37,6 +38,7 @@ from . import (
     _DEFAULT_TIMEOUT,
     _SHARE_TIMEOUT,
     _shared_volume_upload_headers,
+    _volume_idempotency_headers,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
     # table (_ProcStreamer), shared with the sync client so the two halves
@@ -472,13 +474,17 @@ class _AsyncWebhooks:
 class _AsyncVolumes:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
+        self.git = _AsyncGitWorkspaces(client)
 
-    async def create(self, name: Optional[str] = None, *, type: str = "local", size_gb: Optional[int] = None,
+    async def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
+                     size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
                      mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
-                     host_id: Optional[str] = None) -> dict[str, Any]:
+                     host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
-                                     json=_compact({"name": name, "type": type, "size_gb": size_gb, "mount_path": mount_path,
-                                                    "sandbox_id": sandbox_id, "host_id": host_id})))
+                                     json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                                                    "inode_quota": inode_quota, "mount_path": mount_path,
+                                                    "sandbox_id": sandbox_id, "host_id": host_id}),
+                                     headers=_volume_idempotency_headers(idempotency_key)))
 
     async def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
@@ -495,38 +501,79 @@ class _AsyncVolumes:
     async def rename(self, volume_id: str, name: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
 
-    async def resize(self, volume_id: str, size_gib: int) -> dict[str, Any]:
+    async def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib}))
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib},
+                                     headers=_volume_idempotency_headers(idempotency_key)))
 
-    async def delete(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
+    async def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}",
+                                     headers=_volume_idempotency_headers(idempotency_key)))
 
     async def attachments(self, volume_id: str) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{volume_id}/attachments"))
 
     async def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
-                     subpath: Optional[str] = None, mode: Optional[str] = None) -> dict[str, Any]:
+                     subpath: Optional[str] = None, mode: Optional[str] = None,
+                     *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
                                      json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
-                                                    "subpath": subpath, "mode": mode})))
+                                                    "subpath": subpath, "mode": mode}),
+                                     headers=_volume_idempotency_headers(idempotency_key)))
 
     async def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
-                     mount_path: Optional[str] = None) -> dict[str, Any]:
+                     mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/volumes/{volume_id}/detach", json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
+            "POST", f"/v1/volumes/{volume_id}/detach", json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
+            headers=_volume_idempotency_headers(idempotency_key)))
 
-    async def create_snapshot(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={}))
+    async def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={},
+                                     headers=_volume_idempotency_headers(idempotency_key)))
 
     async def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{volume_id}/snapshots"))
 
-    async def restore_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore", json={}))
+    async def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
+                               idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore",
+                                     json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
 
-    async def delete_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
+    async def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}",
+                                     headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/usage/reconcile", json={},
+                                     headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def get_operation(self, operation_id: str, *, wait_ms: int = 0,
+                            timeout: Optional[float] = None) -> dict[str, Any]:
+        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
+            raise ValueError("wait_ms must be an integer from 0 through 5000")
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/volume-operations/{operation_id}",
+            query={"wait_ms": wait_ms}, timeout=timeout))
+
+    async def wait_operation(self, operation_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0 or timeout > 3600:
+            raise ValueError("timeout must be a number from 0 through 3600 seconds")
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{operation_id} did not reach a terminal state within {timeout}s")
+            operation = await self.get_operation(
+                operation_id, wait_ms=min(5_000, max(0, int(remaining * 1000))),
+                timeout=max(0.001, remaining),
+            )
+            if operation.get("state") == "uncertain" and operation.get("manual_required") is True:
+                raise JuicefsManualRecoveryRequiredError(operation)
+            if operation.get("state") in {"succeeded", "failed", "cancelled"}:
+                return operation
+            delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
+            if delay > 0:
+                await asyncio.sleep(delay)
 
     async def upload(self, volume_id: str, path: str, content: Any, *,
                      content_type: Optional[str] = None, content_length: Optional[int] = None,
@@ -595,6 +642,94 @@ class _AsyncVolumes:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
                                json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                                     "content_type": content_type})))
+
+
+class _AsyncGitWorkspaces:
+    """Async mirror of ``volumes.git``. It exposes no filesystem coordinate,
+    remote, credential, or gitdir; those remain host-only implementation data.
+    Project usage reconciliation is an explicit observe-only durable operation
+    over the hidden canonical bare repository."""
+
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def list_projects(self) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/git-projects"))
+
+    async def project_workspaces(self, project_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/git-projects/{project_id}/workspaces"))
+
+    async def project_merges(self, project_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/git-projects/{project_id}/merges"))
+
+    async def reconcile_project_usage(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/git-projects/{project_id}/usage/reconcile", json={},
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def delete_project(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Purges a project only after the host proves bare-repo quota release."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/git-projects/{project_id}", json={},
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def create_workspace(self, volume_id: str, project_id: str, sandbox_id: str, *,
+                               branch: Optional[str] = None, base_commit: Optional[str] = None,
+                               mount_path: Optional[str] = None,
+                               idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/volumes/{volume_id}/git/workspaces",
+            json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
+                           "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def get_workspace(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{workspace_id}"))
+
+    async def status(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/status"))
+
+    async def diff(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/diff"))
+
+    async def log(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/log"))
+
+    async def branches(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/branches"))
+
+    async def list_checkpoints(self, workspace_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/checkpoints"))
+
+    async def checkpoint(self, workspace_id: str, *, expected_head: Optional[str] = None,
+                         message: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/git-workspaces/{workspace_id}/checkpoints",
+            json=_compact({"expected_head": expected_head, "message": message}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def restore(self, workspace_id: str, checkpoint_id: str, *, expected_head: Optional[str] = None,
+                      idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/git-workspaces/{workspace_id}/restore",
+            json=_compact({"checkpoint_id": checkpoint_id, "expected_head": expected_head}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def delete_workspace(self, workspace_id: str, *, retention_days: Optional[int] = None,
+                               idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/git-workspaces/{workspace_id}",
+            json=_compact({"retention_days": retention_days}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def merge(self, project_id: str, source_branch: str, target_branch: str, *,
+                    expected_target: Optional[str] = None, message: Optional[str] = None,
+                    idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/git-projects/{project_id}/merge",
+            json=_compact({"source_branch": source_branch, "target_branch": target_branch,
+                           "expected_target": expected_target, "message": message}),
+            headers=_volume_idempotency_headers(idempotency_key)))
 
 
 # ───────────────────────── sandbox handle ─────────────────────────

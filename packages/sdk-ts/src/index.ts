@@ -41,7 +41,165 @@ export interface PlatinumOptions {
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
 export type VolumeType = 'local' | 'shared';
+/** Never infer JuiceFS from type=shared: object_fuse and juicefs are distinct products. */
+export type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
 export type VolumeMode = 'rw' | 'ro';
+
+export type JuicefsOperationState = 'pending' | 'dispatched' | 'running' | 'succeeded' | 'failed' | 'uncertain' | 'cancelled';
+export type JuicefsOperationKind =
+  | 'bootstrap'
+  | 'create'
+  | 'resize'
+  | 'usage'
+  | 'checkpoint'
+  | 'snapshot_delete'
+  | 'restore'
+  | 'delete'
+  | 'attach'
+  | 'detach'
+  | 'git_workspace_create'
+  | 'git_checkpoint'
+  | 'git_restore'
+  | 'git_workspace_delete'
+  | 'git_merge'
+  | 'git_project_usage'
+  | 'git_project_delete';
+
+/** Pass a caller-owned key again only when recovering the same logical mutation.
+ * Persist it before transport I/O: the SDK never generates retry identities. */
+export interface VolumeIdempotencyOptions { idempotencyKey?: string; }
+
+export interface JuicefsVolumeOperation {
+  id: string;
+  operation_id: string;
+  kind: JuicefsOperationKind;
+  state: JuicefsOperationState;
+  volume_id?: string | null;
+  target_volume_id?: string | null;
+  attachment_id?: string | null;
+  snapshot_id?: string | null;
+  error?: string | null;
+  /** True only when recovery cannot prove a completion. The CP fence remains active. */
+  manual_required?: boolean;
+  manual_resolution?: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
+  created_at?: string;
+  completed_at?: string | null;
+  poll_after_ms?: number | null;
+}
+
+export interface JuicefsVolumeCreateResponse {
+  id: string;
+  name: string;
+  type: 'shared';
+  driver: 'juicefs';
+  size_gb: number;
+  inode_quota: number;
+  state: 'pending';
+  operation_id: string;
+}
+
+export interface JuicefsCheckpointResponse {
+  id: string;
+  volume_id: string;
+  driver: 'juicefs';
+  /** Stable public operation receipt for both first admission and replay. */
+  operation: JuicefsVolumeOperation;
+}
+
+export interface JuicefsRestoreForkResponse {
+  operation: JuicefsVolumeOperation;
+  target_volume_id: string;
+  source_volume_id: string;
+  snapshot_id: string;
+}
+
+/** Host paths, gitdirs, remotes, and credentials are never part of this API. */
+export interface JuicefsGitProject {
+  id: string;
+  default_branch: string;
+  default_commit?: string | null;
+  quota_bytes: number;
+  inode_quota: number;
+  logical_bytes: number | null;
+  logical_inodes: number | null;
+  usage_reconciled_at: string | null;
+  state: 'creating' | 'ready' | 'conflicted' | 'failed' | 'deleting' | 'deleted' | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JuicefsGitWorkspace {
+  id: string;
+  project_id: string;
+  volume_id: string;
+  sandbox_id: string;
+  attachment_id: string;
+  branch: string;
+  base_commit: string | null;
+  head_commit: string | null;
+  head_tree: string | null;
+  state: 'creating' | 'ready' | 'checkpointing' | 'restoring' | 'deleting' | 'retained' | 'conflicted' | 'failed' | 'deleted' | string;
+  generation: number;
+  retention_until: string | null;
+  last_checkpoint_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JuicefsGitCheckpoint {
+  id: string;
+  branch: string;
+  commit: string | null;
+  tree: string | null;
+  message: string;
+  state: 'creating' | 'ready' | 'failed' | 'deleted' | string;
+  created_at: string;
+  completed_at: string | null;
+  restored_at: string | null;
+}
+
+export interface JuicefsGitMerge {
+  id: string;
+  source_branch: string;
+  target_branch: string;
+  commit: string | null;
+  tree: string | null;
+  state: 'creating' | 'ready' | 'conflicted' | 'failed' | string;
+  conflict_code: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+/** Git lifecycle receipts intentionally use the same durable operation id
+ * polling endpoint as volume lifecycle operations. */
+export interface JuicefsGitOperationReceipt {
+  id: string;
+  state: JuicefsOperationState;
+  kind: Extract<JuicefsOperationKind, `git_${string}`>;
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+  /** True means the host exhausted bounded same-op recovery. The operation
+   * remains fenced and an operator must resolve it; this is never success. */
+  manual_required?: boolean;
+  manual_resolution?: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JuicefsGitWorkspaceCreateResponse { workspace_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitCheckpointCreateResponse { checkpoint_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitRestoreResponse { checkpoint_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitWorkspaceDeleteResponse { operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitProjectDeleteResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitMergeResponse { merge_id: string; operation: JuicefsGitOperationReceipt; }
+/** A bounded Git read returns content on 200. If the host has not completed
+ * within the bound, the API raises retryable HTTP 503; there is no 202 command
+ * receipt or public polling token for reads. */
+export interface JuicefsGitReadContent { status?: string; diff?: string; log?: string; branches?: string; }
+/** Stable usage-admission receipt. Fetch the project after the durable
+ * operation settles; fresh and replayed requests intentionally share exactly
+ * this shape. */
+export interface JuicefsGitProjectUsageResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
 
 /** A concrete mount requested at sandbox creation. `volume_ids` remains the
  * legacy Local Volume shorthand; use this descriptor for Shared Volumes and
@@ -58,7 +216,11 @@ export interface VolumeCreateSpec {
   /** Required for Shared Volumes; optional legacy Local callers receive a deterministic name. */
   name?: string;
   type?: VolumeType;
+  /** Local is the only Local driver; Shared must choose object_fuse or juicefs explicitly for new integrations. */
+  driver?: VolumeDriver;
   size_gb?: number;
+  /** Required for driver='juicefs'. This is the logical inode hard quota. */
+  inode_quota?: number;
   /** Local Volume default mount path; Shared Volumes set it per attachment. */
   mount_path?: string;
   /** Local Volume host selection / optional running-sandbox auto-attach. */
@@ -74,6 +236,7 @@ export interface VolumeAttachment {
   mount_path: string;
   subpath: string;
   mode: VolumeMode;
+  driver?: VolumeDriver | null;
   state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
   error?: string | null;
   attached_at?: string | null;
@@ -86,6 +249,7 @@ export interface Volume {
   id: string;
   name: string;
   type: VolumeType;
+  driver: VolumeDriver;
   size_gb: number;
   state: string;
   host_id?: string | null;
@@ -93,6 +257,13 @@ export interface Volume {
   attachment_count?: number;
   attachments?: VolumeAttachment[];
   usage_bytes?: number;
+  inode_quota?: number | null;
+  usage_inodes?: number;
+  usage_drift_bytes?: number;
+  usage_drift_inodes?: number;
+  usage_reconciled_at?: string | null;
+  generation?: number;
+  write_locked?: boolean;
   object_count?: number;
   usage_updated_at?: string | null;
   created_at?: string;
@@ -123,11 +294,17 @@ export interface VolumeSnapshot {
   id: string;
   volume_id: string;
   type?: VolumeType;
+  driver?: VolumeDriver;
   state: 'creating' | 'ready' | 'failed' | 'deleted' | 'restored' | string;
   manifest_key?: string | null;
   object_count?: number;
   size_bytes?: number;
+  logical_bytes?: number;
+  inode_count?: number;
   error?: string | null;
+  source_generation?: number | null;
+  restore_volume_id?: string | null;
+  retention_until?: string | null;
   created_at?: string;
   completed_at?: string | null;
 }
@@ -177,6 +354,25 @@ function sharedVolumeContentLength(
       'content_length_mismatch');
   }
   return length;
+}
+
+function volumeIdempotencyHeaders(opts?: VolumeIdempotencyOptions): Record<string, string> {
+  // Public methods cannot persist an intent before transport I/O. Never mint
+  // a process-local fallback: the API rejects a missing key for JuiceFS/Git,
+  // while local/object-FUSE callers retain their existing no-header behavior.
+  // A caller that needs JuiceFS/Git semantics must provide and retain one key.
+  if (opts?.idempotencyKey === undefined) return {};
+  const key = opts.idempotencyKey.trim();
+  if (!key) throw new ValidationError(0, undefined, 'idempotencyKey must not be empty', 'idempotency_key_invalid');
+  return { 'idempotency-key': key };
+}
+
+function isTerminalJuicefsOperation(op: JuicefsVolumeOperation): boolean {
+  return op.state === 'succeeded' || op.state === 'failed' || op.state === 'cancelled';
+}
+
+function isManualRecoveryJuicefsOperation(op: JuicefsVolumeOperation): boolean {
+  return op.state === 'uncertain' && op.manual_required === true;
 }
 
 export interface SharedVolumeFileEntry {
@@ -899,13 +1095,13 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
   errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
 } from './errors.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
@@ -1209,11 +1405,12 @@ export class Platinum {
   };
 
   /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
-   * Shared Volumes are S3-backed, multi-attach filesystems. Shared operations
-   * are additionally gated server-side by the private-beta org flag. */
+   * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
+   * mutations are durable asynchronous operations. Callers persist and supply
+   * their idempotency key before I/O; this SDK never mints a retry identity. */
   readonly volumes = {
-    create: async (spec: VolumeCreateSpec): Promise<Volume> =>
-      this.request('POST', '/v1/volumes', spec),
+    create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
+      this.request('POST', '/v1/volumes', spec, { headers: volumeIdempotencyHeaders(opts) }),
     list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
       this.request('GET', '/v1/volumes', undefined, { query: {
         include_deleted: opts?.includeDeleted ? 'true' : undefined,
@@ -1228,40 +1425,151 @@ export class Platinum {
     rename: async (id: string, name: string): Promise<VolumeRenameResponse> =>
       this.request('PATCH', `/v1/volumes/${id}`, { name }),
     /** Change a Shared Volume's admitted logical cap. Physical bytes are never
-     * deleted by resize, and shrinking below current usage is rejected. */
-    resize: async (id: string, sizeGiB: number): Promise<{ id: string; size_gb: number }> =>
-      this.request('POST', `/v1/volumes/${id}/resize`, { size_gb: sizeGiB }),
-    delete: async (id: string): Promise<VolumeDeleteResponse> =>
-      this.request('DELETE', `/v1/volumes/${id}`),
+     * deleted by resize; a JuiceFS cap below current usage blocks growth while
+     * preserving reads and deletes. */
+    resize: async (id: string, sizeGiB: number, opts?: VolumeIdempotencyOptions): Promise<{ id: string; size_gb: number } | JuicefsVolumeOperation> =>
+      this.request('POST', `/v1/volumes/${id}/resize`, { size_gb: sizeGiB }, { headers: volumeIdempotencyHeaders(opts) }),
+    delete: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeDeleteResponse | JuicefsVolumeOperation> =>
+      this.request('DELETE', `/v1/volumes/${id}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
     /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */
     attachments: async (id: string): Promise<VolumeAttachment[]> =>
       this.request('GET', `/v1/volumes/${id}/attachments`),
-    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode }): Promise<VolumeAttachResponse> =>
+    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode; idempotencyKey?: string }): Promise<VolumeAttachResponse | JuicefsVolumeOperation> =>
       this.request('POST', `/v1/volumes/${id}/attach`, {
         sandbox_id: sandboxId,
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
         ...(opts?.subpath !== undefined ? { subpath: opts.subpath } : {}),
         ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
-      }),
+      }, { headers: volumeIdempotencyHeaders(opts) }),
     /** Local Volume detach needs no selector. For a multi-attach Shared
      * Volume, pass the exact sandbox + mountPath attachment selector. */
-    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string }): Promise<VolumeDetachResponse> =>
+    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string; idempotencyKey?: string }): Promise<VolumeDetachResponse | JuicefsVolumeOperation> =>
       this.request('POST', `/v1/volumes/${id}/detach`, {
         ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
-      }),
-    /** Explicit snapshots are separate from sandbox snapshots. Shared creates
-     * an immutable S3 generation while writers are detached. Local performs an
-     * offline, verified reflink capture and therefore requires detachment. */
+      }, { headers: volumeIdempotencyHeaders(opts) }),
+    /** Explicit snapshots are separate from sandbox snapshots. JuiceFS freezes
+     * mounted RW guests behind a lease-bound host RO barrier, clones, then
+     * proves every thaw before this durable operation completes. */
     snapshots: {
-      create: async (id: string): Promise<VolumeSnapshot> =>
-        this.request('POST', `/v1/volumes/${id}/snapshots`, {}),
+      create: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsCheckpointResponse> =>
+        this.request('POST', `/v1/volumes/${id}/snapshots`, {}, { headers: volumeIdempotencyHeaders(opts) }),
       list: async (id: string): Promise<VolumeSnapshot[]> =>
         this.request('GET', `/v1/volumes/${id}/snapshots`),
-      restore: async (id: string, snapshotId: string): Promise<VolumeSnapshot> =>
-        this.request('POST', `/v1/volumes/${id}/snapshots/${snapshotId}/restore`, {}),
-      delete: async (id: string, snapshotId: string): Promise<VolumeSnapshot> =>
-        this.request('DELETE', `/v1/volumes/${id}/snapshots/${snapshotId}`),
+      /** JuiceFS restore is always fork-only: it returns a new target volume id
+       * and never overwrites the source. */
+      restore: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions & { name?: string }): Promise<VolumeSnapshot | JuicefsRestoreForkResponse> =>
+        this.request('POST', `/v1/volumes/${id}/snapshots/${snapshotId}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
+      delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
+        this.request('DELETE', `/v1/volumes/${id}/snapshots/${snapshotId}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
+    usage: {
+      reconcile: async (id: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsVolumeOperation> =>
+        this.request('POST', `/v1/volumes/${id}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    operations: {
+      get: async (id: string, opts?: { waitMs?: number }): Promise<JuicefsVolumeOperation> => {
+        const waitMs = opts?.waitMs;
+        if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
+          throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
+        }
+        return this.request('GET', `/v1/volume-operations/${id}`, undefined, { query: { wait_ms: waitMs } });
+      },
+      /** Poll until a terminal durable operation state or the caller’s bounded
+       * local deadline. A wait timeout never submits a second mutation. */
+      wait: async (id: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<JuicefsVolumeOperation> => {
+        const timeoutMs = opts?.timeoutMs ?? 60_000;
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
+          throw new ValidationError(0, undefined, 'timeoutMs must be an integer from 1 through 3600000', 'invalid_wait_timeout');
+        }
+        const deadline = Date.now() + timeoutMs;
+        let operation: JuicefsVolumeOperation | undefined;
+        while (Date.now() < deadline) {
+          if (opts?.signal?.aborted) throw new PlatinumConnectionError(undefined, `GET /v1/volume-operations/${id} aborted by caller`);
+          const remaining = deadline - Date.now();
+          operation = await this.request<JuicefsVolumeOperation>('GET', `/v1/volume-operations/${id}`, undefined, {
+            query: { wait_ms: Math.min(5_000, Math.max(0, remaining)) },
+            // The server long-poll is at most `remaining`, but the transport
+            // deadline must be too: a stalled socket must not turn a 1 s wait
+            // into this client's normal 60 s request timeout.
+            timeoutMs: Math.max(1, Math.min(this.timeoutMs, remaining)), signal: opts?.signal,
+          });
+          if (isManualRecoveryJuicefsOperation(operation)) throw new JuicefsManualRecoveryRequiredError(operation);
+          if (isTerminalJuicefsOperation(operation)) return operation;
+          const delay = Math.min(Math.max(operation.poll_after_ms ?? 500, 25), Math.max(25, deadline - Date.now()));
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+        throw new PlatinumTimeoutError(undefined, `GET /v1/volume-operations/${id} did not reach a terminal state within ${timeoutMs}ms`);
+      },
+    },
+    /** Development-gated Git workspaces over a JuiceFS volume. The SDK never
+     * exposes a repository path, remote, credential, or host implementation
+     * detail: guests write ordinary files and host-side checkpoint/merge is
+     * requested through these durable public operations. */
+    git: {
+      projects: {
+        list: async (): Promise<JuicefsGitProject[]> =>
+          this.request('GET', '/v1/git-projects'),
+        workspaces: async (projectId: string): Promise<JuicefsGitWorkspace[]> =>
+          this.request('GET', `/v1/git-projects/${projectId}/workspaces`),
+        merges: async (projectId: string): Promise<JuicefsGitMerge[]> =>
+          this.request('GET', `/v1/git-projects/${projectId}/merges`),
+        usage: {
+          /** Reconcile the hidden canonical bare repository's separate hard
+           * quota. This is observe-only and returns a durable operation. */
+          reconcile: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectUsageResponse> =>
+            this.request('POST', `/v1/git-projects/${projectId}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        },
+        /** Purge a project only after all retained/active workspaces have
+         * been deleted. The host proves bare-repository absence and quota
+         * release before the durable project tombstone is published. */
+        delete: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectDeleteResponse> =>
+          this.request('DELETE', `/v1/git-projects/${projectId}`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        merge: async (projectId: string, spec: { sourceBranch: string; targetBranch: string; expectedTarget?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitMergeResponse> =>
+          this.request('POST', `/v1/git-projects/${projectId}/merge`, {
+            source_branch: spec.sourceBranch,
+            target_branch: spec.targetBranch,
+            ...(spec.expectedTarget !== undefined ? { expected_target: spec.expectedTarget } : {}),
+            ...(spec.message !== undefined ? { message: spec.message } : {}),
+          }, { headers: volumeIdempotencyHeaders(opts) }),
+      },
+      workspaces: {
+        create: async (volumeId: string, spec: { projectId: string; sandboxId: string; branch?: string; baseCommit?: string | null; mountPath?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitWorkspaceCreateResponse> =>
+          this.request('POST', `/v1/volumes/${volumeId}/git/workspaces`, {
+            project_id: spec.projectId,
+            sandbox_id: spec.sandboxId,
+            ...(spec.branch !== undefined ? { branch: spec.branch } : {}),
+            ...(spec.baseCommit !== undefined ? { base_commit: spec.baseCommit } : {}),
+            ...(spec.mountPath !== undefined ? { mount_path: spec.mountPath } : {}),
+          }, { headers: volumeIdempotencyHeaders(opts) }),
+        get: async (workspaceId: string): Promise<JuicefsGitWorkspace> =>
+          this.request('GET', `/v1/git-workspaces/${workspaceId}`),
+        status: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${workspaceId}/status`),
+        diff: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${workspaceId}/diff`),
+        log: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${workspaceId}/log`),
+        branches: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${workspaceId}/branches`),
+        checkpoints: {
+          list: async (workspaceId: string): Promise<JuicefsGitCheckpoint[]> =>
+            this.request('GET', `/v1/git-workspaces/${workspaceId}/checkpoints`),
+          create: async (workspaceId: string, spec?: { expectedHead?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitCheckpointCreateResponse> =>
+            this.request('POST', `/v1/git-workspaces/${workspaceId}/checkpoints`, {
+              ...(spec?.expectedHead !== undefined ? { expected_head: spec.expectedHead } : {}),
+              ...(spec?.message !== undefined ? { message: spec.message } : {}),
+            }, { headers: volumeIdempotencyHeaders(opts) }),
+        },
+        restore: async (workspaceId: string, checkpointId: string, opts?: VolumeIdempotencyOptions & { expectedHead?: string | null }): Promise<JuicefsGitRestoreResponse> =>
+          this.request('POST', `/v1/git-workspaces/${workspaceId}/restore`, {
+            checkpoint_id: checkpointId,
+            ...(opts?.expectedHead !== undefined ? { expected_head: opts.expectedHead } : {}),
+          }, { headers: volumeIdempotencyHeaders(opts) }),
+        delete: async (workspaceId: string, opts?: VolumeIdempotencyOptions & { retentionDays?: number }): Promise<JuicefsGitWorkspaceDeleteResponse> =>
+          this.request('DELETE', `/v1/git-workspaces/${workspaceId}`, opts?.retentionDays === undefined ? {} : { retention_days: opts.retentionDays }, { headers: volumeIdempotencyHeaders(opts) }),
+      },
     },
     files: {
       /** Stream bytes directly through the control plane; it does not buffer
