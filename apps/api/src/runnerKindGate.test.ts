@@ -10,7 +10,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostRunnerKindGate } from './scheduler';
-import { RUNTIMES, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS, hostSupportsRuntime } from './runtimes';
+import { RUNTIMES, RUNNER_KINDS, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS, hostSupportsRuntime } from './runtimes';
 
 const render = (frag: any) => new PgDialect().sqlToQuery(frag).sql;
 
@@ -101,4 +101,37 @@ test('FENCE: flipping a second runtime to available requires the relocation call
   expect(missing, `runtime '${nonDefaultAvailable.map((r) => r.key).join(', ')}' is bootable, but these `
     + `placement call sites still default to '${DEFAULT_RUNTIME}' — a non-microvm sandbox would be `
     + `relocated onto a host that cannot run it. Exempt by design: ${EXEMPT.join(', ')}.`).toEqual([]);
+});
+
+// ── the advertised-kinds contract ───────────────────────────────────────────
+
+test('every registered runtime names a runner the heartbeat can actually advertise', () => {
+  // A runtime whose runnerKind is not in RUNNER_KINDS could never be satisfied:
+  // the heartbeat's zod enum would reject a host claiming it, so the gate would
+  // refuse every host forever and the runtime would be unplaceable with no
+  // error anywhere saying why.
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    expect(RUNNER_KINDS, `${key} names runner '${def.runnerKind}'`).toContain(def.runnerKind);
+  }
+});
+
+test('the host-agent can never advertise itself out of microVM work', () => {
+  // The agent seeds its slice with "microvm" and only appends. An array that
+  // omitted it would tell the CP this host cannot run microVMs — every kind of
+  // work the platform currently has — so the property is fenced in the source
+  // rather than left to review.
+  const src = readFileSync(
+    join(import.meta.dir, '..', '..', '..', 'hosts', 'host-agent', 'cmd', 'host-agent', 'capabilities.go'),
+    'utf8',
+  );
+  const fn = src.slice(src.indexOf('func advertisedRunnerKinds()'));
+  const body = fn.slice(0, fn.indexOf('\n}\n'));
+  expect(body).toContain('kinds := []string{"microvm"}');
+  // Only appends. Any other assignment to `kinds` could drop the seed.
+  expect(body).not.toMatch(/kinds\s*=\s*\[\]string/);
+});
+
+test('DEFAULT_RUNNER_KINDS is what an unadvertised host gets, and it is a real kind', () => {
+  for (const k of DEFAULT_RUNNER_KINDS) expect(RUNNER_KINDS).toContain(k);
+  expect(DEFAULT_RUNNER_KINDS).toEqual(['microvm']);
 });

@@ -29,7 +29,12 @@ export type RuntimeStatus = 'available' | 'planned' | 'experimental';
 // only where its runtime's runnerKind is supported. Today every host runs the
 // 'microvm' runner (host-agent + Cloud Hypervisor); a WASM backend would be a
 // different runner kind, advertised only by hosts that run it.
-export type RunnerKind = 'microvm' | 'wasm' | 'isolate' | 'container';
+// A VALUE, not only a type, because the heartbeat has to validate against it
+// (api/hosts.ts) and the scheduler has to gate on it. A second hand-written
+// list of these strings would drift, and drift means a host advertising a
+// runner the CP silently drops, or accepting one nothing can run.
+export const RUNNER_KINDS = ['microvm', 'wasm', 'isolate', 'container'] as const;
+export type RunnerKind = typeof RUNNER_KINDS[number];
 
 // Isolation boundary — the security/placement story per runtime.
 export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';

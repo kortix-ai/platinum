@@ -567,3 +567,31 @@ func capabilityWatcher(ctx context.Context) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Advertised runner kinds
+// ---------------------------------------------------------------------------
+
+// advertisedRunnerKinds reports which EXECUTORS this agent can run, for the
+// CP's placement gate (apps/api/src/runtimes.ts, hostRunnerKindGate).
+//
+// "microvm" is unconditional and STRUCTURALLY so: the slice is seeded with it
+// and only ever appended to. That is not tidiness — an array that omitted it
+// would tell the CP this host cannot run microVMs, and the host would stop
+// receiving every kind of work the platform currently has. The one property
+// this function must never lose is the one the type system can enforce here.
+//
+// Everything boot-critical about the microVM path is already proven by
+// verifyRuntimeCapabilities above (kvm, TAP, cloud-hypervisor, virtiofsd,
+// invm-agent, guest kernel), and that guard self-quarantines the host when any
+// of it is lost — so a second "am I really a microVM host" judgement here would
+// be a worse copy of one that already exists.
+//
+// A second entry belongs here only when this agent can actually LAUNCH that
+// runner. "isolate" (celld cells, infra/celld/) is the next one, and it is
+// absent on purpose: advertising a runner the agent cannot start would attract
+// sandboxes it must then fail. See infra/celld/PEERING.md.
+func advertisedRunnerKinds() []string {
+	kinds := []string{"microvm"}
+	return kinds
+}

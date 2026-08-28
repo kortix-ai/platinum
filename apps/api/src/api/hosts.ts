@@ -21,6 +21,7 @@ import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
 import { rateAllow } from '../rateLimit';
 import { peerGroupsForHost } from '../peerGroups';
+import { RUNNER_KINDS } from '../runtimes';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
@@ -500,6 +501,16 @@ const HeartbeatBody = z.object({
   // removes the metadata keys when this field is absent so an older/rolled
   // back agent cannot leave stale gateway activity looking current.
   sharedVolumeGatewayMetrics: SharedVolumeGatewayMetrics.optional(),
+  // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
+  // hostRunnerKindGate in the scheduler.
+  //
+  // VALIDATED, not merely typed. This array decides what work a host is offered,
+  // so an agent that shipped a garbage or empty value must not be able to write
+  // it: the enum refuses unknown kinds, and .min(1) refuses an empty array. Both
+  // fall back to the field being absent, which the gate reads as microVM — the
+  // same answer every host gives today. There is no path from a bad heartbeat to
+  // a host that stops receiving work.
+  runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
 });
 
 const CompleteBody = z.object({
@@ -1309,10 +1320,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
+      // Heartbeat-owned, and it must be able to go DOWN as well as up: a host
+      // that stops advertising a runner has to stop attracting that runtime's
+      // work. The merge below writes only what changed, so a stable value is a
+      // no-op every beat.
+      if (body.runnerKinds !== undefined) md.runnerKinds = body.runnerKinds;
       if (body.sharedVolumeGatewayMetrics !== undefined) {
         md.sharedVolumeGatewayMetrics = body.sharedVolumeGatewayMetrics;
         md.sharedVolumeGatewayMetricsAt = new Date().toISOString();

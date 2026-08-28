@@ -1559,6 +1559,12 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			// Which executors this host can run, for the CP's placement gate.
+			// Unconditional, same discipline as secretsV and casTrashV above: a
+			// field that is sometimes present would make "absent" ambiguous
+			// between "old agent" and "this beat omitted it", and the CP reads
+			// absent as "microVM", so the ambiguity would be silent.
+			body["runnerKinds"] = advertisedRunnerKinds()
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the
