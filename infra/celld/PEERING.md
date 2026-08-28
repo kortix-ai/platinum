@@ -1,8 +1,10 @@
-# Cross-VM peering for cell runners — a verified proposal
+# Cross-VM peering for cell runners
 
-**Not implemented.** This is a design with its network rules proven in isolation. It exists
-because peering is the single change that makes a cell runtime both fast and durable, and
-because the thing blocking it is our own policy rather than anything in celld.
+**Datapath implemented and proven on real microVMs. The transport above it is not stable
+yet.** Peering is the single change that makes a cell runtime both fast and durable, and the
+thing blocking it was our own policy rather than anything in celld — but proving it end to
+end surfaced a defect in celld's ack tier that has to be settled before this ships. See
+"Proven on real microVMs" below for both halves.
 
 ## Why this matters — measured, not argued
 
@@ -94,9 +96,91 @@ counters: c_xtenant 7 packets dropped, c_peer 10 packets accepted
 
 Namespaces deleted; nothing was applied to any real bridge.
 
+
+## Proven on real microVMs, 2026-08-28 — and the defect it exposed
+
+Two sandboxes on the dev host, the peer pair seeded by hand exactly as this design
+describes, celld in each advertising its **guest IP** rather than loopback:
+
+```
+before seeding   VM1 -> VM2   OSError 113 No route to host
+after seeding    VM1 -> VM2   TCP connected 0.4 ms, HTTP 881 bytes across the boundary
+
+VM1: log ensemble open; fleet acks enabled epoch=1 members={"xb"}
+VM2: log ensemble open; fleet acks enabled epoch=2 members={"xa"}
+```
+
+A real mutual ensemble across two microVMs. Cross-VM fleet-acked write:
+**5.09 ms p50, 4.09 ms min** — the same class as same-VM peering but across an actual
+failure-domain boundary, which is the entire point.
+
+**But it flaps under sustained write load:**
+
+```
+WARN log ensemble degraded; acks ride the bucket  epoch=5  why="member append failed"
+INFO log ensemble open; fleet acks enabled        epoch=5
+```
+
+That flap is the 879 ms p90 in the same run: a degrade drops the tier to bucket acks
+(~165 ms) and the write that tripped it also eats its own timeout.
+
+### Root cause, from the source
+
+`logic/log_tier.rs` — the fleet ack is **write-all, ack-all, no quorum**:
+
+```rust
+pub fn ack_fleet_allowed(view, ends, next) -> bool {
+    !view.ensemble.is_empty()
+        && view.ensemble.iter().all(|m| ends.get(m).is_some_and(|end| *end >= next))
+}
+```
+
+Every member must have appended past the offset. One slow append degrades the tier.
+`celld/node_log.rs` bounds that append by the eviction backstop, not the generic client
+timeout, and `logic/log_evict.rs` sets the defaults:
+
+```rust
+budget_ms: 25          // normal append budget
+backstop_ms: 400       // hard deadline; the POST timeout is backstop + 100 = 500 ms
+sustain_ms: 2_000
+```
+
+So an append that takes longer than ~500 ms marks the follower failed. Over a bridge with
+0.4 ms RTT that should never happen on the wire — but the follower is **also serving its
+own cells**, and when its writes are bucket-acked at ~165 ms its append handler queues
+behind them. The two nodes' load is coupled through the ack path.
+
+### What this means
+
+Fleet acking is a **latency optimisation that disappears under stress**, not a durability
+tier to depend on. More members makes it strictly worse, not better — write-all means every
+extra member is another chance to be slow.
+
+The knobs exist and are the obvious first thing to try:
+
+```
+CELLD_LOG_EVICT_BACKSTOP_MS   default 400   raise to give a cross-VM append headroom
+CELLD_LOG_EVICT_BUDGET_MS     default  25
+CELLD_LOG_EVICT_SUSTAIN_MS    default 2000
+```
+
+**Not yet tested.** Re-running the cross-VM test with a raised backstop is the next
+experiment, and until it shows a stable ensemble under load, do not promise both fast and
+durable.
+
+### Also not yet proven
+
+Failover across the VM boundary. The owner was SIGKILLed after 1,472 acked writes and the
+surviving peer did not serve the cell within the window given. Untested, not disproven.
+
 ## What implementing it still needs
 
-1. `peerPairs` set + `c_peer` counter in `internal/l2iso`, plus golden-fixture updates —
+0. **Settle the flap first.** Re-run the cross-VM test with `CELLD_LOG_EVICT_BACKSTOP_MS`
+   raised and confirm the ensemble holds under sustained load. Nothing below is worth
+   building against an ack tier that silently degrades.
+1. ~~`peerPairs` set + `c_peer` counter in `internal/l2iso`, plus golden-fixture updates~~ —
+   **done**, commits 717966da and ec42b86f: the sets, the ordered allow, the counters, and
+   `ReconcilePeers`. The remainder of this list is unchanged. Originally:
    the same shape as `tap_ip`/`tap_mac`, reconciled from running VMs the way `ensureAntispoof`
    already does.
 2. A control-plane source of truth for which sandboxes may peer: same org, both
