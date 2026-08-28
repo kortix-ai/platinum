@@ -88,3 +88,64 @@ export function runtimeRefusal(path: string, runtimeKey: string | null | undefin
     },
   };
 }
+
+
+// ── create-time capabilities ────────────────────────────────────────────────
+//
+// GATED_ROUTES covers operations on an EXISTING sandbox. Two capabilities are
+// decided at create instead, and nothing was checking either:
+//
+//   gpu          a cell declares gpu:false, and the only GPU check on the
+//                create path is an ORG ACCESS gate. A GPU-enabled org could
+//                attach a scarce passthrough device to a runtime with no GPU
+//                path at all — celld runs V8 isolates — wasting the hardware
+//                and putting it on the bill.
+//
+//   customImage  a cell declares customImage:false. An inline `image:` was
+//                refused, but only AFTER the build ran, by the template
+//                allowlist and with a message about templates rather than about
+//                the image the caller actually asked for. The platform did
+//                minutes of real work and then said no.
+//
+// Both are the same failure as the billing declaration next door: a registry
+// entry that other code is meant to branch on, which nothing branches on.
+
+export interface CreateRefusal {
+  status: 400;
+  body: { error: string; code: string; runtime: string; capability: keyof RuntimeCapabilities };
+}
+
+export function createCapabilityRefusal(
+  runtimeKey: string | null | undefined,
+  req: { gpus?: number | null; image?: unknown },
+): CreateRefusal | null {
+  const runtime = runtimeKey || DEFAULT_RUNTIME;
+  const def = RUNTIMES[runtime];
+  // Unknown runtime: the create path rejects it separately, and refusing here
+  // too would answer with the wrong error.
+  if (!def) return null;
+
+  if ((req.gpus ?? 0) > 0 && !def.capabilities.gpu) {
+    return {
+      status: 400,
+      body: {
+        error: `runtime '${runtime}' (${def.label}) cannot use a GPU`,
+        code: 'runtime_capability_unsupported',
+        runtime,
+        capability: 'gpu',
+      },
+    };
+  }
+  if (req.image != null && !def.capabilities.customImage) {
+    return {
+      status: 400,
+      body: {
+        error: `runtime '${runtime}' (${def.label}) does not support inline images; use a template that provides it`,
+        code: 'runtime_capability_unsupported',
+        runtime,
+        capability: 'customImage',
+      },
+    };
+  }
+  return null;
+}

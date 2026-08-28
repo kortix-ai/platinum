@@ -2,7 +2,7 @@
 // modes are opposite and both bad: too narrow and /exec on a cell hangs on a
 // guest with no agent; too wide and it refuses something that works today.
 import { test, expect } from 'bun:test';
-import { requiredCapability, runtimeRefusal, GATED_ROUTES } from './runtimeGate';
+import { requiredCapability, runtimeRefusal, createCapabilityRefusal, GATED_ROUTES } from './runtimeGate';
 import { RUNTIMES } from './runtimes';
 
 test('INERT for microVMs — it cannot change any behaviour that exists today', () => {
@@ -79,4 +79,58 @@ test('every gated route names a real capability', () => {
     expect(caps, `unknown capability '${r.cap}'`).toContain(r.cap);
     expect(r.what.length).toBeGreaterThan(3);
   }
+});
+
+// ── create-time capabilities ────────────────────────────────────────────────
+
+test('a microVM can do both, so nothing existing changes', () => {
+  expect(RUNTIMES.microvm.capabilities.gpu).toBe(true);
+  expect(RUNTIMES.microvm.capabilities.customImage).toBe(true);
+  expect(createCapabilityRefusal('microvm', { gpus: 4 })).toBeNull();
+  expect(createCapabilityRefusal('microvm', { image: { base_image: 'x' } })).toBeNull();
+  expect(createCapabilityRefusal(undefined, { gpus: 8, image: {} })).toBeNull();
+});
+
+test('a cell cannot be handed a GPU it has no path to', () => {
+  // The only GPU check on the create path is an ORG ACCESS gate, so a
+  // GPU-enabled org could attach a scarce passthrough device to a runtime that
+  // runs V8 isolates and has no GPU path at all — wasted hardware, on the bill.
+  expect(RUNTIMES.cell.capabilities.gpu).toBe(false);
+  const r = createCapabilityRefusal('cell', { gpus: 1 });
+  expect(r?.status).toBe(400);
+  expect(r?.body.capability).toBe('gpu');
+  expect(r?.body.runtime).toBe('cell');
+  // Zero and absent are not a request for one.
+  expect(createCapabilityRefusal('cell', { gpus: 0 })).toBeNull();
+  expect(createCapabilityRefusal('cell', {})).toBeNull();
+});
+
+test('a cell refuses an inline image BEFORE the build, not after', () => {
+  // It was already refused — by the template allowlist, after the inline build
+  // had run. Minutes of real work, then an error about templates rather than
+  // about the image the caller actually asked for.
+  expect(RUNTIMES.cell.capabilities.customImage).toBe(false);
+  const r = createCapabilityRefusal('cell', { image: { base_image: 'python:3.12-slim' } });
+  expect(r?.status).toBe(400);
+  expect(r?.body.capability).toBe('customImage');
+  expect(r?.body.error).toContain('template');
+});
+
+test('an unknown runtime is left to the create path to reject', () => {
+  // Refusing here too would answer with the wrong error for a runtime the
+  // registry has never heard of.
+  expect(createCapabilityRefusal('nonsense', { gpus: 4, image: {} })).toBeNull();
+});
+
+test('FENCE: the check runs before the inline build', async () => {
+  // The whole point of its position. If it moves below resolveImageSpecToTemplate
+  // the platform goes back to building a template and then throwing it away.
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+  const check = src.indexOf('createCapabilityRefusal(runtime,');
+  const build = src.indexOf('resolveImageSpecToTemplate');
+  expect(check, 'the create-time capability check is gone').toBeGreaterThan(0);
+  expect(build).toBeGreaterThan(0);
+  expect(check, 'the capability check must precede the inline image build').toBeLessThan(build);
 });

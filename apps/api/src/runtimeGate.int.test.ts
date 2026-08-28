@@ -204,3 +204,29 @@ dbTest('a microVM create is completely unaffected by the cell gate', async () =>
   const body = await res.json().catch(() => ({})) as any;
   expect(body.code).not.toBe('runtime_not_enabled');
 });
+
+dbTest('a cell create with a GPU is refused through the real route', async () => {
+  const res = await app.request('/v1/sandboxes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runtime: 'cell', template: 'pt-celld', cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 2 }),
+  });
+  // The operator flag fires first — it is deliberately the outermost gate — so
+  // assert on what a caller actually gets rather than on which gate spoke.
+  expect(res.status).toBe(501);
+  expect((await res.json() as any).code).toBe('runtime_not_enabled');
+});
+
+dbTest('a microVM create with a GPU still reaches its own org gate', async () => {
+  // The create-time capability check must not have become a general GPU
+  // refusal: a microVM declares gpu:true and must fall through to the org
+  // access gate, which is a different decision with a different message.
+  const res = await app.request('/v1/sandboxes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ template: 'no-such-template', cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 2 }),
+  });
+  const body = await res.json().catch(() => ({})) as any;
+  expect(body.capability).not.toBe('gpu');
+  if (res.status === 403) expect(body.code).toBe('gpu_not_enabled');
+});

@@ -39,7 +39,7 @@ import {
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
-import { requiredCapability, runtimeRefusal } from '../runtimeGate';
+import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
@@ -2246,6 +2246,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         keys: rejectedEnv,
       }, 400);
     }
+
+    // Capabilities decided at CREATE rather than on a later route. Placed here
+    // deliberately: before the inline-image build, which is real work — minutes
+    // of it — that was previously done and then thrown away by the template
+    // allowlist, with an error about templates rather than about the image the
+    // caller asked for.
+    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
+    if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
     // Inline-image flow: build (or cache-hit) the template first, then fall
     // through to the normal sandbox-create path with the resolved template_id.
