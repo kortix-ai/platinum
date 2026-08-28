@@ -18,9 +18,14 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/signer"
@@ -350,4 +355,114 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+// ---------------------------------------------------------------------------
+// Listener
+// ---------------------------------------------------------------------------
+
+// cellS3Port is where a cell runner's S3 traffic lands. Fixed rather than
+// negotiated, for the same reason proxyPort is: the guest is configured with it
+// at spawn, and a port that moved between agent restarts would break every
+// already-running cell.
+const cellS3Port = 18051
+
+var (
+	cellS3StartMu    sync.Mutex
+	cellS3Server     *http.Server
+	cellS3InputAdded bool
+)
+
+// startCellS3Gateway binds the gateway to the BRIDGE address, not loopback and
+// not 0.0.0.0.
+//
+// Loopback cannot work — the client is in a guest. 0.0.0.0 must not be used:
+// together with the nft input rule below, binding to the bridge address makes
+// the port unreachable from off-host for two independent reasons, which is the
+// same belt-and-braces the egress proxy uses (see ensureProxyInput).
+//
+// Deliberately NOT a sync.Once, and only a SUCCESSFUL listen is recorded. A
+// Once consumed by a failed bind would return nil forever afterwards while no
+// listener existed, and every cell spawned after that would be handed an
+// endpoint that silently refuses — replication would stop with the sandbox
+// reporting healthy.
+func startCellS3Gateway(cfg cellS3Config) error {
+	cellS3StartMu.Lock()
+	defer cellS3StartMu.Unlock()
+	if cellS3Server != nil {
+		return nil
+	}
+	if cfg.Bucket == "" || cfg.Endpoint == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
+		return fmt.Errorf("cell s3 gateway: provider credentials are not configured")
+	}
+	addr := net.JoinHostPort(hostGwIP, strconv.Itoa(cellS3Port))
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return fmt.Errorf("cell s3 gateway listen %s: %w", addr, err)
+	}
+	g := &cellS3Gateway{
+		config: cfg,
+		client: &http.Client{Timeout: 5 * time.Minute},
+	}
+	srv := &http.Server{
+		Handler:           g,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
+	cellS3Server = srv
+	log.Printf("[cell-s3] gateway listening on %s (bucket=%s region=%s)", addr, cfg.Bucket, cfg.Region)
+	go func() {
+		if serr := srv.Serve(ln); serr != nil && serr != http.ErrServerClosed {
+			log.Printf("[cell-s3] serve stopped: %v", serr)
+		}
+	}()
+	return nil
+}
+
+// ensureCellS3Input opens the port to the sandbox subnet on the bridge, and to
+// nothing else. Mirrors ensureProxyInput deliberately: same chain, same shape,
+// same self-healing story after an operator's `nft flush ruleset`.
+//
+// Not a sync.Once, for the reason stated there: a Once consumed by a failure
+// would leave the port shut for the life of the process.
+func ensureCellS3Input() error {
+	if out, err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", "input").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, "dport "+strconv.Itoa(cellS3Port)) && strings.Contains(line, "accept") {
+				return nil
+			}
+		}
+	}
+	// insert, not add: it has to precede the chain's terminal `ct state new drop`.
+	args := []string{
+		"insert", "rule", "inet", "platinum_filter", "input",
+		"iifname", bridgeName,
+		"ip", "saddr", bridgeSubnet,
+		"tcp", "dport", strconv.Itoa(cellS3Port),
+		"ct", "state", "new", "accept",
+	}
+	if o, e := exec.Command("nft", args...).CombinedOutput(); e != nil {
+		return fmt.Errorf("cell s3 input rule: %w: %s", e, bytes.TrimSpace(o))
+	}
+	if !cellS3InputAdded {
+		cellS3InputAdded = true
+		log.Printf("[cell-s3] input rule installed (%s:%d from %s)", bridgeName, cellS3Port, bridgeSubnet)
+	}
+	return nil
+}
+
+// cellS3GuestEnv is what a cell runner is given at spawn. Note what is NOT here:
+// any credential that works anywhere but this host's gateway, and any mention of
+// the org's prefix. The guest addresses its own namespace from the root, and the
+// prefix is applied on the way through.
+func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
+	return map[string]string{
+		"CELLD_BUCKET":          "s3://" + cfg.Bucket,
+		"CELLD_ENDPOINT":        fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port),
+		"CELLD_REGION":          cfg.Region,
+		"AWS_ACCESS_KEY_ID":     id.AccessKey,
+		"AWS_SECRET_ACCESS_KEY": id.SecretKey,
+		"AWS_REGION":            cfg.Region,
+	}
 }

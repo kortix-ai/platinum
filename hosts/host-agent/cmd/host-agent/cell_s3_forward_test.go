@@ -355,3 +355,93 @@ func TestGatewayDoesNotReplayProviderRequestIDs(t *testing.T) {
 		t.Fatal("ETag must survive — conditional writes are built on it")
 	}
 }
+
+// ── the guest's view ────────────────────────────────────────────────────────
+
+// What a cell is handed at spawn, and — more importantly — what it is not.
+func TestCellS3GuestEnvHandsOutNothingReusable(t *testing.T) {
+	resetCellS3(t)
+	cfg := cellS3Config{
+		Endpoint: "https://s3.fr-par.scw.cloud", Region: "fr-par", Bucket: "bkt",
+		AccessKey: "PROVIDERAK", SecretKey: "PROVIDERSK",
+	}
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	env := cellS3GuestEnv(id, cfg)
+
+	joined := strings.Join(append(cellEnvKeys(env), cellEnvValues(env)...), "\n")
+	if strings.Contains(joined, cfg.AccessKey) || strings.Contains(joined, cfg.SecretKey) {
+		t.Fatalf("the PROVIDER credential reached the guest:\n%s", joined)
+	}
+	if strings.Contains(joined, "scw.cloud") {
+		t.Fatalf("the guest was told the provider endpoint, so it can try to use it directly:\n%s", joined)
+	}
+	if strings.Contains(joined, "org_1") || strings.Contains(joined, "orgs/") {
+		t.Fatalf("the guest was told its prefix; the prefix is applied ON THE WAY THROUGH:\n%s", joined)
+	}
+	if env["AWS_ACCESS_KEY_ID"] != id.AccessKey || env["AWS_SECRET_ACCESS_KEY"] != id.SecretKey {
+		t.Fatal("the guest must get its own minted identity")
+	}
+	if !strings.Contains(env["CELLD_ENDPOINT"], hostGwIP) {
+		t.Fatalf("the guest must be pointed at the host gateway, got %q", env["CELLD_ENDPOINT"])
+	}
+	if env["CELLD_BUCKET"] != "s3://bkt" {
+		t.Fatalf("the guest addresses its namespace from the root, got %q", env["CELLD_BUCKET"])
+	}
+}
+
+func cellEnvKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+func cellEnvValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
+}
+
+// The gateway must never come up without a provider credential: a listener that
+// answers but cannot forward would look healthy while every write failed.
+func TestStartCellS3GatewayRefusesAnIncompleteConfig(t *testing.T) {
+	for name, cfg := range map[string]cellS3Config{
+		"no bucket":   {Endpoint: "https://x", Region: "r", AccessKey: "a", SecretKey: "b"},
+		"no endpoint": {Bucket: "b", Region: "r", AccessKey: "a", SecretKey: "b"},
+		"no key":      {Bucket: "b", Endpoint: "https://x", Region: "r", SecretKey: "b"},
+		"no secret":   {Bucket: "b", Endpoint: "https://x", Region: "r", AccessKey: "a"},
+	} {
+		if err := startCellS3Gateway(cfg); err == nil {
+			t.Fatalf("%s: started anyway", name)
+		}
+	}
+}
+
+// Source fences on the two properties that cannot be unit tested without a
+// bridge and root, and that would each be silent if they regressed.
+func TestCellS3ListenerIsBridgeBoundAndFirewalled(t *testing.T) {
+	src := srcOf(t, "cell_s3_forward.go")
+	if !strings.Contains(src, "net.JoinHostPort(hostGwIP, strconv.Itoa(cellS3Port))") {
+		t.Fatal("the gateway must bind the BRIDGE address — 0.0.0.0 would expose it off-host")
+	}
+	if !strings.Contains(src, `"ip", "saddr", bridgeSubnet,`) || !strings.Contains(src, `"iifname", bridgeName,`) {
+		t.Fatal("the input rule must be scoped to the bridge interface AND the sandbox subnet")
+	}
+	if !strings.Contains(src, `"insert", "rule", "inet", "platinum_filter", "input"`) {
+		t.Fatal("the accept must be INSERTed so it precedes the chain's terminal drop")
+	}
+	// A Once consumed by a failed bind or a failed nft call never retries, and
+	// every later call returns nil while nothing is listening — see the egress
+	// proxy's note. Matched on USE, not on the comment that explains the rule.
+	if strings.Contains(src, "sync.Once{") || strings.Contains(src, "Once.Do(") ||
+		strings.Contains(src, "cellS3Once") {
+		t.Fatal("the gateway must retry a failed bind / nft call, so no sync.Once on these paths")
+	}
+	// The port must differ from the egress proxy's or one of them silently
+	// fails to bind and the other serves its traffic.
+	if cellS3Port == proxyPort {
+		t.Fatal("cell gateway and egress proxy cannot share a port")
+	}
+}
