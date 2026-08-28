@@ -294,9 +294,9 @@ func splitCellS3Path(p string) (bucket, key string) {
 // those as a struct would be four chances to miss a field, and a missed field
 // is a leaked key.
 var cellS3KeyElements = map[string]bool{
-	"Key":       true,
-	"Prefix":    true,
-	"KeyMarker": true,
+	"Key":           true,
+	"Prefix":        true,
+	"KeyMarker":     true,
 	"NextKeyMarker": true,
 	"StartAfter":    true,
 }

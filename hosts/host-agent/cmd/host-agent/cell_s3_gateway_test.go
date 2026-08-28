@@ -408,9 +408,9 @@ func TestCellS3SourceBindingIsPerIdentity(t *testing.T) {
 
 func TestCellS3SourceIPStripsThePort(t *testing.T) {
 	for addr, want := range map[string]string{
-		"10.42.0.5:41000":        "10.42.0.5",
-		"[fd00::1]:41000":        "fd00::1",
-		"10.42.0.5":              "10.42.0.5",
+		"10.42.0.5:41000": "10.42.0.5",
+		"[fd00::1]:41000": "fd00::1",
+		"10.42.0.5":       "10.42.0.5",
 	} {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = addr
