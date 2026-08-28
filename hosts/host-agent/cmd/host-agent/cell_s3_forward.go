@@ -96,6 +96,66 @@ func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 	return false, "unsupported method"
 }
 
+// ── admission ───────────────────────────────────────────────────────────────
+//
+// ONE GATEWAY SERVES EVERY CELL ON THE HOST, and the guests behind it are
+// untrusted and belong to different orgs. Nothing here bounded that: a guest
+// could open as many concurrent requests as it liked, each holding a goroutine
+// and an upstream connection to the provider for up to five minutes.
+//
+// The prefix fence stops one org READING another's data. It does nothing about
+// one org exhausting the gateway for another — which is the same tenant-
+// isolation failure wearing different clothes, and the more likely one, because
+// it needs no malice at all. A cell in a hot loop is enough.
+//
+// The shape is borrowed from the shared-volume gateway next door, which bounds
+// host-wide active uploads for exactly this reason. Two limits, because one is
+// not enough: a per-sandbox cap keeps one cell from taking the host, and a
+// host-wide cap keeps the sum of well-behaved cells from doing it between them.
+const (
+	// Generous per cell: celld uploads LTX segments and reads them back, and a
+	// busy node legitimately has several in flight. This is a ceiling on
+	// pathology, not a throttle on normal work.
+	cellS3MaxInFlightPerSandbox = 16
+	// The host-wide ceiling. Each in-flight request holds one upstream
+	// connection, so this also bounds what the host opens to the provider.
+	cellS3MaxInFlightPerHost = 256
+)
+
+var (
+	cellS3AdmitMu     sync.Mutex
+	cellS3InFlight    = map[string]int{}
+	cellS3TotalFlight int
+)
+
+// admitCellS3 reserves a slot, or reports which limit refused it. The caller
+// MUST call the returned release exactly once when admitted.
+func admitCellS3(sandboxID string) (release func(), why string) {
+	cellS3AdmitMu.Lock()
+	defer cellS3AdmitMu.Unlock()
+	if cellS3TotalFlight >= cellS3MaxInFlightPerHost {
+		return nil, "host"
+	}
+	if cellS3InFlight[sandboxID] >= cellS3MaxInFlightPerSandbox {
+		return nil, "sandbox"
+	}
+	cellS3InFlight[sandboxID]++
+	cellS3TotalFlight++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cellS3AdmitMu.Lock()
+			defer cellS3AdmitMu.Unlock()
+			if n := cellS3InFlight[sandboxID] - 1; n > 0 {
+				cellS3InFlight[sandboxID] = n
+			} else {
+				delete(cellS3InFlight, sandboxID)
+			}
+			cellS3TotalFlight--
+		})
+	}, ""
+}
+
 // ServeHTTP is the whole request path.
 func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, err := authenticateCellS3(r, g.config.Region, g.clock())
@@ -116,6 +176,18 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s3GatewayError(w, http.StatusNotImplemented, "NotImplemented", why)
 		return
 	}
+	release, refused := admitCellS3(id.SandboxID)
+	if release == nil {
+		// 503 with Retry-After, not 429: this is the server declining to take
+		// more work right now, and celld's S3 client already retries 5xx with
+		// backoff. A 429 would be a statement about the caller's rate, which is
+		// not what happened — the HOST is full, possibly because of someone else.
+		w.Header().Set("Retry-After", "1")
+		s3GatewayError(w, http.StatusServiceUnavailable, "SlowDown", "gateway is at capacity")
+		log.Printf("[cell-s3] admission refused for sandbox %s (%s limit reached)", id.SandboxID, refused)
+		return
+	}
+	defer release()
 	out, err := g.buildProviderRequest(r, id, key)
 	if err != nil {
 		// Same split: opaque to the guest (this is where the prefix fence

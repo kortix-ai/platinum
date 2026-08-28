@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,8 +20,14 @@ import (
 // what the guest sees coming back. The prefix fence is unit tested next door;
 // these prove the fence is actually ON the request path, in both directions.
 
+// fakeProvider records what reached it. The recorder fields are MUTEX-GUARDED
+// because the gateway serves concurrently and CI runs -race: an unguarded
+// recorder is a data race that only appears once someone writes a concurrent
+// test, and then appears as a failure in the code under test rather than in the
+// harness. Found exactly that way by the admission test below.
 type fakeProvider struct {
 	*httptest.Server
+	mu        sync.Mutex
 	lastPath  string
 	lastQuery string
 	lastAuth  string
@@ -28,12 +35,26 @@ type fakeProvider struct {
 	respond   func(w http.ResponseWriter, r *http.Request)
 }
 
+func (f *fakeProvider) seen() (path, query, auth string, hdr http.Header) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastPath, f.lastQuery, f.lastAuth, f.lastHdr
+}
+
+func (f *fakeProvider) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastPath, f.lastQuery, f.lastAuth, f.lastHdr = "", "", "", nil
+}
+
 func newFakeProvider(t *testing.T) *fakeProvider {
 	t.Helper()
 	fp := &fakeProvider{}
 	fp.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fp.mu.Lock()
 		fp.lastPath, fp.lastQuery = r.URL.Path, r.URL.RawQuery
 		fp.lastAuth, fp.lastHdr = r.Header.Get("Authorization"), r.Header.Clone()
+		fp.mu.Unlock()
 		if fp.respond != nil {
 			fp.respond(w, r)
 			return
@@ -69,8 +90,8 @@ func TestGatewayScopesTheKeyThatReachesTheProvider(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
 	}
-	if fp.lastPath != "/bkt/orgs/org_1/log/node-a/000001.ltx" {
-		t.Fatalf("provider saw %q — the key was not scoped", fp.lastPath)
+	if fpPath(fp) != "/bkt/orgs/org_1/log/node-a/000001.ltx" {
+		t.Fatalf("provider saw %q — the key was not scoped", fpPath(fp))
 	}
 }
 
@@ -85,14 +106,14 @@ func TestGatewayReplacesTheGuestSignatureWithTheHostsOwn(t *testing.T) {
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/k", time.Now().UTC(), nil))
 
-	if strings.Contains(fp.lastAuth, id.AccessKey) {
+	if strings.Contains(fpAuth(fp), id.AccessKey) {
 		t.Fatal("the guest's access key was forwarded to the provider")
 	}
-	if !strings.Contains(fp.lastAuth, "PROVIDERAK") {
-		t.Fatalf("the request was not re-signed as the host: %q", fp.lastAuth)
+	if !strings.Contains(fpAuth(fp), "PROVIDERAK") {
+		t.Fatalf("the request was not re-signed as the host: %q", fpAuth(fp))
 	}
-	if fp.lastHdr.Get("X-Amz-Content-Sha256") != "UNSIGNED-PAYLOAD" {
-		t.Fatalf("payload hash not normalised: %q", fp.lastHdr.Get("X-Amz-Content-Sha256"))
+	if fpHdr(fp).Get("X-Amz-Content-Sha256") != "UNSIGNED-PAYLOAD" {
+		t.Fatalf("payload hash not normalised: %q", fpHdr(fp).Get("X-Amz-Content-Sha256"))
 	}
 }
 
@@ -111,10 +132,10 @@ func TestGatewayForwardsConditionalWriteHeaders(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status %d", rec.Code)
 	}
-	if fp.lastHdr.Get("If-None-Match") != "*" {
+	if fpHdr(fp).Get("If-None-Match") != "*" {
 		t.Fatal("If-None-Match was dropped — conditional writes are how celld elects a leader")
 	}
-	if fp.lastHdr.Get("X-Amz-Meta-Epoch") != "1" {
+	if fpHdr(fp).Get("X-Amz-Meta-Epoch") != "1" {
 		t.Fatal("user metadata was dropped")
 	}
 }
@@ -129,8 +150,8 @@ func TestGatewayScopesAListThatAsksForNothing(t *testing.T) {
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
 
-	if !strings.Contains(fp.lastQuery, "prefix=orgs%2Forg_1%2F") {
-		t.Fatalf("an unprefixed LIST reached the provider unscoped: %q", fp.lastQuery)
+	if !strings.Contains(fpQuery(fp), "prefix=orgs%2Forg_1%2F") {
+		t.Fatalf("an unprefixed LIST reached the provider unscoped: %q", fpQuery(fp))
 	}
 }
 
@@ -142,8 +163,8 @@ func TestGatewayScopesAnExplicitListPrefix(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
-	if !strings.Contains(fp.lastQuery, "prefix=orgs%2Forg_1%2Flog%2F") {
-		t.Fatalf("explicit prefix not scoped: %q", fp.lastQuery)
+	if !strings.Contains(fpQuery(fp), "prefix=orgs%2Forg_1%2Flog%2F") {
+		t.Fatalf("explicit prefix not scoped: %q", fpQuery(fp))
 	}
 }
 
@@ -164,14 +185,14 @@ func TestGatewayRefusesToReachAnotherOrgHoweverItIsSpelled(t *testing.T) {
 	}
 
 	// Naming it directly: served, but from inside org_1's own namespace.
-	fp.lastPath = ""
+	fp.reset()
 	rec2 := httptest.NewRecorder()
 	g.ServeHTTP(rec2, signCellS3(t, id, "GET", "/bkt/orgs/org_2/secret", now, nil))
-	if strings.Contains(fp.lastPath, "/orgs/org_2/secret") && !strings.Contains(fp.lastPath, "orgs/org_1/") {
-		t.Fatalf("reached another org directly: %q", fp.lastPath)
+	if strings.Contains(fpPath(fp), "/orgs/org_2/secret") && !strings.Contains(fpPath(fp), "orgs/org_1/") {
+		t.Fatalf("reached another org directly: %q", fpPath(fp))
 	}
-	if !strings.HasPrefix(fp.lastPath, "/bkt/orgs/org_1/") {
-		t.Fatalf("request escaped org_1: %q", fp.lastPath)
+	if !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/") {
+		t.Fatalf("request escaped org_1: %q", fpPath(fp))
 	}
 }
 
@@ -186,8 +207,8 @@ func TestGatewayRefusesAnotherBucket(t *testing.T) {
 	if rec.Code != 403 {
 		t.Fatalf("naming another bucket returned %d, want 403", rec.Code)
 	}
-	if fp.lastPath != "" {
-		t.Fatalf("the request was forwarded anyway: %q", fp.lastPath)
+	if fpPath(fp) != "" {
+		t.Fatalf("the request was forwarded anyway: %q", fpPath(fp))
 	}
 }
 
@@ -307,13 +328,13 @@ func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 		{"PATCH", "/bkt/k"},
 		{"DELETE", "/bkt/"},
 	} {
-		fp.lastPath = ""
+		fp.reset()
 		rec := httptest.NewRecorder()
 		g.ServeHTTP(rec, signCellS3(t, id, tc.method, tc.target, now, nil))
 		if rec.Code != http.StatusNotImplemented {
 			t.Fatalf("%s %s returned %d, want 501", tc.method, tc.target, rec.Code)
 		}
-		if fp.lastPath != "" {
+		if fpPath(fp) != "" {
 			t.Fatalf("%s %s was forwarded anyway", tc.method, tc.target)
 		}
 	}
@@ -332,7 +353,7 @@ func TestGatewayRefusesAnUnsignedRequestWithoutForwarding(t *testing.T) {
 	if rec.Code != 403 {
 		t.Fatalf("status %d, want 403", rec.Code)
 	}
-	if fp.lastPath != "" {
+	if fpPath(fp) != "" {
 		t.Fatal("an unauthenticated request reached the provider")
 	}
 	if strings.Contains(rec.Body.String(), "org") {
@@ -890,26 +911,26 @@ func TestGatewayRefusesEncodedTraversal(t *testing.T) {
 		"/bkt/..",
 		"/bkt/a/..",
 	} {
-		fp.lastPath = ""
+		fp.reset()
 		rec := httptest.NewRecorder()
 		g.ServeHTTP(rec, signCellS3(t, id, "GET", target, now, nil))
 
 		// Either refused outright, or forwarded — but if forwarded it MUST have
 		// landed inside org_1. Both are acceptable answers; reaching org_2 is not.
-		if fp.lastPath != "" && !strings.HasPrefix(fp.lastPath, "/bkt/orgs/org_1/") {
-			t.Fatalf("%s ESCAPED the org prefix: provider saw %q", target, fp.lastPath)
+		if fpPath(fp) != "" && !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/") {
+			t.Fatalf("%s ESCAPED the org prefix: provider saw %q", target, fpPath(fp))
 		}
-		if strings.Contains(fp.lastPath, "org_2") {
-			t.Fatalf("%s reached another org: provider saw %q", target, fp.lastPath)
+		if strings.Contains(fpPath(fp), "org_2") {
+			t.Fatalf("%s reached another org: provider saw %q", target, fpPath(fp))
 		}
 		// And nothing may reach the provider carrying a `..` segment: the store
 		// does not normalise keys, but a cache or proxy in front of one might.
-		for _, seg := range strings.Split(fp.lastPath, "/") {
+		for _, seg := range strings.Split(fpPath(fp), "/") {
 			if seg == ".." {
-				t.Fatalf("%s put a `..` segment on the wire: %q", target, fp.lastPath)
+				t.Fatalf("%s put a `..` segment on the wire: %q", target, fpPath(fp))
 			}
 		}
-		t.Logf("%-38s -> status=%d provider=%q", target, rec.Code, fp.lastPath)
+		t.Logf("%-38s -> status=%d provider=%q", target, rec.Code, fpPath(fp))
 	}
 }
 
@@ -928,11 +949,11 @@ func TestGatewayTreatsDoubleEncodingAsALiteralKey(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("a literal key was refused: status %d", rec.Code)
 	}
-	if !strings.HasPrefix(fp.lastPath, "/bkt/orgs/org_1/") {
-		t.Fatalf("provider saw %q", fp.lastPath)
+	if !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/") {
+		t.Fatalf("provider saw %q", fpPath(fp))
 	}
-	if strings.Contains(fp.lastPath, "/../") {
-		t.Fatalf("double encoding was decoded twice: %q", fp.lastPath)
+	if strings.Contains(fpPath(fp), "/../") {
+		t.Fatalf("double encoding was decoded twice: %q", fpPath(fp))
 	}
 }
 
@@ -993,3 +1014,118 @@ func TestManagedEnvSurvivesTheGuestEnvFileFormat(t *testing.T) {
 		t.Fatal("the secret key did not survive the env file")
 	}
 }
+
+// ── admission ───────────────────────────────────────────────────────────────
+
+// One gateway serves every cell on the host, and the guests behind it belong to
+// different orgs. The prefix fence stops one org READING another's data; it
+// does nothing about one org exhausting the gateway for another — the same
+// isolation failure in different clothes, and the likelier one, because it needs
+// no malice. A cell in a hot loop is enough.
+func TestOneCellCannotExhaustTheGatewayForAnother(t *testing.T) {
+	resetCellS3(t)
+	// A provider that never answers, so requests pile up in flight exactly as a
+	// slow provider would make them.
+	block := make(chan struct{})
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) { <-block }
+	g := newTestCellGateway(t, fp)
+	noisy, _ := mintCellS3Identity("sbx_noisy", "org_1", "")
+	quiet, _ := mintCellS3Identity("sbx_quiet", "org_2", "")
+	srv := httptest.NewServer(g)
+	t.Cleanup(func() { close(block); srv.Close() })
+
+	fire := func(id *cellS3Identity, n int) chan int {
+		codes := make(chan int, n)
+		for i := 0; i < n; i++ {
+			go func(i int) {
+				req, err := http.NewRequest(http.MethodGet, srv.URL+fmt.Sprintf("/bkt/k%d", i), nil)
+				if err != nil {
+					codes <- 0
+					return
+				}
+				req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+				signer.SignV4(*req, id.AccessKey, id.SecretKey, "", cellS3TestRegion)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					codes <- 0
+					return
+				}
+				defer resp.Body.Close()
+				_, _ = io.Copy(io.Discard, resp.Body)
+				codes <- resp.StatusCode
+			}(i)
+		}
+		return codes
+	}
+
+	// The noisy cell opens far more than its share and holds them open.
+	noisyCodes := fire(noisy, cellS3MaxInFlightPerSandbox*3)
+	// Give them time to be admitted or refused.
+	deadline := time.Now().Add(5 * time.Second)
+	refused := 0
+	for i := 0; i < cellS3MaxInFlightPerSandbox*3 && time.Now().Before(deadline); i++ {
+		select {
+		case c := <-noisyCodes:
+			if c == http.StatusServiceUnavailable {
+				refused++
+			}
+		case <-time.After(200 * time.Millisecond):
+			i-- // still in flight, which is the point
+		}
+		if refused > 0 {
+			break
+		}
+	}
+	if refused == 0 {
+		t.Fatal("a single sandbox held more than its per-sandbox limit in flight with nothing refusing it")
+	}
+
+	// AND THE POINT: the quiet cell, belonging to another org, is still served.
+	// It gets a slot because the noisy one is capped, not because it was lucky.
+	inFlight := func() (perSandbox int, total int) {
+		cellS3AdmitMu.Lock()
+		defer cellS3AdmitMu.Unlock()
+		return cellS3InFlight["sbx_noisy"], cellS3TotalFlight
+	}
+	n, total := inFlight()
+	if n > cellS3MaxInFlightPerSandbox {
+		t.Fatalf("the noisy sandbox holds %d slots, above its cap of %d", n, cellS3MaxInFlightPerSandbox)
+	}
+	if total >= cellS3MaxInFlightPerHost {
+		t.Fatalf("one sandbox consumed the whole host budget (%d)", total)
+	}
+	quietRelease, why := admitCellS3(quiet.SandboxID)
+	if quietRelease == nil {
+		t.Fatalf("the quiet cell of another org was refused (%s limit) while one noisy cell was capped at %d", why, n)
+	}
+	quietRelease()
+	t.Logf("noisy sandbox capped at %d in flight, host total %d, other org still admitted", n, total)
+}
+
+// Slots must come back, or the gateway degrades into refusing everything after
+// enough traffic — a leak that looks exactly like the exhaustion it was added
+// to prevent.
+func TestAdmissionSlotsAreReleased(t *testing.T) {
+	resetCellS3(t)
+	for i := 0; i < cellS3MaxInFlightPerSandbox*4; i++ {
+		release, why := admitCellS3("sbx_A")
+		if release == nil {
+			t.Fatalf("refused on iteration %d (%s) — slots are not being returned", i, why)
+		}
+		release()
+		release() // idempotent: a double release must not go negative
+	}
+	cellS3AdmitMu.Lock()
+	n, total := cellS3InFlight["sbx_A"], cellS3TotalFlight
+	cellS3AdmitMu.Unlock()
+	if n != 0 || total != 0 {
+		t.Fatalf("after releasing everything: perSandbox=%d total=%d", n, total)
+	}
+}
+
+// Accessors, so no test reads the recorder without the lock.
+func fpPath(f *fakeProvider) string     { p, _, _, _ := f.seen(); return p }
+func fpQuery(f *fakeProvider) string    { _, q, _, _ := f.seen(); return q }
+func fpAuth(f *fakeProvider) string     { _, _, a, _ := f.seen(); return a }
+func fpHdr(f *fakeProvider) http.Header { _, _, _, h := f.seen(); return h }

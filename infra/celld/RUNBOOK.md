@@ -141,6 +141,28 @@ A support question that starts "writes are slow" or "we lost writes" should chec
 these before anything else: the platform's measured numbers assume none of them
 are set.
 
+## `SlowDown` / 503 from the gateway
+
+```
+[cell-s3] admission refused for sandbox <id> (sandbox limit reached)
+[cell-s3] admission refused for sandbox <id> (host limit reached)
+```
+
+One gateway serves every cell on the host, and the guests behind it belong to
+different orgs. Two ceilings bound that: **16 concurrent requests per sandbox**
+and **256 per host**. Over either, the gateway answers `503 SlowDown` with
+`Retry-After: 1`, which celld's S3 client already retries with backoff.
+
+`sandbox limit reached` is one cell misbehaving — a hot loop, or an application
+issuing storage calls per request. It affects only that cell.
+
+`host limit reached` is the one to act on: the host is saturated and OTHER orgs'
+cells are being refused too. Check whether one sandbox is close to its own cap
+while the rest are idle, which points at a single cause.
+
+503 is deliberate rather than 429: the HOST is full, possibly because of someone
+else, and that is not a statement about the caller's rate.
+
 ## What to watch
 
 There are no dashboards for this yet. The signals that exist:
