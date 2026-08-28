@@ -49,9 +49,32 @@ export const CELL_REDIRECT_ENV_KEYS = [
   'CELLD_REGION',
 ] as const;
 
+// A third group, and a different kind of harm again. These do not touch
+// credentials or endpoints — they switch off the mechanisms that make a cell
+// CORRECT, and celld's own help documents exactly what each one removes:
+//
+//   CELLD_STORAGE_PROBE  "`0` skips the startup conditional-write test"
+//
+// That probe is why a bucket that does not enforce If-Match / If-None-Match is
+// refused at startup, and celld states the stake in its own refusal: "the store
+// accepts If-Match / If-None-Match and does not enforce it, SO TWO NODES CAN OWN
+// ONE CELL." Disabling it is not a durability trade a tenant is entitled to make
+// on the platform's behalf — it is a route to two writers on one SQLite
+// database, which is corruption rather than data loss.
+//
+// Deliberately NARROW. CELLD_OUTPUT_GATE and CELLD_DURABILITY also weaken
+// durability, and they are NOT refused: they trade the tenant's own latency
+// against the tenant's own data, and the platform documents the trade rather
+// than forbidding it (see infra/celld/RUNBOOK.md). The line is whether the
+// setting can corrupt state, not whether it can lose it.
+export const CELL_CORRECTNESS_ENV_KEYS = [
+  'CELLD_STORAGE_PROBE',
+] as const;
+
 export const CELL_MANAGED_ENV_KEYS: ReadonlyArray<string> = [
   ...CELL_CREDENTIAL_ENV_KEYS,
   ...CELL_REDIRECT_ENV_KEYS,
+  ...CELL_CORRECTNESS_ENV_KEYS,
 ];
 
 // Which runtimes have their storage managed this way. Keyed off the runner

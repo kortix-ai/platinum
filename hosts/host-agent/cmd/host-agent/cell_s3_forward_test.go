@@ -935,3 +935,61 @@ func TestGatewayTreatsDoubleEncodingAsALiteralKey(t *testing.T) {
 		t.Fatalf("double encoding was decoded twice: %q", fp.lastPath)
 	}
 }
+
+// Every managed variable must actually REACH the guest.
+//
+// buildPtEnvFile drops any key that fails envKeyRE with a bare `continue` — no
+// error, no log. A managed key that failed that check would be silently absent
+// from /etc/pt-env, the cell would boot without its credential, and the symptom
+// would be AccessDenied from the gateway: a storage-permissions story for what
+// is actually an env-formatting bug.
+//
+// The same for values: encodeEnvValue base64s anything containing a newline or
+// NUL, and a base64'd endpoint is not an endpoint.
+func TestManagedEnvSurvivesTheGuestEnvFileFormat(t *testing.T) {
+	resetCellS3(t)
+	cfg := cellS3Config{
+		Endpoint: "https://s3.fr-par.scw.cloud", Region: "fr-par", Bucket: "bkt",
+		AccessKey: "PROVIDERAK", SecretKey: "PROVIDERSK",
+	}
+	id, err := mintCellS3Identity("sbx_env", "org_1", "10.42.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := cellS3GuestEnv(id, cfg)
+
+	for k, v := range env {
+		if !envKeyRE.MatchString(k) {
+			t.Fatalf("managed key %q fails envKeyRE and would be SILENTLY DROPPED from /etc/pt-env", k)
+		}
+		if got := encodeEnvValue(v); got != v {
+			t.Fatalf("managed value for %q does not survive the env encoder: %q -> %q", k, v, got)
+		}
+	}
+
+	// And through the real writer, parsed back the way pt-init would.
+	body := buildPtEnvFile(env)
+	seen := map[string]string{}
+	for _, line := range strings.Split(strings.TrimRight(body, "\n"), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("unparseable line in the env file: %q", line)
+		}
+		seen[k] = v
+	}
+	if len(seen) != len(env) {
+		t.Fatalf("the env file carries %d of %d managed variables: %v", len(seen), len(env), seen)
+	}
+	for k, want := range env {
+		if seen[k] != want {
+			t.Fatalf("%s round-tripped as %q, want %q", k, seen[k], want)
+		}
+	}
+	// The two that would fail most quietly if mangled.
+	if !strings.HasPrefix(seen["CELLD_ENDPOINT"], "http://") {
+		t.Fatalf("CELLD_ENDPOINT mangled: %q", seen["CELLD_ENDPOINT"])
+	}
+	if seen["AWS_SECRET_ACCESS_KEY"] != id.SecretKey {
+		t.Fatal("the secret key did not survive the env file")
+	}
+}

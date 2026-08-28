@@ -4,7 +4,7 @@
 import { test, expect } from 'bun:test';
 import {
   rejectedCellEnvKeys, storageIsHostManaged,
-  CELL_MANAGED_ENV_KEYS, CELL_CREDENTIAL_ENV_KEYS, CELL_REDIRECT_ENV_KEYS,
+  CELL_MANAGED_ENV_KEYS, CELL_CREDENTIAL_ENV_KEYS, CELL_REDIRECT_ENV_KEYS, CELL_CORRECTNESS_ENV_KEYS,
 } from './cellStorage';
 import { RUNTIMES } from './runtimes';
 
@@ -53,10 +53,29 @@ test('the rule keys off the RUNNER KIND, so a second isolate runtime inherits it
   expect(storageIsHostManaged('nonsense')).toBe(false);
 });
 
-test('every managed key is one of the two named groups, and none is duplicated', () => {
-  expect(CELL_MANAGED_ENV_KEYS.length)
-    .toBe(CELL_CREDENTIAL_ENV_KEYS.length + CELL_REDIRECT_ENV_KEYS.length);
+test('every managed key is one of the three named groups, and none is duplicated', () => {
+  expect(CELL_MANAGED_ENV_KEYS.length).toBe(
+    CELL_CREDENTIAL_ENV_KEYS.length + CELL_REDIRECT_ENV_KEYS.length + CELL_CORRECTNESS_ENV_KEYS.length);
   expect(new Set(CELL_MANAGED_ENV_KEYS).size).toBe(CELL_MANAGED_ENV_KEYS.length);
+});
+
+test('a cell may not switch off the check that stops two nodes owning it', () => {
+  // celld refuses to start against a bucket that does not enforce conditional
+  // writes, and names the stake itself: "two nodes can own one cell". Skipping
+  // that probe is a route to two writers on one SQLite database — corruption,
+  // not merely loss — so it is not a trade a tenant makes on the platform's
+  // behalf.
+  expect(rejectedCellEnvKeys('cell', { CELLD_STORAGE_PROBE: '0' })).toEqual(['CELLD_STORAGE_PROBE']);
+});
+
+test('durability knobs that only lose the TENANT\'S OWN data are NOT refused', () => {
+  // The line is whether a setting can corrupt state, not whether it can lose it.
+  // CELLD_OUTPUT_GATE removes the durability wait; CELLD_DURABILITY picks the
+  // ack tier. Both trade the tenant's latency against the tenant's data, which
+  // is theirs to trade — documented in the runbook rather than forbidden.
+  expect(rejectedCellEnvKeys('cell', { CELLD_OUTPUT_GATE: '0' })).toEqual([]);
+  expect(rejectedCellEnvKeys('cell', { CELLD_DURABILITY: 'bucket' })).toEqual([]);
+  expect(rejectedCellEnvKeys('cell', { CELLD_NODES: '2' })).toEqual([]);
 });
 
 test('the list covers what the host-agent actually injects', () => {

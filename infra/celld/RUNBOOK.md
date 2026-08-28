@@ -114,6 +114,33 @@ this only arises within one org. After a failed formation, clear that prefix's
 
 ---
 
+## Knobs a tenant can set, and what each one costs
+
+`envVars` on a cell is filtered (`src/cellStorage.ts`). Three groups are
+REFUSED with `400 runtime_manages_storage`:
+
+| group | why |
+|---|---|
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | a credential that is not the minted one |
+| `S3_ENDPOINT`, `AWS_ENDPOINT_URL*`, `AWS_PROFILE`, `AWS_*_FILE`, `AWS_REGION`, `CELLD_BUCKET`, `CELLD_ENDPOINT`, `CELLD_REGION` | moves the endpoint, so the request never reaches the gateway that scopes it |
+| `CELLD_STORAGE_PROBE` | switches off the conditional-write check; celld's own refusal says the stake is "two nodes can own one cell" |
+
+The third is the one to understand. It is not there because it weakens
+durability — it is there because it can produce **two writers on one SQLite
+database**, which is corruption rather than loss.
+
+These are NOT refused, and each is a real trade a tenant may want:
+
+| knob | effect |
+|---|---|
+| `CELLD_OUTPUT_GATE=0` | removes the durability wait from writes. Faster; an acknowledged write may not be anywhere yet |
+| `CELLD_DURABILITY=bucket` | acks wait for the bucket instead of a peer. ~90 ms per write instead of ~4 ms, and no dependence on peering |
+| `CELLD_NODES=2` | a second node in the SAME guest. Faster than one node, and **37.2% of acknowledged writes were lost** when both died together — see PEERING.md |
+
+A support question that starts "writes are slow" or "we lost writes" should check
+these before anything else: the platform's measured numbers assume none of them
+are set.
+
 ## What to watch
 
 There are no dashboards for this yet. The signals that exist:
