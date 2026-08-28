@@ -13,17 +13,14 @@ Verified end-to-end on dev, 2026-08-27, against celld v0.3.0.
 ```bash
 curl -X POST "$PT_API_URL/v1/sandboxes" \
   -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' \
-  -d "{\"image\": $(cat pt-celld.spec.json),
-       \"exposed_ports\": [8080],
-       \"envVars\": {
-         \"CELLD_BUCKET\":   \"s3://YOUR-BUCKET/orgs/<org_id>\",
-         \"CELLD_ENDPOINT\": \"https://s3.fr-par.scw.cloud\",
-         \"CELLD_REGION\":   \"fr-par\",
-         \"AWS_ACCESS_KEY_ID\": \"...\",
-         \"AWS_SECRET_ACCESS_KEY\": \"...\",
-         \"AWS_REGION\":     \"fr-par\"
-       }}"
+  -d "{\"image\": $(cat pt-celld.spec.json), \"exposed_ports\": [8080]}"
 ```
+
+**No credentials in the request.** The host mints this sandbox its own S3
+identity at spawn and points `CELLD_ENDPOINT` at the on-host gateway, which
+holds the provider key and applies the org's prefix to every request. See
+[CREDENTIALS.md](CREDENTIALS.md) — passing raw `AWS_*` in `envVars` hands the
+sandbox the whole bucket, which is what that gateway exists to stop.
 
 Then deploy an application to the same bucket prefix — a node with no deployment exits
 with `read s3://.../deploy/current.json: no such key`, which is correct, not a fault:
@@ -33,8 +30,8 @@ celld deploy . --bucket s3://YOUR-BUCKET/orgs/<org_id> \
   --endpoint https://s3.fr-par.scw.cloud --region fr-par
 ```
 
-Scope the bucket prefix **per org**, and scope the credentials to that prefix. The
-credentials in `envVars` give the sandbox full access to whatever they can reach.
+The gateway scopes the prefix per org; the guest addresses its namespace from
+the root and never learns that a prefix exists.
 
 ## Measured behaviour
 
@@ -47,11 +44,12 @@ credentials in `envVars` give the sandbox full access to whatever they can reach
 | failover after killing the owner | 11.8 s |
 | resident cell cost | ~1.25 MiB RAM, **0 KiB host disk** |
 
-> **Durability warning.** `CELLD_NODES=2` peers both nodes on *guest loopback*, so they
-> share one failure domain. Measured: `SIGKILL` to both lost **37.2% of acknowledged
-> writes** (1,070 of 2,874). A single node with bucket acks lost **0 of 34** — but writes
-> at 6/s instead of 479/s. Use `CELLD_NODES=1` where losing an acked write is
-> unacceptable. See [PEERING.md](PEERING.md) for the fix.
+> **Durability.** `CELLD_NODES=2` on *guest loopback* shares one failure domain:
+> `SIGKILL` to both lost **37.2% of acknowledged writes** (1,070 of 2,874). Peering
+> **across microVMs** is the fix and it is proven — **2,283 of 2,283 acked writes
+> survived** an owner kill, served by the peer 13 s later. See
+> [PEERING.md](PEERING.md). Until the CP seeds peer groups for a running pair, a
+> single-VM `CELLD_NODES=2` is still a trade of durability for latency.
 
 Cell state lives in the node's tmpfs plus the bucket, so cells cost RAM while resident
 and nothing durable on host NVMe. That is the opposite of a stopped microVM, which holds
@@ -79,10 +77,10 @@ Every one of these was a real failure during the spike.
 
 ## Known ceilings
 
-- **No cross-VM fleets.** `internal/l2iso` drops `pt-*` → `pt-*` unconditionally, so
-  celld nodes cannot peer across microVMs. This template peers on *guest loopback*
-  instead, which is why `CELLD_NODES=2` matters — a single node has no peer and falls
-  back to bucket acks.
+- ~~**No cross-VM fleets.**~~ **Solved.** `internal/l2iso` now carries a peer
+  allowlist the control plane fills from `src/peerGroups.ts` (same org, both
+  `runtime='cell'`, both running, same host). Proven at 1,051 writes/s with zero
+  ack-tier degradation and zero loss across an owner kill.
 - **Guest egress concurrency.** ~300 cells uploading LTX segments at once exhausted the
   guest's egress path (`Generic S3 error … retry_timeout:30s`). One connection is fast
   (0.57 ms TCP); concurrency is the limit.

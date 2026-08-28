@@ -70,6 +70,12 @@ That is the credential model a cell needs, described in the present tense, about
 code that runs in production. The client holds a locally-minted identity; the
 host holds the real key; the gateway re-signs and forwards.
 
+## The decision — BUILT
+
+Shipped 2026-08-28 as `hosts/host-agent/cmd/host-agent/cell_s3_gateway.go`
+(identity + prefix fence) and `cell_s3_forward.go` (forwarding, listener),
+with 30 tests. What follows is why this shape was chosen.
+
 ## The recommendation
 
 **Point `CELLD_ENDPOINT` at a host-side gateway and give the guest a
@@ -131,3 +137,36 @@ and once a formation fails there, later nodes evict each other on it. Per-org
 prefixes are therefore not only an isolation boundary — they are also what keeps
 one org's failed formation from poisoning another's. A gateway that mints the
 prefix from the sandbox row gets both properties from one mechanism.
+
+
+## What was built
+
+```
+guest                     host gateway                     provider
+  |  minted identity        |  verifies the guest's SigV4     |
+  |  GET /bkt/log/1.ltx --> |  scopes -> orgs/<org>/log/1.ltx |
+  |                         |  re-signs as the host        -->|
+  |  <-- keys unscoped      |  <-- translates the response    |
+```
+
+- **Identity is per sandbox**, minted at spawn, revoked at teardown — guest
+  addresses are recycled, so anything keyed to one has to die with it. Bound to
+  the address the CP assigned, which anti-spoof already guarantees a guest cannot
+  forge, so a leaked key only works from the guest it leaked from.
+- **Every rejection is byte-identical** — no-such-key, bad-signature and
+  wrong-source all answer the same, or the gateway becomes an oracle for which
+  sandboxes exist.
+- **The fence refuses rather than resolves.** `a/../../b` is refused, not
+  normalised: an S3 key may legally contain `..`, celld never emits one, and
+  "resolve then check" is where every traversal bug lives.
+- **Both directions are translated.** A key the provider returns that is not
+  under the prefix aborts the response rather than reaching the guest.
+- **A LIST with no `prefix` gets one filled in.** The absent parameter is the
+  dangerous case — it means "the whole bucket".
+- **`If-Match` / `If-None-Match` survive**, because that is how celld's
+  bucket-as-coordinator elects a leader. `x-amz-request-id` does not; it
+  identifies our account's request, not the guest's.
+- **Bodies stream.** Only XML is buffered, because only XML carries keys.
+
+Still to wire: minting on the spawn path and releasing on teardown, and bringing
+the listener up from the agent's boot sequence.
