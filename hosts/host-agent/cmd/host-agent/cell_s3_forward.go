@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -521,6 +520,11 @@ var (
 	cellS3StartMu    sync.Mutex
 	cellS3Server     *http.Server
 	cellS3InputAdded bool
+	// The address the gateway binds. A variable, not a constant, for the same
+	// reason brifDir is one in l2iso.go: the recovery path cannot be exercised
+	// at all without it, and a path that cannot be tested is a path that was
+	// not tested — this one had never run outside production.
+	cellS3ListenAddr = net.JoinHostPort(hostGwIP, strconv.Itoa(cellS3Port))
 )
 
 // startCellS3Gateway binds the gateway to the BRIDGE address, not loopback and
@@ -545,7 +549,7 @@ func startCellS3Gateway(cfg cellS3Config) error {
 	if cfg.Bucket == "" || cfg.Endpoint == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
 		return fmt.Errorf("cell s3 gateway: provider credentials are not configured")
 	}
-	addr := net.JoinHostPort(hostGwIP, strconv.Itoa(cellS3Port))
+	addr := cellS3ListenAddr
 	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
 		return fmt.Errorf("cell s3 gateway listen %s: %w", addr, err)
@@ -606,7 +610,11 @@ func cellS3Transport() *http.Transport {
 // Not a sync.Once, for the reason stated there: a Once consumed by a failure
 // would leave the port shut for the life of the process.
 func ensureCellS3Input() error {
-	if out, err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", "input").Output(); err == nil {
+	// runNft, not exec.Command: l2iso.go already routes every nft call through
+	// that hook so it can be swapped in tests, and this file bypassing it is why
+	// ensureCellS3Input — and therefore the whole recovery path — could not be
+	// exercised.
+	if out, err := runNft("list", "chain", "inet", "platinum_filter", "input"); err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			if strings.Contains(line, "dport "+strconv.Itoa(cellS3Port)) && strings.Contains(line, "accept") {
 				return nil
@@ -615,13 +623,14 @@ func ensureCellS3Input() error {
 	}
 	// insert, not add: it has to precede the chain's terminal `ct state new drop`.
 	args := []string{
+		"nft",
 		"insert", "rule", "inet", "platinum_filter", "input",
 		"iifname", bridgeName,
 		"ip", "saddr", bridgeSubnet,
 		"tcp", "dport", strconv.Itoa(cellS3Port),
 		"ct", "state", "new", "accept",
 	}
-	if o, e := exec.Command("nft", args...).CombinedOutput(); e != nil {
+	if o, e := runNft(args[1:]...); e != nil {
 		return fmt.Errorf("cell s3 input rule: %w: %s", e, bytes.TrimSpace(o))
 	}
 	if !cellS3InputAdded {
@@ -763,7 +772,12 @@ func recoverCellS3Identities() {
 			// Only now, and only if this host actually runs a cell.
 			cfg := cellS3ConfigFromEnv()
 			if err := startCellS3Gateway(cfg); err != nil {
-				log.Printf("[cell-s3] ERROR cannot restore the gateway for %d recovered cell(s): %v", len(found), err)
+				// Correct to give up: without a gateway there is nothing for a
+				// restored credential to authenticate against. The count is of
+				// VMs INSPECTED, not cells — the earlier wording said "cell(s)"
+				// over len(found) and would have told an operator this host runs
+				// more cells than it does.
+				log.Printf("[cell-s3] ERROR cannot restore cell storage (inspected %d VM(s)): %v", len(found), err)
 				return
 			}
 			if err := ensureCellS3Input(); err != nil {

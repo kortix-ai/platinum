@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -1201,5 +1202,192 @@ func TestGatewayReusesProviderConnections(t *testing.T) {
 	if distinct > conc*3 {
 		t.Fatalf("%d requests opened %d connections at concurrency %d — the provider pool is not being reused",
 			total, distinct, conc)
+	}
+}
+
+// ── recovery after a restart, executed ──────────────────────────────────────
+//
+// The credential derivation is tested next door, but derivation alone does not
+// restore anything: recoverCellS3Identities is what walks the recovered VMs,
+// finds the cells among them, and puts their credentials back in the registry.
+// It is the function that makes the difference between a deploy being
+// transparent and a deploy silently killing every cell's storage on the host —
+// and it had never been run.
+func TestRecoverCellS3IdentitiesRestoresRunningCells(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	oldRoot, oldSecret := dataRoot, cellS3HostSecretPath
+	dataRoot = dir
+	cellS3HostSecretPath = filepath.Join(dir, "host-secret")
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	t.Cleanup(func() {
+		dataRoot, cellS3HostSecretPath = oldRoot, oldSecret
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
+	// A provider credential, so the gateway can come up during recovery.
+	for k, v := range map[string]string{
+		"PT_S3_ENDPOINT": "https://s3.example.invalid", "PT_S3_REGION": "fr-par",
+		"PT_S3_BUCKET": "bkt", "PT_S3_ACCESS_KEY": "ak", "PT_S3_SECRET_KEY": "sk",
+	} {
+		t.Setenv(k, v)
+	}
+	// Bind loopback rather than the bridge, and stub nft. Recovery correctly
+	// gives up when the gateway cannot come up — without one there is nothing
+	// for a restored credential to authenticate against — which is exactly why
+	// this path had never been exercised.
+	oldAddr := cellS3ListenAddr
+	cellS3ListenAddr = "127.0.0.1:0"
+	r := newRecorder()
+	r.install(t)
+	t.Cleanup(func() {
+		cellS3ListenAddr = oldAddr
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	// Two cells and one plain microVM, as a host would actually be running.
+	cellA, cellB, plain := "sbx_cellA", "sbx_cellB", "sbx_plain"
+	setVMsByID(t, map[string]*vmEntry{
+		cellA: {tapName: "pt-tap-1", ip: "10.42.0.11"},
+		cellB: {tapName: "pt-tap-2", ip: "10.42.0.12"},
+		plain: {tapName: "pt-tap-3", ip: "10.42.0.13"},
+	})
+	// The markers the spawn path writes. Only cells have one.
+	for id, org := range map[string]string{cellA: "org_1", cellB: "org_2"} {
+		if err := writeCellOrgMarker(id, org); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// What each guest is holding, from before the restart.
+	wantA, _, err := deriveCellS3Credential(cellA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantB, _, _ := deriveCellS3Credential(cellB)
+
+	// THE RESTART: the registry is empty and the guests are still alive.
+	cellS3Mu.Lock()
+	cellS3ByAccessKey = map[string]*cellS3Identity{}
+	cellS3BySandbox = map[string]*cellS3Identity{}
+	cellS3Mu.Unlock()
+
+	recoverCellS3Identities()
+
+	// Both cells are back, with the credentials their guests already hold.
+	for id, want := range map[string]string{cellA: wantA, cellB: wantB} {
+		got := lookupCellS3Identity(want)
+		if got == nil {
+			t.Fatalf("%s was not restored — its guest would 403 on every storage request", id)
+		}
+		if got.SandboxID != id {
+			t.Fatalf("%s restored under the wrong sandbox: %s", id, got.SandboxID)
+		}
+	}
+	// The ORG comes back too, or the prefix fence would scope the cell to the
+	// wrong namespace — worse than not restoring it at all.
+	if a := lookupCellS3Identity(wantA); a.OrgID != "org_1" {
+		t.Fatalf("cellA recovered with org %q, want org_1", a.OrgID)
+	}
+	if b := lookupCellS3Identity(wantB); b.OrgID != "org_2" {
+		t.Fatalf("cellB recovered with org %q, want org_2", b.OrgID)
+	}
+	// The guest address is restored, so the source binding is armed again.
+	if a := lookupCellS3Identity(wantA); a.GuestIP != "10.42.0.11" {
+		t.Fatalf("cellA recovered unbound (GuestIP=%q) — a leaked key would work from anywhere", a.GuestIP)
+	}
+	// And the plain microVM is NOT given a storage credential.
+	cellS3Mu.RLock()
+	_, plainHas := cellS3BySandbox[plain]
+	n := len(cellS3BySandbox)
+	cellS3Mu.RUnlock()
+	if plainHas {
+		t.Fatal("a microVM with no marker was given a cell credential")
+	}
+	if n != 2 {
+		t.Fatalf("restored %d identities, want exactly 2", n)
+	}
+}
+
+// A marker that survived its sandbox must not resurrect a credential. It cannot
+// normally — the marker lives in the jaildir and dies with it — but recovery
+// keys off the RUNNING VMs, and that is the property worth pinning.
+func TestRecoveryIgnoresAMarkerWithNoRunningVM(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	oldRoot, oldSecret := dataRoot, cellS3HostSecretPath
+	dataRoot = dir
+	cellS3HostSecretPath = filepath.Join(dir, "host-secret")
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	t.Cleanup(func() {
+		dataRoot, cellS3HostSecretPath = oldRoot, oldSecret
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
+	if err := writeCellOrgMarker("sbx_ghost", "org_gone"); err != nil {
+		t.Fatal(err)
+	}
+	setVMsByID(t, map[string]*vmEntry{}) // nothing is running
+	recoverCellS3Identities()
+	cellS3Mu.RLock()
+	n := len(cellS3BySandbox)
+	cellS3Mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("recovery resurrected %d credential(s) for sandboxes that are not running", n)
+	}
+}
+
+// An empty or unreadable marker must leave that cell unregistered rather than
+// scoping it to "" — which cellS3ScopeKey refuses, but only after the identity
+// had already been handed out.
+func TestRecoverySkipsAnUnusableMarker(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	oldRoot, oldSecret := dataRoot, cellS3HostSecretPath
+	dataRoot = dir
+	cellS3HostSecretPath = filepath.Join(dir, "host-secret")
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	t.Cleanup(func() {
+		dataRoot, cellS3HostSecretPath = oldRoot, oldSecret
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
+	if err := writeCellOrgMarker("sbx_empty", "   "); err != nil {
+		t.Fatal(err)
+	}
+	setVMsByID(t, map[string]*vmEntry{"sbx_empty": {tapName: "pt-tap-9", ip: "10.42.0.9"}})
+	recoverCellS3Identities()
+	cellS3Mu.RLock()
+	n := len(cellS3BySandbox)
+	cellS3Mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("an empty org marker produced %d identity/identities", n)
+	}
+}
+
+// Recovery is only useful if it is CALLED, and after the VMs it reads.
+func TestRecoveryRunsAfterVMRecoveryOnBoot(t *testing.T) {
+	src := srcOf(t, "main.go")
+	rec := strings.Index(src, "\trecoverRunningVMs()")
+	cell := strings.Index(src, "\trecoverCellS3Identities()")
+	if rec < 0 || cell < 0 {
+		t.Fatalf("boot sequence changed (recoverRunningVMs=%d recoverCellS3Identities=%d)", rec, cell)
+	}
+	if cell < rec {
+		t.Fatal("cell credentials are restored from the recovered vms map — running before recoverRunningVMs restores nothing")
 	}
 }
