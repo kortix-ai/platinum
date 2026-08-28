@@ -20,6 +20,7 @@ import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
 import { rateAllow } from '../rateLimit';
+import { peerGroupsForHost } from '../peerGroups';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
@@ -2101,8 +2102,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
     }
 
+    // Peer groups: which sandboxes on THIS host the CP authorises to talk to
+    // each other on the guest bridge (infra/celld/PEERING.md). Fleet-wide read,
+    // cached 10s, and empty for every host that runs no cell sandboxes — which
+    // is every host today, so this adds nothing to the beat until it is used.
+    //
+    // Sent as a FIELD THAT IS ALWAYS PRESENT, unlike secretsEpochs next door.
+    // The asymmetry is deliberate: an absent epoch feed means "no opinion" and
+    // the host widens its reconcile, whereas an absent peer list must mean
+    // "authorise nothing". Always sending the array leaves the agent exactly one
+    // reading of the wire, and it is the fail-closed one.
+    const peerGroups = await peerGroupsForHost(id);
+
     return c.json({
-      ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests,
+      ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".

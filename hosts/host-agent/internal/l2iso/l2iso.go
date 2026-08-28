@@ -394,6 +394,21 @@ func (d *Doc) Elements(set string) []Elem {
 	return out
 }
 
+// PeerElements reads an ordered-pair set as PeerElems. Both peer sets are
+// two-field concatenations (ifname . ifname, ipv4_addr . ipv4_addr), so the
+// generic element parser already handles them; this only renames the halves,
+// because in a peer set neither side is a "value" belonging to the other —
+// they are two symmetric endpoints, and calling one of them Tap would invite
+// exactly the wrong reading at the call site.
+func (d *Doc) PeerElements(set string) []PeerElem {
+	raw := d.Elements(set)
+	out := make([]PeerElem, 0, len(raw))
+	for _, e := range raw {
+		out = append(out, PeerElem{A: e.Tap, B: e.Val})
+	}
+	return out
+}
+
 func parseElem(raw json.RawMessage) (Elem, bool) {
 	var concat struct {
 		Concat []string `json:"concat"`

@@ -889,6 +889,15 @@ func main() {
 		t := time.NewTicker(60 * time.Second)
 		for range t.C {
 			ensureAntispoof()
+			// Peer allowlist backstop (infra/celld/PEERING.md). Grants normally
+			// land within a beat, from the heartbeat below; revocations are
+			// immediate, in releaseTapBindings. This is what catches everything
+			// neither of those saw — a failed nft apply, an element written by a
+			// previous agent build, a group that changed while the CP was
+			// unreachable. Deliberately NOT inside ensureAntispoof: that
+			// function returns early whenever coverage is incomplete, and a
+			// disarmed anti-spoof chain must not also freeze the peer sets.
+			reconcilePeerSets()
 		}
 	}()
 	// 1.53. Org-secrets: prove the process is safe to hold plaintext in, publish
@@ -1799,6 +1808,14 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+				// Sandbox groups the CP authorises to talk to each other on the
+				// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
+				// unlike SecretsEpochs two fields up where absent means "no
+				// opinion": this drives an ALLOWLIST, so the only safe reading of
+				// silence is "authorise nothing", and an old CP that never sends
+				// the field therefore keeps guest-to-guest traffic dropped —
+				// which is exactly today's behaviour.
+				PeerGroups []peerGroupWire `json:"peerGroups"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
@@ -1813,6 +1830,13 @@ func heartbeatLoop(ctx context.Context) {
 				}
 			}
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
+			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
+			// to re-form is the expensive failure mode here (PEERING.md), so the
+			// steady state must be zero nft transactions, not "cheap" ones —
+			// this runs every 5 s forever, on every host.
+			if setPeerGroups(resp.PeerGroups) {
+				reconcilePeerSets()
+			}
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
 			// so a single fieldless response can't blank a good keep-set.
