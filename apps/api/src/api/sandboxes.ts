@@ -6577,7 +6577,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
+      // Same two fields as every other start: this resume may land on a host
+      // that has never held the sandbox, and a cell's credential is derived per
+      // host.
+      payload: { sandboxId: id, runtime: fresh!.runtime, orgId: fresh!.orgId,
+                 ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting');

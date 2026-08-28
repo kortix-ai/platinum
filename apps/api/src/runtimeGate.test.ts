@@ -172,3 +172,32 @@ test('restore-from-backup stays UNGATED, and that is a considered distinction', 
   expect(runtimeRefusal('/sbx_A/restore-from-backup', 'cell')).toBeNull();
   expect(requiredCapability('/sbx_A/restore-from-backup')).toBeNull();
 });
+
+test('FENCE: every sandbox.start enqueue carries runtime and orgId', async () => {
+  // A cell's credential is DERIVED PER HOST, so a start that omits these leaves
+  // the guest holding whichever host's credential was baked into its stop-snap.
+  // The new host's gateway then 403s every storage request, for the life of the
+  // sandbox, with a symptom that reads as permissions rather than placement.
+  //
+  // I fixed two of these and missed three — including migration.ts, which is THE
+  // cross-host path. Counting them is the only way not to miss the next one.
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const missing: string[] = [];
+  for (const rel of ['api/sandboxes.ts', 'migration.ts']) {
+    const src = readFileSync(join(import.meta.dir, rel), 'utf8');
+    let i = src.indexOf(`op: 'sandbox.start'`);
+    while (i >= 0) {
+      const line = src.slice(0, i).split('\n').length;
+      // The payload follows within a few lines of the op.
+      const window = src.slice(i, i + 500);
+      if (!/\bruntime:/.test(window) || !/\borgId:/.test(window)) {
+        missing.push(`${rel}:${line}`);
+      }
+      i = src.indexOf(`op: 'sandbox.start'`, i + 1);
+    }
+  }
+  expect(missing,
+    `these sandbox.start enqueues omit runtime/orgId, so a cell started there loses storage silently`)
+    .toEqual([]);
+});

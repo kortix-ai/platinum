@@ -19,6 +19,31 @@ import (
 
 func resetCellS3(t *testing.T) {
 	t.Helper()
+	// Point the host secret at a temp file. Credentials are DERIVED from it, so
+	// every mint now touches the filesystem — and the default path is
+	// /var/platinum, which a test process usually cannot create.
+	//
+	// CI found this, not me: as root in a container the directory is creatable
+	// and every test passed; as CI's user cellS3HostSecret() errored, mint
+	// returned a nil identity, and the tests that discard that error with `_`
+	// dereferenced it. The failure surfaced as a nil-pointer panic inside
+	// TestGatewayScopesTheKeyThatReachesTheProvider, which is nowhere near the
+	// cause.
+	//
+	// Isolating it here rather than in each test: this helper already owns
+	// per-test isolation of the registry, and a mint that silently depends on
+	// host state is exactly what it exists to prevent.
+	oldSecret := cellS3HostSecretPath
+	cellS3HostSecretPath = filepath.Join(t.TempDir(), "cell-s3-host-secret")
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	t.Cleanup(func() {
+		cellS3HostSecretPath = oldSecret
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
 	cellS3Mu.Lock()
 	cellS3ByAccessKey = map[string]*cellS3Identity{}
 	cellS3BySandbox = map[string]*cellS3Identity{}
