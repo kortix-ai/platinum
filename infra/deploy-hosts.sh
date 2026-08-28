@@ -183,6 +183,15 @@ for H in "${HOSTS[@]}"; do
       }
       echo \"    Shared Volume config gate: six keys installed; host.env mode 0600\"
     fi
+    # Repair and prove the host runtime before replacing either agent binary.
+    # A first-roll mirror/AppArmor/FUSE failure then leaves the currently
+    # running agent and its on-disk executable on the old known-good version.
+    shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+    shared_data_root=\${shared_data_root:-/var/platinum/data}
+    sudo env PT_REPO=/opt/platinum DATA_ROOT="\$shared_data_root" \
+      /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
+    echo "    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready"
+
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -251,17 +260,6 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
     sudo systemctl daemon-reload
-
-    # The source/binary roll is also the in-place Shared Volume runtime repair.
-    # Do this before the agent restart so a fresh capability beat can truthfully
-    # advertise v1 or retract to v0. The reconciler owns pinned rclone, FUSE,
-    # virtiofsd, slices, the narrow AppArmor include, and a bounded local mount
-    # smoke; it neither reads nor prints S3 coordinates or credentials.
-    shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
-    shared_data_root=\${shared_data_root:-/var/platinum/data}
-    sudo env PT_REPO=/opt/platinum DATA_ROOT="\$shared_data_root" \
-      /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
-    echo "    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready"
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned
     # dependencies in sync before restarting the service; otherwise a newly

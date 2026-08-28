@@ -282,9 +282,12 @@ for (let i = 0; i < envs.length; i++) {
     volumeNamespaces.push(`${envs[i].PT_VOLUME_S3_ENDPOINT}/${envs[i].PT_VOLUME_S3_BUCKET}/${volumePrefix}`);
   }
 }
-if (volumeNamespaces.length !== 0 && volumeNamespaces.length !== envs.length) {
-  errors.push('PT_VOLUME_S3_* must be configured in every release lane before enabling Shared Volumes');
-} else if (volumeNamespaces.length === envs.length && new Set(volumeNamespaces).size !== envs.length) {
+// Shared Volumes roll out one environment at a time. Requiring all three
+// profiles to gain credentials simultaneously defeats that isolation and
+// encourages copying a production storage boundary into lower lanes. Each
+// configured lane must be complete above, and configured namespaces must
+// remain distinct from one another.
+if (new Set(volumeNamespaces).size !== volumeNamespaces.length) {
   errors.push('PT_VOLUME_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
 }
 if (errors.length) {

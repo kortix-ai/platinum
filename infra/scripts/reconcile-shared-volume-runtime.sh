@@ -229,8 +229,22 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 command -v apt-get >/dev/null 2>&1 || reason apt-missing
-apt-get update -qq
-apt-get install -y -q --no-install-recommends fuse3 virtiofsd curl e2fsprogs util-linux >/dev/null || reason runtime-packages-failed
+# Package mirrors and dpkg locks are external, transient dependencies. Bound
+# both phases and let apt retry individual downloads so a brief mirror failure
+# cannot hang the serial fleet workflow or force an otherwise avoidable rerun.
+timeout 300s apt-get update -qq \
+  -o Acquire::Retries=3 \
+  -o Acquire::http::Timeout=20 \
+  -o Acquire::https::Timeout=20 \
+  -o DPkg::Lock::Timeout=60 \
+  || reason apt-update-failed
+timeout 600s apt-get install -y -q --no-install-recommends \
+  -o Acquire::Retries=3 \
+  -o Acquire::http::Timeout=20 \
+  -o Acquire::https::Timeout=20 \
+  -o DPkg::Lock::Timeout=60 \
+  fuse3 virtiofsd curl e2fsprogs util-linux >/dev/null \
+  || reason runtime-packages-failed
 vfsd="$(find_virtiofsd)"
 [ -n "$vfsd" ] && [ -x "$vfsd" ] || reason virtiofsd-package-missing
 ln -sfn "$vfsd" /usr/local/bin/virtiofsd

@@ -32,7 +32,6 @@ on:
     paths:
       - 'hosts/**'
       - 'apps/edge/**'
-      - 'apps/api/src/server.ts'
       - 'apps/api/src/sharedVolumeHostCapability.ts'
       - 'apps/api/src/sharedVolumeWriteGateway.ts'
       - 'apps/api/src/sharedVolumeAttachmentDispatch.ts'

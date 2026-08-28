@@ -2884,9 +2884,6 @@ if (healthPort > 0) {
       };
       try { await sql`select 1`; }
       catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
-      if (!INSTALL_BUNDLE_SNAPSHOT.path) {
-        return Response.json({ status: 'install_bundle_unavailable', ...version }, { status: 503 });
-      }
       return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
     },
   });

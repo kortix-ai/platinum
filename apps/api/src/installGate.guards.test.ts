@@ -104,14 +104,14 @@ test('/install.sh requires Shared Volume storage only when configured or globall
   expect(body).toContain('complete isolated Shared Volume storage configuration is required');
 });
 
-test('private health response exposes the exact sourceVersion and fails if the install bundle is unavailable', () => {
+test('private health exposes rollout metadata without coupling API health to the optional installer', () => {
   const start = SRC.indexOf('const healthPort =');
   const end = SRC.indexOf('// Graceful shutdown.', start);
   const body = SRC.slice(start, end);
   expect(body).toContain('sourceVersion: SOURCE_VERSION');
   expect(body).toContain('sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED)');
-  expect(body).toContain("status: 'install_bundle_unavailable'");
-  expect(body).toContain('{ status: 503 }');
+  expect(body).not.toContain('INSTALL_BUNDLE_SNAPSHOT');
+  expect(body).not.toContain("status: 'install_bundle_unavailable'");
 });
 
 test('generated installer binds both load-balanced downloads to one exact artifact', () => {

@@ -4,9 +4,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORKFLOW="$ROOT/.github/workflows/deploy-hosts.yml"
+DEPLOY="$ROOT/infra/deploy-hosts.sh"
 MANIFEST="$ROOT/infra/scripts/verify-control-plane-manifest.sh"
 READBACK="$ROOT/infra/scripts/verify-shared-volume-capability-readback.sh"
 RUNTIME="$ROOT/infra/scripts/reconcile-shared-volume-runtime.sh"
+ENV_SCRIPT="$ROOT/infra/env.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -74,7 +76,7 @@ done
 # during an existing-host roll. The bounded FUSE smoke path must likewise be
 # under the only AppArmor-allowed attachment hierarchy.
 active_line=$(grep -n 'if active_shared_runtime; then' "$RUNTIME" | head -1 | cut -d: -f1)
-apt_line=$(grep -n '^apt-get update -qq' "$RUNTIME" | head -1 | cut -d: -f1)
+apt_line=$(grep -n 'apt-get update -qq' "$RUNTIME" | head -1 | cut -d: -f1)
 [ "$active_line" -lt "$apt_line" ]
 noop_line=$(grep -n 'if "$0" --fuse-smoke' "$RUNTIME" | head -1 | cut -d: -f1)
 [ "$noop_line" -lt "$active_line" ]
@@ -91,6 +93,7 @@ grep -Fq 'PT_EXPECT_SHARED_VOLUME_V:' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-control-plane-manifest.sh' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-shared-volume-capability-readback.sh' "$WORKFLOW"
 grep -Fq 'for cp_entry in $CP_HOSTS; do' "$WORKFLOW"
+! grep -Fq "      - 'apps/api/src/server.ts'" "$WORKFLOW"
 ! grep -Fq 'verify-control-plane-manifest.sh "$cp_target" "git:${GITHUB_SHA:0:12}"' <(sed -n '/Verify exact control-plane candidate/,/Roll one host at a time/p' "$WORKFLOW" | sed '/for cp_entry in \$CP_HOSTS/,/done/d')
 grep -Fq 'verify_all_cp()' "$WORKFLOW"
 pre_host_fence=$(grep -nF 'verify_all_cp' "$WORKFLOW" | awk -F: '$1 > 300 { print $1; exit }')
@@ -98,5 +101,16 @@ deploy_line=$(grep -nF 'infra/deploy-hosts.sh "$host"' "$WORKFLOW" | cut -d: -f1
 post_host_fence=$(grep -nF 'verify_all_cp' "$WORKFLOW" | awk -F: -v deploy="$deploy_line" '$1 > deploy { print $1; exit }')
 [ -n "$pre_host_fence" ] && [ "$pre_host_fence" -lt "$deploy_line" ]
 [ -n "$post_host_fence" ] && [ "$post_host_fence" -gt "$deploy_line" ]
+
+# A prerequisite failure must happen before a new host-agent executable is
+# installed, leaving both the running process and on-disk binary known-good.
+runtime_line=$(grep -n 'reconcile-shared-volume-runtime.sh' "$DEPLOY" | head -1 | cut -d: -f1)
+binary_line=$(grep -n 'dist/host-agent /usr/local/bin/host-agent' "$DEPLOY" | head -1 | cut -d: -f1)
+[ "$runtime_line" -lt "$binary_line" ]
+grep -Fq 'timeout 300s apt-get update' "$RUNTIME"
+grep -Fq 'Acquire::Retries=3' "$RUNTIME"
+grep -Fq 'reason apt-update-failed' "$RUNTIME"
+! grep -Fq 'must be configured in every release lane' "$ENV_SCRIPT"
+grep -Fq 'new Set(volumeNamespaces).size !== volumeNamespaces.length' "$ENV_SCRIPT"
 
 printf 'verify-shared-volume-rollout-gates: pass\n'
