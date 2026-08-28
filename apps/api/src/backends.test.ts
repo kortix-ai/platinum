@@ -109,3 +109,18 @@ test('a backend refuses to act on a sandbox with no host', async () => {
     expect(String(thrown)).toContain('no host');
   }
 });
+
+test('ping is the ONE guest question a cell answers, and only "alive" counts', async () => {
+  // The channel contract is a boolean; pingInvm has three states. Collapsing
+  // 'guest-dead' and 'host-unreachable' to false is right HERE — the caller that
+  // needs the distinction (the phantom reaper) calls pingInvm directly — but it
+  // is a collapse, and an untested one until now.
+  const { mock } = await import('bun:test');
+  for (const [state, want] of [['alive', true], ['guest-dead', false], ['host-unreachable', false]] as const) {
+    mock.module('./invmAgent', () => ({ pingInvm: async () => state }));
+    // Re-import so the deferred import inside ping() picks up the mock.
+    const { BACKENDS: B } = await import('./backends');
+    expect(await B.cell!.guest.ping(ref), `pingInvm -> ${state}`).toBe(want);
+  }
+  mock.restore();
+});

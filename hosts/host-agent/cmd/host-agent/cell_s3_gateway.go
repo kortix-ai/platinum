@@ -238,16 +238,6 @@ func cellS3HostSecret() ([]byte, error) {
 	return b, nil
 }
 
-func cellS3RandomToken(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("cell s3: entropy: %w", err)
-	}
-	// Base32 without padding: safe in a URL, a header and a shell, and it never
-	// produces a character SigV4's credential parser treats specially.
-	return strings.TrimRight(base32.StdEncoding.EncodeToString(b), "="), nil
-}
-
 // ---------------------------------------------------------------------------
 // The prefix fence
 // ---------------------------------------------------------------------------
