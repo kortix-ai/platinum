@@ -1,9 +1,9 @@
 # Cross-VM peering for cell runners
 
 **Datapath implemented and proven on real microVMs, and stable under load.** Peering is the single change that makes a cell runtime both fast and durable, and the
-thing blocking it was our own policy rather than anything in celld. Proven end to end at
-1,051 writes/s with zero ack-tier degradation. One question remains open: cross-VM
-failover.
+thing blocking it was our own policy rather than anything in celld. Proven end to end:
+1,051 writes/s with zero ack-tier degradation, and **zero data loss across an owner kill**
+with the peer serving the cell 13 s later.
 
 ## Why this matters — measured, not argued
 
@@ -163,18 +163,53 @@ most stable fleet-ack configuration is the smallest one — a single follower.
 `CELLD_LOG_EVICT_BACKSTOP_MS`, `CELLD_LOG_EVICT_BUDGET_MS` and `CELLD_LOG_EVICT_SUSTAIN_MS`
 are the knobs if it ever does.
 
-### Still not proven
+### Failover across the VM boundary — proven, zero loss
 
-Failover across the VM boundary. The owner was SIGKILLed after 1,472 acked writes and the
-surviving peer did not serve the cell within the window given. Untested, not disproven —
-and it is the one remaining question that decides whether cross-VM peering delivers the
-durability it exists for.
+The question this whole design exists to answer. Virgin prefix, both nodes clean at
+`epoch=1`, burst written through VM2, then `SIGKILL` on VM2's node:
+
+```
+acked 2283 writes; owner sees count=2283 max=2283
+SIGKILL VM2's celld
+read the SAME cell from VM1:  RECOVERED after 13s: count=2283 max=2283
+```
+
+**2,283 of 2,283 acknowledged writes survived**, served by the surviving peer 13 s later.
+Against the same test on a same-VM pair, which lost 37.2%:
+
+| topology | acked | survived | lost | recovery |
+|---|---:|---:|---:|---:|
+| 2 nodes, same VM | 2,874 | 1,804 | **37.2%** | — |
+| 1 node, bucket acks | 34 | 34 | 0% | — |
+| **2 nodes, cross-VM** | **2,283** | **2,283** | **0%** | **13 s** |
+
+Cross-VM peering delivers what it was built for: fast **and** durable, in one configuration.
+
+### Operational rule: never reuse a poisoned prefix
+
+Every "degrade" observed during this work traced to one cause, and it is neither load nor
+timing nor connectivity:
+
+```
+prefix that had seen a failed formation   VM1: "gray follower evicted", epoch=2
+virgin prefix, same VMs, same sequence    both clean, epoch=1, degrades=0
+```
+
+Connectivity was verified fine in both directions first (0.2–0.4 ms, both ports), which is
+what forced the prefix to be the suspect. **A celld bucket prefix carries ensemble history:
+once a formation fails there, later nodes evict each other on it.** Scope each org to its
+own prefix, and if a formation ever fails, clear that prefix's `log/` records rather than
+restarting into them.
+
+This retired two earlier theories of mine in turn — "it flaps under sustained load" and
+"it is a simultaneous-start race". Both were wrong; a staggered start on a poisoned prefix
+degrades identically, and a clean prefix survives 1,051 writes/s with zero degrades.
 
 ## What implementing it still needs
 
-0. ~~Settle the flap first.~~ **Done** — it does not reproduce; the tier is stable at
-   1,051 writes/s with zero degrades. What remains from this line is **cross-VM failover**,
-   which is still unproven and is the real gate.
+0. ~~Settle the flap first.~~ **Done** — it does not reproduce, and cross-VM failover is
+   proven with zero loss. The datapath and the transport above it are both settled; what
+   is left below is control-plane plumbing.
 1. ~~`peerPairs` set + `c_peer` counter in `internal/l2iso`, plus golden-fixture updates~~ —
    **done**, commits 717966da and ec42b86f: the sets, the ordered allow, the counters, and
    `ReconcilePeers`. The remainder of this list is unchanged. Originally:
