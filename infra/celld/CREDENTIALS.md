@@ -109,6 +109,19 @@ transfer (1 B and 64 KiB cost the same) — it is a fixed durable-commit cost, s
 the overhead fraction does not improve with smaller writes or worsen with larger
 ones.
 
+One thing that number does NOT include, because it uses a local upstream: TLS.
+The gateway's client originally had no Transport, so it inherited Go's default
+`MaxIdleConnsPerHost = 2` — active connections unbounded, but only two kept for
+reuse. Measured locally, **96 requests at concurrency 8 opened 34 connections**.
+Against Scaleway each extra one pays the 8 ms handshake above, so most requests
+would have re-established a connection the process had just dropped. The
+transport is now sized to the concurrency the gateway admits, and the same
+measurement gives **8 connections for 96 requests**.
+
+That connection count is measured; the latency saving it implies is inferred
+from the 8 ms handshake figure rather than measured end to end, because a
+laptop-to-Paris measurement cannot resolve it (see below).
+
 The gateway's own 0.03 ms is deliberately measured against a LOCAL upstream. An
 end-to-end measurement including a real Scaleway PUT read +16.7 ms p50 from a
 laptop — but the direct p90 moved 281 ms in the same run, so that number

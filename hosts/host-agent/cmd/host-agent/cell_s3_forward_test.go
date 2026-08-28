@@ -1129,3 +1129,77 @@ func fpPath(f *fakeProvider) string     { p, _, _, _ := f.seen(); return p }
 func fpQuery(f *fakeProvider) string    { _, q, _, _ := f.seen(); return q }
 func fpAuth(f *fakeProvider) string     { _, _, a, _ := f.seen(); return a }
 func fpHdr(f *fakeProvider) http.Header { _, _, _, h := f.seen(); return h }
+
+// CONNECTION REUSE to the provider.
+//
+// The gateway's client had no Transport, so it inherited Go's default:
+// MaxIdleConnsPerHost is 0, which falls back to DefaultMaxIdleConnsPerHost = 2.
+// Active connections are not capped, but only TWO are kept for reuse — so under
+// the concurrency this gateway now explicitly admits (16 per sandbox, 256 per
+// host), most requests close their connection and the next one handshakes
+// again.
+//
+// Against Scaleway that handshake was measured at 8 ms, on an operation whose
+// total is ~90 ms. Roughly a tenth of every durable write, spent re-establishing
+// a connection the process had just closed.
+//
+// Counts distinct client ports arriving at the provider: one per connection.
+func TestGatewayReusesProviderConnections(t *testing.T) {
+	resetCellS3(t)
+	var mu sync.Mutex
+	ports := map[string]bool{}
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ports[r.RemoteAddr] = true
+		mu.Unlock()
+		w.WriteHeader(200)
+	}
+	g := newTestCellGateway(t, fp)
+	// The gateway under test must use the same transport the real one does, or
+	// this measures httptest's client rather than the gateway's pool.
+	g.client = &http.Client{Timeout: 30 * time.Second, Transport: cellS3Transport()}
+	id, _ := mintCellS3Identity("sbx_reuse", "org_1", "")
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+
+	const conc, rounds = 8, 12
+	var wg sync.WaitGroup
+	for round := 0; round < rounds; round++ {
+		for i := 0; i < conc; i++ {
+			wg.Add(1)
+			go func(n int) {
+				defer wg.Done()
+				req, err := http.NewRequest(http.MethodGet, srv.URL+fmt.Sprintf("/bkt/k%d", n), nil)
+				if err != nil {
+					return
+				}
+				req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+				signer.SignV4(*req, id.AccessKey, id.SecretKey, "", cellS3TestRegion)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	mu.Lock()
+	distinct := len(ports)
+	mu.Unlock()
+	total := conc * rounds
+	t.Logf("%d requests at concurrency %d used %d provider connections", total, conc, distinct)
+
+	// With the default pool this lands near the request count, because only two
+	// connections survive between rounds. A pool sized for the admitted
+	// concurrency should settle near the concurrency instead. The bound is loose
+	// on purpose — this is a regression gate against "no pooling at all", not a
+	// benchmark.
+	if distinct > conc*3 {
+		t.Fatalf("%d requests opened %d connections at concurrency %d — the provider pool is not being reused",
+			total, distinct, conc)
+	}
+}

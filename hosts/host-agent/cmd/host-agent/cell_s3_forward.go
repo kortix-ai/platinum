@@ -538,7 +538,7 @@ func startCellS3Gateway(cfg cellS3Config) error {
 	}
 	g := &cellS3Gateway{
 		config: cfg,
-		client: &http.Client{Timeout: 5 * time.Minute},
+		client: &http.Client{Timeout: 5 * time.Minute, Transport: cellS3Transport()},
 	}
 	srv := &http.Server{
 		Handler:           g,
@@ -554,6 +554,35 @@ func startCellS3Gateway(cfg cellS3Config) error {
 		}
 	}()
 	return nil
+}
+
+// cellS3Transport is sized for the concurrency this gateway ADMITS.
+//
+// The default transport was the wrong shape here, and measurably so. Go's
+// MaxIdleConnsPerHost is 0, which falls back to DefaultMaxIdleConnsPerHost = 2:
+// active connections are unbounded, but only TWO are kept for reuse. Under the
+// concurrency admitCellS3 explicitly permits, most requests therefore closed
+// their connection and the next one handshook again.
+//
+// Measured against a local upstream: 96 requests at concurrency 8 opened 34
+// connections. Against Scaleway each of those extra 26 pays the 8 ms TLS
+// handshake decomposed in infra/celld/CREDENTIALS.md — roughly a tenth of a
+// ~90 ms durable write, spent re-establishing a connection the process had just
+// dropped.
+//
+// MaxConnsPerHost matches the host admission ceiling rather than exceeding it:
+// admission already bounds in-flight requests, so a larger pool could only hold
+// connections nothing is using, and a smaller one would queue behind itself.
+func cellS3Transport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = cellS3MaxInFlightPerHost
+	t.MaxConnsPerHost = cellS3MaxInFlightPerHost
+	t.MaxIdleConns = cellS3MaxInFlightPerHost
+	// Long enough to survive the gap between a cell's LTX segment uploads, short
+	// enough that an idle host is not holding connections open to the provider
+	// indefinitely.
+	t.IdleConnTimeout = 90 * time.Second
+	return t
 }
 
 // ensureCellS3Input opens the port to the sandbox subnet on the bridge, and to
