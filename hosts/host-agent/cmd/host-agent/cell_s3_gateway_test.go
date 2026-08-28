@@ -1,0 +1,421 @@
+package main
+
+import (
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The gateway exists so a cell runner never holds a credential that can reach
+// another org. These tests are about that sentence: what a valid identity may
+// touch, what an invalid one learns, and what a hostile key cannot do.
+
+func resetCellS3(t *testing.T) {
+	t.Helper()
+	cellS3Mu.Lock()
+	cellS3ByAccessKey = map[string]*cellS3Identity{}
+	cellS3BySandbox = map[string]*cellS3Identity{}
+	cellS3Mu.Unlock()
+	t.Cleanup(func() {
+		cellS3Mu.Lock()
+		cellS3ByAccessKey = map[string]*cellS3Identity{}
+		cellS3BySandbox = map[string]*cellS3Identity{}
+		cellS3Mu.Unlock()
+	})
+}
+
+// ── the prefix fence ────────────────────────────────────────────────────────
+
+func TestCellS3ScopeKeyPinsEveryKeyUnderItsOrg(t *testing.T) {
+	for _, raw := range []string{
+		"deploy/current.json",
+		"/deploy/current.json",
+		"log/node-a/000001.ltx",
+		"a//b",
+		"a/./b",
+		"",
+	} {
+		got, err := cellS3ScopeKey("org_1", raw)
+		if err != nil {
+			t.Fatalf("scope %q: %v", raw, err)
+		}
+		if !strings.HasPrefix(got, "orgs/org_1/") {
+			t.Fatalf("scope %q produced %q, which is outside the org prefix", raw, got)
+		}
+	}
+	// The three spellings of one object really do land on one key.
+	a, _ := cellS3ScopeKey("org_1", "a/b")
+	b, _ := cellS3ScopeKey("org_1", "a//b")
+	c, _ := cellS3ScopeKey("org_1", "/a/./b")
+	if a != b || b != c {
+		t.Fatalf("equivalent keys diverged: %q %q %q", a, b, c)
+	}
+}
+
+// The whole point. Every one of these is a real traversal attempt.
+func TestCellS3ScopeKeyRefusesEveryEscape(t *testing.T) {
+	for _, raw := range []string{
+		"..",
+		"../org_2/secrets",
+		"a/../../org_2/secrets",
+		"deploy/../../../etc/passwd",
+		"/../org_2/",
+		"a/b/..",
+	} {
+		if got, err := cellS3ScopeKey("org_1", raw); err == nil {
+			t.Fatalf("escape %q was ACCEPTED as %q", raw, got)
+		}
+	}
+	if _, err := cellS3ScopeKey("org_1", "a\x00b"); err == nil {
+		t.Fatal("a NUL in a key must be refused, not truncated by something downstream")
+	}
+	if _, err := cellS3ScopeKey("", "a"); err == nil {
+		t.Fatal("no org means no prefix to fence against — must refuse")
+	}
+}
+
+// A literal "..bar" or "foo..bar" is a legal S3 key and not an escape. Refusing
+// it would break real callers for nothing.
+func TestCellS3ScopeKeyOnlyRefusesTheDotDotSEGMENT(t *testing.T) {
+	for _, raw := range []string{"..bar", "foo..bar", "a/..b/c", "a/b../c"} {
+		if _, err := cellS3ScopeKey("org_1", raw); err != nil {
+			t.Fatalf("%q is a legal key, not an escape: %v", raw, err)
+		}
+	}
+}
+
+func TestCellS3OrgsCannotCollideThroughTheirIDs(t *testing.T) {
+	// org_1 must not be able to reach anything belonging to org_10, which a
+	// naive HasPrefix on "orgs/org_1" would allow.
+	full, _ := cellS3ScopeKey("org_10", "secret")
+	if _, ok := cellS3UnscopeKey("org_1", full); ok {
+		t.Fatalf("org_1 unscoped org_10's key %q — the separator is load-bearing", full)
+	}
+	own, _ := cellS3ScopeKey("org_1", "secret")
+	if got, ok := cellS3UnscopeKey("org_1", own); !ok || got != "secret" {
+		t.Fatalf("round trip failed: %q %v", got, ok)
+	}
+}
+
+// A key the provider returned that is NOT under the prefix means the forward
+// path is broken. Passing it through would leak a neighbour's key into a
+// listing, which is exactly the failure this gateway prevents.
+func TestCellS3UnscopeRefusesAForeignKey(t *testing.T) {
+	if _, ok := cellS3UnscopeKey("org_1", "orgs/org_2/secret"); ok {
+		t.Fatal("a foreign key must never survive the return path")
+	}
+	if _, ok := cellS3UnscopeKey("org_1", "chunks/deadbeef"); ok {
+		t.Fatal("a key outside the org namespace entirely must not survive either")
+	}
+}
+
+func TestCellS3ListPrefixKeepsPartialSegments(t *testing.T) {
+	// "logs/2026-08-2" must stay a partial-segment prefix, or a listing that
+	// walks a date range silently returns everything.
+	got, err := cellS3CleanPrefixArg("org_1", "log/2026-08-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "orgs/org_1/log/2026-08-2" {
+		t.Fatalf("partial segment lost: %q", got)
+	}
+	// An empty prefix is the ORG's namespace, never the bucket root.
+	empty, _ := cellS3CleanPrefixArg("org_1", "")
+	if empty != "orgs/org_1/" {
+		t.Fatalf("empty prefix must scope to the org, got %q", empty)
+	}
+	if _, err := cellS3CleanPrefixArg("org_1", "../org_2/"); err == nil {
+		t.Fatal("a traversing prefix must be refused like a traversing key")
+	}
+}
+
+// ── identity ────────────────────────────────────────────────────────────────
+
+func TestMintCellS3IdentityIsIdempotentPerSandbox(t *testing.T) {
+	resetCellS3(t)
+	a, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.AccessKey != b.AccessKey || a.SecretKey != b.SecretKey {
+		t.Fatal("a second mint rotated a credential the guest is already using")
+	}
+	// And a second sandbox gets a genuinely different one.
+	c, err := mintCellS3Identity("sbx_B", "org_1", "10.42.0.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AccessKey == a.AccessKey || c.SecretKey == a.SecretKey {
+		t.Fatal("two sandboxes share a credential")
+	}
+}
+
+func TestMintCellS3IdentityRefusesToRebindAnOrg(t *testing.T) {
+	resetCellS3(t)
+	if _, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mintCellS3Identity("sbx_A", "org_2", "10.42.0.5"); err == nil {
+		t.Fatal("re-binding a live credential to another org would move the prefix it can reach")
+	}
+}
+
+// Guest addresses are recycled. A credential that outlives its sandbox is one
+// waiting to be inherited — the same hazard the peer allowlist has at L2.
+func TestReleaseCellS3IdentityRevokesImmediately(t *testing.T) {
+	resetCellS3(t)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if lookupCellS3Identity(id.AccessKey) == nil {
+		t.Fatal("minted key does not resolve")
+	}
+	releaseCellS3Identity("sbx_A")
+	if lookupCellS3Identity(id.AccessKey) != nil {
+		t.Fatal("a released credential still resolves")
+	}
+	// And the sandbox index is clean, so a re-mint really is a fresh key.
+	again, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if again.AccessKey == id.AccessKey {
+		t.Fatal("re-mint after release reissued the revoked key")
+	}
+}
+
+func TestCellS3AccessKeysAreIdentifiableAndUnguessable(t *testing.T) {
+	resetCellS3(t)
+	seen := map[string]bool{}
+	for i := 0; i < 64; i++ {
+		id, err := mintCellS3Identity(fmt.Sprintf("sbx_%d", i), "org_1", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(id.AccessKey, cellS3AccessKeyPrefix) {
+			t.Fatalf("a leaked key must be identifiable on sight: %q", id.AccessKey)
+		}
+		if seen[id.AccessKey] || seen[id.SecretKey] {
+			t.Fatal("collision in 64 mints — the entropy source is wrong")
+		}
+		seen[id.AccessKey], seen[id.SecretKey] = true, true
+		if len(id.SecretKey) < 40 {
+			t.Fatalf("secret is only %d chars", len(id.SecretKey))
+		}
+	}
+}
+
+// ── request authentication ──────────────────────────────────────────────────
+
+const cellS3TestRegion = "fr-par"
+
+// signCellS3 builds a correctly signed request, so a test can then break
+// exactly one thing about it.
+func signCellS3(t *testing.T, id *cellS3Identity, method, target string, now time.Time, hdrs map[string]string) *http.Request {
+	t.Helper()
+	r := httptest.NewRequest(method, target, nil)
+	r.RemoteAddr = "10.42.0.5:41000"
+	amzDate := now.UTC().Format("20060102T150405Z")
+	r.Header.Set("X-Amz-Date", amzDate)
+	r.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	for k, v := range hdrs {
+		r.Header.Set(k, v)
+	}
+	names := []string{"host", "x-amz-content-sha256", "x-amz-date"}
+	for k := range hdrs {
+		names = append(names, strings.ToLower(k))
+	}
+	sort.Strings(names)
+	signed := strings.Join(names, ";")
+	ch, err := canonicalGatewayHeaders(r, signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical := strings.Join([]string{
+		method, canonicalGatewayPath(r.URL), canonicalGatewayQuery(r.URL), ch, signed, "UNSIGNED-PAYLOAD",
+	}, "\n")
+	scopeDate := amzDate[:8]
+	scope := scopeDate + "/" + cellS3TestRegion + "/s3/aws4_request"
+	sts := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + sha256Hex([]byte(canonical))
+	key := hmacSHA256([]byte("AWS4"+id.SecretKey), []byte(scopeDate))
+	key = hmacSHA256(key, []byte(cellS3TestRegion))
+	key = hmacSHA256(key, []byte("s3"))
+	key = hmacSHA256(key, []byte("aws4_request"))
+	sig := hex.EncodeToString(hmacSHA256(key, []byte(sts)))
+	r.Header.Set("Authorization", fmt.Sprintf(
+		"AWS4-HMAC-SHA256 Credential=%s/%s,SignedHeaders=%s,Signature=%s",
+		id.AccessKey, scope, signed, sig))
+	return r
+}
+
+func TestAuthenticateCellS3AcceptsAProperlySignedRequest(t *testing.T) {
+	resetCellS3(t)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+	got, err := authenticateCellS3(signCellS3(t, id, "GET", "/bkt/deploy/current.json", now, nil), cellS3TestRegion, now)
+	if err != nil {
+		t.Fatalf("a correctly signed request was refused: %v", err)
+	}
+	if got.SandboxID != "sbx_A" || got.OrgID != "org_1" {
+		t.Fatalf("resolved the wrong identity: %+v", got)
+	}
+}
+
+// ONE org's key must not sign for another org's prefix — and the only way it
+// could is if the identity were taken from anywhere but the key id.
+func TestAuthenticateCellS3ResolvesTheOrgFromTheKeyNotTheRequest(t *testing.T) {
+	resetCellS3(t)
+	a, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	mintCellS3Identity("sbx_B", "org_2", "10.42.0.6")
+	now := time.Now().UTC()
+	// org_1's key, asking for a path that names org_2. The identity must still
+	// be org_1 — the prefix is applied from it, so the path cannot influence it.
+	got, err := authenticateCellS3(signCellS3(t, a, "GET", "/bkt/orgs/org_2/secret", now, nil), cellS3TestRegion, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OrgID != "org_1" {
+		t.Fatalf("the request path changed the resolved org to %q", got.OrgID)
+	}
+	scoped, _ := cellS3ScopeKey(got.OrgID, "orgs/org_2/secret")
+	if !strings.HasPrefix(scoped, "orgs/org_1/") {
+		t.Fatalf("a path naming another org escaped: %q", scoped)
+	}
+}
+
+func TestAuthenticateCellS3RefusesEveryTamperedRequest(t *testing.T) {
+	resetCellS3(t)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	other, _ := mintCellS3Identity("sbx_B", "org_2", "10.42.0.6")
+	now := time.Now().UTC()
+
+	cases := map[string]func() *http.Request{
+		"unknown access key": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), id.AccessKey, "PTCELLNOPE", 1))
+			return r
+		},
+		"another sandbox's key id with this signature": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), id.AccessKey, other.AccessKey, 1))
+			return r
+		},
+		"path changed after signing": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.URL.Path = "/bkt/other"
+			return r
+		},
+		"query changed after signing": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=a", now, nil)
+			r.URL.RawQuery = "list-type=2&prefix=b"
+			return r
+		},
+		"method changed after signing": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Method = "DELETE"
+			return r
+		},
+		"wrong region in scope": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), "/"+cellS3TestRegion+"/", "/nl-ams/", 1))
+			return r
+		},
+		"expired signature": func() *http.Request {
+			old := now.Add(-30 * time.Minute)
+			return signCellS3(t, id, "GET", "/bkt/k", old, nil)
+		},
+		"signature from the future": func() *http.Request {
+			return signCellS3(t, id, "GET", "/bkt/k", now.Add(30*time.Minute), nil)
+		},
+		"scope date disagrees with X-Amz-Date": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			d := now.UTC().Format("20060102")
+			r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), "Credential="+id.AccessKey+"/"+d, "Credential="+id.AccessKey+"/19990101", 1))
+			return r
+		},
+		"duplicate Authorization headers": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Add("Authorization", r.Header.Get("Authorization"))
+			return r
+		},
+		"duplicate credential field": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Set("Authorization", r.Header.Get("Authorization")+",Credential=x/y/z/s3/aws4_request")
+			return r
+		},
+		"no payload hash": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Del("X-Amz-Content-Sha256")
+			return r
+		},
+		"junk payload hash": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.Header.Set("X-Amz-Content-Sha256", "not-a-hash")
+			return r
+		},
+		"signed header omitted from the request": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, map[string]string{"X-Amz-Meta-A": "1"})
+			r.Header.Del("X-Amz-Meta-A")
+			return r
+		},
+		"source address is not the one the CP assigned": func() *http.Request {
+			r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+			r.RemoteAddr = "10.42.0.99:41000"
+			return r
+		},
+		"no authorization at all": func() *http.Request {
+			r := httptest.NewRequest("GET", "/bkt/k", nil)
+			r.RemoteAddr = "10.42.0.5:41000"
+			return r
+		},
+	}
+	for name, build := range cases {
+		got, err := authenticateCellS3(build(), cellS3TestRegion, now)
+		if err == nil {
+			t.Fatalf("%s: ACCEPTED (resolved %v)", name, got)
+		}
+		// Every rejection must be indistinguishable, or the gateway is an oracle
+		// for which sandboxes and which keys exist.
+		if err.Error() != cellS3AuthError.Error() {
+			t.Fatalf("%s: leaked a distinguishable reason %q", name, err)
+		}
+	}
+}
+
+// A guest whose CP-assigned address is unknown to the gateway (tests only) must
+// not accidentally disable the source check for everyone else.
+func TestCellS3SourceBindingIsPerIdentity(t *testing.T) {
+	resetCellS3(t)
+	bound, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	unbound, _ := mintCellS3Identity("sbx_B", "org_2", "")
+	now := time.Now().UTC()
+
+	r := signCellS3(t, bound, "GET", "/bkt/k", now, nil)
+	r.RemoteAddr = "10.42.0.77:1"
+	if _, err := authenticateCellS3(r, cellS3TestRegion, now); err == nil {
+		t.Fatal("a bound identity accepted a foreign source address")
+	}
+	r2 := signCellS3(t, unbound, "GET", "/bkt/k", now, nil)
+	r2.RemoteAddr = "10.42.0.77:1"
+	if _, err := authenticateCellS3(r2, cellS3TestRegion, now); err != nil {
+		t.Fatalf("an unbound identity must not be affected by another's binding: %v", err)
+	}
+}
+
+func TestCellS3SourceIPStripsThePort(t *testing.T) {
+	for addr, want := range map[string]string{
+		"10.42.0.5:41000":        "10.42.0.5",
+		"[fd00::1]:41000":        "fd00::1",
+		"10.42.0.5":              "10.42.0.5",
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = addr
+		if got := cellS3SourceIP(r); got != want {
+			t.Fatalf("%q -> %q, want %q", addr, got, want)
+		}
+	}
+}

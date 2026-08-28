@@ -1,0 +1,343 @@
+package main
+
+// Cell storage gateway — the component that lets a cell runner replicate to
+// object storage WITHOUT ever holding a credential that can reach another org.
+//
+// See infra/celld/CREDENTIALS.md for why this shape and not another. The short
+// version: Scaleway has no STS, Platinum's Scaleway token cannot mint IAM
+// applications, and the org-secrets datapath is transform-only while an S3
+// request is SigV4-SIGNED — the secret IS the signing key, so there is nothing
+// to substitute after the fact. A signed request can only be RE-SIGNED.
+//
+// Which is already how this codebase solves the same problem for shared volumes
+// (shared_volume_write_gateway.go): the gateway holds the provider credential,
+// the client gets a locally-minted identity, and the client can therefore
+// neither learn nor use the provider endpoint directly.
+//
+// WHAT IS DIFFERENT HERE, and it is the whole reason this is a separate file:
+// the shared-volume gateway serves rclone, which runs on the HOST and reaches it
+// over loopback. A cell runner is in a GUEST, so this listener must be on the
+// bridge address — which every guest on the host can reach. Loopback cannot be
+// the boundary, so the IDENTITY is:
+//
+//	per-sandbox access key + secret, minted at spawn, never shared;
+//	the key id resolves to a sandbox, which resolves to an ORG;
+//	the org decides the prefix, and the prefix is applied here, not asked for;
+//	the guest's source address must match the one the CP assigned that sandbox.
+//
+// A guest that has no identity gets 403 with no information. A guest that has
+// one can address exactly one prefix, and cannot discover that any other exists.
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base32"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"path"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The prefix every cell's keys land under. One segment per org, so a failed
+// celld ensemble formation cannot poison another org's prefix either — see the
+// operational rule in infra/celld/PEERING.md.
+const cellS3OrgPrefixRoot = "orgs"
+
+// Access keys are prefixed so a leaked one is identifiable on sight, and so a
+// provider credential can never be mistaken for a gateway credential in a log.
+const cellS3AccessKeyPrefix = "PTCELL"
+
+// cellS3Identity is one sandbox's credential at this gateway. It is minted on
+// the host, lives only in memory, and dies with the sandbox: there is no
+// persistence, because a credential that survives its sandbox is a credential
+// waiting to be inherited by whatever reuses the address.
+type cellS3Identity struct {
+	SandboxID string
+	OrgID     string
+	AccessKey string
+	SecretKey string
+	// GuestIP binds the credential to the address the CP assigned this sandbox.
+	// Anti-spoof (internal/l2iso) already guarantees a guest cannot source from
+	// another guest's address, so this turns a stolen key into a key that only
+	// works from the machine it was stolen from. Empty disables the check, which
+	// is only ever the case in tests.
+	GuestIP string
+}
+
+var (
+	cellS3Mu sync.RWMutex
+	// byAccessKey is the lookup the request path takes; bySandbox exists so
+	// teardown can revoke without scanning.
+	cellS3ByAccessKey = map[string]*cellS3Identity{}
+	cellS3BySandbox   = map[string]*cellS3Identity{}
+)
+
+// mintCellS3Identity creates (or returns) this sandbox's gateway credential.
+//
+// Idempotent per sandbox: a re-spawn or a recovery pass must not invalidate a
+// credential the guest is already using, and must not mint a second one that
+// then leaks when only the first is revoked.
+func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, error) {
+	if sandboxID == "" || orgID == "" {
+		return nil, fmt.Errorf("cell s3: sandbox and org are both required")
+	}
+	cellS3Mu.Lock()
+	defer cellS3Mu.Unlock()
+	if existing, ok := cellS3BySandbox[sandboxID]; ok {
+		// The org is not allowed to change under an existing credential. If it
+		// somehow did, the prefix this key can reach would change with it.
+		if existing.OrgID != orgID {
+			return nil, fmt.Errorf("cell s3: sandbox %s already bound to org %s", sandboxID, existing.OrgID)
+		}
+		existing.GuestIP = guestIP
+		return existing, nil
+	}
+	ak, err := cellS3RandomToken(16)
+	if err != nil {
+		return nil, err
+	}
+	sk, err := cellS3RandomToken(32)
+	if err != nil {
+		return nil, err
+	}
+	id := &cellS3Identity{
+		SandboxID: sandboxID,
+		OrgID:     orgID,
+		AccessKey: cellS3AccessKeyPrefix + ak,
+		SecretKey: sk,
+		GuestIP:   guestIP,
+	}
+	cellS3ByAccessKey[id.AccessKey] = id
+	cellS3BySandbox[sandboxID] = id
+	return id, nil
+}
+
+// releaseCellS3Identity revokes a sandbox's credential. Called from teardown for
+// the same reason peer elements are withdrawn there (see l2iso.go): guest
+// addresses are recycled, so anything keyed to one has to die with it.
+func releaseCellS3Identity(sandboxID string) {
+	if sandboxID == "" {
+		return
+	}
+	cellS3Mu.Lock()
+	defer cellS3Mu.Unlock()
+	if id, ok := cellS3BySandbox[sandboxID]; ok {
+		delete(cellS3ByAccessKey, id.AccessKey)
+		delete(cellS3BySandbox, sandboxID)
+	}
+}
+
+// lookupCellS3Identity resolves an access key id. Returns nil for unknown keys
+// — the caller must answer identically for "no such key" and "wrong signature",
+// or the gateway becomes an oracle for which sandboxes exist.
+func lookupCellS3Identity(accessKey string) *cellS3Identity {
+	cellS3Mu.RLock()
+	defer cellS3Mu.RUnlock()
+	return cellS3ByAccessKey[accessKey]
+}
+
+func cellS3RandomToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("cell s3: entropy: %w", err)
+	}
+	// Base32 without padding: safe in a URL, a header and a shell, and it never
+	// produces a character SigV4's credential parser treats specially.
+	return strings.TrimRight(base32.StdEncoding.EncodeToString(b), "="), nil
+}
+
+// ---------------------------------------------------------------------------
+// The prefix fence
+// ---------------------------------------------------------------------------
+
+// cellS3Prefix is the one place an org's storage namespace is decided. It is
+// derived from the sandbox row's org, never from anything the guest sends.
+func cellS3Prefix(orgID string) string {
+	return cellS3OrgPrefixRoot + "/" + orgID + "/"
+}
+
+// cellS3ScopeKey maps a key the guest asked for onto the key it is allowed to
+// touch, or refuses.
+//
+// REFUSES rather than resolves. `a/../../b` could be normalised to `b` and then
+// prefixed safely, and that is what most path handling does — but "most path
+// handling" is also where every traversal bug lives, because the resolver and
+// the checker end up disagreeing about one encoding. An S3 key may legally
+// contain a `..` segment; celld never generates one; so refusing is both correct
+// for the caller and impossible to get subtly wrong.
+//
+// Empty segments and `.` are dropped rather than refused: `a//b` and `a/./b`
+// address the same object as `a/b` at every S3 implementation, so refusing them
+// would reject requests that are not attempts at anything.
+func cellS3ScopeKey(orgID, raw string) (string, error) {
+	if orgID == "" {
+		return "", fmt.Errorf("no org")
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("key contains NUL")
+	}
+	segs := strings.Split(strings.TrimPrefix(raw, "/"), "/")
+	out := make([]string, 0, len(segs))
+	for _, s := range segs {
+		switch s {
+		case "", ".":
+			continue
+		case "..":
+			return "", fmt.Errorf("key escapes its prefix")
+		default:
+			out = append(out, s)
+		}
+	}
+	return cellS3Prefix(orgID) + strings.Join(out, "/"), nil
+}
+
+// cellS3UnscopeKey is the return direction: a key the provider reported, with
+// the org's prefix removed so the guest sees the namespace it thinks it has.
+//
+// A key that is NOT under the prefix is a bug on the forward path, and it is
+// reported as one rather than passed through — a listing that leaked a
+// neighbour's key would be the exact failure this gateway exists to prevent.
+func cellS3UnscopeKey(orgID, full string) (string, bool) {
+	p := cellS3Prefix(orgID)
+	if !strings.HasPrefix(full, p) {
+		return "", false
+	}
+	return strings.TrimPrefix(full, p), true
+}
+
+// cellS3CleanPrefixArg scopes a LIST prefix argument. An empty prefix is the
+// org's whole namespace, which is exactly right — it is not the bucket root,
+// because the scoping happens here and not in the guest.
+func cellS3CleanPrefixArg(orgID, raw string) (string, error) {
+	if raw == "" {
+		return cellS3Prefix(orgID), nil
+	}
+	// A prefix, unlike a key, may end in a separator and may name a partial
+	// segment ("logs/2026-08-2"). Scope the directory part and re-attach the
+	// partial tail, so the caller keeps the semantics it asked for.
+	dir, tail := path.Split(raw)
+	scoped, err := cellS3ScopeKey(orgID, dir)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasSuffix(scoped, "/") {
+		scoped += "/"
+	}
+	return scoped + tail, nil
+}
+
+// ---------------------------------------------------------------------------
+// Request authentication
+// ---------------------------------------------------------------------------
+
+// cellS3AuthError is returned for every rejection. The gateway answers all of
+// them identically — same status, same body — because distinguishing "no such
+// key" from "bad signature" from "wrong source address" tells an attacker which
+// half of a guess was right.
+var cellS3AuthError = fmt.Errorf("access denied")
+
+// authenticateCellS3 resolves and verifies a request. The returned identity is
+// the ONLY thing that decides which prefix the request may touch.
+func authenticateCellS3(r *http.Request, region string, now time.Time) (*cellS3Identity, error) {
+	accessKey, scopeDate, sigRegion, signed, signature, err := parseCellS3Authorization(r)
+	if err != nil {
+		return nil, cellS3AuthError
+	}
+	id := lookupCellS3Identity(accessKey)
+	if id == nil {
+		return nil, cellS3AuthError
+	}
+	if id.GuestIP != "" && cellS3SourceIP(r) != id.GuestIP {
+		// Anti-spoof already binds a guest to its address at L2, so this turns a
+		// leaked key into one that only works from the guest it leaked from.
+		return nil, cellS3AuthError
+	}
+	if sigRegion != region {
+		return nil, cellS3AuthError
+	}
+	amzDate := r.Header.Get("X-Amz-Date")
+	if len(amzDate) < 8 || scopeDate != amzDate[:8] {
+		return nil, cellS3AuthError
+	}
+	t, perr := time.Parse("20060102T150405Z", amzDate)
+	if perr != nil || now.Sub(t) > 15*time.Minute || t.Sub(now) > 5*time.Minute {
+		return nil, cellS3AuthError
+	}
+	canonicalHeaders, herr := canonicalGatewayHeaders(r, signed)
+	if herr != nil {
+		return nil, cellS3AuthError
+	}
+	payload := r.Header.Get("X-Amz-Content-Sha256")
+	if payload == "" || (payload != "UNSIGNED-PAYLOAD" && !isHexSHA256(payload)) {
+		return nil, cellS3AuthError
+	}
+	canonical := strings.Join([]string{
+		r.Method,
+		canonicalGatewayPath(r.URL),
+		canonicalGatewayQuery(r.URL),
+		canonicalHeaders,
+		signed,
+		payload,
+	}, "\n")
+	scope := strings.Join([]string{scopeDate, sigRegion, "s3", "aws4_request"}, "/")
+	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + sha256Hex([]byte(canonical))
+	key := hmacSHA256([]byte("AWS4"+id.SecretKey), []byte(scopeDate))
+	key = hmacSHA256(key, []byte(sigRegion))
+	key = hmacSHA256(key, []byte("s3"))
+	key = hmacSHA256(key, []byte("aws4_request"))
+	expected := hex.EncodeToString(hmacSHA256(key, []byte(stringToSign)))
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(signature)) != 1 {
+		return nil, cellS3AuthError
+	}
+	return id, nil
+}
+
+// parseCellS3Authorization pulls the five fields the signature needs out of the
+// header, refusing anything ambiguous. Duplicate fields and duplicate signed
+// headers are both refused rather than last-one-wins: an attacker who can get
+// two spellings of one field past a parser can usually get the verifier and the
+// forwarder to read different ones.
+func parseCellS3Authorization(r *http.Request) (accessKey, scopeDate, region, signed, signature string, err error) {
+	if len(r.Header.Values("Authorization")) != 1 ||
+		len(r.Header.Values("X-Amz-Date")) != 1 ||
+		len(r.Header.Values("X-Amz-Content-Sha256")) != 1 {
+		return "", "", "", "", "", fmt.Errorf("ambiguous signed headers")
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") {
+		return "", "", "", "", "", fmt.Errorf("scheme")
+	}
+	fields := map[string]string{}
+	for _, part := range strings.Split(strings.TrimPrefix(auth, "AWS4-HMAC-SHA256 "), ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			return "", "", "", "", "", fmt.Errorf("field")
+		}
+		if _, dup := fields[k]; dup {
+			return "", "", "", "", "", fmt.Errorf("duplicate field")
+		}
+		fields[k] = v
+	}
+	bits := strings.Split(fields["Credential"], "/")
+	if len(bits) != 5 || bits[3] != "s3" || bits[4] != "aws4_request" {
+		return "", "", "", "", "", fmt.Errorf("credential")
+	}
+	if fields["SignedHeaders"] == "" || fields["Signature"] == "" {
+		return "", "", "", "", "", fmt.Errorf("incomplete")
+	}
+	return bits[0], bits[1], bits[2], fields["SignedHeaders"], fields["Signature"], nil
+}
+
+// cellS3SourceIP is the peer address with the port stripped. RemoteAddr is set
+// by the kernel from the accepted connection, so unlike any header it cannot be
+// chosen by the client.
+func cellS3SourceIP(r *http.Request) string {
+	addr := r.RemoteAddr
+	if i := strings.LastIndex(addr, ":"); i > 0 {
+		addr = addr[:i]
+	}
+	return strings.Trim(addr, "[]")
+}
