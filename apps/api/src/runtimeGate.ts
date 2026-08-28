@@ -1,0 +1,76 @@
+// Refuse an operation a sandbox's RUNTIME never claimed to support.
+//
+// Every lifecycle route in api/sandboxes.ts was written when every sandbox was a
+// microVM, so each one assumes a shell, a filesystem and a vsock agent. A cell
+// has none of those: it declares exec/pty/files/snapshot false (see runtimes.ts,
+// measured against celld v0.3.0). Without this gate, POST /:id/exec on a cell
+// would issue a vsock call into a guest running no invm-agent — a timeout, or a
+// hang, in place of an answer, and the caller would have no way to learn that
+// the operation was never possible.
+//
+// ONE TABLE, not fifteen route edits. A per-route check is fifteen chances to
+// forget one, and the one that gets forgotten is the one that hangs.
+import { RUNTIMES, DEFAULT_RUNTIME, type RuntimeCapabilities } from './runtimes';
+
+export interface GatedRoute {
+  // Matched against the path AFTER the router's mount prefix, i.e. `/:id/...`.
+  test: RegExp;
+  cap: keyof RuntimeCapabilities;
+  // What the caller was trying to do, in words, for the error body.
+  what: string;
+}
+
+// Ordered: the first match wins, so the more specific patterns come first.
+//
+// Only routes that ACT ON THE GUEST are here. /:id itself, /:id/logs, /:id/state
+// and the billing/metadata routes read control-plane rows and are meaningful for
+// every runtime, so gating them would refuse things that work.
+export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
+  { test: /^\/[^/]+\/(exec|run-code)$/,        cap: 'exec',     what: 'running a command' },
+  { test: /^\/[^/]+\/terminal(\/|$)/,          cap: 'pty',      what: 'an interactive terminal' },
+  { test: /^\/[^/]+\/files(\/|$)/,             cap: 'files',    what: 'filesystem access' },
+  { test: /^\/[^/]+\/snapshots?(\/|$)/,        cap: 'snapshot', what: 'snapshots' },
+  { test: /^\/[^/]+\/archive$/,                cap: 'snapshot', what: 'archiving' },
+  { test: /^\/[^/]+\/resize$/,                 cap: 'resize',   what: 'resizing' },
+  { test: /^\/[^/]+\/volumes(\/|$)/,           cap: 'volumes',  what: 'volume attachment' },
+];
+
+// requiredCapability answers "what must this runtime support for this path to
+// mean anything", or null when the path does not touch the guest.
+export function requiredCapability(path: string): GatedRoute | null {
+  for (const r of GATED_ROUTES) {
+    if (r.test.test(path)) return r;
+  }
+  return null;
+}
+
+export interface RuntimeRefusal {
+  status: 501;
+  body: { error: string; code: 'runtime_capability_unsupported'; runtime: string; capability: string };
+}
+
+// runtimeRefusal returns the refusal a request deserves, or null to proceed.
+//
+// FAIL-OPEN on an unknown runtime, deliberately. A row carrying a runtime this
+// build does not know is a rollback, not an attack: the previous version served
+// it, and refusing every operation on it would turn a rollback into an outage.
+// The create path is where an unknown runtime is rejected (400), and it is the
+// right place — there, refusing costs one create instead of every request to
+// every existing sandbox.
+export function runtimeRefusal(path: string, runtimeKey: string | null | undefined): RuntimeRefusal | null {
+  const gate = requiredCapability(path);
+  if (!gate) return null;
+  const runtime = runtimeKey || DEFAULT_RUNTIME;
+  const def = RUNTIMES[runtime];
+  if (!def) return null;
+  if (def.capabilities[gate.cap]) return null;
+  return {
+    status: 501,
+    body: {
+      error: `runtime '${runtime}' (${def.label}) does not support ${gate.what}`,
+      code: 'runtime_capability_unsupported',
+      runtime,
+      capability: gate.cap,
+    },
+  };
+}

@@ -39,6 +39,7 @@ import {
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys } from '../cellStorage';
+import { requiredCapability, runtimeRefusal } from '../runtimeGate';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
@@ -1551,6 +1552,18 @@ export function invalidateSbx(id: string): void {
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
 }
 
+// The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
+// this router happens to be mounted. Derived from the matched :id rather than
+// by counting leading segments, so a mount-point change cannot silently stop
+// every pattern from matching — which would disable the gate with no error
+// anywhere.
+export function gatePathOf(c: any): string {
+  const id = c.req.param('id');
+  const full = new URL(c.req.url).pathname;
+  const i = id ? full.indexOf('/' + id) : -1;
+  return i >= 0 ? full.slice(i) : full;
+}
+
 async function loadSbxCached(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
@@ -1907,6 +1920,29 @@ function assertAttachSetPlaceable(
 }
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
+  // /exec on a cell, which has no shell and no vsock agent, would otherwise hang
+  // on a call into a guest that cannot answer it. See src/runtimeGate.ts.
+  //
+  // ONE middleware rather than fifteen route edits, because the route that gets
+  // forgotten is the one that hangs. It costs no extra database read: it goes
+  // through loadSbxCached, whose entry the route then reuses.
+  //
+  // Inert today — every sandbox is a microVM and a microVM supports all of it —
+  // so this cannot change any existing behaviour. A test asserts that.
+  .use('/:id/*', async (c, next) => {
+    const path = gatePathOf(c);
+    // Cheap first: most requests are to ungated paths and never touch the DB.
+    if (!requiredCapability(path)) return next();
+    const { sbx } = await loadSbxCached(c);
+    // Absent or deleted rows are the routes' own 404 to give, with their own
+    // wording. This gate only speaks about runtimes.
+    if (!sbx) return next();
+    const refusal = runtimeRefusal(path, (sbx as any).runtime);
+    if (refusal) return c.json(refusal.body, refusal.status);
+    return next();
+  })
 
   .post('/', async (c) => {
     const auth = c.get('auth');

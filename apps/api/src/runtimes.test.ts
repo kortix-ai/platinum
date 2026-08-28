@@ -60,8 +60,24 @@ test('runnerKindForRuntime / runtimeCapabilities lookups', () => {
   expect(runtimeCapabilities('microvm')?.snapshot).toBe(true);
 });
 
-test('STRUCTURE ONLY: no backend is wired (BACKENDS empty) — guards against half-baked dispatch', () => {
-  expect(Object.keys(BACKENDS).length).toBe(0);
+// Was: "BACKENDS is empty". It stopped being empty on 2026-08-28 when the cell
+// backend landed, and the property that actually mattered was never the count —
+// it was that nothing half-wired exists. That is now backends.test.ts, which
+// holds each registered backend to its runtime's declared capabilities.
+//
+// What stays HERE is the asymmetry: microVM must not be registered, because
+// registering it would mean routing the whole spawn path through the backend
+// interface, which is the overhaul this foundation exists to avoid.
+test('the microVM path stays implicit — registering it would be the overhaul this avoids', () => {
+  expect(BACKENDS.microvm).toBeUndefined();
+  expect(runtimeAvailable('microvm')).toBe(true); // …and it is still the one that boots
+});
+
+test('a registered backend does NOT make its runtime bootable', () => {
+  // Registration buys the capability gate (runtimeGate.ts). Booting is a
+  // separate switch, and conflating them is how a half-built runtime ships.
+  expect(BACKENDS.cell).toBeTruthy();
+  expect(runtimeAvailable('cell')).toBe(false);
 });
 
 // ── durable cells (celld) ───────────────────────────────────────────────────
