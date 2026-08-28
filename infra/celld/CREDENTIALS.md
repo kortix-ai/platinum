@@ -208,6 +208,37 @@ guest                     host gateway                     provider
   bucket-as-coordinator elects a leader. `x-amz-request-id` does not; it
   identifies our account's request, not the guest's.
 - **Bodies stream.** Only XML is buffered, because only XML carries keys.
+- **A key can hide in a HEADER, and the path fence cannot see it.** The worst
+  case is a full cross-tenant read and it needs no traversal at all:
+
+  ```
+  PUT /bkt/mine
+  x-amz-copy-source: /bkt/orgs/OTHER_ORG/secret
+  ```
+
+  The destination is scoped into the caller's own prefix and passes every check.
+  The source names a SECOND key, in a header, and the gateway forwarded every
+  header it did not explicitly strip — re-signed with the provider credential,
+  so the store copies another org's object into the caller's namespace, where
+  the caller reads it through a perfectly in-bounds path. `x-amz-copy-source` is
+  now REFUSED, along with `x-amz-acl` and the five `x-amz-grant-*` headers,
+  which reach a different thing: who may read an object in a bucket the
+  platform shares between orgs.
+
+  Refused rather than scoped, for the same reason batch `DeleteObjects` is:
+  scoping it means parsing a bucket-and-key out of a header with its own
+  encoding rules, which is a second fence in a second dialect, and celld emits
+  none of these — its client does GET, PUT, DELETE and ListObjectsV2.
+
+  This one is worth dwelling on because of HOW it was found. The path fence had
+  tests for `..`, for absolute keys, for encoded separators, for the query
+  string, for both directions of XML. Every one of them asked the same question
+  — *can a key escape the prefix?* — and every one of them looked in the place
+  keys were known to live. The hole was in a place no test had thought to look,
+  and no amount of thoroughness WITHIN the path would ever have reached it. What
+  found it was changing the question from "is the fence tight" to "where else
+  can a key be", which is the question this file should be re-asked with
+  whenever this gateway learns a new request shape.
 
 Still to wire: minting on the spawn path and releasing on teardown, and bringing
 the listener up from the agent's boot sequence.

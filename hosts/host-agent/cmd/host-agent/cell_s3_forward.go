@@ -169,6 +169,52 @@ func admitCellS3(sandboxID string) (release func(), why string) {
 	}, ""
 }
 
+// Headers the gateway REFUSES outright, because each one reaches something the
+// path fence cannot see.
+//
+// x-amz-copy-source is the dangerous one and it is a full cross-tenant read.
+// The fence scopes the key in the PATH; this names a SECOND key, in a header:
+//
+//	PUT /bkt/mine
+//	x-amz-copy-source: /bkt/orgs/OTHER_ORG/secret
+//
+// The destination is scoped to the caller's own prefix, the source is forwarded
+// untouched and re-signed with the provider credential, and the store copies
+// another org's object into the caller's namespace — which the caller then reads
+// through a path that is perfectly in-bounds.
+//
+// The ACL headers are a different reach: they change WHO can read an object in
+// the platform's bucket, up to and including everyone. A tenant may do as it
+// likes with its own data, but not by widening access to a namespace it shares.
+//
+// REFUSED rather than scoped, for the reason batch DeleteObjects is refused: an
+// operation whose keys this gateway cannot scope is one whose keys nobody has
+// scoped. celld uses none of these — its client does GET, PUT, DELETE and
+// ListObjectsV2 — so nothing is lost. Scoping copy-source is the change to make
+// if that ever stops being true, and it means parsing a bucket-and-key out of a
+// header with its own encoding rules, which is a fence in a second dialect.
+var cellS3ForbiddenRequestHeaders = map[string]string{
+	"x-amz-copy-source":        "server-side copy names a source key this gateway cannot scope",
+	"x-amz-acl":                "object ACLs are not the guest's to set on a shared bucket",
+	"x-amz-grant-read":         "object grants are not the guest's to set on a shared bucket",
+	"x-amz-grant-write":        "object grants are not the guest's to set on a shared bucket",
+	"x-amz-grant-read-acp":     "object grants are not the guest's to set on a shared bucket",
+	"x-amz-grant-write-acp":    "object grants are not the guest's to set on a shared bucket",
+	"x-amz-grant-full-control": "object grants are not the guest's to set on a shared bucket",
+}
+
+// forbiddenCellS3Header reports the first refused header present, if any. Header
+// names are canonicalised by net/http, but the lookup is done on the lowercased
+// name so a non-canonical spelling cannot slip past.
+func forbiddenCellS3Header(h http.Header) (name, why string) {
+	for k := range h {
+		if reason, bad := cellS3ForbiddenRequestHeaders[strings.ToLower(k)]; bad {
+			return k, reason
+		}
+	}
+	return "", ""
+}
+
 // ServeHTTP is the whole request path.
 func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, err := authenticateCellS3(r, g.config.Region, g.clock())
@@ -186,6 +232,13 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, why := cellS3OperationAllowed(r, key); !ok {
+		s3GatewayError(w, http.StatusNotImplemented, "NotImplemented", why)
+		return
+	}
+	// Before anything is forwarded: a header can name a key the path fence never
+	// sees. See cellS3ForbiddenRequestHeaders.
+	if name, why := forbiddenCellS3Header(r.Header); name != "" {
+		log.Printf("[cell-s3] refused %s %s for sandbox %s: header %s — %s", r.Method, key, id.SandboxID, name, why)
 		s3GatewayError(w, http.StatusNotImplemented, "NotImplemented", why)
 		return
 	}

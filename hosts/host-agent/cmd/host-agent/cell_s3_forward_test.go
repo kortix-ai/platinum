@@ -1604,3 +1604,113 @@ func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
 		t.Fatal("a failure preparing cell storage must fail the start")
 	}
 }
+
+// CROSS-TENANT READ VIA A HEADER, which is the hole the path fence cannot see.
+//
+// The prefix fence scopes the KEY IN THE PATH. `x-amz-copy-source` names a
+// second key, in a HEADER, and the gateway forwarded every header it did not
+// explicitly strip. So:
+//
+//	PUT /bkt/mine
+//	x-amz-copy-source: /bkt/orgs/OTHER_ORG/secret
+//
+// scopes the DESTINATION to the caller's own prefix, forwards the source
+// untouched, and re-signs it with the provider credential. The store copies
+// another org's object into the caller's namespace, and the caller then reads it
+// through a path that is perfectly in-bounds.
+//
+// Same shape as batch DeleteObjects, which this gateway already refuses because
+// its keys are in the BODY. This one is in a header and was missed.
+func TestGatewayRefusesAKeyHiddenInAHeader(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+
+	for _, hdr := range []string{
+		"X-Amz-Copy-Source",
+		"x-amz-copy-source", // header names are case-insensitive
+	} {
+		for _, src := range []string{
+			"/bkt/orgs/org_2/secret",
+			"bkt/orgs/org_2/secret",
+			"/bkt/orgs/org_2/secret?versionId=abc",
+			"%2Fbkt%2Forgs%2Forg_2%2Fsecret",
+		} {
+			fp.reset()
+			rec := httptest.NewRecorder()
+			g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/mine", now, map[string]string{hdr: src}))
+
+			if fpPath(fp) != "" {
+				t.Fatalf("%s: %q reached the provider at %q — a copy from another org's prefix",
+					hdr, src, fpPath(fp))
+			}
+			if rec.Code == 200 {
+				t.Fatalf("%s: %q was accepted", hdr, src)
+			}
+		}
+	}
+}
+
+// The refusal must not have become "no PUT may carry any header".
+func TestGatewayStillForwardsOrdinaryPutHeaders(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/log/1.ltx", time.Now().UTC(),
+		map[string]string{"If-None-Match": "*", "Content-Type": "application/octet-stream"}))
+	if rec.Code != 200 {
+		t.Fatalf("an ordinary PUT was refused: %d", rec.Code)
+	}
+	if fpHdr(fp).Get("If-None-Match") != "*" {
+		t.Fatal("If-None-Match was dropped — conditional writes elect celld's leader")
+	}
+}
+
+// The ACL headers are the second reach: not a cross-tenant READ, but a way to
+// widen who can reach an object in a bucket the platform shares between orgs.
+func TestGatewayRefusesHeadersThatWidenAccess(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+
+	for _, h := range []string{
+		"X-Amz-Acl", "X-Amz-Grant-Read", "X-Amz-Grant-Write",
+		"X-Amz-Grant-Read-Acp", "X-Amz-Grant-Write-Acp", "X-Amz-Grant-Full-Control",
+	} {
+		fp.reset()
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/k", now, map[string]string{h: "public-read"}))
+		if fpPath(fp) != "" {
+			t.Fatalf("%s reached the provider", h)
+		}
+		if rec.Code == 200 {
+			t.Fatalf("%s was accepted", h)
+		}
+	}
+}
+
+// Every refused header must be lowercase in the map, or the lookup silently
+// never matches and the refusal is decoration.
+func TestForbiddenHeaderKeysAreLowercased(t *testing.T) {
+	for k, why := range cellS3ForbiddenRequestHeaders {
+		if k != strings.ToLower(k) {
+			t.Fatalf("%q is not lowercased; forbiddenCellS3Header looks up strings.ToLower(name) and would never match it", k)
+		}
+		if why == "" {
+			t.Fatalf("%q has no reason, and the reason is what the guest is told", k)
+		}
+	}
+	// And the lookup really is case-insensitive over what net/http produces.
+	h := http.Header{}
+	h.Set("x-AMZ-copy-SOURCE", "/bkt/x")
+	if name, _ := forbiddenCellS3Header(h); name == "" {
+		t.Fatal("a non-canonical spelling slipped past the lookup")
+	}
+}

@@ -227,3 +227,25 @@ There are no dashboards for this yet. The signals that exist:
 `c_peer` counts frames the allowlist ALLOWED; `c_xtenant` counts guest-to-guest
 frames DROPPED. A pair that should be peering and shows no `c_peer` growth has
 no allowlist entry.
+
+## `NotImplemented` on a PUT, naming a header
+
+```
+[cell-s3] refused PUT orgs/<org>/<key> for sandbox sbx_…: header X-Amz-Copy-Source — server-side copy names a source key this gateway cannot scope
+```
+
+**Not a fault.** The gateway refuses seven headers outright: `x-amz-copy-source`
+(names a key the path fence cannot see — a cross-tenant read) and `x-amz-acl` +
+the five `x-amz-grant-*` (widen who can read an object in a shared bucket). See
+CREDENTIALS.md.
+
+celld emits none of them, so this line means something OTHER than celld is
+talking to the gateway — a debug script, a sidecar, or a client that is not the
+one this runtime is built for. Check what is running in the guest before
+changing anything here.
+
+**Do not "fix" it by adding the header to the forward list.** Scoping
+`x-amz-copy-source` means parsing a bucket-and-key out of a header with its own
+encoding rules. If a real need appears, that parsing belongs next to
+`cellS3ScopeKey`, with the same refuse-rather-than-resolve rule and its own
+tests, not in the strip list.
