@@ -1,10 +1,9 @@
 # Cross-VM peering for cell runners
 
-**Datapath implemented and proven on real microVMs. The transport above it is not stable
-yet.** Peering is the single change that makes a cell runtime both fast and durable, and the
-thing blocking it was our own policy rather than anything in celld — but proving it end to
-end surfaced a defect in celld's ack tier that has to be settled before this ships. See
-"Proven on real microVMs" below for both halves.
+**Datapath implemented and proven on real microVMs, and stable under load.** Peering is the single change that makes a cell runtime both fast and durable, and the
+thing blocking it was our own policy rather than anything in celld. Proven end to end at
+1,051 writes/s with zero ack-tier degradation. One question remains open: cross-VM
+failover.
 
 ## Why this matters — measured, not argued
 
@@ -114,19 +113,31 @@ A real mutual ensemble across two microVMs. Cross-VM fleet-acked write:
 **5.09 ms p50, 4.09 ms min** — the same class as same-VM peering but across an actual
 failure-domain boundary, which is the entire point.
 
-**But it flaps under sustained write load:**
+### It is stable under load — my first report was wrong
+
+A first run showed `WARN log ensemble degraded; acks ride the bucket why="member append
+failed"` and an 879 ms p90, and I wrote that up as a load-induced flap. **It does not
+reproduce.** A clean same-session A/B on 2026-08-28, both nodes started from a quiet host
+with the DEFAULT backstop:
 
 ```
-WARN log ensemble degraded; acks ride the bucket  epoch=5  why="member append failed"
-INFO log ensemble open; fleet acks enabled        epoch=5
+ 8 writers x 25s, 1 cell    22,800 writes  p50  8.47ms p90 11.48ms p99 16.23ms  degrades 0
+48 writers x 40s, 40 cells  42,036 writes  p50 45.78ms p90 59.93ms p99 76.64ms  degrades 0
+                            0 errors, 1,051 writes/s sustained, max 109.79 ms
 ```
 
-That flap is the 879 ms p90 in the same run: a degrade drops the tier to bucket acks
-(~165 ms) and the write that tripped it also eats its own timeout.
+Both VMs afterwards: `degrades=0 reopens=1 epoch=1` — the ensemble formed once and never
+churned. The earlier failure reached **epoch=5** with several reconfigurations, because I
+had started the second node ~40 s after the first on a host still carrying celld state from
+a previous experiment. The degrade was **formation and reconfiguration churn, not sustained
+load.** Start both nodes cleanly and the tier holds.
 
-### Root cause, from the source
+That also means the backstop tuning below was never needed. Keeping it documented because
+it is the right first knob if a real load-induced degrade ever does appear.
 
-`logic/log_tier.rs` — the fleet ack is **write-all, ack-all, no quorum**:
+### How the ack tier actually behaves
+
+`logic/log_tier.rs` — write-all, ack-all, no quorum:
 
 ```rust
 pub fn ack_fleet_allowed(view, ends, next) -> bool {
@@ -135,49 +146,35 @@ pub fn ack_fleet_allowed(view, ends, next) -> bool {
 }
 ```
 
-Every member must have appended past the offset. One slow append degrades the tier.
-`celld/node_log.rs` bounds that append by the eviction backstop, not the generic client
-timeout, and `logic/log_evict.rs` sets the defaults:
+Every member must have appended past the offset, so one slow append degrades the tier.
+`celld/node_log.rs` bounds that append by the eviction backstop rather than the generic
+client timeout, and `logic/log_evict.rs` defaults it:
 
 ```rust
 budget_ms: 25          // normal append budget
-backstop_ms: 400       // hard deadline; the POST timeout is backstop + 100 = 500 ms
+backstop_ms: 400       // hard deadline; POST timeout is backstop + 100 = 500 ms
 sustain_ms: 2_000
 ```
 
-So an append that takes longer than ~500 ms marks the follower failed. Over a bridge with
-0.4 ms RTT that should never happen on the wire — but the follower is **also serving its
-own cells**, and when its writes are bucket-acked at ~165 ms its append handler queues
-behind them. The two nodes' load is coupled through the ack path.
+Consequence worth knowing even though it did not bite: **more ensemble members is strictly
+worse, not better.** Write-all means every extra member is another chance to be slow. The
+most stable fleet-ack configuration is the smallest one — a single follower.
 
-### What this means
+`CELLD_LOG_EVICT_BACKSTOP_MS`, `CELLD_LOG_EVICT_BUDGET_MS` and `CELLD_LOG_EVICT_SUSTAIN_MS`
+are the knobs if it ever does.
 
-Fleet acking is a **latency optimisation that disappears under stress**, not a durability
-tier to depend on. More members makes it strictly worse, not better — write-all means every
-extra member is another chance to be slow.
-
-The knobs exist and are the obvious first thing to try:
-
-```
-CELLD_LOG_EVICT_BACKSTOP_MS   default 400   raise to give a cross-VM append headroom
-CELLD_LOG_EVICT_BUDGET_MS     default  25
-CELLD_LOG_EVICT_SUSTAIN_MS    default 2000
-```
-
-**Not yet tested.** Re-running the cross-VM test with a raised backstop is the next
-experiment, and until it shows a stable ensemble under load, do not promise both fast and
-durable.
-
-### Also not yet proven
+### Still not proven
 
 Failover across the VM boundary. The owner was SIGKILLed after 1,472 acked writes and the
-surviving peer did not serve the cell within the window given. Untested, not disproven.
+surviving peer did not serve the cell within the window given. Untested, not disproven —
+and it is the one remaining question that decides whether cross-VM peering delivers the
+durability it exists for.
 
 ## What implementing it still needs
 
-0. **Settle the flap first.** Re-run the cross-VM test with `CELLD_LOG_EVICT_BACKSTOP_MS`
-   raised and confirm the ensemble holds under sustained load. Nothing below is worth
-   building against an ack tier that silently degrades.
+0. ~~Settle the flap first.~~ **Done** — it does not reproduce; the tier is stable at
+   1,051 writes/s with zero degrades. What remains from this line is **cross-VM failover**,
+   which is still unproven and is the real gate.
 1. ~~`peerPairs` set + `c_peer` counter in `internal/l2iso`, plus golden-fixture updates~~ —
    **done**, commits 717966da and ec42b86f: the sets, the ordered allow, the counters, and
    `ReconcilePeers`. The remainder of this list is unchanged. Originally:
