@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -551,5 +552,59 @@ func TestSpawnPathOrderingIsFenced(t *testing.T) {
 	}
 	if stop < 0 || rel > stop {
 		t.Fatalf("revoke before the teardown, so a teardown failure cannot leave a live credential behind (rel=%d stop=%d)", rel, stop)
+	}
+}
+
+// REAL S3 sends a namespace on the root element, and Go's decoder resolves it
+// into Name.Space while ALSO keeping the literal xmlns attribute — so a naive
+// re-encode declares it twice and every strict parser rejects the document.
+//
+// This test exists because the unit tests above did NOT catch that: their
+// fixtures had no xmlns. The live probe did, and celld reported it as
+// "bucket unavailable or inaccessible", which reads like a bucket fault and is
+// not one.
+func TestGatewayReencodesTheNamespaceExactlyOnce(t *testing.T) {
+	resetCellS3(t)
+	const real = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><Prefix>orgs/org_1/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>orgs/org_1/log/1.ltx</Key><LastModified>2026-08-28T00:00:00.000Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>9</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>`
+
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, real)
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
+	body := rec.Body.String()
+
+	if n := strings.Count(body, "xmlns="); n != 1 {
+		t.Fatalf("xmlns declared %d times, want exactly 1:\n%s", n, body)
+	}
+	if !strings.Contains(body, `xmlns="http://s3.amazonaws.com/doc/2006-03-01/"`) {
+		t.Fatalf("the namespace was lost:\n%s", body)
+	}
+	// It still has to be a VALID document, and the keys still have to be
+	// unscoped — the fix must not have traded one for the other.
+	var parsed struct {
+		XMLName  xml.Name
+		Prefix   string
+		Contents []struct {
+			Key  string
+			ETag string
+			Size int
+		}
+	}
+	if err := xml.Unmarshal([]byte(body), &parsed); err != nil {
+		t.Fatalf("the rewritten document does not parse: %v\n%s", err, body)
+	}
+	if parsed.Prefix != "" || len(parsed.Contents) != 1 || parsed.Contents[0].Key != "log/1.ltx" {
+		t.Fatalf("keys not unscoped: prefix=%q contents=%+v", parsed.Prefix, parsed.Contents)
+	}
+	if parsed.Contents[0].ETag != `"abc"` || parsed.Contents[0].Size != 9 {
+		t.Fatalf("neighbouring fields damaged: %+v", parsed.Contents[0])
 	}
 }

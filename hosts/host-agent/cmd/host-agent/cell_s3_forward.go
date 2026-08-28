@@ -327,10 +327,35 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			stack = append(stack, t.Name.Local)
+			// Go's decoder RESOLVES the namespace into Name.Space and ALSO keeps
+			// the literal xmlns attribute. Re-encoding that token writes both, so
+			// the document comes out with xmlns declared twice and every strict
+			// parser rejects it.
+			//
+			// Found by the live probe, not by a unit test: real S3 sends
+			// `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
+			// and celld's Rust parser refused it with "duplicated attribute,
+			// previous declaration at position 17" — which reads like a bucket
+			// fault and is not one.
+			//
+			// Clearing Space and keeping the attribute preserves the namespace
+			// exactly as it arrived, which is what a proxy owes its caller.
+			t.Name.Space = ""
+			for i := range t.Attr {
+				if t.Attr[i].Name.Space == "xmlns" {
+					continue // keep prefixed declarations spelled as they arrived
+				}
+				t.Attr[i].Name.Space = ""
+			}
+			tok = t
 		case xml.EndElement:
 			if len(stack) > 0 {
 				stack = stack[:len(stack)-1]
 			}
+			// Must match the start tag this encoder just wrote, or the document
+			// closes an element it never opened.
+			t.Name.Space = ""
+			tok = t
 		case xml.CharData:
 			if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
 				v := string(t)

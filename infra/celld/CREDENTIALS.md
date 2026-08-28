@@ -170,3 +170,79 @@ guest                     host gateway                     provider
 
 Still to wire: minting on the spawn path and releasing on teardown, and bringing
 the listener up from the agent's boot sequence.
+
+
+## Proven against real celld, 2026-08-28
+
+Real celld v0.3.0, through the real gateway, against the real bucket, on a
+virgin prefix.
+
+```
+celld output:
+  INFO object_store::aws::builder: Using Static credential provider
+  Error: read s3://daytonah/deploy/current.json: no such key
+PASS: celld's conditional-write storage probe succeeded THROUGH the gateway
+```
+
+`no such key` on `deploy/current.json` is the success signal: storage validated,
+credentials resolved, and the only thing missing is an application the probe
+never deploys.
+
+### The assumption that needed measuring
+
+Whether celld's S3 client signs with `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`. If it
+did, every body would arrive chunk-framed and the gateway would have to de-frame
+it before forwarding. Recorded from a live node:
+
+```
+GET    /bkt?list-type=2      sha256=e3b0c442…  (empty-body hash)
+PUT    /bkt/probe/cas-…      sha256=35712e46…  signed: host;if-none-match;…
+PUT    /bkt/probe/cas-…      sha256=4d614af2…  signed: host;if-none-match;…
+DELETE /bkt/probe/cas-…      sha256=e3b0c442…
+```
+
+**A real hex SHA-256 per request, never a streaming marker.** That is exactly
+what the gateway's `isHexSHA256` check already accepts, and it also confirms
+`Using Static credential provider` — celld reads the credential once from the
+environment and never refreshes it, which is why an expiring credential (had
+Scaleway offered one) would not have worked anyway.
+
+### celld's own storage probe is the strongest test here
+
+celld refuses to start against a bucket that does not honour conditional writes:
+it PUTs one key twice with `If-None-Match` and requires the second to fail.
+Its refusal names the stake exactly — *"the store accepts If-Match / If-None-Match
+and does not enforce it, so two nodes can own one cell."*
+
+That probe runs **through the gateway**, so passing it is a direct test that the
+conditional headers survive the re-sign. Nothing else in this design is as
+load-bearing.
+
+### And the bug it caught, which the unit tests could not
+
+The first live run failed with:
+
+```
+Error: bucket unavailable or inaccessible: s3://daytonah
+  Generic S3 error: Got invalid list response:
+  error while parsing attribute: position 65: duplicated attribute,
+  previous declaration at position 17
+```
+
+Which reads like a bucket fault and is not one. Real S3 sends
+`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`; Go's XML
+decoder resolves that namespace into `Name.Space` **and** keeps the literal
+`xmlns` attribute, so re-encoding the token declares it twice. Every fixture in
+the unit tests had no `xmlns`, so every one of them passed.
+
+Fixed by clearing `Name.Space` and keeping the attribute, which reproduces the
+namespace exactly as it arrived — what a proxy owes its caller. There is now a
+unit test using a real S3 response, asserting `xmlns` appears exactly once and
+that the document still parses with its keys unscoped.
+
+### One thing worth knowing for peering
+
+A started node writes `fleet/peer-auth.json` under its prefix — celld's peers
+authenticate to each other through a bucket-stored secret. Per-org prefixes
+therefore also scope who can join whose ensemble, which is a second reason the
+prefix is the right boundary.
