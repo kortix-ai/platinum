@@ -1,0 +1,131 @@
+# Operating cell runners
+
+Every entry here is a failure that was actually produced and watched, not one
+imagined while writing the code. The symptom column is what an operator sees
+first, which is rarely the same as the cause.
+
+**The runtime is OFF by default** (`flags.cell_runtime_enabled`). A create with
+`runtime: 'cell'` is refused `501 runtime_not_enabled` until it is turned on for
+an environment. Nothing below applies to a fleet that has not done that.
+
+---
+
+## Writes went from ~4 ms to ~90 ms and nothing is broken
+
+Look for this in the node's log:
+
+```
+WARN celld::node_log: log ensemble degraded; acks ride the bucket
+     epoch=1 why="gray follower <node> evicted"
+```
+
+The fleet ack tier has collapsed to bucket acks. Every durable write now pays
+the provider's fixed commit cost instead of a peer's fsync. **The cell keeps
+working.** Nothing 500s, nothing pages, and read latency is unchanged — which is
+why this is the failure most likely to run for weeks unnoticed.
+
+`gray follower evicted` has exactly one meaning: **an ensemble member's
+advertised address could not be reached.** Three causes produce it identically:
+
+| cause | check |
+|---|---|
+| the peer allowlist has no entry for the pair | `nft list set bridge pt_l2_v1 peer_pairs` |
+| the node advertises loopback | `grep advertise /var/log/celld-boot.log` — must be the guest IP, not `127.0.0.1` |
+| the prefix holds a DEAD node's address | `aws s3 ls s3://<bucket>/orgs/<org>/nodes/` — stale entries from a failed formation |
+
+For the first: the control plane only pairs sandboxes that are same-org, both
+`runtime='cell'`, both `running`, **and on the same host**. If one moved hosts,
+the pair is gone by design and cannot be restored by peering.
+
+> `fleet acks enabled` in the log does NOT mean the peer is reachable.
+> Membership comes from the bucket, and a node names its peers before speaking
+> to any of them. Only the absence of `acks ride the bucket`, seconds later,
+> tells you peering is working.
+
+---
+
+## A cell cannot reach storage at all
+
+Symptom: the guest logs `Generic S3 error`, or `bucket unavailable or
+inaccessible`. Look at the HOST log, not the guest's — the guest is told nothing
+useful on purpose:
+
+```
+[cell-s3] WARN upstream PUT /<bucket>/orgs/<org>/... failed for sandbox <id>: <cause>
+[cell-s3] refused GET <key> for sandbox <id>: <cause>
+```
+
+The first is the gateway failing to reach the provider — DNS, IPv6 with no
+route, credentials, the provider itself. The second is the gateway refusing:
+the prefix fence, an unknown key, or a source address that is not the one the
+control plane assigned that sandbox.
+
+If there is **no `[cell-s3]` line at all**, the gateway never started. It refuses
+to start without complete `PT_S3_*`, and a host without them does not advertise
+the `isolate` runner, so it should not have been given a cell in the first place.
+
+---
+
+## Every cell on a host started returning AccessDenied after a deploy
+
+This was a real bug, fixed on 2026-08-28. Credentials are now DERIVED from a
+per-host secret plus the sandbox id, and `recoverCellS3Identities()` re-registers
+running cells at boot, so a restart is transparent.
+
+If it happens again, check in this order:
+
+1. `/var/platinum/cell-s3-host-secret` — if it is missing or was replaced, every
+   credential on the host changes and every running cell breaks. It is written
+   once, atomically, `0600`. **Back it up with the host, and never copy it
+   between hosts**: two hosts sharing it means one host's secret mints the
+   other's credentials.
+2. `<data root>/vms/<id>/cell-org` — the marker recovery reads. No marker means
+   the agent does not know that sandbox is a cell and will not restore it.
+3. `[cell-s3] restored N cell credential(s) after restart` in the agent log at
+   boot. Absent with cells running is the bug.
+
+---
+
+## Losing a host
+
+**Up to ~16% of acknowledged writes are lost.** Measured, 5 runs of 200
+fleet-acked writes with both nodes killed: 1.5%, 3.0%, 15.0%, 16.0%, 16.0%.
+
+This is not a bug and there is no setting that improves it. Peering is same-host
+by construction — a bridge spans one machine — so both members die together and
+what survives is whatever reached the bucket. A fleet ack means a PEER has the
+write, not the provider.
+
+Losing one microVM of a pair loses nothing (200/200). Losing the box does not
+have that property. If a workload cannot accept it, it should not be on a cell
+until peers can span hosts.
+
+---
+
+## Never reuse a bucket prefix after a failed formation
+
+A prefix keeps `nodes/` records of node ids and their advertised addresses. A
+node that died without cleaning up leaves an address nobody can reach, and the
+next formation on that prefix degrades on it — the `gray follower` line above.
+
+Each org gets its own prefix, applied by the gateway from the sandbox row, so
+this only arises within one org. After a failed formation, clear that prefix's
+`log/` and `nodes/` records rather than restarting into them.
+
+---
+
+## What to watch
+
+There are no dashboards for this yet. The signals that exist:
+
+| where | signal |
+|---|---|
+| node log | `acks ride the bucket` — the tier degraded; the quiet one |
+| host log | `[cell-s3] WARN upstream` — storage unreachable |
+| host log | `[cell-s3] refused` — the fence or an unknown credential |
+| host log | `[cell-s3] restored N cell credential(s)` — expected at every boot with cells |
+| nftables | `nft list counters table bridge pt_l2_v1` — `c_peer` vs `c_xtenant` |
+
+`c_peer` counts frames the allowlist ALLOWED; `c_xtenant` counts guest-to-guest
+frames DROPPED. A pair that should be peering and shows no `c_peer` growth has
+no allowlist entry.

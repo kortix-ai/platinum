@@ -340,7 +340,65 @@ refused the deploy until it was run from inside the guest namespace whose
 credential it used, which is the binding doing its job.
 
 The pair is what makes either half mean anything: with the allowlist the fleet
-tier holds, without it the same two nodes fall back to the bucket. What remains
-unproven is only the dev HOST specifically — real microVMs, the CP's own
-heartbeat, and the agent's own reconcile loop, rather than the same code driven
-from a test.
+tier holds, without it the same two nodes fall back to the bucket.
+
+### And the claim all of it exists for
+
+```
+TestAckedWriteSurvivesLosingItsNode
+
+  [host-agent] l2iso: peers reconciled over 1 group(s) (+2/-0 pairs, +2/-0 ips)
+  agent's own setPeerGroups + reconcilePeerSets opened the path on a real kernel
+  fleet acks holding on both nodes
+  acked 200 writes through node A
+  SIGKILL node A
+  200/200 acknowledged writes survived — survivor reports {"n":200}
+```
+
+The writes went through a real Durable Object doing `blockConcurrencyWhile`
+around a SQLite read-modify-write, and the survivor was asked over HTTP like any
+client would.
+
+This one also closes the last seam. The peer elements were not installed by the
+test: they came from **`setPeerGroups` + `reconcilePeerSets`**, the two functions
+the heartbeat actually calls, fed the wire shape the control plane actually
+produces, shelling out to a real `nft`. Those two had only ever run against a
+recorder.
+
+### The complete failure table, and the half that is NOT good news
+
+| what dies | acked | survived | lost | |
+|---|---:|---:|---:|---|
+| two nodes in ONE microVM (loopback peering) | 2,874 | 1,804 | **37.2%** | one failure domain |
+| one node, bucket acks only | 34 | 34 | 0% | but 6 writes/s |
+| **one microVM of a cross-VM pair** | 200 | 200 | **0%** | what peering buys |
+| **the whole host** (both microVMs) | 200 | 168–197 | **1.5–16%** | 5 samples |
+
+The last row is the one to read twice. `peerGroupsForHost` groups by `host_id`,
+so two peered cells are two microVMs on ONE machine — deliberately, because a
+bridge is the only path the allowlist can open. **Peering protects against
+losing a microVM or a process. It does not protect against losing the box.**
+
+When the box goes, what is left is whatever reached the bucket, and that is
+neither small nor stable:
+
+```
+5 runs, 200 fleet-acked writes each, SIGKILL to BOTH nodes
+  lost 6 (3.0%)  lost 30 (15.0%)  lost 3 (1.5%)  lost 32 (16.0%)  lost 32 (16.0%)
+```
+
+The variance is the finding rather than noise: a fleet ack returns as soon as
+the PEER has the write on disk, and the bucket is behind by whatever has not
+been uploaded yet, so where the kill lands in the LTX segment cycle decides the
+number.
+
+So the honest one-line summary of this design is: **an acknowledged write
+survives losing a microVM, and up to ~16% of them do not survive losing the
+host.** Anything stronger needs peers on DIFFERENT hosts, which this allowlist
+cannot reach — a bridge spans one machine — and is therefore a different piece
+of work rather than a tuning parameter.
+
+### What is still unproven
+
+The dev HOST specifically: real microVMs, the CP's own heartbeat, and the
+agent's own 60s tick, rather than the same code driven from a test.

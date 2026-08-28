@@ -49,6 +49,9 @@ celld deploy . --bucket s3://YOUR-BUCKET/orgs/<org_id> \
 The gateway scopes the prefix per org; the guest addresses its namespace from
 the root and never learns that a prefix exists.
 
+See [RUNBOOK.md](RUNBOOK.md) for the failure modes and what each one looks like
+from the outside.
+
 ## Measured behaviour
 
 | | |

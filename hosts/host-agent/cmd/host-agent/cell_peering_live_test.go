@@ -844,3 +844,149 @@ func TestTeardownRevocationOnARealKernel(t *testing.T) {
 	}
 	t.Log("recycled TAP name + address, different org, peered with nobody: path still CLOSED")
 }
+
+// HOST DEATH, which is the failure the shipped topology does NOT protect
+// against — and the number nobody had measured.
+//
+// peerGroupsForHost groups by host_id: two peered cells are two microVMs on ONE
+// machine. That is deliberate (the bridge is the only path the allowlist can
+// open) and it means the 200/200 result covers microVM and process death, not
+// the loss of the box. Lose the host and both members go together; what is left
+// is whatever reached the bucket.
+//
+// So this kills BOTH nodes and asks a fresh one what survived. The answer is the
+// real worst-case RPO of the design as built, and it belongs in the docs next to
+// the 200/200 rather than being inferred from it.
+func TestWhatSurvivesLosingTheWholeHost(t *testing.T) {
+	if os.Getenv("PT_L2_LIVE") != "1" || os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("needs PT_L2_LIVE=1 + PT_CELL_LIVE=1 + PT_S3_* + celld")
+	}
+	cfg := cellS3ConfigFromEnv()
+	celldBin := os.Getenv("PT_CELLD_BIN")
+	if celldBin == "" {
+		celldBin = "/usr/local/bin/celld"
+	}
+	project := os.Getenv("PT_CELL_WORKER")
+	if project == "" {
+		project = "/worker"
+	}
+	if cfg.Bucket == "" {
+		t.Fatal("PT_S3_* required")
+	}
+
+	liveTopology(t)
+	resetCellS3(t)
+	if err := startCellS3Gateway(cfg); err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	t.Cleanup(func() {
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	org := fmt.Sprintf("host%d", time.Now().UnixNano()%100000)
+	idA, err := mintCellS3Identity("sbx_host_a", org, liveIP1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := mintCellS3Identity("sbx_host_b", org, liveIP2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("org prefix: %s", cellS3Prefix(org))
+
+	setPeerGroups([]peerGroupWire{{ID: org, Sandboxes: []string{"sbx_host_a", "sbx_host_b"}}})
+	setVMsByID(t, map[string]*vmEntry{
+		"sbx_host_a": {tapName: liveTap1, ip: liveIP1},
+		"sbx_host_b": {tapName: liveTap2, ip: liveIP2},
+	})
+	reconcilePeerSets()
+
+	envA := cellS3GuestEnv(idA, cfg)
+	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
+		"--bucket", "s3://"+cfg.Bucket, "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
+	dep.Env = append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+idA.AccessKey, "AWS_SECRET_ACCESS_KEY="+idA.SecretKey, "AWS_REGION="+cfg.Region)
+	if out, err := dep.CombinedOutput(); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	cA, logA := liveStartCelld(t, liveNS1, liveIP1, idA, cfg, celldBin, "host-a")
+	cB, logB := liveStartCelld(t, liveNS2, liveIP2, idB, cfg, celldBin, "host-b")
+
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		ab, _ := os.ReadFile(logA)
+		bb, _ := os.ReadFile(logB)
+		if strings.Contains(string(ab), "fleet acks enabled") && strings.Contains(string(bb), "fleet acks enabled") &&
+			!strings.Contains(string(ab), "acks ride the bucket") {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+
+	const writes = 200
+	acked := 0
+	for i := 0; i < writes; i++ {
+		out, err := liveRun(t, "ip", "netns", "exec", liveNS1,
+			"curl", "-sS", "-m", "10", fmt.Sprintf("http://%s:8080/inc?c=hostloss", liveIP1))
+		if err != nil || !strings.Contains(out, `"n"`) {
+			break
+		}
+		acked++
+	}
+	if acked == 0 {
+		t.Fatal("no writes were acknowledged; there is nothing to measure")
+	}
+	t.Logf("acked %d fleet-acked writes", acked)
+
+	// ── THE HOST DIES. Both members, at once, uncleanly. ────────────────────
+	_ = cA.Process.Signal(syscall.SIGKILL)
+	_ = cB.Process.Signal(syscall.SIGKILL)
+	t.Log("SIGKILL BOTH nodes — the whole host is gone")
+	time.Sleep(3 * time.Second)
+
+	// ── a replacement node, as the CP would place elsewhere ─────────────────
+	//
+	// Same bucket prefix, fresh node id: this is the cell being restored from
+	// object storage, which is all that is left.
+	cC, logC := liveStartCelld(t, liveNS2, liveIP2, idB, cfg, celldBin, "host-c")
+	t.Cleanup(func() { _ = cC.Process.Kill() })
+
+	var got string
+	until := time.Now().Add(150 * time.Second)
+	for time.Now().Before(until) {
+		out, err := liveRun(t, "ip", "netns", "exec", liveNS2,
+			"curl", "-sS", "-m", "10", fmt.Sprintf("http://%s:8080/?c=hostloss", liveIP2))
+		if err == nil && strings.Contains(out, `"n"`) {
+			got = out
+			break
+		}
+		time.Sleep(3 * time.Second)
+	}
+	if got == "" {
+		cc, _ := os.ReadFile(logC)
+		t.Fatalf("the replacement node never served the cell:\n%s", tailLines(string(cc), 15))
+	}
+
+	var survived int
+	fmt.Sscanf(strings.TrimSpace(strings.ReplaceAll(got, " ", "")), `{"n":%d}`, &survived)
+	lost := acked - survived
+	pct := 100.0 * float64(lost) / float64(acked)
+	t.Logf("HOST-DEATH RPO: acked %d, survived %d, LOST %d (%.1f%%) — survivor reports %s",
+		acked, survived, lost, pct, strings.TrimSpace(got))
+
+	// No pass/fail threshold on the number: it is a MEASUREMENT of a limit the
+	// design has by construction, not a regression gate. What must hold is that
+	// the cell came back at all and did not come back with MORE than was acked,
+	// which would mean it served a write that was never acknowledged.
+	if survived > acked {
+		t.Fatalf("the survivor reports %d writes but only %d were acknowledged", survived, acked)
+	}
+	if survived == 0 {
+		t.Fatal("NOTHING survived losing the host — the bucket tier is not doing its job")
+	}
+}
