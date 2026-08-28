@@ -38,6 +38,7 @@ import {
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
+import { rejectedCellEnvKeys } from '../cellStorage';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
@@ -2155,6 +2156,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!runtimeAvailable(runtime)) {
       return c.json({ error: `runtime '${runtime}' is registered but not yet supported`, code: 'runtime_not_implemented' }, 501);
     }
+    // A runtime whose storage the HOST manages will not take storage settings
+    // from the caller. Not a style rule: the runner reads its configuration
+    // from the environment, so one of these entries is an instruction to ignore
+    // the on-host gateway that scopes it to this org's prefix — either by
+    // supplying a different credential or, worse, by moving the endpoint so the
+    // request never reaches the gateway at all. See src/cellStorage.ts.
+    //
+    // The host-agent applies the managed values last and wins regardless. This
+    // refusal exists so the caller is TOLD, rather than having their value
+    // silently discarded and wondering why their bucket is empty.
+    const rejectedEnv = rejectedCellEnvKeys(runtime, raw.envVars);
+    if (rejectedEnv.length) {
+      return c.json({
+        error: `runtime '${runtime}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
+        code: 'runtime_manages_storage',
+        keys: rejectedEnv,
+      }, 400);
+    }
 
     // Inline-image flow: build (or cache-hit) the template first, then fall
     // through to the normal sandbox-create path with the resolved template_id.
@@ -2953,8 +2972,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
+              runtime, orgId: auth.orgId,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}) }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+              // Which backend to run, and whose prefix its storage belongs to.
+              // The host mints this sandbox's gateway credential from the ORG —
+              // never from anything the guest can influence — which is the same
+              // split the peer allowlist uses: the CP decides identity, the host
+              // enforces it, the guest is never asked. Additive on the wire; an
+              // agent that predates the field ignores it and boots a microVM,
+              // which is what every row is today.
+              runtime, orgId: auth.orgId,
               // Applied to the TAP before the VM starts — see startVM in the
               // host-agent. A failure there fails the START rather than
               // downgrading to open egress.

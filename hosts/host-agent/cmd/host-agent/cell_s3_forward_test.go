@@ -445,3 +445,111 @@ func TestCellS3ListenerIsBridgeBoundAndFirewalled(t *testing.T) {
 		t.Fatal("cell gateway and egress proxy cannot share a port")
 	}
 }
+
+// ── spawn-path wiring ───────────────────────────────────────────────────────
+
+func TestCellRuntimeManagesStorageMatchesTheCP(t *testing.T) {
+	// The agent has no runtime registry, so this one string is the only fact the
+	// two sides share. storageIsHostManaged() in apps/api/src/cellStorage.ts
+	// keys off runnerKind 'isolate', and 'cell' is its only member.
+	if !cellRuntimeManagesStorage("cell") {
+		t.Fatal("a cell must have host-managed storage")
+	}
+	for _, r := range []string{"", "microvm", "wasm", "container", "CELL"} {
+		if cellRuntimeManagesStorage(r) {
+			t.Fatalf("%q must not take the host-managed path", r)
+		}
+	}
+}
+
+// A cell that boots without its storage environment reads the ambient one,
+// which on this host is nothing — so it comes up, reports healthy, and silently
+// never replicates. Refusing to start is the only outcome that surfaces it.
+func TestPrepareCellStorageRefusesWithoutAnOrg(t *testing.T) {
+	resetCellS3(t)
+	if _, err := prepareCellStorage("sbx_A", ""); err == nil {
+		t.Fatal("no org means no prefix to fence against — the spawn must fail")
+	}
+	// And nothing was minted on the way to that refusal.
+	cellS3Mu.RLock()
+	n := len(cellS3BySandbox)
+	cellS3Mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("a refused prepare left %d identity/identities behind", n)
+	}
+}
+
+// The credential is minted unbound because allocIP has not run at
+// sandbox.create time, and bound the moment the TAP exists — before CH starts.
+func TestBindCellS3IdentityIPClosesTheWindow(t *testing.T) {
+	resetCellS3(t)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "")
+	if id.GuestIP != "" {
+		t.Fatal("mint at create time cannot know an address yet")
+	}
+	bindCellS3IdentityIP("sbx_A", "10.42.0.7")
+	if lookupCellS3Identity(id.AccessKey).GuestIP != "10.42.0.7" {
+		t.Fatal("the binding did not take")
+	}
+	// And an unbound identity really does accept before binding, so the window
+	// is real and closing it is what makes it safe.
+	now := time.Now().UTC()
+	r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+	r.RemoteAddr = "10.42.0.99:1"
+	if _, err := authenticateCellS3(r, cellS3TestRegion, now); err == nil {
+		t.Fatal("after binding, a foreign source must be refused")
+	}
+}
+
+func TestBindCellS3IdentityIPIsANoOpForEverythingElse(t *testing.T) {
+	resetCellS3(t)
+	bindCellS3IdentityIP("sbx_NONE", "10.42.0.7") // no identity: must not panic
+	bindCellS3IdentityIP("", "10.42.0.7")
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	bindCellS3IdentityIP("sbx_A", "") // empty address must not clear a binding
+	if lookupCellS3Identity(id.AccessKey).GuestIP != "10.42.0.5" {
+		t.Fatal("an empty bind cleared a live binding")
+	}
+}
+
+// Source fences on the two orderings that cannot be exercised without a host,
+// and that would each be silent if they regressed.
+func TestSpawnPathOrderingIsFenced(t *testing.T) {
+	src := srcOf(t, "main.go")
+
+	// The managed env must be folded in AFTER the caller's, or a caller-supplied
+	// AWS_* wins and the gateway is bypassed.
+	stash := strings.Index(src, "pendingEnvVars[p.SandboxID] = env")
+	fold := strings.Index(src, "for k, v := range managed {")
+	if stash < 0 || fold < 0 || fold > stash {
+		t.Fatalf("managed storage env must be applied after the caller's and before the stash (fold=%d stash=%d)", fold, stash)
+	}
+
+	// The IP binding must land after setupTAP (there is no address before it)
+	// and before the VM is launched (or a guest could send while unbound).
+	tap := strings.Index(src, "if err := setupTAP(tapName, mac, ip); err != nil {")
+	bind := strings.Index(src, "bindCellS3IdentityIP(sandboxID, ip)")
+	if tap < 0 || bind < 0 || bind < tap {
+		t.Fatalf("the credential must be bound after setupTAP (tap=%d bind=%d)", tap, bind)
+	}
+
+	// Revocation must be on the delete path, above the teardown that can fail.
+	// Scoped to the delete case: stopVM is called from several handlers, and an
+	// unscoped Index would compare against whichever came first in the file.
+	del := strings.Index(src, `case "sandbox.delete":`)
+	if del < 0 {
+		t.Fatal("sandbox.delete handler not found")
+	}
+	block := src[del:]
+	if end := strings.Index(block, "\n\tcase \""); end > 0 {
+		block = block[:end]
+	}
+	rel := strings.Index(block, "releaseCellS3Identity(p.SandboxID)")
+	stop := strings.Index(block, "stopVM(p.SandboxID)")
+	if rel < 0 {
+		t.Fatal("sandbox.delete must revoke this sandbox's storage credential")
+	}
+	if stop < 0 || rel > stop {
+		t.Fatalf("revoke before the teardown, so a teardown failure cannot leave a live credential behind (rel=%d stop=%d)", rel, stop)
+	}
+}

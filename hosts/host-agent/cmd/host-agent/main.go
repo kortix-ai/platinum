@@ -2375,6 +2375,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// with a locked-down policy never had a route out — not even for
 			// the duration of its own boot.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// Execution backend, and the org whose storage prefix this sandbox
+			// belongs to. Both absent on a CP that predates them, which reads as
+			// "microvm" and no host-managed storage — today's behaviour for every
+			// row. See cell_s3_gateway.go.
+			Runtime string `json:"runtime,omitempty"`
+			OrgID   string `json:"orgId,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2403,9 +2409,34 @@ func handle(ctx context.Context, c hostCommand) {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
-		if p.EnvVars != nil {
+		//
+		// A host-managed-storage runtime has its storage settings applied HERE,
+		// on top of whatever the caller sent, and the order is the point: the
+		// runner reads its configuration from the environment, so a caller-set
+		// AWS_* or CELLD_ENDPOINT is an instruction to ignore the gateway that
+		// scopes it to its org's prefix. The CP refuses those keys with a 400
+		// (src/cellStorage.ts) so the caller is told rather than surprised — but
+		// this agent must not DEPEND on that, because a CP too old to refuse is
+		// exactly the rollout window where it would matter.
+		env := p.EnvVars
+		if cellRuntimeManagesStorage(p.Runtime) {
+			managed, err := prepareCellStorage(p.SandboxID, p.OrgID)
+			if err != nil {
+				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
+				break
+			}
+			if env == nil {
+				env = map[string]string{}
+			} else {
+				env = cloneStringMap(env)
+			}
+			for k, v := range managed {
+				env[k] = v
+			}
+		}
+		if env != nil {
 			envVarsMu.Lock()
-			pendingEnvVars[p.SandboxID] = p.EnvVars
+			pendingEnvVars[p.SandboxID] = env
 			envVarsMu.Unlock()
 		}
 		// Warm-pool snapshot builders set skipVirtiofs=true. CH snapshot/restore
@@ -2556,6 +2587,13 @@ func handle(ctx context.Context, c hostCommand) {
 				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
 			break
 		}
+		// Revoke this sandbox's storage credential before anything else, and
+		// unconditionally: it costs nothing when there is none, and a credential
+		// that outlives its sandbox is one waiting to be inherited by whatever
+		// reuses the guest address — the same hazard the peer allowlist has at
+		// L2 (see l2iso.go). Placed above the refusal-free part of the teardown
+		// so a later failure cannot leave it behind.
+		releaseCellS3Identity(p.SandboxID)
 		stopVM(p.SandboxID)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
@@ -4743,6 +4781,12 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	// Pin this sandbox's storage credential to the address it just got. Minted
+	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
+	// before cloud-hypervisor launches, so the unbound window never overlaps a
+	// running guest. A no-op for every sandbox that has no cell identity, which
+	// is all of them today.
+	bindCellS3IdentityIP(sandboxID, ip)
 	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
 	// launched. Doing it here rather than after the boot is the whole point: a
 	// policy installed once the guest is running has already lost, because the

@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -465,4 +466,88 @@ func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
 		"AWS_SECRET_ACCESS_KEY": id.SecretKey,
 		"AWS_REGION":            cfg.Region,
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Spawn-path wiring
+// ---------------------------------------------------------------------------
+
+// cellRuntimeManagesStorage mirrors storageIsHostManaged() in the CP
+// (apps/api/src/cellStorage.ts). The agent does not have the runtime registry,
+// so this is the one place the two are allowed to know the same fact — and it
+// is a single string rather than a rule, so there is nothing to drift.
+func cellRuntimeManagesStorage(runtime string) bool { return runtime == "cell" }
+
+// prepareCellStorage brings the gateway up if it is not already, opens its port
+// to the sandbox subnet, mints this sandbox's identity, and returns the
+// environment the guest boots with.
+//
+// EVERY FAILURE HERE FAILS THE SPAWN. A cell that boots without its storage
+// environment reads the ambient one instead — which on this host is nothing, so
+// it would come up, report healthy, and silently never replicate. Refusing to
+// start is the only outcome that surfaces the problem while it is still cheap.
+func prepareCellStorage(sandboxID, orgID string) (map[string]string, error) {
+	if orgID == "" {
+		// Without an org there is no prefix, and without a prefix the fence has
+		// nothing to fence against. A CP too old to send it lands here.
+		return nil, fmt.Errorf("no org on the create payload — cannot scope this sandbox's storage")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if err := startCellS3Gateway(cfg); err != nil {
+		return nil, err
+	}
+	if err := ensureCellS3Input(); err != nil {
+		// The listener is up but nothing can reach it. Same reasoning: a guest
+		// that cannot reach its gateway looks healthy and replicates nothing.
+		return nil, err
+	}
+	// Minted WITHOUT a source binding: at create time the guest has no address
+	// yet — allocIP runs later, in startVM. bindCellS3IdentityIP closes it the
+	// moment the TAP exists, which is before cloud-hypervisor launches and
+	// therefore before the guest could send anything.
+	id, err := mintCellS3Identity(sandboxID, orgID, "")
+	if err != nil {
+		return nil, err
+	}
+	return cellS3GuestEnv(id, cfg), nil
+}
+
+// cellS3ConfigFromEnv reads the provider credential this host already holds for
+// its own CAS traffic. Deliberately the SAME credential rather than a second
+// one: a separate key would be a second thing to rotate and a second thing to
+// leak, and the gateway is what makes it safe to share — the guest never sees
+// it either way.
+func cellS3ConfigFromEnv() cellS3Config {
+	return cellS3Config{
+		Endpoint:  os.Getenv("PT_S3_ENDPOINT"),
+		Region:    os.Getenv("PT_S3_REGION"),
+		Bucket:    os.Getenv("PT_S3_BUCKET"),
+		AccessKey: os.Getenv("PT_S3_ACCESS_KEY"),
+		SecretKey: os.Getenv("PT_S3_SECRET_KEY"),
+	}
+}
+
+// bindCellS3IdentityIP pins a minted credential to the address the agent just
+// allocated. Called from the spawn path once the TAP exists and BEFORE the VM
+// is launched, so the window in which the credential is unbound never overlaps
+// a running guest.
+//
+// A sandbox with no cell identity is the common case and a no-op.
+func bindCellS3IdentityIP(sandboxID, ip string) {
+	if sandboxID == "" || ip == "" {
+		return
+	}
+	cellS3Mu.Lock()
+	defer cellS3Mu.Unlock()
+	if id, ok := cellS3BySandbox[sandboxID]; ok && id.GuestIP != ip {
+		id.GuestIP = ip
+	}
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
