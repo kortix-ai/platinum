@@ -162,8 +162,12 @@ fuse_smoke() {
   cleanup_smoke() {
     if mountpoint -q "$mountpoint" 2>/dev/null; then
       fusermount3 -u "$mountpoint" >/dev/null 2>&1 || umount -l "$mountpoint" >/dev/null 2>&1 || true
+      for _ in 1 2 3 4 5; do mountpoint -q "$mountpoint" || break; sleep 1; done
     fi
-    rm -rf "$temp"
+    # Never recurse through a mount that resisted both normal and lazy
+    # unmount. The :memory: backend holds no user data, but leaving the private
+    # directory is safer than deleting through an unexpectedly live FUSE view.
+    mountpoint -q "$mountpoint" 2>/dev/null || rm -rf "$temp"
   }
   fail_smoke() { cleanup_smoke; reason "$1"; }
   # Keep all cache writes outside the host root filesystem and bound the smoke.

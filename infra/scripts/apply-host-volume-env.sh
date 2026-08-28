@@ -96,7 +96,7 @@ if ":" in host:
     host = "[" + host + "]"
 if port is not None:
     host += ":" + str(port)
-path = u.path.rstrip("/")
+path = (u.path + ((";" + u.params) if u.params else "")).rstrip("/")
 canonical = scheme + "://" + host + path
 fields = [canonical, region.strip(), bucket.strip(), prefix.strip("/")]
 if any(not f or "\x00" in f for f in fields):

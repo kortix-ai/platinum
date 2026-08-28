@@ -55,6 +55,9 @@ func TestInitialRegisterRetriesLiveBootstrapOnlyAfterPersistedKey401(t *testing.
 	if out.ID != "host_test" || out.ApiKey != "pt_live_replacement" {
 		t.Fatalf("fallback response was not decoded: %#v", out)
 	}
+	if adminToken != persisted {
+		t.Fatalf("adminToken=%q after fallback; single-use bootstrap token must not remain installed", adminToken)
+	}
 }
 
 func TestInitialRegisterPrefersPersistedKeyWhenItWorks(t *testing.T) {

@@ -25,7 +25,13 @@ export function canonicalSharedVolumeEndpoint(endpoint: string): string | null {
     if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
       || parsed.username || parsed.password || !parsed.hostname || parsed.search || parsed.hash) return null;
     const scheme = parsed.protocol.toLowerCase();
-    const hostname = parsed.hostname.toLowerCase();
+    // WHATWG URL keeps brackets in `.hostname` for IPv6, while Go net/url and
+    // Python urllib expose the bare address. Strip before applying the one
+    // canonical bracket pair shared by all three implementations.
+    const parsedHostname = parsed.hostname.toLowerCase();
+    const hostname = parsedHostname.startsWith('[') && parsedHostname.endsWith(']')
+      ? parsedHostname.slice(1, -1)
+      : parsedHostname;
     const host = hostname.includes(':') ? `[${hostname}]` : hostname;
     const defaultPort = (scheme === 'https:' && parsed.port === '443') || (scheme === 'http:' && parsed.port === '80');
     const port = parsed.port && !defaultPort ? `:${parsed.port}` : '';

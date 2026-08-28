@@ -6182,9 +6182,10 @@ func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	prior := adminToken
 	adminToken = bootstrap
 	retryErr := postJSON("/internal/hosts/register", body, out)
-	if retryErr != nil {
-		adminToken = prior
-	}
+	// The bootstrap token is single-use and scoped only to this retry. Restore
+	// the persisted credential on every outcome; register() installs the fresh
+	// response ApiKey after a successful bootstrap claim.
+	adminToken = prior
 	return retryErr
 }
 

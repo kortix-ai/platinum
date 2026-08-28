@@ -39,7 +39,8 @@ grep -Fq 'configuredVolumeHostValues.length !== volumeHostKeys.length' "$INSTALL
 grep -Fq 'sharedVolumeS3Cfg(process.env)' "$INSTALLER"
 grep -Fq 'X-Platinum-Expected-Version: $EXPECTED_SOURCE_VERSION' "$INSTALLER"
 grep -Fq 'INSTALL_BUNDLE_SNAPSHOT.path' "$INSTALLER"
-grep -Fq 'all six PT_VOLUME_S3_* values are required for host enrollment' "$MANUAL"
+grep -Fq 'PT_VOLUME_S3_* must be supplied as a complete six-value set' "$MANUAL"
+grep -Fq 'if [ "$volume_s3_set" -gt 0 ]; then' "$MANUAL"
 grep -Fq 'valid_volume_bucket "$PT_VOLUME_S3_BUCKET"' "$MANUAL"
 
 line_of() { grep -nF "$1" "$2" | head -1 | cut -d: -f1; }

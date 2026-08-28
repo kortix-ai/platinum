@@ -95,12 +95,23 @@ test('generated installer installs the host-agent failure alert unit', () => {
   expect(body).toContain('/etc/systemd/system/');
 });
 
-test('/install.sh refuses both absent and partial Shared Volume host configuration', () => {
+test('/install.sh requires Shared Volume storage only when configured or globally enabled', () => {
   const body = handlerBody('/install.sh');
+  expect(body).toContain('configuredVolumeHostValues.length !== 0');
   expect(body).toContain('configuredVolumeHostValues.length !== volumeHostKeys.length');
-  expect(body).not.toContain('configuredVolumeHostValues.length !== 0 &&');
   expect(body).toContain('sharedVolumeS3Cfg(process.env)');
+  expect(body).toContain('cfgBool(K.SHARED_VOLUMES_ENABLED) && !volumeStorage');
   expect(body).toContain('complete isolated Shared Volume storage configuration is required');
+});
+
+test('private health response exposes the exact sourceVersion and fails if the install bundle is unavailable', () => {
+  const start = SRC.indexOf('const healthPort =');
+  const end = SRC.indexOf('// Graceful shutdown.', start);
+  const body = SRC.slice(start, end);
+  expect(body).toContain('sourceVersion: SOURCE_VERSION');
+  expect(body).toContain('sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED)');
+  expect(body).toContain("status: 'install_bundle_unavailable'");
+  expect(body).toContain('{ status: 503 }');
 });
 
 test('generated installer binds both load-balanced downloads to one exact artifact', () => {

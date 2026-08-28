@@ -25,8 +25,14 @@ test('accepts only one exact response, archive, and embedded agent SHA', () => {
   expect(installArtifactVersionError({ expected, response: expected, archive: expected, agentPath: fakeAgent('git:ffffffffffff') })).toBe('agent-version-mismatch');
 });
 
-test('rejects non-release, dirty, short, and substring-only stamps', () => {
-  for (const version of ['dev', 'boot:20260828', 'git:0123456', 'git:0123456789ab-dirty']) {
+test('accepts an exact dirty development stamp but rejects ambiguous binaries', () => {
+  const dirty = 'git:0123456789ab-dirty';
+  expect(hostAgentCarriesSourceVersion(fakeAgent(dirty), dirty)).toBe(true);
+  expect(hostAgentCarriesSourceVersion(fakeAgent(`git:0123456789ab\0git:ffffffffffff`), 'git:0123456789ab')).toBe(false);
+});
+
+test('rejects non-release, short, and substring-only stamps', () => {
+  for (const version of ['dev', 'boot:20260828', 'git:0123456']) {
     expect(hostAgentCarriesSourceVersion(fakeAgent(version), version)).toBe(false);
   }
   expect(hostAgentCarriesSourceVersion(fakeAgent('prefix-git:0123456789ab-suffix'), 'git:0123456789ab')).toBe(false);

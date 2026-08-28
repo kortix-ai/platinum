@@ -243,8 +243,10 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -eq 3 ]; then
-            echo "::error::the complete six-value PT_VOLUME_S3_* configuration is missing for $FLEET_ENVIRONMENT; refusing a host roll that could finish at shared_volume_v=0"
-            exit 3
+            echo "::notice::Shared Volume storage is not configured for $FLEET_ENVIRONMENT; the exact control-plane manifest must prove the feature is disabled"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "fingerprint=" >> "$GITHUB_OUTPUT"
           elif [ "$rc" -ne 0 ]; then
             echo "::error::failed to render complete Shared Volume host config"
             exit "$rc"
@@ -253,6 +255,7 @@ jobs:
             [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || {
               echo "::error::could not derive a valid non-secret Shared Volume fingerprint"; exit 1;
             }
+            echo "configured=true" >> "$GITHUB_OUTPUT"
             echo "path=$carrier" >> "$GITHUB_OUTPUT"
             echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           fi
@@ -270,6 +273,7 @@ jobs:
           # main deployment to finish rather than racing it on the same push.
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
+          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ steps.volume-config.outputs.configured == 'false' && '1' || '0' }}
         run: |
           set -euo pipefail
           [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ] || {
@@ -298,6 +302,7 @@ jobs:
           CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
+          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ steps.volume-config.outputs.configured == 'false' && '1' || '0' }}
           PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
@@ -307,6 +312,7 @@ jobs:
           # state is itself a post-restart gate; a separately reviewed canary
           # workflow must provide an exact host-scoped root-owned change first.
           PT_EXPECT_SHARED_VOLUME_FINGERPRINT: ${{ steps.volume-config.outputs.fingerprint }}
+          PT_EXPECT_SHARED_VOLUME_V: ${{ steps.volume-config.outputs.configured == 'true' && '1' || '0' }}
           PT_EXPECT_SHARED_VOLUME_GATEWAY_V: '0'
         run: |
           set -euo pipefail
@@ -333,7 +339,8 @@ jobs:
             infra/deploy-hosts.sh "$host"
             verify_all_cp
             CP_TARGET="$cp_target" HOST_TARGET="$host" EXPECTED_AGENT_VERSION="$expected_agent" \
-              EXPECTED_FINGERPRINT='${{ steps.volume-config.outputs.fingerprint }}' \
+              EXPECTED_FINGERPRINT="$PT_EXPECT_SHARED_VOLUME_FINGERPRINT" \
+              EXPECTED_SHARED_VOLUME_V="$PT_EXPECT_SHARED_VOLUME_V" \
               EXPECTED_GATEWAY_V=0 ROLLOUT_STARTED_AT="$rollout_started_at" \
               infra/scripts/verify-shared-volume-capability-readback.sh
             verify_all_cp

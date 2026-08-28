@@ -7,7 +7,8 @@ set -euo pipefail
 CP_TARGET="${CP_TARGET:?CP_TARGET is required}"
 HOST_TARGET="${HOST_TARGET:?HOST_TARGET is required}"
 EXPECTED_AGENT_VERSION="${EXPECTED_AGENT_VERSION:?EXPECTED_AGENT_VERSION is required}"
-EXPECTED_FINGERPRINT="${EXPECTED_FINGERPRINT:?EXPECTED_FINGERPRINT is required}"
+EXPECTED_FINGERPRINT="${EXPECTED_FINGERPRINT:-}"
+EXPECTED_SHARED_VOLUME_V="${EXPECTED_SHARED_VOLUME_V:-1}"
 EXPECTED_GATEWAY_V="${EXPECTED_GATEWAY_V:-0}"
 EXPECTED_GATEWAY_FINGERPRINT="${EXPECTED_GATEWAY_FINGERPRINT:-}"
 ROLLOUT_STARTED_AT="${ROLLOUT_STARTED_AT:?ROLLOUT_STARTED_AT is required}"
@@ -18,7 +19,12 @@ SLEEP_SECONDS="${PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS:-2}"
 unavailable() { echo "shared-volume-readback: unavailable:$1" >&2; exit "${2:-1}"; }
 [[ "$HOST_TARGET" =~ ^[0-9A-Fa-f:.]+$ ]] || unavailable invalid-host-target 64
 [[ "$EXPECTED_AGENT_VERSION" =~ ^git:[0-9a-f]{12}$ ]] || unavailable invalid-candidate-version 64
-[[ "$EXPECTED_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || unavailable invalid-storage-fingerprint 64
+[[ "$EXPECTED_SHARED_VOLUME_V" = 0 || "$EXPECTED_SHARED_VOLUME_V" = 1 ]] || unavailable invalid-shared-volume-version 64
+if [ "$EXPECTED_SHARED_VOLUME_V" = 0 ]; then
+  [ -z "$EXPECTED_FINGERPRINT" ] || unavailable unexpected-storage-fingerprint 64
+else
+  [[ "$EXPECTED_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || unavailable invalid-storage-fingerprint 64
+fi
 [[ "$EXPECTED_GATEWAY_V" = 0 || "$EXPECTED_GATEWAY_V" = 1 ]] || unavailable invalid-gateway-version 64
 [[ "$ROLLOUT_STARTED_AT" =~ ^[0-9]{10,}$ ]] || unavailable invalid-rollout-epoch 64
 [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ && "$SLEEP_SECONDS" =~ ^[0-9]+$ ]] || unavailable invalid-retry-policy 64
@@ -37,7 +43,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   if [ "$row_count" = 1 ]; then
     IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$rows"
     if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && [ "$state" = ready ] \
-      && [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] && [ "$version" = 1 ] \
+      && [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] && [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] \
       && [ "$fingerprint" = "$EXPECTED_FINGERPRINT" ] && [ "$gateway" = "$EXPECTED_GATEWAY_V" ] \
       && [ "$gateway_fp" = "$EXPECTED_GATEWAY_FINGERPRINT" ]; then
       echo "shared-volume-readback: ready"

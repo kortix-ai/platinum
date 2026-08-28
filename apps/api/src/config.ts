@@ -1639,10 +1639,15 @@ export async function patchOrgOverride(
   const unset = patch?.unset ?? [];
   if (!set || typeof set !== 'object' || Array.isArray(set)) throw new Error('set must be an object');
   if (!Array.isArray(unset) || unset.some((field) => typeof field !== 'string')) throw new Error('unset must be an array of field names');
-  const fields = [...Object.keys(set), ...unset];
+  const setFields = Object.keys(set);
+  const fields = [...setFields, ...unset];
   if (!fields.length) throw new Error('set or unset at least one field');
   if (new Set(fields).size !== fields.length) throw new Error('a field may appear only once');
-  for (const field of fields) {
+  // Unknown historical fields must remain writable only by their owning code,
+  // but an operator must always be able to remove one. Otherwise the generic
+  // whole-map API ban makes stale forward-compatible data impossible to clean
+  // up without direct SQL.
+  for (const field of setFields) {
     if (!ORG_OVERRIDE_PATCH_FIELDS.has(field)) throw new Error(`field ${JSON.stringify(field)} is not patchable`);
   }
   for (const [field, value] of Object.entries(set)) {

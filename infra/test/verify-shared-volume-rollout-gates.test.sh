@@ -23,10 +23,22 @@ chmod +x "$TMP/ssh"
 want_agent=git:0123456789ab
 want_fp=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
-FAKE_MANIFEST='{"sourceVersion":"git:0123456789ab"}' SSH_BIN="$TMP/ssh" \
+# Match the actual pre-PR private health contract, not only the new root
+# manifest field. This is the contract mismatch that previously made the gate
+# wait for 15 minutes and then abort every host roll.
+FAKE_MANIFEST='{"status":"ok","version":"git:0123456789ab","sharedVolumesEnabled":false}' SSH_BIN="$TMP/ssh" \
   PT_MANIFEST_VERIFY_ATTEMPTS=1 PT_MANIFEST_VERIFY_SLEEP_SECONDS=0 \
   "$MANIFEST" cp.example "$want_agent" >/dev/null
-if FAKE_MANIFEST='{"sourceVersion":"git:bbbbbbbbbbbb"}' SSH_BIN="$TMP/ssh" \
+FAKE_MANIFEST='{"status":"ok","version":"git:0123456789ab","sharedVolumesEnabled":false}' SSH_BIN="$TMP/ssh" \
+  PT_REQUIRE_SHARED_VOLUMES_DISABLED=1 PT_MANIFEST_VERIFY_ATTEMPTS=1 PT_MANIFEST_VERIFY_SLEEP_SECONDS=0 \
+  "$MANIFEST" cp.example "$want_agent" >/dev/null
+if FAKE_MANIFEST='{"status":"ok","version":"git:0123456789ab","sharedVolumesEnabled":true}' SSH_BIN="$TMP/ssh" \
+  PT_REQUIRE_SHARED_VOLUMES_DISABLED=1 PT_MANIFEST_VERIFY_ATTEMPTS=1 PT_MANIFEST_VERIFY_SLEEP_SECONDS=0 \
+  "$MANIFEST" cp.example "$want_agent" >"$TMP/out" 2>&1; then
+  echo 'expected missing storage config with an enabled feature to fail' >&2; exit 1
+fi
+grep -Fq 'exact-candidate-not-serving' "$TMP/out"
+if FAKE_MANIFEST='{"status":"ok","version":"git:bbbbbbbbbbbb"}' SSH_BIN="$TMP/ssh" \
   PT_MANIFEST_VERIFY_ATTEMPTS=1 PT_MANIFEST_VERIFY_SLEEP_SECONDS=0 \
   "$MANIFEST" cp.example "$want_agent" >"$TMP/out" 2>&1; then
   echo 'expected wrong control-plane manifest to fail' >&2; exit 1
@@ -40,6 +52,10 @@ run_readback() {
     PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK"
 }
 run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|" >/dev/null
+FAKE_ROW="${want_agent}|ready|1700000001|0||0|" SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+  EXPECTED_AGENT_VERSION="$want_agent" EXPECTED_FINGERPRINT= EXPECTED_SHARED_VOLUME_V=0 EXPECTED_GATEWAY_V=0 \
+  ROLLOUT_STARTED_AT=1700000000 PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
+  PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >/dev/null
 for bad in \
   "git:bbbbbbbbbbbb|ready|1700000001|1|${want_fp}|0|" \
   "${want_agent}|ready|1699999999|1|${want_fp}|0|" \
@@ -66,13 +82,12 @@ grep -Fq 'active-attachment-runtime-mutation-refused' "$RUNTIME"
 grep -Fq 'shared-volumes/attachments/.runtime-smoke.XXXXXX' "$RUNTIME"
 ! grep -Fq '"$DATA_ROOT/.sv-runtime-fuse.XXXXXX"' "$RUNTIME"
 
-# A normal host roll may never downgrade "missing lane config" into a green
-# shared_volume_v=0 result. The exact CP and authoritative per-host readbacks
-# are unconditional once the non-edge host job begins.
-grep -Fq 'refusing a host roll that could finish at shared_volume_v=0' "$WORKFLOW"
-! grep -Fq 'configured=false' "$WORKFLOW"
-! grep -Fq "steps.volume-config.outputs.configured == 'true'" "$WORKFLOW"
-! grep -Fq 'if [ "${{ steps.volume-config.outputs.configured }}" = true ]' "$WORKFLOW"
+# A missing lane config is permitted only while every exact serving CP reports
+# the feature disabled; the per-host readback must then prove v0/null rather
+# than silently skipping capability validation.
+grep -Fq 'configured=false' "$WORKFLOW"
+grep -Fq 'PT_REQUIRE_SHARED_VOLUMES_DISABLED:' "$WORKFLOW"
+grep -Fq 'PT_EXPECT_SHARED_VOLUME_V:' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-control-plane-manifest.sh' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-shared-volume-capability-readback.sh' "$WORKFLOW"
 grep -Fq 'for cp_entry in $CP_HOSTS; do' "$WORKFLOW"

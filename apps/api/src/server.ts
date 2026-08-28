@@ -591,11 +591,15 @@ app.get('/install.sh', async (c) => {
   ] as const;
   const volumeHostValues = volumeHostKeys.map((key) => [key, process.env[key] ?? ''] as const);
   const configuredVolumeHostValues = volumeHostValues.filter(([, value]) => value.length > 0);
-  if (configuredVolumeHostValues.length !== volumeHostKeys.length || !sharedVolumeS3Cfg(process.env)) {
-    // A UI-enrolled host is promised to be Shared-Volume capable. Allowing the
-    // all-missing case produced an otherwise healthy host at shared_volume_v=0
-    // and forced a later manual repair. Fail before returning any installer so
-    // missing lane configuration can never look like successful enrollment.
+  const volumeStorage = sharedVolumeS3Cfg(process.env);
+  if (configuredVolumeHostValues.length !== 0
+    && (configuredVolumeHostValues.length !== volumeHostKeys.length || !volumeStorage)) {
+    return c.text('host installer unavailable: Shared Volume storage configuration is incomplete or invalid', 503);
+  }
+  if (cfgBool(K.SHARED_VOLUMES_ENABLED) && !volumeStorage) {
+    // Once the global feature is enabled, every newly enrolled host must be
+    // able to advertise the matching capability. Feature-off/self-hosted
+    // installations remain valid without an unrelated object-store lane.
     return c.text('host installer unavailable: complete isolated Shared Volume storage configuration is required', 503);
   }
   if (configuredVolumeHostValues.some(([, value]) => /[\r\n\0]/.test(value))) {
@@ -2873,9 +2877,17 @@ if (healthPort > 0) {
     port: healthPort,
     hostname: '127.0.0.1',
     async fetch() {
+      const version = {
+        version: SOURCE_VERSION,
+        sourceVersion: SOURCE_VERSION,
+        sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED),
+      };
       try { await sql`select 1`; }
-      catch { return Response.json({ status: 'db_unreachable', version: SOURCE_VERSION }, { status: 503 }); }
-      return Response.json({ status: shuttingDown ? 'draining' : 'ok', version: SOURCE_VERSION });
+      catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
+      if (!INSTALL_BUNDLE_SNAPSHOT.path) {
+        return Response.json({ status: 'install_bundle_unavailable', ...version }, { status: 503 });
+      }
+      return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
     },
   });
   console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);

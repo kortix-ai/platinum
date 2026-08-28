@@ -1,13 +1,14 @@
 import { readFileSync } from 'node:fs';
 
-const EXACT_GIT_VERSION = /^git:[0-9a-f]{12}$/;
+const EXACT_GIT_VERSION = /^git:[0-9a-f]{12}(?:-dirty)?$/;
 
 /** The release workflow promises exact commit-stamped host agents. */
 export function hostAgentCarriesSourceVersion(path: string, sourceVersion: string): boolean {
   if (!EXACT_GIT_VERSION.test(sourceVersion)) return false;
   const text = readFileSync(path).toString('latin1');
   const versions: string[] = text.match(/(?<![A-Za-z0-9:_-])git:[0-9a-f]{12}(?:-dirty)?(?![A-Za-z0-9_-])/g) ?? [];
-  return versions.includes(sourceVersion);
+  const unique = [...new Set(versions)];
+  return unique.length === 1 && unique[0] === sourceVersion;
 }
 
 export function installArtifactVersionError(input: {

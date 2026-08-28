@@ -127,6 +127,16 @@ func TestCanonicalSharedVolumeEndpointRejectsTopologyAmbiguity(t *testing.T) {
 	}
 }
 
+func TestCanonicalSharedVolumeEndpointRetainsIPv6AndPathParameters(t *testing.T) {
+	got, err := canonicalSharedVolumeEndpoint("HTTP://[::1]:80/api;v=1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "http://[::1]/api;v=1"; got != want {
+		t.Fatalf("canonical endpoint=%q want %q", got, want)
+	}
+}
+
 func TestSharedVolumeCapabilityRequiresScopedRuntime(t *testing.T) {
 	snapshotLaunchState(t)
 	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})

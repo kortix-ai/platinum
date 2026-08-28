@@ -62,6 +62,14 @@ dbTest('grant, revoke, quota patch, and resets preserve every unrelated field', 
   expect(current()[OTHER]).toEqual({ tier: 'pro', sharedVolumes: true });
 });
 
+dbTest('an unknown historical field can be removed but cannot be written', async () => {
+  const before = current();
+  await patchOrgOverride(ORG, { unset: ['futureField'] }, 'cleanup');
+  expect(current()[ORG]?.futureField).toBeUndefined();
+  await expect(patchOrgOverride(ORG, { set: { futureField: 'overwrite' } }, 'test')).rejects.toThrow(/not patchable/);
+  await setConfig(K.ORG_OVERRIDES, before, 'test-restore');
+});
+
 dbTest('concurrent product and tier writes serialize and retain both changes', async () => {
   await Promise.all([
     patchOrgOverride(ORG, { set: { sharedVolumes: true, sharedVolumeMaxCount: 9 } }, 'writer-shared'),

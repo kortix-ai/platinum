@@ -293,8 +293,8 @@ volume_s3_set=0
 for key in "${VOLUME_S3_KEYS[@]}"; do
   [ -n "${!key:-}" ] && volume_s3_set=$((volume_s3_set + 1))
 done
-if [ "$volume_s3_set" -ne "${#VOLUME_S3_KEYS[@]}" ]; then
-  echo "FATAL: all six PT_VOLUME_S3_* values are required for host enrollment" >&2
+if [ "$volume_s3_set" -ne 0 ] && [ "$volume_s3_set" -ne "${#VOLUME_S3_KEYS[@]}" ]; then
+  echo "FATAL: PT_VOLUME_S3_* must be supplied as a complete six-value set" >&2
   exit 1
 fi
 valid_volume_bucket() {
@@ -304,17 +304,19 @@ valid_volume_bucket() {
   case "$name" in *..*) return 1 ;; esac
   [[ ! "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
 }
-valid_volume_bucket "$PT_VOLUME_S3_BUCKET" || {
-  echo "FATAL: PT_VOLUME_S3_BUCKET is invalid" >&2
-  exit 1
-}
-for key in "${VOLUME_S3_KEYS[@]}"; do
-  value="${!key}"
-  case "$value" in
-    *$'\n'*|*$'\r'*) echo "FATAL: $key contains an unsafe control character" >&2; exit 1 ;;
-  esac
-  printf '%s=%s\n' "$key" "$value" >> /etc/platinum/host.env
-done
+if [ "$volume_s3_set" -gt 0 ]; then
+  valid_volume_bucket "$PT_VOLUME_S3_BUCKET" || {
+    echo "FATAL: PT_VOLUME_S3_BUCKET is invalid" >&2
+    exit 1
+  }
+  for key in "${VOLUME_S3_KEYS[@]}"; do
+    value="${!key}"
+    case "$value" in
+      *$'\n'*|*$'\r'*) echo "FATAL: $key contains an unsafe control character" >&2; exit 1 ;;
+    esac
+    printf '%s=%s\n' "$key" "$value" >> /etc/platinum/host.env
+  done
+fi
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
 # CP uses the public IP. For a private-net host, also point CONTROL_PLANE_URL at the

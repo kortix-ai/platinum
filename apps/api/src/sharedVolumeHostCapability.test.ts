@@ -19,6 +19,7 @@ const cfg = {
 describe('Shared Volume host/config fingerprint', () => {
   test('has a cross-language stable vector and canonical endpoint', () => {
     expect(canonicalSharedVolumeEndpoint(cfg.endpoint)).toBe('https://s3.example.test/base');
+    expect(canonicalSharedVolumeEndpoint('HTTP://[::1]:80/api;v=1/')).toBe('http://[::1]/api;v=1');
     expect(sharedVolumeConfigFingerprintFromCfg(cfg)).toBe('2fe13072970a7300bfdd5e28419fe4e9596ea94b5957cb9ef0ef770bc0071bfd');
   });
 
