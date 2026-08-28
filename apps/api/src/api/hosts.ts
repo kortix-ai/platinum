@@ -1477,6 +1477,32 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // object, so remove the last sample and timestamp atomically. Guarding on
     // the same heartbeat-owned capability column prevents an overlapping
     // fresh v1 heartbeat from being erased after it has re-advertised v1.
+    // ROLLBACK. An agent that predates advertisedRunnerKinds() omits the field
+    // entirely, and the metadata merge above only writes keys that are PRESENT —
+    // so a stale `["microvm","isolate"]` would survive the rollback, the
+    // scheduler would keep placing cells on a host that can no longer run one,
+    // and the old agent would ignore runtime/orgId, mint no credential and start
+    // no gateway. The cell boots with no storage configuration.
+    //
+    // My comment on the write path claimed the value "must be able to go DOWN as
+    // well as up". It could only go down while the agent still SENT a shorter
+    // list; it could not go away. This is the half that was missing, and it is
+    // the same shape as the sharedVolumeGatewayMetrics rollback below — which is
+    // where the pattern came from.
+    //
+    // A current agent sends this on every beat unconditionally, so absence means
+    // exactly one thing.
+    if (body.runnerKinds === undefined) {
+      await db.update(hosts).set({
+        metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'runnerKinds'`,
+      }).where(and(
+        eq(hosts.id, id),
+        // Without this, a legacy heartbeat writes the same no-op UPDATE every
+        // five seconds forever.
+        sql`${hosts.metadata} ? 'runnerKinds'`,
+      ));
+    }
+
     if (body.sharedVolumeGatewayMetrics === undefined) {
       await db.update(hosts).set({
         metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'sharedVolumeGatewayMetrics' - 'sharedVolumeGatewayMetricsAt'`,

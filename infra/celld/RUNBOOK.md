@@ -179,6 +179,20 @@ while the rest are idle, which points at a single cause.
 503 is deliberate rather than 429: the HOST is full, possibly because of someone
 else, and that is not a statement about the caller's rate.
 
+## Rolling the host-agent back
+
+Safe, and specifically so. An agent that predates the cell runtime does not send
+`runnerKinds`, and the control plane **removes** the key rather than keeping the
+last value — so the scheduler stops offering that host cells within one beat.
+The alternative would be a host still advertising `isolate` while running an
+agent that ignores `runtime` and `orgId`, mints no credential and starts no
+gateway: cells placed there would boot with no storage configuration at all.
+
+Cells already running on that host keep their credentials only while the NEW
+agent runs. A rollback takes the gateway with it, and those cells lose storage
+until the agent is rolled forward. Roll back the CP, the agent, or both — but a
+cell sandbox on a rolled-back host is not serving.
+
 ## What to watch
 
 There are no dashboards for this yet. The signals that exist:

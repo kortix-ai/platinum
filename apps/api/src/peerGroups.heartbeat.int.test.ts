@@ -124,3 +124,83 @@ dbTest('a host cannot ask for another host\'s heartbeat', async () => {
   });
   expect(res.status).toBe(403);
 });
+
+// ── agent rollback ──────────────────────────────────────────────────────────
+
+dbTest('a rolled-back agent stops advertising isolate, rather than keeping a stale claim', async () => {
+  // The heartbeat's metadata merge writes only keys that are PRESENT, so an
+  // agent that predates advertisedRunnerKinds() would have left the last value
+  // in place: the scheduler keeps placing cells on a host that can no longer run
+  // one, and the old agent ignores runtime/orgId, mints no credential and starts
+  // no gateway. The cell boots with no storage configuration at all.
+  const beatWith = async (body: Record<string, unknown>) => {
+    const res = await app.request(`/h/${hostId}/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-host-id': hostId },
+      body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(200);
+  };
+  const kinds = async () => {
+    const [row] = await pg!`SELECT metadata->'runnerKinds' AS rk FROM hosts WHERE id = ${hostId}`;
+    return (row as any).rk;
+  };
+
+  // A current agent advertises both.
+  await beatWith({ runnerKinds: ['microvm', 'isolate'], cpuUsedPct: 1 });
+  expect(await kinds()).toEqual(['microvm', 'isolate']);
+
+  // It can narrow the claim while still sending the field.
+  await beatWith({ runnerKinds: ['microvm'], cpuUsedPct: 1 });
+  expect(await kinds()).toEqual(['microvm']);
+
+  // …and back up, so this is not just a one-way ratchet.
+  await beatWith({ runnerKinds: ['microvm', 'isolate'], cpuUsedPct: 1 });
+  expect(await kinds()).toEqual(['microvm', 'isolate']);
+
+  // THE ROLLBACK: the field is gone entirely. The claim must go with it.
+  await beatWith({ cpuUsedPct: 1 });
+  expect(await kinds(), 'a stale isolate claim survived an agent rollback').toBeNull();
+});
+
+dbTest('the withdrawal is guarded, and a legacy beat leaves metadata alone', async () => {
+  // What I first tried to assert here was "no extra UPDATE fires", using xmin.
+  // That cannot work: the heartbeat rewrites the row every beat anyway to move
+  // last_heartbeat, so xmin changes regardless and says nothing about the
+  // metadata statement. The premise was wrong, not the guard.
+  //
+  // What IS observable: once the key is gone, repeated legacy beats leave the
+  // metadata blob untouched — the withdrawal does not resurrect it, corrupt it,
+  // or strip anything else.
+  await pg!`UPDATE hosts SET metadata = '{"cpu_used_pct":1,"keepMe":"yes"}'::jsonb WHERE id = ${hostId}`;
+  const read = async () => (await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`)[0] as any;
+  const before = JSON.stringify((await read()).metadata);
+  for (let i = 0; i < 3; i++) {
+    await app.request(`/h/${hostId}/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-host-id': hostId },
+      body: JSON.stringify({}),
+    });
+  }
+  const after = (await read()).metadata;
+  expect(after.runnerKinds, 'the key must stay gone').toBeUndefined();
+  expect(after.keepMe, 'the withdrawal stripped an unrelated key').toBe('yes');
+  expect(JSON.stringify(after)).toBe(before);
+});
+
+dbTest('and the statement itself carries the existence guard', async () => {
+  // The reason for the guard is not correctness but churn: without it a legacy
+  // heartbeat issues the same no-op UPDATE every five seconds, on every host,
+  // forever. That cost is invisible from outside the process, so it is pinned in
+  // the source instead — the same way the sharedVolumeGatewayMetrics rollback
+  // below it is.
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const i = src.indexOf('if (body.runnerKinds === undefined) {');
+  expect(i, 'the rollback withdrawal is gone').toBeGreaterThan(0);
+  const block = src.slice(i, i + 700);
+  expect(block).toContain("- 'runnerKinds'");
+  expect(block, 'the UPDATE is unguarded and will fire on every legacy beat')
+    .toContain("? 'runnerKinds'");
+});
