@@ -149,9 +149,25 @@ are set.
 ```
 
 One gateway serves every cell on the host, and the guests behind it belong to
-different orgs. Two ceilings bound that: **16 concurrent requests per sandbox**
+different orgs. Two ceilings bound that: **128 concurrent requests per sandbox**
 and **256 per host**. Over either, the gateway answers `503 SlowDown` with
 `Retry-After: 1`, which celld's S3 client already retries with backoff.
+
+Those numbers come from a measurement, and the first attempt got them wrong. A
+burst of 64 writers across 40 cells on ONE node peaks at ~38–46 concurrent
+storage requests — a cell runner hosts many cells, and every cold activation is
+a bucket read on top of every write's segment upload:
+
+| per-sandbox cap | peak reached | writes ok | failed |
+|---:|---:|---:|---:|
+| 16 | 16 (pinned) | 466 | **46** |
+| effectively none | 46 | 501 | 11 |
+| **128** | 38 | **512** | **0** |
+
+A cap a legitimate burst can reach is worse than no cap: it turns a load problem
+into 503s the tenant did nothing to earn. If these refusals start appearing for
+a workload that is not obviously pathological, re-run that measurement before
+assuming the tenant is at fault.
 
 `sandbox limit reached` is one cell misbehaving — a hot loop, or an application
 issuing storage calls per request. It affects only that cell.

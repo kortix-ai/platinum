@@ -113,12 +113,26 @@ func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 // not enough: a per-sandbox cap keeps one cell from taking the host, and a
 // host-wide cap keeps the sum of well-behaved cells from doing it between them.
 const (
-	// Generous per cell: celld uploads LTX segments and reads them back, and a
-	// busy node legitimately has several in flight. This is a ceiling on
-	// pathology, not a throttle on normal work.
-	cellS3MaxInFlightPerSandbox = 16
-	// The host-wide ceiling. Each in-flight request holds one upstream
-	// connection, so this also bounds what the host opens to the provider.
+	// PER SANDBOX. Chosen from a measurement, not from intuition — the first
+	// value here was 16 and it was wrong.
+	//
+	// A burst of 64 concurrent writers across 40 cells on one celld node peaks
+	// at 46 concurrent storage requests. That is one SANDBOX, because a cell
+	// runner hosts many cells and every cold activation is a bucket read on top
+	// of every write's segment upload.
+	//
+	// With the cap at 16 that burst pinned it and 46 of 512 writes failed; with
+	// the cap effectively removed the same burst peaked at 46 and 11 failed. A
+	// cap that a legitimate burst reaches is worse than no cap, because it turns
+	// a load problem into 503s the tenant did nothing to earn.
+	//
+	// 128 leaves ~2.7x headroom over measured demand and still stops one
+	// sandbox taking more than half the host.
+	cellS3MaxInFlightPerSandbox = 128
+	// HOST-WIDE. Each in-flight request holds one upstream connection, so this
+	// also bounds what the host opens to the provider. Two sandboxes bursting
+	// flat out reach it — at which point the host genuinely is saturated and
+	// refusing more is the right answer.
 	cellS3MaxInFlightPerHost = 256
 )
 

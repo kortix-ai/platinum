@@ -22,6 +22,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -988,5 +990,137 @@ func TestWhatSurvivesLosingTheWholeHost(t *testing.T) {
 	}
 	if survived == 0 {
 		t.Fatal("NOTHING survived losing the host — the bucket tier is not doing its job")
+	}
+}
+
+// CALIBRATING THE ADMISSION CAP against what celld actually does.
+//
+// cellS3MaxInFlightPerSandbox is 16, and I picked it. That number is only
+// defensible if a legitimately busy cell stays under it — a cap that throttles
+// normal work is worse than no cap, because it turns a load problem into a
+// correctness-looking one (503s the tenant did nothing to deserve).
+//
+// The README records that ~300 cells uploading LTX segments at once exhausted
+// the guest's egress path, so celld demonstrably CAN issue many storage
+// requests at once. This measures how many reach the gateway under a burst
+// across many cells, and reports the peak alongside any refusal.
+func TestAdmissionCapAgainstRealCelldLoad(t *testing.T) {
+	if os.Getenv("PT_L2_LIVE") != "1" || os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("needs PT_L2_LIVE=1 + PT_CELL_LIVE=1 + PT_S3_* + celld")
+	}
+	cfg := cellS3ConfigFromEnv()
+	celldBin := os.Getenv("PT_CELLD_BIN")
+	if celldBin == "" {
+		celldBin = "/usr/local/bin/celld"
+	}
+	project := os.Getenv("PT_CELL_WORKER")
+	if project == "" {
+		project = "/worker"
+	}
+	if cfg.Bucket == "" {
+		t.Fatal("PT_S3_* required")
+	}
+
+	liveTopology(t)
+	resetCellS3(t)
+	if err := startCellS3Gateway(cfg); err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	t.Cleanup(func() {
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	org := fmt.Sprintf("load%d", time.Now().UnixNano()%100000)
+	idA, err := mintCellS3Identity("sbx_load_a", org, liveIP1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("org prefix: %s", cellS3Prefix(org))
+
+	envA := cellS3GuestEnv(idA, cfg)
+	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
+		"--bucket", "s3://"+cfg.Bucket, "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
+	dep.Env = append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+idA.AccessKey, "AWS_SECRET_ACCESS_KEY="+idA.SecretKey, "AWS_REGION="+cfg.Region)
+	if out, err := dep.CombinedOutput(); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	cA, logA := liveStartCelld(t, liveNS1, liveIP1, idA, cfg, celldBin, "load-a")
+	t.Cleanup(func() { _ = cA.Process.Kill() })
+
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		if ab, _ := os.ReadFile(logA); strings.Contains(string(ab), "celld listening") {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+
+	// Sample the gateway's own in-flight counter while a burst runs. This is the
+	// number the cap acts on, read from the same place admitCellS3 reads it.
+	peak := 0
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			cellS3AdmitMu.Lock()
+			if n := cellS3InFlight["sbx_load_a"]; n > peak {
+				peak = n
+			}
+			cellS3AdmitMu.Unlock()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	// 64 concurrent writers across 40 distinct cells: every cold cell activation
+	// is a bucket read, and every write is a segment upload, so this is the
+	// shape that puts the most storage calls in flight at once.
+	const writers, cells, perWriter = 64, 40, 8
+	var wg sync.WaitGroup
+	var okCount, failCount int64
+	start := time.Now()
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				out, err := liveRun(t, "ip", "netns", "exec", liveNS1, "curl", "-sS", "-m", "20",
+					fmt.Sprintf("http://%s:8080/inc?c=load-%d", liveIP1, (w*perWriter+i)%cells))
+				if err == nil && strings.Contains(out, `"n"`) {
+					atomic.AddInt64(&okCount, 1)
+				} else {
+					atomic.AddInt64(&failCount, 1)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	elapsed := time.Since(start)
+
+	logBytes, _ := os.ReadFile(logA)
+	refusals := strings.Count(string(logBytes), "SlowDown")
+	t.Logf("%d writers x %d writes over %d cells in %s: ok=%d failed=%d",
+		writers, perWriter, cells, elapsed.Round(time.Millisecond), okCount, failCount)
+	t.Logf("PEAK gateway in-flight for this sandbox: %d (cap is %d); guest saw %d SlowDown",
+		peak, cellS3MaxInFlightPerSandbox, refusals)
+
+	if okCount == 0 {
+		t.Fatalf("no writes succeeded at all:\n%s", tailLines(string(logBytes), 12))
+	}
+	// The calibration claim. If a burst this shaped pins the cap, 16 is too low
+	// and the cap would be throttling real work rather than bounding pathology.
+	if peak >= cellS3MaxInFlightPerSandbox {
+		t.Fatalf("a legitimate burst reached the cap (peak %d >= %d) — the limit is throttling normal work, not bounding abuse",
+			peak, cellS3MaxInFlightPerSandbox)
 	}
 }
