@@ -1,0 +1,133 @@
+# Scoping a cell's storage credential
+
+**The blocker, stated once:** a cell runner needs S3 credentials to replicate its
+SQLite to object storage. Today `pt-celld.spec.json` takes them as plain
+`envVars`, and those credentials work on the whole bucket. One org's cell can
+read and overwrite every other org's cells. That is the single thing standing
+between this runtime and `status: 'available'`.
+
+This file records what was **measured** about the available options, on
+2026-08-28, against the real Scaleway account Platinum runs on.
+
+## Three options, two of them closed by measurement
+
+### 1. Per-org Scaleway IAM application, scoped by bucket policy — CLOSED
+
+Platinum's Scaleway token cannot do it:
+
+```
+GET /iam/v1alpha1/applications?organization_id=…   403
+GET /iam/v1alpha1/permission-sets                  400
+```
+
+The credential the platform holds is scoped to instance provisioning
+(`infra/scripts/providers/scaleway.sh`). Minting an IAM application per org
+would mean giving the **control plane org-wide IAM write** — a credential that
+can create principals and attach policies across the entire Scaleway
+organisation, held by the service that also runs tenant code. That is a much
+larger grant than the problem needs, and it is a new blast radius rather than a
+smaller one.
+
+Not impossible, but it is a deliberate privilege escalation of the CP, and it
+should be a decision taken on purpose rather than as a side effect of shipping a
+runtime.
+
+### 2. Short-lived, prefix-scoped credentials via STS — CLOSED
+
+Scaleway has no STS endpoint:
+
+```
+sts.fr-par.scw.cloud    no connection
+sts.scw.cloud           no connection
+s3.fr-par.scw.cloud     200          <- the same probe, working
+```
+
+So there is no `AssumeRole`/session-policy path to a credential that expires on
+its own and carries a prefix restriction. (Even if there were, celld reads
+`AWS_*` from the environment once at startup, so a rotating credential would
+need a refresh mechanism it does not have.)
+
+### 3. The credential never enters the guest — OPEN, AND ALREADY THE HOUSE STYLE
+
+The existing org-secrets datapath cannot help here, and it is worth saying why
+rather than leaving it as an assumption: that path is **transform-only** — the
+host's egress proxy substitutes a `pt_secret_…` placeholder into an outbound
+request, and v2 removed env delivery entirely. An S3 request is **SigV4-signed**,
+and the secret key is the *signing key*, not a header value. There is nothing to
+substitute after the fact. A signed request cannot be re-secreted downstream; it
+can only be **re-signed**.
+
+Which is exactly what Platinum already does for shared volumes.
+`hosts/host-agent/cmd/host-agent/shared_volume_write_gateway.go`, 3,034 lines of
+shipped and tested code, opens with:
+
+> The RW gateway is deliberately an in-process, loopback-only S3 reverse proxy.
+> It is the sole component that holds PT_VOLUME_S3 credentials for a mounted
+> writer. rclone gets a freshly-generated local SigV4 identity and can therefore
+> neither learn nor use a provider endpoint directly.
+
+That is the credential model a cell needs, described in the present tense, about
+code that runs in production. The client holds a locally-minted identity; the
+host holds the real key; the gateway re-signs and forwards.
+
+## The recommendation
+
+**Point `CELLD_ENDPOINT` at a host-side gateway and give the guest a
+locally-minted SigV4 identity.** The org's prefix stops being a convention the
+guest is trusted to honour and becomes a fence the gateway enforces on every
+key, in the one place the guest cannot reach.
+
+Two properties this buys that the other options do not:
+
+- **No credential in the guest at all**, rather than a narrower one. A cell that
+  is fully compromised has nothing to steal — the identity it holds is valid
+  only against a loopback listener that rewrites every request.
+- **No new privilege for the control plane.** Options 1 and 2 both required the
+  CP to gain a capability it does not have today.
+
+### What it costs, measured rather than assumed
+
+One extra hop, guest → host loopback. Already measured during the spike:
+**0.57 ms TCP** guest-side. Against Scaleway's fixed durable-commit cost of
+**~90 ms per PUT** — decomposed earlier as not network (0.17 ms RTT), not TLS
+(8 ms) and not transfer (1 B and 64 KiB cost the same) — the added hop is 0.6%
+of the operation it rides on.
+
+And it does not touch the fast path at all: the 5.09 ms cross-VM fleet-acked
+write never reaches S3. Only LTX segment upload does.
+
+### What it is NOT
+
+The shared-volume gateway is **not** reusable as-is. Its v1 "deliberately permits
+only virtual multipart writes", shaped around rclone's write pattern; celld does
+ordinary `PUT`/`GET`/`ListObjectsV2` plus the conditional writes
+(`If-Match` / `If-None-Match`) that its bucket-as-coordinator design depends on.
+What carries over is the pattern and its parts — local identity minting, the
+re-sign path, loopback binding, the budget and metric scaffolding — not the
+request handler.
+
+## The prefix fence, precisely
+
+Every request the gateway forwards must have its key rewritten and then checked:
+
+```
+guest asks for   <anything>
+gateway forwards orgs/<org_id>/<anything>          after normalising . and ..
+gateway refuses  any key that escapes that prefix after normalisation
+```
+
+`ListObjectsV2` needs the same treatment in both directions: prefix in, prefix
+stripped out, so a cell cannot enumerate its neighbours and cannot see that a
+neighbour exists.
+
+The org id comes from the sandbox row, not from the guest. This is the same
+split the peer allowlist uses (`src/peerGroups.ts`): the control plane decides
+identity, the host enforces it, the guest is never asked.
+
+## And the operational rule that comes with it
+
+From [PEERING.md](PEERING.md): a celld bucket prefix carries ensemble history,
+and once a formation fails there, later nodes evict each other on it. Per-org
+prefixes are therefore not only an isolation boundary — they are also what keeps
+one org's failed formation from poisoning another's. A gateway that mints the
+prefix from the sandbox row gets both properties from one mechanism.
