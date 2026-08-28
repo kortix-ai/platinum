@@ -1,0 +1,357 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// End to end through a fake provider: what actually reaches the bucket, and
+// what the guest sees coming back. The prefix fence is unit tested next door;
+// these prove the fence is actually ON the request path, in both directions.
+
+type fakeProvider struct {
+	*httptest.Server
+	lastPath  string
+	lastQuery string
+	lastAuth  string
+	lastHdr   http.Header
+	respond   func(w http.ResponseWriter, r *http.Request)
+}
+
+func newFakeProvider(t *testing.T) *fakeProvider {
+	t.Helper()
+	fp := &fakeProvider{}
+	fp.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fp.lastPath, fp.lastQuery = r.URL.Path, r.URL.RawQuery
+		fp.lastAuth, fp.lastHdr = r.Header.Get("Authorization"), r.Header.Clone()
+		if fp.respond != nil {
+			fp.respond(w, r)
+			return
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(fp.Close)
+	return fp
+}
+
+func newTestCellGateway(t *testing.T, fp *fakeProvider) *cellS3Gateway {
+	t.Helper()
+	return &cellS3Gateway{
+		config: cellS3Config{
+			Endpoint: fp.URL, Region: cellS3TestRegion, Bucket: "bkt",
+			AccessKey: "PROVIDERAK", SecretKey: "PROVIDERSK",
+		},
+		client: fp.Client(),
+	}
+}
+
+func TestGatewayScopesTheKeyThatReachesTheProvider(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/node-a/000001.ltx", now, nil))
+
+	if rec.Code != 200 {
+		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
+	}
+	if fp.lastPath != "/bkt/orgs/org_1/log/node-a/000001.ltx" {
+		t.Fatalf("provider saw %q — the key was not scoped", fp.lastPath)
+	}
+}
+
+// The guest's credential must not reach the provider, and the provider's must
+// not be derivable from anything the guest sent.
+func TestGatewayReplacesTheGuestSignatureWithTheHostsOwn(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/k", time.Now().UTC(), nil))
+
+	if strings.Contains(fp.lastAuth, id.AccessKey) {
+		t.Fatal("the guest's access key was forwarded to the provider")
+	}
+	if !strings.Contains(fp.lastAuth, "PROVIDERAK") {
+		t.Fatalf("the request was not re-signed as the host: %q", fp.lastAuth)
+	}
+	if fp.lastHdr.Get("X-Amz-Content-Sha256") != "UNSIGNED-PAYLOAD" {
+		t.Fatalf("payload hash not normalised: %q", fp.lastHdr.Get("X-Amz-Content-Sha256"))
+	}
+}
+
+// The conditional writes celld's bucket-as-coordinator design depends on. If
+// these were stripped, two nodes would both believe they won a formation.
+func TestGatewayForwardsConditionalWriteHeaders(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/log/lease", time.Now().UTC(),
+		map[string]string{"If-None-Match": "*", "X-Amz-Meta-Epoch": "1"}))
+
+	if rec.Code != 200 {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if fp.lastHdr.Get("If-None-Match") != "*" {
+		t.Fatal("If-None-Match was dropped — conditional writes are how celld elects a leader")
+	}
+	if fp.lastHdr.Get("X-Amz-Meta-Epoch") != "1" {
+		t.Fatal("user metadata was dropped")
+	}
+}
+
+// A LIST with no prefix is the dangerous case: absent means "the whole bucket".
+func TestGatewayScopesAListThatAsksForNothing(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
+
+	if !strings.Contains(fp.lastQuery, "prefix=orgs%2Forg_1%2F") {
+		t.Fatalf("an unprefixed LIST reached the provider unscoped: %q", fp.lastQuery)
+	}
+}
+
+func TestGatewayScopesAnExplicitListPrefix(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
+	if !strings.Contains(fp.lastQuery, "prefix=orgs%2Forg_1%2Flog%2F") {
+		t.Fatalf("explicit prefix not scoped: %q", fp.lastQuery)
+	}
+}
+
+// A guest that spells another org's prefix must not reach it, however it spells
+// it. This is the fence on the live request path.
+func TestGatewayRefusesToReachAnotherOrgHoweverItIsSpelled(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+
+	// Traversal: refused outright.
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/../orgs/org_2/secret", now, nil))
+	if rec.Code == 200 {
+		t.Fatal("a traversing key was served")
+	}
+
+	// Naming it directly: served, but from inside org_1's own namespace.
+	fp.lastPath = ""
+	rec2 := httptest.NewRecorder()
+	g.ServeHTTP(rec2, signCellS3(t, id, "GET", "/bkt/orgs/org_2/secret", now, nil))
+	if strings.Contains(fp.lastPath, "/orgs/org_2/secret") && !strings.Contains(fp.lastPath, "orgs/org_1/") {
+		t.Fatalf("reached another org directly: %q", fp.lastPath)
+	}
+	if !strings.HasPrefix(fp.lastPath, "/bkt/orgs/org_1/") {
+		t.Fatalf("request escaped org_1: %q", fp.lastPath)
+	}
+}
+
+func TestGatewayRefusesAnotherBucket(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/other-bucket/k", time.Now().UTC(), nil))
+	if rec.Code != 403 {
+		t.Fatalf("naming another bucket returned %d, want 403", rec.Code)
+	}
+	if fp.lastPath != "" {
+		t.Fatalf("the request was forwarded anyway: %q", fp.lastPath)
+	}
+}
+
+// The return direction. A listing that scoped its request but not its response
+// hands the guest keys it cannot use — or worse, keys it should never see.
+func TestGatewayUnscopesTheListingItReturns(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult><Name>bkt</Name><Prefix>orgs/org_1/log/</Prefix>
+<Contents><Key>orgs/org_1/log/000001.ltx</Key><Size>12</Size></Contents>
+<Contents><Key>orgs/org_1/log/000002.ltx</Key><Size>34</Size></Contents>
+<CommonPrefixes><Prefix>orgs/org_1/log/node-a/</Prefix></CommonPrefixes>
+</ListBucketResult>`))
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
+	body := rec.Body.String()
+
+	if strings.Contains(body, "orgs/org_1") {
+		t.Fatalf("the org prefix leaked into the guest's listing:\n%s", body)
+	}
+	for _, want := range []string{"log/000001.ltx", "log/000002.ltx", "log/node-a/"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("listing lost %q:\n%s", want, body)
+		}
+	}
+	if !strings.Contains(body, "<Size>12</Size>") {
+		t.Fatal("rewriting the keys destroyed the rest of the document")
+	}
+}
+
+// If the forward path ever fails to scope something, the response must fail
+// rather than hand a neighbour's key to the guest.
+func TestGatewayRefusesToReturnAForeignKey(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>orgs/org_2/secret</Key></Contents></ListBucketResult>`))
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
+	if rec.Code == 200 {
+		t.Fatalf("a foreign key was returned to the guest: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "org_2") {
+		t.Fatalf("the foreign key leaked in the error body: %s", rec.Body.String())
+	}
+}
+
+// Object bodies are never buffered and never rewritten — only XML is.
+func TestGatewayStreamsObjectBodiesUntouched(t *testing.T) {
+	resetCellS3(t)
+	payload := strings.Repeat("LTX", 100000) // ~300 KiB of non-XML
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, payload)
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/000001.ltx", time.Now().UTC(), nil))
+	if rec.Body.String() != payload {
+		t.Fatalf("object body altered (got %d bytes, want %d)", rec.Body.Len(), len(payload))
+	}
+}
+
+// The request body has to reach the provider — this is a write path.
+func TestGatewayForwardsTheRequestBody(t *testing.T) {
+	resetCellS3(t)
+	var got string
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+		w.WriteHeader(200)
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	req := signCellS3(t, id, "PUT", "/bkt/log/000001.ltx", time.Now().UTC(), nil)
+	req.Body = io.NopCloser(strings.NewReader("segment-bytes"))
+	req.ContentLength = int64(len("segment-bytes"))
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	if got != "segment-bytes" {
+		t.Fatalf("provider received %q", got)
+	}
+}
+
+// Batch delete carries its keys in the body, which nothing here scopes. It must
+// be refused rather than forwarded blind.
+func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+
+	for _, tc := range []struct{ method, target string }{
+		{"POST", "/bkt/?delete"},
+		{"POST", "/bkt/k"},
+		{"PATCH", "/bkt/k"},
+		{"DELETE", "/bkt/"},
+	} {
+		fp.lastPath = ""
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, signCellS3(t, id, tc.method, tc.target, now, nil))
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("%s %s returned %d, want 501", tc.method, tc.target, rec.Code)
+		}
+		if fp.lastPath != "" {
+			t.Fatalf("%s %s was forwarded anyway", tc.method, tc.target)
+		}
+	}
+}
+
+// An unauthenticated guest learns nothing at all, and reaches nothing.
+func TestGatewayRefusesAnUnsignedRequestWithoutForwarding(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/bkt/k", nil)
+	r.RemoteAddr = "10.42.0.9:1"
+	g.ServeHTTP(rec, r)
+	if rec.Code != 403 {
+		t.Fatalf("status %d, want 403", rec.Code)
+	}
+	if fp.lastPath != "" {
+		t.Fatal("an unauthenticated request reached the provider")
+	}
+	if strings.Contains(rec.Body.String(), "org") {
+		t.Fatalf("the refusal leaked structure: %s", rec.Body.String())
+	}
+}
+
+// The provider's request ids identify OUR account's request, not the guest's.
+func TestGatewayDoesNotReplayProviderRequestIDs(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-amz-request-id", "PROVIDER-REQ-1")
+		w.Header().Set("ETag", `"abc"`)
+		w.WriteHeader(200)
+	}
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "HEAD", "/bkt/k", time.Now().UTC(), nil))
+	if rec.Header().Get("x-amz-request-id") != "" {
+		t.Fatal("the provider's request id was replayed to the guest")
+	}
+	if rec.Header().Get("ETag") != `"abc"` {
+		t.Fatal("ETag must survive — conditional writes are built on it")
+	}
+}

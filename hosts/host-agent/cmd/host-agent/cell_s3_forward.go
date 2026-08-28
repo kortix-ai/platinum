@@ -1,0 +1,353 @@
+package main
+
+// Cell storage gateway, forwarding half. Authentication and the prefix fence
+// live in cell_s3_gateway.go; this is what happens to a request once it has an
+// identity: its key is scoped, its signature is replaced with the host's, and
+// the provider's answer is translated back into the namespace the guest thinks
+// it has.
+//
+// TRANSLATION IS BIDIRECTIONAL, and forgetting the return direction is how this
+// class of proxy leaks. A listing that scoped its request but not its response
+// hands the guest keys spelled `orgs/<someone-else>/…` — or, more insidiously,
+// its OWN keys spelled with a prefix it never asked for, so every path it
+// stores comes back wrong. Both directions are rewritten here, and a key that
+// comes back outside the prefix is treated as a bug rather than passed on.
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
+)
+
+// cellS3Config is the provider credential this gateway holds on behalf of every
+// cell on the host. It never leaves the process.
+type cellS3Config struct {
+	Endpoint  string
+	Region    string
+	Bucket    string
+	AccessKey string
+	SecretKey string
+}
+
+type cellS3Gateway struct {
+	config cellS3Config
+	client *http.Client
+	// now is injectable so a test can pin the signature window without
+	// sleeping. Nil means time.Now().
+	now func() time.Time
+}
+
+func (g *cellS3Gateway) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now().UTC()
+}
+
+// Query parameters whose VALUE IS A KEY and must therefore be scoped on the way
+// out. `continuation-token` is deliberately absent: it is opaque and
+// provider-generated, so it already encodes a scoped position and re-scoping it
+// would corrupt it.
+var cellS3KeyValuedParams = []string{"prefix", "start-after", "marker", "key-marker"}
+
+// Operations this gateway forwards. Anything else is refused rather than passed
+// through blind — a request shape nobody has reasoned about is a request shape
+// whose keys nobody has scoped. DeleteObjects (POST ?delete) is the notable
+// omission: its keys are in the request BODY, so it needs body rewriting that
+// celld does not currently need.
+func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
+	q := r.URL.Query()
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		return true, ""
+	case http.MethodPut:
+		if key == "" {
+			return false, "bucket-level PUT is not forwarded"
+		}
+		return true, ""
+	case http.MethodDelete:
+		if key == "" {
+			return false, "bucket-level DELETE is not forwarded"
+		}
+		return true, ""
+	case http.MethodPost:
+		if q.Has("delete") {
+			return false, "batch DeleteObjects carries keys in its body and is not forwarded"
+		}
+		if q.Has("uploads") || q.Has("uploadId") {
+			return true, ""
+		}
+		return false, "unsupported POST"
+	}
+	return false, "unsupported method"
+}
+
+// ServeHTTP is the whole request path.
+func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	id, err := authenticateCellS3(r, g.config.Region, g.clock())
+	if err != nil {
+		// Deliberately the same answer for every rejection reason.
+		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
+		return
+	}
+	bucket, key := splitCellS3Path(r.URL.Path)
+	if bucket != g.config.Bucket {
+		// The guest is handed exactly one bucket name. Naming another is either
+		// a misconfiguration or a probe, and both get the same answer as an
+		// unknown key would.
+		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
+		return
+	}
+	if ok, why := cellS3OperationAllowed(r, key); !ok {
+		s3GatewayError(w, http.StatusNotImplemented, "NotImplemented", why)
+		return
+	}
+	out, err := g.buildProviderRequest(r, id, key)
+	if err != nil {
+		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
+		return
+	}
+	resp, err := g.client.Do(out)
+	if err != nil {
+		s3GatewayError(w, http.StatusBadGateway, "InternalError", "upstream unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	g.writeResponse(w, resp, id)
+}
+
+// buildProviderRequest is the outbound half: scope the key, scope the
+// key-valued query parameters, drop the guest's signature, and sign as the host.
+func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity, key string) (*http.Request, error) {
+	endpoint, err := canonicalSharedVolumeEndpoint(g.config.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/" + g.config.Bucket
+	if key != "" {
+		scoped, serr := cellS3ScopeKey(id.OrgID, key)
+		if serr != nil {
+			return nil, serr
+		}
+		u.Path += "/" + scoped
+	}
+	q := r.URL.Query()
+	for _, name := range cellS3KeyValuedParams {
+		if !q.Has(name) {
+			continue
+		}
+		// `prefix` is the only one that may name a partial segment; the others
+		// are whole keys, and scoping a whole key through the prefix cleaner is
+		// still correct because a key has no trailing separator.
+		scoped, serr := cellS3CleanPrefixArg(id.OrgID, q.Get(name))
+		if serr != nil {
+			return nil, serr
+		}
+		q.Set(name, scoped)
+	}
+	if r.Method == http.MethodGet && key == "" && !q.Has("prefix") {
+		// A LIST with no prefix must still be scoped, or it enumerates the
+		// bucket. The absence of the parameter is exactly the dangerous case,
+		// so it is filled in rather than passed along.
+		q.Set("prefix", cellS3Prefix(id.OrgID))
+	}
+	u.RawQuery = q.Encode()
+
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), r.Body)
+	if err != nil {
+		return nil, err
+	}
+	out.ContentLength = r.ContentLength
+	copyCellS3RequestHeaders(r.Header, out.Header)
+	// UNSIGNED-PAYLOAD rather than the guest's declared hash: the body streams
+	// through, so recomputing it would mean buffering an LTX segment in host
+	// memory for every write. The transport to the provider is TLS, which is
+	// what the hash would otherwise be protecting, and the guest is the writer —
+	// there is no integrity property here that the guest is not already free to
+	// violate by sending different bytes.
+	out.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signer.SignV4(*out, g.config.AccessKey, g.config.SecretKey, "", g.config.Region)
+	return out, nil
+}
+
+// Headers the guest signed that belong to ITS signature, not ours. Everything
+// else is forwarded, which is what carries the conditional-write headers
+// (If-Match / If-None-Match) that celld's bucket-as-coordinator design depends
+// on — they are ordinary headers and are signed again as part of our request.
+var cellS3StrippedRequestHeaders = map[string]bool{
+	"authorization":        true,
+	"x-amz-date":           true,
+	"x-amz-content-sha256": true,
+	"host":                 true,
+	"connection":           true,
+	"transfer-encoding":    true,
+	"expect":               true,
+}
+
+func copyCellS3RequestHeaders(src, dst http.Header) {
+	for name, values := range src {
+		if cellS3StrippedRequestHeaders[strings.ToLower(name)] {
+			continue
+		}
+		for _, v := range values {
+			dst.Add(name, v)
+		}
+	}
+}
+
+// Response headers that describe OUR connection to the provider rather than the
+// object, and must not be replayed onto a different connection.
+var cellS3StrippedResponseHeaders = map[string]bool{
+	"connection":          true,
+	"transfer-encoding":   true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"upgrade":             true,
+	// The provider's own request id would let a guest correlate its traffic with
+	// another tenant's in a support ticket. Not a leak of data, but not the
+	// guest's to have either.
+	"x-amz-request-id": true,
+	"x-amz-id-2":       true,
+}
+
+func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, resp *http.Response, id *cellS3Identity) {
+	body := io.Reader(resp.Body)
+	rewritten := false
+	if isCellS3XMLKeyResponse(resp) {
+		// Only XML listings and multipart results carry keys, and they are all
+		// small. Object bodies are never buffered.
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			s3GatewayError(w, http.StatusBadGateway, "InternalError", "upstream truncated")
+			return
+		}
+		out, err := rewriteCellS3XMLKeys(raw, id.OrgID)
+		if err != nil {
+			// A response we cannot translate must not be forwarded: untranslated
+			// keys are the leak.
+			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
+			return
+		}
+		body = bytes.NewReader(out)
+		rewritten = true
+		resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(out)))
+	}
+	for name, values := range resp.Header {
+		if cellS3StrippedResponseHeaders[strings.ToLower(name)] {
+			continue
+		}
+		if rewritten && strings.EqualFold(name, "Content-Length") {
+			continue // set explicitly below; the upstream length no longer holds
+		}
+		for _, v := range values {
+			w.Header().Add(name, v)
+		}
+	}
+	if rewritten {
+		w.Header().Set("Content-Length", resp.Header.Get("Content-Length"))
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, body)
+}
+
+func isCellS3XMLKeyResponse(resp *http.Response) bool {
+	ct := resp.Header.Get("Content-Type")
+	return strings.Contains(ct, "xml")
+}
+
+// splitCellS3Path takes `/bucket/some/key` apart. Path-style only: the guest is
+// configured with this gateway's endpoint, so a virtual-host-style request would
+// mean the guest resolved a name it was not given.
+func splitCellS3Path(p string) (bucket, key string) {
+	trimmed := strings.TrimPrefix(p, "/")
+	bucket, key, _ = strings.Cut(trimmed, "/")
+	return bucket, key
+}
+
+// ---------------------------------------------------------------------------
+// Response translation
+// ---------------------------------------------------------------------------
+
+// Elements whose character data is a key or a key prefix. One list covers
+// ListBucketResult (Contents/Key, Prefix, CommonPrefixes/Prefix),
+// InitiateMultipartUploadResult (Key), CompleteMultipartUploadResult (Key,
+// Location) and ListMultipartUploadsResult (Key, Prefix) — modelling each of
+// those as a struct would be four chances to miss a field, and a missed field
+// is a leaked key.
+var cellS3KeyElements = map[string]bool{
+	"Key":       true,
+	"Prefix":    true,
+	"KeyMarker": true,
+	"NextKeyMarker": true,
+	"StartAfter":    true,
+}
+
+// rewriteCellS3XMLKeys strips the org prefix from every key-bearing element,
+// re-encoding through the XML tokenizer so escaping is the encoder's problem
+// and not a string-replacement's.
+//
+// A key that is NOT under the org's prefix aborts the whole response. That is
+// the strict choice on purpose: it can only happen if the forward path failed
+// to scope something, and the alternative is handing the guest a neighbour's
+// key while reporting success.
+func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	var out bytes.Buffer
+	enc := xml.NewEncoder(&out)
+	prefix := cellS3Prefix(orgID)
+	var stack []string
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			stack = append(stack, t.Name.Local)
+		case xml.EndElement:
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case xml.CharData:
+			if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
+				v := string(t)
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					stripped, ok := cellS3UnscopeKey(orgID, trimmed)
+					if !ok {
+						return nil, fmt.Errorf("upstream returned a key outside the org prefix")
+					}
+					tok = xml.CharData([]byte(stripped))
+				}
+			} else if len(stack) > 0 && stack[len(stack)-1] == "Location" {
+				// A full URL, not a key. Removing the prefix keeps it consistent
+				// with the Key next to it; leaving it would hand back a URL the
+				// guest cannot reproduce from the key it was given.
+				tok = xml.CharData([]byte(strings.Replace(string(t), "/"+prefix, "/", 1)))
+			}
+		}
+		if err := enc.EncodeToken(tok); err != nil {
+			return nil, err
+		}
+	}
+	if err := enc.Flush(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
