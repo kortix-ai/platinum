@@ -1389,8 +1389,10 @@ func TestJuiceFSGitProjectUsageAndPurgeAreReceiptBoundedAndSkipTrash(t *testing.
 
 func TestJuiceFSGitProjectDeleteReceiptFencesQuotaAndNamespace(t *testing.T) {
 	oldRoot := juicefsOperationStateRoot
+	oldManifestRoot := juicefsGitWriterManifestRoot
 	juicefsOperationStateRoot = t.TempDir()
-	t.Cleanup(func() { juicefsOperationStateRoot = oldRoot })
+	juicefsGitWriterManifestRoot = t.TempDir()
+	t.Cleanup(func() { juicefsOperationStateRoot, juicefsGitWriterManifestRoot = oldRoot, oldManifestRoot })
 	base := `{"operationId":"op_git_project_delete","projectId":"project_safe","organizationId":"org_safe","projectQuotaBytes":1073741824,"projectInodeQuota":100000,"namespaceFingerprint":"` + strings.Repeat("a", 64) + `"}`
 	if err := juicefsPersistOperationIntent("volume.juicefs_git_project_delete", json.RawMessage(base)); err != nil {
 		t.Fatal(err)
