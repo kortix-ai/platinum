@@ -821,7 +821,7 @@
           "usage_bytes": {
             "type": "integer",
             "minimum": 0,
-            "description": "Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering."
+            "description": "Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a rollout soft quota, not billing-grade metering."
           },
           "object_count": {
             "type": "integer",
@@ -1024,7 +1024,7 @@
       },
       "VolumeSnapshot": {
         "type": "object",
-        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.",
+        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.",
         "properties": {
           "id": {
             "type": "string"

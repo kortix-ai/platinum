@@ -49,6 +49,7 @@ describe('Shared Volume host/config fingerprint', () => {
     const fp = sharedVolumeConfigFingerprintFromCfg(cfg)!;
     expect(hostSupportsSharedVolumeConfig({ sharedVolumeV: 1, sharedVolumeConfigFingerprint: fp }, fp)).toBe(true);
     expect(hostSupportsSharedVolumeConfig({ sharedVolumeV: 0, sharedVolumeConfigFingerprint: fp }, fp)).toBe(false);
+    expect(hostSupportsSharedVolumeConfig({ sharedVolumeV: 2, sharedVolumeConfigFingerprint: fp }, fp)).toBe(false);
     expect(hostSupportsSharedVolumeConfig({ sharedVolumeV: 1, sharedVolumeConfigFingerprint: '0'.repeat(64) }, fp)).toBe(false);
     expect(hostSupportsSharedVolumeConfig({ sharedVolumeV: 1, sharedVolumeConfigFingerprint: fp }, null)).toBe(false);
     expect(sharedVolumeStorageBindingMatches({ storageConfigFingerprint: fp }, fp)).toBe(true);

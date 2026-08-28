@@ -67,7 +67,7 @@ const RegisterBody = z.object({
   cpuTotal: z.number().int(),
   ramTotalMb: z.number().int(),
   diskTotalGb: z.number().int(),
-  agentVersion: z.string(),
+  agentVersion: z.string().max(128),
   metadata: z.record(z.unknown()).default({}),
   gpuTotal: z.number().int().default(0),
   // Snapshot-compatibility family — host-agent-computed string that
@@ -489,6 +489,11 @@ const HeartbeatBody = z.object({
   // S3 chunk sweep will not move a byte into the quarantine while any host
   // reports less than the current version.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  // In-place agent rolls do not re-register, so the heartbeat is also the
+  // authoritative candidate-version receipt used by the host rollout gate.
+  // Omission from an older agent preserves the last known version; unlike a
+  // capability this field is observability, not an admission control.
+  agentVersion: z.string().max(128).optional(),
   // Replace-on-every-beat Shared Volume compatibility signal. Absent means
   // version 0 / unknown config, so rollback becomes ineligible within one beat.
   sharedVolumeV: z.number().int().min(0).max(1_000_000).optional(),
@@ -1284,6 +1289,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // agent without the fallback would otherwise keep a stale `1` on its row
     // and the sweep would go on moving chunks out from under it.
     upd.casTrashV = body.casTrashV ?? 0;
+
+    if (body.agentVersion !== undefined) upd.agentVersion = body.agentVersion;
 
     // ── Shared Volume mount/config capability ────────────────────────────────
     // Dedicated columns because this signal must fall on rollback. A heartbeat

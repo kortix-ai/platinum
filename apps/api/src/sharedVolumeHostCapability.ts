@@ -91,14 +91,16 @@ export function hostSupportsSharedVolumeConfig(
   expectedFingerprint: string | null,
 ): boolean {
   return !!expectedFingerprint
-    && (host?.sharedVolumeV ?? 0) >= SHARED_VOLUME_HOST_WIRE_VERSION
+    // This is a wire protocol, not a minimum feature tier.  A future version
+    // must be explicitly reviewed before it can receive an attachment.
+    && host?.sharedVolumeV === SHARED_VOLUME_HOST_WIRE_VERSION
     && host?.sharedVolumeConfigFingerprint === expectedFingerprint;
 }
 
 /** SQL gate shared by free-choice and named-host placement. */
 export function sharedVolumeHostSqlGate(expectedFingerprint: string | null) {
   if (!expectedFingerprint) return sql`false`;
-  return sql`${hosts.sharedVolumeV} >= ${SHARED_VOLUME_HOST_WIRE_VERSION}
+  return sql`${hosts.sharedVolumeV} = ${SHARED_VOLUME_HOST_WIRE_VERSION}
     AND ${hosts.sharedVolumeConfigFingerprint} = ${expectedFingerprint}`;
 }
 

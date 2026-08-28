@@ -18,7 +18,7 @@ Volumes are feature-gated per org. Manage them in the [dashboard](https://platin
 ## Constraints
 
 - Local Volumes attach to one sandbox at a time and only on their pinned host.
-- Shared Volumes can attach read-only to multiple sandboxes and hosts. Private-beta mounted writes allow at most one pending or active `rw` attachment per volume, which may coexist with `ro` readers. Every attachment has its own mount path and optional confined `subpath`.
+- Shared Volumes can attach read-only to multiple sandboxes and hosts. Gated mounted writes allow at most one pending or active `rw` attachment per volume, which may coexist with `ro` readers. Every attachment has its own mount path and optional confined `subpath`.
 - The S3 mount has no real symlinks, hard links, device nodes, advisory locks, or transactional rename. Workloads such as `npm install` that rely on symlinks are unsupported on Shared Volumes.
 - Sandbox snapshots/backups retain attachment metadata, not volume contents. Use explicit volume snapshots for volume data.
 
@@ -38,7 +38,7 @@ Measured on 2026-08-24 in one 1-vCPU KVM sandbox mounting Local and a now-disabl
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `name` | string | — | Required, unique case-insensitively per organization. Rename does not move data. |
-| `type` | `local` \| `shared` | `local` | Choose behavior above. Shared is private beta per organization. |
+| `type` | `local` \| `shared` | `local` | Choose behavior above. Shared is gated per organization. |
 | `size_gb` | int 1–500 | `1` | Local allocation size. Shared direct-file and mounted mutations are admitted against it. |
 | `mount_path` | string | `/mnt/data` | Local Volume default mount point. Shared paths belong to attachments. |
 | `sandbox_id` | string | — | Local only: place the volume on that sandbox's host and auto-attach if it runs. |
@@ -98,7 +98,7 @@ await client.volumes.snapshots.restore("vol_…", snapshot.id);
 
 Shared restore is quiesced but S3 has no multi-object atomic rename: an error is returned if the copy fails, never a fake success. Each generation manifest records every object, size, and ETag; restore verifies the complete generation before replacing live data. Per-attempt fencing stops a stale control-plane worker from publishing or clearing a newer operation. On buckets without Object Lock this is application-enforced immutability, not provider WORM storage.
 
-Private-beta Shared snapshots are capped at 10,000 objects and a 16 MiB manifest. The API returns `shared_snapshot_too_large` before copying any object when a source exceeds the object cap, and refuses an oversized manifest before restore. Split larger datasets across volumes; the service never reports a partial generation as ready.
+Shared snapshots are capped at 10,000 objects and a 16 MiB manifest. The API returns `shared_snapshot_too_large` before copying any object when a source exceeds the object cap, and refuses an oversized manifest before restore. Split larger datasets across volumes; the service never reports a partial generation as ready.
 
 Local snapshots require the volume to be detached. The host proves no process holds the stable backing inode, runs read-only `e2fsck`, captures an atomic reflink beneath `volume-snapshots/<volume-id>/<snapshot-id>/`, and verifies the captured ext4 image before marking it ready. Restore uses the same offline checks and atomically replaces the stable backing path. A host filesystem without reflink support returns an explicit failure.
 
@@ -168,9 +168,9 @@ capacity) or 429 (rate). None of them expose host paths or fleet capacity.
 
 ## Shared Volume file API and quota boundary
 
-Use the direct file API while a Shared Volume is unmounted or mounted read-only. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported during private beta. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active.
+Use the direct file API while a Shared Volume is unmounted or mounted read-only. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. The control plane's request-body ceiling is 128 MiB by default (`PT_MAX_REQUEST_BODY_BYTES`), so larger direct uploads are explicitly unsupported by the configured rollout limits. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active.
 
-Mounted read/write is a default-off private beta. Admission requires the global
+Mounted read/write is a default-off gated rollout. Admission requires the global
 Admin switch, an explicit organization/tier grant, and a fresh host advertising
 the exact write-gateway v1 fingerprint. Even if a configured tier contains a
 higher number, the hard protocol ceiling is one pending or active writer per
@@ -240,7 +240,7 @@ dataset.
 
 Local attach requires a running sandbox on the volume's pinned host. Shared
 read-only attach may target any eligible host and may mount the same volume into
-multiple sandboxes. Shared `rw` attach additionally requires every private-beta
+multiple sandboxes. Shared `rw` attach additionally requires every rollout
 gate and the exact fresh write-gateway v1 capability; otherwise it fails closed.
 The request returns `200` when a supported attach completed promptly or `202`
 while the durable attachment command continues.

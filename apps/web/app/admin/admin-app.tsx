@@ -40,6 +40,8 @@ import {
   cacheDeviceMembers,
   cacheDeviceSignatureLabel,
 } from '@/lib/cache-device';
+import { patchOrgOverride } from './org-override-client';
+import { resolvedTierBoolean, resolvedTierNumber } from './volume-tier-defaults';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -564,13 +566,25 @@ const useFetch = (path, token, ms) => {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
+  const requestRef = useRef(0);
   const load = useCallback(async () => {
+    const request = ++requestRef.current;
     if (!path) { setData(null); setErr(null); setLoading(false); return; }
-    try { setData(await apiJSON(path, token)); setErr(null); }
-    catch (e) { setErr(e.message); }
-    finally { setLoading(false); }
+    try {
+      const next = await apiJSON(path, token);
+      if (request !== requestRef.current) return;
+      setData(next); setErr(null);
+    } catch (e) {
+      if (request !== requestRef.current) return;
+      setErr(e.message);
+    } finally {
+      if (request === requestRef.current) setLoading(false);
+    }
   }, [path, token]);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    setData(null); setErr(null); setLoading(true);
+    load();
+  }, [load]);
   useInterval(load, ms);
   return { data, err, loading, reload: load };
 };
@@ -3360,6 +3374,17 @@ const LocalVolumeLimitsView = ({ token }) => {
     } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
     finally { setBusy(''); }
   };
+  const patchOverride = async (set, unset, label) => {
+    setBusy('orgOverride'); setMsg(null);
+    try {
+      const j = await patchOrgOverride(apiFetch, token, selectedOrg, { set, unset });
+      setOverrides((current) => { const next = { ...current }; if (j.entry) next[selectedOrg] = j.entry; else delete next[selectedOrg]; return next; });
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      await reloadEffective();
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
   const validateDraft = () => {
     for (const [field, label] of LOCAL_VOLUME_LIMIT_FIELDS) {
       const value = draft?.[field];
@@ -3386,21 +3411,15 @@ const LocalVolumeLimitsView = ({ token }) => {
   const saveOverride = async () => {
     const invalid = validateDraft();
     if (invalid) { setMsg({ ok: false, text: invalid }); return; }
-    const next = { ...overrides, [selectedOrg]: { ...(overrides[selectedOrg] || {}), ...draft } };
-    if (await putKey('limits.org_overrides', next, 'organization override')) { setOverrides(next); setEditing(null); await reloadEffective(); }
+    const set = { ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, draft[field]])), localVolumeAllowCreate: draft.localVolumeAllowCreate === true };
+    if (await patchOverride(set, [], 'organization override')) setEditing(null);
   };
   const resetOverride = async () => {
-    const current = { ...(overrides[selectedOrg] || {}) };
-    for (const [field] of LOCAL_VOLUME_LIMIT_FIELDS) delete current[field];
-    delete current.localVolumeAllowCreate;
-    const next = { ...overrides };
-    if (Object.keys(current).length) next[selectedOrg] = current; else delete next[selectedOrg];
-    if (await putKey('limits.org_overrides', next, 'Local Volume override reset')) { setOverrides(next); await reloadEffective(); }
+    await patchOverride({}, [...LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => field), 'localVolumeAllowCreate'], 'Local Volume override reset');
   };
   const setGrant = async (value) => {
     if (value && !(await uiConfirm({ title: 'Grant Local Volumes?', subtitle: selectedOrg, body: 'This organization will be able to reserve capacity on physical hosts, within its tier limits.', confirmLabel: 'Grant', tone: 'warn' }))) return;
-    const next = { ...overrides, [selectedOrg]: { ...(overrides[selectedOrg] || {}), localVolumes: value } };
-    if (await putKey('limits.org_overrides', next, value ? 'Local Volume grant' : 'Local Volume revocation')) { setOverrides(next); await reloadEffective(); }
+    await patchOverride({ localVolumes: value }, [], value ? 'Local Volume grant' : 'Local Volume revocation');
   };
 
   if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null || floors === null) return html`<div class="p-4"><${Spinner} /></div>`;
@@ -3507,6 +3526,13 @@ const SharedVolumeLimitsView = ({ token }) => {
   const [masterValues, setMasterValues] = useState(null);
   const { data: effectiveData, err: effectiveErr, reload: reloadEffective } = useFetch(selectedOrg ? '/internal/admin/shared-volume-limits.json?org_id=' + encodeURIComponent(selectedOrg) : null, token, 0);
   const effective = effectiveData?.effective || null;
+  const tiersConfig = (cfgData?.config || []).find((item) => item.key === 'limits.tiers');
+  // `value` can be a legacy persisted map with no sharedVolume* fields. The
+  // backend resolves those holes from this code default; use the same fallback
+  // payload so the operator never sees a misleading zero before granting.
+  const tierDefaults = tiersConfig?.default || {};
+  const tierValue = (name, tier, field) => resolvedTierNumber(name, tier, tierDefaults, field);
+  const tierAllowsRw = (name, tier) => resolvedTierBoolean(name, tier, tierDefaults, 'sharedVolumeAllowRwMount');
 
   useEffect(() => {
     if (!cfgData) return;
@@ -3526,6 +3552,17 @@ const SharedVolumeLimitsView = ({ token }) => {
     } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
     finally { setBusy(''); }
   };
+  const patchOverride = async (set, unset, label) => {
+    setBusy('orgOverride'); setMsg(null);
+    try {
+      const j = await patchOrgOverride(apiFetch, token, selectedOrg, { set, unset });
+      setOverrides((current) => { const next = { ...current }; if (j.entry) next[selectedOrg] = j.entry; else delete next[selectedOrg]; return next; });
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      await reloadEffective();
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
   const validateDraft = () => {
     for (const [field, label] of SHARED_VOLUME_LIMIT_FIELDS) {
       const value = draft?.[field];
@@ -3541,7 +3578,7 @@ const SharedVolumeLimitsView = ({ token }) => {
     const invalid = validateDraft();
     if (invalid) { setMsg({ ok: false, text: invalid }); return; }
     const previous = tiers[editing] || {};
-    const increased = SHARED_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > Number(previous[field] || 0)) || (draft.sharedVolumeAllowRwMount && !previous.sharedVolumeAllowRwMount);
+    const increased = SHARED_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > tierValue(editing, previous, field).value) || (draft.sharedVolumeAllowRwMount && !tierAllowsRw(editing, previous));
     if (increased && !(await uiConfirm({ title: 'Increase Shared Volume limits?', subtitle: editing, body: 'This increases storage or write authority for every organization on this tier. The backend applies it immediately.', confirmLabel: 'Increase limits', tone: 'warn' }))) return;
     // MERGE, never replace. `draft` holds only the Shared fields, so assigning
     // it wholesale deleted every localVolume* key in the same tier bundle —
@@ -3554,18 +3591,15 @@ const SharedVolumeLimitsView = ({ token }) => {
   const saveOverride = async () => {
     const invalid = validateDraft();
     if (invalid) { setMsg({ ok: false, text: invalid }); return; }
-    const next = { ...overrides, [selectedOrg]: { ...(overrides[selectedOrg] || {}), ...draft } };
-    if (await putKey('limits.org_overrides', next, 'organization override')) { setOverrides(next); setEditing(null); await reloadEffective(); }
+    const set = { ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, draft[field]])), sharedVolumeAllowRwMount: draft.sharedVolumeAllowRwMount === true };
+    if (await patchOverride(set, [], 'organization override')) setEditing(null);
   };
   const resetOverride = async () => {
-    // Drop only the SHARED keys. Deleting the whole entry also discarded this
-    // organization's tier pin, its Local Volume grant and its Local caps.
-    const current = { ...(overrides[selectedOrg] || {}) };
-    for (const [field] of SHARED_VOLUME_LIMIT_FIELDS) delete current[field];
-    delete current.sharedVolumeAllowRwMount;
-    const next = { ...overrides };
-    if (Object.keys(current).length) next[selectedOrg] = current; else delete next[selectedOrg];
-    if (await putKey('limits.org_overrides', next, 'Shared Volume override reset')) { setOverrides(next); await reloadEffective(); }
+    await patchOverride({}, [...SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => field), 'sharedVolumeAllowRwMount'], 'Shared Volume override reset');
+  };
+  const setGrant = async (value) => {
+    if (value && !(await uiConfirm({ title: 'Grant Shared Volumes?', subtitle: selectedOrg, body: 'This organization can create and mount object-backed Shared Volumes within its tier limits.', confirmLabel: 'Grant', tone: 'warn' }))) return;
+    await patchOverride({ sharedVolumes: value }, [], value ? 'Shared Volume grant' : 'Shared Volume revocation');
   };
 
   if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null) return html`<div class="p-4"><${Spinner} /></div>`;
@@ -3586,16 +3620,17 @@ const SharedVolumeLimitsView = ({ token }) => {
     <div class="table-scroll rounded border border-zinc-800"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
       <th>tier</th><th>enabled</th>${SHARED_VOLUME_LIMIT_FIELDS.map(([, label]) => html`<th key=${label}>${label}</th>`)}<th></th>
     </tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(tiers).map(([name, tier]) => html`<tr key=${name}>
-      <td class="font-mono text-zinc-200">${name}</td><td><span class=${'badge ' + (Number(tier.sharedVolumeMaxCount || 0) > 0 ? 'b-run' : 'b-mut')}>${Number(tier.sharedVolumeMaxCount || 0) > 0 ? 'yes' : 'no'}</span></td>
-      ${SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => html`<td key=${field} class="tabular-nums text-zinc-400">${tier[field] ?? 0}</td>`)}
-      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...tier }); }}>edit limits</button></td>
+      <td class="font-mono text-zinc-200">${name}</td><td><span class=${'badge ' + (tierValue(name, tier, 'sharedVolumeMaxCount').value > 0 ? 'b-run' : 'b-mut')}>${tierValue(name, tier, 'sharedVolumeMaxCount').value > 0 ? 'yes' : 'no'}</span></td>
+      ${SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => { const v = tierValue(name, tier, field); return html`<td key=${field} class=${'tabular-nums ' + (v.inherited ? 'text-zinc-600' : 'text-zinc-300')} title=${v.inherited ? 'inherited from the built-in tier default' : 'set in limits.tiers'}>${v.value}${v.inherited ? '*' : ''}</td>`; })}
+      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, tierValue(name, tier, field).value])), sharedVolumeAllowRwMount: tierAllowsRw(name, tier) }); }}>edit limits</button></td>
     </tr>`)}</tbody></table></div>
+    <div class="text-[10px] text-zinc-600 px-1">* inherited from the built-in tier default — not yet written to <span class="font-mono">limits.tiers</span>. Editing a tier persists every field shown.</div>
     <div class="rounded border border-zinc-800 p-3 space-y-3">
-      <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization override</div><div class="text-[10px] text-zinc-600">Search an organization, inspect the authoritative effective result, then override or reset it.</div></div>
+      <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant &amp; override</div><div class="text-[10px] text-zinc-600">Shared Volumes are opt-in per organization. Granting the product is separate from setting its numeric limits.</div></div>
       <${Input} value=${orgQuery} placeholder="search organization…" onInput=${(e) => setOrgQuery(e.target.value)} />
       <${Select} value=${selectedOrg} onChange=${(e) => setSelectedOrg(e.target.value)}><option value="">select organization…</option>${orgs.map((org) => html`<option key=${org.id} value=${org.id}>${org.name || org.id} · ${org.id}</option>`)}<//>
-      ${selectedOrg && html`<div class="rounded bg-zinc-950 border border-zinc-900 p-3">${effectiveErr && html`<div class="text-red-400 text-xs mb-2">${effectiveErr}</div>`}<div class="flex gap-2 items-center mb-3"><span class="font-mono text-xs text-zinc-300">${selectedOrg}</span><span class="badge b-mut">${effective?.tier || 'loading'}</span>
-        <button class="btn-secondary ml-auto" onClick=${() => { setDraft({ ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, effective?.[field] ?? 0])), sharedVolumeAllowRwMount: effective?.sharedVolumeAllowRwMount === true, ...(overrides[selectedOrg] || {}) }); setEditing('__org__'); }}>edit override</button><button class="btn-secondary" disabled=${!overrides[selectedOrg]} onClick=${resetOverride}>reset to tier defaults</button></div>
+      ${selectedOrg && html`<div class="rounded bg-zinc-950 border border-zinc-900 p-3">${effectiveErr && html`<div class="text-red-400 text-xs mb-2">${effectiveErr}</div>`}<div class="flex gap-2 items-center mb-3 flex-wrap"><span class="font-mono text-xs text-zinc-300">${selectedOrg}</span><span class="badge b-mut">${effective?.tier || 'loading'}</span><span class=${'badge ' + (effectiveData?.granted === true ? 'b-run' : 'b-mut')}>${effectiveData?.granted === true ? 'granted' : 'not granted'}</span>
+        <button class="btn-secondary ml-auto" disabled=${busy} onClick=${() => setGrant(effectiveData?.granted !== true)}>${effectiveData?.granted === true ? 'revoke shared volumes' : 'grant shared volumes'}</button><button class="btn-secondary" onClick=${() => { setDraft({ ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, effective?.[field] ?? 0])), sharedVolumeAllowRwMount: effective?.sharedVolumeAllowRwMount === true }); setEditing('__org__'); }}>edit override</button><button class="btn-secondary" disabled=${!overrides[selectedOrg]} onClick=${resetOverride}>reset to tier defaults</button></div>
         <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">${SHARED_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<div key=${field} class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">${label}</div><div class="text-sm tabular-nums text-zinc-200">${effective?.[field] ?? '—'}</div></div>`)}</div></div>`}
     </div>
     ${editing && html`<${Modal} title=${editing === '__org__' ? 'Organization Shared Volume override' : `${editing} · Shared Volume limits`} onClose=${() => setEditing(null)} wide>
@@ -3650,7 +3685,7 @@ const OrgTiersView = ({ token }) => {
       const t = Number(base[k]);  if (Number.isFinite(t) && t > 0) return t;
       return defaults[k];
     };
-    return { inflight: pick('inflight'), templates: pick('templates') };
+    return Object.fromEntries(CAP_FIELDS.map(([field]) => [field, pick(field)]));
   };
 
   const putKey = async (key, value, label) => {
@@ -3661,6 +3696,16 @@ const OrgTiersView = ({ token }) => {
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
       setMsg({ ok: true, text: label + ' saved · applies fleet-wide within ~20s' });
     } catch (e) { setMsg({ ok: false, text: label + ': ' + e.message }); }
+    finally { setBusy(null); }
+  };
+  const patchOrg = async (orgId, set, unset, label) => {
+    setBusy('orgOverride'); setMsg(null);
+    try {
+      const j = await patchOrgOverride(apiFetch, token, orgId, { set, unset });
+      setOvr((current) => { const next = { ...current }; if (j.entry) next[orgId] = j.entry; else delete next[orgId]; return next; });
+      setMsg({ ok: true, text: label + ' saved · applies fleet-wide within ~20s' });
+      return true;
+    } catch (e) { setMsg({ ok: false, text: label + ': ' + e.message }); return false; }
     finally { setBusy(null); }
   };
 
@@ -3675,16 +3720,32 @@ const OrgTiersView = ({ token }) => {
   const removeTier = (name) => setTiers((m) => { const n = { ...m }; delete n[name]; return n; });
 
   // org assignments
-  const setOvrTier = (orgId, tier) => setOvr((m) => {
-    if (tier === '__custom__') return { ...m, [orgId]: { ...resolveCaps(m[orgId]) } };
-    return { ...m, [orgId]: { tier } };
-  });
-  const setOvrField = (orgId, field, val) => setOvr((m) => ({ ...m, [orgId]: { ...m[orgId], [field]: val === '' ? undefined : Number(val) } }));
-  const removeOvr = (orgId) => setOvr((m) => { const n = { ...m }; delete n[orgId]; return n; });
+  const sandboxFields = CAP_FIELDS.map(([field]) => field);
+  const setOvrTier = async (orgId, tier) => {
+    const entry = ovr[orgId] || {};
+    if (tier === '__custom__') {
+      const caps = resolveCaps(entry);
+      await patchOrg(orgId, { ...caps }, ['tier'], 'custom org limits');
+      return;
+    }
+    // A tier assignment owns the sandbox caps. Remove only those fields so
+    // explicit custom numbers no longer shadow the chosen tier, while grants,
+    // Local/Shared limits, and unknown future fields survive untouched.
+    await patchOrg(orgId, { tier }, sandboxFields, 'organization tier');
+  };
+  const setOvrFieldDraft = (orgId, field, val) => setOvr((current) => ({
+    ...current,
+    [orgId]: { ...(current[orgId] || {}), [field]: val === '' ? undefined : Number(val) },
+  }));
+  const saveOvrField = async (orgId, field, val) => {
+    if (val === '') await patchOrg(orgId, {}, [field], 'organization limit');
+    else await patchOrg(orgId, { [field]: Number(val) }, [], 'organization limit');
+  };
+  const removeOvr = async (orgId) => await patchOrg(orgId, {}, ['tier', ...sandboxFields], 'organization assignment reset');
   const addOvrRow = () => {
     if (!addOrg) return;
     const t = addTier || tierNames[0];
-    setOvr((m) => ({ ...m, [addOrg]: t ? { tier: t } : { ...defaults } }));
+    void patchOrg(addOrg, t ? { tier: t } : { ...defaults }, [], 'organization assignment');
     setAddOrg('');
   };
   const unassigned = (orgsData || []).filter((o) => !ovr[o.id]);
@@ -3727,7 +3788,7 @@ const OrgTiersView = ({ token }) => {
         <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">org assignments</div>
           <span class="text-[10px] text-zinc-600">orgs not listed use the default tier</span>
-          <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.org_overrides'} onClick=${() => putKey('limits.org_overrides', ovr, 'assignments')}>save assignments</button>
+          <span class="ml-auto text-[10px] text-zinc-600">changes save atomically per organization</span>
         </div>
         <div class="table-scroll">
         <table class="w-full text-xs data-table">
@@ -3755,11 +3816,13 @@ const OrgTiersView = ({ token }) => {
                   ${CAP_FIELDS.map(([f]) => html`
                     <td key=${f}>
                       ${isCustom
-                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''} onInput=${(ev) => setOvrField(orgId, f, ev.target.value)} />`
+                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
+                            onInput=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
+                            onBlur=${(ev) => saveOvrField(orgId, f, ev.target.value)} />`
                         : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
                     </td>`)}
                   <td class="tabular-nums text-zinc-500">${org?.activeSandboxes ?? '—'}</td>
-                  <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeOvr(orgId)}>remove</button></td>
+                  <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeOvr(orgId)}>reset assignment</button></td>
                 </tr>`;
             })}
             ${!Object.keys(ovr).length && html`<tr><td colspan="7" class="text-center text-zinc-600 py-3">no per-org overrides — every org uses the default tier</td></tr>`}
@@ -4155,11 +4218,11 @@ const ConfigView = ({ token }) => {
   const [edits, setEdits] = useState({});
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
-  // Category chip + free-text filter. Both are view-only: nothing is ever
-  // removed from `cfg`, so every key stays one click from reachable.
+  // Category chip + free-text filter. The only excluded key is the protected
+  // per-org overrides map, which has its own atomic editor above.
   const [cat, setCat] = useState('__all__');
   const [query, setQuery] = useState('');
-  const cfg = data?.config || [];
+  const cfg = (data?.config || []).filter((item) => item.key !== 'limits.org_overrides');
 
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
   // helper. There is no base-URL const in this panel, so a raw fetch that
@@ -4259,6 +4322,8 @@ const ConfigView = ({ token }) => {
     </div>`)}
   </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  // limits.org_overrides is deliberately absent: it must use the atomic
+  // per-organization editor above, never a stale whole-map write.
   // Categories come from the API, never a hard-coded list: a new config
   // category must never be able to make its keys unreachable in this panel.
   const cats = [...new Set(cfg.map(c => c.category))];

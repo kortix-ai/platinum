@@ -154,7 +154,7 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET state = 'lost' WHERE id <> ${HOST_LIVE} AND state NOT IN ('lost','gone')`;
   ORG_A = await makeOrg(pg, { id: `org_tombstone_${P}_a` });
   ORG_B = await makeOrg(pg, { id: `org_tombstone_${P}_b` });
-  // This file exercises a real Shared Volume restore path. The private-beta
+  // This file exercises a real Shared Volume restore path. The gated
   // dispatcher intentionally refuses orgs without an explicit grant, so make
   // the test org eligible and restore the shared local DB config in afterAll.
   await loadConfig();

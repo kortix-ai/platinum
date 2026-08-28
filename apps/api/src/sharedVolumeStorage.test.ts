@@ -8,6 +8,7 @@ import {
   sharedVolumeDataPrefix,
   sharedVolumeObjectKey,
   sharedVolumeS3Cfg,
+  validSharedVolumeBucketName,
   validateRelativePath,
 } from './sharedVolumeStorage';
 
@@ -63,6 +64,20 @@ describe('Shared Volume S3 namespace', () => {
       PT_VOLUME_S3_SECRET_KEY: 'b',
       PT_VOLUME_S3_PREFIX: 'isolated',
     })).toBeNull();
+  });
+
+  test('uses the canonical DNS-compatible bucket contract', () => {
+    for (const value of ['platinum-shared-volumes', 'test.bucket-01', 'abc']) {
+      expect(validSharedVolumeBucketName(value)).toBe(true);
+    }
+    for (const value of ['bad/name', 'BadBucket', '_hidden', 'ab', 'a..b', '127.0.0.1', '999.999.999.999', 'a'.repeat(64)]) {
+      expect(validSharedVolumeBucketName(value)).toBe(false);
+    }
+    const base = {
+      PT_VOLUME_S3_ENDPOINT: 'https://s3.example.test', PT_VOLUME_S3_REGION: 'test-1',
+      PT_VOLUME_S3_ACCESS_KEY: 'a', PT_VOLUME_S3_SECRET_KEY: 'b', PT_VOLUME_S3_PREFIX: 'isolated',
+    };
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_BUCKET: 'bad/name' })).toBeNull();
   });
 });
 

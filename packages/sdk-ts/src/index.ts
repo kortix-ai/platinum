@@ -1210,7 +1210,7 @@ export class Platinum {
 
   /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
    * Shared Volumes are S3-backed, multi-attach filesystems. Shared operations
-   * are additionally gated server-side by the private-beta org flag. */
+   * are additionally gated server-side by the organization rollout flag. */
   readonly volumes = {
     create: async (spec: VolumeCreateSpec): Promise<Volume> =>
       this.request('POST', '/v1/volumes', spec),

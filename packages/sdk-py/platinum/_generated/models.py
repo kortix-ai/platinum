@@ -273,7 +273,7 @@ class Volume(BaseModel):
     mount_path: str | None = None
     attachment_count: conint(ge=0) | None = None
     attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering.')
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a rollout soft quota, not billing-grade metering.')
     object_count: conint(ge=0) | None = None
     usage_updated_at: str | None = None
     created_at: str | None = None
@@ -364,7 +364,7 @@ class State5(Enum):
 
 class VolumeSnapshot(BaseModel):
     """
-    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.
+    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.
     """
     id: str
     volume_id: str

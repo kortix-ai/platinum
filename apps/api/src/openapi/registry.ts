@@ -272,7 +272,7 @@ export const COMPONENTS: Record<string, JSON> = {
       size_gb: { type: 'integer', minimum: 1, maximum: 500 }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
-      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering.' },
+      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a rollout soft quota, not billing-grade metering.' },
       object_count: { type: 'integer', minimum: 0 }, usage_updated_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, deleted_at: { type: ['string', 'null'] },
       deletion_started_at: { type: ['string', 'null'], description: 'Shared Volume object-reaping start time.' },
@@ -324,7 +324,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeSnapshot: {
     type: 'object',
-    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.',
+    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.',
     properties: {
       id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
       state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },

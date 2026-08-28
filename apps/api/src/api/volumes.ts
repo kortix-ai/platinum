@@ -425,10 +425,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
       )`,
     }).from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
-    // A Shared Volume private-beta grant is per owning organization. This is
+    // A Shared Volume grant is per owning organization. This is
     // intentionally applied after the org-scoped lookup rather than relying on
     // a request-role bypass: an administrator listing multiple organizations
-    // must not discover or operate a beta-off org's Shared Volume surface.
+    // must not discover or operate an ungranted org's Shared Volume surface.
     return c.json(rows
       .filter((row) => row.type !== 'shared' || sharedVolumesEnabled(row.orgId, auth.role === 'admin'))
       .map(publicVolume));
@@ -769,7 +769,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!Number.isSafeInteger(contentLength) || contentLength < 0) return c.json({ error: 'direct shared uploads require a valid Content-Length for quota admission' }, 411);
       // Reject before Bun starts streaming. Exceeding maxRequestBodySize at the
       // transport layer aborts the upstream S3 write and otherwise surfaces as
-      // a misleading 500 instead of the explicit private-beta upload limit.
+      // a misleading 500 instead of the explicit rollout upload limit.
       if (contentLength > MAX_REQUEST_BODY_BYTES) {
         return c.json({ error: 'direct shared upload exceeds the control-plane request limit', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
       }
@@ -779,7 +779,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const projected = usage.sizeBytes - (old?.size ?? 0) + contentLength;
         const cap = Math.min(shared.volume.sizeGb, sharedVolumeLimits(shared.volume.orgId).sharedVolumeMaxSizeGiB) * DIRECT_UPLOAD_QUOTA_BYTES_PER_GB;
         if (projected > cap) throw new SharedVolumeQuotaError(`direct upload exceeds configured ${shared.volume.sizeGb} GiB volume size`);
-        if (!old && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`direct upload exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
+        if (!old && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`direct upload exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit`);
         await recordSharedUsage(shared.volume.id, shared.store);
         const finalGrowth = Math.max(0, contentLength - (old?.size ?? 0));
         reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'upload', bytes: contentLength + finalGrowth, volumeBytes: finalGrowth, objectCount: old ? 0 : 1, ttlSeconds: 24 * 3600 });
@@ -866,7 +866,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         await withSharedWriteLease(shared.volume.id, async (guard) => {
           const [usage, existing] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
-          if (!existing && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`mkdir exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
+          if (!existing && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`mkdir exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit`);
           await shared.store.mkdir(path, guard);
         });
         await recordSharedUsage(shared.volume.id, shared.store);
@@ -914,7 +914,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (usage.sizeBytes - (destination?.size ?? 0) + source.size > cap) {
           throw new SharedVolumeQuotaError(`copy exceeds configured ${shared.volume.sizeGb} GiB volume size`);
         }
-        if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`copy exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
+        if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`copy exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit`);
         const growth = Math.max(0, source.size - (destination?.size ?? 0));
         await recordSharedUsage(shared.volume.id, shared.store);
         reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: growth, volumeBytes: growth, objectCount: destination ? 0 : 1, ttlSeconds: 24 * 3600 });
@@ -957,7 +957,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (usage.sizeBytes - (destination?.size ?? 0) + source.size > cap) {
           throw new SharedVolumeQuotaError(`move exceeds configured ${shared.volume.sizeGb} GiB volume size during its non-atomic copy phase`);
         }
-        if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`move exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit during its non-atomic copy phase`);
+        if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`move exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit during its non-atomic copy phase`);
         reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: source.size, objectCount: destination ? 0 : 1 });
         try { await withReservationHeartbeat(reservationId, () => shared.store.move(body.source_path, body.destination_path, guard)); }
         catch (error) {
@@ -992,7 +992,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // A presigned PUT bypasses both the database write barrier and direct
         // quota admission. Refuse it rather than advertising a hard limit we
         // cannot enforce while the host-side FUSE mount is also writable.
-        return c.json({ error: 'presigned shared-volume uploads are disabled during private beta; use the streaming upload API', code: 'shared_presign_upload_disabled' }, 409);
+        return c.json({ error: 'presigned shared-volume uploads are disabled by the current rollout policy; use the streaming upload API', code: 'shared_presign_upload_disabled' }, 409);
       }
       const url = await shared.store.presign(body.path, 'GET', body.expires_in, body.content_type);
       await audit(c.get('auth'), `shared_volume.presign_${body.operation}`, shared.volume.id, c, {
@@ -1804,7 +1804,7 @@ async function withSharedWriteLease<T>(volumeId: string, fn: (guard: () => Promi
          AND expires_at > NOW()
        LIMIT 1
     `) as Array<{ id: string }>;
-    // Direct mutations are deliberately serialized for private beta. Quota
+    // Direct mutations are deliberately serialized for the rollout. Quota
     // admission reads exact S3 usage inside this lease; allowing two uploads
     // to read the same starting usage lets both independently fit and jointly
     // exceed size_gb. A live mounted writer is mutually exclusive with this

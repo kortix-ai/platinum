@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, cfgBool, cfgNumber, cfgJson, sharedVolumeLimits, localVolumesEnabled, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, sharedVolumeLimits, sharedVolumesGranted, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -1799,7 +1799,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/shared-volume-limits.json', (c) => {
     const orgId = c.req.query('org_id')?.trim();
     if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
-    return c.json({ org_id: orgId, effective: sharedVolumeLimits(orgId) });
+    return c.json({ org_id: orgId, granted: sharedVolumesGranted(orgId), effective: sharedVolumeLimits(orgId) });
   })
 
   // Effective Local Volume policy for one organization, plus what it is
@@ -1813,7 +1813,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const usage = await localVolumeUsage(orgId);
     return c.json({
       org_id: orgId,
-      granted: localVolumesEnabled(orgId, false),
+      granted: localVolumesGranted(orgId),
       effective: usage.limits,
       hard_ceilings: LOCAL_VOLUME_HARD_CEILINGS,
       usage: {
@@ -1856,6 +1856,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // within the config refresh interval (~20s); the writing instance is instant.
   .put('/config/:key', async (c) => {
     const key = c.req.param('key');
+    if (key === K.ORG_OVERRIDES) {
+      return c.json({ error: 'limits.org_overrides must be changed through PATCH /internal/admin/org-overrides/:orgId so concurrent Admin edits preserve unrelated fields' }, 409);
+    }
     let body: any;
     try { body = await c.req.json(); }
     catch { return c.json({ error: 'invalid JSON body' }, 400); }
@@ -1877,9 +1880,40 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // PATCH only fields belonging to one organization.  This replaces stale
+  // whole-map saves for product grants, per-product quota overrides, and tier
+  // assignment.  The config helper takes a transaction-scoped advisory lock,
+  // rereads the current row, validates the entire final map, and reloads the
+  // cache only after commit.
+  .patch('/org-overrides/:orgId', async (c) => {
+    const orgId = c.req.param('orgId');
+    let body: any;
+    try { body = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'body must be {set?: object, unset?: string[]}' }, 400);
+    }
+    const auth = c.get('auth');
+    try {
+      const result = await patchOrgOverride(orgId, { set: body.set, unset: body.unset }, auth?.apiKeyId ?? auth?.role ?? 'admin');
+      await auditRaw({
+        orgId, apiKeyId: auth?.apiKeyId ?? null,
+        action: 'config.org_override_patch', resourceType: 'config', resourceId: `${K.ORG_OVERRIDES}:${orgId}`,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown' },
+      }, { sync: true });
+      return c.json({ ok: true, org_id: orgId, old: result.old, entry: result.entry });
+    } catch (e: any) {
+      return c.json({ error: e?.message ?? 'invalid organization override patch' }, 400);
+    }
+  })
+
   // DELETE /internal/admin/config/:key — revert a key to its code default.
   .delete('/config/:key', async (c) => {
     const key = c.req.param('key');
+    if (key === K.ORG_OVERRIDES) {
+      return c.json({ error: 'limits.org_overrides cannot be reset as a whole; use PATCH /internal/admin/org-overrides/:orgId so organization grants and unrelated fields survive' }, 409);
+    }
     const auth = c.get('auth');
     try {
       await resetConfig(key, auth?.apiKeyId ?? auth?.role ?? 'admin');

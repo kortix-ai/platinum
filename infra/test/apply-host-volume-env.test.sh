@@ -34,6 +34,16 @@ grep -q '^PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0$' "$target"
 grep -q '^PT_VOLUME_S3_SECRET_KEY=fixture-value-with=equals$' "$target"
 ! grep -q '=stale$' "$target"
 
+# The rollout gate may expose only this non-secret SHA-256, never the bucket,
+# endpoint, prefix, or credential values. It must match the control-plane/agent
+# length-framed canonical vector and remain unchanged by credential rotation.
+fingerprint="$("$APPLY" --fingerprint "$carrier")"
+[ "$fingerprint" = "4a34d14f6a8b54110f09cb564a4c37a453ed725cff862baf15a6f9afb1dfcba3" ]
+cp "$carrier" "$fixture/rotated"
+sed -i.bak 's/^PT_VOLUME_S3_ACCESS_KEY=.*/PT_VOLUME_S3_ACCESS_KEY=rotated-access/' "$fixture/rotated"
+sed -i.bak 's/^PT_VOLUME_S3_SECRET_KEY=.*/PT_VOLUME_S3_SECRET_KEY=rotated-secret/' "$fixture/rotated"
+[ "$("$APPLY" --fingerprint "$fixture/rotated")" = "$fingerprint" ]
+
 cp "$target" "$fixture/before"
 "$APPLY" "$carrier" "$target" >/dev/null
 cmp "$fixture/before" "$target"
@@ -54,6 +64,11 @@ chmod 644 "$fixture/world-readable"
 
 for invalid_prefix in '/root' 'trailing/' 'a//b' 'a/../b' 'a/%2e%2e/b' 'a\b'; do
   sed "s#^PT_VOLUME_S3_PREFIX=.*#PT_VOLUME_S3_PREFIX=$invalid_prefix#" "$carrier" > "$fixture/invalid"
+  ! "$APPLY" --validate "$fixture/invalid" >/dev/null 2>&1
+done
+
+for invalid_bucket in 'bad/name' 'BadBucket' '_hidden' 'ab' 'a..b' '127.0.0.1' '999.999.999.999'; do
+  sed "s#^PT_VOLUME_S3_BUCKET=.*#PT_VOLUME_S3_BUCKET=$invalid_bucket#" "$carrier" > "$fixture/invalid"
   ! "$APPLY" --validate "$fixture/invalid" >/dev/null 2>&1
 done
 

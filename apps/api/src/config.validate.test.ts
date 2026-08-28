@@ -136,6 +136,16 @@ describe('billing.custom_amount', () => {
   });
 });
 
+describe('limits.org_overrides product grants', () => {
+  test('requires explicit booleans for Shared and Local Volume grants', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumes: false } });
+    for (const badValue of ['true', 1, null, {}, []]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { sharedVolumes: badValue } })).toContain('sharedVolumes');
+      expect(bad(K.ORG_OVERRIDES, { org_a: { localVolumes: badValue } })).toContain('localVolumes');
+    }
+  });
+});
+
 describe('billing.enforce_org_allowlist', () => {
   test('accepts an empty list and well-formed org ids', () => {
     ok(K.ENFORCE_ORG_ALLOWLIST, []);

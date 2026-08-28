@@ -248,6 +248,13 @@ if (new Set(storageNamespaces).size !== envs.length) {
   errors.push('PT_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
 }
 const volumeKeys = ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_PREFIX', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY'];
+const validVolumeBucket = (raw) => {
+  const name = String(raw || '').trim();
+  return name.length >= 3 && name.length <= 63
+    && /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(name)
+    && !name.includes('..')
+    && !/^\d+\.\d+\.\d+\.\d+$/.test(name);
+};
 const volumeNamespaces = [];
 for (let i = 0; i < envs.length; i++) {
   const configured = volumeKeys.filter((key) => Boolean(envs[i][key]));
@@ -256,6 +263,9 @@ for (let i = 0; i < envs.length; i++) {
     continue;
   }
   if (configured.length === volumeKeys.length) {
+    if (!validVolumeBucket(envs[i].PT_VOLUME_S3_BUCKET)) {
+      errors.push(`${names[i]}.PT_VOLUME_S3_BUCKET is not a valid DNS-compatible S3 bucket name`);
+    }
     const volumePrefix = String(envs[i].PT_VOLUME_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
     const casPrefix = String(envs[i].PT_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
     if (!volumePrefix) errors.push(`${names[i]}.PT_VOLUME_S3_PREFIX must be nonempty`);

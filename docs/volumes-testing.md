@@ -224,7 +224,7 @@ agent restart, and one controlled S3 fault. Report operation counts, error rate,
 p50/p95/p99 latency, maximum unavailable interval, host root/data free space,
 process/RSS/task counts, and reconciliation lag.
 
-Release behind the private-beta gates only if there is no data mismatch,
+Release behind the rollout gates only if there is no data mismatch,
 cross-org observation, false attached state, unbounded recovery, credential
 exposure, host-root growth, or leaked process/mount/device. Any one of those is a
 ship blocker. Finish by deleting test sandboxes, detaching and deleting volumes

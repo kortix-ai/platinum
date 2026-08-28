@@ -1300,7 +1300,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_upload', {
     title: 'Upload Shared Volume file',
-    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use the SDK/CLI streaming upload up to the control-plane limit or a mounted volume for larger files. Upload presigns are disabled during private beta.',
+    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use the SDK/CLI streaming upload up to the control-plane limit or a mounted volume for larger files. Upload presigns are disabled by the current rollout policy.',
     inputSchema: {
       volume_id: volumeIdSchema,
       path: z.string().min(1).max(1024),
