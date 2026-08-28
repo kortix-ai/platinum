@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1389,5 +1391,176 @@ func TestRecoveryRunsAfterVMRecoveryOnBoot(t *testing.T) {
 	}
 	if cell < rec {
 		t.Fatal("cell credentials are restored from the recovered vms map — running before recoverRunningVMs restores nothing")
+	}
+}
+
+// prepareCellStorage is what runs on EVERY cell spawn: it brings the gateway
+// up, opens its port, mints the sandbox's identity, writes the marker recovery
+// will read, and returns the environment the guest boots with. Coverage said
+// 15.4% — only the refuses-without-an-org case had ever run.
+//
+// Every failure in it fails the SPAWN, deliberately: a cell that boots without
+// its storage environment reads the ambient one, which on a host is nothing, so
+// it would come up, report healthy, and never replicate.
+func TestPrepareCellStorageDoesTheWholeSpawnStep(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	oldRoot, oldSecret, oldAddr := dataRoot, cellS3HostSecretPath, cellS3ListenAddr
+	dataRoot = dir
+	cellS3HostSecretPath = filepath.Join(dir, "host-secret")
+	cellS3ListenAddr = "127.0.0.1:0"
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	r := newRecorder()
+	r.install(t)
+	t.Cleanup(func() {
+		dataRoot, cellS3HostSecretPath, cellS3ListenAddr = oldRoot, oldSecret, oldAddr
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+	for k, v := range map[string]string{
+		"PT_S3_ENDPOINT": "https://s3.example.invalid", "PT_S3_REGION": "fr-par",
+		"PT_S3_BUCKET": "bkt", "PT_S3_ACCESS_KEY": "ak", "PT_S3_SECRET_KEY": "sk",
+	} {
+		t.Setenv(k, v)
+	}
+
+	env, err := prepareCellStorage("sbx_spawn", "org_7")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	// 1. The identity exists and is the one the guest was just handed.
+	id := lookupCellS3Identity(env["AWS_ACCESS_KEY_ID"])
+	if id == nil {
+		t.Fatal("the guest was given a credential the gateway does not know")
+	}
+	if id.OrgID != "org_7" || id.SandboxID != "sbx_spawn" {
+		t.Fatalf("identity bound wrong: %+v", id)
+	}
+	// Minted UNBOUND: allocIP has not run at sandbox.create time, and pretending
+	// otherwise would bind it to an address the guest does not have.
+	if id.GuestIP != "" {
+		t.Fatalf("minted with a guest address before one exists: %q", id.GuestIP)
+	}
+
+	// 2. The marker recovery reads, holding the org and nothing else.
+	b, err := os.ReadFile(cellOrgMarkerPath("sbx_spawn"))
+	if err != nil {
+		t.Fatalf("no org marker — a restart would not restore this cell: %v", err)
+	}
+	if strings.TrimSpace(string(b)) != "org_7" {
+		t.Fatalf("marker holds %q", b)
+	}
+	if strings.Contains(string(b), id.SecretKey) {
+		t.Fatal("the marker contains secret material; the credential is derived and must not be on disk")
+	}
+
+	// 3. The firewall rule was requested — without it the guest cannot reach the
+	//    gateway it was just pointed at.
+	if !strings.Contains(strings.Join(r.cmds, "|"), "dport "+strconv.Itoa(cellS3Port)) {
+		t.Fatalf("no input rule opened for the gateway port: %v", r.cmds)
+	}
+
+	// 4. Idempotent. A cold-boot RETRY re-runs the whole create path, and a
+	//    second credential for a live sandbox would leak the first.
+	env2, err := prepareCellStorage("sbx_spawn", "org_7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env2["AWS_ACCESS_KEY_ID"] != env["AWS_ACCESS_KEY_ID"] {
+		t.Fatal("a retry rotated the credential out from under the guest")
+	}
+}
+
+func TestPrepareCellStorageFailsTheSpawnWhenItCannot(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	oldRoot, oldSecret, oldAddr := dataRoot, cellS3HostSecretPath, cellS3ListenAddr
+	dataRoot = dir
+	cellS3HostSecretPath = filepath.Join(dir, "host-secret")
+	t.Cleanup(func() {
+		dataRoot, cellS3HostSecretPath, cellS3ListenAddr = oldRoot, oldSecret, oldAddr
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	// No org: there is no prefix to fence against, so there is nothing safe to
+	// hand the guest.
+	if _, err := prepareCellStorage("sbx_a", ""); err == nil {
+		t.Fatal("no org must fail the spawn")
+	}
+
+	// No provider credential: the gateway refuses to start, and a listener that
+	// answers but cannot forward would look healthy while every write failed.
+	for _, k := range []string{"PT_S3_BUCKET", "PT_S3_ENDPOINT", "PT_S3_ACCESS_KEY", "PT_S3_SECRET_KEY", "PT_S3_REGION"} {
+		t.Setenv(k, "")
+	}
+	if _, err := prepareCellStorage("sbx_b", "org_1"); err == nil {
+		t.Fatal("a host with no provider credential must fail the spawn, not boot a cell that cannot replicate")
+	}
+	cellS3Mu.RLock()
+	n := len(cellS3BySandbox)
+	cellS3Mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("a failed prepare left %d identity/identities behind", n)
+	}
+}
+
+// The gateway is up but its port cannot be opened. The guest would boot pointed
+// at an address it cannot reach — celld would retry, fail, and the cell would
+// look like a storage-permissions problem rather than a firewall one.
+//
+// Refusing the spawn is the only outcome that surfaces it while it is still
+// cheap, and this is the branch that decides that.
+func TestPrepareCellStorageFailsWhenThePortCannotBeOpened(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	oldRoot, oldSecret, oldAddr := dataRoot, cellS3HostSecretPath, cellS3ListenAddr
+	dataRoot = dir
+	cellS3HostSecretPath = filepath.Join(dir, "host-secret")
+	cellS3ListenAddr = "127.0.0.1:0"
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	r := newRecorder()
+	r.install(t)
+	// The insert fails, as it would on a host whose platinum_filter input chain
+	// is missing or whose ruleset was flushed underneath the agent.
+	r.nextErr["insert rule inet platinum_filter input iifname pt-br0 ip saddr 10.42.0.0/16 tcp dport "+
+		strconv.Itoa(cellS3Port)+" ct state new accept"] = fmt.Errorf("no such chain")
+	t.Cleanup(func() {
+		dataRoot, cellS3HostSecretPath, cellS3ListenAddr = oldRoot, oldSecret, oldAddr
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+	for k, v := range map[string]string{
+		"PT_S3_ENDPOINT": "https://s3.example.invalid", "PT_S3_REGION": "fr-par",
+		"PT_S3_BUCKET": "bkt", "PT_S3_ACCESS_KEY": "ak", "PT_S3_SECRET_KEY": "sk",
+	} {
+		t.Setenv(k, v)
+	}
+
+	if _, err := prepareCellStorage("sbx_nofw", "org_1"); err == nil {
+		t.Fatal("the spawn continued with no route to the gateway — the cell would boot and never replicate")
 	}
 }
