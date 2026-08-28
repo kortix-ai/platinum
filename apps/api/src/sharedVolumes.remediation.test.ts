@@ -104,7 +104,7 @@ test('the generated host env carries the dedicated credentials but gate checks b
     expect(installer).toContain(key);
   }
   expect(installer).toContain('configuredVolumeHostValues.length !== volumeHostKeys.length');
-  expect(installer).toContain('Shared Volume storage configuration is incomplete');
+  expect(installer).toContain('complete isolated Shared Volume storage configuration is required');
   expect(installer).toContain(".replaceAll('$', '\\\\$')");
   expect(installer).toContain('PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0');
 });
