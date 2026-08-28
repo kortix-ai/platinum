@@ -207,20 +207,81 @@ degrades identically, and a clean prefix survives 1,051 writes/s with zero degra
 
 ## What implementing it still needs
 
-0. ~~Settle the flap first.~~ **Done** — it does not reproduce, and cross-VM failover is
-   proven with zero loss. The datapath and the transport above it are both settled; what
-   is left below is control-plane plumbing.
-1. ~~`peerPairs` set + `c_peer` counter in `internal/l2iso`, plus golden-fixture updates~~ —
-   **done**, commits 717966da and ec42b86f: the sets, the ordered allow, the counters, and
-   `ReconcilePeers`. The remainder of this list is unchanged. Originally:
-   the same shape as `tap_ip`/`tap_mac`, reconciled from running VMs the way `ensureAntispoof`
-   already does.
-2. A control-plane source of truth for which sandboxes may peer: same org, both
-   `runtime = 'cell'`, both `state = 'running'`. Nothing else.
-3. Reconciliation on the existing 60s anti-spoof tick, so a stopped or migrated peer has
-   its element withdrawn.
-4. Telling celld about its peers — `--advertise` with the peer's guest IP rather than
-   loopback, which is what `CELLD_NODES`/`CELLD_BASE_PORT` in `celld-boot.sh` would grow into.
+Everything on this list is now done, and item 4 turned out not to be what it
+said.
 
-Until that exists, run cell sandboxes with **`CELLD_NODES=1`** if losing an acknowledged
-write is unacceptable, and treat `2` as a deliberate trade of durability for latency.
+0. ~~Settle the flap.~~ **Done** — it does not reproduce, and cross-VM failover is
+   proven with zero loss.
+1. ~~`peerPairs` set + `c_peer` counter in `internal/l2iso`.~~ **Done** — 717966da,
+   ec42b86f: the sets, the ordered allow, the counters, `ReconcilePeers`.
+2. ~~A control-plane source of truth for which sandboxes may peer.~~ **Done** —
+   `apps/api/src/peerGroups.ts`: same org, both `runtime='cell'`, both running,
+   same host. Nothing else. Delivered on the heartbeat, one fleet-wide read
+   cached 10 s.
+3. ~~Reconciliation on the 60s tick.~~ **Done**, and the tick is the BACKSTOP
+   rather than the mechanism: a torn-down TAP has its peer elements withdrawn
+   inline in `releaseTapBindings`, because TAP names and guest IPs are recycled
+   and a stale element does not go stale, it gets inherited.
+4. ~~Telling celld about its peers.~~ **There is nothing to tell.** See below.
+
+### celld has no peer list, and that changes the design
+
+`celld --help` offers `--advertise ADDR:PORT — Address peers can reach`. There
+is no `--peers`, no `CELLD_PEERS`, and no discovery flag of any kind. Nodes
+register their advertised address under the fleet prefix and find each other
+**through the bucket** — the same bucket-as-coordinator design the conditional
+writes exist for. A started node writes `fleet/peer-auth.json` there, which is
+how peers authenticate to one another.
+
+So the control plane never distributes addresses. Two things make a cross-VM
+ensemble form, and the platform already provides both:
+
+- **a shared bucket prefix** — the storage gateway derives it per org
+  (CREDENTIALS.md), so two sandboxes of one org are automatically in one fleet
+  and two sandboxes of different orgs can never be;
+- **a network path between them** — the peer allowlist above.
+
+What was left was purely in the guest: `celld-boot.sh` advertised `127.0.0.1`,
+which no peer in another microVM can reach. It now advertises the guest's own
+address and binds `--internal-listen` to `0.0.0.0`.
+
+### The internal port is UNAUTHENTICATED, and the allowlist is what closes it
+
+celld's own help, on `--unsafe-public-advertise`: *"Peer traffic has no built-in
+TLS, and operator routes permit unauthenticated work, eviction, state
+inspection."* The `--internal-listen` port is that port.
+
+This raises the stakes on the allowlist considerably. It is **not** a
+performance optimisation over a working-but-slow default — it is the only thing
+standing between a guest and its neighbour's eviction endpoint. Two consequences
+worth stating plainly:
+
+- **Never widen a peer group beyond one org.** The datapath has no notion of org;
+  the control plane decides membership (`peerGroups.ts`) and the agent applies it
+  verbatim. That split is what keeps the decision auditable in one place.
+- **`fleet/peer-auth.json` is a second layer, not the first.** It is scoped to
+  the org's prefix, so a guest from another org would lack the secret even if it
+  could reach the port. Defence in depth; neither layer alone.
+
+### One node per microVM is now the default
+
+`CELLD_NODES` defaults to **1**. Two nodes in one guest peer on loopback and
+share a failure domain entirely — 37.2% of acknowledged writes lost on a
+`SIGKILL` to both. The durable arrangement is a SECOND SANDBOX in the same org:
+the CP pairs them, the host opens the path, and celld finds the peer through the
+bucket. A second local node stays available as `CELLD_NODES=2` for anyone who
+wants the latency and accepts what it costs.
+
+The node id defaults to the guest address rather than `cell-N`, because a node
+id must be unique across the ORG's fleet and not merely within one guest — two
+sandboxes both calling themselves `cell-0` would evict each other exactly as two
+local nodes did.
+
+### Not yet proven live
+
+The full loop — CP heartbeat to a real pair of cell sandboxes on a dev host,
+nft elements applied, ensemble formed across the boundary — has not been run end
+to end. Every link is tested on its own (policy, query, wire in both languages,
+agent ruleset, heartbeat response), and cross-VM peering itself was proven live
+earlier with hand-seeded elements. What is untested is the seam between those
+two halves.

@@ -6,17 +6,21 @@ echo "[boot] $(date -Is) starting"
 
 # (1) pt-base guests come up with eth0 DOWN and unconfigured. The MAC encodes the
 #     CP-assigned 10.42.x.y, so derive the address from it rather than guessing.
+GUEST_IP=""
 if ! ip -4 addr show eth0 2>/dev/null | grep -q 'inet '; then
   MAC=$(cat /sys/class/net/eth0/address 2>/dev/null || echo "")
   HI=$(printf '%d' 0x$(echo "$MAC" | cut -d: -f5) 2>/dev/null || echo 0)
   LO=$(printf '%d' 0x$(echo "$MAC" | cut -d: -f6) 2>/dev/null || echo 0)
   if [ "$HI" != 0 ] || [ "$LO" != 0 ]; then
-    ip addr add "10.42.$HI.$LO/16" dev eth0 2>/dev/null || true
+    GUEST_IP="10.42.$HI.$LO"
+    ip addr add "$GUEST_IP/16" dev eth0 2>/dev/null || true
     ip link set eth0 up 2>/dev/null || true
     ip route add default via 10.42.0.1 2>/dev/null || true
-    echo "[boot] eth0 -> 10.42.$HI.$LO"
+    echo "[boot] eth0 -> $GUEST_IP"
   fi
 fi
+[ -n "$GUEST_IP" ] || GUEST_IP=$(ip -4 -o addr show eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+echo "[boot] guest ip=${GUEST_IP:-<none>}"
 
 # (7) celld caps residency off the fd limit: 4096 fds => only ~512 cells.
 ulimit -n "${CELLD_NOFILE:-8192}" 2>/dev/null || true
@@ -24,32 +28,71 @@ echo "[boot] nofile=$(ulimit -n)"
 
 : "${CELLD_BUCKET:?CELLD_BUCKET is required}"
 : "${AWS_ACCESS_KEY_ID:?bucket credentials are required}"
-NODES="${CELLD_NODES:-2}"
+
+# ONE NODE PER MICROVM IS THE DEFAULT, and that is a durability decision.
+#
+# Two nodes inside one guest peer on loopback and share a failure domain
+# entirely: measured, SIGKILL to both lost 37.2% of ACKNOWLEDGED writes. Peering
+# across microVMs loses none — 2283 of 2283 survived an owner kill, with the
+# peer serving the cell 13 s later. See infra/celld/PEERING.md.
+#
+# So a second local node is now opt-in (CELLD_NODES=2) rather than the default,
+# and the way to get a durable fleet is to run a SECOND SANDBOX in the same org:
+# the control plane pairs them (src/peerGroups.ts), the host opens the path
+# between their TAPs, and celld finds the peer through the shared bucket prefix.
+NODES="${CELLD_NODES:-1}"
 BASE_PORT="${CELLD_BASE_PORT:-8080}"
 INT_PORT="${CELLD_INT_BASE_PORT:-8090}"
+
+# PEERS ARE DISCOVERED THROUGH THE BUCKET, NOT CONFIGURED.
+#
+# celld has no --peers flag; `celld --help` offers only --advertise, "Address
+# peers can reach". Nodes register there and find each other through the fleet
+# prefix they share. So the only thing this script has to get right is
+# ADVERTISING AN ADDRESS A PEER IN ANOTHER MICROVM CAN ACTUALLY REACH — the
+# guest IP, not loopback.
+#
+# --internal-listen must bind 0.0.0.0 for that to mean anything, and that port
+# carries UNAUTHENTICATED OPERATOR ROUTES (celld's own help: "operator routes
+# permit unauthenticated work, eviction, state inspection"). Reaching it is
+# therefore governed entirely by the host's peer allowlist, which pairs only
+# sandboxes of the SAME ORG. That allowlist is not an optimisation; it is the
+# authentication boundary for this port, and widening it would hand one tenant
+# eviction rights over another's cells.
+if [ -n "$GUEST_IP" ] && [ "${CELLD_CROSS_VM:-1}" = "1" ]; then
+  ADVERTISE_HOST="$GUEST_IP"; INTERNAL_BIND="0.0.0.0"
+else
+  # No address, or explicitly opted out: fall back to the old loopback-only
+  # behaviour rather than advertising something a peer cannot reach.
+  ADVERTISE_HOST="127.0.0.1"; INTERNAL_BIND="127.0.0.1"
+  echo "[boot] WARN peering on loopback only (guest ip unknown or CELLD_CROSS_VM=0)"
+fi
 
 # (6) THE 36x ONE. Co-located nodes MUST get distinct CELLD_NODE values or one
 #     evicts the other as a "gray follower", fleet acks collapse to bucket acks
 #     and every durable write goes from ~4ms to ~165ms — with only a WARN in the log.
+#
+#     The node id is also what a peer is known by, so it must be unique across
+#     the ORG's whole fleet, not merely within this guest — two sandboxes each
+#     called "cell-0" would evict each other exactly as two local nodes did.
+#     Defaulting the prefix to the guest address makes that automatic.
+PREFIX="${CELLD_NODE_PREFIX:-$(echo "${GUEST_IP:-local}" | tr '.' '-')}"
+
 i=0
 while [ "$i" -lt "$NODES" ]; do
   LP=$((BASE_PORT + i)); IP=$((INT_PORT + i))
-  if [ "$NODES" -gt 1 ]; then
-    CELLD_NODE="${CELLD_NODE_PREFIX:-cell}-$i" \
-    setsid celld --bucket "$CELLD_BUCKET" ${CELLD_ENDPOINT:+--endpoint "$CELLD_ENDPOINT"} ${CELLD_REGION:+--region "$CELLD_REGION"} \
-      --listen "0.0.0.0:$LP" --internal-listen "127.0.0.1:$IP" --advertise "127.0.0.1:$IP" \
-      >>"/var/log/celld-$i.log" 2>&1 </dev/null &
-  else
-    CELLD_NODE="${CELLD_NODE_PREFIX:-cell}-$i" \
-    setsid celld --bucket "$CELLD_BUCKET" ${CELLD_ENDPOINT:+--endpoint "$CELLD_ENDPOINT"} ${CELLD_REGION:+--region "$CELLD_REGION"} \
-      --listen "0.0.0.0:$LP" >>"/var/log/celld-$i.log" 2>&1 </dev/null &
-  fi
-  echo "[boot] node $i listen=$LP internal=$IP"
+  CELLD_NODE="$PREFIX-$i" \
+  setsid celld --bucket "$CELLD_BUCKET" \
+    ${CELLD_ENDPOINT:+--endpoint "$CELLD_ENDPOINT"} \
+    ${CELLD_REGION:+--region "$CELLD_REGION"} \
+    --listen "0.0.0.0:$LP" \
+    --internal-listen "$INTERNAL_BIND:$IP" \
+    --advertise "$ADVERTISE_HOST:$IP" \
+    >>"/var/log/celld-$i.log" 2>&1 </dev/null &
+  echo "[boot] node $CELLD_NODE listen=$LP internal=$INTERNAL_BIND:$IP advertise=$ADVERTISE_HOST:$IP"
   i=$((i + 1))
   sleep 2
 done
 
-# Peering happens on GUEST loopback only — the host bridge drops pt-* to pt-*
-# unconditionally, so a cross-VM fleet is not possible and is not attempted.
-echo "[boot] $NODES node(s) started; peering on guest loopback"
+echo "[boot] $NODES node(s) started; peers discovered through $CELLD_BUCKET"
 tail -f /dev/null

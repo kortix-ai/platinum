@@ -483,9 +483,20 @@ func ensureCellS3Input() error {
 // the org's prefix. The guest addresses its own namespace from the root, and the
 // prefix is applied on the way through.
 func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
+	endpoint := fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port)
 	return map[string]string{
-		"CELLD_BUCKET":          "s3://" + cfg.Bucket,
-		"CELLD_ENDPOINT":        fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port),
+		"CELLD_BUCKET": "s3://" + cfg.Bucket,
+		// BOTH spellings of the endpoint.
+		//
+		// celld's own `--help` lists `S3_ENDPOINT` as the variable it reads;
+		// CELLD_ENDPOINT is a convention of celld-boot.sh, which turns it into an
+		// --endpoint flag. Setting only the boot script's spelling works ONLY
+		// while that script is in the picture — a template that runs celld
+		// directly would read S3_ENDPOINT, find nothing, and fall through to the
+		// real provider with a credential that is worthless there. Setting both
+		// removes the dependency on how a template happens to start the binary.
+		"CELLD_ENDPOINT":        endpoint,
+		"S3_ENDPOINT":           endpoint,
 		"CELLD_REGION":          cfg.Region,
 		"AWS_ACCESS_KEY_ID":     id.AccessKey,
 		"AWS_SECRET_ACCESS_KEY": id.SecretKey,

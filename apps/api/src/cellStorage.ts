@@ -29,6 +29,14 @@ export const CELL_CREDENTIAL_ENV_KEYS = [
 ] as const;
 
 export const CELL_REDIRECT_ENV_KEYS = [
+  // celld's OWN spelling, and the one that is easiest to miss: `celld --help`
+  // lists `S3_ENDPOINT  S3-compatible endpoint; same as --endpoint`. Nothing
+  // about the name suggests it belongs to celld rather than to the AWS SDK, so
+  // it was absent from this list until the binary's help output was read.
+  // celld-boot.sh happens to pass --endpoint explicitly and a flag beats an env
+  // var, so the hole was covered by accident rather than by design — which is
+  // not a property to rely on.
+  'S3_ENDPOINT',
   'AWS_ENDPOINT_URL',
   'AWS_ENDPOINT_URL_S3',
   'AWS_PROFILE',

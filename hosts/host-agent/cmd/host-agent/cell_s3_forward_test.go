@@ -387,8 +387,13 @@ func TestCellS3GuestEnvHandsOutNothingReusable(t *testing.T) {
 	if env["AWS_ACCESS_KEY_ID"] != id.AccessKey || env["AWS_SECRET_ACCESS_KEY"] != id.SecretKey {
 		t.Fatal("the guest must get its own minted identity")
 	}
-	if !strings.Contains(env["CELLD_ENDPOINT"], hostGwIP) {
-		t.Fatalf("the guest must be pointed at the host gateway, got %q", env["CELLD_ENDPOINT"])
+	// BOTH spellings, because celld reads S3_ENDPOINT while celld-boot.sh reads
+	// CELLD_ENDPOINT and turns it into a flag. Setting only one makes the fence
+	// depend on how the template happens to start the binary.
+	for _, k := range []string{"CELLD_ENDPOINT", "S3_ENDPOINT"} {
+		if !strings.Contains(env[k], hostGwIP) {
+			t.Fatalf("%s must point at the host gateway, got %q", k, env[k])
+		}
 	}
 	if env["CELLD_BUCKET"] != "s3://bkt" {
 		t.Fatalf("the guest addresses its namespace from the root, got %q", env["CELLD_BUCKET"])
