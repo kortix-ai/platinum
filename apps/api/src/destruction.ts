@@ -157,6 +157,22 @@ export const DESTROY_SITES = {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: "The SQL reads an already-terminal sandbox state but writes only the Local Volume row, releasing its exclusive lease after the sandbox is deleted.",
   },
+  'juicefs-git-workspace-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones an isolated JuiceFS Git workspace row; it never changes a sandbox row.',
+  },
+  'juicefs-git-project-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones an isolated JuiceFS Git project row only after its canonical bare repository and quota are proven absent.',
+  },
+  'juicefs-snapshot-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones a JuiceFS snapshot generation row; it is not a sandbox lifecycle write.',
+  },
+  'juicefs-volume-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',

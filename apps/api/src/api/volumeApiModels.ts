@@ -23,6 +23,9 @@ export function publicVolume(row: any) {
     id: row.id,
     name: row.name,
     type: row.type,
+    // Legacy rows keep a null database driver; expose their established
+    // semantics without silently treating either product as JuiceFS.
+    driver: row.driver ?? (row.type === 'shared' ? 'object_fuse' : 'local'),
     size_gb: row.sizeGb,
     state: row.state,
     host_id: row.hostId ?? null,
@@ -30,6 +33,13 @@ export function publicVolume(row: any) {
     attachment_count: numberOrZero(row.activeAttachmentCount ?? row.attachmentCount),
     attachments: Array.isArray(row.attachments) ? row.attachments.map(publicVolumeAttachment) : [],
     usage_bytes: numberOrZero(row.usageBytes),
+    inode_quota: row.inodeQuota == null ? null : numberOrZero(row.inodeQuota),
+    usage_inodes: numberOrZero(row.usageInodes),
+    usage_drift_bytes: numberOrZero(row.usageDriftBytes),
+    usage_drift_inodes: numberOrZero(row.usageDriftInodes),
+    usage_reconciled_at: iso(row.usageReconciledAt),
+    generation: numberOrZero(row.generation) || 1,
+    write_locked: row.writeLocked === true,
     object_count: numberOrZero(row.objectCount),
     usage_updated_at: iso(row.usageUpdatedAt),
     created_at: iso(row.createdAt),
@@ -49,6 +59,11 @@ export function publicVolumeAttachment(row: any) {
     mount_path: row.mountPath,
     subpath: row.subpath,
     mode: row.mode,
+    driver: row.driver ?? null,
+    // A checkpoint recovery must preserve this durable session fence. It is an
+    // opaque integer, never a host path or capability, and lets callers prove
+    // an automatic reattach did not silently mint a replacement attachment.
+    attach_epoch: row.attachEpoch ?? 0,
     state: row.state,
     error: row.error ?? null,
     attached_at: iso(row.attachedAt),
@@ -63,11 +78,17 @@ export function publicVolumeSnapshot(row: any) {
     id: row.id,
     volume_id: row.volumeId,
     type: row.type,
+    driver: row.driver ?? (row.type === 'shared' ? 'object_fuse' : row.type),
     state: row.state,
     manifest_key: row.manifestKey ?? null,
     object_count: numberOrZero(row.objectCount),
     size_bytes: numberOrZero(row.sizeBytes),
+    logical_bytes: numberOrZero(row.logicalBytes),
+    inode_count: numberOrZero(row.inodeCount),
     error: row.error ?? null,
+    source_generation: row.sourceGeneration ?? null,
+    restore_volume_id: row.restoreVolumeId ?? null,
+    retention_until: iso(row.retentionUntil),
     created_at: iso(row.createdAt),
     completed_at: iso(row.completedAt),
   };

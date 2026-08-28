@@ -36,7 +36,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -72,6 +72,9 @@ import {
   sharedVolumeStorageBindingMatches,
 } from '../sharedVolumeHostCapability';
 import { moveSharedVolumeAttachmentsToHost } from '../sharedVolumeAttachmentDispatch';
+import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from '../juicefsAttachmentDispatch';
+import { readyJuicefsConfigFingerprint, hostSupportsJuicefs } from '../juicefsHostCapability';
+import { assertJuicefsAttachLimitsInTransaction, assertJuicefsRwAttachmentCapsAfterOrgLock, JuicefsVolumeLimitError, lockJuicefsVolumeOrgInTransaction } from '../juicefsVolumeQuota';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
@@ -1117,6 +1120,10 @@ export function isRecoverableTombstone(sbx: any): boolean {
 type VolumeAttachmentManifestEntry = {
   volumeId: string;
   type: 'local' | 'shared';
+  // Old sandbox backup/snapshot manifests have no driver. They remain local or
+  // object-FUSE by type; new manifests persist the immutable parent driver so
+  // a JuiceFS reattach can never fall through the gateway implementation.
+  driver?: 'local' | 'object_fuse' | 'juicefs';
   mountPath: string;
   subpath: string;
   mode: 'rw' | 'ro';
@@ -1156,7 +1163,13 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
       throw new VolumePolicyError('volume_attachment_manifest_corrupt', `stored volume attachment manifest paths ${collision} and ${mountPath} overlap`);
     }
     seenMounts.add(mountPath);
-    out.push({ volumeId, type, mountPath, subpath, mode });
+    const driver = v.driver === 'local' || v.driver === 'object_fuse' || v.driver === 'juicefs'
+      ? v.driver
+      : (type === 'local' ? 'local' : 'object_fuse');
+    if ((type === 'local' && driver !== 'local') || (type === 'shared' && driver === 'local')) {
+      throw new VolumePolicyError('volume_attachment_manifest_corrupt', 'stored volume attachment driver does not match its volume type');
+    }
+    out.push({ volumeId, type, driver, mountPath, subpath, mode });
   }
   return out.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
 }
@@ -1170,6 +1183,7 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
   const rows = await db.select({
     volumeId: volumes.id,
     type: volumes.type,
+    driver: volumes.driver,
     mountPath: volumeAttachments.mountPath,
     subpath: volumeAttachments.subpath,
     mode: volumeAttachments.mode,
@@ -1183,6 +1197,7 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
   const raw = rows.map((r) => ({
     volumeId: r.volumeId,
     type: r.type,
+    driver: r.driver ?? (r.type === 'local' ? 'local' : 'object_fuse'),
     mountPath: r.mountPath,
     subpath: r.subpath,
     mode: r.mode,
@@ -1199,7 +1214,7 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
   ));
   for (const row of legacy) {
     const entry = {
-      volumeId: row.volumeId, type: row.type, mountPath: row.mountPath ?? '/mnt/data', subpath: '', mode: 'rw',
+      volumeId: row.volumeId, type: row.type, driver: 'local', mountPath: row.mountPath ?? '/mnt/data', subpath: '', mode: 'rw',
     } as const;
     if (!seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) raw.push(entry);
   }
@@ -1214,14 +1229,14 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
  */
 async function lockedVolumeAttachmentManifest(tx: any, sandboxId: string): Promise<VolumeAttachmentManifestEntry[]> {
   const rows = await tx.execute(sqlExpr`
-    SELECT a.volume_id, v.type, a.mount_path, a.subpath, a.mode, a.state
+    SELECT a.volume_id, v.type, v.driver, a.mount_path, a.subpath, a.mode, a.state
       FROM ${volumeAttachments} a
       JOIN ${volumes} v ON v.id = a.volume_id
      WHERE a.sandbox_id = ${sandboxId}
        AND a.detached_at IS NULL
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
-  `) as Array<{ volume_id: string; type: 'local' | 'shared'; mount_path: string; subpath: string; mode: 'rw' | 'ro'; state: string }>;
+  `) as Array<{ volume_id: string; type: 'local' | 'shared'; driver: 'local' | 'object_fuse' | 'juicefs' | null; mount_path: string; subpath: string; mode: 'rw' | 'ro'; state: string }>;
   const busy = rows.find((row) => row.state !== 'attached');
   if (busy) throw new VolumePolicyError('attachment_busy', `volume attachment at ${busy.mount_path} is ${busy.state}; retry after it becomes attached or detached`);
 
@@ -1237,15 +1252,18 @@ async function lockedVolumeAttachmentManifest(tx: any, sandboxId: string): Promi
   if (busyLegacy) throw new VolumePolicyError('attachment_busy', `Local Volume ${busyLegacy.id} is ${busyLegacy.state}; retry after its attachment transition completes`);
 
   const manifest = parseVolumeAttachmentManifest([
-    ...rows.map((row) => ({ volumeId: row.volume_id, type: row.type, mountPath: row.mount_path, subpath: row.subpath, mode: row.mode })),
-    ...legacy.map((row) => ({ volumeId: row.id, type: row.type, mountPath: row.mount_path ?? '/mnt/data', subpath: '', mode: 'rw' as const })),
+    ...rows.map((row) => ({ volumeId: row.volume_id, type: row.type, driver: row.driver ?? (row.type === 'local' ? 'local' : 'object_fuse'), mountPath: row.mount_path, subpath: row.subpath, mode: row.mode })),
+    ...legacy.map((row) => ({ volumeId: row.id, type: row.type, driver: 'local' as const, mountPath: row.mount_path ?? '/mnt/data', subpath: '', mode: 'rw' as const })),
   ]);
   const activeCommands = await tx.execute(sqlExpr`
     SELECT id
       FROM ${hostCommands}
      WHERE sandbox_id = ${sandboxId}
        AND finished_at IS NULL
-       AND op IN ('volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach')
+       AND op IN (
+         'volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach',
+         'volume.juicefs_attach', 'volume.juicefs_detach', 'volume.juicefs_quiesce'
+       )
      LIMIT 1
   `) as Array<{ id: string }>;
   if (activeCommands.length) throw new VolumePolicyError('attachment_busy', 'a volume attachment transition is still running; retry the capture after it completes');
@@ -1263,7 +1281,10 @@ async function requiredSharedVolumeFingerprintForSandbox(sandboxId: string): Pro
     .where(and(
       eq(volumeAttachments.sandboxId, sandboxId),
       isNull(volumeAttachments.detachedAt),
-      eq(volumes.type, 'shared'),
+      // `shared` is the public legacy type. Only object-FUSE rows belong to
+      // this namespace/fingerprint; JuiceFS has its own exact capability.
+      eq(volumeAttachments.driver, 'object_fuse'),
+      eq(volumes.driver, 'object_fuse'),
       isNull(volumes.deletedAt),
     ));
   if (!rows.length) return null;
@@ -1277,9 +1298,54 @@ async function requiredSharedVolumeFingerprintForSandbox(sandboxId: string): Pro
   return current;
 }
 
-/** Validate a requested reattach against the live volume rows before a child exists. */
+/** JuiceFS is not an object-FUSE variant. A live attachment makes every
+ * placement/restart target prove the exact ready bootstrap fingerprint before
+ * any sandbox command is issued. Legacy manifests never infer JuiceFS. */
+async function requiredJuicefsVolumeFingerprintForSandbox(sandboxId: string): Promise<string | null> {
+  const rows = await db.select({ storageConfigFingerprint: volumes.storageConfigFingerprint })
+    .from(volumeAttachments)
+    .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sandboxId),
+      isNull(volumeAttachments.detachedAt),
+      eq(volumeAttachments.driver, 'juicefs'),
+      eq(volumes.driver, 'juicefs'),
+      isNull(volumes.deletedAt),
+    ));
+  if (!rows.length) return null;
+  const fingerprint = await readyJuicefsConfigFingerprint();
+  if (!fingerprint || rows.some((row) => row.storageConfigFingerprint !== fingerprint)) {
+    throw new VolumePolicyError('juicefs_volume_storage_mismatch', 'JuiceFS volume storage configuration does not match this sandbox attachment namespace');
+  }
+  return fingerprint;
+}
+
+function manifestStorageDriver(entry: VolumeAttachmentManifestEntry): 'local' | 'object_fuse' | 'juicefs' {
+  return entry.driver ?? (entry.type === 'local' ? 'local' : 'object_fuse');
+}
+
+async function reattachPlacementFingerprints(entries: VolumeAttachmentManifestEntry[]): Promise<{
+  requiredSharedVolumeFingerprint: string | null;
+  requiredJuicefsVolumeFingerprint: string | null;
+}> {
+  const objectFuse = entries.some((entry) => manifestStorageDriver(entry) === 'object_fuse');
+  const juicefs = entries.some((entry) => manifestStorageDriver(entry) === 'juicefs');
+  const requiredSharedVolumeFingerprint = objectFuse ? configuredSharedVolumeFingerprint() : null;
+  const requiredJuicefsVolumeFingerprint = juicefs ? await readyJuicefsConfigFingerprint() : null;
+  if ((objectFuse && !requiredSharedVolumeFingerprint) || (juicefs && !requiredJuicefsVolumeFingerprint)) {
+    throw new VolumePolicyError('volume_reattach_storage_unavailable', 'one or more volume storage namespaces are unavailable for reattach');
+  }
+  return { requiredSharedVolumeFingerprint, requiredJuicefsVolumeFingerprint };
+}
+
+/** Validate a requested reattach against live object-FUSE *and* JuiceFS rows
+ * before a child exists. The public `shared` type is deliberately not a
+ * backend selector: every storage identity, feature gate and host capability
+ * is checked by immutable driver. */
 async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentManifestEntry[]) {
   const shared = manifest.filter((entry) => entry.type === 'shared');
+  const objectFuse = shared.filter((entry) => manifestStorageDriver(entry) === 'object_fuse');
+  const juicefs = shared.filter((entry) => manifestStorageDriver(entry) === 'juicefs');
   if (manifest.some((entry) => entry.type === 'local')) {
     throw new VolumePolicyError(
       'local_volume_reattach_unsupported',
@@ -1287,11 +1353,17 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
     );
   }
   if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
+  if (shared.some((entry) => !['object_fuse', 'juicefs'].includes(manifestStorageDriver(entry)))) {
+    throw new VolumePolicyError('volume_reattach_driver_invalid', 'snapshot contains an unsupported shared-volume driver');
+  }
   // This is not an admin-bypassable request feature. The dispatcher is the
   // durable attachment executor, so admitting a row for a beta-off org would
-  // strand it pending forever. Keep the check before placement/capacity work.
-  if (!sharedVolumesEnabled(orgId, false)) {
+  // strand it pending forever. Keep the checks before placement/capacity work.
+  if (objectFuse.length && !sharedVolumesEnabled(orgId, false)) {
     throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
+  }
+  if (juicefs.length && !juicefsVolumesEnabled(orgId, false)) {
+    throw new VolumePolicyError('juicefs_volumes_disabled', 'JuiceFS volumes are not enabled for this organization');
   }
   const rows = await db.select().from(volumes).where(and(
     inArray(volumes.id, [...new Set(shared.map((entry) => entry.volumeId))]),
@@ -1302,12 +1374,23 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
   if (rows.length !== new Set(shared.map((entry) => entry.volumeId)).size) {
     throw new VolumePolicyError('volume_reattach_unavailable', 'one or more Shared Volumes in the snapshot are no longer available');
   }
-  if (rows.some((row) => row.snapshottingAt !== null)) {
+  if (rows.some((row) => row.snapshottingAt !== null || row.writeLocked)) {
     throw new VolumePolicyError('volume_snapshot_busy', 'one or more Shared Volumes has a snapshot operation in progress; retry after it completes');
   }
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  if (objectFuse.some((entry) => byId.get(entry.volumeId)?.driver !== 'object_fuse')) {
+    throw new VolumePolicyError('volume_reattach_driver_mismatch', 'one or more snapshot attachments no longer has the object-FUSE driver');
+  }
+  if (juicefs.some((entry) => byId.get(entry.volumeId)?.driver !== 'juicefs')) {
+    throw new VolumePolicyError('volume_reattach_driver_mismatch', 'one or more snapshot attachments no longer has the JuiceFS driver');
+  }
   const currentFingerprint = configuredSharedVolumeFingerprint();
-  if (!currentFingerprint || rows.some((row) => !sharedVolumeStorageBindingMatches(row, currentFingerprint))) {
+  if (objectFuse.length && (!currentFingerprint || objectFuse.some((entry) => !sharedVolumeStorageBindingMatches(byId.get(entry.volumeId)!, currentFingerprint)))) {
     throw new VolumePolicyError('shared_volume_storage_mismatch', 'one or more Shared Volumes belongs to a different storage namespace');
+  }
+  const juicefsFingerprint = await readyJuicefsConfigFingerprint();
+  if (juicefs.length && (!juicefsFingerprint || juicefs.some((entry) => byId.get(entry.volumeId)?.storageConfigFingerprint !== juicefsFingerprint))) {
+    throw new VolumePolicyError('juicefs_volume_storage_mismatch', 'one or more JuiceFS Volumes belongs to a different storage namespace');
   }
   return shared;
 }
@@ -1320,6 +1403,8 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
  */
 async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: VolumeAttachmentManifestEntry[]) {
   const shared = manifest.filter((entry) => entry.type === 'shared');
+  const objectFuse = shared.filter((entry) => manifestStorageDriver(entry) === 'object_fuse');
+  const juicefs = shared.filter((entry) => manifestStorageDriver(entry) === 'juicefs');
   if (manifest.some((entry) => entry.type === 'local')) {
     throw new VolumePolicyError(
       'local_volume_reattach_unsupported',
@@ -1329,29 +1414,77 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
   if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
   // Recheck under the volume-row lock. A flag change between preflight and the
   // child transaction must roll the child/capacity admission back atomically.
-  if (!sharedVolumesEnabled(orgId, false)) {
+  if (objectFuse.length && !sharedVolumesEnabled(orgId, false)) {
     throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
   }
+  if (juicefs.length && !juicefsVolumesEnabled(orgId, false)) {
+    throw new VolumePolicyError('juicefs_volumes_disabled', 'JuiceFS volumes are not enabled for this organization');
+  }
   const ids = [...new Set(shared.map((entry) => entry.volumeId))];
-  const rows = await tx.select({ id: volumes.id, snapshottingAt: volumes.snapshottingAt, storageConfigFingerprint: volumes.storageConfigFingerprint }).from(volumes).where(and(
+  const rows = await tx.select({ id: volumes.id, driver: volumes.driver, snapshottingAt: volumes.snapshottingAt, writeLocked: volumes.writeLocked, storageConfigFingerprint: volumes.storageConfigFingerprint }).from(volumes).where(and(
     inArray(volumes.id, ids),
     eq(volumes.orgId, orgId),
     eq(volumes.type, 'shared'),
     isNull(volumes.deletedAt),
-  )).for('update');
+  )).for('update') as Array<{
+    id: string;
+    driver: 'local' | 'object_fuse' | 'juicefs' | null;
+    snapshottingAt: Date | null;
+    writeLocked: boolean;
+    storageConfigFingerprint: string | null;
+  }>;
   if (rows.length !== ids.length) {
     throw new VolumePolicyError('volume_reattach_unavailable', 'one or more Shared Volumes in the snapshot are no longer available');
   }
-  if (rows.some((row: { snapshottingAt: Date | null }) => row.snapshottingAt !== null)) {
+  if (rows.some((row: { snapshottingAt: Date | null; writeLocked: boolean }) => row.snapshottingAt !== null || row.writeLocked)) {
     throw new VolumePolicyError('volume_snapshot_busy', 'one or more Shared Volumes has a snapshot operation in progress; retry after it completes');
   }
   const limits = sharedVolumeLimits(orgId);
-  if (shared.length > limits.sharedVolumeMaxMountedPerSandbox) throw new VolumePolicyError('shared_volume_mounted_limit', `reattach exceeds the ${limits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit`);
-  if (shared.some((entry) => entry.mode === 'rw') && !limits.allowRwMount) throw new VolumePolicyError('shared_volume_rw_mount_disabled', 'read-write Shared Volume reattach is disabled');
+  if (objectFuse.length > limits.sharedVolumeMaxMountedPerSandbox) throw new VolumePolicyError('shared_volume_mounted_limit', `reattach exceeds the ${limits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit`);
+  if (objectFuse.some((entry) => entry.mode === 'rw') && !limits.allowRwMount) throw new VolumePolicyError('shared_volume_rw_mount_disabled', 'read-write Shared Volume reattach is disabled');
+  const juicefsLimits = juicefsVolumeLimits(orgId);
+  if (juicefs.length > juicefsLimits.juicefsVolumeMaxMountedPerSandbox) throw new VolumePolicyError('juicefs_mounted_limit', `reattach exceeds the ${juicefsLimits.juicefsVolumeMaxMountedPerSandbox} JuiceFS mounted-volume limit`);
+  if (juicefs.some((entry) => entry.mode === 'rw') && (!juicefsLimits.allowRwMount || juicefsLimits.juicefsVolumeMaxRwAttachments <= 0)) throw new VolumePolicyError('juicefs_rw_mount_disabled', 'read-write JuiceFS reattach is disabled');
+  const byId = new Map(rows.map((row: any) => [row.id, row]));
+  if (objectFuse.some((entry) => byId.get(entry.volumeId)?.driver !== 'object_fuse') || juicefs.some((entry) => byId.get(entry.volumeId)?.driver !== 'juicefs')) {
+    throw new VolumePolicyError('volume_reattach_driver_mismatch', 'one or more snapshot attachments no longer has its recorded storage driver');
+  }
   const currentFingerprint = configuredSharedVolumeFingerprint();
-  if (!currentFingerprint || rows.some((row: { storageConfigFingerprint: string | null }) => row.storageConfigFingerprint !== currentFingerprint)) {
+  if (objectFuse.length && (!currentFingerprint || objectFuse.some((entry) => byId.get(entry.volumeId)?.storageConfigFingerprint !== currentFingerprint))) {
     throw new VolumePolicyError('shared_volume_storage_mismatch', 'one or more Shared Volumes belongs to a different storage namespace');
   }
+  const juicefsFingerprint = await readyJuicefsConfigFingerprint();
+  if (juicefs.length && (!juicefsFingerprint || juicefs.some((entry) => byId.get(entry.volumeId)?.storageConfigFingerprint !== juicefsFingerprint))) {
+    throw new VolumePolicyError('juicefs_volume_storage_mismatch', 'one or more JuiceFS Volumes belongs to a different storage namespace');
+  }
+  return shared;
+}
+
+/**
+ * Clone/fork creates a fresh sandbox and all of its desired attachment rows in
+ * one transaction. Take the JuiceFS org admission fence before locking any
+ * referenced volume, then charge the entire RW manifest while those rows are
+ * locked. The latter matters when a snapshot contains more than one RW export
+ * of the same volume: none of the new rows exists yet, so per-entry checks
+ * would each see the same stale count.
+ *
+ * Restore reuses `lockedSharedReattachPlans` but can begin with an existing
+ * sandbox row locked, so it deliberately keeps its own lifecycle ordering.
+ */
+async function lockedCloneOrForkReattachPlans(tx: any, orgId: string, manifest: VolumeAttachmentManifestEntry[]) {
+  const juicefs = manifest.filter((entry) => entry.type === 'shared' && manifestStorageDriver(entry) === 'juicefs');
+  if (!juicefs.length) return lockedSharedReattachPlans(tx, orgId, manifest);
+  // Canonical admission order: organization advisory, then volume rows, then
+  // the active-attachment count. Public JuiceFS attach holds the same fence.
+  await lockJuicefsVolumeOrgInTransaction(tx, orgId);
+  const shared = await lockedSharedReattachPlans(tx, orgId, manifest);
+  await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, {
+    orgId,
+    attachments: juicefs.map((entry) => ({
+      volumeId: entry.volumeId,
+      mode: entry.mode,
+    })),
+  });
   return shared;
 }
 
@@ -1370,26 +1503,36 @@ async function preAdmitSharedRestoreAttachments(
 ): Promise<string[]> {
   const desired = await lockedSharedReattachPlans(tx, orgId, manifest);
   if (!desired.length) return [];
+  const objectFuse = desired.filter((entry) => manifestStorageDriver(entry) === 'object_fuse');
+  const juicefs = desired.filter((entry) => manifestStorageDriver(entry) === 'juicefs');
   const namespaceFingerprint = configuredSharedVolumeFingerprint();
+  const juicefsFingerprint = await readyJuicefsConfigFingerprint();
   const [targetHost] = await tx.select({
     sharedVolumeV: hosts.sharedVolumeV,
     sharedVolumeConfigFingerprint: hosts.sharedVolumeConfigFingerprint,
+    juicefsVolumeV: hosts.juicefsVolumeV,
+    juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
   }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
-  if (!hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)) {
+  if (objectFuse.length && !hostSupportsSharedVolumeConfig(targetHost, namespaceFingerprint)) {
     throw new VolumePolicyError('shared_volume_host_incompatible', 'target host is not configured for this Shared Volume namespace');
+  }
+  if (juicefs.length && (!juicefsFingerprint || !hostSupportsJuicefs(targetHost, juicefsFingerprint))) {
+    throw new VolumePolicyError('juicefs_host_incompatible', 'target host is not configured for this JuiceFS namespace');
   }
   const supersededAttachmentIds: string[] = [];
   const live = await tx.execute(sqlExpr`
-    SELECT id, volume_id, mount_path, subpath, mode
+    SELECT id, volume_id, mount_path, subpath, mode, driver
       FROM ${volumeAttachments}
      WHERE sandbox_id = ${sandboxId}
        AND detached_at IS NULL
      FOR UPDATE
-  `) as Array<{ id: string; volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro' }>;
+  `) as Array<{ id: string; volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro'; driver: 'local' | 'object_fuse' | 'juicefs' }>;
   const byMount = new Map(live.map((row) => [row.mount_path, row]));
+  const missing: Array<{ entry: VolumeAttachmentManifestEntry; driver: 'local' | 'object_fuse' | 'juicefs' }> = [];
   for (const entry of desired) {
     const current = byMount.get(entry.mountPath);
-    if (current && (current.volume_id !== entry.volumeId || current.subpath !== entry.subpath || current.mode !== entry.mode)) {
+    const driver = manifestStorageDriver(entry);
+    if (current && (current.volume_id !== entry.volumeId || current.subpath !== entry.subpath || current.mode !== entry.mode || current.driver !== driver)) {
       throw new VolumePolicyError('volume_restore_attachment_conflict', `volume attachment at ${entry.mountPath} changed while restore was being admitted`);
     }
     if (current) {
@@ -1403,6 +1546,10 @@ async function preAdmitSharedRestoreAttachments(
         error: null,
         operationCommandId: null,
         attachedAt: null,
+        // Replaying a JuiceFS attachment after sandbox restore is a new
+        // desired export. A delayed pre-restore detach/attach receipt must not
+        // mutate it, so mint an epoch atomically with the host relocation.
+        attachEpoch: sqlExpr`CASE WHEN ${volumeAttachments.driver} = 'juicefs' THEN ${volumeAttachments.attachEpoch} + 1 ELSE ${volumeAttachments.attachEpoch} END`,
         updatedAt: new Date(),
       }).where(and(eq(volumeAttachments.id, current.id), isNull(volumeAttachments.detachedAt)));
       supersededAttachmentIds.push(current.id);
@@ -1412,6 +1559,21 @@ async function preAdmitSharedRestoreAttachments(
     if (collision) {
       throw new VolumePolicyError('volume_restore_attachment_conflict', `volume attachment at ${entry.mountPath} overlaps active mount ${collision}`);
     }
+    missing.push({ entry, driver });
+  }
+  // Only entries absent from the target are new exports. Stable rows above are
+  // replayed with a fresh epoch but already occupy their current RW slot; do
+  // not double-charge them at cap. The caller holds the JuiceFS org advisory
+  // before the sandbox and the locked volume rows, so this count is serialized
+  // with hot attach, clone, and fork admission.
+  await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, {
+    orgId,
+    attachments: missing.filter(({ driver }) => driver === 'juicefs').map(({ entry }) => ({
+      volumeId: entry.volumeId,
+      mode: entry.mode,
+    })),
+  });
+  for (const { entry, driver } of missing) {
     await tx.insert(volumeAttachments).values({
       id: `vatt_${ulid()}`,
       volumeId: entry.volumeId,
@@ -1420,6 +1582,7 @@ async function preAdmitSharedRestoreAttachments(
       mountPath: entry.mountPath,
       subpath: entry.subpath,
       mode: entry.mode,
+      driver,
       state: 'pending',
     });
   }
@@ -1437,7 +1600,11 @@ function manifestsConflict(current: VolumeAttachmentManifestEntry[], target: Vol
   const targetByMount = new Map(target.map((entry) => [entry.mountPath, entry]));
   return current.some((entry) => {
     const desired = targetByMount.get(entry.mountPath);
-    return !desired || desired.volumeId !== entry.volumeId || desired.subpath !== entry.subpath || desired.mode !== entry.mode;
+    return !desired
+      || desired.volumeId !== entry.volumeId
+      || desired.subpath !== entry.subpath
+      || desired.mode !== entry.mode
+      || manifestStorageDriver(desired) !== manifestStorageDriver(entry);
   });
 }
 
@@ -2501,16 +2668,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // capacity, or enqueue failure leaves neither a claimed local volume nor
       // a pending Shared attachment behind.
       let vols: { id: string; backingPath: string; mountPath: string }[] = [];
-      let sharedVolumePlans: { volumeId: string; organizationId: string; mountPath: string; subpath: string; mode: 'rw' | 'ro' }[] = [];
+      let sharedVolumePlans: { volumeId: string; organizationId: string; driver: 'object_fuse' | 'juicefs'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }[] = [];
       let sharedVolumeFingerprint: string | null = null;
+      let juicefsVolumeFingerprint: string | null = null;
       const localVolumeIds: string[] = [];
       let pinnedHostId: string | null = null;
       if (body.volume_ids.length > 0 || body.volumes.length > 0) {
-        // Establish Shared quota's canonical org -> volume lock order before
-        // the volume FOR UPDATE below. Taking this for local-only requests is
-        // harmless and prevents mixed Local/Shared creates from inverting the
-        // gateway reservation order.
+        // Take *both* shared-storage organization advisories in one fixed
+        // order before any volume row. A mixed Local/object-FUSE/JuiceFS
+        // create used to acquire object-FUSE's org lock, then volume rows,
+        // then JuiceFS's org lock inside attachment admission — the inverse of
+        // public JuiceFS attach/resize (org → volume) and a real deadlock.
+        // Taking unused locks is harmless; the lock scope is the same org and
+        // they are released with this admission transaction.
         await lockSharedVolumeOrgInTransaction(tx, auth.orgId);
+        await lockJuicefsVolumeOrgInTransaction(tx, auth.orgId);
         const requestedVolumeIds = [...body.volume_ids, ...body.volumes.map((attachment) => attachment.volume_id)];
         const rows = await tx.select().from(volumes).where(
           and(
@@ -2562,8 +2734,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         for (const attachment of body.volumes) {
           const v = rowsById.get(attachment.volume_id);
           if (!v || v.orgId !== auth.orgId || v.deletedAt) { outcome = { kind: 'volume_not_found', volId: attachment.volume_id }; return; }
-          if (v.type === 'local') {
+          const driver = v.driver === 'juicefs' || v.driver === 'object_fuse' || v.driver === 'local'
+            ? v.driver : (v.type === 'shared' ? 'object_fuse' : 'local');
+          if (driver === 'local') {
             if (!admitLocal(v, attachment.mount_path, true, attachment.subpath, attachment.mode)) return;
+            continue;
+          }
+          if (driver === 'juicefs') {
+            if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) { outcome = { kind: 'shared_volumes_disabled' }; return; }
+            if (v.state !== 'available' || v.writeLocked || v.snapshottingAt) { outcome = { kind: 'volume_bad', volId: v.id, state: v.snapshottingAt || v.writeLocked ? 'snapshotting' : v.state }; return; }
+            const currentFingerprint = await readyJuicefsConfigFingerprint();
+            if (!currentFingerprint || v.storageConfigFingerprint !== currentFingerprint) {
+              outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id };
+              return;
+            }
+            const limits = juicefsVolumeLimits(auth.orgId);
+            if (limits.juicefsVolumeMaxMountedPerSandbox <= 0 || (attachment.mode === 'rw' && (!limits.allowRwMount || limits.juicefsVolumeMaxRwAttachments <= 0))) {
+              outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'JuiceFS attachment is disabled for this organization' };
+              return;
+            }
+            if (juicefsVolumeFingerprint && juicefsVolumeFingerprint !== currentFingerprint) {
+              outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id };
+              return;
+            }
+            juicefsVolumeFingerprint = currentFingerprint;
+            const collision = findVolumeMountPathCollision(claimedMountPaths, attachment.mount_path);
+            if (collision) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} overlaps ${collision}` }; return; }
+            sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, driver: 'juicefs', mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
+            claimedMountPaths.add(attachment.mount_path);
             continue;
           }
           if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) { outcome = { kind: 'shared_volumes_disabled' }; return; }
@@ -2577,15 +2775,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sharedVolumeFingerprint = currentFingerprint;
           const sharedLimits = sharedVolumeLimits(auth.orgId);
           if (attachment.mode === 'rw' && !sharedLimits.allowRwMount) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'read-write Shared Volume mounts are disabled; select read-only' }; return; }
-          if (vols.length + sharedVolumePlans.length >= sharedLimits.sharedVolumeMaxMountedPerSandbox) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `sandbox exceeds the ${sharedLimits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit` }; return; }
+          if (vols.length + sharedVolumePlans.filter((plan) => plan.driver === 'object_fuse').length >= sharedLimits.sharedVolumeMaxMountedPerSandbox) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `sandbox exceeds the ${sharedLimits.sharedVolumeMaxMountedPerSandbox} mounted-volume limit` }; return; }
           const collision = findVolumeMountPathCollision(claimedMountPaths, attachment.mount_path);
           if (collision) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} overlaps ${collision}` }; return; }
-          sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
+          sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, driver: 'object_fuse', mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
           claimedMountPaths.add(attachment.mount_path);
         }
         if (volHosts.size > 1) { outcome = { kind: 'volume_multihost' }; return; }
+        const objectFuseCount = sharedVolumePlans.filter((a) => a.driver === 'object_fuse').length;
         const mountedLimit = sharedVolumeLimits(auth.orgId).sharedVolumeMaxMountedPerSandbox;
-        if (vols.length + sharedVolumePlans.length > mountedLimit) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: requestedVolumeIds.at(-1) ?? '', detail: `sandbox exceeds the ${mountedLimit} mounted-volume limit` }; return; }
+        if (vols.length + objectFuseCount > mountedLimit) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: requestedVolumeIds.at(-1) ?? '', detail: `sandbox exceeds the ${mountedLimit} mounted-volume limit` }; return; }
         pinnedHostId = volHosts.values().next().value ?? null;
       }
 
@@ -2626,13 +2825,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
           ? poolPref.snapshotName : null;
       const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
-      const requireSharedVolumeWriteGateway = sharedVolumePlans.some((attachment) => attachment.mode === 'rw');
+      const requireSharedVolumeWriteGateway = sharedVolumePlans.some((attachment) => attachment.driver === 'object_fuse' && attachment.mode === 'rw');
       const placement = pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
+            requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
@@ -2641,6 +2841,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             preferSnapshotName, minSecretPolicyV,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
+            requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
@@ -2821,13 +3022,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .where(inArray(volumes.id, localVolumeIds));
         for (const attachment of vols) {
           await assertMountedVolumeCountInTransaction(tx, auth.orgId, sbxId);
-          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', state: 'pending' });
+          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', driver: 'local', state: 'pending' });
         }
       }
       if (sharedVolumePlans.length > 0) {
         for (const attachment of sharedVolumePlans) {
-          await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
-          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, state: 'pending' });
+          if (attachment.driver === 'juicefs') {
+            await assertJuicefsAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
+          } else {
+            await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
+          }
+          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, driver: attachment.driver, state: 'pending' });
         }
       }
 
@@ -4543,9 +4748,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
       throw e;
     }
-    const requiredSharedVolumeFingerprint = backupManifest.some((entry) => entry.type === 'shared')
-      ? configuredSharedVolumeFingerprint()
-      : null;
+    let requiredSharedVolumeFingerprint: string | null;
+    let requiredJuicefsVolumeFingerprint: string | null;
+    try {
+      ({ requiredSharedVolumeFingerprint, requiredJuicefsVolumeFingerprint } = await reattachPlacementFingerprints(backupManifest));
+    } catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code }, 503);
+      throw error;
+    }
 
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
     //
@@ -4602,6 +4812,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
       family, minSecretPolicyV,
       requiredSharedVolumeFingerprint,
+      requiredJuicefsVolumeFingerprint,
     });
     if (!sched) {
       return minSecretPolicyV
@@ -4632,6 +4843,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // exactly as recoverable as it was, instead of half-resurrected.
     try {
       await writeWithVsockCid(sched.hostId, (cid) => db.transaction(async (tx) => {
+        // A backup can contain a target-only JuiceFS mount. Take the same org
+        // admission fence as public attach before the sandbox, attachment, or
+        // volume rows so its new RW export cannot race the per-volume cap.
+        await lockJuicefsVolumeOrgInTransaction(tx, sbx.orgId);
         const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
         const lockedUndelete = isRecoverableTombstone(locked);
         if (!locked || locked.orgId !== sbx.orgId || (locked.deletedAt && !lockedUndelete) || lockedUndelete !== undelete) {
@@ -4688,6 +4903,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       if (e instanceof VolumePolicyError) {
         return c.json({ error: e.message, code: e.code }, 409);
+      }
+      if (e instanceof JuicefsVolumeLimitError) {
+        return c.json({ error: e.message, code: e.code }, e.status);
       }
       // Clearing deleted_at re-enters the partial unique index
       // sandboxes_org_name_uniq (org_id, name) WHERE deleted_at IS NULL — the
@@ -4805,6 +5023,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
       throw e;
     }
+    let requiredJuicefsVolumeFingerprint: string | null;
+    try { requiredJuicefsVolumeFingerprint = await requiredJuicefsVolumeFingerprintForSandbox(id); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
     // Serialize concurrent starts: atomically claim the transition so only one
     // caller proceeds. Without this, N concurrent /start each reserve capacity
     // AND enqueue a start command (verified: 4 concurrent → +8 cpu reserved on a
@@ -4857,7 +5081,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && origHost.lastHeartbeat
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
-          && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint));
+          && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint))
+          && (!requiredJuicefsVolumeFingerprint || hostSupportsJuicefs(origHost, requiredJuicefsVolumeFingerprint));
         if (!origAlive) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
@@ -4876,6 +5101,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV,
               requiredSharedVolumeFingerprint,
+              requiredJuicefsVolumeFingerprint,
             });
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
@@ -4892,13 +5118,29 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return c.json({ error: 'no compatible host is configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible', state: 'stopped' }, 503);
         }
       }
-      if (targetHostId !== sbx.hostId) {
-        await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
-      } else {
-        await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
+      if (requiredJuicefsVolumeFingerprint) {
+        const [selectedHost] = await db.select({ juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint })
+          .from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+        if (!hostSupportsJuicefs(selectedHost, requiredJuicefsVolumeFingerprint)) {
+          await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json({ error: 'no compatible host is configured for this JuiceFS namespace', code: 'juicefs_host_incompatible', state: 'stopped' }, 503);
+        }
       }
+      await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, id);
+        const [locked] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        if (!locked || locked.hostId !== sbx.hostId || !['starting', 'unarchiving'].includes(locked.state)) {
+          throw new VolumePolicyError('restore_state_changed', 'sandbox restore placement changed while its attachments were being re-homed');
+        }
+        if (targetHostId !== sbx.hostId) {
+          await moveSharedVolumeAttachmentsToHost(tx, id, targetHostId);
+          await moveJuicefsVolumeAttachmentsToHost(tx, id, targetHostId);
+        }
+        await tx.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+      });
+      invalidateSbx(id);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
@@ -4952,7 +5194,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && origHost.lastHeartbeat
         && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
         && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
-        && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint));
+        && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint))
+        && (!requiredJuicefsVolumeFingerprint || hostSupportsJuicefs(origHost, requiredJuicefsVolumeFingerprint));
       const refsFresh = !!(sbx.snapRefsUploadedAt
         && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
@@ -5032,6 +5275,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             family: origHost?.family || null,
             minSecretPolicyV,
             requiredSharedVolumeFingerprint,
+            requiredJuicefsVolumeFingerprint,
             // Without this the scheduler is free to hand back the very host we
             // are re-placing AWAY FROM, and it does: the host still has the
             // capacity and the template locality that make it the best score.
@@ -5099,12 +5343,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // a stale source completion cannot mark a target-owned row attached,
           // and the eventual start completion re-dispatches the target mount.
           await db.transaction(async (tx) => {
+            await lockJuicefsAttachmentOrgsForSandbox(tx, id);
             const [lockedMove] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state })
               .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
             if (!lockedMove || lockedMove.hostId !== sbx.hostId || lockedMove.state !== 'starting') {
               throw new Error('sandbox relocation claim changed before host handoff');
             }
             await moveSharedVolumeAttachmentsToHost(tx, id, sched.hostId);
+            await moveJuicefsVolumeAttachmentsToHost(tx, id, sched.hostId);
             await tx.update(sandboxes).set({ hostId: sched.hostId, errorMessage: null }).where(eq(sandboxes.id, id));
           });
           reservedTarget = null; // the sandbox now owns schedule()'s booking
@@ -5156,6 +5402,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
         gpus: fresh!.gpus ?? 0, minSecretPolicyV,
         requiredSharedVolumeFingerprint,
+        requiredJuicefsVolumeFingerprint,
       });
       if (!ok) {
         // Roll the state claim back before 503ing. Returning with the row
@@ -5614,6 +5861,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let restoreHostId: string;
     try {
       restoreHostId = await db.transaction(async (tx) => {
+        // An older snapshot can add a target-only JuiceFS mount. Hold the org
+        // admission fence before any sandbox, attachment, or volume resource
+        // row, matching public attach and restore-from-backup ordering.
+        await lockJuicefsVolumeOrgInTransaction(tx, sbx.orgId);
         const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
@@ -5635,6 +5886,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     } catch (error) {
       if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, 409);
+      if (error instanceof JuicefsVolumeLimitError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, error.status);
       throw error;
     }
     invalidateSbx(id);
@@ -5702,7 +5954,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw e;
       }
     }
-    const requiredSharedVolumeFingerprint = sharedReattach.length ? configuredSharedVolumeFingerprint() : null;
+    let requiredSharedVolumeFingerprint: string | null;
+    let requiredJuicefsVolumeFingerprint: string | null;
+    try { ({ requiredSharedVolumeFingerprint, requiredJuicefsVolumeFingerprint } = await reattachPlacementFingerprints(sharedReattach)); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
 
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
@@ -5714,6 +5972,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       diskGb: sbx.diskGb,
       newPlacement: true,
       requiredSharedVolumeFingerprint,
+      requiredJuicefsVolumeFingerprint,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
@@ -5729,7 +5988,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
         const admittedReattach = body.volume_policy === 'reattach'
-          ? await lockedSharedReattachPlans(tx, sbx.orgId, cloneManifest)
+          ? await lockedCloneOrForkReattachPlans(tx, sbx.orgId, cloneManifest)
           : [];
         await tx.insert(sandboxes).values({
           id: newId,
@@ -5755,6 +6014,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             mountPath: attachment.mountPath,
             subpath: attachment.subpath,
             mode: attachment.mode,
+            driver: manifestStorageDriver(attachment),
             state: 'pending',
           })));
         }
@@ -5768,6 +6028,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      if (error instanceof JuicefsVolumeLimitError) {
+        return c.json({ error: error.message, code: error.code }, error.status);
+      }
       return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -5834,7 +6097,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw e;
       }
     }
-    const requiredSharedVolumeFingerprint = sharedReattach.length ? configuredSharedVolumeFingerprint() : null;
+    let requiredSharedVolumeFingerprint: string | null;
+    let requiredJuicefsVolumeFingerprint: string | null;
+    try { ({ requiredSharedVolumeFingerprint, requiredJuicefsVolumeFingerprint } = await reattachPlacementFingerprints(sharedReattach)); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
@@ -5901,6 +6170,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       diskGb: sbx.diskGb,
       newPlacement: true,
       requiredSharedVolumeFingerprint,
+      requiredJuicefsVolumeFingerprint,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
@@ -5911,7 +6181,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
         const admittedReattach = body.volume_policy === 'reattach'
-          ? await lockedSharedReattachPlans(tx, sbx.orgId, sourceManifest)
+          ? await lockedCloneOrForkReattachPlans(tx, sbx.orgId, sourceManifest)
           : [];
         await tx.insert(sandboxes).values({
           id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
@@ -5931,6 +6201,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             mountPath: attachment.mountPath,
             subpath: attachment.subpath,
             mode: attachment.mode,
+            driver: manifestStorageDriver(attachment),
             state: 'pending',
           })));
         }
@@ -5942,6 +6213,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      if (error instanceof JuicefsVolumeLimitError) {
+        return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, error.status);
+      }
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -6077,6 +6351,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
       throw e;
     }
+    let requiredJuicefsVolumeFingerprint: string | null;
+    try { requiredJuicefsVolumeFingerprint = await requiredJuicefsVolumeFingerprintForSandbox(id); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     const resumeClaim = await db.execute(sqlExpr`
@@ -6112,19 +6392,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             family, minSecretPolicyV,
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
+            requiredJuicefsVolumeFingerprint,
           });
           if (sched) targetHostId = sched.hostId;
         } catch {}
-        if (targetHostId !== sbx.hostId) {
-          await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
-          invalidateSbx(id);
-        } else {
-          await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
-          invalidateSbx(id);
-        }
-      } else {
-        await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
       }
       if (requiredSharedVolumeFingerprint) {
         const [targetHost] = await db.select({
@@ -6145,6 +6416,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           invalidateSbx(id);
           return c.json(SECRETS_UNSUPPORTED_BODY, 503);
         }
+      }
+      if (requiredJuicefsVolumeFingerprint) {
+        const [targetHost] = await db.select({
+          juicefsVolumeV: hosts.juicefsVolumeV,
+          juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+        }).from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+        if (!hostSupportsJuicefs(targetHost, requiredJuicefsVolumeFingerprint)) {
+          await db.update(sandboxes).set({ state: 'archived' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json({ error: 'no compatible host is configured for this JuiceFS namespace', code: 'juicefs_host_incompatible', state: 'archived' }, 503);
+        }
+      }
+      // An archived image may be restored on a replacement host. Re-home both
+      // independent shared-storage drivers atomically with that placement so
+      // the desired-state dispatcher never sends a JuiceFS export to the old
+      // host after the guest has moved.
+      if (targetHostId !== sbx.hostId) {
+        await db.transaction(async (tx) => {
+          await lockJuicefsAttachmentOrgsForSandbox(tx, id);
+          const [locked] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state })
+            .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+          if (!locked || locked.hostId !== sbx.hostId || locked.state !== 'unarchiving') {
+            throw new VolumePolicyError('restore_state_changed', 'sandbox restore placement changed while its attachments were being re-homed');
+          }
+          await moveSharedVolumeAttachmentsToHost(tx, id, targetHostId);
+          await moveJuicefsVolumeAttachmentsToHost(tx, id, targetHostId);
+          await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
+        });
       }
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
@@ -6210,7 +6509,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // (exec/files would fail). Force a migrate to a reachable host instead.
         || srcHost.proxyReachable === false
         || Number(srcHost.secretPolicyV ?? 0) < minSecretPolicyV
-        || (!!requiredSharedVolumeFingerprint && !hostSupportsSharedVolumeConfig(srcHost, requiredSharedVolumeFingerprint));
+        || (!!requiredSharedVolumeFingerprint && !hostSupportsSharedVolumeConfig(srcHost, requiredSharedVolumeFingerprint))
+        || (!!requiredJuicefsVolumeFingerprint && !hostSupportsJuicefs(srcHost, requiredJuicefsVolumeFingerprint));
       if (cantStartHere) {
         // Pin the auto-migrate target to the source's snapshot-compatibility
         // family. Without this, /resume on a saturated source could re-home
@@ -6280,6 +6580,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               gpus: sbx.gpus ?? 0, minSecretPolicyV,
               requiredVsockCid: sbx.vsockCid,
               requiredSharedVolumeFingerprint,
+              requiredJuicefsVolumeFingerprint,
             });
             if (placement) {
               sched = placement;
@@ -6307,6 +6608,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
+            requiredJuicefsVolumeFingerprint,
           });
         }
         if (sched && sched.hostId !== sbx.hostId) {
@@ -6408,6 +6710,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
         return c.json({ error: 'sandbox host is not configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible', state: 'stopped' }, 503);
+      }
+    }
+    if (requiredJuicefsVolumeFingerprint) {
+      const [freshHost] = await db.select({ juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint })
+        .from(hosts).where(eq(hosts.id, fresh!.hostId!)).limit(1);
+      if (!hostSupportsJuicefs(freshHost, requiredJuicefsVolumeFingerprint)) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({ error: 'sandbox host is not configured for this JuiceFS namespace', code: 'juicefs_host_incompatible', state: 'stopped' }, 503);
       }
     }
     await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));

@@ -16,6 +16,7 @@ import {
   REQUEST_MEDIA_TYPES,
   RESPONSES,
   RESPONSE_MEDIA_TYPES,
+  HEADER_PARAMS,
 } from '../src/openapi/registry';
 
 const OUT = new URL('../openapi.codegen.json', import.meta.url).pathname;
@@ -37,6 +38,7 @@ const keys = [...new Set([
   ...Object.keys(RESPONSES),
   ...Object.keys(RESPONSE_MEDIA_TYPES),
   ...Object.keys(QUERY_PARAMS),
+  ...Object.keys(HEADER_PARAMS),
 ])].sort();
 
 const paths: Record<string, Record<string, unknown>> = {};
@@ -57,7 +59,7 @@ for (const key of keys) {
   }
   if (secured) responses['401'] = { description: 'Unauthorized' };
 
-  const parameters = [...pathParams(path), ...(QUERY_PARAMS[key] ?? [])];
+  const parameters = [...pathParams(path), ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
   const body = REQUEST_BODIES[key];
 
   (paths[path] ??= {})[m] = {

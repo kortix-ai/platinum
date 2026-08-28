@@ -200,7 +200,7 @@ export const hosts = pgTable('hosts', {
   localVolumeAllocatedGb: integer('local_volume_allocated_gb'),
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
-  metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number }>().default({}),
+  metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number; agentInstanceId?: string; agentInstanceRegisteredAt?: string }>().default({}),
   gpuTotal: integer('gpu_total').notNull().default(0),
   gpuAllocated: integer('gpu_allocated').notNull().default(0),
   // Provider provenance — populated by host-agent at /register time from its
@@ -349,6 +349,25 @@ export const hosts = pgTable('hosts', {
   // storage capability above must never imply write authority.
   sharedVolumeWriteGatewayV: integer('shared_volume_write_gateway_v').notNull().default(0),
   sharedVolumeWriteGatewayFingerprint: text('shared_volume_write_gateway_fingerprint'),
+  // JuiceFS is a separate driver and capability contract from the existing
+  // object-FUSE Shared Volume implementation. These scalar values are replaced
+  // on every register/heartbeat so a rollback falls to v0/null immediately.
+  // They are hashes/versions only: no metadata URL, object-store coordinate,
+  // filesystem root, password, or credential is ever persisted here.
+  juicefsVolumeV: integer('juicefs_volume_v').notNull().default(0),
+  juicefsConfigFingerprint: text('juicefs_config_fingerprint'),
+  juicefsGitV: integer('juicefs_git_v').notNull().default(0),
+  juicefsSnapshotV: integer('juicefs_snapshot_v').notNull().default(0),
+  // Pre-mount carrier proof. This is deliberately distinct from the mounted
+  // JuiceFS capability: a clean formatter must advertise a validated carrier
+  // before it can format, while its mount capability remains v0/null until
+  // the new filesystem has been verified and mounted.
+  juicefsBootstrapV: integer('juicefs_bootstrap_v').notNull().default(0),
+  juicefsBootstrapConfigFingerprint: text('juicefs_bootstrap_config_fingerprint'),
+  // SHA-256-only audit identity of the designated Development namespace. It
+  // deliberately contains no endpoint/bucket/prefix/credential and is never
+  // scheduler authority on its own.
+  juicefsStorageIdentityHash: text('juicefs_storage_identity_hash'),
   // Regional L2 cache canary switch: does THIS host's heartbeat get real
   // endpoints, or an empty topology? A DEDICATED COLUMN, never a
   // `hosts.metadata` key, for the same reason proxyReachable (above) and
@@ -671,7 +690,7 @@ export const sandboxes = pgTable('sandboxes', {
   // entries are retained for observability but restore refuses them unless a
   // future freeze/detach implementation can prove their consistency.
   backupVolumeAttachmentManifest: jsonb('backup_volume_attachment_manifest')
-    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
+    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; driver?: 'local' | 'object_fuse' | 'juicefs'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
     .notNull().default([]),
   // Per-sandbox backup interval. 0 disables continuous backup; the column
   // exists so org admins can override globally for compliance / cost reasons.
@@ -789,6 +808,10 @@ export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
   key:         text('key').notNull(),
   sandboxId:   text('sandbox_id').notNull(),
   requestHash: text('request_hash').notNull(),
+  // Canonical public-safe desired facts used to validate a later status
+  // receipt after an ambiguous host response. Never store host paths, URLs,
+  // credentials or arbitrary host output here.
+  expected: jsonb('expected'),
   // Best-effort copy of the original 201 body, minus the `exposed` array
   // (preview tokens are deliberately not persisted a second time). NULL when
   // the CP died between COMMIT and the post-response update; the replay then
@@ -887,6 +910,10 @@ export const volumes = pgTable('volumes', {
   // local keeps the pre-existing sparse ext4/virtio-blk behaviour.  shared is
   // object-backed and deliberately has no host-local backing path.
   type: text('type').notNull().default('local'), // local | shared
+  // The database makes this non-null after its rolling-safe backfill. Keep
+  // the Drizzle field nullable only so an older binary can rely on the DB
+  // trigger during a mixed-version rollout; it can never default to JuiceFS.
+  driver: text('driver'), // local | object_fuse | juicefs
   // ON DELETE SET NULL: a soft-deleted volume still references its host
   // via FK; SET NULL keeps the audit row intact when the host is removed.
   // Live volumes block the host delete via the API handler's volume_count check.
@@ -921,6 +948,18 @@ export const volumes = pgTable('volumes', {
   usageBytes: bigint('usage_bytes', { mode: 'number' }).notNull().default(0),
   objectCount: integer('object_count').notNull().default(0),
   usageUpdatedAt: timestamp('usage_updated_at', { withTimezone: true }),
+  // JuiceFS directory quota is the host-enforced storage boundary. Declared
+  // size remains the admission/billing policy, while these are the reconciled
+  // logical filesystem facts returned by `juicefs quota get`.
+  inodeQuota: bigint('inode_quota', { mode: 'number' }),
+  usageInodes: bigint('usage_inodes', { mode: 'number' }).notNull().default(0),
+  usageDriftBytes: bigint('usage_drift_bytes', { mode: 'number' }).notNull().default(0),
+  usageDriftInodes: bigint('usage_drift_inodes', { mode: 'number' }).notNull().default(0),
+  quotaDriftBytes: bigint('quota_drift_bytes', { mode: 'number' }).notNull().default(0),
+  quotaDriftInodes: bigint('quota_drift_inodes', { mode: 'number' }).notNull().default(0),
+  usageReconciledAt: timestamp('usage_reconciled_at', { withTimezone: true }),
+  generation: integer('generation').notNull().default(1),
+  writeLocked: boolean('write_locked').notNull().default(false),
   // A short-lived, DB-authoritative write barrier used while a Shared Volume
   // is copied to or restored from an immutable snapshot generation.
   snapshottingAt: timestamp('snapshotting_at', { withTimezone: true }),
@@ -930,16 +969,46 @@ export const volumes = pgTable('volumes', {
   // A restore error deliberately retains the barrier: live data may be a
   // partial multi-object generation until that exact restore is retried.
   snapshotOperationError: text('snapshot_operation_error'),
+  /** One nonterminal JuiceFS quota mutation per volume. The referenced
+   * operation contains the immutable expected/current quota receipt fence. */
+  juicefsResizeOperationId: text('juicefs_resize_operation_id'),
+  /** One verified logical usage sample in flight per volume. This prevents a
+   * late host receipt from regressing the public/evidence watermark. */
+  juicefsUsageOperationId: text('juicefs_usage_operation_id'),
+  // A changed/lost root client is a write fence, not a normal host retry. CP
+  // records the host's opaque incident before I/O and clears it only after
+  // strict repair, a durable host acknowledgement, and exact reattach.
+  juicefsQuotaRecoveryIncidentId: text('juicefs_quota_recovery_incident_id'),
+  juicefsQuotaRecoveryHostId: text('juicefs_quota_recovery_host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  juicefsQuotaRecoveryLeaseId: text('juicefs_quota_recovery_lease_id'),
+  juicefsQuotaRecoveryOperationId: text('juicefs_quota_recovery_operation_id'),
+  juicefsQuotaRecoveryState: text('juicefs_quota_recovery_state'), // quiescing | repairing | reattaching | manual_required
+  juicefsQuotaRecoveryStartedAt: timestamp('juicefs_quota_recovery_started_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared')`),
+  driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs'))`),
+  inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
+  usageInodesCk: check('volumes_usage_inodes_ck', sql`${t.usageInodes} >= 0 and ${t.generation} > 0`),
   snapshotOperationCk: check('volumes_snapshot_operation_ck', sql`
     (${t.snapshotOperation} is null and ${t.snapshotOperationId} is null and ${t.snapshotOperationError} is null)
     or
     (${t.snapshotOperation} in ('create', 'restore', 'delete') and ${t.snapshotOperationId} is not null and ${t.snapshottingAt} is not null)
+  `),
+  quotaRecoveryCk: check('volumes_juicefs_quota_recovery_ck', sql`
+    (${t.juicefsQuotaRecoveryState} is null
+      and ${t.juicefsQuotaRecoveryIncidentId} is null
+      and ${t.juicefsQuotaRecoveryLeaseId} is null
+      and ${t.juicefsQuotaRecoveryOperationId} is null)
+    or (${t.driver} = 'juicefs'
+      and ${t.juicefsQuotaRecoveryState} in ('quiescing', 'repairing', 'acknowledged', 'reattaching', 'manual_required')
+      and ${t.juicefsQuotaRecoveryIncidentId} is not null
+      and ${t.juicefsQuotaRecoveryLeaseId} is not null
+      and ${t.juicefsQuotaRecoveryOperationId} is not null
+      and ${t.juicefsQuotaRecoveryStartedAt} is not null)
   `),
 }));
 
@@ -954,9 +1023,28 @@ export const volumeAttachments = pgTable('volume_attachments', {
   mountPath: text('mount_path').notNull(),
   subpath: text('subpath').notNull().default(''),
   mode: text('mode').notNull().default('rw'), // rw | ro
+  // Stored on the attachment so the database can retain object-FUSE's one-RW
+  // fence while allowing JuiceFS' independently admitted multi-RW semantics.
+  // A migration trigger derives it for rolling legacy writers.
+  driver: text('driver'), // local | object_fuse | juicefs
   state: text('state').notNull().default('pending'), // pending | attached | detaching | detached | failed
   error: text('error'),
   operationCommandId: text('operation_command_id'),
+  // Checkpoint-only durable desired-state lease. Existing RW exports are
+  // flushed/detached under this opaque operation id, then returned to pending
+  // only after the immutable clone has a verified terminal outcome.
+  checkpointLeaseId: text('checkpoint_lease_id'),
+  quotaRepairLeaseId: text('quota_repair_lease_id'),
+  // Increments only when an otherwise-live desired attachment is deliberately
+  // re-exported (checkpoint release or host relocation).  It is part of the
+  // host command fence, so a stale attach receipt from an earlier desired
+  // session cannot regain access after a quiesce/recovery cycle.
+  attachEpoch: integer('attach_epoch').notNull().default(1),
+  // Emergency write-lock convergence must be able to retry a terminally
+  // failed quiesce without ever reusing its old host receipt.  This is an
+  // internal attempt fence (not a guest-visible generation); each new
+  // emergency quiesce gets a distinct operation idempotency key.
+  emergencyQuiesceEpoch: integer('emergency_quiesce_epoch').notNull().default(0),
   // A RW delivery gets a fresh session/generation. They are deliberately
   // independent of the attachment id so a stale command cannot regain write
   // authority after detach, move, or recovery.
@@ -979,9 +1067,16 @@ export const volumeAttachments = pgTable('volume_attachments', {
   volumeStateIdx: index('volume_attachments_volume_state_idx').on(t.volumeId, t.state),
   sandboxStateIdx: index('volume_attachments_sandbox_state_idx').on(t.sandboxId, t.state),
   operationCommandIdx: index('volume_attachments_operation_command_idx').on(t.operationCommandId).where(sql`${t.operationCommandId} is not null`),
+  checkpointLeaseIdx: index('volume_attachments_checkpoint_lease_idx').on(t.checkpointLeaseId, t.state).where(sql`${t.checkpointLeaseId} is not null`),
+  quotaRepairLeaseIdx: index('volume_attachments_quota_repair_lease_idx').on(t.quotaRepairLeaseId, t.state).where(sql`${t.quotaRepairLeaseId} is not null`),
   gatewaySessionUq: uniqueIndex('volume_attachments_gateway_session_uq').on(t.gatewaySessionId).where(sql`${t.gatewaySessionId} is not null`),
+  legacyOneRwUq: uniqueIndex('volume_attachments_one_live_rw_per_legacy_volume_uq').on(t.volumeId)
+    .where(sql`${t.driver} in ('local', 'object_fuse') and ${t.mode} = 'rw' and ${t.detachedAt} is null and ${t.state} in ('pending', 'attached', 'detaching')`),
+  driverCk: check('volume_attachments_driver_ck', sql`${t.driver} in ('local', 'object_fuse', 'juicefs')`),
   modeCk: check('volume_attachments_mode_ck', sql`${t.mode} in ('rw', 'ro')`),
   stateCk: check('volume_attachments_state_ck', sql`${t.state} in ('pending', 'attached', 'detaching', 'detached', 'failed')`),
+  attachEpochCk: check('volume_attachments_attach_epoch_ck', sql`${t.attachEpoch} > 0`),
+  emergencyQuiesceEpochCk: check('volume_attachments_emergency_quiesce_epoch_ck', sql`${t.emergencyQuiesceEpoch} >= 0`),
 }));
 
 export const snapshots = pgTable('snapshots', {
@@ -995,7 +1090,7 @@ export const snapshots = pgTable('snapshots', {
   // attachment metadata, captured before the host snapshot command so a
   // timeout-completion callback cannot lose it.
   volumeAttachmentManifest: jsonb('volume_attachment_manifest')
-    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
+    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; driver?: 'local' | 'object_fuse' | 'juicefs'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
     .notNull().default([]),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
@@ -1106,26 +1201,460 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   type: text('type').notNull(), // local | shared
-  state: text('state').notNull().default('creating'), // creating | ready | failed | deleted
+  // Migration enforcement is non-null; nullable TS accepts an old writer only
+  // because the parent-derived trigger fills null during a mixed rollout.
+  driver: text('driver'), // local | object_fuse | juicefs
+  state: text('state').notNull().default('creating'), // creating | ready | deleting | failed | deleted
   manifestKey: text('manifest_key'),
   objectCount: integer('object_count').notNull().default(0),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
   // Physical storage includes immutable data objects and the manifest. Keep it
   // separate from logical data size, which restore uses for volume accounting.
   physicalBytes: bigint('physical_bytes', { mode: 'number' }).notNull().default(0),
+  // JuiceFS versions live outside /live's hard directory quota. These are
+  // clone/check evidence and admission reservation, never bucket allocation.
+  logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
+  inodeCount: bigint('inode_count', { mode: 'number' }).notNull().default(0),
+  reservedBytes: bigint('reserved_bytes', { mode: 'number' }).notNull().default(0),
+  reservedInodes: bigint('reserved_inodes', { mode: 'number' }).notNull().default(0),
+  stagingCleanupAfter: timestamp('staging_cleanup_after', { withTimezone: true }),
   error: text('error'),
   // A LOCAL snapshot is a second full-size allocation on the same host until it
   // is deleted. Bind it to that host and record the declared size so host
   // admission can count it and the reaper can release it.
   hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
   sizeGb: integer('size_gb').notNull().default(0),
+  sourceGeneration: integer('source_generation'),
+  restoreVolumeId: text('restore_volume_id').references(() => volumes.id, { onDelete: 'set null' }),
+  retentionUntil: timestamp('retention_until', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   volumeCreatedIdx: index('volume_snapshots_volume_created_idx').on(t.volumeId, t.createdAt.desc()),
-  stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'failed', 'deleted')`),
+  stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'deleting', 'failed', 'deleted')`),
   typeCk: check('volume_snapshots_type_ck', sql`${t.type} in ('local', 'shared')`),
+  driverCk: check('volume_snapshots_driver_ck', sql`${t.driver} is null or ${t.driver} in ('local', 'object_fuse', 'juicefs')`),
+  juicefsLogicalCk: check('volume_snapshots_juicefs_logical_ck', sql`${t.logicalBytes} >= 0 and ${t.inodeCount} >= 0 and ${t.reservedBytes} >= 0 and ${t.reservedInodes} >= 0`),
+}));
+
+/** Durable desired-state record for every JuiceFS lifecycle action. Request
+ * hashes contain a canonical, public-safe request shape only; do not add host
+ * paths, filesystem roots, metadata URLs, credentials or user file names. */
+export const juicefsVolumeOperations = pgTable('juicefs_volume_operations', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').references(() => volumes.id, { onDelete: 'restrict' }),
+  targetVolumeId: text('target_volume_id').references(() => volumes.id, { onDelete: 'restrict' }),
+  attachmentId: text('attachment_id').references(() => volumeAttachments.id, { onDelete: 'restrict' }),
+  snapshotId: text('snapshot_id').references(() => volumeSnapshots.id, { onDelete: 'restrict' }),
+  gitWorkspaceId: text('git_workspace_id'),
+  gitProjectId: text('git_project_id'),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  kind: text('kind').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  // Immutable, public-safe expected identity used to fence receipt/status
+  // recovery. It is distinct from untrusted host result and must never carry
+  // host paths, metadata URLs, credentials, or filenames.
+  expected: jsonb('expected'),
+  state: text('state').notNull().default('pending'),
+  commandId: text('command_id'),
+  attempt: integer('attempt').notNull().default(0),
+  error: text('error'),
+  // A host status receipt can establish that an operation crossed a side
+  // effect boundary but needs human recovery. This remains non-terminal
+  // `uncertain`; the typed resolution is intentionally not host stderr.
+  manualRequiredAt: timestamp('manual_required_at', { withTimezone: true }),
+  manualResolution: text('manual_resolution'),
+  result: jsonb('result'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+}, (t) => ({
+  idempotencyUq: uniqueIndex('juicefs_volume_operations_idempotency_uq').on(t.orgId, t.kind, t.idempotencyKey),
+  reconcileIdx: index('juicefs_volume_operations_reconcile_idx').on(t.state, t.updatedAt)
+    .where(sql`${t.state} in ('pending', 'dispatched', 'uncertain')`),
+  volumeIdx: index('juicefs_volume_operations_volume_idx').on(t.volumeId, t.createdAt.desc()),
+  kindCk: check('juicefs_volume_operations_kind_ck', sql`${t.kind} in ('bootstrap', 'create', 'resize', 'attach', 'detach', 'quiesce', 'quota_repair', 'root_recovery_ack', 'delete', 'usage', 'checkpoint', 'snapshot_delete', 'restore', 'git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete', 'git_project_quota_repair')`),
+  stateCk: check('juicefs_volume_operations_state_ck', sql`${t.state} in ('pending', 'dispatched', 'succeeded', 'failed', 'uncertain', 'cancelled')`),
+  requestHashCk: check('juicefs_volume_operations_hash_ck', sql`${t.requestHash} ~ '^[0-9a-f]{64}$'`),
+}));
+
+export const juicefsVolumeRateEvents = pgTable('juicefs_volume_rate_events', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  action: text('action').notNull(), // volume_create | snapshot_create
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgActionTimeIdx: index('juicefs_volume_rate_events_org_action_time_idx').on(t.orgId, t.action, t.createdAt.desc()),
+  actionCk: check('juicefs_volume_rate_events_action_ck', sql`${t.action} in ('volume_create', 'snapshot_create')`),
+}));
+
+/** One Development filesystem may be formatted only by its explicit owner.
+ * This durable record becomes ready only after the owner records the
+ * discovered UUID; host capabilities remain v0/null before that point. */
+export const juicefsFilesystemBootstraps = pgTable('juicefs_filesystem_bootstraps', {
+  namespace: text('namespace').primaryKey(), // fixed: development
+  bootstrapConfigFingerprint: text('bootstrap_config_fingerprint').notNull(),
+  // Full, host-computed mount identity. This is a SHA-256 hash only; raw
+  // metadata/object-store/mount configuration remains outside the CP process.
+  configFingerprint: text('config_fingerprint'),
+  // Host-computed, redacted storage namespace identity. Admin/auditors can
+  // compare hashes across hosts without receiving any storage coordinate.
+  storageIdentityHash: text('storage_identity_hash'),
+  filesystemName: text('filesystem_name').notNull(),
+  filesystemUuid: text('filesystem_uuid'),
+  state: text('state').notNull().default('uninitialized'),
+  bootstrapOwnerHostId: text('bootstrap_owner_host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  leaseId: text('lease_id'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+}, (t) => ({
+  namespaceCk: check('juicefs_filesystem_bootstraps_namespace_ck', sql`${t.namespace} = 'development'`),
+  fingerprintCk: check('juicefs_filesystem_bootstraps_fingerprint_ck', sql`${t.bootstrapConfigFingerprint} ~ '^[0-9a-f]{64}$'`),
+  readyFingerprintCk: check('juicefs_filesystem_bootstraps_ready_config_fingerprint_ck', sql`${t.state} <> 'ready' or ${t.configFingerprint} ~ '^[0-9a-f]{64}$'`),
+  stateCk: check('juicefs_filesystem_bootstraps_state_ck', sql`${t.state} in ('uninitialized', 'formatting', 'ready', 'failed')`),
+}));
+
+/** A host can mount the Development filesystem only after this non-formatting
+ * desired-state enrollment succeeds.  The opaque operation id is stable across
+ * retries and is the host receipt/status fence; the row contains no paths,
+ * metadata URL, database role, or object-store credentials. */
+export const juicefsHostEnrollments = pgTable('juicefs_host_enrollments', {
+  namespace: text('namespace').notNull().default('development'),
+  hostId: text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
+  operationId: text('operation_id').notNull().unique(),
+  state: text('state').notNull().default('pending'),
+  commandId: text('command_id'),
+  attempt: integer('attempt').notNull().default(0),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+}, (t) => ({
+  namespaceHostPk: primaryKey({ columns: [t.namespace, t.hostId] }),
+  namespaceCk: check('juicefs_host_enrollments_namespace_ck', sql`${t.namespace} = 'development'`),
+  stateCk: check('juicefs_host_enrollments_state_ck', sql`${t.state} in ('pending', 'dispatched', 'succeeded', 'failed', 'uncertain')`),
+  attemptCk: check('juicefs_host_enrollments_attempt_ck', sql`${t.attempt} >= 0`),
+  reconcileIdx: index('juicefs_host_enrollments_reconcile_idx').on(t.state, t.updatedAt)
+    .where(sql`${t.state} in ('pending', 'dispatched', 'failed', 'uncertain')`),
+}));
+
+// A project is an org-scoped policy/mapping record for the one canonical bare
+// repository derived by the host. It deliberately contains no remote URL or
+// filesystem coordinate.
+export const juicefsGitProjects = pgTable('juicefs_git_projects', {
+  // Opaque internal namespace ID. It is derived from org + public key for new
+  // rows, not copied from a caller-supplied project name.
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  // Org-scoped public project key. The API accepts and returns this value;
+  // host operations/FKs retain `id` only.
+  projectKey: text('project_key').notNull(),
+  defaultBranch: text('default_branch').notNull().default('main'),
+  defaultCommit: text('default_commit'),
+  // Canonical bare repositories are outside a volume's quota root.  These
+  // fields are the independently verified JuiceFS directory quota/accounting
+  // boundary; cache/object allocation is never substituted here.
+  quotaBytes: bigint('quota_bytes', { mode: 'number' }).notNull(),
+  inodeQuota: bigint('inode_quota', { mode: 'number' }).notNull(),
+  logicalBytes: bigint('logical_bytes', { mode: 'number' }),
+  logicalInodes: bigint('logical_inodes', { mode: 'number' }),
+  usageReconciledAt: timestamp('usage_reconciled_at', { withTimezone: true }),
+  // A single active canonical-bare-repository usage observation serializes
+  // completion order. It is not a workspace path, mount, or billing claim.
+  usageOperationId: text('usage_operation_id').references(() => juicefsVolumeOperations.id, { onDelete: 'set null' }),
+  usageDriftBytes: bigint('usage_drift_bytes', { mode: 'number' }),
+  usageDriftInodes: bigint('usage_drift_inodes', { mode: 'number' }),
+  // Root-client loss has to repair hidden bare-repository quota state before
+  // CP may release any recovered JuiceFS writer. These are opaque IDs only.
+  quotaRepairIncidentId: text('quota_repair_incident_id'),
+  quotaRepairHostId: text('quota_repair_host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  quotaRepairLeaseId: text('quota_repair_lease_id'),
+  quotaRepairOperationId: text('quota_repair_operation_id'),
+  quotaRepairState: text('quota_repair_state'),
+  quotaRepairStartedAt: timestamp('quota_repair_started_at', { withTimezone: true }),
+  state: text('state').notNull().default('creating'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  orgIdx: index('juicefs_git_projects_org_idx').on(t.orgId, t.updatedAt.desc()),
+  orgProjectKeyUq: uniqueIndex('juicefs_git_projects_org_project_key_uq').on(t.orgId, t.projectKey),
+  // `deleting` is a durable host-purge fence. The canonical bare repository
+  // is not considered released until the host proves confined absence and the
+  // project-delete receipt proves its hard quota was released.
+  stateCk: check('juicefs_git_projects_state_ck', sql`${t.state} in ('creating', 'ready', 'conflicted', 'failed', 'deleting', 'deleted')`),
+  branchCk: check('juicefs_git_projects_branch_nonempty_ck', sql`length(${t.defaultBranch}) between 1 and 255`),
+  quotaCk: check('juicefs_git_projects_quota_ck', sql`${t.quotaBytes} > 0 and ${t.inodeQuota} > 0 and (${t.logicalBytes} is null or ${t.logicalBytes} >= 0) and (${t.logicalInodes} is null or ${t.logicalInodes} >= 0)`),
+  usageOperationUq: uniqueIndex('juicefs_git_projects_usage_operation_uq').on(t.usageOperationId).where(sql`${t.usageOperationId} is not null`),
+  quotaRecoveryIdx: index('juicefs_git_projects_quota_recovery_idx').on(t.quotaRepairState, t.quotaRepairStartedAt).where(sql`${t.quotaRepairState} is not null`),
+  quotaRecoveryCk: check('juicefs_git_projects_quota_recovery_ck', sql`
+    (${t.quotaRepairState} is null and ${t.quotaRepairIncidentId} is null and ${t.quotaRepairLeaseId} is null and ${t.quotaRepairOperationId} is null)
+    or (${t.quotaRepairState} in ('repairing', 'acknowledged', 'reattaching', 'manual_required')
+        and ${t.quotaRepairIncidentId} is not null and ${t.quotaRepairLeaseId} is not null
+        and ${t.quotaRepairOperationId} is not null and ${t.quotaRepairStartedAt} is not null)
+  `),
+}));
+
+/** Development has one mounted JuiceFS filesystem. A root-client generation
+ * loss is a filesystem-wide recovery epoch rather than a per-host remount;
+ * the row intentionally contains only opaque incident/lease identifiers. */
+export const juicefsFilesystemRecoveryEpochs = pgTable('juicefs_filesystem_recovery_epochs', {
+  namespace: text('namespace').primaryKey(),
+  incidentId: text('incident_id').notNull(),
+  sourceHostId: text('source_host_id').notNull().references(() => hosts.id, { onDelete: 'restrict' }),
+  leaseId: text('lease_id').notNull(),
+  state: text('state').notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+  manualRequiredAt: timestamp('manual_required_at', { withTimezone: true }),
+  manualResolution: text('manual_resolution'),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  incidentAckCommandId: text('incident_ack_command_id').references(() => hostCommands.id, { onDelete: 'set null' }),
+  incidentAcknowledgedAt: timestamp('incident_acknowledged_at', { withTimezone: true }),
+  previousRootGeneration: text('previous_root_generation'),
+  rootGeneration: text('root_generation'),
+  agentGeneration: text('agent_generation'),
+  attachmentManifestComplete: boolean('attachment_manifest_complete'),
+  gitManifestComplete: boolean('git_manifest_complete'),
+  quotaRecoveryCount: bigint('quota_recovery_count', { mode: 'number' }),
+  rootTransportRecoveryCount: bigint('root_transport_recovery_count', { mode: 'number' }),
+  gitQuotaRecoveryCount: bigint('git_quota_recovery_count', { mode: 'number' }),
+  quotaRecoveryDigest: text('quota_recovery_digest'),
+  rootTransportRecoveryDigest: text('root_transport_recovery_digest'),
+  gitQuotaRecoveryDigest: text('git_quota_recovery_digest'),
+  quotaRecoveryManifestComplete: boolean('quota_recovery_manifest_complete'),
+  rootTransportRecoveryManifestComplete: boolean('root_transport_recovery_manifest_complete'),
+  gitQuotaRecoveryManifestComplete: boolean('git_quota_recovery_manifest_complete'),
+  // Set only after pre-incident lifecycle writers have drained and CP has
+  // locked/snapshotted every canonical volume/project repair root.
+  rootsFencedAt: timestamp('roots_fenced_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  namespaceCk: check('juicefs_filesystem_recovery_epochs_namespace_ck', sql`${t.namespace} = 'development'`),
+  stateCk: check('juicefs_filesystem_recovery_epochs_state_ck', sql`${t.state} in ('quiescing', 'repairing', 'reattaching', 'manual_required', 'completed')`),
+  manualCk: check('juicefs_filesystem_recovery_epochs_manual_ck', sql`(${t.state} = 'manual_required' and ${t.manualRequiredAt} is not null) or ${t.state} <> 'manual_required'`),
+}));
+
+// Workspaces have independent normal clones per sandbox; a bare project
+// repository is host-owned inside JuiceFS' hidden system namespace and never
+// appears here or in a guest-readable .git/config.
+export const juicefsGitWorkspaces = pgTable('juicefs_git_workspaces', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  projectId: text('project_id').notNull(),
+  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'restrict' }),
+  attachmentId: text('attachment_id').references(() => volumeAttachments.id, { onDelete: 'restrict' }),
+  branch: text('branch').notNull(),
+  baseCommit: text('base_commit'),
+  headCommit: text('head_commit'),
+  headTree: text('head_tree'),
+  state: text('state').notNull().default('creating'),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  generation: integer('generation').notNull().default(1),
+  retentionUntil: timestamp('retention_until', { withTimezone: true }),
+  lastOperationId: text('last_operation_id'),
+  lastError: text('last_error'),
+  conflictAt: timestamp('conflict_at', { withTimezone: true }),
+  lastCheckpointAt: timestamp('last_checkpoint_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  sandboxLiveUq: uniqueIndex('juicefs_git_workspaces_sandbox_live_uq').on(t.sandboxId).where(sql`${t.deletedAt} is null`),
+  projectBranchLiveUq: uniqueIndex('juicefs_git_workspaces_project_branch_live_uq').on(t.projectId, t.branch).where(sql`${t.deletedAt} is null`),
+  stateCk: check('juicefs_git_workspaces_state_ck', sql`${t.state} in ('creating', 'ready', 'checkpointing', 'restoring', 'deleting', 'retained', 'conflicted', 'failed', 'deleted')`),
+  branchCk: check('juicefs_git_workspaces_branch_nonempty_ck', sql`length(${t.branch}) between 1 and 255`),
+}));
+
+/** Immutable, actor-attributed user checkpoint. A commit may be restored but
+ * never overwritten; its Git tree hash is the exact restore evidence. */
+export const juicefsGitCheckpoints = pgTable('juicefs_git_checkpoints', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  projectId: text('project_id').notNull().references(() => juicefsGitProjects.id, { onDelete: 'restrict' }),
+  workspaceId: text('workspace_id').notNull().references(() => juicefsGitWorkspaces.id, { onDelete: 'restrict' }),
+  operationId: text('operation_id').notNull().unique(),
+  branch: text('branch').notNull(),
+  commit: text('commit'),
+  tree: text('tree'),
+  message: text('message').notNull().default(''),
+  actorUserId: text('actor_user_id').references(() => bauthUser.id, { onDelete: 'set null' }),
+  actorType: text('actor_type').notNull(),
+  state: text('state').notNull().default('creating'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  restoredAt: timestamp('restored_at', { withTimezone: true }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  workspaceIdx: index('juicefs_git_checkpoints_workspace_idx').on(t.workspaceId, t.createdAt.desc()),
+  projectIdx: index('juicefs_git_checkpoints_project_idx').on(t.projectId, t.createdAt.desc()),
+  stateCk: check('juicefs_git_checkpoints_state_ck', sql`${t.state} in ('creating', 'ready', 'failed', 'deleted')`),
+  actorCk: check('juicefs_git_checkpoints_actor_ck', sql`${t.actorType} in ('user', 'api_key', 'admin_token', 'system')`),
+  branchCk: check('juicefs_git_checkpoints_branch_nonempty_ck', sql`length(${t.branch}) between 1 and 255`),
+}));
+
+/** Project merges are durable conflict/audit records. The operation row owns
+ * retry/idempotency; this row is the product-visible merge history. */
+export const juicefsGitMerges = pgTable('juicefs_git_merges', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  projectId: text('project_id').notNull().references(() => juicefsGitProjects.id, { onDelete: 'restrict' }),
+  operationId: text('operation_id').notNull().unique(),
+  sourceBranch: text('source_branch').notNull(),
+  targetBranch: text('target_branch').notNull(),
+  expectedTargetCommit: text('expected_target_commit'),
+  commit: text('commit'),
+  tree: text('tree'),
+  actorUserId: text('actor_user_id').references(() => bauthUser.id, { onDelete: 'set null' }),
+  actorType: text('actor_type').notNull(),
+  state: text('state').notNull().default('creating'),
+  conflictCode: text('conflict_code'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+}, (t) => ({
+  projectIdx: index('juicefs_git_merges_project_idx').on(t.projectId, t.createdAt.desc()),
+  // One target ref can be advanced by exactly one in-flight merge operation.
+  // Terminal ready/conflicted/failed rows remain immutable merge history.
+  activeTargetUq: uniqueIndex('juicefs_git_merges_active_target_uq')
+    .on(t.projectId, t.targetBranch)
+    .where(sql`${t.state} = 'creating'`),
+  stateCk: check('juicefs_git_merges_state_ck', sql`${t.state} in ('creating', 'ready', 'conflicted', 'failed')`),
+  actorCk: check('juicefs_git_merges_actor_ck', sql`${t.actorType} in ('user', 'api_key', 'admin_token', 'system')`),
+}));
+
+/** Verified Development JuiceFS logical-storage observations. These are
+ * explicitly non-financial: do not join them to billing_events, credits, or
+ * sandbox rootfs metering. Values derive only from fenced quota/status/clone
+ * evidence and immutable snapshot rows. */
+export const juicefsUsageEvidenceSamples = pgTable('juicefs_usage_evidence_samples', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'restrict' }),
+  sourceOperationId: text('source_operation_id').notNull().unique().references(() => juicefsVolumeOperations.id, { onDelete: 'restrict' }),
+  volumeGeneration: integer('volume_generation').notNull(),
+  reconciliationGeneration: integer('reconciliation_generation').notNull(),
+  observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+  liveLogicalBytes: bigint('live_logical_bytes', { mode: 'number' }).notNull(),
+  liveLogicalInodes: bigint('live_logical_inodes', { mode: 'number' }).notNull(),
+  snapshotLogicalBytes: bigint('snapshot_logical_bytes', { mode: 'number' }).notNull(),
+  snapshotLogicalInodes: bigint('snapshot_logical_inodes', { mode: 'number' }).notNull(),
+  // NULL until a verified project-quota result exists. Do not write zero or
+  // derive a value from worktrees, object allocation, or a directory walk.
+  gitLogicalBytes: bigint('git_logical_bytes', { mode: 'number' }),
+  gitLogicalInodes: bigint('git_logical_inodes', { mode: 'number' }),
+  declaredQuotaBytes: bigint('declared_quota_bytes', { mode: 'number' }).notNull(),
+  declaredQuotaInodes: bigint('declared_quota_inodes', { mode: 'number' }).notNull(),
+  usageDriftBytes: bigint('usage_drift_bytes', { mode: 'number' }).notNull(),
+  usageDriftInodes: bigint('usage_drift_inodes', { mode: 'number' }).notNull(),
+  quotaDriftBytes: bigint('quota_drift_bytes', { mode: 'number' }).notNull(),
+  quotaDriftInodes: bigint('quota_drift_inodes', { mode: 'number' }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgObservedIdx: index('juicefs_usage_evidence_samples_org_observed_idx').on(t.orgId, t.observedAt.desc()),
+  volumeObservedIdx: index('juicefs_usage_evidence_samples_volume_observed_idx').on(t.volumeId, t.observedAt.desc()),
+  volumeOrgGenerationObservedUq: uniqueIndex('juicefs_usage_evidence_samples_volume_org_generation_observed_uq').on(t.volumeId, t.orgId, t.reconciliationGeneration, t.observedAt),
+  nonnegativeCk: check('juicefs_usage_evidence_samples_nonnegative_ck', sql`${t.liveLogicalBytes} >= 0 and ${t.liveLogicalInodes} >= 0 and ${t.snapshotLogicalBytes} >= 0 and ${t.snapshotLogicalInodes} >= 0 and (${t.gitLogicalBytes} is null or ${t.gitLogicalBytes} >= 0) and (${t.gitLogicalInodes} is null or ${t.gitLogicalInodes} >= 0) and ${t.declaredQuotaBytes} >= 0 and ${t.declaredQuotaInodes} >= 0`),
+}));
+
+/** Monotonic source-operation/observed-time fence for the evidence read model.
+ * Cleanup is recorded only after verified volume-delete completion; evidence
+ * remains retained and non-financial rather than being silently purged. */
+export const juicefsUsageEvidenceWatermarks = pgTable('juicefs_usage_evidence_watermarks', {
+  volumeId: text('volume_id').primaryKey().references(() => volumes.id, { onDelete: 'restrict' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  reconciliationGeneration: integer('reconciliation_generation').notNull().default(0),
+  lastObservedAt: timestamp('last_observed_at', { withTimezone: true }),
+  lastSourceOperationId: text('last_source_operation_id').references(() => juicefsVolumeOperations.id, { onDelete: 'restrict' }),
+  lastSampleId: text('last_sample_id'),
+  cleanupConfirmedAt: timestamp('cleanup_confirmed_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgUpdatedIdx: index('juicefs_usage_evidence_watermarks_org_updated_idx').on(t.orgId, t.updatedAt.desc()),
+  generationCk: check('juicefs_usage_evidence_watermarks_generation_ck', sql`${t.reconciliationGeneration} >= 0`),
+}));
+
+/** Outbox-only delivery state for a future reviewed observer/exporter. No
+ * pricing or credit fields belong here; one sample has exactly one outbox row. */
+export const juicefsUsageEvidenceOutbox = pgTable('juicefs_usage_evidence_outbox', {
+  id: text('id').primaryKey(),
+  sampleId: text('sample_id').notNull().unique().references(() => juicefsUsageEvidenceSamples.id, { onDelete: 'restrict' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'restrict' }),
+  state: text('state').notNull().default('pending'),
+  attempt: integer('attempt').notNull().default(0),
+  lastError: text('last_error'),
+  availableAt: timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
+  deliveredAt: timestamp('delivered_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  deliveryIdx: index('juicefs_usage_evidence_outbox_delivery_idx').on(t.state, t.availableAt, t.createdAt),
+  stateCk: check('juicefs_usage_evidence_outbox_state_ck', sql`${t.state} in ('pending', 'delivering', 'delivered')`),
+  attemptCk: check('juicefs_usage_evidence_outbox_attempt_ck', sql`${t.attempt} >= 0`),
+}));
+
+/** Separate, observe-only evidence for hidden canonical Git bare repositories.
+ * It must never be inserted into a volume evidence sample because a project
+ * repository is not volume-owned and worktree bytes are already live-volume
+ * facts. */
+export const juicefsGitUsageEvidenceSamples = pgTable('juicefs_git_usage_evidence_samples', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  projectId: text('project_id').notNull().references(() => juicefsGitProjects.id, { onDelete: 'restrict' }),
+  sourceOperationId: text('source_operation_id').notNull().unique().references(() => juicefsVolumeOperations.id, { onDelete: 'restrict' }),
+  reconciliationGeneration: integer('reconciliation_generation').notNull(),
+  observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+  logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull(),
+  logicalInodes: bigint('logical_inodes', { mode: 'number' }).notNull(),
+  declaredQuotaBytes: bigint('declared_quota_bytes', { mode: 'number' }).notNull(),
+  declaredQuotaInodes: bigint('declared_quota_inodes', { mode: 'number' }).notNull(),
+  usageDriftBytes: bigint('usage_drift_bytes', { mode: 'number' }).notNull(),
+  usageDriftInodes: bigint('usage_drift_inodes', { mode: 'number' }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgObservedIdx: index('juicefs_git_usage_evidence_samples_org_observed_idx').on(t.orgId, t.observedAt.desc()),
+  projectObservedIdx: index('juicefs_git_usage_evidence_samples_project_observed_idx').on(t.projectId, t.observedAt.desc()),
+  projectOrgGenerationUq: uniqueIndex('juicefs_git_usage_evidence_samples_project_org_generation_uq').on(t.projectId, t.orgId, t.reconciliationGeneration),
+  generationCk: check('juicefs_git_usage_evidence_samples_generation_ck', sql`${t.reconciliationGeneration} >= 1`),
+  nonnegativeCk: check('juicefs_git_usage_evidence_samples_nonnegative_ck', sql`${t.logicalBytes} >= 0 and ${t.logicalInodes} >= 0 and ${t.declaredQuotaBytes} > 0 and ${t.declaredQuotaInodes} > 0`),
+}));
+
+export const juicefsGitUsageEvidenceWatermarks = pgTable('juicefs_git_usage_evidence_watermarks', {
+  projectId: text('project_id').primaryKey().references(() => juicefsGitProjects.id, { onDelete: 'restrict' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  reconciliationGeneration: integer('reconciliation_generation').notNull().default(0),
+  lastObservedAt: timestamp('last_observed_at', { withTimezone: true }),
+  lastSourceOperationId: text('last_source_operation_id').references(() => juicefsVolumeOperations.id, { onDelete: 'restrict' }),
+  lastSampleId: text('last_sample_id'),
+  cleanupConfirmedAt: timestamp('cleanup_confirmed_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgUpdatedIdx: index('juicefs_git_usage_evidence_watermarks_org_updated_idx').on(t.orgId, t.updatedAt.desc()),
+  generationCk: check('juicefs_git_usage_evidence_watermarks_generation_ck', sql`${t.reconciliationGeneration} >= 0`),
+}));
+
+export const juicefsGitUsageEvidenceOutbox = pgTable('juicefs_git_usage_evidence_outbox', {
+  id: text('id').primaryKey(),
+  sampleId: text('sample_id').notNull().unique().references(() => juicefsGitUsageEvidenceSamples.id, { onDelete: 'restrict' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  projectId: text('project_id').notNull().references(() => juicefsGitProjects.id, { onDelete: 'restrict' }),
+  state: text('state').notNull().default('pending'),
+  attempt: integer('attempt').notNull().default(0),
+  lastError: text('last_error'),
+  availableAt: timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
+  deliveredAt: timestamp('delivered_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  deliveryIdx: index('juicefs_git_usage_evidence_outbox_delivery_idx').on(t.state, t.availableAt, t.createdAt),
+  stateCk: check('juicefs_git_usage_evidence_outbox_state_ck', sql`${t.state} in ('pending', 'delivering', 'delivered')`),
+  attemptCk: check('juicefs_git_usage_evidence_outbox_attempt_ck', sql`${t.attempt} >= 0`),
 }));
 
 // Bytes that have been admitted but are not yet reflected in volumes or
@@ -1174,13 +1703,16 @@ export const sharedVolumeRwCapabilities = pgTable('shared_volume_rw_capabilities
   storageConfigFingerprint: text('storage_config_fingerprint').notNull(),
   gatewayFingerprint: text('gateway_fingerprint').notNull(),
   objectHashKeyVersion: text('object_hash_key_version').notNull(),
+  // Parent-derived by the database. The object-FUSE gateway cannot be opened
+  // for a JuiceFS row, even by a stale control-plane binary.
+  driver: text('driver'), // object_fuse
   state: text('state').notNull().default('opening'),
   openedAt: timestamp('opened_at', { withTimezone: true }).defaultNow().notNull(),
   closedAt: timestamp('closed_at', { withTimezone: true }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   attachmentGenerationUq: uniqueIndex('shared_volume_rw_capabilities_generation_uq').on(t.attachmentId, t.generation),
-  oneOpenVolumeUq: uniqueIndex('shared_volume_rw_capabilities_one_open_volume_uq').on(t.volumeId).where(sql`${t.state} in ('opening', 'open', 'closing')`),
+  oneOpenVolumeUq: uniqueIndex('shared_volume_rw_capabilities_one_open_object_fuse_volume_uq').on(t.volumeId).where(sql`${t.driver} = 'object_fuse' and ${t.state} in ('opening', 'open', 'closing')`),
 }));
 
 export const sharedVolumeRwOperations = pgTable('shared_volume_rw_operations', {

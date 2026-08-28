@@ -116,7 +116,7 @@ test('clone is marked as a new placement and refuses a cordoned host', async () 
   expect(await response.json()).toMatchObject({ code: 'capacity' });
   expect(reservations).toEqual([{
     hostId: 'host_cordoned',
-    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true, requiredSharedVolumeFingerprint: null },
+    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true, requiredSharedVolumeFingerprint: null, requiredJuicefsVolumeFingerprint: null },
   }]);
 });
 
@@ -134,6 +134,6 @@ test('fork is marked as a new placement and refuses a cordoned host', async () =
   expect(await response.json()).toMatchObject({ code: 'capacity' });
   expect(reservations).toEqual([{
     hostId: 'host_cordoned',
-    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true, requiredSharedVolumeFingerprint: null },
+    request: { cpu: 2, ramMb: 4096, diskGb: 20, newPlacement: true, requiredSharedVolumeFingerprint: null, requiredJuicefsVolumeFingerprint: null },
   }]);
 });

@@ -8,6 +8,7 @@ import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
+import { juicefsHostSqlGate } from './juicefsHostCapability';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -337,6 +338,7 @@ async function tryAllocateOnAnyHost(
   minSecretPolicyV = 0,
   requiredSharedVolumeFingerprint: string | null = null,
   requireSharedVolumeWriteGateway = false,
+  requiredJuicefsVolumeFingerprint: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -357,6 +359,7 @@ async function tryAllocateOnAnyHost(
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
         -- Some placements have no source-host fallback: a stopped sandbox on a
@@ -596,6 +599,10 @@ export async function schedule(
     // New Shared attachments may only land where the host reports the same
     // non-secret endpoint/region/bucket/prefix identity as this CP.
     requiredSharedVolumeFingerprint?: string | null;
+    // JuiceFS is a separate shared-volume driver.  This exact capability gate
+    // prevents a scheduled sandbox from ever reaching an object-FUSE path or
+    // a host mounting a different filesystem namespace.
+    requiredJuicefsVolumeFingerprint?: string | null;
     // Any create-time RW attachment requires the exact v1 gateway/fingerprint
     // during atomic placement, not only during later command dispatch.
     requireSharedVolumeWriteGateway?: boolean;
@@ -618,9 +625,10 @@ export async function schedule(
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
   const requireSharedVolumeWriteGateway = req.requireSharedVolumeWriteGateway === true;
+  const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway, requiredJuicefsVolumeFingerprint,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -631,7 +639,7 @@ export async function schedule(
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway, requiredJuicefsVolumeFingerprint,
     );
     if (!row) return null;
   }
@@ -650,6 +658,7 @@ export async function scheduleOnHost(
     minSecretPolicyV?: number;
     requiredSharedVolumeFingerprint?: string | null;
     requireSharedVolumeWriteGateway?: boolean;
+    requiredJuicefsVolumeFingerprint?: string | null;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -664,6 +673,7 @@ export async function scheduleOnHost(
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
+  const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -687,6 +697,7 @@ export async function scheduleOnHost(
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${req.requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- A cordon must stop ALL new placement, not only free-choice scheduling.
@@ -723,6 +734,7 @@ export async function reserveCapacity(
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
     requiredSharedVolumeFingerprint?: string | null;
+    requiredJuicefsVolumeFingerprint?: string | null;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must
@@ -746,6 +758,7 @@ export async function reserveCapacity(
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
+  const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -770,6 +783,7 @@ export async function reserveCapacity(
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the

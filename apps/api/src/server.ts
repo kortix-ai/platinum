@@ -29,7 +29,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
-import { hostsRoute } from './api/hosts';
+import { hostsRoute, JuicefsHeartbeatMetrics } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
@@ -37,7 +37,8 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
-import { volumesRoute } from './api/volumes';
+import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
+import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
 import { sharedVolumeWriteGatewayMetricSnapshot } from './sharedVolumeWriteGateway';
 import { secretsRoute } from './api/secrets';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
@@ -1653,6 +1654,17 @@ app.route('/v1/templates', templatesRoute);
 app.use('/v1/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volumes', volumesRoute);
+// Development-only Git workspaces are a separate default-off JuiceFS surface.
+// The route itself additionally requires the per-org grant, so the global gate
+// merely keeps it invisible with the rest of volumes when the master is off.
+app.use('/v1/git-workspaces', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/git-workspaces/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/git-projects', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/git-projects/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v1', juicefsGitWorkspacesRoute);
+app.use('/v1/volume-operations', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/volume-operations/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v1/volume-operations', juicefsVolumeOperationsRoute);
 // Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
 // /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
 // them (the apps rollout loopback and the apps route loopback) run no scope
@@ -1889,6 +1901,10 @@ app.get('/metrics', async (c) => {
     sharedVolumeRwOperations: sharedVolumeOperationsT,
     sharedVolumeRwMultipartUploads: sharedVolumeUploadsT,
     sharedVolumeUsageReconciliation: sharedVolumeReconciliationT,
+    volumeSnapshots: volumeSnapshotsT,
+    juicefsVolumeOperations: juicefsVolumeOperationsT,
+    juicefsUsageEvidenceSamples: juicefsUsageEvidenceSamplesT,
+    juicefsUsageEvidenceOutbox: juicefsUsageEvidenceOutboxT,
   } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
   const hRows = await db.execute(sqlExpr`
@@ -1913,7 +1929,7 @@ app.get('/metrics', async (c) => {
                                 ELSE quantity * unit_price_micros END), 0)::bigint
          FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
       (SELECT COALESCE(SUM(usage_bytes), 0)::bigint
-         FROM ${volumesT} WHERE type = 'shared' AND deleted_at IS NULL) AS shared_volume_used_bytes,
+         FROM ${volumesT} WHERE driver = 'object_fuse' AND deleted_at IS NULL) AS shared_volume_used_bytes,
       (SELECT COALESCE(SUM(bytes), 0)::bigint
          FROM ${sharedVolumeReservationsT}
         WHERE durable AND state IN ('active', 'ambiguous')) AS shared_volume_reserved_bytes,
@@ -1924,7 +1940,26 @@ app.get('/metrics', async (c) => {
       (SELECT COALESCE(SUM(drift_bytes), 0)::bigint
          FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_drift_bytes,
       (SELECT COALESCE(MAX(ABS(drift_bytes)), 0)::bigint
-         FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_max_abs_drift_bytes
+         FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_max_abs_drift_bytes,
+      (SELECT COALESCE(SUM(usage_bytes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_logical_bytes,
+      (SELECT COALESCE(SUM(usage_inodes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_logical_inodes,
+      (SELECT COALESCE(SUM(usage_drift_bytes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_usage_drift_bytes,
+      (SELECT COALESCE(SUM(quota_drift_bytes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_quota_drift_bytes,
+      (SELECT count(*)::int FROM ${volumeSnapshotsT}
+        WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS juicefs_snapshots_ready,
+      (SELECT count(*)::int FROM ${juicefsVolumeOperationsT}
+        WHERE state = 'uncertain') AS juicefs_operations_uncertain,
+      -- Observe-only evidence. These are neither pricing nor wallet/credit
+      -- counters and intentionally exclude S3 allocation, cache and rootfs.
+      (SELECT count(*)::int FROM ${juicefsUsageEvidenceSamplesT}) AS juicefs_billing_evidence_samples,
+      (SELECT count(*)::int FROM ${juicefsUsageEvidenceOutboxT} WHERE state = 'pending') AS juicefs_billing_evidence_outbox_pending,
+      (SELECT count(*)::int FROM ${juicefsUsageEvidenceOutboxT} WHERE state = 'delivered') AS juicefs_billing_evidence_outbox_delivered,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(observed_at)))::int, -1)
+         FROM ${juicefsUsageEvidenceSamplesT}) AS juicefs_billing_evidence_last_observed_age_s
   `);
   const m = (hRows as any[])[0] ?? {};
   const sharedVolumeGatewayCounters = sharedVolumeWriteGatewayMetricSnapshot();
@@ -1990,6 +2025,64 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_shared_volume_gateway_host_metrics_age_s Seconds since the host-agent gateway metrics sample`,
     `# TYPE platinum_shared_volume_gateway_host_metrics_age_s gauge`,
   ];
+  const juicefsHostLines: string[] = [
+    `# HELP platinum_juicefs_host_mount_healthy JuiceFS host-only mount health; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_mount_healthy gauge`,
+    `# HELP platinum_juicefs_host_active_attachments Current JuiceFS virtio-fs attachments on this host; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_active_attachments gauge`,
+    `# HELP platinum_juicefs_host_cache_free_bytes Free bytes at the bounded JuiceFS SSD cache; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_cache_free_bytes gauge`,
+    `# HELP platinum_juicefs_host_cache_pressure JuiceFS cache free-space floor breached; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_cache_pressure gauge`,
+    `# HELP platinum_juicefs_host_commands_total Aggregate JuiceFS host command completions since host-agent start.`,
+    `# TYPE platinum_juicefs_host_commands_total counter`,
+    `# HELP platinum_juicefs_host_command_errors_total Aggregate JuiceFS host command failures since host-agent start.`,
+    `# TYPE platinum_juicefs_host_command_errors_total counter`,
+    `# HELP platinum_juicefs_host_command_latency_micros_total Aggregate JuiceFS command latency in microseconds since host-agent start.`,
+    `# TYPE platinum_juicefs_host_command_latency_micros_total counter`,
+    `# HELP platinum_juicefs_host_metadata_operations_total Aggregate JuiceFS metadata operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_metadata_operations_total counter`,
+    `# HELP platinum_juicefs_host_metadata_errors_total Aggregate JuiceFS metadata operation errors since host-agent start.`,
+    `# TYPE platinum_juicefs_host_metadata_errors_total counter`,
+    `# HELP platinum_juicefs_host_metadata_latency_micros_total Aggregate JuiceFS metadata latency in microseconds since host-agent start.`,
+    `# TYPE platinum_juicefs_host_metadata_latency_micros_total counter`,
+    `# HELP platinum_juicefs_host_object_store_errors_total Aggregate JuiceFS object-store errors since host-agent start.`,
+    `# TYPE platinum_juicefs_host_object_store_errors_total counter`,
+    `# HELP platinum_juicefs_host_recovery_failures_total Aggregate JuiceFS recovery failures since host-agent start.`,
+    `# TYPE platinum_juicefs_host_recovery_failures_total counter`,
+    `# HELP platinum_juicefs_host_attach_operations_total Aggregate JuiceFS attachment operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_attach_operations_total counter`,
+    `# HELP platinum_juicefs_host_detach_operations_total Aggregate JuiceFS detachment operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_detach_operations_total counter`,
+    `# HELP platinum_juicefs_host_snapshot_operations_total Aggregate JuiceFS checkpoint/restore operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_snapshot_operations_total counter`,
+    `# HELP platinum_juicefs_host_git_operations_total Aggregate JuiceFS Git operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_git_operations_total counter`,
+    `# HELP platinum_juicefs_host_quota_reconciliations_total Aggregate JuiceFS quota reconciliation samples since host-agent start.`,
+    `# TYPE platinum_juicefs_host_quota_reconciliations_total counter`,
+    `# HELP platinum_juicefs_host_quota_drift_total Aggregate JuiceFS quota-drift samples since host-agent start.`,
+    `# TYPE platinum_juicefs_host_quota_drift_total counter`,
+    `# HELP platinum_juicefs_host_metrics_age_s Age of the JuiceFS heartbeat snapshot; -1 = unavailable.`,
+    `# TYPE platinum_juicefs_host_metrics_age_s gauge`,
+    `# HELP platinum_juicefs_host_active_clients Current host-global JuiceFS clients; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_active_clients gauge`,
+    `# HELP platinum_juicefs_host_cache_used_bytes Current bounded SSD cache use; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_cache_used_bytes gauge`,
+    `# HELP platinum_juicefs_host_cache_configured_bytes Configured bounded SSD cache ceiling; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_cache_configured_bytes gauge`,
+    `# HELP platinum_juicefs_host_metadata_db_healthy Direct metadata DB probe state; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_metadata_db_healthy gauge`,
+    `# HELP platinum_juicefs_host_object_store_healthy Direct object-store probe state; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_object_store_healthy gauge`,
+    `# HELP platinum_juicefs_host_mount_recovery_attempts_total Supervised JuiceFS mount recovery attempts.`,
+    `# TYPE platinum_juicefs_host_mount_recovery_attempts_total counter`,
+    `# HELP platinum_juicefs_host_mount_recovery_successes_total Supervised JuiceFS mount recovery successes.`,
+    `# TYPE platinum_juicefs_host_mount_recovery_successes_total counter`,
+    `# HELP platinum_juicefs_host_lifecycle_latency_micros_total Host lifecycle latency by a fixed non-tenant operation kind.`,
+    `# TYPE platinum_juicefs_host_lifecycle_latency_micros_total counter`,
+    `# HELP platinum_juicefs_host_lifecycle_failures_total Host lifecycle failures by a fixed non-tenant operation kind.`,
+    `# TYPE platinum_juicefs_host_lifecycle_failures_total counter`,
+  ];
   const boundedMetric = (value: unknown): number => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return 0;
     return value;
@@ -2020,6 +2113,55 @@ app.get('/metrics', async (c) => {
     gatewayHostLines.push(`platinum_shared_volume_gateway_host_spool_bytes${lbl} ${gatewaySpool}`);
     gatewayHostLines.push(`platinum_shared_volume_gateway_host_cache_bytes${lbl} ${gatewayCache}`);
     gatewayHostLines.push(`platinum_shared_volume_gateway_host_metrics_age_s${lbl} ${gatewayAge}`);
+    // Strict host ingestion has already allowlisted this object, but metrics is
+    // also a security boundary: validate once more before turning it into a
+    // public series. No tenant, path, filename, endpoint or URL becomes a
+    // label; host_id is a bounded fleet identity.
+    const parsedJuicefs = JuicefsHeartbeatMetrics.safeParse(r.metadata?.juicefsMetrics);
+    const juicefs = parsedJuicefs.success ? parsedJuicefs.data : null;
+    const juicefsAt = typeof r.metadata?.juicefsMetricsAt === 'string' ? Date.parse(r.metadata.juicefsMetricsAt) : NaN;
+    const juicefsAge = Number.isFinite(juicefsAt) ? Math.max(0, Math.floor((Date.now() - juicefsAt) / 1000)) : -1;
+    const juicefsFresh = juicefs !== null && juicefsAge >= 0 && juicefsAge <= 60;
+    const juicefsInt = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+    const juicefsV2 = juicefs?.version === 2 ? juicefs : null;
+    const juicefsV2Int = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+    const jlbl = `{host_id="${r.id}"}`;
+    juicefsHostLines.push(`platinum_juicefs_host_mount_healthy${jlbl} ${juicefsFresh && typeof juicefs.mountHealthy === 'boolean' ? (juicefs.mountHealthy ? 1 : 0) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_active_attachments${jlbl} ${juicefsInt(juicefs?.activeAttachments)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_free_bytes${jlbl} ${juicefsInt(juicefs?.cacheFreeBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_pressure${jlbl} ${juicefsFresh && typeof juicefs.cachePressure === 'boolean' ? (juicefs.cachePressure ? 1 : 0) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_commands_total${jlbl} ${juicefsInt(juicefs?.commands)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_command_errors_total${jlbl} ${juicefsInt(juicefs?.commandErrors)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_command_latency_micros_total${jlbl} ${juicefsInt(juicefs?.commandLatencyMicros)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_operations_total${jlbl} ${juicefsInt(juicefs?.metadataOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_errors_total${jlbl} ${juicefsInt(juicefs?.metadataErrors)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_latency_micros_total${jlbl} ${juicefsInt(juicefs?.metadataLatencyMicros)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_object_store_errors_total${jlbl} ${juicefsInt(juicefs?.objectStoreErrors)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_recovery_failures_total${jlbl} ${juicefsInt(juicefs?.recoveryFailures)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_attach_operations_total${jlbl} ${juicefsInt(juicefs?.attachOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_detach_operations_total${jlbl} ${juicefsInt(juicefs?.detachOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_snapshot_operations_total${jlbl} ${juicefsInt(juicefs?.snapshotOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_git_operations_total${jlbl} ${juicefsInt(juicefs?.gitOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_quota_reconciliations_total${jlbl} ${juicefsInt(juicefs?.quotaReconciliations)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_quota_drift_total${jlbl} ${juicefsInt(juicefs?.quotaDrift)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_active_clients${jlbl} ${juicefsV2Int(juicefsV2?.activeClients)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_used_bytes${jlbl} ${juicefsV2Int(juicefsV2?.cacheUsedBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_configured_bytes${jlbl} ${juicefsV2Int(juicefsV2?.cacheConfiguredBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_db_healthy${jlbl} ${juicefsV2 ? (juicefsFresh ? (juicefsV2.metadataDbHealthy ? 1 : 0) : -1) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_object_store_healthy${jlbl} ${juicefsV2 ? (juicefsFresh ? (juicefsV2.objectStoreHealthy ? 1 : 0) : -1) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_mount_recovery_attempts_total${jlbl} ${juicefsV2Int(juicefsV2?.mountRecoveryAttempts)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_mount_recovery_successes_total${jlbl} ${juicefsV2Int(juicefsV2?.mountRecoverySuccesses)}`);
+    for (const [kind, latency, failures] of [
+      ['attach', juicefsV2?.attachLatencyMicros, juicefsV2?.attachFailures],
+      ['detach', juicefsV2?.detachLatencyMicros, juicefsV2?.detachFailures],
+      ['snapshot', juicefsV2?.snapshotLatencyMicros, juicefsV2?.snapshotFailures],
+      ['git', juicefsV2?.gitLatencyMicros, juicefsV2?.gitFailures],
+    ] as const) {
+      const kindLabel = `{host_id="${r.id}",kind="${kind}"}`;
+      juicefsHostLines.push(`platinum_juicefs_host_lifecycle_latency_micros_total${kindLabel} ${juicefsV2Int(latency)}`);
+      juicefsHostLines.push(`platinum_juicefs_host_lifecycle_failures_total${kindLabel} ${juicefsV2Int(failures)}`);
+    }
+    juicefsHostLines.push(`platinum_juicefs_host_metrics_age_s${jlbl} ${juicefsAge}`);
   }
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
@@ -2075,6 +2217,36 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_shared_volume_reconciliation_max_abs_drift_bytes Largest absolute per-organization Shared Volume reconciliation drift`,
     `# TYPE platinum_shared_volume_reconciliation_max_abs_drift_bytes gauge`,
     `platinum_shared_volume_reconciliation_max_abs_drift_bytes ${m.shared_volume_reconciliation_max_abs_drift_bytes ?? 0}`,
+    `# HELP platinum_juicefs_logical_bytes Logical JuiceFS live bytes reconciled by directory quota; not cache or object allocation.`,
+    `# TYPE platinum_juicefs_logical_bytes gauge`,
+    `platinum_juicefs_logical_bytes ${m.juicefs_logical_bytes ?? 0}`,
+    `# HELP platinum_juicefs_logical_inodes Logical JuiceFS live inode count reconciled by directory quota.`,
+    `# TYPE platinum_juicefs_logical_inodes gauge`,
+    `platinum_juicefs_logical_inodes ${m.juicefs_logical_inodes ?? 0}`,
+    `# HELP platinum_juicefs_usage_drift_bytes Signed JuiceFS observed logical usage minus recorded usage.`,
+    `# TYPE platinum_juicefs_usage_drift_bytes gauge`,
+    `platinum_juicefs_usage_drift_bytes ${m.juicefs_usage_drift_bytes ?? 0}`,
+    `# HELP platinum_juicefs_quota_drift_bytes Signed JuiceFS observed hard quota minus desired hard quota.`,
+    `# TYPE platinum_juicefs_quota_drift_bytes gauge`,
+    `platinum_juicefs_quota_drift_bytes ${m.juicefs_quota_drift_bytes ?? 0}`,
+    `# HELP platinum_juicefs_snapshots_ready Ready immutable JuiceFS checkpoint count.`,
+    `# TYPE platinum_juicefs_snapshots_ready gauge`,
+    `platinum_juicefs_snapshots_ready ${m.juicefs_snapshots_ready ?? 0}`,
+    `# HELP platinum_juicefs_operations_uncertain Durable JuiceFS operations awaiting positive completion evidence.`,
+    `# TYPE platinum_juicefs_operations_uncertain gauge`,
+    `platinum_juicefs_operations_uncertain ${m.juicefs_operations_uncertain ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_samples Observe-only verified JuiceFS logical-usage samples; never wallet settlement or physical allocation.`,
+    `# TYPE platinum_juicefs_billing_evidence_samples gauge`,
+    `platinum_juicefs_billing_evidence_samples ${m.juicefs_billing_evidence_samples ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_outbox_pending Durable observe-only JuiceFS evidence awaiting local outbox convergence.`,
+    `# TYPE platinum_juicefs_billing_evidence_outbox_pending gauge`,
+    `platinum_juicefs_billing_evidence_outbox_pending ${m.juicefs_billing_evidence_outbox_pending ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_outbox_delivered Durable observe-only JuiceFS evidence delivered to the internal audit projection.`,
+    `# TYPE platinum_juicefs_billing_evidence_outbox_delivered gauge`,
+    `platinum_juicefs_billing_evidence_outbox_delivered ${m.juicefs_billing_evidence_outbox_delivered ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_last_observed_age_s Age of the newest verified observe-only JuiceFS sample; -1 = unavailable.`,
+    `# TYPE platinum_juicefs_billing_evidence_last_observed_age_s gauge`,
+    `platinum_juicefs_billing_evidence_last_observed_age_s ${m.juicefs_billing_evidence_last_observed_age_s ?? -1}`,
     // Admission-control counters. These are what an operator reads before
     // flipping PT_PREAUTH_MODE from log to enforce: a non-zero reason="internal"
     // or a large reason="preauth_default" means the defaults are wrong.
@@ -2088,6 +2260,7 @@ app.get('/metrics', async (c) => {
     ...loadLines,
     ...hbLines,
     ...gatewayHostLines,
+    ...juicefsHostLines,
     ``,
   ];
   return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
@@ -2200,6 +2373,18 @@ const hiddenApiPrefixes = (): string[] => [
   ...(!cfgBool(K.SHARED_VOLUMES_ENABLED) && cfgBool(K.VOLUMES_ENABLED)
     ? ['/v1/volumes/{id}/files']
     : []),
+  // JuiceFS uses a separate global gate. Its operation namespace and the
+  // reconciliation mutation must not be advertised merely because legacy
+  // object-FUSE Shared Volumes are enabled.
+  ...(!cfgBool(K.JUICEFS_VOLUMES_ENABLED) && cfgBool(K.VOLUMES_ENABLED)
+    ? ['/v1/volume-operations', '/v1/volumes/{id}/usage/reconcile']
+    : []),
+  // Git workspaces require the independent organization/capability feature.
+  // Keep the complete namespace invisible when it is globally dark-launched,
+  // even though regular JuiceFS volumes can remain discoverable.
+  ...(!cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED)
+    ? ['/v1/git-projects', '/v1/git-workspaces', '/v1/volumes/{id}/git']
+    : []),
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
@@ -2213,7 +2398,7 @@ app.get('/openapi.json', async (c) => {
   }
   const f = Bun.file(OPENAPI_PATH);
   if (await f.exists()) return new Response(await f.text(), { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
-  return c.json(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED) }), 200, { 'cache-control': 'public, max-age=60' });
+  return c.json(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED), juicefsVolumes: cfgBool(K.JUICEFS_VOLUMES_ENABLED), juicefsGitWorkspaces: cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED) }), 200, { 'cache-control': 'public, max-age=60' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
@@ -2801,7 +2986,7 @@ const server = Bun.serve({
 if (import.meta.main) {
   try {
     const { writeFileSync } = await import('node:fs');
-    bootOpenApiJSON = JSON.stringify(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED) }), null, 2);
+    bootOpenApiJSON = JSON.stringify(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED), juicefsVolumes: cfgBool(K.JUICEFS_VOLUMES_ENABLED), juicefsGitWorkspaces: cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED) }), null, 2);
     writeFileSync(OPENAPI_PATH, bootOpenApiJSON);
     console.log('[openapi] generated', OPENAPI_PATH);
   } catch (e: any) { console.warn('[openapi] write failed:', e?.message ?? e); }

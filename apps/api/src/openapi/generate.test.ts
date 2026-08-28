@@ -7,7 +7,7 @@
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { generateOpenApi, routeCoverage, liveOps } from './generate';
-import { COMPONENTS, RESPONSES } from './registry';
+import { COMPONENTS, HEADER_PARAMS, RESPONSES } from './registry';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -160,6 +160,92 @@ test('Shared Volume operations and schema disappear when the global beta gate is
   expect(s.components.schemas.VolumeAttachmentRequest.properties.subpath.enum).toEqual(['']);
 });
 
+test('JuiceFS discovery is independently hidden while Local and object-FUSE Shared Volumes remain visible', () => {
+  const volumes = new Hono()
+    .post('/', (c) => c.text('create'))
+    .post('/:id/resize', (c) => c.text('resize'))
+    .post('/:id/usage/reconcile', (c) => c.text('reconcile'))
+    .post('/:id/snapshots', (c) => c.text('checkpoint'))
+    .post('/:id/snapshots/:snapshotId/restore', (c) => c.text('restore'))
+    .post('/:id/attach', (c) => c.text('attach'))
+    .post('/:id/detach', (c) => c.text('detach'));
+  const operations = new Hono().get('/:id', (c) => c.text('operation'));
+  const app = new Hono()
+    .route('/v1/volumes', volumes)
+    .route('/v1/volume-operations', operations);
+  const s = generateOpenApi(app, ['/v1/volume-operations', '/v1/volumes/{id}/usage/reconcile'], { sharedVolumes: true, juicefsVolumes: false }) as any;
+
+  expect(s.paths['/v1/volume-operations/{id}']).toBeUndefined();
+  expect(s.paths['/v1/volumes/{id}/usage/reconcile']).toBeUndefined();
+  const create = s.paths['/v1/volumes'].post;
+  expect(create.requestBody.content['application/json'].schema.properties.driver.enum).toEqual(['local', 'object_fuse']);
+  expect(create.requestBody.content['application/json'].schema.properties.inode_quota).toBeUndefined();
+  expect(create.responses['200']).toBeUndefined();
+  expect(create.responses['202']).toBeUndefined();
+  expect(s.components.schemas.JuicefsVolumeOperation).toBeUndefined();
+  expect(s.components.schemas.Volume.properties.driver.enum).toEqual(['local', 'object_fuse']);
+  expect(s.components.schemas.Volume.properties.usage_inodes).toBeUndefined();
+  expect(s.components.schemas.VolumeSnapshot.properties.logical_bytes).toBeUndefined();
+  expect(s.components.schemas.VolumeSnapshot.properties.source_generation).toBeUndefined();
+});
+
+test('JuiceFS remains discoverable when object-FUSE Shared Volumes are disabled', () => {
+  const volumes = new Hono()
+    .post('/', (c) => c.text('create'))
+    .post('/:id/attach', (c) => c.text('attach'));
+  const s = generateOpenApi(new Hono().route('/v1/volumes', volumes), [], { sharedVolumes: false, juicefsVolumes: true }) as any;
+  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
+  expect(create.properties.type.enum).toEqual(['local', 'shared']);
+  expect(create.properties.driver.enum).toEqual(['local', 'juicefs']);
+  expect(create.properties.inode_quota).toBeTruthy();
+  expect(s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema.properties.mode).toBeTruthy();
+  expect(s.components.schemas.Volume.properties.driver.enum).toEqual(['local', 'juicefs']);
+});
+
+test('JuiceFS Git discovery is independently hidden until its capability gate is enabled', () => {
+  const volumes = new Hono().post('/:id/git/workspaces', (c) => c.text('workspace'));
+  const git = new Hono()
+    .get('/', (c) => c.text('projects'))
+    .get('/:id', (c) => c.text('workspace'))
+    .post('/:id/checkpoints', (c) => c.text('checkpoint'));
+  const projects = new Hono().post('/:projectId/merge', (c) => c.text('merge')).post('/:projectId/usage/reconcile', (c) => c.text('usage')).delete('/:projectId', (c) => c.text('delete'));
+  const app = new Hono().route('/v1/volumes', volumes).route('/v1/git-workspaces', git).route('/v1/git-projects', projects);
+  const hidden = generateOpenApi(app, ['/v1/volumes/{id}/git', '/v1/git-workspaces', '/v1/git-projects'], { sharedVolumes: true, juicefsVolumes: true, juicefsGitWorkspaces: false }) as any;
+  expect(hidden.paths['/v1/volumes/{id}/git/workspaces']).toBeUndefined();
+  expect(hidden.paths['/v1/git-workspaces/{id}']).toBeUndefined();
+  expect(hidden.paths['/v1/git-projects/{projectId}']).toBeUndefined();
+  expect(hidden.components.schemas.JuicefsGitWorkspace).toBeUndefined();
+  expect(hidden.components.schemas.JuicefsGitProjectDeleteResponse).toBeUndefined();
+
+  const enabled = generateOpenApi(app, [], { sharedVolumes: true, juicefsVolumes: true, juicefsGitWorkspaces: true }) as any;
+  expect(enabled.paths['/v1/volumes/{id}/git/workspaces'].post.responses['202'].content['application/json'].schema.$ref).toBe('#/components/schemas/JuicefsGitWorkspaceCreateResponse');
+  expect(enabled.paths['/v1/git-workspaces/{id}/checkpoints'].post.parameters).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header' }));
+  expect(enabled.paths['/v1/git-projects/{projectId}/merge'].post.requestBody.content['application/json'].schema.required).toEqual(['source_branch', 'target_branch']);
+  expect(enabled.paths['/v1/git-projects/{projectId}/usage/reconcile'].post.parameters).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header' }));
+  expect(enabled.paths['/v1/git-projects/{projectId}'].delete.parameters).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
+  expect(enabled.paths['/v1/git-projects/{projectId}'].delete.responses['202'].content['application/json'].schema.$ref).toBe('#/components/schemas/JuicefsGitProjectDeleteResponse');
+  expect(enabled.components.schemas.JuicefsGitOperation.properties.kind.enum).toEqual(expect.arrayContaining(['git_project_usage', 'git_project_delete']));
+  expect(enabled.components.schemas.JuicefsGitProject.properties).not.toHaveProperty('remote');
+  expect(enabled.components.schemas.JuicefsGitReadPending).toBeUndefined();
+  for (const mode of ['status', 'diff', 'log', 'branches']) {
+    const read = RESPONSES[`GET /v1/git-workspaces/{id}/${mode}`];
+    expect(read?.['200']).toEqual({ $ref: '#/components/schemas/JuicefsGitRead' });
+    expect(read?.['202']).toBeUndefined();
+    expect(read?.['503']).toEqual({ $ref: '#/components/schemas/ApiError' });
+  }
+});
+
+test('JuiceFS async operations advertise bounded polling and caller-owned idempotency keys', () => {
+  expect(HEADER_PARAMS['POST /v1/volumes/{id}/usage/reconcile']).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: false, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
+  expect(HEADER_PARAMS['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: false, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
+  expect(RESPONSES['GET /v1/volume-operations/{id}']?.['200']).toEqual({ $ref: '#/components/schemas/JuicefsVolumeOperation' });
+  expect((COMPONENTS.JuicefsVolumeOperation as any)?.properties?.state).toMatchObject({ enum: expect.arrayContaining(['dispatched', 'succeeded', 'failed']) });
+  expect((COMPONENTS.JuicefsVolumeOperation as any)?.properties?.kind).toMatchObject({ enum: expect.arrayContaining(['bootstrap', 'snapshot_delete']) });
+  for (const operation of ['POST /v1/volumes/{id}/git/workspaces', 'POST /v1/git-workspaces/{id}/checkpoints', 'POST /v1/git-workspaces/{id}/restore', 'DELETE /v1/git-workspaces/{id}', 'POST /v1/git-projects/{projectId}/merge', 'POST /v1/git-projects/{projectId}/usage/reconcile', 'DELETE /v1/git-projects/{projectId}']) {
+    expect(HEADER_PARAMS[operation]).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
+  }
+});
+
 test('Local Volume snapshot operations advertise their asynchronous response', () => {
   for (const operation of [
     'POST /v1/volumes/{id}/snapshots',
@@ -184,8 +270,9 @@ test('clone and fork advertise explicit volume policies and their receipts', () 
 });
 
 test('VolumeSnapshot includes its asynchronous restoring and deleting states', () => {
-  const states = (RESPONSES['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']?.['202'] as any).$ref;
-  expect(states).toBe('#/components/schemas/VolumeSnapshot');
+  const restore = RESPONSES['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']?.['202'] as any;
+  expect(restore.oneOf).toContainEqual({ $ref: '#/components/schemas/VolumeSnapshot' });
+  expect(restore.oneOf).toContainEqual({ $ref: '#/components/schemas/JuicefsRestoreForkResponse' });
   const schema = COMPONENTS.VolumeSnapshot as any;
   expect(schema.properties.state.enum).toContain('restoring');
   expect(schema.properties.state.enum).toContain('deleting');

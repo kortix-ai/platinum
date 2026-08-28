@@ -29,6 +29,8 @@ import { audit } from '../audit';
 // by the FIRST /register call). MAX bumped to 7d for fleet-rollout scripts.
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;          // 24h default
 const TOKEN_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;  // 7d ceiling
+const HOST_ROLL_RUN_DISCOVERY_MS = 30_000;
+const HOST_ROLL_RUN_POLL_MS = 1_000;
 
 function b32(n: number): string {
   // base32-ish — alphanumeric, URL-safe, 5 bits/char. Crypto-random.
@@ -41,6 +43,77 @@ function requireAdmin(c: any) {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (!auth || auth.role !== 'admin') {
     return c.json({ error: 'super-admin only' }, 403);
+  }
+  return null;
+}
+
+type GithubWorkflowRun = {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  head_sha: string;
+  html_url: string;
+  event: string;
+  head_branch: string;
+  display_title: string;
+  run_started_at: string | null;
+  updated_at: string | null;
+};
+
+function hostRollCorrelation(): string {
+  // This is an opaque, non-secret correlation value. It is deliberately in
+  // the workflow display title because GitHub's dispatch API returns 204 and
+  // otherwise offers no way to bind a later workflow run to this request.
+  return `jfs-${b32(20).toLowerCase()}`;
+}
+
+function hostRollDisplayTitle(correlation: string, target: string): string {
+  return `host-roll:${correlation}:${target}`;
+}
+
+function hostRollRunView(run: GithubWorkflowRun) {
+  return {
+    id: run.id,
+    status: run.status,
+    conclusion: run.conclusion,
+    head_sha: run.head_sha,
+    html_url: run.html_url,
+    run_started_at: run.run_started_at,
+    run_started_at_ms: run.run_started_at ? Date.parse(run.run_started_at) : null,
+    updated_at: run.updated_at,
+  };
+}
+
+async function findExactHostRollWorkflowRun(token: string, target: string, githubToken: string): Promise<GithubWorkflowRun | null> {
+  const response = await fetch('https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/runs?event=workflow_dispatch&branch=main&per_page=100', {
+    headers: {
+      authorization: `Bearer ${githubToken}`,
+      accept: 'application/vnd.github+json',
+      'x-github-api-version': '2022-11-28',
+      'user-agent': 'platinum-control-plane',
+    },
+  });
+  if (!response.ok) throw new Error(`GitHub workflow run lookup failed (${response.status})`);
+  const body = await response.json() as { workflow_runs?: unknown };
+  const expectedTitle = hostRollDisplayTitle(token, target);
+  const rows = Array.isArray(body.workflow_runs) ? body.workflow_runs : [];
+  for (const row of rows) {
+    const run = row as Partial<GithubWorkflowRun>;
+    if (run.event === 'workflow_dispatch' && run.head_branch === 'main' && run.display_title === expectedTitle
+      && Number.isSafeInteger(run.id) && typeof run.status === 'string' && typeof run.head_sha === 'string'
+      && typeof run.html_url === 'string') {
+      return run as GithubWorkflowRun;
+    }
+  }
+  return null;
+}
+
+async function awaitExactHostRollWorkflowRun(token: string, target: string, githubToken: string): Promise<GithubWorkflowRun | null> {
+  const deadline = Date.now() + HOST_ROLL_RUN_DISCOVERY_MS;
+  while (Date.now() < deadline) {
+    const run = await findExactHostRollWorkflowRun(token, target, githubToken);
+    if (run) return run;
+    await new Promise(resolve => setTimeout(resolve, HOST_ROLL_RUN_POLL_MS));
   }
   return null;
 }
@@ -338,6 +411,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         runs_url: runsUrl,
       }, 503);
     }
+    const correlation = hostRollCorrelation();
     const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
       method: 'POST',
       headers: {
@@ -346,21 +420,54 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         'x-github-api-version': '2022-11-28',
         'user-agent': 'platinum-control-plane',
       },
-      body: JSON.stringify({ ref: 'main', inputs: { hosts: target } }),
+      body: JSON.stringify({ ref: 'main', inputs: { environment: 'Development', hosts: target, roll_token: correlation } }),
     });
     // GitHub returns 204 No Content on a successful dispatch.
     if (resp.status !== 204) {
       const detail = await resp.text().catch(() => '');
       return c.json({ error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400), runs_url: runsUrl }, 502);
     }
+    let workflowRun: GithubWorkflowRun | null;
+    try {
+      workflowRun = await awaitExactHostRollWorkflowRun(correlation, target, token);
+    } catch {
+      return c.json({ error: 'github workflow dispatch succeeded but exact run lookup failed; do not treat a heartbeat as roll evidence', runs_url: runsUrl }, 502);
+    }
+    if (!workflowRun) {
+      return c.json({ error: 'github workflow dispatch succeeded but no exact correlated run became visible', runs_url: runsUrl }, 504);
+    }
     const auth = c.get('auth');
     console.log(`[cluster] host-roll dispatched host=${id} target=${target} by=${auth?.userId ?? 'admin-token'}`);
     await audit(c, 'host.roll', { resourceType: 'host', resourceId: id,
-      metadata: { target, ref: 'main' } });
+      metadata: { target, ref: 'main', workflow_run_id: workflowRun.id, correlation } });
     return c.json({
-      ok: true, host: id, target, ref: 'main', runs_url: runsUrl,
-      note: 'deploy-hosts workflow dispatched (builds latest, rolls this host health-gated + 0-downtime). Watch the run for status.',
+      ok: true, host: id, target, ref: 'main', runs_url: runsUrl, correlation,
+      workflow_run: hostRollRunView(workflowRun),
+      note: 'deploy-hosts workflow dispatched and exactly correlated. Poll this host-roll receipt until its workflow conclusion is success before accepting a host heartbeat.',
     });
+  })
+
+  // The acceptance verifier deliberately polls the CP rather than GitHub with
+  // its organization token. It can observe only the workflow title minted by
+  // the preceding dispatch, never an arbitrary run or a raw GitHub token.
+  .get('/hosts/:id/rolls/:correlation', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const id = c.req.param('id');
+    const correlation = c.req.param('correlation');
+    if (!/^jfs-[a-z2-7]{20}$/.test(correlation)) return c.json({ error: 'invalid host-roll correlation' }, 400);
+    const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!host) return c.json({ error: 'host not found' }, 404);
+    const target = ((host.metadata as any)?.sshAlias as string | undefined) || host.publicIp;
+    const token = process.env.PT_GH_TOKEN;
+    if (!token) return c.json({ error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane' }, 503);
+    let workflowRun: GithubWorkflowRun | null;
+    try {
+      workflowRun = await findExactHostRollWorkflowRun(correlation, target, token);
+    } catch {
+      return c.json({ error: 'github workflow run lookup failed' }, 502);
+    }
+    if (!workflowRun) return c.json({ host: id, correlation, state: 'dispatching' }, 202);
+    return c.json({ host: id, correlation, state: 'tracked', workflow_run: hostRollRunView(workflowRun) });
   })
 
   // Admin-editable host pricing. Lets ops set the real $/h cost when a host

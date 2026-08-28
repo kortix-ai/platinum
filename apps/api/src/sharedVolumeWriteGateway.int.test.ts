@@ -153,13 +153,17 @@ dbTest('attach and gateway reservation share org-then-volume lock order without 
 dbTest('migration preflight refuses legacy duplicate live RW attachments without choosing a winner', async () => {
   const f = await fixture();
   const secondSandbox = await makeSandbox(pg!, { orgId: f.orgId, templateId: f.templateId, hostId: f.hostId });
-  const migration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0065_shared_volume_write_gateway_ledger.sql'), 'utf8');
-  const preflight = migration.match(/DO \$\$[\s\S]*?END \$\$;/)?.[0];
+  // 0066 is the canonical additive migration. It replaces 0065's global
+  // one-writer index with a legacy-driver-only fence, so its own preflight
+  // must still reject historical duplicate Local/object-FUSE writers before
+  // creating the scoped index.
+  const migration = readFileSync(join(import.meta.dir, '../drizzle/migrations/0066_juicefs_shared_volumes.sql'), 'utf8');
+  const preflight = migration.match(/DO \$\$[\s\S]*?shared_volume_rw_duplicate_live_attachments[\s\S]*?END \$\$;/)?.[0];
   expect(preflight).toBeTruthy();
   let failure: any;
   try {
     await pg!.begin(async (tx) => {
-      await tx`DROP INDEX volume_attachments_one_live_rw_per_volume_uq`;
+      await tx`DROP INDEX volume_attachments_one_live_rw_per_legacy_volume_uq`;
       await tx`INSERT INTO volume_attachments
         (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state)
         VALUES (${`att_duplicate_${f.orgId}`}, ${f.volumeId}, ${secondSandbox}, ${f.hostId}, '/mnt/duplicate', '', 'rw', 'pending')`;
@@ -172,8 +176,8 @@ dbTest('migration preflight refuses legacy duplicate live RW attachments without
   expect(failure?.message).toContain('shared_volume_rw_duplicate_live_attachments');
   // The failed migration transaction rolls back both the synthetic duplicate
   // and DROP INDEX, leaving the current schema/invariant intact.
-  const [index] = await pg!`SELECT to_regclass('volume_attachments_one_live_rw_per_volume_uq')::text AS name`;
-  expect(index?.name).toBe('volume_attachments_one_live_rw_per_volume_uq');
+  const [index] = await pg!`SELECT to_regclass('volume_attachments_one_live_rw_per_legacy_volume_uq')::text AS name`;
+  expect(index?.name).toBe('volume_attachments_one_live_rw_per_legacy_volume_uq');
 });
 
 dbTest('opening capabilities reject mutations, activate idempotently, and terminal zero-operation openings are revoked', async () => {

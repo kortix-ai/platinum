@@ -95,6 +95,66 @@ const POLICIES: Record<string, OpPolicy> = {
   // replay uses the stable attachment generation after definitive failure.
   'volume.shared_attach':         { visibilityTimeoutS: 600, maxAttempts: 1 },
   'volume.shared_detach':         { visibilityTimeoutS: 240, maxAttempts: 1 },
+  // JuiceFS commands are host-only and replay their stable operation id. A
+  // bounded timeout makes a lost response observable to reconciliation rather
+  // than treating a long mount/clone as a successful blind retry.
+  'volume.juicefs_create':        { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_bootstrap':     { visibilityTimeoutS: 600, maxAttempts: 1 },
+  // Join never formats. It only verifies the recorded Development identity,
+  // writes root-only bootstrap state, and starts the supervised host mount.
+  'volume.juicefs_join':          { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_resize':        { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_attach':        { visibilityTimeoutS: 600, maxAttempts: 1 },
+  'volume.juicefs_detach':        { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Emergency lock uses the existing bounded flush/detach boundary. It is
+  // deliberately not a best-effort RW→RO remount inside an active guest.
+  'volume.juicefs_quiesce':       { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Checkpoint writer fencing is a distinct fsfreeze/bind-RO/thaw protocol.
+  // A receipt loss is recovered through status, never by issuing a second
+  // destructive detach or an unpaired thaw.
+  'volume.juicefs_checkpoint_quiesce': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_checkpoint_resume':  { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Root-client crash recovery is deliberately single-attempt at the queue
+  // layer. A post-effect loss is recovered by the same durable receipt/status
+  // operation, never a blind second `quota check --repair`.
+  'volume.juicefs_quota_repair':  { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_quota_repair_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_root_recovery_conservative_init': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  // The reporting host remains JuiceFS-v0 until the final incident ACK. This
+  // exact, lease-bound attach is the only desired export allowed in that gap.
+  'volume.juicefs_root_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Healthy peers quiesced by a root-loss epoch use the same immutable
+  // incident/lease fence, but they do not own the source host's v0 incident
+  // file and therefore must not be sent the source-only command above.
+  'volume.juicefs_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_root_recovery_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_root_recovery_incident_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_git_project_quota_repair': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_project_quota_repair_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_delete':        { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'volume.juicefs_snapshot':      { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'volume.juicefs_snapshot_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_restore':       { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'volume.juicefs_usage':         { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_status':        { visibilityTimeoutS: 60, maxAttempts: 1 },
+  // Independent normal-clone Git workspaces. Mutations have durable host
+  // receipts and CP reconciliation; read commands are bounded interactive
+  // inspections and deliberately do not retry as lifecycle mutations.
+  'volume.juicefs_git_workspace_create': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_checkpoint':       { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_restore':          { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_workspace_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_merge':            { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Read-only canonical bare-repository quota/status verification. The host
+  // must not create a project or mutate its quota for this receipt.
+  'volume.juicefs_git_project_usage':    { visibilityTimeoutS: 120, maxAttempts: 1 },
+  // Confined canonical-bare purge. The host receipt is the only evidence that
+  // hidden project quota/reservation may be released from CP admission.
+  'volume.juicefs_git_project_delete':   { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_status':           { visibilityTimeoutS: 60, maxAttempts: 1 },
+  'volume.juicefs_git_diff':             { visibilityTimeoutS: 60, maxAttempts: 1 },
+  'volume.juicefs_git_log':              { visibilityTimeoutS: 60, maxAttempts: 1 },
+  'volume.juicefs_git_branches':         { visibilityTimeoutS: 60, maxAttempts: 1 },
 
   // ── background / heavy ops (user is NOT waiting) ────────────────
   // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under
@@ -601,6 +661,43 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.local_snapshot_delete': 'no-tap',
   'volume.shared_attach':         'no-tap',
   'volume.shared_detach':         'no-tap',
+  'volume.juicefs_create':        'no-tap',
+  'volume.juicefs_bootstrap':     'no-tap',
+  'volume.juicefs_join':          'no-tap',
+  'volume.juicefs_resize':        'no-tap',
+  'volume.juicefs_attach':        'no-tap',
+  'volume.juicefs_detach':        'no-tap',
+  'volume.juicefs_quiesce':       'no-tap',
+  'volume.juicefs_checkpoint_quiesce': 'no-tap',
+  'volume.juicefs_checkpoint_resume':  'no-tap',
+  'volume.juicefs_quota_repair':  'no-tap',
+  'volume.juicefs_quota_repair_ack': 'no-tap',
+  'volume.juicefs_root_recovery_conservative_init': 'no-tap',
+  'volume.juicefs_root_recovery_attach': 'no-tap',
+  'volume.juicefs_recovery_attach': 'no-tap',
+  'volume.juicefs_root_recovery_ack': 'no-tap',
+  'volume.juicefs_root_recovery_incident_ack': 'no-tap',
+  'volume.juicefs_git_project_quota_repair': 'no-tap',
+  'volume.juicefs_git_project_quota_repair_ack': 'no-tap',
+  'volume.juicefs_delete':        'no-tap',
+  'volume.juicefs_snapshot':      'no-tap',
+  'volume.juicefs_snapshot_delete': 'no-tap',
+  'volume.juicefs_restore':       'no-tap',
+  'volume.juicefs_usage':         'no-tap',
+  'volume.juicefs_status':        'no-tap',
+  // Git commands operate only on the host-only JuiceFS export. They never
+  // create a guest network device, including interactive Git read commands.
+  'volume.juicefs_git_workspace_create': 'no-tap',
+  'volume.juicefs_git_checkpoint':       'no-tap',
+  'volume.juicefs_git_restore':          'no-tap',
+  'volume.juicefs_git_workspace_delete': 'no-tap',
+  'volume.juicefs_git_merge':            'no-tap',
+  'volume.juicefs_git_project_usage': 'no-tap',
+  'volume.juicefs_git_project_delete': 'no-tap',
+  'volume.juicefs_git_status':        'no-tap',
+  'volume.juicefs_git_diff':          'no-tap',
+  'volume.juicefs_git_log':           'no-tap',
+  'volume.juicefs_git_branches':      'no-tap',
 };
 
 /** True when `op` hands the sandbox a TAP with no nft chain on it. Unknown ops
