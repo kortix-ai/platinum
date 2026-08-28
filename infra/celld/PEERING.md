@@ -185,25 +185,59 @@ Against the same test on a same-VM pair, which lost 37.2%:
 
 Cross-VM peering delivers what it was built for: fast **and** durable, in one configuration.
 
-### Operational rule: never reuse a poisoned prefix
+### CORRECTION: "gray follower evicted" means UNREACHABLE, not poisoned
 
-Every "degrade" observed during this work traced to one cause, and it is neither load nor
-timing nor connectivity:
+An earlier version of this document said:
+
+> **A celld bucket prefix carries ensemble history: once a formation fails
+> there, later nodes evict each other on it.**
+
+That was wrong about the mechanism, and the reasoning behind it was
+circumstantial — I changed the prefix, the symptom went away, and I wrote down
+the change rather than the cause.
+
+Measured directly on 2026-08-28, in two network namespaces with the peer port
+provably blocked by nftables (`TestNoEnsembleWithoutThePeerAllowlist`):
 
 ```
-prefix that had seen a failed formation   VM1: "gray follower evicted", epoch=2
-virgin prefix, same VMs, same sequence    both clean, epoch=1, degrades=0
+INFO  log ensemble open; fleet acks enabled epoch=1 members={"live-b"}
+WARN  log ensemble degraded; acks ride the bucket epoch=1
+      why="gray follower live-b evicted"
 ```
 
-Connectivity was verified fine in both directions first (0.2–0.4 ms, both ports), which is
-what forced the prefix to be the suspect. **A celld bucket prefix carries ensemble history:
-once a formation fails there, later nodes evict each other on it.** Scope each org to its
-own prefix, and if a formation ever fails, clear that prefix's `log/` records rather than
-restarting into them.
+Two facts, and the second is the one that was missing:
 
-This retired two earlier theories of mine in turn — "it flaps under sustained load" and
-"it is a simultaneous-start race". Both were wrong; a staggered start on a poisoned prefix
-degrades identically, and a clean prefix survives 1,051 writes/s with zero degrades.
+1. **Ensemble membership comes from the BUCKET.** A node opens an ensemble and
+   names its peers before it has spoken to any of them. `fleet acks enabled` is
+   not evidence that a peer is reachable — it appears identically when the path
+   is blocked outright.
+2. **The ack tier then degrades when a named member cannot be REACHED.** That is
+   what "gray follower evicted" is: not a poisoned prefix, not a formation race —
+   an advertised address nobody can dial.
+
+A stale prefix *does* cause it, which is why changing the prefix appeared to fix
+it: a prefix that has seen a failed formation holds a DEAD node's advertised
+address, and a live node then tries to reach a peer that is not there. So the
+remedy was right and the explanation was wrong, and the general rule is larger
+than the one I wrote:
+
+> **The fleet ack tier degrades whenever an ensemble member's advertised address
+> cannot be reached** — a dead node's address left in the prefix, a node
+> advertising `127.0.0.1` to a peer in another microVM, or a missing peer
+> allowlist entry. All three produce the same line.
+
+Which is also why `celld-boot.sh` advertising loopback was not a cosmetic
+detail: it is one of the three, and it looks exactly like the other two.
+
+Scope each org to its own prefix, and clear a prefix's `log/` records after a
+failed formation — still correct advice, now for a stated reason.
+
+### What this means for reading a celld log
+
+`fleet acks enabled` is the claim; `acks ride the bucket` is the outcome. Only
+the second one tells you whether peering is working, and it arrives seconds
+later. Anything that watches for the first and stops reading will report a
+healthy fleet that is paying ~90 ms per durable write instead of ~4 ms.
 
 ## What implementing it still needs
 
@@ -277,11 +311,36 @@ id must be unique across the ORG's fleet and not merely within one guest — two
 sandboxes both calling themselves `cell-0` would evict each other exactly as two
 local nodes did.
 
-### Not yet proven live
+### Proven live, on a real kernel
 
-The full loop — CP heartbeat to a real pair of cell sandboxes on a dev host,
-nft elements applied, ensemble formed across the boundary — has not been run end
-to end. Every link is tested on its own (policy, query, wire in both languages,
-agent ruleset, heartbeat response), and cross-VM peering itself was proven live
-earlier with hand-seeded elements. What is untested is the seam between those
-two halves.
+Not on a dev host — in a privileged container with real nftables, two network
+namespaces, real celld v0.3.0 and the real Scaleway bucket, driven by the
+SHIPPING code from `internal/l2iso` rather than by hand-written rules.
+
+```
+TestL2PeeringOnARealKernel
+  baseline, no rules        ns1 -> ns2 REACHABLE
+  empty peer set            ns1 -> ns2 DROPPED      <- today's fleet behaviour
+  peer elements installed   ns1 -> ns2 ALLOWED
+  peer elements withdrawn   ns1 -> ns2 DROPPED again
+
+TestCelldEnsembleFormsAcrossTheBoundary   (CP peered them)
+  ns1 -> ns2:8090 reachable = true
+  fleet acks HELD for >25s, no degrade
+
+TestNoEnsembleWithoutThePeerAllowlist     (CP peered nothing)
+  ns1 -> ns2:8090 reachable = false
+  ensemble opens from the bucket, then DEGRADES to bucket acks
+```
+
+Both celld nodes reached object storage ONLY through the on-host gateway — a
+default route to the bridge address and no NAT, exactly as a sandbox has — and
+the application was deployed through it too. The gateway's source binding
+refused the deploy until it was run from inside the guest namespace whose
+credential it used, which is the binding doing its job.
+
+The pair is what makes either half mean anything: with the allowlist the fleet
+tier holds, without it the same two nodes fall back to the bucket. What remains
+unproven is only the dev HOST specifically — real microVMs, the CP's own
+heartbeat, and the agent's own reconcile loop, rather than the same code driven
+from a test.

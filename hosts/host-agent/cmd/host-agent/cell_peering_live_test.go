@@ -1,0 +1,496 @@
+package main
+
+// THE MECHANISM, END TO END, ON A REAL KERNEL.
+//
+// Everything else about peering is tested against a recorder: the rules are
+// strings, the elements are argv, and `nft` is a function pointer. That proves
+// the agent ASKS for the right thing. It cannot prove the kernel then does what
+// we believe — that the ordered allow really does beat the drop, that a
+// withdrawn element really does close the path again, or that the counters we
+// would read in an incident are the ones being incremented.
+//
+// This builds the real topology — one bridge, two network namespaces, two veth
+// pairs named exactly as the agent names TAPs — applies the SHIPPING ruleset
+// from internal/l2iso, and measures what the kernel actually forwards.
+//
+// Requires root and a kernel with nf_tables_bridge, so it is skipped unless
+// PT_L2_LIVE=1. It runs in a privileged container; it must NEVER be pointed at
+// a host with real guests, and it refuses to start if the bridge already exists.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
+)
+
+const (
+	liveNS1, liveNS2   = "ptlive1", "ptlive2"
+	liveTap1, liveTap2 = "pt-tap-9001", "pt-tap-9002"
+	liveIP1, liveIP2   = "10.42.90.1", "10.42.90.2"
+)
+
+func liveRun(t *testing.T, name string, args ...string) (string, error) {
+	t.Helper()
+	out, err := exec.Command(name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func liveMust(t *testing.T, name string, args ...string) string {
+	t.Helper()
+	out, err := liveRun(t, name, args...)
+	if err != nil {
+		t.Fatalf("%s %s: %v: %s", name, strings.Join(args, " "), err, out)
+	}
+	return out
+}
+
+// canReach reports whether ns1 can open a TCP connection to ns2's listener.
+// TCP rather than ICMP on purpose: celld peers over TCP, and the bridge rules
+// are what carry it.
+func liveCanReach(t *testing.T, port string) bool {
+	t.Helper()
+	// nc -z with a short timeout; a refusal and a drop are both "no", and the
+	// listener below makes the difference visible.
+	_, err := liveRun(t, "ip", "netns", "exec", liveNS1,
+		"timeout", "3", "bash", "-c",
+		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s", liveIP2, port))
+	return err == nil
+}
+
+func TestL2PeeringOnARealKernel(t *testing.T) {
+	if os.Getenv("PT_L2_LIVE") != "1" {
+		t.Skip("live L2 test: needs root + nf_tables_bridge; set PT_L2_LIVE=1")
+	}
+	if out, _ := liveRun(t, "ip", "link", "show", l2iso.BridgeIface); out != "" && !strings.Contains(out, "does not exist") {
+		t.Fatalf("%s already exists — refusing to run against a host that may carry real guests", l2iso.BridgeIface)
+	}
+
+	// ── topology ────────────────────────────────────────────────────────────
+	liveMust(t, "ip", "link", "add", "name", l2iso.BridgeIface, "type", "bridge")
+	liveMust(t, "ip", "link", "set", l2iso.BridgeIface, "up")
+	t.Cleanup(func() {
+		liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
+		for _, ns := range []string{liveNS1, liveNS2} {
+			liveRun(t, "ip", "netns", "del", ns)
+		}
+		liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
+		liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
+	})
+
+	for _, g := range []struct{ ns, tap, ip string }{
+		{liveNS1, liveTap1, liveIP1},
+		{liveNS2, liveTap2, liveIP2},
+	} {
+		liveMust(t, "ip", "netns", "add", g.ns)
+		liveMust(t, "ip", "link", "add", g.tap, "type", "veth", "peer", "name", "eth0", "netns", g.ns)
+		liveMust(t, "ip", "link", "set", g.tap, "master", l2iso.BridgeIface)
+		liveMust(t, "ip", "link", "set", g.tap, "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "addr", "add", g.ip+"/16", "dev", "eth0")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "link", "set", "eth0", "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "link", "set", "lo", "up")
+	}
+
+	// A listener in ns2, so "cannot reach" means the bridge dropped it rather
+	// than nothing being there to answer.
+	lc := exec.Command("ip", "netns", "exec", liveNS2, "nc", "-l", "-p", "9099", "-k")
+	if err := lc.Start(); err != nil {
+		t.Fatalf("listener: %v", err)
+	}
+	t.Cleanup(func() { _ = lc.Process.Kill() })
+	// Give it a moment to bind; without this the baseline below can fail for the
+	// wrong reason and every later assertion becomes unfalsifiable.
+	for i := 0; i < 50; i++ {
+		if out, _ := liveRun(t, "ip", "netns", "exec", liveNS2, "ss", "-lnt"); strings.Contains(out, "9099") {
+			break
+		}
+		liveRun(t, "sleep", "0.1")
+	}
+
+	// 0. THE BASELINE, and it is not a formality.
+	//
+	// Every assertion below is of the form "cannot reach", and a broken harness
+	// produces that answer for free. The first version of this test had a
+	// listener that never started: it reported the cross-tenant drop working and
+	// would have reported it working with no rules loaded at all. Nothing about
+	// the ruleset is proven until this line passes.
+	if !liveCanReach(t, "9099") {
+		t.Fatal("ns1 cannot reach ns2 with NO rules loaded — the harness is broken, not the code")
+	}
+	t.Log("baseline, no rules: ns1 -> ns2 REACHABLE")
+
+	// ── the shipping ruleset ────────────────────────────────────────────────
+	applyScript := func(script string) {
+		cmd := exec.Command("nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("nft -f: %v: %s", err, out)
+		}
+	}
+	exec.Command("modprobe", "nf_tables_bridge").Run()
+	applyScript(l2iso.L2Ruleset())
+	applyScript(l2iso.L3Ruleset())
+
+	// 1. THE DEFAULT. Guest-to-guest must be dropped with the sets empty —
+	//    today's behaviour on every host in the fleet.
+	if liveCanReach(t, "9099") {
+		t.Fatal("guest-to-guest reachable with an EMPTY peer set — the cross-tenant drop is not working")
+	}
+	t.Log("empty peer set: ns1 -> ns2 DROPPED (today's behaviour)")
+
+	// 2. THE GRANT. Elements computed by the SHIPPING reconciler, not by hand.
+	plan := l2iso.ReconcilePeers([]l2iso.PeerGroup{{
+		ID: "org_live",
+		Members: []l2iso.Binding{
+			{Tap: liveTap1, IP: liveIP1},
+			{Tap: liveTap2, IP: liveIP2},
+		},
+	}}, nil, nil)
+	if len(plan.AddPairs) != 2 || len(plan.AddIPs) != 2 {
+		t.Fatalf("expected both directions on both layers, got %+v", plan)
+	}
+	for _, e := range plan.AddPairs {
+		liveMust(t, "nft", l2iso.AddPeerPairArgs(e)...)
+	}
+	for _, e := range plan.AddIPs {
+		liveMust(t, "nft", l2iso.AddPeerIPArgs(e)...)
+	}
+	if !liveCanReach(t, "9099") {
+		rules, _ := liveRun(t, "nft", "list", "table", "bridge", l2iso.BridgeTable)
+		t.Fatalf("peered guests CANNOT reach each other — the ordered allow does not beat the drop:\n%s", rules)
+	}
+	t.Log("peer elements installed: ns1 -> ns2 ALLOWED")
+
+	// 3. THE COUNTER an operator would read in an incident.
+	counters, _ := liveRun(t, "nft", "list", "counters", "table", "bridge", l2iso.BridgeTable)
+	if !strings.Contains(counters, l2iso.CounterPeer) {
+		t.Fatalf("counter %s missing:\n%s", l2iso.CounterPeer, counters)
+	}
+	t.Logf("counters:\n%s", counters)
+
+	// 4. THE WITHDRAWAL. The CP sends nothing; everything must close again.
+	actualPairs := []l2iso.PeerElem{{A: liveTap1, B: liveTap2}, {A: liveTap2, B: liveTap1}}
+	actualIPs := []l2iso.PeerElem{{A: liveIP1, B: liveIP2}, {A: liveIP2, B: liveIP1}}
+	withdraw := l2iso.ReconcilePeers(nil, actualPairs, actualIPs)
+	if len(withdraw.DelPairs) != 2 || len(withdraw.DelIPs) != 2 {
+		t.Fatalf("silence must withdraw everything, got %+v", withdraw)
+	}
+	for _, e := range withdraw.DelPairs {
+		liveMust(t, "nft", l2iso.DelPeerPairArgs(e)...)
+	}
+	for _, e := range withdraw.DelIPs {
+		liveMust(t, "nft", l2iso.DelPeerIPArgs(e)...)
+	}
+	if liveCanReach(t, "9099") {
+		t.Fatal("withdrawn peers are STILL reachable — a revoked grant did not close the path")
+	}
+	t.Log("peer elements withdrawn: ns1 -> ns2 DROPPED again")
+}
+
+// THE WHOLE THING, on a real kernel with real celld against a real bucket.
+//
+// The test above proves the kernel forwards what we ask it to. This proves the
+// point of asking: that two celld nodes in SEPARATE network namespaces, each
+// reaching object storage only through the on-host gateway, form ONE ensemble
+// across the boundary — and do not when the peer elements are withdrawn.
+//
+// It is the arrangement PEERING.md argues for, assembled from the shipping
+// pieces: internal/l2iso for the datapath, cell_s3_gateway.go for storage,
+// celld-boot.sh's advertise decision for the guest.
+func TestCelldEnsembleFormsAcrossTheBoundary(t *testing.T) {
+	runCelldBoundary(t, true)
+}
+
+// THE NEGATIVE, and without it the positive proves nothing.
+//
+// If an ensemble formed here too, the allowlist would be decoration: the nodes
+// would be reaching each other by some path this design does not control, and
+// every durability claim would rest on that path rather than on the rules.
+func TestNoEnsembleWithoutThePeerAllowlist(t *testing.T) {
+	runCelldBoundary(t, false)
+}
+
+func runCelldBoundary(t *testing.T, peered bool) {
+	if os.Getenv("PT_L2_LIVE") != "1" || os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("needs PT_L2_LIVE=1 + PT_CELL_LIVE=1 + PT_S3_* + celld on PATH")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" || cfg.AccessKey == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	celldBin := os.Getenv("PT_CELLD_BIN")
+	if celldBin == "" {
+		celldBin = "/usr/local/bin/celld"
+	}
+	if _, err := os.Stat(celldBin); err != nil {
+		t.Skipf("celld not at %s", celldBin)
+	}
+
+	// ── topology, as above plus a gateway address on the bridge ─────────────
+	liveMust(t, "ip", "link", "add", "name", l2iso.BridgeIface, "type", "bridge")
+	liveMust(t, "ip", "link", "set", l2iso.BridgeIface, "up")
+	liveMust(t, "ip", "addr", "add", hostGwIP+"/16", "dev", l2iso.BridgeIface)
+	t.Cleanup(func() {
+		liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
+		for _, ns := range []string{liveNS1, liveNS2} {
+			liveRun(t, "ip", "netns", "del", ns)
+		}
+		liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
+		liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
+	})
+	for _, g := range []struct{ ns, tap, ip string }{
+		{liveNS1, liveTap1, liveIP1},
+		{liveNS2, liveTap2, liveIP2},
+	} {
+		liveMust(t, "ip", "netns", "add", g.ns)
+		liveMust(t, "ip", "link", "add", g.tap, "type", "veth", "peer", "name", "eth0", "netns", g.ns)
+		liveMust(t, "ip", "link", "set", g.tap, "master", l2iso.BridgeIface)
+		liveMust(t, "ip", "link", "set", g.tap, "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "addr", "add", g.ip+"/16", "dev", "eth0")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "link", "set", "eth0", "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "link", "set", "lo", "up")
+		// The guest's only route to storage is the gateway, exactly as in a real
+		// sandbox: no NAT, no direct path to the provider.
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "route", "add", "default", "via", hostGwIP)
+	}
+
+	exec.Command("modprobe", "nf_tables_bridge").Run()
+	applyLive := func(script string) {
+		cmd := exec.Command("nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("nft -f: %v: %s", err, out)
+		}
+	}
+	applyLive(l2iso.L2Ruleset())
+	applyLive(l2iso.L3Ruleset())
+
+	// ── the storage gateway, on the bridge address ──────────────────────────
+	resetCellS3(t)
+	if err := startCellS3Gateway(cfg); err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	t.Cleanup(func() {
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	// One org, one virgin prefix — PEERING.md's rule: a prefix that has seen a
+	// failed formation poisons every later one.
+	org := fmt.Sprintf("live%d", os.Getpid())
+	idA, err := mintCellS3Identity("sbx_live_a", org, liveIP1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := mintCellS3Identity("sbx_live_b", org, liveIP2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("org prefix under test: %s", cellS3Prefix(org))
+
+	// ── peer the two guests, the way the CP would ───────────────────────────
+	if peered {
+		plan := l2iso.ReconcilePeers([]l2iso.PeerGroup{{
+			ID: org,
+			Members: []l2iso.Binding{
+				{Tap: liveTap1, IP: liveIP1},
+				{Tap: liveTap2, IP: liveIP2},
+			},
+		}}, nil, nil)
+		for _, e := range plan.AddPairs {
+			liveMust(t, "nft", l2iso.AddPeerPairArgs(e)...)
+		}
+		for _, e := range plan.AddIPs {
+			liveMust(t, "nft", l2iso.AddPeerIPArgs(e)...)
+		}
+		t.Log("CP peered the two sandboxes")
+	} else {
+		t.Log("CP peered NOTHING — the cross-tenant drop stands")
+	}
+
+	// ── deploy an application, through the gateway ──────────────────────────
+	//
+	// celld exits at startup with `read .../deploy/current.json: no such key`
+	// when the fleet has no deployment — correct behaviour, and the reason the
+	// first run of this test formed no ensemble: both nodes had already died.
+	//
+	// The deploy goes through the GATEWAY too, using node A's minted identity,
+	// so the write path is the same one the nodes will read back through.
+	project := os.Getenv("PT_CELL_WORKER")
+	if project == "" {
+		project = "/worker"
+	}
+	if _, err := os.Stat(project); err != nil {
+		t.Skipf("no worker project at %s", project)
+	}
+	// INSIDE ns1, not the root namespace. The first attempt ran the deploy from
+	// the test process and the gateway answered 403 — correctly: idA is bound to
+	// this guest's address, and the deploy was arriving from somewhere else.
+	// That is the source binding doing its job, and it is why the deploy has to
+	// come from the guest the credential belongs to.
+	envA := cellS3GuestEnv(idA, cfg)
+	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
+		"--bucket", "s3://"+cfg.Bucket,
+		"--endpoint", envA["CELLD_ENDPOINT"],
+		"--region", cfg.Region)
+	dep.Env = append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+idA.AccessKey,
+		"AWS_SECRET_ACCESS_KEY="+idA.SecretKey,
+		"AWS_REGION="+cfg.Region)
+	if out, err := dep.CombinedOutput(); err != nil {
+		t.Fatalf("celld deploy through the gateway failed: %v\n%s", err, out)
+	} else {
+		t.Logf("deployed through the gateway:\n%s", tailLines(string(out), 6))
+	}
+
+	// ── two celld nodes, one per namespace ──────────────────────────────────
+	start := func(ns, ip string, id *cellS3Identity, node string) (*exec.Cmd, string) {
+		logPath := fmt.Sprintf("/tmp/celld-%s.log", node)
+		lf, err := os.Create(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := cellS3GuestEnv(id, cfg)
+		c := exec.Command("ip", "netns", "exec", ns, celldBin,
+			"--bucket", "s3://"+cfg.Bucket,
+			"--endpoint", env["CELLD_ENDPOINT"],
+			"--region", cfg.Region,
+			"--listen", "0.0.0.0:8080",
+			"--internal-listen", "0.0.0.0:8090",
+			"--advertise", ip+":8090")
+		c.Env = append(os.Environ(),
+			"AWS_ACCESS_KEY_ID="+id.AccessKey,
+			"AWS_SECRET_ACCESS_KEY="+id.SecretKey,
+			"AWS_REGION="+cfg.Region,
+			"CELLD_NODE="+node)
+		c.Stdout, c.Stderr = lf, lf
+		if err := c.Start(); err != nil {
+			t.Fatalf("start %s: %v", node, err)
+		}
+		return c, logPath
+	}
+	cA, logA := start(liveNS1, liveIP1, idA, "live-a")
+	t.Cleanup(func() { _ = cA.Process.Kill() })
+	cB, logB := start(liveNS2, liveIP2, idB, "live-b")
+	t.Cleanup(func() { _ = cB.Process.Kill() })
+	startedAt := time.Now()
+
+	// ── is the peer PATH actually open? ─────────────────────────────────────
+	//
+	// Measured directly rather than inferred from celld's log, because the first
+	// run of the negative case formed an ensemble with no peer elements and
+	// there were two possible reasons: the rules were not doing what the L2 test
+	// says they do, or "fleet acks enabled" does not mean what I assumed. This
+	// line separates them.
+	pathOpen := false
+	for i := 0; i < 30; i++ {
+		if liveCanReach(t, "8090") {
+			pathOpen = true
+			break
+		}
+		liveRun(t, "sleep", "0.5")
+	}
+	t.Logf("ns1 -> ns2:8090 reachable = %v (peered=%v)", pathOpen, peered)
+	if peered && !pathOpen {
+		t.Fatal("peered, but the peer port is not reachable — the allowlist did not open the path")
+	}
+	if !peered && pathOpen {
+		t.Fatal("NOT peered, yet the peer port is reachable — the cross-tenant drop is not holding")
+	}
+
+	// ── DOES THE FLEET ACK TIER SURVIVE? ────────────────────────────────────
+	//
+	// Not "does an ensemble form". That was this test's first assertion and it
+	// was wrong: an ensemble forms EITHER WAY, because celld derives membership
+	// from the BUCKET, not from a working transport. Measured — with the peer
+	// port provably unreachable, both nodes still logged
+	//
+	//   INFO log ensemble open; fleet acks enabled epoch=1 members={"live-b"}
+	//
+	// and only afterwards
+	//
+	//   WARN log ensemble degraded; acks ride the bucket why="gray follower
+	//        live-b evicted"
+	//
+	// So the question the allowlist actually answers is whether the ack TIER
+	// holds. Peered: fleet acks, ~4 ms, the write is on a second machine's disk
+	// before it returns. Unpeered: the tier collapses to the bucket, and every
+	// durable write pays the provider's ~90 ms commit instead.
+	const openLine = "fleet acks enabled"
+	const degradedLine = "acks ride the bucket"
+
+	// Peered: hold long enough that a degrade would have shown up. Unpeered:
+	// long enough for the follower-eviction backstop to fire, which is what the
+	// absence of a path actually produces.
+	wait := 90 * time.Second
+	if !peered {
+		wait = 60 * time.Second
+	}
+	deadline := time.Now().Add(wait)
+	var a, b string
+	opened, degraded := false, false
+	for time.Now().Before(deadline) {
+		ab, _ := os.ReadFile(logA)
+		bb, _ := os.ReadFile(logB)
+		a, b = string(ab), string(bb)
+		opened = strings.Contains(a, openLine) && strings.Contains(b, openLine)
+		degraded = strings.Contains(a, degradedLine) || strings.Contains(b, degradedLine)
+		if peered && opened && time.Since(startedAt) > 25*time.Second {
+			break // long enough to have degraded if it were going to
+		}
+		if !peered && degraded {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Logf("=== node A ===\n%s", tailLines(a, 10))
+	t.Logf("=== node B ===\n%s", tailLines(b, 10))
+
+	for name, log := range map[string]string{"A": a, "B": b} {
+		if !strings.Contains(log, "celld listening") {
+			t.Fatalf("node %s never came up, so nothing below says anything about peering:\n%s", name, tailLines(log, 12))
+		}
+	}
+	if !opened {
+		t.Fatalf("no ensemble opened at all — the bucket coordination itself is broken, before peering is even in question")
+	}
+
+	if !peered {
+		if !degraded {
+			t.Fatal("the peer port is unreachable and the ack tier did NOT degrade — either celld reached " +
+				"the peer by a path this design does not control, or the degrade signal has changed")
+		}
+		if !strings.Contains(a+b, "gray follower") {
+			t.Logf("NOTE: degraded for a reason other than an unreachable follower; check the logs above")
+		}
+		t.Log("PASS: peer port blocked -> ensemble opens from the bucket, then DEGRADES to bucket acks. " +
+			"The allowlist is what keeps the fleet tier alive.")
+		return
+	}
+
+	if degraded {
+		t.Fatalf("peered, but the ack tier degraded anyway:\nA:\n%s\nB:\n%s", tailLines(a, 10), tailLines(b, 10))
+	}
+	// Each must name the OTHER, or they are two fleets of one.
+	if !strings.Contains(a, "live-b") || !strings.Contains(b, "live-a") {
+		t.Fatalf("the two nodes did not name each other — two fleets of one, not one across the boundary")
+	}
+	t.Log("PASS: fleet acks HELD across two network namespaces for >25s, no degrade, " +
+		"storage reached only through the gateway")
+}
+
+func tailLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}

@@ -117,11 +117,23 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := g.buildProviderRequest(r, id, key)
 	if err != nil {
+		// Same split: opaque to the guest (this is where the prefix fence
+		// refuses, and the refusal must not distinguish itself from any other),
+		// but the operator gets the reason.
+		log.Printf("[cell-s3] refused %s %s for sandbox %s: %v", r.Method, key, id.SandboxID, err)
 		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
 		return
 	}
 	resp, err := g.client.Do(out)
 	if err != nil {
+		// LOG THE CAUSE. The guest gets a deliberately opaque answer — it must
+		// not learn the provider endpoint, and a transport error would name it —
+		// but an operator staring at a cell that cannot replicate needs the
+		// reason, and "upstream unavailable" with nothing behind it is
+		// undiagnosable. Found the hard way: a live run failed with 502 and the
+		// only way to learn why was to add this line.
+		log.Printf("[cell-s3] WARN upstream %s %s failed for sandbox %s: %v",
+			out.Method, out.URL.Path, id.SandboxID, err)
 		s3GatewayError(w, http.StatusBadGateway, "InternalError", "upstream unavailable")
 		return
 	}
