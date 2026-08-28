@@ -17,6 +17,7 @@ import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
+import { isDurableJuicefsMutationRoute, isReplayableJuicefsRequest, juicefsIdentityScope, sameJuicefsIdentityScope } from '@/lib/juicefs-durable-request';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -1106,27 +1107,24 @@ function EmptyState({ art, delay = 0, title, hint, action }) {
 }
 
 // Polls `fn` every `intervalMs` while the document is visible and the deps
-// haven't changed. Pauses when the user switches tabs (no wasted fetches),
-// fires once on resume so the UI catches up immediately. Uses Page
-// Visibility API + a ref so we don't re-create timers per render.
+// haven't changed. Hidden tabs make no request and a visibility return fires
+// once immediately. The interval itself is intentionally simple so teardown
+// remains mechanically provable in this large legacy dashboard module.
 function usePolling(fn, intervalMs, deps = []) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
-    let cancelled = false;
-    let timer;
-    const tick = () => { if (!cancelled && document.visibilityState === 'visible') fn(); };
-    const start = () => {
-      tick();
-      timer = setInterval(tick, intervalMs);
-    };
-    const stop = () => { if (timer) clearInterval(timer); timer = null; };
-    const onVis = () => {
-      if (document.visibilityState === 'visible') { stop(); start(); }
-      else stop();
-    };
+    // A disabled poll is a real no-op, not setInterval(fn, 0). Several async
+    // operation panels opt in only while a durable operation is outstanding.
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return undefined;
+    const tick = () => { if (document.visibilityState === 'visible') fn(); };
+    const timer = window.setInterval(tick, intervalMs);
+    const onVis = () => { if (document.visibilityState === 'visible') tick(); };
     document.addEventListener('visibilitychange', onVis);
-    if (document.visibilityState === 'visible') start();
-    return () => { cancelled = true; stop(); document.removeEventListener('visibilitychange', onVis); };
+    tick();
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, deps);
 }
 
@@ -1220,8 +1218,8 @@ function useApi(onAuthFail) {
       // Third arg mirrors post's: it exists so a caller that renders the error
       // inline can pass { quiet: true } and not get a duplicate toast.
       patch: (p, b, o) => call(p, { method: 'PATCH',  headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}), ...o }),
-      put:   (p, raw)  => call(p, { method: 'PUT',    body: raw }),
-      del:   (p)       => call(p, { method: 'DELETE' }),
+      put:   (p, raw, o) => call(p, { method: 'PUT', body: raw, ...o }),
+      del:   (p, o)       => call(p, { method: 'DELETE', ...o }),
     };
   }, [onAuthFail]);
 }
@@ -6944,6 +6942,168 @@ function DeliveriesModal({ api, webhook, onClose }) {
 // Local volumes keep their existing host-local virtio-blk behaviour. Shared
 // volumes are a separately gated S3-backed product with attachment-level
 // paths/modes, so the UI never presents either as a lesser form of the other.
+function volumeDriver(volume) {
+  return volume?.driver || (volume?.type === 'shared' ? 'object_fuse' : 'local');
+}
+const JfsIntentPrefix = 'platinum.juicefs.intent.v1:';
+const JfsOperationPrefix = 'platinum.juicefs.operation.v1:';
+const JfsRequestPrefix = 'platinum.juicefs.request.v1:';
+function juicefsScopedStorageKey(prefix, scope, suffix) {
+  if (!scope?.key || typeof suffix !== 'string') throw juicefsStorageFailure();
+  return `${prefix}${scope.key}:${suffix}`;
+}
+function juicefsIdempotencyKey() {
+  if (!globalThis.crypto?.randomUUID) throw new Error('JuiceFS mutations require durable browser storage and a secure idempotency-key source. Retry from a supported browser.');
+  return `web-${globalThis.crypto.randomUUID()}`;
+}
+function juicefsIntentStorageKey(scope, intent) { return juicefsScopedStorageKey(JfsIntentPrefix, scope, intent); }
+function juicefsRequestStorageKey(scope, intent) { return juicefsScopedStorageKey(JfsRequestPrefix, scope, intent); }
+function juicefsCanonicalValue(value) {
+  if (Array.isArray(value)) return `[${value.map(juicefsCanonicalValue).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${juicefsCanonicalValue(value[key])}`).join(',')}}`;
+  return JSON.stringify(value ?? null);
+}
+function juicefsStorageFailure() {
+  return new Error('JuiceFS mutation was not sent because this browser cannot durably save its caller idempotency key. Enable session storage and retry.');
+}
+function juicefsIntentKey(scope, intent) {
+  // A browser retry after fetch lost its response must submit exactly the same
+  // caller key. sessionStorage survives a reload in this tab but deliberately
+  // does not cross users/browser profiles. The operation poll below clears the
+  // intent only after a durable terminal result, so a repeated button click
+  // cannot accidentally create a second JuiceFS mutation mid-flight.
+  try {
+    if (typeof window === 'undefined' || !intent || typeof intent !== 'string' || intent.length > 512) throw juicefsStorageFailure();
+    if (!scope?.key) throw juicefsStorageFailure();
+    const storageKey = juicefsIntentStorageKey(scope, intent);
+    const existing = sessionStorage.getItem(storageKey);
+    if (existing && /^web-[0-9a-f-]{36}$/i.test(existing)) return existing;
+    if (existing) throw juicefsStorageFailure();
+    const key = juicefsIdempotencyKey();
+    sessionStorage.setItem(storageKey, key);
+    if (sessionStorage.getItem(storageKey) !== key) throw juicefsStorageFailure();
+    return key;
+  } catch (error) {
+    if (error instanceof Error && /JuiceFS mutation/.test(error.message)) throw error;
+    throw juicefsStorageFailure();
+  }
+}
+function persistJuicefsRequest(scope, intent, request) {
+  const method = String(request?.method || '').toUpperCase();
+  const path = String(request?.path || '');
+  if (!isDurableJuicefsMutationRoute(method, path)) throw new Error('invalid durable JuiceFS request descriptor');
+  const key = juicefsIntentKey(scope, intent);
+  const record = { version: 2, scope: { userId: scope.userId, organizationId: scope.organizationId }, intent, key, method, path, body: request?.body ?? null };
+  const encoded = JSON.stringify(record);
+  try {
+    const storageKey = juicefsRequestStorageKey(scope, intent);
+    const prior = sessionStorage.getItem(storageKey);
+    if (prior) {
+      const parsed = JSON.parse(prior);
+      if (!parsed || parsed.key !== key || juicefsCanonicalValue(parsed) !== juicefsCanonicalValue(record)) {
+        throw new Error('a different JuiceFS request already owns this durable action; wait for its operation or use the original fields');
+      }
+      return record;
+    }
+    sessionStorage.setItem(storageKey, encoded);
+    if (sessionStorage.getItem(storageKey) !== encoded) throw juicefsStorageFailure();
+    return record;
+  } catch (error) {
+    if (error instanceof Error && /different JuiceFS request/.test(error.message)) throw error;
+    throw juicefsStorageFailure();
+  }
+}
+function juicefsRequestOpts(scope, intent, request, quiet = false) {
+  const durable = persistJuicefsRequest(scope, intent, request);
+  return { quiet, headers: { 'content-type': 'application/json', 'idempotency-key': durable.key } };
+}
+function juicefsOperationId(response) {
+  const op = response?.operation;
+  return response?.operation_id ?? response?.operationId ?? op?.id ?? ((response?.id && response?.kind) ? response.id : null);
+}
+function trackJuicefsIntent(scope, intent, response) {
+  const operationId = juicefsOperationId(response);
+  if (!operationId) return null;
+  try {
+    sessionStorage.setItem(juicefsScopedStorageKey(JfsOperationPrefix, scope, operationId), JSON.stringify({ version: 2, scope: { userId: scope.userId, organizationId: scope.organizationId }, intent }));
+  } catch { /* pre-I/O request record remains replayable after reload */ }
+  return operationId;
+}
+function restorePendingJuicefsRequests(scope) {
+  if (typeof window === 'undefined') return [];
+  try {
+    const pending = [];
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const storageKey = sessionStorage.key(index);
+      if (!storageKey?.startsWith(JfsRequestPrefix)) continue;
+      const raw = sessionStorage.getItem(storageKey);
+      if (!raw) continue;
+      const record = JSON.parse(raw);
+      if (isReplayableJuicefsRequest(scope, record)) pending.push(record);
+    }
+    return pending.slice(0, 24);
+  } catch { return []; }
+}
+async function replayJuicefsRequest(api, scope, record) {
+  if (!sameJuicefsIdentityScope(scope, record?.scope)) throw new Error('refusing to replay a JuiceFS action from another account or organization');
+  const options = { quiet: true, headers: { 'content-type': 'application/json', 'idempotency-key': record.key } };
+  const result = record.method === 'POST'
+    ? await api.post(record.path, record.body ?? {}, options)
+    : await api.del(record.path, options);
+  const operationId = trackJuicefsIntent(scope, record.intent, result);
+  if (!operationId) throw new Error('JuiceFS replay did not return a durable operation receipt');
+  return operationId;
+}
+function replayPendingJuicefsRequests(api, scope, records) {
+  // Bounded recovery fan-out. Every request carries the exact pre-I/O key and
+  // body, so parallel replay is equivalent to a browser retry but does not
+  // serialize a backlog into a minutes-long reload path.
+  return Promise.allSettled(records.slice(0, 24).map((record) => replayJuicefsRequest(api, scope, record)));
+}
+function restoreTrackedJuicefsOperations(scope) {
+  // Intent keys alone prove only that a browser started a request. The durable
+  // operation mapping is written after an admission receipt arrives and lets a
+  // reload resume every outstanding operation independently. Do not derive an
+  // operation id from an intent: after a lost response the user must submit
+  // the same intent key once, so the API can return its exact receipt.
+  if (typeof window === 'undefined') return [];
+  try {
+    const ids = [];
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const storageKey = sessionStorage.key(index);
+      if (!storageKey?.startsWith(`${JfsOperationPrefix}${scope?.key}:`)) continue;
+      const operationId = storageKey.slice(`${JfsOperationPrefix}${scope.key}:`.length);
+      const raw = sessionStorage.getItem(storageKey);
+      const tracked = raw && JSON.parse(raw);
+      if (operationId && operationId.length <= 128 && sameJuicefsIdentityScope(scope, tracked?.scope) && typeof tracked?.intent === 'string') ids.push(operationId);
+    }
+    return [...new Set(ids)];
+  } catch { return []; }
+}
+function settleJuicefsIntent(scope, operationId, state, manualRequired = false) {
+  if (!['succeeded', 'failed', 'cancelled'].includes(state) && !manualRequired) return;
+  try {
+    const operationKey = juicefsScopedStorageKey(JfsOperationPrefix, scope, operationId);
+    const tracked = JSON.parse(sessionStorage.getItem(operationKey) || 'null');
+    if (sameJuicefsIdentityScope(scope, tracked?.scope) && typeof tracked?.intent === 'string') {
+      sessionStorage.removeItem(juicefsIntentStorageKey(scope, tracked.intent));
+      sessionStorage.removeItem(juicefsRequestStorageKey(scope, tracked.intent));
+    }
+    sessionStorage.removeItem(operationKey);
+  } catch { /* session storage is a UX aid; server-side key remains authoritative */ }
+}
+
+// Git command receipts are already scrubbed by the API. Keep this small
+// presentation defense as well: a malformed future receipt must never turn a
+// dashboard panel into a host-path or credential display.
+function safeGitWorkspaceText(value) {
+  const text = String(value ?? '');
+  return text.slice(0, 256 * 1024)
+    .replace(/\/var\/lib\/platinum[^\s]*/g, '[host path redacted]')
+    .replace(/\x00/g, '[invalid character]')
+    .replace(/(?:postgres|s3):\/\/[^\s]+/gi, '[redacted]');
+}
+
 function Volumes({ api, me, authedAt }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
@@ -6951,8 +7111,16 @@ function Volumes({ api, me, authedAt }) {
   const [attachFor, setAttachFor] = useState(null);
   const [detailsFor, setDetailsFor] = useState(null);
   const [sbxs, setSbxs] = useState([]);
+  const [operationIds, setOperationIds] = useState([]);
+  const resumedJuicefsRequests = useRef(false);
+  const juicefsScope = useMemo(() => juicefsIdentityScope(me), [me]);
   const sharedEnabled = !!me?.features?.sharedVolumesEnabled;
-  const visibleRows = rows == null ? null : rows.filter(v => sharedEnabled || v.type !== 'shared');
+  const juicefsEnabled = !!me?.features?.juicefsVolumesEnabled;
+  const juicefsGitEnabled = !!me?.features?.juicefsGitWorkspacesEnabled;
+  const visibleRows = rows == null ? null : rows.filter(v => {
+    const driver = volumeDriver(v);
+    return driver === 'juicefs' ? juicefsEnabled : driver !== 'object_fuse' || sharedEnabled;
+  });
   const refresh = useCallback(async () => {
     // Include only active Shared tombstones, never all historical deletes:
     // completed/Local tombstones must not crowd live rows out of the API's
@@ -6962,6 +7130,74 @@ function Volumes({ api, me, authedAt }) {
   }, [api]);
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
   usePolling(refresh, 5000, [refresh]);
+  const observeOperation = useCallback((operationId) => {
+    if (!operationId) return;
+    setOperationIds((current) => current.includes(operationId) ? current : [...current, operationId]);
+  }, []);
+  // The page can be preserved by Next's client-side activity cache or rebuilt
+  // after a hard reload. Restore every previously admitted intent rather than
+  // retaining a single last operation that hides a concurrent checkpoint.
+  useEffect(() => {
+    resumedJuicefsRequests.current = false;
+    setOperationIds(juicefsScope ? restoreTrackedJuicefsOperations(juicefsScope) : []);
+  }, [juicefsScope]);
+  // A fetch can lose its response after the API committed admission, before the
+  // operation mapping above was written. The request record is persisted *before*
+  // I/O, so replay its exact path/body/caller key once after reload. This is not
+  // an optimistic retry: the API's durable idempotency row returns the original
+  // operation and we resume normal operation polling. Do not reconstruct Git
+  // payload from current UI state—its expected head may have changed already.
+  useEffect(() => {
+    if (resumedJuicefsRequests.current) return;
+    resumedJuicefsRequests.current = true;
+    if (!juicefsScope) return;
+    const pending = restorePendingJuicefsRequests(juicefsScope);
+    if (!pending.length) return;
+    let cancelled = false;
+    void replayPendingJuicefsRequests(api, juicefsScope, pending).then((outcomes) => {
+      if (cancelled) return;
+      const operationIds = [];
+      let failure = null;
+      for (const outcome of outcomes) {
+        if (outcome.status === 'fulfilled') operationIds.push(outcome.value);
+        else if (!failure) failure = outcome.reason;
+      }
+      if (operationIds.length) setOperationIds((current) => [...new Set([...current, ...operationIds])]);
+      if (failure) setErr(`Could not resume a pending JuiceFS action: ${String(failure?.message || failure)}`);
+    });
+    return () => { cancelled = true; };
+  }, [api, juicefsScope]);
+  // All JuiceFS mutations are durable asynchronous operations. Poll the
+  // org-scoped operation resource rather than guessing from a timeout; terminal
+  // outcomes refresh the table. A host-declared manual recovery is not a
+  // retryable timeout: it remains fenced server-side, but stops this browser
+  // from spinning/reusing the action key as if an attach or clone were safe.
+  const pollOperations = useCallback(async () => {
+    if (!operationIds.length) return;
+    const settled = new Set();
+    let sawTerminal = false;
+    // Keep polling bounded: a page can restore multiple outstanding actions,
+    // but one tab must not turn a backlog into an API fan-out storm.
+    const inspections = await Promise.allSettled(operationIds.slice(0, 24).map(async (operationId) => ({
+      operationId,
+      operation: await api.get(`/v1/volume-operations/${encodeURIComponent(operationId)}?wait_ms=0`, { quiet: true }),
+    })));
+    for (const inspection of inspections) {
+      if (inspection.status === 'rejected') { setErr(String(inspection.reason?.message || inspection.reason)); continue; }
+      const { operationId, operation: op } = inspection.value;
+      const state = op?.state;
+      const manualRequired = state === 'uncertain' && op?.manual_required === true;
+      if (!['succeeded', 'failed', 'cancelled'].includes(state) && !manualRequired) continue;
+      settled.add(operationId); sawTerminal = true;
+      settleJuicefsIntent(juicefsScope, operationId, state, manualRequired);
+      if (state === 'succeeded') toast.success('JuiceFS operation completed');
+      else if (manualRequired) toast.error(`JuiceFS operation requires manual recovery${op?.manual_resolution ? ` (${op.manual_resolution})` : ''}`);
+      else toast.error(`JuiceFS operation ${state}`);
+    }
+    if (settled.size) setOperationIds((current) => current.filter((id) => !settled.has(id)));
+    if (sawTerminal) await refresh();
+  }, [api, juicefsScope, operationIds, refresh]);
+  usePolling(pollOperations, operationIds.length ? 1200 : 0, [pollOperations, operationIds]);
   // Load running sandboxes for the create modal's attach target. Refreshed
   // on org switch (authedAt) AND each time the modal opens, so the user sees
   // sandboxes spawned in the same session without a hard reload.
@@ -6982,7 +7218,8 @@ function Volumes({ api, me, authedAt }) {
       body: 'Pending writes are flushed first. The volume keeps its data and can be re-attached.',
       confirmLabel: 'Detach',
     })) return;
-    try { await api.post(`/v1/volumes/${volume.id}/detach`, {}); toast.success('detached'); await refresh(); }
+    const intent = `volume-detach:${volume.id}:default`;
+    try { const body = {}; const path = `/v1/volumes/${volume.id}/detach`; const result = await api.post(path, body, volumeDriver(volume) === 'juicefs' ? juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }) : undefined); const operationId = volumeDriver(volume) === 'juicefs' ? trackJuicefsIntent(juicefsScope, intent, result) : null; if (operationId) observeOperation(operationId); toast.success('detached'); await refresh(); }
     catch { /* toasted */ }
   };
   const del = async (volume) => {
@@ -6994,7 +7231,8 @@ function Volumes({ api, me, authedAt }) {
         : 'Backing file is freed on the host. This is not reversible.',
       confirmWord: 'delete', confirmLabel: 'Delete', danger: true,
     })) return;
-    try { const r = await api.del(`/v1/volumes/${volume.id}`); toast.success(r?.state === 'deleting' ? 'deletion queued' : 'deleted'); await refresh(); }
+    const intent = `volume-delete:${volume.id}`;
+    try { const path = `/v1/volumes/${volume.id}`; const r = await api.del(path, volumeDriver(volume) === 'juicefs' ? juicefsRequestOpts(juicefsScope, intent, { method: 'DELETE', path }) : undefined); const operationId = volumeDriver(volume) === 'juicefs' ? trackJuicefsIntent(juicefsScope, intent, r) : null; if (operationId) observeOperation(operationId); toast.success(r?.state === 'deleting' ? 'deletion queued' : 'deleted'); await refresh(); }
     catch { /* toasted */ }
   };
   const rename = async (volume) => {
@@ -7033,6 +7271,8 @@ function Volumes({ api, me, authedAt }) {
                 hint: 'create one to persist data',
               })))
           : visibleRows.map(v => {
+            const driver = volumeDriver(v);
+            const juicefs = driver === 'juicefs';
             const deletionError = v.deletionError ?? v.deletion_error;
             const deletionStarted = v.deletionStartedAt ?? v.deletion_started_at;
             const displayState = deletionError ? 'delete failed' : deletionStarted ? 'deleting' : v.state;
@@ -7040,23 +7280,29 @@ function Volumes({ api, me, authedAt }) {
               h('td', { className: 'text-[13px] max-w-[240px]' },
                 h('div', { className: 'text-zinc-200 truncate', title: v.name || v.id }, v.name || v.id),
                 h('div', { className: 'text-zinc-600 font-mono text-[10px] truncate', title: v.id }, v.id)),
-              h('td', null, h('span', { className: 'badge ' + (v.type === 'shared' ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-300') }, v.type === 'shared' ? 'shared' : 'local')),
+              h('td', null, h('span', { className: 'badge ' + (juicefs ? 'border-violet-800 text-violet-300' : driver === 'object_fuse' ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-300') }, juicefs ? 'juicefs' : driver === 'object_fuse' ? 'object-fuse' : 'local')),
               h('td', null,
                 h('span', { title: deletionError || undefined, className: 'badge ' + (displayState === 'attached' ? 'border-emerald-700 text-emerald-400' : displayState === 'available' ? 'border-zinc-700 text-zinc-400' : deletionError ? 'border-red-800 text-red-300' : 'border-amber-700 text-amber-300') }, displayState),
                 deletionError && h('div', { className: 'text-red-400 text-[10px] mt-1 max-w-[180px] truncate', title: deletionError }, deletionError)),
               h('td', { className: 'text-zinc-400 text-[12px] tabular-nums whitespace-nowrap' },
                 v.type === 'shared'
-                  ? `${fmtBytes(v.usageBytes ?? v.usage_bytes ?? 0)} / ${v.sizeGb ?? v.size_gb} GiB`
+                  ? h(React.Fragment, null,
+                      `${fmtBytes(v.usageBytes ?? v.usage_bytes ?? 0)} / ${v.sizeGb ?? v.size_gb} GiB`,
+                      juicefs && h('div', { className: 'text-[10px] text-zinc-600 mt-1' },
+                        `${Number(v.usageInodes ?? v.usage_inodes ?? 0).toLocaleString()} / ${Number(v.inodeQuota ?? v.inode_quota ?? 0).toLocaleString()} inodes · drift ${fmtBytes(Math.abs(Number(v.usageDriftBytes ?? v.usage_drift_bytes ?? 0)))}`))
                   : `${v.sizeGb ?? v.size_gb} GiB`),
               h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' },
                 v.type === 'shared' ? (v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count ?? '—') : ((v.attachedTo ?? v.attached_to) ? '1' : '0')),
               h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[180px]' },
-                v.type === 'shared' ? 'portable · S3' : ((v.hostId ?? v.host_id ?? '—').slice(0, 22))),
+                juicefs ? h(React.Fragment, null,
+                  h('div', null, 'distributed · compatible hosts'),
+                  h('div', { className: 'text-[10px] text-zinc-600 mt-1' }, v.usageReconciledAt || v.usage_reconciled_at ? `reconciled ${fmtDate(v.usageReconciledAt ?? v.usage_reconciled_at)}` : 'reconciliation unavailable'))
+                  : driver === 'object_fuse' ? 'portable · S3' : ((v.hostId ?? v.host_id ?? '—').slice(0, 22))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
                 !deletionStarted && (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
                 !deletionStarted && (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
-                !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'details'),
+                !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, juicefs ? 'checkpoints' : 'details'),
                 !deletionStarted && h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
                 !['attached', 'deleting', 'deleted'].includes(v.state)
                   // Missing attachment telemetry must fail closed: the API also
@@ -7070,10 +7316,10 @@ function Volumes({ api, me, authedAt }) {
         ),
       ),
     ),
-    attachFor && h(VolumeAttachModal, { api, volume: attachFor, onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); refresh(); } }),
-    detailsFor && h(SharedVolumeDetails, { api, volume: detailsFor, onClose: () => setDetailsFor(null), onChanged: refresh }),
+    attachFor && h(VolumeAttachModal, { api, volume: attachFor, juicefsScope, onClose: () => setAttachFor(null), onOperation: observeOperation, onDone: () => { setAttachFor(null); refresh(); } }),
+    detailsFor && h(SharedVolumeDetails, { api, volume: detailsFor, juicefsScope, gitEnabled: juicefsGitEnabled, onClose: () => setDetailsFor(null), onOperation: observeOperation, onChanged: refresh }),
     createOpen && h(VolumeCreateModal, {
-      api, sbxs, sharedEnabled,
+      api, sbxs, sharedEnabled, juicefsEnabled, juicefsScope, onOperation: observeOperation,
       onClose: () => setCreateOpen(false),
       onPartial: refresh,
       onDone:  () => { setCreateOpen(false); refresh(); loadSbxs(); },
@@ -7085,14 +7331,16 @@ function Volumes({ api, me, authedAt }) {
 // The previous inline form created the volume on some random host and
 // then attach would dead-end if your sandboxes were elsewhere. This flow
 // asks for the sandbox upfront so the volume lands where it's needed.
-function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDone }) {
+function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, juicefsScope, onOperation, onClose, onPartial, onDone }) {
   const [sbxId, setSbxId] = useState(sbxs[0]?.id ?? '');
   const [size, setSize] = useState(1);
   const [name, setName] = useState('');
-  const [type, setType] = useState('local');
+  const [driver, setDriver] = useState('local');
+  const type = driver === 'local' ? 'local' : 'shared';
   const [mount, setMount] = useState('/mnt/data');
   const [subpath, setSubpath] = useState('');
   const [mode, setMode] = useState('rw');
+  const [inodeQuota, setInodeQuota] = useState(100000);
   const [busy, setBusy] = useState(false);
   const [createdVolume, setCreatedVolume] = useState(null);
   const [partialError, setPartialError] = useState('');
@@ -7100,16 +7348,50 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
     if (!name.trim()) { toast.error('volume name is required'); return; }
     setBusy(true);
     try {
-      const r = createdVolume ?? await api.post('/v1/volumes', {
-        name: name.trim(), type, size_gb: Number(size), ...(type === 'local' ? { mount_path: mount } : {}),
+      const createIntent = `volume-create:${driver}:${name.trim()}:${Number(size)}:${Number(inodeQuota)}:${sbxId || '-'}:${mount}:${subpath}:${mode}`;
+      const createPath = '/v1/volumes';
+      const createBody = {
+        name: name.trim(), type, driver, size_gb: Number(size),
+        ...(driver === 'juicefs' ? { inode_quota: Number(inodeQuota) } : {}),
+        ...(type === 'local' ? { mount_path: mount } : {}),
         ...(sbxId && type === 'local' ? { sandbox_id: sbxId } : {}),
-      });
+      };
+      const r = createdVolume ?? await api.post(createPath, createBody,
+        driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, createIntent, { method: 'POST', path: createPath, body: createBody }) : undefined);
+      const createOperationId = driver === 'juicefs' ? trackJuicefsIntent(juicefsScope, createIntent, r) : null;
+      if (createOperationId) onOperation?.(createOperationId);
+      // The directory/quota create is durable but asynchronous.  Do not race
+      // an attach against a cross-host formatter: retain the successful create
+      // response and let the user retry this one logical attach after the
+      // operation rail reports completion.
+      if (driver === 'juicefs' && r?.operation_id && !createdVolume) {
+        setCreatedVolume(r);
+        setPartialError(`JuiceFS is provisioning ${r.name || r.id}. Wait for the operation rail to report completion, then retry the attach. The new volume is durable and appears in the table.`);
+        onPartial?.();
+        toast.success('JuiceFS volume creation queued; attach after provisioning completes');
+        return;
+      }
+      if (driver === 'juicefs' && createdVolume?.operation_id) {
+        const operation = await api.get(`/v1/volume-operations/${encodeURIComponent(createdVolume.operation_id)}?wait_ms=0`, { quiet: true });
+        if (operation?.state !== 'succeeded') {
+          setPartialError(`JuiceFS provisioning is still ${operation?.state || 'pending'}. The attachment has not been attempted; wait for completion and retry.`);
+          onPartial?.();
+          toast.error('JuiceFS volume is not ready to attach yet');
+          return;
+        }
+      }
       if (sbxId && type === 'shared') {
         try {
-          const attached = await api.post(`/v1/volumes/${r.id}/attach`, { sandbox_id: sbxId, mount_path: mount, subpath, mode });
+          const attachIntent = `volume-attach:${r.id}:${sbxId}:${mount}:${subpath}:${mode}`;
+          const attachPath = `/v1/volumes/${r.id}/attach`;
+          const attachBody = { sandbox_id: sbxId, mount_path: mount, subpath, mode };
+          const attached = await api.post(attachPath, attachBody,
+            driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, attachIntent, { method: 'POST', path: attachPath, body: attachBody }) : undefined);
+          const attachOperationId = driver === 'juicefs' ? trackJuicefsIntent(juicefsScope, attachIntent, attached) : null;
+          if (attachOperationId) onOperation?.(attachOperationId);
           toast.success(createdVolume
             ? (attached?.state === 'pending' ? `attach queued for ${mount}` : `attached at ${mount}`)
-            : (attached?.state === 'pending' ? `Shared Volume created · attach queued for ${mount}` : `Shared Volume created · attached at ${mount}`));
+            : (attached?.state === 'pending' ? `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created · attach queued for ${mount}` : `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created · attached at ${mount}`));
         } catch (e) {
           const message = String(e?.message || e || 'attach failed');
           setCreatedVolume(r);
@@ -7120,7 +7402,7 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
         }
       } else if (r.state === 'attached') toast.success(`Local Volume created · attached at ${mount}`);
       else if (r.warning) toast.success(`volume created (${r.warning})`);
-      else toast.success(`${type === 'shared' ? 'Shared' : 'Local'} Volume created`);
+      else toast.success(`${driver === 'juicefs' ? 'JuiceFS' : type === 'shared' ? 'Shared' : 'Local'} Volume created`);
       setCreatedVolume(null); setPartialError('');
       onDone();
     } catch (e) { toast.error(String(e?.message || e || 'volume creation failed')); }
@@ -7128,7 +7410,7 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
   };
   return h(Drawer, {
     title: 'New volume',
-    subtitle: type === 'shared' ? 'Portable object storage for files and collaborative agents.' : 'Fast host-local storage for one sandbox at a time.',
+    subtitle: driver === 'juicefs' ? 'Development distributed POSIX storage with hard directory quotas.' : type === 'shared' ? 'Portable object storage for files and collaborative agents.' : 'Fast host-local storage for one sandbox at a time.',
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
@@ -7148,28 +7430,39 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
       ),
       h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-2', role: 'group', 'aria-label': 'Volume type' },
         h('button', {
-          type: 'button', onClick: () => setType('local'), 'aria-pressed': type === 'local',
+          type: 'button', onClick: () => setDriver('local'), 'aria-pressed': driver === 'local',
           className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 ' +
-            (type === 'local' ? 'border-zinc-400 bg-zinc-900' : 'border-zinc-800 hover:border-zinc-600 hover:bg-zinc-950/60'),
+            (driver === 'local' ? 'border-zinc-400 bg-zinc-900' : 'border-zinc-800 hover:border-zinc-600 hover:bg-zinc-950/60'),
         },
           h('div', { className: 'flex items-start justify-between gap-3' },
-            h('span', { className: type === 'local' ? 'text-zinc-100' : 'text-zinc-500 group-hover:text-zinc-300' }, h(VolumePeopleIcon)),
-            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (type === 'local' ? 'text-zinc-300' : 'text-zinc-600') }, 'one sandbox')),
+            h('span', { className: driver === 'local' ? 'text-zinc-100' : 'text-zinc-500 group-hover:text-zinc-300' }, h(VolumePeopleIcon)),
+            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'local' ? 'text-zinc-300' : 'text-zinc-600') }, 'one sandbox')),
           h('div', { className: 'text-zinc-100 text-[13px] mt-3' }, 'Local Volume'),
           h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Fast, host-pinned storage for databases and single-sandbox workloads.')),
         sharedEnabled && h('button', {
-          type: 'button', onClick: () => setType('shared'), 'aria-pressed': type === 'shared',
+          type: 'button', onClick: () => setDriver('object_fuse'), 'aria-pressed': driver === 'object_fuse',
           className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 ' +
-            (type === 'shared' ? 'border-sky-500 bg-sky-950/30' : 'border-zinc-800 hover:border-sky-800 hover:bg-sky-950/10'),
+            (driver === 'object_fuse' ? 'border-sky-500 bg-sky-950/30' : 'border-zinc-800 hover:border-sky-800 hover:bg-sky-950/10'),
         },
           h('div', { className: 'flex items-start justify-between gap-3' },
-            h('span', { className: type === 'shared' ? 'text-sky-300' : 'text-zinc-500 group-hover:text-sky-300' }, h(VolumePeopleIcon, { shared: true })),
-            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (type === 'shared' ? 'text-sky-300' : 'text-zinc-600') }, 'many sandboxes')),
-          h('div', { className: type === 'shared' ? 'text-sky-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'Shared Volume'),
+            h('span', { className: driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-500 group-hover:text-sky-300' }, h(VolumePeopleIcon, { shared: true })),
+            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-600') }, 'many sandboxes')),
+          h('div', { className: driver === 'object_fuse' ? 'text-sky-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'Shared Volume'),
           h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Portable storage that multiple sandboxes can mount across hosts.')),
       ),
-      type === 'shared' && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 text-sky-200 text-[11px] px-3 py-2 leading-relaxed' },
+      juicefsEnabled && h('button', {
+        type: 'button', onClick: () => setDriver('juicefs'), 'aria-pressed': driver === 'juicefs',
+        className: 'group text-left border min-h-[112px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 ' +
+          (driver === 'juicefs' ? 'border-violet-600 bg-violet-950/25' : 'border-zinc-800 hover:border-violet-800 hover:bg-violet-950/10'),
+      }, h('div', { className: 'flex items-start justify-between gap-3' },
+        h('span', { className: driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-500 group-hover:text-violet-300' }, h(VolumePeopleIcon, { shared: true })),
+        h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-600') }, 'development')),
+        h('div', { className: driver === 'juicefs' ? 'text-violet-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'JuiceFS Shared Volume'),
+        h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Distributed POSIX mounts, multi-writer locking, hard bytes and inode quotas.')),
+      driver === 'object_fuse' && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 text-sky-200 text-[11px] px-3 py-2 leading-relaxed' },
         'Concurrent writes to the same path use last-writer-wins. Do not use this for databases, SQLite, lockfiles, or transactional workloads.'),
+      driver === 'juicefs' && h('div', { className: 'frame border-violet-900/60 bg-violet-950/15 text-violet-200 text-[11px] px-3 py-2 leading-relaxed' },
+        'Different files may be written concurrently. Closing then reopening observes writes; use flock/fcntl for ordering on the same file. Concurrent overwrites are not merged.'),
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to sandbox'),
         h('select', { value: sbxId, onChange: e => setSbxId(e.target.value), className: 'input' },
@@ -7192,6 +7485,10 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
           h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input', placeholder: '/mnt/data' }),
         ),
       ),
+      driver === 'juicefs' && h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Inode quota'),
+        h('input', { type: 'number', min: 1, max: 100000000, value: inodeQuota, onChange: e => setInodeQuota(e.target.value), className: 'input' }),
+        h('span', { className: 'text-[11px] text-zinc-600' }, 'Hard directory inode limit enforced by JuiceFS.')),
       type === 'shared' && h('div', { className: 'grid grid-cols-1 sm:grid-cols-[1fr_96px] gap-3' },
         h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Subpath'), h('input', { value: subpath, onChange: e => setSubpath(e.target.value), className: 'input', placeholder: 'users/alice' })),
         h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Mode'), h('select', { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
@@ -7203,7 +7500,7 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onPartial, onDon
 // Pick a sandbox + mount path for hot-attach. Filters the sandbox list to
 // those on the same host as the volume since cross-host attach isn't a
 // thing in v1 (backing file is host-local).
-function VolumeAttachModal({ api, volume, onClose, onDone }) {
+function VolumeAttachModal({ api, volume, juicefsScope, onClose, onOperation, onDone }) {
   const [sandboxes, setSandboxes] = useState(null);
   const [target, setTarget] = useState('');
   const [mount, setMount] = useState('/mnt/data');
@@ -7211,6 +7508,8 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   const [mode, setMode] = useState('rw');
   const [busy, setBusy] = useState(false);
   const volHost = volume.hostId ?? volume.host_id;
+  const driver = volumeDriver(volume);
+  const shared = driver === 'object_fuse' || driver === 'juicefs';
   useEffect(() => {
     api.get('/v1/sandboxes?paginated=true&limit=200').then(r => {
       // Show ALL running sandboxes — disable cross-host ones in the picker
@@ -7218,22 +7517,24 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
       // (instead of staring at an empty list).
       const all = (r.rows || r).filter(s => s.state === 'running');
       setSandboxes(all);
-      const defaultTarget = volume.type === 'shared' ? all[0] : all.find(s => (s.hostId ?? s.host_id) === volHost);
+      const defaultTarget = shared ? all[0] : all.find(s => (s.hostId ?? s.host_id) === volHost);
       if (defaultTarget) setTarget(defaultTarget.id);
     }).catch(() => setSandboxes([]));
-  }, [api, volume.id, volume.type, volHost]);
+  }, [api, volume.id, shared, volHost]);
   const submit = async () => {
     if (!target) return;
     setBusy(true);
-    try { const result = await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount, ...(volume.type === 'shared' ? { subpath, mode } : {}) });
+    const intent = `volume-attach:${volume.id}:${target}:${mount}:${shared ? subpath : '-'}:${shared ? mode : '-'}`;
+    try { const path = `/v1/volumes/${volume.id}/attach`; const body = { sandbox_id: target, mount_path: mount, ...(shared ? { subpath, mode } : {}) }; const result = await api.post(path, body, driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }) : undefined);
+          const operationId = driver === 'juicefs' ? trackJuicefsIntent(juicefsScope, intent, result) : null;
+          if (operationId) onOperation?.(operationId);
           toast.success(result?.state === 'pending' ? `attach queued for ${target.slice(0, 22)} at ${mount}` : `attached to ${target.slice(0, 22)} at ${mount}`); onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
-  const shared = volume.type === 'shared';
   return h(Drawer, { title: `Attach ${volume.name || volume.id}`, onClose, width: '480px' },
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
-      shared ? 'Shared Volumes may attach to any eligible host. The guest receives no S3 credentials.' : 'Local Volumes live on one host, so the sandbox must be on the same host.',
+      shared ? (driver === 'juicefs' ? 'JuiceFS mounts only onto hosts with a fresh matching filesystem fingerprint. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no S3 credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
@@ -7264,23 +7565,304 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   );
 }
 
-function SharedVolumeDetails({ api, volume, onClose, onChanged }) {
+// Project repositories are created by their first workspace, because the
+// durable workspace operation owns the canonical-bare bootstrap and exact
+// guest attachment fence. This panel is mounted only after the volume's
+// compatible-host projection proves Git capability v1; it never probes Git on
+// a v0/stale/mismatched host.
+function JuicefsGitWorkspacePanel({ api, volume, juicefsScope, onOperation, onChanged }) {
+  const [projects, setProjects] = useState(null);
+  const [workspaces, setWorkspaces] = useState([]);
+  const [merges, setMerges] = useState([]);
+  const [checkpoints, setCheckpoints] = useState([]);
+  const [sandboxes, setSandboxes] = useState([]);
+  const [projectId, setProjectId] = useState('');
+  const [workspaceId, setWorkspaceId] = useState('');
+  const [newProjectId, setNewProjectId] = useState('');
+  const [sandboxId, setSandboxId] = useState('');
+  const [branch, setBranch] = useState('');
+  const [mountPath, setMountPath] = useState('/mnt/workspace');
+  const [mergeSource, setMergeSource] = useState('');
+  const [mergeTarget, setMergeTarget] = useState('main');
+  const [mergeExpectedTarget, setMergeExpectedTarget] = useState('');
+  const [inspect, setInspect] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+
+  const selectedProject = (projects || []).find((p) => p.id === projectId) || null;
+  const selectedWorkspace = workspaces.find((w) => w.id === workspaceId) || null;
+  const refreshProjects = useCallback(async () => {
+    try {
+      const [projectRows, sandboxRows] = await Promise.all([
+        api.get('/v1/git-projects', { quiet: true }),
+        api.get('/v1/sandboxes?limit=200', { quiet: true }),
+      ]);
+      const nextProjects = projectRows?.projects ?? projectRows?.rows ?? projectRows ?? [];
+      setProjects(nextProjects);
+      setSandboxes((sandboxRows?.rows ?? sandboxRows ?? []).filter((s) => s.state === 'running' && (s.hostId || s.host_id)));
+      setProjectId((current) => current && nextProjects.some((p) => p.id === current) ? current : (nextProjects[0]?.id ?? ''));
+      setError('');
+    } catch (e) { setProjects([]); setError(String(e?.message || e)); }
+  }, [api]);
+  const refreshProject = useCallback(async (id = projectId) => {
+    if (!id) { setWorkspaces([]); setMerges([]); return; }
+    try {
+      const [workspaceRows, mergeRows] = await Promise.all([
+        api.get(`/v1/git-projects/${encodeURIComponent(id)}/workspaces`, { quiet: true }),
+        api.get(`/v1/git-projects/${encodeURIComponent(id)}/merges`, { quiet: true }),
+      ]);
+      const nextWorkspaces = workspaceRows?.workspaces ?? workspaceRows?.rows ?? workspaceRows ?? [];
+      setWorkspaces(nextWorkspaces); setMerges(mergeRows?.merges ?? mergeRows?.rows ?? mergeRows ?? []);
+      setWorkspaceId((current) => current && nextWorkspaces.some((w) => w.id === current) ? current : (nextWorkspaces[0]?.id ?? ''));
+      setError('');
+    } catch (e) { setWorkspaces([]); setMerges([]); setError(String(e?.message || e)); }
+  }, [api, projectId]);
+  const refreshCheckpoints = useCallback(async (id = workspaceId) => {
+    if (!id) { setCheckpoints([]); return; }
+    try {
+      const rows = await api.get(`/v1/git-workspaces/${encodeURIComponent(id)}/checkpoints`, { quiet: true });
+      setCheckpoints(rows?.checkpoints ?? rows?.rows ?? rows ?? []);
+    } catch (e) { setCheckpoints([]); setError(String(e?.message || e)); }
+  }, [api, workspaceId]);
+  useEffect(() => { refreshProjects(); }, [refreshProjects]);
+  useEffect(() => { refreshProject(); }, [refreshProject]);
+  useEffect(() => { refreshCheckpoints(); }, [refreshCheckpoints]);
+
+  const afterMutation = async (intent, result, message) => {
+    const operationId = trackJuicefsIntent(juicefsScope, intent, result);
+    if (operationId) onOperation?.(operationId);
+    toast.success(message);
+    await refreshProjects(); await refreshProject(); await refreshCheckpoints(); onChanged?.();
+  };
+  const createWorkspace = async () => {
+    const chosenProject = (newProjectId.trim() || projectId).trim();
+    if (!chosenProject || !sandboxId || !mountPath.trim()) { toast.error('Select a project, running sandbox, and mount path'); return; }
+    setBusy('create'); setError('');
+    try {
+      const intent = `git-workspace-create:${volume.id}:${chosenProject}:${sandboxId}:${branch.trim() || '-'}:${mountPath.trim()}`;
+      const path = `/v1/volumes/${volume.id}/git/workspaces`;
+      const body = {
+        project_id: chosenProject, sandbox_id: sandboxId, ...(branch.trim() ? { branch: branch.trim() } : {}), mount_path: mountPath.trim(),
+      };
+      const result = await api.post(path, body, juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }));
+      setNewProjectId(''); setBranch(''); await afterMutation(intent, result, 'Git workspace queued');
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+  const inspectWorkspace = async (mode) => {
+    if (!workspaceId) return;
+    setBusy(`inspect-${mode}`); setError('');
+    try {
+      // The API intentionally does not return a host command id for a slow
+      // read. It may report one bounded 503 instead; retry that exact safe
+      // condition a few times and show the waiting state rather than rendering
+      // an empty inspector as if status/diff had no output.
+      let result = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          result = await api.get(`/v1/git-workspaces/${encodeURIComponent(workspaceId)}/${mode}`, { quiet: true });
+          if (!result?.pending) break;
+        } catch (e) {
+          const boundedWait = e?.status === 503 && /did not complete within the bounded host wait/i.test(String(e?.message || ''));
+          if (!boundedWait || attempt === 2) throw e;
+          result = { pending: true, error: 'Git read is still running on the verified host.' };
+        }
+        if (attempt < 2) await new Promise((resolve) => window.setTimeout(resolve, 600));
+      }
+      if (result?.pending) setInspect({ mode, text: safeGitWorkspaceText(result.error || 'Git read is still pending. Try again shortly.'), pending: true });
+      else setInspect({ mode, text: safeGitWorkspaceText(result?.[mode]), pending: false });
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+  const checkpointWorkspace = async () => {
+    if (!selectedWorkspace) return;
+    const message = await confirm({ title: 'Checkpoint workspace', subtitle: selectedWorkspace.branch, body: 'Commits this workspace branch explicitly. Filesystem changes are never auto-committed.', input: { label: 'Commit message', defaultValue: 'checkpoint', maxLength: 512 }, confirmLabel: 'Create checkpoint' });
+    if (message == null || message === false) return;
+    setBusy('checkpoint');
+    try {
+      const intent = `git-checkpoint:${selectedWorkspace.id}:${selectedWorkspace.head_commit ?? '-'}:${String(message)}`;
+      const path = `/v1/git-workspaces/${encodeURIComponent(selectedWorkspace.id)}/checkpoints`;
+      const body = { expected_head: selectedWorkspace.head_commit ?? null, message: String(message) };
+      const result = await api.post(path, body, juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }));
+      await afterMutation(intent, result, 'Git checkpoint queued');
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+  const restoreCheckpoint = async (checkpoint) => {
+    if (!selectedWorkspace) return;
+    if (!await confirm({ title: 'Restore Git checkpoint?', subtitle: checkpoint.commit || checkpoint.id, body: 'Restores the recorded commit into this independent workspace. The canonical project branch is not overwritten.', confirmWord: 'restore', confirmLabel: 'Restore checkpoint', danger: true })) return;
+    setBusy(`restore-${checkpoint.id}`);
+    try {
+      const intent = `git-restore:${selectedWorkspace.id}:${checkpoint.id}:${selectedWorkspace.head_commit ?? '-'}`;
+      const path = `/v1/git-workspaces/${encodeURIComponent(selectedWorkspace.id)}/restore`;
+      const body = { checkpoint_id: checkpoint.id, expected_head: selectedWorkspace.head_commit ?? null };
+      const result = await api.post(path, body, juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }));
+      await afterMutation(intent, result, 'Git restore queued');
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+  const deleteWorkspace = async () => {
+    if (!selectedWorkspace) return;
+    if (!await confirm({ title: 'Delete workspace?', subtitle: selectedWorkspace.branch, body: 'The independent workspace is removed after retention. The canonical project branch is preserved by its policy.', confirmWord: 'delete', confirmLabel: 'Delete workspace', danger: true })) return;
+    setBusy('delete');
+    try {
+      const intent = `git-workspace-delete:${selectedWorkspace.id}`;
+      const path = `/v1/git-workspaces/${encodeURIComponent(selectedWorkspace.id)}`;
+      const result = await api.del(path, juicefsRequestOpts(juicefsScope, intent, { method: 'DELETE', path }));
+      setWorkspaceId(''); setInspect(null); await afterMutation(intent, result, 'Git workspace deletion queued');
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+  const deleteProject = async () => {
+    if (!selectedProject) return;
+    if (!await confirm({ title: 'Purge Git project?', subtitle: selectedProject.id, body: 'Removes the hidden canonical repository only after every active and retained workspace is gone. The host proves quota release before this project is removed.', confirmWord: 'delete', confirmLabel: 'Purge project', danger: true })) return;
+    setBusy('project-delete'); setError('');
+    try {
+      const intent = `git-project-delete:${selectedProject.id}`;
+      const path = `/v1/git-projects/${encodeURIComponent(selectedProject.id)}`;
+      const result = await api.del(path, juicefsRequestOpts(juicefsScope, intent, { method: 'DELETE', path }));
+      setWorkspaceId(''); setInspect(null); await afterMutation(intent, result, 'Git project purge queued');
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+  const mergeProject = async () => {
+    if (!selectedProject || !mergeSource.trim() || !mergeTarget.trim()) { toast.error('Enter source and target branches'); return; }
+    const message = await confirm({ title: 'Merge project branch', subtitle: `${mergeSource.trim()} → ${mergeTarget.trim()}`, body: 'Runs a controlled merge against the canonical project repository. Conflicts are recorded; no branch is silently overwritten.', input: { label: 'Merge message', defaultValue: `merge ${mergeSource.trim()} into ${mergeTarget.trim()}`, maxLength: 512 }, confirmLabel: 'Queue merge' });
+    if (message == null || message === false) return;
+    setBusy('merge');
+    try {
+      const targetIsDefault = mergeTarget.trim() === selectedProject.default_branch;
+      const expectedTarget = mergeExpectedTarget.trim() || (targetIsDefault ? selectedProject.default_commit : null);
+      if (!expectedTarget) { toast.error('Enter the current target commit for a non-default branch'); return; }
+      const intent = `git-merge:${selectedProject.id}:${mergeSource.trim()}:${mergeTarget.trim()}:${expectedTarget}:${String(message)}`;
+      const path = `/v1/git-projects/${encodeURIComponent(selectedProject.id)}/merge`;
+      const body = {
+        source_branch: mergeSource.trim(), target_branch: mergeTarget.trim(), expected_target: expectedTarget, message: String(message),
+      };
+      const result = await api.post(path, body, juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }));
+      await afterMutation(intent, result, 'Git merge queued');
+    } catch (e) { setError(String(e?.message || e)); } finally { setBusy(''); }
+  };
+
+  return h('section', { className: 'mt-5 border-t border-violet-900/50 pt-4' },
+    h('div', { className: 'flex items-center gap-2 mb-2' },
+      h('div', null, h('div', { className: 'text-[11px] uppercase tracking-wider text-violet-300' }, 'Git workspaces'), h('div', { className: 'text-[10px] text-zinc-600 mt-1' }, 'Independent sandbox clones; canonical project refs never appear in the guest.')),
+      h('span', { className: 'badge border-violet-800 text-violet-300 ml-auto' }, 'Git v1 verified'),
+    ),
+    error && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2 mb-3' }, error),
+    projects == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'checking Git project capability…') : h(React.Fragment, null,
+      h('div', { className: 'grid md:grid-cols-3 gap-2 mb-3' },
+        h('div', { className: 'frame px-3 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'projects'), h('div', { className: 'text-sm text-zinc-200 tabular-nums mt-1' }, projects.length)),
+        h('div', { className: 'frame px-3 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'project quota'), h('div', { className: 'text-sm text-zinc-200 tabular-nums mt-1' }, selectedProject ? `${fmtBytes(selectedProject.quota_bytes)} · ${Number(selectedProject.inode_quota || 0).toLocaleString()} i` : 'select project')),
+        h('div', { className: 'frame px-3 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'bare usage'), h('div', { className: 'text-sm text-zinc-200 tabular-nums mt-1' }, selectedProject?.logical_bytes == null ? 'unavailable' : `${fmtBytes(selectedProject.logical_bytes)} · ${Number(selectedProject.logical_inodes || 0).toLocaleString()} i`), h('div', { className: 'text-[10px] text-zinc-600 mt-1' }, selectedProject?.usage_reconciled_at ? `reconciled ${fmtDate(selectedProject.usage_reconciled_at)}` : 'awaiting verified host receipt')),
+      ),
+      h('div', { className: 'frame p-3 mb-3' },
+        h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Create project workspace'),
+        h('div', { className: 'grid sm:grid-cols-2 gap-2' },
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'existing project'), h('select', { className: 'input', value: projectId, onChange: e => { setProjectId(e.target.value); setNewProjectId(''); } }, h('option', { value: '' }, 'new project below'), ...(projects || []).map(p => h('option', { key: p.id, value: p.id }, `${p.id} · ${p.state}`)))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'new project ID'), h('input', { className: 'input font-mono', maxLength: 128, placeholder: 'project-id', value: newProjectId, onChange: e => { setNewProjectId(e.target.value); if (e.target.value) setProjectId(''); } })),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'running sandbox'), h('select', { className: 'input', value: sandboxId, onChange: e => setSandboxId(e.target.value) }, h('option', { value: '' }, 'select sandbox'), ...sandboxes.map(s => h('option', { key: s.id, value: s.id }, `${s.name || s.id} · ${(s.hostId || s.host_id || '').slice(0, 16)}`)))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'branch (optional)'), h('input', { className: 'input font-mono', maxLength: 255, placeholder: 'independent branch', value: branch, onChange: e => setBranch(e.target.value) })),
+          h('label', { className: 'flex flex-col gap-1 sm:col-span-2' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'guest mount path'), h('input', { className: 'input font-mono', value: mountPath, onChange: e => setMountPath(e.target.value) })),
+        ),
+        h('div', { className: 'flex justify-end mt-3' }, h('button', { className: 'btn-secondary text-[11px]', disabled: !!busy, onClick: createWorkspace }, busy === 'create' ? 'queueing…' : 'create workspace')),
+      ),
+      selectedProject && h('div', { className: 'grid lg:grid-cols-2 gap-3' },
+        h('div', { className: 'frame p-3' },
+          h('div', { className: 'flex items-center mb-2' }, h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, 'workspace branches'), h('button', { className: 'btn-ghost text-[10px] ml-auto', onClick: () => refreshProject(), disabled: !!busy }, 'refresh')),
+          workspaces.length === 0 ? h('div', { className: 'text-zinc-600 text-[11px] py-2' }, 'No workspaces in this project.') : h('div', { className: 'space-y-1' }, workspaces.map(w => h('button', { key: w.id, onClick: () => { setWorkspaceId(w.id); setInspect(null); }, className: 'w-full text-left px-2 py-2 border ' + (w.id === workspaceId ? 'border-violet-800 bg-violet-950/20' : 'border-zinc-900 hover:border-zinc-700') }, h('div', { className: 'font-mono text-[11px] text-zinc-300 truncate' }, w.branch), h('div', { className: 'flex gap-2 text-[10px] text-zinc-600 mt-1' }, h('span', null, w.state), h('span', { className: 'truncate' }, w.head_commit || 'no commit yet'))))),
+          selectedWorkspace && h('div', { className: 'flex flex-wrap gap-1 mt-3' },
+            ...['status', 'diff', 'log', 'branches'].map(mode => h('button', { key: mode, className: 'btn-ghost text-[10px]', disabled: !!busy, onClick: () => inspectWorkspace(mode) }, mode)),
+            h('button', { className: 'btn-secondary text-[10px] ml-auto', disabled: !!busy, onClick: checkpointWorkspace }, 'checkpoint'),
+            h('button', { className: 'btn-ghost text-[10px] text-red-400', disabled: !!busy, onClick: deleteWorkspace }, 'delete'),
+          ),
+          inspect && h('pre', { className: 'mt-3 max-h-56 overflow-auto frame bg-zinc-950 px-2 py-2 text-[10px] leading-relaxed whitespace-pre-wrap break-words ' + (inspect.pending ? 'text-amber-300' : 'text-zinc-400'), 'aria-label': `Git ${inspect.mode}` }, inspect.text || 'no output'),
+        ),
+        h('div', { className: 'space-y-3' },
+          h('div', { className: 'frame p-3' },
+            h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500 mb-2' }, 'workspace checkpoints'),
+            !selectedWorkspace ? h('div', { className: 'text-zinc-600 text-[11px]' }, 'Select a workspace.') : checkpoints.length === 0 ? h('div', { className: 'text-zinc-600 text-[11px]' }, 'No explicit Git checkpoints.') : h('div', { className: 'space-y-1' }, checkpoints.map(cp => h('div', { key: cp.id, className: 'border border-zinc-900 px-2 py-2' }, h('div', { className: 'font-mono text-[10px] text-zinc-300 truncate' }, cp.commit || cp.id), h('div', { className: 'flex items-center gap-2 mt-1 text-[10px] text-zinc-600' }, h('span', null, cp.state), h('span', null, fmtDate(cp.created_at)), cp.state === 'ready' && h('button', { className: 'btn-ghost text-[10px] ml-auto', disabled: !!busy, onClick: () => restoreCheckpoint(cp) }, 'restore'))))),
+          ),
+          h('div', { className: 'frame p-3' },
+            h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500 mb-2' }, 'controlled merge'),
+            h('div', { className: 'grid grid-cols-2 gap-2' }, h('input', { className: 'input font-mono text-[11px]', placeholder: 'source branch', value: mergeSource, onChange: e => setMergeSource(e.target.value) }), h('input', { className: 'input font-mono text-[11px]', placeholder: 'target branch', value: mergeTarget, onChange: e => setMergeTarget(e.target.value) })),
+            h('input', { className: 'input font-mono text-[11px] mt-2', placeholder: `expected target commit${selectedProject ? ` (defaults to ${selectedProject.default_branch})` : ''}`, value: mergeExpectedTarget, onChange: e => setMergeExpectedTarget(e.target.value) }),
+            h('div', { className: 'text-[10px] text-zinc-600 mt-1' }, 'For a non-default target branch, enter its current commit to preserve the force-with-lease conflict fence.'),
+            h('div', { className: 'flex justify-end mt-2' }, h('button', { className: 'btn-secondary text-[10px]', disabled: !!busy, onClick: mergeProject }, 'queue merge')),
+            merges.length > 0 && h('div', { className: 'mt-3 space-y-1' }, merges.slice(0, 5).map(m => h('div', { key: m.id, className: 'text-[10px] text-zinc-500 font-mono flex gap-2' }, h('span', { className: m.state === 'conflicted' ? 'text-amber-300' : '' }, m.state), h('span', null, `${m.source_branch} → ${m.target_branch}`), m.conflict_code && h('span', { className: 'text-amber-400' }, m.conflict_code)))),
+          ),
+        ),
+      ),
+      selectedProject && h('div', { className: 'flex justify-end mt-3' }, h('button', { className: 'btn-ghost text-[10px] text-red-400', disabled: !!busy || workspaces.some((workspace) => !workspace.deleted_at && !workspace.deletedAt), onClick: deleteProject, title: workspaces.some((workspace) => !workspace.deleted_at && !workspace.deletedAt) ? 'Delete or purge every workspace first' : 'Purge the canonical project repository' }, busy === 'project-delete' ? 'purging…' : 'purge project')),
+    ),
+  );
+}
+
+function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, onClose, onOperation, onChanged }) {
   const [attachments, setAttachments] = useState(null);
+  const [snapshots, setSnapshots] = useState(null);
+  const [compatibleHosts, setCompatibleHosts] = useState(null);
   const [err, setErr] = useState('');
+  const driver = volumeDriver(volume);
+  const juicefs = driver === 'juicefs';
   const refresh = useCallback(async () => {
     try {
-      const r = await api.get(`/v1/volumes/${volume.id}/attachments`, { quiet: true });
-      setAttachments(r?.attachments ?? r?.rows ?? r ?? []); setErr('');
+      const [a, s, hosts] = await Promise.all([
+        api.get(`/v1/volumes/${volume.id}/attachments`, { quiet: true }),
+        juicefs ? api.get(`/v1/volumes/${volume.id}/snapshots`, { quiet: true }) : Promise.resolve([]),
+        juicefs ? api.get(`/v1/volumes/${volume.id}/compatible-hosts`, { quiet: true }) : Promise.resolve(null),
+      ]);
+      setAttachments(a?.attachments ?? a?.rows ?? a ?? []); setSnapshots(s?.snapshots ?? s?.rows ?? s ?? []); setCompatibleHosts(hosts); setErr('');
     } catch (e) { setAttachments([]); setErr(String(e?.message || e)); }
-  }, [api, volume.id]);
+  }, [api, volume.id, juicefs]);
   useEffect(() => { refresh(); }, [refresh]);
   const detach = async (a) => {
     if (!await confirm({ title: 'Detach shared volume?', body: `Unmount ${a.mountPath ?? a.mount_path} from ${a.sandboxId ?? a.sandbox_id}?`, confirmLabel: 'Detach' })) return;
-    try { await api.post(`/v1/volumes/${volume.id}/detach`, { sandbox_id: a.sandboxId ?? a.sandbox_id, mount_path: a.mountPath ?? a.mount_path }); toast.success('detached'); await refresh(); onChanged?.(); } catch { /* toasted */ }
+    try {
+      const sandboxId = a.sandboxId ?? a.sandbox_id; const mountPath = a.mountPath ?? a.mount_path;
+      const intent = `volume-detach:${volume.id}:${sandboxId}:${mountPath}`;
+      const path = `/v1/volumes/${volume.id}/detach`; const body = { sandbox_id: sandboxId, mount_path: mountPath };
+      const result = await api.post(path, body, juicefs ? juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }) : undefined);
+      const operationId = juicefs ? trackJuicefsIntent(juicefsScope, intent, result) : null;
+      if (operationId) onOperation?.(operationId);
+      toast.success('detach queued'); await refresh(); onChanged?.();
+    } catch { /* toasted */ }
   };
-  return h(Drawer, { title: volume.name || volume.id, subtitle: 'Shared Volume attachments', onClose, width: '680px' },
-    h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 px-3 py-2 text-[11px] text-sky-200 mb-4 leading-relaxed' },
-      'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
+  const checkpoint = async () => {
+    try {
+      const intent = `volume-checkpoint:${volume.id}:${volume.generation ?? volume.volume_generation ?? 1}`;
+      const path = `/v1/volumes/${volume.id}/snapshots`; const body = {};
+      const result = await api.post(path, body, juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }));
+      const operationId = trackJuicefsIntent(juicefsScope, intent, result);
+      if (operationId) onOperation?.(operationId); toast.success('checkpoint queued'); await refresh();
+    } catch { /* toasted */ }
+  };
+  const forkRestore = async (snapshot) => {
+    const name = await confirm({ title: 'Fork checkpoint', subtitle: snapshot.id, body: 'Creates a new JuiceFS volume from this immutable checkpoint. The live volume is not overwritten.', input: { label: 'New volume name', defaultValue: `${volume.name || 'volume'}-restore`, maxLength: 128, validate: value => value.trim() ? null : 'name is required' }, confirmLabel: 'Fork checkpoint' });
+    if (!name) return;
+    try {
+      const intent = `volume-restore:${volume.id}:${snapshot.id}:${String(name).trim()}`;
+      const path = `/v1/volumes/${volume.id}/snapshots/${snapshot.id}/restore`; const body = { name };
+      const result = await api.post(path, body, juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }));
+      const operationId = trackJuicefsIntent(juicefsScope, intent, result);
+      if (operationId) onOperation?.(operationId); toast.success('restore fork queued'); await refresh(); onChanged?.();
+    } catch { /* toasted */ }
+  };
+  const deleteCheckpoint = async (snapshot) => {
+    if (!await confirm({ title: 'Delete checkpoint?', subtitle: snapshot.id, body: 'This removes the immutable checkpoint after the host confirms it is no longer referenced.', confirmWord: 'delete', confirmLabel: 'Delete checkpoint', danger: true })) return;
+    try {
+      const intent = `volume-snapshot-delete:${volume.id}:${snapshot.id}`;
+      const path = `/v1/volumes/${volume.id}/snapshots/${snapshot.id}`;
+      const result = await api.del(path, juicefsRequestOpts(juicefsScope, intent, { method: 'DELETE', path }));
+      const operationId = trackJuicefsIntent(juicefsScope, intent, result);
+      if (operationId) onOperation?.(operationId); toast.success('checkpoint deletion queued'); await refresh();
+    } catch { /* toasted */ }
+  };
+  return h(Drawer, { title: volume.name || volume.id, subtitle: juicefs ? 'JuiceFS attachments · checkpoints' : 'Shared Volume attachments', onClose, width: '760px' },
+    h('div', { className: 'frame ' + (juicefs ? 'border-violet-900/60 bg-violet-950/15 text-violet-200' : 'border-sky-900/60 bg-sky-950/15 text-sky-200') + ' px-3 py-2 text-[11px] mb-4 leading-relaxed' },
+      juicefs ? 'Guest files are POSIX mounts only; credentials, JuiceFS root and sibling directories are never exposed. Direct object/file actions are intentionally unavailable for this driver.' : 'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
+    juicefs && h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4' },
+      h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'logical bytes'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${fmtBytes(volume.usageBytes ?? volume.usage_bytes ?? 0)} / ${volume.sizeGb ?? volume.size_gb} GiB`)),
+      h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'inodes'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${Number(volume.usageInodes ?? volume.usage_inodes ?? 0).toLocaleString()} / ${Number(volume.inodeQuota ?? volume.inode_quota ?? 0).toLocaleString()}`)),
+      h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'usage drift'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, fmtBytes(Math.abs(Number(volume.usageDriftBytes ?? volume.usage_drift_bytes ?? 0))))),
+      h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'last reconciled'), h('div', { className: 'text-[12px] text-zinc-200' }, volume.usageReconciledAt || volume.usage_reconciled_at ? fmtDate(volume.usageReconciledAt ?? volume.usage_reconciled_at) : 'unavailable')),
+    ),
+    juicefs && h('div', { className: 'frame px-3 py-2 mb-4 text-[11px] text-zinc-400' },
+      `compatible hosts: ${compatibleHosts == null ? 'checking…' : compatibleHosts.compatible === false ? 'none — namespace unavailable' : (compatibleHosts.hosts || []).map(h => h.id).join(', ') || 'none'}`),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
     attachments == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading attachments…')
       : attachments.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] py-5 text-center' }, 'no active attachments')
@@ -7295,6 +7877,29 @@ function SharedVolumeDetails({ api, volume, onClose, onChanged }) {
             h('td', { className: 'text-right' }, !a.detachedAt && !a.detached_at && h('button', { onClick: () => detach(a), className: 'btn-ghost text-[11px]' }, 'detach')),
           ))),
         )),
+    juicefs && h('div', { className: 'mt-5' },
+      h('div', { className: 'flex items-center gap-2 mb-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'checkpoints'),
+        h('button', { onClick: checkpoint, className: 'btn-secondary text-[11px] ml-auto', disabled: attachments == null }, 'create checkpoint')),
+      snapshots == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading checkpoints…')
+        : snapshots.length === 0 ? h('div', { className: 'frame px-3 py-4 text-[12px] text-zinc-500 text-center' }, 'no checkpoints')
+        : h('div', { className: 'frame overflow-x-auto' }, h('table', { className: 'w-full data-table text-[12px]' },
+          h('thead', { className: 'text-zinc-500' }, h('tr', null, h('th', null, 'checkpoint'), h('th', null, 'state'), h('th', null, 'logical'), h('th', null, 'created'), h('th', { className: 'text-right' }, ''))),
+          h('tbody', { className: 'divide-y divide-zinc-900' }, snapshots.map(s => h('tr', { key: s.id },
+            h('td', { className: 'font-mono text-zinc-300' }, s.id), h('td', null, h('span', { className: 'badge border-zinc-700 text-zinc-400' }, s.state)),
+            h('td', { className: 'tabular-nums text-zinc-400' }, `${fmtBytes(s.logical_bytes ?? s.logicalBytes ?? 0)} · ${Number(s.inode_count ?? s.inodeCount ?? 0).toLocaleString()} i`),
+            h('td', { className: 'text-zinc-500' }, fmtDate(s.created_at ?? s.createdAt)),
+            h('td', { className: 'text-right whitespace-nowrap' }, s.state === 'ready' && h(React.Fragment, null,
+              h('button', { className: 'btn-ghost text-[11px] mr-1', onClick: () => forkRestore(s) }, 'fork restore'),
+              h('button', { className: 'btn-ghost text-[11px] text-red-400', onClick: () => deleteCheckpoint(s) }, 'delete'))),
+          ))),
+        )),
+    ),
+    // This is deliberately conditional mounting, not a disabled component:
+    // no Git listing/status request is made until a fresh compatible host
+    // advertises the exact Git wire capability for this filesystem.
+    juicefs && gitEnabled && compatibleHosts?.git_available === true
+      && h(JuicefsGitWorkspacePanel, { api, volume, juicefsScope, onOperation, onChanged }),
   );
 }
 
