@@ -90,7 +90,7 @@ multiline_password=$(mktemp)
 printf '%s\n%s\n' 'line.one[secret]' 'line-two$secret' >"$multiline_password"
 chmod 600 "$multiline_password"
 multiline_redacted=$(PT_JUICEFS_META_PASSWORD_FILE="$multiline_password" \
-  PT_JUICEFS_S3_SECRET_KEY='secret.^$*+?[](){}|\\' \
+  PT_JUICEFS_S3_SECRET_KEY='secret.^$*+?[](){}|\' \
   bash "$repo/infra/scripts/juicefs-safe-log.sh" <<'EOF'
 first=line.one[secret]
 second=line-two$secret
