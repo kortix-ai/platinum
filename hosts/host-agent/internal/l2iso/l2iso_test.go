@@ -641,3 +641,193 @@ func TestPeerElementArgsAreQuotedForNft(t *testing.T) {
 		t.Fatal("delete argv is not a delete")
 	}
 }
+
+// The package header says the rule text and the set reconciliation live here so
+// they can be unit-tested natively. Three parts of the peer API were only ever
+// reached through cmd/host-agent's recorder, and one of them is the asymmetric
+// case that matters: DelPeerPairArgs was covered and DelPeerIPArgs was not.
+
+func TestPeerElementArgsAreSymmetricAcrossAddAndDelete(t *testing.T) {
+	e := PeerElem{A: "10.42.0.1", B: "10.42.0.2"}
+	add := strings.Join(AddPeerIPArgs(e), " ")
+	del := strings.Join(DelPeerIPArgs(e), " ")
+	// The delete must name the SAME set and the SAME element as the add, or a
+	// withdrawal silently leaves the routed hole open — and the routed layer is
+	// the one keyed by ADDRESS, which is recycled.
+	if strings.Replace(add, "add element", "delete element", 1) != del {
+		t.Fatalf("add and delete disagree:\n  add %q\n  del %q", add, del)
+	}
+	if !strings.Contains(del, SetPeerIPs) || !strings.Contains(del, FilterTable) {
+		t.Fatalf("delete does not name the routed set: %q", del)
+	}
+	// Addresses are NOT quoted; interface names are. nft rejects the wrong one.
+	if strings.Contains(del, `"10.42.0.1"`) {
+		t.Fatalf("an ipv4_addr element must not be quoted: %q", del)
+	}
+	pairDel := strings.Join(DelPeerPairArgs(PeerElem{A: "pt-tap-1", B: "pt-tap-2"}), " ")
+	if !strings.Contains(pairDel, `"pt-tap-1"`) {
+		t.Fatalf("an ifname element must be quoted: %q", pairDel)
+	}
+}
+
+func TestPeerElementsReadsBothOrderedPairSets(t *testing.T) {
+	doc, err := Parse([]byte(`{"nftables":[
+ {"set":{"family":"bridge","name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"],
+   "elem":[{"concat":["pt-tap-1","pt-tap-2"]},{"concat":["pt-tap-2","pt-tap-1"]}]}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"],
+   "elem":[{"concat":["10.42.0.1","10.42.0.2"]}]}}
+]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := doc.PeerElements(SetPeerPairs)
+	if len(pairs) != 2 {
+		t.Fatalf("expected both directions, got %+v", pairs)
+	}
+	// Neither half is a "value" belonging to the other — they are two endpoints,
+	// and reading them as Tap/Val would invite the wrong thing at the call site.
+	if pairs[0].A != "pt-tap-1" || pairs[0].B != "pt-tap-2" {
+		t.Fatalf("halves swapped or mislabelled: %+v", pairs[0])
+	}
+	if ips := doc.PeerElements(SetPeerIPs); len(ips) != 1 || ips[0].A != "10.42.0.1" {
+		t.Fatalf("routed set: %+v", ips)
+	}
+	// A set that is not there is empty, not an error — the reconciler runs
+	// against a table that may predate these sets.
+	if got := doc.PeerElements("nope"); len(got) != 0 {
+		t.Fatalf("unknown set returned %+v", got)
+	}
+}
+
+func TestPeerElemOrderIsTotal(t *testing.T) {
+	// ReconcilePeers diffs sorted slices, so the order has to break ties on B as
+	// well as A. Sorting only by A would make two elements sharing a first half
+	// compare equal, and a plan built from that diff can drop or duplicate one.
+	in := []PeerElem{
+		{A: "b", B: "a"}, {A: "a", B: "c"}, {A: "a", B: "a"}, {A: "b", B: "b"}, {A: "a", B: "b"},
+	}
+	sortPeerElems(in)
+	want := []PeerElem{
+		{A: "a", B: "a"}, {A: "a", B: "b"}, {A: "a", B: "c"}, {A: "b", B: "a"}, {A: "b", B: "b"},
+	}
+	for i := range want {
+		if in[i] != want[i] {
+			t.Fatalf("position %d: got %+v want %+v (full: %+v)", i, in[i], want[i], in)
+		}
+	}
+}
+
+// A member missing one of its two addresses is skipped FOR THAT LAYER rather
+// than guessed at — the documented behaviour, and the branch coverage said no
+// test had ever taken it.
+//
+// It is reachable in production: stageTapBindings registers a TAP before the
+// VM's IP is known, so the CP can name a sandbox whose agent-side record is
+// half-populated for a moment. Emitting a half-pair there would put an element
+// naming an interface with no bound address into an allowlist.
+func TestDesiredPeerElemsSkipsAHalfPopulatedMember(t *testing.T) {
+	// Two full members and one with a TAP but no IP: the bridge layer sees
+	// three, the routed layer sees two.
+	pairs, ips := DesiredPeerElems([]PeerGroup{{
+		ID: "org_1",
+		Members: []Binding{
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{Tap: "pt-tap-2", IP: "10.42.0.2"},
+			{Tap: "pt-tap-3"}, // TAP staged, address not yet known
+		},
+	}})
+	if len(pairs) != 6 { // 3 members, both directions
+		t.Fatalf("bridge layer: expected 6 ordered pairs, got %d: %+v", len(pairs), pairs)
+	}
+	if len(ips) != 2 { // only the two members that HAVE an address
+		t.Fatalf("routed layer: expected 2, got %d: %+v", len(ips), ips)
+	}
+	for _, e := range ips {
+		if e.A == "" || e.B == "" {
+			t.Fatalf("an empty address reached the routed set: %+v", e)
+		}
+	}
+
+	// And the mirror case: an address with no TAP contributes to the routed
+	// layer only.
+	pairs2, ips2 := DesiredPeerElems([]PeerGroup{{
+		ID: "org_1",
+		Members: []Binding{
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{IP: "10.42.0.9"}, // known address, no interface yet
+		},
+	}})
+	if len(pairs2) != 0 {
+		t.Fatalf("one usable TAP cannot pair with anything, got %+v", pairs2)
+	}
+	if len(ips2) != 2 {
+		t.Fatalf("routed layer: expected both directions, got %+v", ips2)
+	}
+	for _, e := range pairs2 {
+		if e.A == "" || e.B == "" {
+			t.Fatalf("an empty interface name reached the bridge set: %+v", e)
+		}
+	}
+}
+
+// DesiredPeerElems dedups, and nothing had ever made it do so.
+//
+// The control plane should not name a sandbox twice in one group — buildPeerGroups
+// dedups on its side — but this package does not get to assume that. Two members
+// resolving to the same TAP or the same address is also what a half-finished
+// migration looks like from here: the old and the new record briefly agree.
+//
+// Without the dedup the plan carries the same element twice. `nft add element`
+// tolerates that, but ReconcilePeers diffs the plan against what is installed,
+// and a want-list containing duplicates makes "installed exactly once" and
+// "wanted twice" disagree forever — a reconcile that never converges and
+// rewrites the same element on every 60s tick.
+func TestDesiredPeerElemsDedupsRepeatedMembers(t *testing.T) {
+	pairs, ips := DesiredPeerElems([]PeerGroup{{
+		ID: "org_1",
+		Members: []Binding{
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{Tap: "pt-tap-2", IP: "10.42.0.2"},
+			{Tap: "pt-tap-1", IP: "10.42.0.1"}, // the same sandbox again
+		},
+	}})
+	// Two distinct members, both directions: two pairs, not four.
+	if len(pairs) != 2 {
+		t.Fatalf("expected 2 ordered pairs after dedup, got %d: %+v", len(pairs), pairs)
+	}
+	if len(ips) != 2 {
+		t.Fatalf("expected 2 routed elements after dedup, got %d: %+v", len(ips), ips)
+	}
+	for _, set := range [][]PeerElem{pairs, ips} {
+		seen := map[PeerElem]int{}
+		for _, e := range set {
+			seen[e]++
+			if seen[e] > 1 {
+				t.Fatalf("element emitted %d times: %+v", seen[e], e)
+			}
+		}
+	}
+
+	// AND THE CONSEQUENCE, stated as the assertion: a plan built from a group
+	// with repeats must converge. Reconcile what it wants, then reconcile again
+	// against exactly that — the second pass must be empty.
+	first := ReconcilePeers([]PeerGroup{{
+		ID: "org_1",
+		Members: []Binding{
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{Tap: "pt-tap-2", IP: "10.42.0.2"},
+		},
+	}}, nil, nil)
+	second := ReconcilePeers([]PeerGroup{{
+		ID: "org_1",
+		Members: []Binding{
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{Tap: "pt-tap-1", IP: "10.42.0.1"},
+			{Tap: "pt-tap-2", IP: "10.42.0.2"},
+		},
+	}}, first.AddPairs, first.AddIPs)
+	if !second.Empty() {
+		t.Fatalf("a group with a repeated member never converges: %+v", second)
+	}
+}
