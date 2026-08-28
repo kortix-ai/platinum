@@ -744,3 +744,103 @@ func TestAckedWriteSurvivesLosingItsNode(t *testing.T) {
 	t.Logf("PASS: %d/%d acknowledged writes survived the loss of the node that acked them — survivor reports %s",
 		acked, writes, strings.TrimSpace(got))
 }
+
+// TEARDOWN REVOCATION, on a real kernel.
+//
+// The hazard this closes is the sharpest one in the whole design: TAP names and
+// guest IPs are RECYCLED — pt-tap-<vsockCid>, pt-fork-<octet>, pt-clo-<octet> —
+// so a peer element that outlives its sandbox does not go stale, it gets
+// INHERITED by whatever takes the name next, and that guest can belong to any
+// org. releaseTapBindings revokes inline for exactly this reason.
+//
+// Until now that was tested against a recorder: the right argv, in the right
+// order. This runs it against nftables and asks the kernel whether the path is
+// actually shut — and then recycles the name, which is the case the recorder
+// could never model.
+func TestTeardownRevocationOnARealKernel(t *testing.T) {
+	if os.Getenv("PT_L2_LIVE") != "1" {
+		t.Skip("live L2 test: needs root + nf_tables_bridge; set PT_L2_LIVE=1")
+	}
+	liveTopology(t)
+	resetCellS3(t)
+
+	// A listener that outlives every phase below, so "cannot reach" only ever
+	// means the ruleset said no.
+	lc := exec.Command("ip", "netns", "exec", liveNS2, "nc", "-l", "-p", "9099", "-k")
+	if err := lc.Start(); err != nil {
+		t.Fatalf("listener: %v", err)
+	}
+	t.Cleanup(func() { _ = lc.Process.Kill() })
+	for i := 0; i < 50; i++ {
+		if out, _ := liveRun(t, "ip", "netns", "exec", liveNS2, "ss", "-lnt"); strings.Contains(out, "9099") {
+			break
+		}
+		liveRun(t, "sleep", "0.1")
+	}
+
+	// The agent binds each TAP's source addresses at spawn; delTapElems and the
+	// routed peer withdrawal both depend on those bindings existing.
+	stageTapBindings(liveTap1, l2iso.Binding{Tap: liveTap1, IP: liveIP1})
+	stageTapBindings(liveTap2, l2iso.Binding{Tap: liveTap2, IP: liveIP2})
+
+	setPeerGroups([]peerGroupWire{{ID: "org_live", Sandboxes: []string{"a", "b"}}})
+	setVMsByID(t, map[string]*vmEntry{
+		"a": {tapName: liveTap1, ip: liveIP1},
+		"b": {tapName: liveTap2, ip: liveIP2},
+	})
+	reconcilePeerSets()
+	if !liveCanReach(t, "9099") {
+		t.Fatal("peered guests cannot reach each other — nothing below would mean anything")
+	}
+	t.Log("peered: path OPEN")
+
+	// ── the sandbox goes away ───────────────────────────────────────────────
+	//
+	// Note what is NOT called: reconcilePeerSets. The control plane has not
+	// spoken yet and will not for up to 60 s. If the path stays open across
+	// this line, that 60 s window is one in which a recycled TAP name inherits
+	// a live grant.
+	releaseTapBindings(liveTap1)
+	if liveCanReach(t, "9099") {
+		rules, _ := liveRun(t, "nft", "list", "table", "bridge", l2iso.BridgeTable)
+		t.Fatalf("TEARDOWN LEFT THE PATH OPEN — a recycled TAP name would inherit this grant:\n%s", rules)
+	}
+	t.Log("teardown: path CLOSED inline, without waiting for the control plane")
+
+	// ── and both layers are actually clean ──────────────────────────────────
+	bdoc := listTable("bridge", l2iso.BridgeTable)
+	for _, e := range bdoc.PeerElements(l2iso.SetPeerPairs) {
+		if e.A == liveTap1 || e.B == liveTap1 {
+			t.Fatalf("a bridge peer element still names the torn-down TAP: %+v", e)
+		}
+	}
+	fdoc := listTable("inet", l2iso.FilterTable)
+	for _, e := range fdoc.PeerElements(l2iso.SetPeerIPs) {
+		if e.A == liveIP1 || e.B == liveIP1 {
+			// The routed set is keyed by ADDRESS, and the only place the agent can
+			// still learn this TAP's address is the tap_ip binding that
+			// delTapElems removes moments later. This is the assertion that
+			// catches those two lines being reversed.
+			t.Fatalf("a ROUTED peer element still names the torn-down address: %+v", e)
+		}
+	}
+	t.Log("both layers clean: no element names the torn-down TAP or its address")
+
+	// ── THE RECYCLE, which is the whole point ───────────────────────────────
+	//
+	// A new sandbox takes the same TAP name and the same address, as the agent's
+	// allocators will. It belongs to a DIFFERENT org and the CP has peered it
+	// with nobody. It must not inherit anything.
+	stageTapBindings(liveTap1, l2iso.Binding{Tap: liveTap1, IP: liveIP1})
+	setPeerGroups([]peerGroupWire{{ID: "org_other", Sandboxes: []string{"c"}}})
+	setVMsByID(t, map[string]*vmEntry{
+		"c": {tapName: liveTap1, ip: liveIP1},
+		"b": {tapName: liveTap2, ip: liveIP2},
+	})
+	reconcilePeerSets()
+	if liveCanReach(t, "9099") {
+		rules, _ := liveRun(t, "nft", "list", "table", "bridge", l2iso.BridgeTable)
+		t.Fatalf("A RECYCLED TAP NAME INHERITED THE PREVIOUS TENANT'S GRANT:\n%s", rules)
+	}
+	t.Log("recycled TAP name + address, different org, peered with nobody: path still CLOSED")
+}
