@@ -1557,9 +1557,23 @@ export function invalidateSbx(id: string): void {
 // by counting leading segments, so a mount-point change cannot silently stop
 // every pattern from matching — which would disable the gate with no error
 // anywhere.
+//
+// `c.req.path`, NOT `new URL(c.req.url).pathname`, AND THAT IS A BUG FIX.
+//
+// The two differ by percent-encoding, and Hono routes on the DECODED one. So
+// `POST /v1/sandboxes/sbx_X/%65xec` reaches the /exec handler while the raw
+// pathname still reads `%65xec`, which no pattern in GATED_ROUTES matches —
+// the gate simply did not fire. One encoded character in a route name was
+// enough to walk past it. Measured, not theorised:
+//
+//   /sbx_A/exec      routed to exec   pathname /sbx_A/exec     gate fires
+//   /sbx_A/%65xec    routed to exec   pathname /sbx_A/%65xec   gate SILENT
+//
+// c.req.path is the string Hono itself matched against, so the gate and the
+// router can no longer disagree about which route this is.
 export function gatePathOf(c: any): string {
   const id = c.req.param('id');
-  const full = new URL(c.req.url).pathname;
+  const full: string = c.req.path;
   const i = id ? full.indexOf('/' + id) : -1;
   return i >= 0 ? full.slice(i) : full;
 }

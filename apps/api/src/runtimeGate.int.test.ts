@@ -119,3 +119,40 @@ dbTest('an unknown sandbox is the ROUTE\'s 404, not the gate\'s 501', async () =
   const res = await post(`${cellId}_nope`, '/exec', { cmd: ['x'] });
   expect(res.status).not.toBe(501);
 });
+
+dbTest('THE GATE CANNOT BE WALKED PAST BY ENCODING A ROUTE CHARACTER', async () => {
+  // Hono routes on the DECODED path. A gate that read the raw pathname saw
+  // `%65xec` where the router saw `exec`, so one encoded character reached a
+  // guest-touching route with nothing checking whether the runtime supports it.
+  //
+  // Measured before the fix: /sbx/%65xec routed to the exec handler while the
+  // gate stayed silent.
+  for (const path of [
+    '/%65xec',              // e
+    '/ex%65c',              // e, later in the word
+    '/%72%65size',          // re
+    '/files/%6cist',        // l, one segment deeper
+    '/./exec',              // dot segment the router normalises away
+    '/x/../exec',           // traversal the router normalises away
+  ]) {
+    const res = await app.request(`/v1/sandboxes/${cellId}${path}`, {
+      method: path.includes('files') ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: path.includes('files') ? undefined : JSON.stringify({ cmd: ['x'], cpu: 1, ram_mb: 512, disk_gb: 2 }),
+    });
+    // 501 = the gate fired. 404 = the router did not resolve it to a real route,
+    // which is equally safe. Anything else means it reached a guest-touching
+    // handler on a runtime that never claimed the capability.
+    if (res.status !== 501 && res.status !== 404) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`${path} reached a route with status ${res.status}: ${body.slice(0, 200)}`);
+    }
+  }
+});
+
+dbTest('a microVM is still not gated on those same paths', async () => {
+  // The fix must not have turned the gate into something that refuses by
+  // accident: the same encoded spelling on a microVM must still reach its route.
+  const res = await app.request(`/v1/sandboxes/${vmId}/%73napshots`, { method: 'GET' });
+  expect(res.status).not.toBe(501);
+});

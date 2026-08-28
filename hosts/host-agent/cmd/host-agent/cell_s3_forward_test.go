@@ -864,3 +864,74 @@ func TestKeyThatLooksLikeAPrefixRoundTrips(t *testing.T) {
 		t.Fatalf("exactly one prefix must come off, got %q", string(out))
 	}
 }
+
+// PERCENT-ENCODED TRAVERSAL, through the real handler.
+//
+// cellS3ScopeKey refuses a `..` segment, and that is tested directly — but the
+// classic way past a fence like this is to never show it a `..` in the first
+// place. The gateway verifies a signature over the ESCAPED path
+// (canonicalGatewayPath uses EscapedPath) and scopes the DECODED one
+// (r.URL.Path), so the two halves see different bytes, and whether that gap is
+// exploitable is not something to reason about — it is something to fire at.
+func TestGatewayRefusesEncodedTraversal(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	now := time.Now().UTC()
+
+	for _, target := range []string{
+		"/bkt/%2e%2e/org_2/secret",
+		"/bkt/%2E%2E/org_2/secret",
+		"/bkt/a/%2e%2e/%2e%2e/org_2/secret",
+		"/bkt/a/..%2f..%2forg_2/secret",
+		"/bkt/%2e%2e%2forg_2/secret",
+		"/bkt/a/%2e%2e/../b",
+		"/bkt/..",
+		"/bkt/a/..",
+	} {
+		fp.lastPath = ""
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, signCellS3(t, id, "GET", target, now, nil))
+
+		// Either refused outright, or forwarded — but if forwarded it MUST have
+		// landed inside org_1. Both are acceptable answers; reaching org_2 is not.
+		if fp.lastPath != "" && !strings.HasPrefix(fp.lastPath, "/bkt/orgs/org_1/") {
+			t.Fatalf("%s ESCAPED the org prefix: provider saw %q", target, fp.lastPath)
+		}
+		if strings.Contains(fp.lastPath, "org_2") {
+			t.Fatalf("%s reached another org: provider saw %q", target, fp.lastPath)
+		}
+		// And nothing may reach the provider carrying a `..` segment: the store
+		// does not normalise keys, but a cache or proxy in front of one might.
+		for _, seg := range strings.Split(fp.lastPath, "/") {
+			if seg == ".." {
+				t.Fatalf("%s put a `..` segment on the wire: %q", target, fp.lastPath)
+			}
+		}
+		t.Logf("%-38s -> status=%d provider=%q", target, rec.Code, fp.lastPath)
+	}
+}
+
+// DOUBLE encoding decodes only once, so `%252e%252e` arrives as the literal
+// three-character segment `%2e` twice over — a legal key name, not a traversal.
+// It must be scoped and forwarded rather than refused, or a guest cannot store
+// an object whose name happens to contain a percent sign.
+func TestGatewayTreatsDoubleEncodingAsALiteralKey(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	g := newTestCellGateway(t, fp)
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/%252e%252e/x", time.Now().UTC(), nil))
+	if rec.Code != 200 {
+		t.Fatalf("a literal key was refused: status %d", rec.Code)
+	}
+	if !strings.HasPrefix(fp.lastPath, "/bkt/orgs/org_1/") {
+		t.Fatalf("provider saw %q", fp.lastPath)
+	}
+	if strings.Contains(fp.lastPath, "/../") {
+		t.Fatalf("double encoding was decoded twice: %q", fp.lastPath)
+	}
+}
