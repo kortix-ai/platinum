@@ -1564,3 +1564,43 @@ func TestPrepareCellStorageFailsWhenThePortCannotBeOpened(t *testing.T) {
 		t.Fatal("the spawn continued with no route to the gateway — the cell would boot and never replicate")
 	}
 }
+
+// Source fences on the resume path. Both of these are only observable on a real
+// host, and both fail silently: a cell resumed without them boots holding a
+// credential this host has never heard of and 403s on every storage request,
+// for the life of the sandbox.
+func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
+	src := srcOf(t, "main.go")
+	start := strings.Index(src, `case "sandbox.start":`)
+	if start < 0 {
+		t.Fatal("sandbox.start handler not found")
+	}
+	block := src[start:]
+	if end := strings.Index(block, "\n\tcase \""); end > 0 {
+		block = block[:end]
+	}
+	for _, want := range []string{
+		`Runtime string `,                      // the payload carries it
+		`OrgID   string `,                      // …and the org
+		"cellRuntimeManagesStorage(p.Runtime)", // …and acts on it
+		"prepareCellStorage(p.SandboxID, p.OrgID)",
+		"pendingEnvVars[p.SandboxID] = managed", // staged for the overlay writer
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("sandbox.start no longer %q — a cell resumed on another host loses storage silently", want)
+		}
+	}
+	// It must run BEFORE the disk fetch: a cold-boot resume rewrites
+	// /etc/pt-env while cloning the overlay, and staging after that is staging
+	// after the only moment it could be read.
+	prep := strings.Index(block, "prepareCellStorage(p.SandboxID, p.OrgID)")
+	fetch := strings.Index(block, "jailDir := filepath.Join(dataRoot")
+	if prep < 0 || fetch < 0 || prep > fetch {
+		t.Fatalf("cell storage must be prepared before the resume touches the disk (prep=%d fetch=%d)", prep, fetch)
+	}
+	// And a FAILURE there must fail the start rather than resume a cell that
+	// cannot replicate.
+	if !strings.Contains(block, "cell storage unavailable") {
+		t.Fatal("a failure preparing cell storage must fail the start")
+	}
+}

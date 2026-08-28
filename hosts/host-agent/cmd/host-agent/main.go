@@ -3658,6 +3658,13 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string    `json:"sandboxId"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+			// Which backend, and whose storage prefix. Present for the same
+			// reason sandbox.create carries them, and load-bearing on exactly
+			// the path the comment below already names: a host that never held
+			// this sandbox has no identity for it and no marker to recover one
+			// from. Absent on an older CP, which reads as "not a cell".
+			Runtime string `json:"runtime,omitempty"`
+			OrgID   string `json:"orgId,omitempty"`
 			// The sandbox's stored policy, replayed by the control plane.
 			// teardownTAP deleted the nft chain when it stopped, so a start
 			// with no policy in the payload means a locked-down sandbox comes
@@ -3666,6 +3673,31 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Cell storage on the RESUME path, and it matters most when this host has
+		// never seen the sandbox before — the cross-host case the comment below
+		// already handles for the disk bytes but not for the credential.
+		//
+		// Credentials are derived per HOST, so the one baked into a stop-snap
+		// belongs to the host that took it. Resumed anywhere else it resolves to
+		// nothing and the gateway answers 403 to every storage request, for the
+		// life of the sandbox. Staging the managed env here means a cold-boot
+		// resume (which re-clones the overlay and rewrites /etc/pt-env) comes up
+		// with this host's credential instead.
+		//
+		// A MEMORY-snapshot resume cannot be helped this way — the process is
+		// already running with the old environment — so a cell that must move
+		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
+		// says so.
+		if cellRuntimeManagesStorage(p.Runtime) {
+			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID); err != nil {
+				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
+				break
+			} else {
+				envVarsMu.Lock()
+				pendingEnvVars[p.SandboxID] = managed
+				envVarsMu.Unlock()
+			}
+		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
 		// fetch the bytes from S3 first using the snap_refs the CP

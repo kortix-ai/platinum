@@ -5324,7 +5324,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: fresh!.hostId!,
         sandboxId: id,
         op: 'sandbox.start',
-        payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+        // runtime/orgId for the same reason sandbox.create carries them: a host
+        // that never held this sandbox has no storage identity for it and no
+        // marker to recover one from. Without these a cell resumed anywhere but
+        // its original host boots with that host's credential and 403s on every
+        // storage request. Absent on an older agent, which ignores them.
+        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId,
+                   ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       });
     } catch (e: any) {
       // Both branches own exactly one reservation here: schedule() for a move,
@@ -6491,7 +6497,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // fresh-TAP, so enqueueHostCommand replays the policy itself. The
               // branch this merged with still spread it by hand, which is now
               // the one way to get a policy that is one read out of date.
-              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+              // Same fields as the in-place start above — this is the
+              // CROSS-HOST arm, which is precisely where they matter.
+              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
+                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on

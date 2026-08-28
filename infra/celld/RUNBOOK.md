@@ -179,6 +179,25 @@ while the rest are idle, which points at a single cause.
 503 is deliberate rather than 429: the HOST is full, possibly because of someone
 else, and that is not a statement about the caller's rate.
 
+## A cell that must move hosts should be RECREATED, not migrated
+
+Storage credentials are derived per HOST, so the one baked into a stop-snap
+belongs to the host that took it. Resumed anywhere else it resolves to nothing
+and the gateway answers 403 to every storage request.
+
+`sandbox.start` now carries `runtime` and `orgId`, so a **cold-boot** resume —
+which re-clones the overlay and rewrites `/etc/pt-env` — comes up with the new
+host's credential and works. A **memory-snapshot** resume cannot be helped that
+way: the process is already running with the old environment.
+
+So a cell whose host is gone is best replaced rather than moved. Nothing is lost
+by doing so — celld's state lives in the bucket, and a new node on the same org
+prefix picks it up. That is also the only recovery for host loss, which costs
+1.5–16% of acknowledged writes (see PEERING.md).
+
+If a cell comes back after a move and every storage call 403s, this is why.
+Check `[cell-s3] refused ... for sandbox <id>` on the new host.
+
 ## Rolling the host-agent back
 
 Safe, and specifically so. An agent that predates the cell runtime does not send
