@@ -200,7 +200,7 @@ func TestMintCellS3IdentityRefusesToRebindAnOrg(t *testing.T) {
 // waiting to be inherited — the same hazard the peer allowlist has at L2.
 func TestReleaseCellS3IdentityRevokesImmediately(t *testing.T) {
 	resetCellS3(t)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	if lookupCellS3Identity(id.AccessKey) == nil {
 		t.Fatal("minted key does not resolve")
 	}
@@ -300,7 +300,7 @@ func signCellS3(t *testing.T, id *cellS3Identity, method, target string, now tim
 
 func TestAuthenticateCellS3AcceptsAProperlySignedRequest(t *testing.T) {
 	resetCellS3(t)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	now := time.Now().UTC()
 	got, err := authenticateCellS3(signCellS3(t, id, "GET", "/bkt/deploy/current.json", now, nil), cellS3TestRegion, now)
 	if err != nil {
@@ -315,7 +315,7 @@ func TestAuthenticateCellS3AcceptsAProperlySignedRequest(t *testing.T) {
 // could is if the identity were taken from anywhere but the key id.
 func TestAuthenticateCellS3ResolvesTheOrgFromTheKeyNotTheRequest(t *testing.T) {
 	resetCellS3(t)
-	a, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	a := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	mintCellS3Identity("sbx_B", "org_2", "10.42.0.6")
 	now := time.Now().UTC()
 	// org_1's key, asking for a path that names org_2. The identity must still
@@ -335,8 +335,8 @@ func TestAuthenticateCellS3ResolvesTheOrgFromTheKeyNotTheRequest(t *testing.T) {
 
 func TestAuthenticateCellS3RefusesEveryTamperedRequest(t *testing.T) {
 	resetCellS3(t)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
-	other, _ := mintCellS3Identity("sbx_B", "org_2", "10.42.0.6")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	other := mustMintCellS3(t, "sbx_B", "org_2", "10.42.0.6")
 	now := time.Now().UTC()
 
 	cases := map[string]func() *http.Request{
@@ -436,8 +436,8 @@ func TestAuthenticateCellS3RefusesEveryTamperedRequest(t *testing.T) {
 // not accidentally disable the source check for everyone else.
 func TestCellS3SourceBindingIsPerIdentity(t *testing.T) {
 	resetCellS3(t)
-	bound, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
-	unbound, _ := mintCellS3Identity("sbx_B", "org_2", "")
+	bound := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	unbound := mustMintCellS3(t, "sbx_B", "org_2", "")
 	now := time.Now().UTC()
 
 	r := signCellS3(t, bound, "GET", "/bkt/k", now, nil)
@@ -741,7 +741,7 @@ func TestDerivationDoesNotWeakenRevocation(t *testing.T) {
 		cellS3SecretMu.Unlock()
 	})
 
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	releaseCellS3Identity("sbx_A")
 	if lookupCellS3Identity(id.AccessKey) != nil {
 		t.Fatal("a released credential still resolves")
@@ -750,4 +750,24 @@ func TestDerivationDoesNotWeakenRevocation(t *testing.T) {
 	if _, err := authenticateCellS3(signCellS3(t, id, "GET", "/bkt/k", now, nil), cellS3TestRegion, now); err == nil {
 		t.Fatal("a released credential still authenticates — derivation must not imply acceptance")
 	}
+}
+
+// mustMintCellS3 exists so a failed mint reports ITSELF.
+//
+// Tests used `id, _ := mintCellS3Identity(...)`. When minting started deriving
+// from a host secret it acquired a filesystem dependency, and on a machine that
+// could not write the secret every one of those handed back a nil identity that
+// the next line dereferenced. What CI showed was
+//
+//	panic: runtime error: invalid memory address or nil pointer dereference
+//
+// inside signCellS3 — pointing at the signer, several frames from the cause.
+// Now it says "cell s3: secret dir: permission denied", at the line that asked.
+func mustMintCellS3(t *testing.T, sandboxID, orgID, guestIP string) *cellS3Identity {
+	t.Helper()
+	id, err := mintCellS3Identity(sandboxID, orgID, guestIP)
+	if err != nil {
+		t.Fatalf("mint %s: %v", sandboxID, err)
+	}
+	return id
 }

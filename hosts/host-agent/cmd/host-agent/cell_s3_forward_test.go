@@ -84,7 +84,7 @@ func TestGatewayScopesTheKeyThatReachesTheProvider(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	now := time.Now().UTC()
 
 	rec := httptest.NewRecorder()
@@ -104,7 +104,7 @@ func TestGatewayReplacesTheGuestSignatureWithTheHostsOwn(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/k", time.Now().UTC(), nil))
@@ -126,7 +126,7 @@ func TestGatewayForwardsConditionalWriteHeaders(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/log/lease", time.Now().UTC(),
@@ -148,7 +148,7 @@ func TestGatewayScopesAListThatAsksForNothing(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
@@ -162,7 +162,7 @@ func TestGatewayScopesAnExplicitListPrefix(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
@@ -177,7 +177,7 @@ func TestGatewayRefusesToReachAnotherOrgHoweverItIsSpelled(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	now := time.Now().UTC()
 
 	// Traversal: refused outright.
@@ -203,7 +203,7 @@ func TestGatewayRefusesAnotherBucket(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/other-bucket/k", time.Now().UTC(), nil))
@@ -231,7 +231,7 @@ func TestGatewayUnscopesTheListingItReturns(t *testing.T) {
 </ListBucketResult>`))
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
@@ -261,7 +261,7 @@ func TestGatewayRefusesToReturnAForeignKey(t *testing.T) {
 		_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>orgs/org_2/secret</Key></Contents></ListBucketResult>`))
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
@@ -284,7 +284,7 @@ func TestGatewayStreamsObjectBodiesUntouched(t *testing.T) {
 		_, _ = io.WriteString(w, payload)
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/000001.ltx", time.Now().UTC(), nil))
@@ -304,7 +304,7 @@ func TestGatewayForwardsTheRequestBody(t *testing.T) {
 		w.WriteHeader(200)
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	req := signCellS3(t, id, "PUT", "/bkt/log/000001.ltx", time.Now().UTC(), nil)
 	req.Body = io.NopCloser(strings.NewReader("segment-bytes"))
@@ -322,7 +322,7 @@ func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	now := time.Now().UTC()
 
 	for _, tc := range []struct{ method, target string }{
@@ -374,7 +374,7 @@ func TestGatewayDoesNotReplayProviderRequestIDs(t *testing.T) {
 		w.WriteHeader(200)
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "HEAD", "/bkt/k", time.Now().UTC(), nil))
@@ -395,7 +395,7 @@ func TestCellS3GuestEnvHandsOutNothingReusable(t *testing.T) {
 		Endpoint: "https://s3.fr-par.scw.cloud", Region: "fr-par", Bucket: "bkt",
 		AccessKey: "PROVIDERAK", SecretKey: "PROVIDERSK",
 	}
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	env := cellS3GuestEnv(id, cfg)
 
 	joined := strings.Join(append(cellEnvKeys(env), cellEnvValues(env)...), "\n")
@@ -518,7 +518,7 @@ func TestPrepareCellStorageRefusesWithoutAnOrg(t *testing.T) {
 // sandbox.create time, and bound the moment the TAP exists — before CH starts.
 func TestBindCellS3IdentityIPClosesTheWindow(t *testing.T) {
 	resetCellS3(t)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "")
 	if id.GuestIP != "" {
 		t.Fatal("mint at create time cannot know an address yet")
 	}
@@ -540,7 +540,7 @@ func TestBindCellS3IdentityIPIsANoOpForEverythingElse(t *testing.T) {
 	resetCellS3(t)
 	bindCellS3IdentityIP("sbx_NONE", "10.42.0.7") // no identity: must not panic
 	bindCellS3IdentityIP("", "10.42.0.7")
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	bindCellS3IdentityIP("sbx_A", "") // empty address must not clear a binding
 	if lookupCellS3Identity(id.AccessKey).GuestIP != "10.42.0.5" {
 		t.Fatal("an empty bind cleared a live binding")
@@ -609,7 +609,7 @@ func TestGatewayReencodesTheNamespaceExactlyOnce(t *testing.T) {
 		_, _ = io.WriteString(w, real)
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
@@ -663,7 +663,7 @@ func TestGatewayOverheadIsSmallEnoughToIgnore(t *testing.T) {
 		w.WriteHeader(200)
 	}
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_perf", "org_1", "")
+	id := mustMintCellS3(t, "sbx_perf", "org_1", "")
 
 	gwSrv := httptest.NewServer(g)
 	t.Cleanup(gwSrv.Close)
@@ -901,7 +901,7 @@ func TestGatewayRefusesEncodedTraversal(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 	now := time.Now().UTC()
 
 	for _, target := range []string{
@@ -945,7 +945,7 @@ func TestGatewayTreatsDoubleEncodingAsALiteralKey(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
 	g := newTestCellGateway(t, fp)
-	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/%252e%252e/x", time.Now().UTC(), nil))
@@ -1033,8 +1033,8 @@ func TestOneCellCannotExhaustTheGatewayForAnother(t *testing.T) {
 	fp := newFakeProvider(t)
 	fp.respond = func(w http.ResponseWriter, r *http.Request) { <-block }
 	g := newTestCellGateway(t, fp)
-	noisy, _ := mintCellS3Identity("sbx_noisy", "org_1", "")
-	quiet, _ := mintCellS3Identity("sbx_quiet", "org_2", "")
+	noisy := mustMintCellS3(t, "sbx_noisy", "org_1", "")
+	quiet := mustMintCellS3(t, "sbx_quiet", "org_2", "")
 	srv := httptest.NewServer(g)
 	t.Cleanup(func() { close(block); srv.Close() })
 
@@ -1162,7 +1162,7 @@ func TestGatewayReusesProviderConnections(t *testing.T) {
 	// The gateway under test must use the same transport the real one does, or
 	// this measures httptest's client rather than the gateway's pool.
 	g.client = &http.Client{Timeout: 30 * time.Second, Transport: cellS3Transport()}
-	id, _ := mintCellS3Identity("sbx_reuse", "org_1", "")
+	id := mustMintCellS3(t, "sbx_reuse", "org_1", "")
 	srv := httptest.NewServer(g)
 	t.Cleanup(srv.Close)
 
