@@ -1,0 +1,606 @@
+//go:build linux
+
+package main
+
+// This file is the only path from a JuiceFS volume to a sandbox export.  A
+// string-prefix check, EvalSymlinks, or Lstat walk is not a confinement
+// primitive: a sandbox can replace a component with a symlink after the check
+// and before mount(2).  openat2 pins the exact directory descriptor while
+// rejecting traversal, symlinks and procfs magic links in the kernel.
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+)
+
+type juicefsConfinedExport struct{ fd int }
+
+// juicefsObjectStoreHealthProbe uses a fixed hidden sentinel rather than an
+// S3 command-line probe.  The root JuiceFS mount is the only caller-visible
+// namespace coordinate, and every lookup below it is pinned by openat2.  The
+// sentinel is intentionally not tenant-derived and can never be exported to a
+// sandbox: `/system` is outside every authorized volume `live` directory.
+func juicefsObjectStoreHealthProbe(c juicefsConfig) error {
+	rootFD, err := unix.Open(c.MountRoot, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("JuiceFS root mount is unavailable for object health probe")
+	}
+	defer unix.Close(rootFD)
+	parent := rootFD
+	for _, part := range []string{"system", "health"} {
+		if err := unix.Mkdirat(parent, part, 0o700); err != nil && err != unix.EEXIST {
+			if parent != rootFD {
+				_ = unix.Close(parent)
+			}
+			return errors.New("JuiceFS object health namespace is unavailable")
+		}
+		next, err := unix.Openat2(parent, part, &unix.OpenHow{
+			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+		})
+		if parent != rootFD {
+			_ = unix.Close(parent)
+		}
+		if err != nil {
+			return errors.New("JuiceFS object health namespace is unsafe")
+		}
+		parent = next
+	}
+	defer unix.Close(parent)
+	const sentinel = ".platinum-object-health-v1"
+	fd, err := unix.Openat2(parent, sentinel, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Mode:    0o600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return errors.New("JuiceFS object health sentinel is unavailable")
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errors.New("JuiceFS object health sentinel is unsafe")
+	}
+	// A fixed digest avoids putting an identity, host path, timestamp, object
+	// coordinate, or random token in a log. The fsync+syncfs+pread sequence is
+	// still a positive write-through/read-after-write probe of this client.
+	digest := sha256.Sum256([]byte("platinum-juicefs-object-health-v1"))
+	if err := unix.Ftruncate(fd, 0); err != nil {
+		return errors.New("JuiceFS object health sentinel cannot be truncated")
+	}
+	if n, err := unix.Pwrite(fd, digest[:], 0); err != nil || n != len(digest) {
+		return errors.New("JuiceFS object health sentinel write failed")
+	}
+	if err := unix.Fsync(fd); err != nil {
+		return errors.New("JuiceFS object health sentinel fsync failed")
+	}
+	if err := unix.Syncfs(fd); err != nil {
+		return errors.New("JuiceFS object health sentinel syncfs failed")
+	}
+	got := make([]byte, len(digest))
+	if n, err := unix.Pread(fd, got, 0); err != nil || n != len(got) {
+		return errors.New("JuiceFS object health sentinel readback failed")
+	}
+	if string(got) != string(digest[:]) {
+		return errors.New("JuiceFS object health sentinel checksum mismatch")
+	}
+	return nil
+}
+
+// juicefsGitWorktreeEntryTooLarge resolves an index pathname from a pinned
+// workspace descriptor.  It does not use os.Stat on a guest-controlled string:
+// Git tracks symlinks as symlinks, and a host-side policy check must never turn
+// one into an outside-the-worktree stat/read side channel.
+func juicefsGitWorktreeEntryTooLarge(rootFD int, name string, max int64) (bool, error) {
+	if rootFD < 0 || name == "" || !utf8.ValidString(name) || strings.HasPrefix(name, "/") || strings.ContainsRune(name, '\x00') {
+		return false, errors.New("invalid Git worktree path")
+	}
+	parts := strings.Split(name, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false, errors.New("invalid Git worktree path")
+		}
+	}
+	parentFD := rootFD
+	if len(parts) > 1 {
+		fd, err := unix.Openat2(rootFD, strings.Join(parts[:len(parts)-1], "/"), &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+		})
+		if err != nil {
+			return false, errors.New("Git worktree parent is unsafe")
+		}
+		defer unix.Close(fd)
+		parentFD = fd
+	}
+	var before unix.Stat_t
+	if err := unix.Fstatat(parentFD, parts[len(parts)-1], &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return false, errors.New("Git worktree entry is unavailable")
+	}
+	if before.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return false, nil
+	}
+	if before.Mode&unix.S_IFMT != unix.S_IFREG {
+		return false, nil
+	}
+	fd, err := unix.Openat2(parentFD, parts[len(parts)-1], &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return false, errors.New("Git worktree entry changed during policy check")
+	}
+	defer unix.Close(fd)
+	var pinned unix.Stat_t
+	if err := unix.Fstat(fd, &pinned); err != nil || pinned.Mode&unix.S_IFMT != unix.S_IFREG || pinned.Ino != before.Ino || pinned.Dev != before.Dev {
+		return false, errors.New("Git worktree entry changed during policy check")
+	}
+	return pinned.Size > max, nil
+}
+
+func (e *juicefsConfinedExport) Close() {
+	if e != nil && e.fd >= 0 {
+		_ = unix.Close(e.fd)
+		e.fd = -1
+	}
+}
+
+func openJuiceFSConfinedExport(c juicefsConfig, m juicefsAttachmentMeta) (*juicefsConfinedExport, error) {
+	if err := validateSharedSubpath(m.Subpath); err != nil {
+		return nil, err
+	}
+	// MountRoot comes solely from root-owned configuration. O_NOFOLLOW protects
+	// the first lookup, while the complete fixed stable-ID path below is opened
+	// relative to that descriptor with RESOLVE_BENEATH|NO_SYMLINKS.
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	parts := []string{"orgs", m.OrganizationID, "volumes", m.VolumeID, "live"}
+	if m.Subpath != "" {
+		parts = append(parts, strings.Split(m.Subpath, "/")...)
+	}
+	fd, err := unix.Openat2(rootFD, strings.Join(parts, "/"), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return nil, errors.New("JuiceFS attachment subpath is unavailable or escapes its authorized directory")
+	}
+	return &juicefsConfinedExport{fd: fd}, nil
+}
+
+// ensureJuiceFSGitWorkspace creates only a CP-derived workspace below the
+// authorized volume live directory. Every component is opened with openat2;
+// a sandbox-created symlink or swap cannot redirect a host-side git command.
+func ensureJuiceFSGitWorkspace(c juicefsConfig, orgID, volumeID, workspaceID string) (*juicefsConfinedExport, error) {
+	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "volume_id": volumeID, "workspace_id": workspaceID}); err != nil {
+		return nil, err
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("JuiceFS mount root is unavailable")
+	}
+	parent := rootFD
+	parts := []string{"orgs", orgID, "volumes", volumeID, "live", "workspaces", workspaceID}
+	for _, part := range parts {
+		if err := unix.Mkdirat(parent, part, 0o700); err != nil && err != unix.EEXIST {
+			if parent != rootFD {
+				_ = unix.Close(parent)
+			}
+			_ = unix.Close(rootFD)
+			return nil, errors.New("JuiceFS git workspace cannot be created")
+		}
+		next, err := unix.Openat2(parent, part, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+		if parent != rootFD {
+			_ = unix.Close(parent)
+		}
+		if err != nil {
+			_ = unix.Close(rootFD)
+			return nil, errors.New("JuiceFS git workspace is unavailable or escapes its authorized volume")
+		}
+		parent = next
+	}
+	_ = unix.Close(rootFD)
+	return &juicefsConfinedExport{fd: parent}, nil
+}
+
+// openJuiceFSGitWorkspace is used after create. Unlike ensure it never makes
+// a directory, so a replayed delete/checkpoint cannot manufacture a workspace
+// and then report success. The descriptor pins the exact object beneath the
+// stable org/volume root against symlink replacement races.
+func openJuiceFSGitWorkspace(c juicefsConfig, orgID, volumeID, workspaceID string) (*juicefsConfinedExport, error) {
+	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "volume_id": volumeID, "workspace_id": workspaceID}); err != nil {
+		return nil, err
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	parts := []string{"orgs", orgID, "volumes", volumeID, "live", "workspaces", workspaceID}
+	fd, err := unix.Openat2(rootFD, strings.Join(parts, "/"), &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return nil, errors.New("JuiceFS Git workspace is unavailable or escapes its authorized volume")
+	}
+	return &juicefsConfinedExport{fd: fd}, nil
+}
+
+// juicefsOpenRelativeDirectory opens a host-derived directory below the
+// JuiceFS mount without permitting a caller-controlled path component.  It is
+// used by destructive workspace cleanup as well as exports: `os.RemoveAll` on
+// a textual path would re-resolve intermediate components after validation.
+func juicefsOpenRelativeDirectory(c juicefsConfig, parts []string) (int, error) {
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, errors.New("JuiceFS mount root is unavailable")
+	}
+	fd, err := unix.Openat2(rootFD, strings.Join(parts, "/"), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	_ = unix.Close(rootFD)
+	if err != nil {
+		return -1, errors.New("JuiceFS derived directory is unavailable or escapes confinement")
+	}
+	return fd, nil
+}
+
+func juicefsOpenDerivedPath(c juicefsConfig, parts []string) (*juicefsConfinedExport, error) {
+	if len(parts) == 0 {
+		return nil, errors.New("empty confined JuiceFS path")
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.Contains(part, "/") || strings.ContainsRune(part, '\x00') {
+			return nil, errors.New("invalid confined JuiceFS path")
+		}
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, strings.Join(parts, "/"), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return nil, errors.New("derived JuiceFS path is unavailable or unsafe")
+	}
+	return &juicefsConfinedExport{fd: fd}, nil
+}
+
+func juicefsConfinedRelativeAbsent(c juicefsConfig, parts []string) (bool, error) {
+	if len(parts) == 0 {
+		return false, errors.New("empty confined JuiceFS path")
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, strings.Join(parts, "/"), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS path absence cannot be proven")
+	}
+	_ = unix.Close(fd)
+	return false, nil
+}
+
+// juicefsRmrSkipTrashRelative keeps the exact derived directory descriptor
+// pinned throughout the client invocation. `/proc/<agent>/fd/N` resolves to
+// that pinned object, so a guest cannot swap an intermediate component between
+// validation and `juicefs rmr --skip-trash`.
+func juicefsRmrSkipTrashRelative(c juicefsConfig, parts []string) error {
+	export, err := juicefsOpenDerivedPath(c, parts)
+	if err != nil {
+		absent, absentErr := juicefsConfinedRelativeAbsent(c, parts)
+		if absentErr == nil && absent {
+			return nil
+		}
+		return err
+	}
+	defer export.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	target := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), export.fd)
+	if _, err := juicefsCommand(ctx, c, "rmr", "--skip-trash", target); err != nil {
+		return juicefsPostEffectUncertain("skip-trash cleanup", err)
+	}
+	absent, err := juicefsConfinedRelativeAbsent(c, parts)
+	if err != nil || !absent {
+		return juicefsPostEffectUncertain("skip-trash absence readback", errors.New("JuiceFS cleanup absence is not proven"))
+	}
+	return nil
+}
+
+// juicefsRemoveTreeAt removes an already-confined tree by descriptor.  It
+// never follows a sandbox-created symlink: a symlink is removed as a leaf and
+// every directory is opened with NO_SYMLINKS before its entries are visited.
+// Returning an error is deliberately ambiguous/fail-closed; callers retain
+// their control-plane quota and recovery record rather than claiming cleanup.
+func juicefsRemoveTreeAt(parentFD int, name string) error {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return errors.New("invalid confined cleanup entry")
+	}
+	fd, err := unix.Openat2(parentFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return errors.New("confined cleanup target is unavailable or unsafe")
+	}
+	f := os.NewFile(uintptr(fd), "juicefs-confined-cleanup")
+	if f == nil {
+		_ = unix.Close(fd)
+		return errors.New("confined cleanup descriptor is unavailable")
+	}
+	entries, readErr := f.ReadDir(-1)
+	if readErr != nil {
+		_ = f.Close()
+		return errors.New("confined cleanup directory cannot be read")
+	}
+	for _, entry := range entries {
+		entryName := entry.Name()
+		if entryName == "" || entryName == "." || entryName == ".." || strings.Contains(entryName, "/") {
+			_ = f.Close()
+			return errors.New("confined cleanup found an invalid entry")
+		}
+		child, childErr := unix.Openat2(fd, entryName, &unix.OpenHow{
+			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+		})
+		if childErr == nil {
+			_ = unix.Close(child)
+			if err := juicefsRemoveTreeAt(fd, entryName); err != nil {
+				_ = f.Close()
+				return err
+			}
+			continue
+		}
+		// A non-directory (including a malicious symlink) is safely unlinked
+		// relative to the pinned parent.  ELOOP is intentionally *not* opened.
+		if err := unix.Unlinkat(fd, entryName, 0); err != nil {
+			_ = f.Close()
+			return errors.New("confined cleanup leaf cannot be removed")
+		}
+	}
+	if err := f.Close(); err != nil {
+		return errors.New("confined cleanup descriptor cannot be closed")
+	}
+	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil {
+		return errors.New("confined cleanup directory cannot be removed")
+	}
+	return nil
+}
+
+// juicefsPurgeGitWorkspace removes exactly one detached workspace's
+// guest-visible tree and host-only Git directory with `rmr --skip-trash` over
+// pinned descriptors. IDs come only from the control-plane request; no path is
+// accepted. The parent project/bare refs remain, preserving branch/audit
+// history and avoiding a surprise destructive project cleanup when one
+// retained workspace is explicitly discarded.
+func juicefsPurgeGitWorkspace(c juicefsConfig, orgID, volumeID, projectID, workspaceID string) error {
+	if err := validateJuiceFSIDs(map[string]string{
+		"organization_id": orgID, "volume_id": volumeID, "project_id": projectID, "workspace_id": workspaceID,
+	}); err != nil {
+		return err
+	}
+	if err := juicefsRmrSkipTrashRelative(c, []string{"orgs", orgID, "volumes", volumeID, "live", "workspaces", workspaceID}); err != nil {
+		return err
+	}
+	if err := juicefsRmrSkipTrashRelative(c, []string{"system", "git", projectID + ".git", "workspaces", workspaceID + ".git"}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// juicefsGitProjectDeletePreflight verifies the root-only identity marker and
+// proves that no hidden workspace gitdir remains before the whole canonical
+// project repository is removed.  The CP is authoritative for workspace rows;
+// this is deliberately a second descriptor-pinned fence so a stale row or a
+// cross-org project-ID collision cannot turn a project delete into recursive
+// removal of another tenant's hidden repository.
+func juicefsGitProjectDeletePreflight(c juicefsConfig, orgID, projectID string) error {
+	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "project_id": projectID}); err != nil {
+		return err
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	projectFD, err := unix.Openat2(rootFD, strings.Join([]string{"system", "git", projectID + ".git"}, "/"), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return errors.New("canonical Git project is unavailable or unsafe")
+	}
+	defer unix.Close(projectFD)
+	markerFD, err := unix.Openat2(projectFD, ".platinum-org", &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return errors.New("canonical Git project ownership marker is unavailable")
+	}
+	marker := os.NewFile(uintptr(markerFD), "juicefs-git-project-marker")
+	if marker == nil {
+		_ = unix.Close(markerFD)
+		return errors.New("canonical Git project ownership marker is unavailable")
+	}
+	markerBytes, readErr := io.ReadAll(io.LimitReader(marker, 257))
+	closeErr := marker.Close()
+	if readErr != nil || closeErr != nil || len(markerBytes) > 256 || strings.TrimSpace(string(markerBytes)) != orgID {
+		return errors.New("canonical Git project ownership marker conflicts")
+	}
+	workspacesFD, err := unix.Openat2(projectFD, "workspaces", &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("canonical Git project workspace fence is unavailable")
+	}
+	workspaces := os.NewFile(uintptr(workspacesFD), "juicefs-git-project-workspaces")
+	if workspaces == nil {
+		_ = unix.Close(workspacesFD)
+		return errors.New("canonical Git project workspace fence is unavailable")
+	}
+	entries, readErr := workspaces.ReadDir(1)
+	closeErr = workspaces.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return errors.New("canonical Git project workspace fence cannot be read")
+	}
+	if closeErr != nil {
+		return errors.New("canonical Git project workspace fence cannot be closed")
+	}
+	if len(entries) != 0 {
+		return errors.New("canonical Git project still has hidden workspace metadata")
+	}
+	return nil
+}
+
+// juicefsCanonicalVolumeAbsent proves an exact stable-ID volume is gone
+// without following a potentially malicious component. A missing path is the
+// only successful result; EACCES, I/O and all other failures remain uncertain.
+func juicefsCanonicalVolumeAbsent(c juicefsConfig, orgID, volumeID string) (bool, error) {
+	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "volume_id": volumeID}); err != nil {
+		return false, err
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, strings.Join([]string{"orgs", orgID, "volumes", volumeID}, "/"), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS volume absence cannot be proven")
+	}
+	_ = unix.Close(fd)
+	return false, nil
+}
+
+// juicefsVolumeHasWorkspaceMarker is a final host-side deletion fence. The
+// control plane normally blocks a volume with live/retained Git workspaces,
+// but a stale/corrupt control-plane row must not let a host recursively erase
+// a guest-visible workspace that still has hidden Git metadata/branch state.
+// Any unreadable/symlinked directory is uncertainty, never an absence proof.
+func juicefsVolumeHasWorkspaceMarker(c juicefsConfig, orgID, volumeID string) (bool, error) {
+	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "volume_id": volumeID}); err != nil {
+		return false, err
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, strings.Join([]string{"orgs", orgID, "volumes", volumeID, "live", "workspaces"}, "/"), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS workspace deletion fence cannot be read")
+	}
+	f := os.NewFile(uintptr(fd), "juicefs-workspace-fence")
+	if f == nil {
+		_ = unix.Close(fd)
+		return false, errors.New("JuiceFS workspace deletion fence is unavailable")
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(1)
+	// io.EOF is the only empty-directory proof. Any other error is ambiguous.
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, errors.New("JuiceFS workspace deletion fence cannot be read")
+	}
+	return len(entries) > 0, nil
+}
+
+func bindJuiceFSConfinedExport(source *juicefsConfinedExport, target string, readOnly bool) error {
+	if source == nil || source.fd < 0 {
+		return errors.New("JuiceFS attachment source descriptor is unavailable")
+	}
+	// Mount resolves /proc/self/fd in this process. The descriptor has already
+	// pinned the exact inode, so a concurrent rename/symlink swap cannot alter
+	// what is exported. This is deliberately not an exec("mount", path): an
+	// external process would re-resolve a caller-visible pathname.
+	fdPath := "/proc/self/fd/" + strconv.Itoa(source.fd)
+	if err := unix.Mount(fdPath, target, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("create JuiceFS attachment bind export: %w", err)
+	}
+	if readOnly {
+		flags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC)
+		if err := unix.Mount("", target, "", flags, ""); err != nil {
+			_ = unix.Unmount(target, 0)
+			return fmt.Errorf("make JuiceFS attachment read-only: %w", err)
+		}
+	}
+	return nil
+}
+
+func unmountJuiceFSExport(target string) error {
+	if err := unix.Unmount(target, 0); err != nil {
+		return fmt.Errorf("JuiceFS export unmount failed: %w", err)
+	}
+	return nil
+}
+
+// remountJuiceFSExportReadOnly changes only an already-pinned bind export.
+// It never resolves a guest-derived source path and deliberately leaves the
+// virtio-fs device and its guest mount in place.  That is the checkpoint
+// barrier: after guest fsfreeze, the host bind becomes a second write fence
+// before a clone begins.
+func remountJuiceFSExportReadOnly(target string, readOnly bool) error {
+	flags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC)
+	if readOnly {
+		flags |= unix.MS_RDONLY
+	}
+	if err := unix.Mount("", target, "", flags, ""); err != nil {
+		return fmt.Errorf("remount JuiceFS attachment export: %w", err)
+	}
+	actual, err := juicefsExportReadOnly(target)
+	if err != nil {
+		return err
+	}
+	if actual != readOnly {
+		return errors.New("JuiceFS attachment export remount mode cannot be verified")
+	}
+	return nil
+}
+
+func juicefsExportReadOnly(target string) (bool, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(target, &st); err != nil {
+		return false, fmt.Errorf("inspect JuiceFS attachment export remount: %w", err)
+	}
+	return st.Flags&unix.ST_RDONLY != 0, nil
+}

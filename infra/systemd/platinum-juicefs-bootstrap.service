@@ -1,0 +1,19 @@
+[Unit]
+Description=Platinum Development JuiceFS bootstrap
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/platinum/juicefs.env
+ExecStart=/opt/platinum/infra/scripts/juicefs-bootstrap.sh
+TimeoutStartSec=90s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectSystem=strict
+ReadWritePaths=/var/lib/platinum /var/log/platinum /etc/platinum

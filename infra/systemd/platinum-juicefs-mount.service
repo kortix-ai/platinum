@@ -1,0 +1,32 @@
+[Unit]
+Description=Platinum Development host-only JuiceFS mount
+After=network-online.target platinum-juicefs-bootstrap.service
+Requires=platinum-juicefs-bootstrap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/platinum/juicefs.env
+ExecStart=/opt/platinum/infra/scripts/juicefs-mount.sh
+ExecStop=/opt/platinum/infra/scripts/juicefs-umount.sh
+TimeoutStartSec=60s
+TimeoutStopSec=45s
+# Never let systemd hide an unresolved JuiceFS umount/flush by SIGKILLing the
+# mount client after its bounded stop hook. It remains failed for reconciliation
+# and operator evidence instead.
+SendSIGKILL=no
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectSystem=strict
+ReadWritePaths=/var/lib/platinum /var/log/platinum /etc/platinum
+
+[Install]
+WantedBy=multi-user.target

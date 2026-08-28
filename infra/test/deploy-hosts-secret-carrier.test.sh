@@ -65,6 +65,10 @@ printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$fixture/bin/rsync"
 printf '%s\n' '#!/usr/bin/env bash' 'shift' 'bash -n <<< "$*"' > "$fixture/bin/ssh"
 chmod +x "$fixture/bin/file" "$fixture/bin/rsync" "$fixture/bin/ssh"
 PT_PROMOTE_SECRET_CARRIER=1 PATH="$fixture/bin:$PATH" \
-  "$fixture/repo/infra/deploy-hosts.sh" test-host >/dev/null
+  "$fixture/repo/infra/deploy-hosts.sh" test-host >"$fixture/stdout" 2>"$fixture/stderr"
+# The SSH body is double-quoted by the caller. Its comments and remote command
+# substitutions must remain inert locally; a previous unescaped backtick made
+# this fixture execute an operator-side command before fake ssh received it.
+[ ! -s "$fixture/stderr" ] || { cat "$fixture/stderr" >&2; exit 1; }
 
 printf 'deploy-hosts-secret-carrier: pass\n'

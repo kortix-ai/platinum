@@ -1,0 +1,18 @@
+[Unit]
+Description=Platinum Development JuiceFS mount and cache health check
+After=platinum-juicefs-mount.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/platinum/juicefs.env
+ExecStart=/opt/platinum/infra/scripts/juicefs-health.sh
+TimeoutStartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectSystem=strict
+ReadWritePaths=/var/lib/platinum /var/log/platinum /etc/platinum
