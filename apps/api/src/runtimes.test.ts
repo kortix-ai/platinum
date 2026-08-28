@@ -73,11 +73,16 @@ test('the microVM path stays implicit — registering it would be the overhaul t
   expect(runtimeAvailable('microvm')).toBe(true); // …and it is still the one that boots
 });
 
-test('a registered backend does NOT make its runtime bootable', () => {
-  // Registration buys the capability gate (runtimeGate.ts). Booting is a
-  // separate switch, and conflating them is how a half-built runtime ships.
+test('registration and bootability are separate switches', () => {
+  // They were flipped at different times on purpose — the capability gate was
+  // useful for weeks before the boot path was. Conflating them is how a
+  // half-built runtime ships, so the registry keeps them apart even now that
+  // both are on for cell.
   expect(BACKENDS.cell).toBeTruthy();
-  expect(runtimeAvailable('cell')).toBe(false);
+  expect(RUNTIMES.cell.status).toBe('available');
+  // …and the one that is registered-but-not-bootable still behaves that way.
+  expect(BACKENDS.wasm).toBeUndefined();
+  expect(runtimeAvailable('wasm')).toBe(false);
 });
 
 // ── durable cells (celld) ───────────────────────────────────────────────────
@@ -86,10 +91,19 @@ test('a registered backend does NOT make its runtime bootable', () => {
 // gated exactly like wasm, and its capability shape is the OPPOSITE of wasm's
 // because durability is the product.
 
-test('cell is registered but PLANNED — create gates 501, never boots as a microVM', () => {
+// Flipped to 'available' on 2026-08-28, once three things were true together:
+// the host gateway that scopes a cell's storage existed, the agent advertised
+// the isolate runner only when it could actually run one, and the create path
+// refused a template that does not run celld. Any one of those missing makes
+// 'available' a promise the platform cannot keep.
+test('cell is BOOTABLE, and still lands on no host that has not said it can run one', () => {
   expect(knownRuntime('cell')).toBe(true);
-  expect(runtimeAvailable('cell')).toBe(false);
+  expect(runtimeAvailable('cell')).toBe(true);
+  // The runner kind is what keeps it off a host that never advertised it — the
+  // status flip does not weaken that, and this is the assertion that says so.
   expect(RUNTIMES.cell.runnerKind).not.toBe('microvm');
+  expect(hostSupportsRuntime({ metadata: null }, 'cell')).toBe(false);
+  expect(hostSupportsRuntime({ metadata: { runnerKinds: ['microvm'] } }, 'cell')).toBe(false);
 });
 
 test('a cell is DURABLE — the whole reason it is not the wasm entry', () => {

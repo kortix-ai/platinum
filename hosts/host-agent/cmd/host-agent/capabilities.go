@@ -588,10 +588,25 @@ func capabilityWatcher(ctx context.Context) {
 // be a worse copy of one that already exists.
 //
 // A second entry belongs here only when this agent can actually LAUNCH that
-// runner. "isolate" (celld cells, infra/celld/) is the next one, and it is
-// absent on purpose: advertising a runner the agent cannot start would attract
-// sandboxes it must then fail. See infra/celld/PEERING.md.
+// runner. Advertising one it cannot start would attract sandboxes it must then
+// fail — the scheduler would place them here and every create would 500.
+//
+// "isolate" is a celld cell runner (infra/celld/). What this host must have for
+// one to work at all is a PROVIDER CREDENTIAL: a cell's entire state lives in
+// object storage, reached through the on-host gateway, and a host with no
+// PT_S3_* has nothing to point the guest at. Without it the gateway refuses to
+// start (cell_s3_forward.go) and prepareCellStorage fails the spawn — so a host
+// in that state must not attract cells in the first place.
+//
+// Everything else a cell needs is already proven by verifyRuntimeCapabilities
+// above, because a cell runner IS a microVM with celld inside it: the
+// hypervisor stays the tenant boundary, exactly as celld's own docs require
+// ("not safe for hostile multi-tenant use").
 func advertisedRunnerKinds() []string {
 	kinds := []string{"microvm"}
+	if cfg := cellS3ConfigFromEnv(); cfg.Bucket != "" && cfg.Endpoint != "" &&
+		cfg.AccessKey != "" && cfg.SecretKey != "" && cfg.Region != "" {
+		kinds = append(kinds, "isolate")
+	}
 	return kinds
 }

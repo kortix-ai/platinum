@@ -39,9 +39,13 @@ test('cell IS registered, and that asymmetry is the point', () => {
   expect(BACKENDS.cell!.runtime).toBe('cell');
 });
 
-test('registration does NOT make a runtime bootable', () => {
-  // The two are separate on purpose: the gate is useful before the boot path is.
-  expect(RUNTIMES.cell.status).toBe('planned');
+test('registration and bootability stayed separate switches', () => {
+  // The gate was useful before the boot path was, and they were flipped at
+  // different times because of it. Both are on for cell now; `wasm` is the
+  // entry that still proves the two are not the same thing.
+  expect(RUNTIMES.cell.status).toBe('available');
+  expect(BACKENDS.wasm).toBeUndefined();
+  expect(RUNTIMES.wasm.status).toBe('planned');
 });
 
 test('a declared-false capability REFUSES rather than doing something surprising', async () => {

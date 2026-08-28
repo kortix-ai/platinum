@@ -78,3 +78,58 @@ test('no envVars at all is not an error', () => {
   expect(rejectedCellEnvKeys('cell', null)).toEqual([]);
   expect(rejectedCellEnvKeys('cell', undefined)).toEqual([]);
 });
+
+// ── the template a cell must run ────────────────────────────────────────────
+
+import { cellTemplateRefusal, cellTemplateAllowlist } from './cellStorage';
+
+test('a microVM takes any template — this constrains only host-managed runtimes', () => {
+  expect(cellTemplateRefusal('microvm', 'ubuntu-22')).toBeNull();
+  expect(cellTemplateRefusal(undefined, 'anything')).toBeNull();
+  expect(cellTemplateRefusal('microvm', null)).toBeNull();
+});
+
+test('a cell requires a template that actually runs a cell runner', () => {
+  expect(cellTemplateRefusal('cell', 'pt-celld')).toBeNull();
+  const r = cellTemplateRefusal('cell', 'ubuntu-22');
+  expect(r).toBeTruthy();
+  expect(r).toContain('ubuntu-22');
+  expect(r).toContain('pt-celld');
+});
+
+test('a missing template is refused too — the quiet failure is the dangerous one', () => {
+  // Without this, the box boots, reports running, and answers nothing on its
+  // port, while the registry advertises capabilities nothing implements.
+  expect(cellTemplateRefusal('cell', null)).toBeTruthy();
+  expect(cellTemplateRefusal('cell', '   ')).toBeTruthy();
+});
+
+test('an org-scoped inline build of the right template is accepted', () => {
+  // Inline builds are named org_X__<name>; comparing only the whole string
+  // would refuse a legitimate per-org build of the very template we require.
+  expect(cellTemplateRefusal('cell', 'org_ABC__pt-celld')).toBeNull();
+});
+
+test('it is an ALLOWLIST, not a substring match', () => {
+  // "does the name contain celld" is guessable by any caller who names their
+  // template my-celld-thing. The point is to know, not to hope.
+  for (const name of ['my-celld-thing', 'pt-celld-evil', 'celld', 'pt-celldx']) {
+    expect(cellTemplateRefusal('cell', name), name).toBeTruthy();
+  }
+});
+
+test('the allowlist is operator-configurable and defaults to pt-celld', () => {
+  const prev = process.env.PT_CELL_TEMPLATES;
+  try {
+    delete process.env.PT_CELL_TEMPLATES;
+    expect(cellTemplateAllowlist()).toEqual(['pt-celld']);
+    process.env.PT_CELL_TEMPLATES = 'pt-celld, pt-celld-next ,';
+    expect(cellTemplateAllowlist()).toEqual(['pt-celld', 'pt-celld-next']);
+    expect(cellTemplateRefusal('cell', 'pt-celld-next')).toBeNull();
+    process.env.PT_CELL_TEMPLATES = '   ';
+    expect(cellTemplateAllowlist()).toEqual(['pt-celld']);
+  } finally {
+    if (prev === undefined) delete process.env.PT_CELL_TEMPLATES;
+    else process.env.PT_CELL_TEMPLATES = prev;
+  }
+});

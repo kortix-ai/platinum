@@ -38,7 +38,7 @@ import {
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
-import { rejectedCellEnvKeys } from '../cellStorage';
+import { rejectedCellEnvKeys, cellTemplateRefusal } from '../cellStorage';
 import { requiredCapability, runtimeRefusal } from '../runtimeGate';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2259,6 +2259,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
+    }
+    // A cell's RUNTIME declares a contract — a celld node, listening,
+    // replicating to the bucket the host points it at — and the TEMPLATE is
+    // what provides the binary that honours it. Nothing ties the two together
+    // automatically, so `runtime: 'cell'` on a plain Ubuntu image would boot a
+    // microVM running no celld at all, and every capability the registry
+    // advertises for a cell becomes a lie the API is telling on its behalf.
+    //
+    // Refused here rather than left to fail later, because the later failure is
+    // the quiet kind: the box boots, reports running, and answers nothing on its
+    // port. See cellTemplateRefusal in src/cellStorage.ts.
+    const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
+    if (tplRefusal) {
+      return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
     }
     // Parent resolution. The parent must be a live sandbox the CALLER can see,
     // which is what keeps a subtree inside one tenant: we match on org_id here
@@ -4664,6 +4678,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sched = await schedule({
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
       gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: (sbx as any).runtime,
       family, minSecretPolicyV,
       requiredSharedVolumeFingerprint,
     });
@@ -4936,6 +4952,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
+              // Re-place onto a host that can RUN this backend, not merely fit it.
+              runtime: (sbx as any).runtime,
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV,
@@ -5093,6 +5111,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            // Re-place onto a host that can RUN this backend, not merely fit it.
+            runtime: (sbx as any).runtime,
             family: origHost?.family || null,
             minSecretPolicyV,
             requiredSharedVolumeFingerprint,
@@ -6173,6 +6193,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            // Re-place onto a host that can RUN this backend, not merely fit it.
+            runtime: (sbx as any).runtime,
             family, minSecretPolicyV,
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
@@ -6342,6 +6364,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             const placement = await scheduleOnHost(replicas[0].hostId, {
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0, minSecretPolicyV,
+              // A warm replica is still a NAMED host that has to be able to run
+              // this backend. The replica was chosen for its warm rootfs, which
+              // says nothing about which runners the host advertises.
+              runtime: (sbx as any).runtime,
               requiredVsockCid: sbx.vsockCid,
               requiredSharedVolumeFingerprint,
             });
@@ -6356,6 +6382,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            // Re-place onto a host that can RUN this backend, not merely fit it.
+            runtime: (sbx as any).runtime,
             family, minSecretPolicyV,
             // When the source is only unusable FOR THIS BOX — its guest address
             // is held by a live neighbour — the host is otherwise healthy and

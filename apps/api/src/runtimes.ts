@@ -144,7 +144,7 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
   cell: {
     key: 'cell',
     label: 'Durable cell',
-    status: 'planned',
+    status: 'available',
     description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — registered type, backend not yet implemented (create returns 501).',
     runnerKind: 'isolate',
     isolation: 'v8-isolate',

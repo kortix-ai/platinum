@@ -86,13 +86,26 @@ test('FENCE: flipping a second runtime to available requires the relocation call
   const missing: string[] = [];
   for (const rel of RELOCATION_SOURCES) {
     const src = readFileSync(join(import.meta.dir, rel), 'utf8');
+    const lines = src.split('\n');
     for (const marker of ['schedule({', 'scheduleOnHost(']) {
       let i = src.indexOf(marker);
       while (i >= 0) {
+        const lineNo = src.slice(0, i).split('\n').length;
+        // PROSE IS NOT A CALL SITE. These files explain themselves at length,
+        // and several comments name scheduleOnHost() while describing what it
+        // already did. Flagging those trains the reader to ignore this test,
+        // which is worse than not having it. Narrow on purpose — only a line
+        // that STARTS as a comment is skipped, so a real call with a trailing
+        // comment is still caught.
+        const trimmed = (lines[lineNo - 1] ?? '').trimStart();
+        if (trimmed.startsWith('//') || trimmed.startsWith('*')) {
+          i = src.indexOf(marker, i + 1);
+          continue;
+        }
         // The call's argument object: enough of it to see the fields listed.
         const window = src.slice(i, i + 600);
         if (!/\bruntime\b/.test(window)) {
-          missing.push(`${rel}:${src.slice(0, i).split('\n').length} (${marker})`);
+          missing.push(`${rel}:${lineNo} (${marker})`);
         }
         i = src.indexOf(marker, i + 1);
       }

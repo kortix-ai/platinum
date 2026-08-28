@@ -67,3 +67,47 @@ export function rejectedCellEnvKeys(
   const managed = new Set(CELL_MANAGED_ENV_KEYS.map((k) => k.toLowerCase()));
   return Object.keys(envVars).filter((k) => managed.has(k.toLowerCase())).sort();
 }
+
+
+// ── the template a cell must run ────────────────────────────────────────────
+//
+// `runtime: 'cell'` is a CONTRACT: a celld node, listening, replicating to the
+// bucket the host points it at. The runtime declares that contract; the
+// TEMPLATE provides the binary that honours it. Nothing ties the two together
+// automatically, so without this check `runtime: 'cell'` on a plain Ubuntu
+// image produces a microVM that runs no celld at all — and every capability the
+// registry advertises for a cell becomes a lie the API is telling on its behalf.
+//
+// The failure would be quiet in the worst way: the box boots, reports running,
+// and answers nothing on its port.
+//
+// An ALLOWLIST rather than a substring match on the template name. "does it
+// contain celld" is guessable by any caller who names their template
+// `my-celld-thing`, and the point is to know rather than to hope.
+const DEFAULT_CELL_TEMPLATES = ['pt-celld'];
+
+export function cellTemplateAllowlist(): string[] {
+  const raw = (process.env.PT_CELL_TEMPLATES ?? '').trim();
+  if (!raw) return DEFAULT_CELL_TEMPLATES;
+  return raw.split(',').map((t) => t.trim()).filter(Boolean);
+}
+
+// Returns null when the pairing is acceptable, or the reason it is not.
+export function cellTemplateRefusal(
+  runtimeKey: string | null | undefined,
+  templateName: string | null | undefined,
+): string | null {
+  const runtime = runtimeKey || DEFAULT_RUNTIME;
+  if (!storageIsHostManaged(runtime)) return null;
+  const allowed = cellTemplateAllowlist();
+  const name = (templateName ?? '').trim();
+  if (!name) {
+    return `runtime '${runtime}' requires a template that runs a cell runner (one of: ${allowed.join(', ')})`;
+  }
+  // Templates are addressed by name and by id; an org-scoped inline build is
+  // `org_X__<name>`, so compare on the trailing segment as well as the whole.
+  const tail = name.includes('__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+  if (allowed.includes(name) || allowed.includes(tail)) return null;
+  return `runtime '${runtime}' requires a template that runs a cell runner `
+    + `(one of: ${allowed.join(', ')}); got '${name}'`;
+}

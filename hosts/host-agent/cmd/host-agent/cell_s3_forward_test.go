@@ -679,3 +679,62 @@ func TestGatewayOverheadIsSmallEnoughToIgnore(t *testing.T) {
 		t.Fatalf("the gateway added %.2fms p50 to a loopback PUT — something is buffering or re-hashing", added)
 	}
 }
+
+// A host advertises the isolate runner only when it can actually run one. The
+// scheduler places on this answer, so advertising a runner this host cannot
+// start turns a placement into a guaranteed spawn failure.
+func TestIsolateIsAdvertisedOnlyWithAProviderCredential(t *testing.T) {
+	full := map[string]string{
+		"PT_S3_ENDPOINT":   "https://s3.fr-par.scw.cloud",
+		"PT_S3_REGION":     "fr-par",
+		"PT_S3_BUCKET":     "bkt",
+		"PT_S3_ACCESS_KEY": "ak",
+		"PT_S3_SECRET_KEY": "sk",
+	}
+	setEnv := func(m map[string]string) {
+		for k := range full {
+			if v, ok := m[k]; ok {
+				t.Setenv(k, v)
+			} else {
+				t.Setenv(k, "")
+			}
+		}
+	}
+
+	setEnv(full)
+	kinds := advertisedRunnerKinds()
+	if !contains(kinds, "microvm") || !contains(kinds, "isolate") {
+		t.Fatalf("a fully configured host must advertise both: %v", kinds)
+	}
+
+	// Each field individually missing must withdraw the isolate claim — a cell's
+	// entire state lives in object storage, so any one of these missing means
+	// the gateway cannot start and the spawn would fail.
+	for k := range full {
+		partial := map[string]string{}
+		for kk, vv := range full {
+			if kk != k {
+				partial[kk] = vv
+			}
+		}
+		setEnv(partial)
+		got := advertisedRunnerKinds()
+		if contains(got, "isolate") {
+			t.Fatalf("advertised isolate with %s missing: %v", k, got)
+		}
+		// …and microvm is NEVER withdrawn. An array without it tells the CP this
+		// host cannot run microVMs, and the box goes quiet.
+		if !contains(got, "microvm") {
+			t.Fatalf("microvm was withdrawn with %s missing: %v", k, got)
+		}
+	}
+}
+
+func contains(v []string, s string) bool {
+	for _, x := range v {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
