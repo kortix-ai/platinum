@@ -133,3 +133,23 @@ test('the allowlist is operator-configurable and defaults to pt-celld', () => {
     else process.env.PT_CELL_TEMPLATES = prev;
   }
 });
+
+// ── the operator gate ───────────────────────────────────────────────────────
+
+import { K, cfgBool } from './config';
+
+test('the cell runtime is OFF by default, and that default IS the decision', () => {
+  // `cell` is status:'available' in the registry and every host with PT_S3_*
+  // advertises the isolate runner. Without this flag a deploy would make cells
+  // creatable the moment anyone built a template named pt-celld — a gate by
+  // accident. This is the gate by design, and it fails closed.
+  expect(K.CELL_RUNTIME).toBe('flags.cell_runtime_enabled');
+  expect(cfgBool(K.CELL_RUNTIME)).toBe(false);
+});
+
+test('the gate keys off the same predicate the storage rules do', () => {
+  // One notion of "this runtime is host-managed", so a second isolate-backed
+  // runtime cannot arrive gated for storage but ungated for creation.
+  expect(storageIsHostManaged('cell')).toBe(true);
+  expect(storageIsHostManaged('microvm')).toBe(false);
+});

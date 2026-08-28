@@ -38,7 +38,7 @@ import {
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
-import { rejectedCellEnvKeys, cellTemplateRefusal } from '../cellStorage';
+import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal } from '../runtimeGate';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2205,6 +2205,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (!runtimeAvailable(runtime)) {
       return c.json({ error: `runtime '${runtime}' is registered but not yet supported`, code: 'runtime_not_implemented' }, 501);
+    }
+    // OPERATOR GATE, default OFF, and it is what makes a deploy of this runtime
+    // inert rather than live.
+    //
+    // `cell` is status:'available' in the registry and every host with PT_S3_*
+    // advertises the `isolate` runner, so nothing else stands between a deploy
+    // and a creatable cell except the absence of a template named pt-celld —
+    // which is an accident, not a decision. This is the decision.
+    //
+    // Admins are NOT exempt: the point is that the runtime has not been
+    // validated on a real host, and that is as true for an admin's sandbox as
+    // for anyone's.
+    if (storageIsHostManaged(runtime) && !cfgBool(K.CELL_RUNTIME)) {
+      return c.json({
+        error: `runtime '${runtime}' is not enabled in this environment`,
+        code: 'runtime_not_enabled',
+      }, 501);
     }
     // A runtime whose storage the HOST manages will not take storage settings
     // from the caller. Not a style rule: the runner reads its configuration

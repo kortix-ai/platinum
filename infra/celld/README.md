@@ -8,7 +8,23 @@ on one celld node.**
 
 Verified end-to-end on dev, 2026-08-27, against celld v0.3.0.
 
+## OFF BY DEFAULT
+
+`flags.cell_runtime_enabled` defaults to **false**, and creating a
+`runtime: 'cell'` sandbox is refused with `501 runtime_not_enabled` until an
+operator turns it on for that environment.
+
+The default is the decision, not an oversight. `cell` is `status: 'available'`
+in the registry and every host with `PT_S3_*` advertises the `isolate` runner —
+so without this flag, a deploy would make cells creatable the moment anyone
+built a template named `pt-celld`. That is a gate by accident.
+
+**This runtime has never run on a real Platinum host.** Everything below is
+measured, but measured in containers, network namespaces and integration tests.
+Turn the flag on per environment only after it has run on a host.
+
 ## Use it
+
 
 ```bash
 curl -X POST "$PT_API_URL/v1/sandboxes" \

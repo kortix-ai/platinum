@@ -156,3 +156,51 @@ dbTest('a microVM is still not gated on those same paths', async () => {
   const res = await app.request(`/v1/sandboxes/${vmId}/%73napshots`, { method: 'GET' });
   expect(res.status).not.toBe(501);
 });
+
+// ── the operator gate, on the real create path ──────────────────────────────
+
+dbTest('a cell create is REFUSED while the operator flag is off (the default)', async () => {
+  // This is what makes a deploy of the cell runtime inert. `cell` is
+  // status:'available' and every host with PT_S3_* advertises the isolate
+  // runner, so without the flag the only thing between a deploy and a live cell
+  // is nobody having built a template called pt-celld.
+  //
+  // Driven through the real route so the refusal is the one a caller receives,
+  // not the one a unit test infers.
+  const res = await app.request('/v1/sandboxes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runtime: 'cell', template: 'pt-celld', cpu: 1, ram_mb: 512, disk_gb: 2 }),
+  });
+  expect(res.status).toBe(501);
+  const body = await res.json() as any;
+  expect(body.code).toBe('runtime_not_enabled');
+  // Distinguishable from "the backend does not exist", which is a different
+  // situation with a different fix.
+  expect(body.code).not.toBe('runtime_not_implemented');
+});
+
+dbTest('the gate fires BEFORE the template is looked up', async () => {
+  // Ordering matters for the message a caller gets. With a nonexistent template
+  // the answer must still be "this runtime is not enabled here" rather than
+  // "template not found" — otherwise enabling the flag would surface a second,
+  // unrelated error and look like the gate never worked.
+  const res = await app.request('/v1/sandboxes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runtime: 'cell', template: 'no-such-template-here', cpu: 1, ram_mb: 512, disk_gb: 2 }),
+  });
+  expect(res.status).toBe(501);
+  expect((await res.json() as any).code).toBe('runtime_not_enabled');
+});
+
+dbTest('a microVM create is completely unaffected by the cell gate', async () => {
+  // The gate must not have become a general create refusal.
+  const res = await app.request('/v1/sandboxes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ template: 'no-such-template-here', cpu: 1, ram_mb: 512, disk_gb: 2 }),
+  });
+  const body = await res.json().catch(() => ({})) as any;
+  expect(body.code).not.toBe('runtime_not_enabled');
+});
