@@ -4772,7 +4772,7 @@ async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
-async function reconcileRestoringFailures(): Promise<void> {
+export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
     WITH latest AS (
@@ -4974,7 +4974,7 @@ async function reconcileRestoringFailures(): Promise<void> {
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
 const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
-async function reconcileFailedColdBoots(): Promise<void> {
+export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
   // Only rows whose LATEST creating cmd was a plain cold-boot create (not
