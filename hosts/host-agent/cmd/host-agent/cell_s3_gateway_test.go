@@ -511,3 +511,74 @@ func TestCellS3RegistryUnderConcurrentUse(t *testing.T) {
 		}
 	}
 }
+
+// ── the fence, fuzzed ───────────────────────────────────────────────────────
+
+// cellS3ScopeKey is the security boundary of this whole design, and every test
+// above hands it a key I thought of. This states the invariant instead and lets
+// the fuzzer look for the ones I did not.
+//
+//	for ANY input: either it is refused, or it lands under this org's prefix.
+//
+// There is no third outcome. A key that is accepted and lands elsewhere is a
+// cross-tenant read.
+func FuzzCellS3ScopeKeyNeverEscapes(f *testing.F) {
+	for _, seed := range []string{
+		"deploy/current.json", "", "/", "..", "../x", "a/../../b", "a//b", "a/./b",
+		"..bar", "a\x00b", "%2e%2e/x", "....//x", "./../.", "\\..\\x", "a/..%2f..%2fb",
+		"日本/../x", "a/⁄../b", "//////", "a/../", ".../..",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		const org = "org_1"
+		prefix := cellS3Prefix(org)
+		got, err := cellS3ScopeKey(org, raw)
+		if err != nil {
+			return // refused is always an acceptable answer
+		}
+		if !strings.HasPrefix(got, prefix) {
+			t.Fatalf("ESCAPED: %q -> %q, which is not under %q", raw, got, prefix)
+		}
+		// Accepted and prefixed is not enough on its own: a `..` surviving into
+		// the result would be resolved by something downstream and escape there
+		// instead. The provider does not normalise S3 keys, but a proxy, a cache
+		// or a filesystem-backed store might.
+		for _, seg := range strings.Split(got, "/") {
+			if seg == ".." {
+				t.Fatalf("a `..` SEGMENT survived: %q -> %q", raw, got)
+			}
+		}
+		if strings.ContainsRune(got, 0) {
+			t.Fatalf("a NUL survived: %q -> %q", raw, got)
+		}
+		// And the return direction must undo exactly what the forward one did,
+		// or a listing hands the guest a key it cannot then fetch.
+		back, ok := cellS3UnscopeKey(org, got)
+		if !ok {
+			t.Fatalf("scoped key does not unscope: %q -> %q", raw, got)
+		}
+		if again, err2 := cellS3ScopeKey(org, back); err2 != nil || again != got {
+			t.Fatalf("round trip is not stable: %q -> %q -> %q -> %q (%v)", raw, got, back, again, err2)
+		}
+	})
+}
+
+// The org id is interpolated straight into the prefix, and every test above
+// passes a well-formed one. It comes from the sandbox row rather than the guest,
+// so this is defence in depth — but the cost of getting it wrong is that the
+// fence has no fence, and the cost of checking is nothing.
+func TestCellS3PrefixRefusesAnOrgIdThatCouldEscape(t *testing.T) {
+	for _, bad := range []string{
+		"", "..", "a/../b", "a/b", "/leading", "trailing/", "a\x00b", ".", "..a/../..",
+	} {
+		if _, err := cellS3ScopeKey(bad, "k"); err == nil {
+			t.Fatalf("org id %q was accepted — the prefix it builds is not a fence", bad)
+		}
+	}
+	for _, ok := range []string{"org_1", "org_01KZP370WDB8DGYNAQM1B875VR", "o", "A-b_9"} {
+		if _, err := cellS3ScopeKey(ok, "k"); err != nil {
+			t.Fatalf("legitimate org id %q was refused: %v", ok, err)
+		}
+	}
+}

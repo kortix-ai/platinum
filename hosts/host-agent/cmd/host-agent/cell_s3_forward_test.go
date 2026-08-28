@@ -743,3 +743,124 @@ func contains(v []string, s string) bool {
 	}
 	return false
 }
+
+// The response translator runs on whatever the provider returns. It must never
+// panic (that is a request-killing crash in a shared listener) and must never
+// let a key that is not this org's through — which, on the return path, is what
+// a cross-tenant leak looks like.
+func FuzzRewriteCellS3XMLKeys(f *testing.F) {
+	for _, seed := range []string{
+		`<ListBucketResult><Contents><Key>orgs/org_1/a</Key></Contents></ListBucketResult>`,
+		`<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Prefix>orgs/org_1/</Prefix></ListBucketResult>`,
+		`<ListBucketResult><Contents><Key>orgs/org_2/secret</Key></Contents></ListBucketResult>`,
+		`<a><Key></Key></a>`,
+		`<a><Key>   </Key></a>`,
+		`<Key>orgs/org_1/x</Key>`,
+		`<a><Location>http://h/bkt/orgs/org_1/x</Location></a>`,
+		`<a><Key>orgs/org_1/`, // truncated
+		`<a b="&quot;"><Key>orgs/org_1/x</Key></a>`,
+		``,
+		`not xml at all`,
+		`<a><Key>orgs/org_1/</Key><Key>orgs/org_1/b</Key></a>`,
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		const org = "org_1"
+		out, err := rewriteCellS3XMLKeys([]byte(raw), org)
+		if err != nil {
+			return // refusing is always allowed; the caller turns it into a 502
+		}
+		// WHAT IS ACTUALLY TRUE HERE, arrived at by being wrong three times.
+		//
+		//  1. "the string orgs/ never appears in the output" — the fuzzer
+		//     produced a body that is not XML at all: plain text containing
+		//     "orgs/", passed through, leaking nothing. Provider ERROR bodies are
+		//     XML too and carry no keys to rewrite.
+		//  2. "no key-bearing element contains orgs/" — a guest may legitimately
+		//     own a key NAMED `orgs/foo`.
+		//  3. "no element still carries this org's prefix" — a guest may
+		//     legitimately own a key named `orgs/org_1/`, which scopes to
+		//     `orgs/org_1/orgs/org_1/` and must come back spelled exactly as it
+		//     was asked for. Removing ONE prefix is the correct answer and
+		//     leaves a second one visible.
+		//
+		// Each of those was a statement about the OUTPUT's bytes, and none of
+		// them is a property this translator owes anyone. What it does owe:
+		//
+		//   it never panics — this runs inside a shared listener, on bytes from
+		//   outside the process, and a panic there kills unrelated requests;
+		//
+		//   and whatever it returns is still a document, because the caller
+		//   forwards it verbatim to a guest that will parse it.
+		//
+		// The security property — a FOREIGN key never reaching the guest — is
+		// deliberately not fuzzed. It is not probabilistic: cellS3UnscopeKey
+		// refuses any key not under the prefix and aborts the whole response,
+		// which TestGatewayRefusesToReturnAForeignKey asserts directly, and
+		// TestKeyThatLooksLikeAPrefixRoundTrips pins the case above.
+		dec := xml.NewDecoder(bytes.NewReader(out))
+		for {
+			if _, derr := dec.Token(); derr != nil {
+				if derr == io.EOF {
+					break
+				}
+				// Only acceptable if the INPUT was equally unparseable — this
+				// translator must not turn a valid document into an invalid one.
+				if _, ierr := xml.NewDecoder(strings.NewReader(raw)).Token(); ierr == nil {
+					in := xml.NewDecoder(strings.NewReader(raw))
+					valid := true
+					for {
+						if _, e := in.Token(); e != nil {
+							valid = e == io.EOF
+							break
+						}
+					}
+					if valid {
+						t.Fatalf("a parseable input became unparseable:\nin:  %q\nout: %q\nerr: %v", raw, string(out), derr)
+					}
+				}
+				break
+			}
+		}
+	})
+}
+
+// A guest may own a key that LOOKS like a prefix. Scoping it produces a doubled
+// prefix, and unscoping must remove exactly one — the guest asked for
+// `orgs/org_1/` and has to get `orgs/org_1/` back, not an empty string.
+//
+// Found by the fuzzer, as a failure of my assertion rather than of the code.
+// Kept because the next person to tighten that assertion will make the same
+// mistake, and this says plainly why the doubled prefix is correct.
+func TestKeyThatLooksLikeAPrefixRoundTrips(t *testing.T) {
+	const org = "org_1"
+	for _, guestKey := range []string{
+		"orgs/org_1/", "orgs/org_1/x", "orgs/foo", "orgs/", "orgs",
+	} {
+		scoped, err := cellS3ScopeKey(org, guestKey)
+		if err != nil {
+			t.Fatalf("%q: %v", guestKey, err)
+		}
+		back, ok := cellS3UnscopeKey(org, scoped)
+		if !ok {
+			t.Fatalf("%q scoped to %q and did not unscope", guestKey, scoped)
+		}
+		// Normalisation is allowed (a trailing separator has no meaning in a
+		// key), so compare the way the forward path does.
+		reScoped, err := cellS3ScopeKey(org, back)
+		if err != nil || reScoped != scoped {
+			t.Fatalf("%q -> %q -> %q -> %q (%v): the round trip is not stable",
+				guestKey, scoped, back, reScoped, err)
+		}
+	}
+
+	// And through the XML translator, which is where the doubled prefix shows up.
+	out, err := rewriteCellS3XMLKeys([]byte(`<a><Key>orgs/org_1/orgs/org_1/</Key></a>`), org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != `<a><Key>orgs/org_1/</Key></a>` {
+		t.Fatalf("exactly one prefix must come off, got %q", string(out))
+	}
+}

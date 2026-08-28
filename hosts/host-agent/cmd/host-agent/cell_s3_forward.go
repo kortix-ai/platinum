@@ -300,7 +300,24 @@ var cellS3KeyElements = map[string]bool{
 	"KeyMarker":     true,
 	"NextKeyMarker": true,
 	"StartAfter":    true,
+	// ListObjects **v1** pagination. celld's client uses v2 (`list-type=2` was
+	// observed on the wire), so these are not on today's path — but they are
+	// element names that CARRY A KEY, and an element carrying a key that this
+	// map does not know is one that leaves the guest's namespace unrewritten.
+	// Being complete costs a map entry; discovering the gap later costs a
+	// pagination loop that silently returns nothing.
+	"Marker":     true,
+	"NextMarker": true,
 }
+
+// NOT rewritten, and each for a reason:
+//
+//	ContinuationToken / NextContinuationToken  opaque and provider-generated;
+//	                                           they already encode a scoped
+//	                                           position, so rewriting corrupts
+//	Name                                       the bucket, not a key
+//	Delimiter, EncodingType, MaxKeys           not keys
+//	Location                                   a URL, handled separately below
 
 // rewriteCellS3XMLKeys strips the org prefix from every key-bearing element,
 // re-encoding through the XML tokenizer so escaping is the encoder's problem
@@ -370,7 +387,15 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 				// A full URL, not a key. Removing the prefix keeps it consistent
 				// with the Key next to it; leaving it would hand back a URL the
 				// guest cannot reproduce from the key it was given.
-				tok = xml.CharData([]byte(strings.Replace(string(t), "/"+prefix, "/", 1)))
+				//
+				// The prefix is matched WITHOUT a leading separator. Matching
+				// "/"+prefix looked equivalent — a real S3 Location is an
+				// absolute URL, so the prefix always follows a slash — and a
+				// fuzzer produced `<Location>orgs/org_1/</Location>`, which that
+				// version passed through untouched. Depending on a separator the
+				// document does not have to contain is exactly the kind of
+				// assumption this translator cannot afford.
+				tok = xml.CharData([]byte(strings.Replace(string(t), prefix, "", 1)))
 			}
 		}
 		if err := enc.EncodeToken(tok); err != nil {

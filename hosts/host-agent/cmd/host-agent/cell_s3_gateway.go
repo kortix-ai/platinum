@@ -177,8 +177,30 @@ func cellS3RandomToken(n int) (string, error) {
 
 // cellS3Prefix is the one place an org's storage namespace is decided. It is
 // derived from the sandbox row's org, never from anything the guest sends.
+//
+// Callers that build a FENCE from this must validate the id first
+// (validCellS3OrgID); cellS3ScopeKey does.
 func cellS3Prefix(orgID string) string {
 	return cellS3OrgPrefixRoot + "/" + orgID + "/"
+}
+
+// validCellS3OrgID accepts exactly one path segment of the characters a
+// Platinum org id is made of. Deliberately an ALLOWLIST: a denylist of
+// separators has to anticipate every encoding of one, and this needs to be
+// right rather than clever.
+func validCellS3OrgID(orgID string) bool {
+	if orgID == "" || len(orgID) > 128 {
+		return false
+	}
+	for _, r := range orgID {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // cellS3ScopeKey maps a key the guest asked for onto the key it is allowed to
@@ -195,8 +217,15 @@ func cellS3Prefix(orgID string) string {
 // address the same object as `a/b` at every S3 implementation, so refusing them
 // would reject requests that are not attempts at anything.
 func cellS3ScopeKey(orgID, raw string) (string, error) {
-	if orgID == "" {
-		return "", fmt.Errorf("no org")
+	if !validCellS3OrgID(orgID) {
+		// The org id is interpolated straight into the prefix, so an id
+		// containing a separator or a `..` would build a prefix that is not a
+		// fence at all — every key under it would already be outside the
+		// namespace it is supposed to confine. The id comes from the sandbox
+		// row and not from the guest, so this is defence in depth; it is here
+		// because the cost of checking is nothing and the cost of being wrong
+		// is the whole boundary.
+		return "", fmt.Errorf("org id is not usable as a storage prefix")
 	}
 	if strings.ContainsRune(raw, 0) {
 		return "", fmt.Errorf("key contains NUL")
