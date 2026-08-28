@@ -884,6 +884,12 @@ func main() {
 	// self-disables whenever a bridge port is unaccounted for, so it can never
 	// blackhole a VM recovery could not reach. See l2iso.go.
 	ensureAntispoof()
+	// Cell storage credentials are in memory and die with the process, while the
+	// guests holding them do not. Without this, a restart leaves every running
+	// cell on the host 403ing every storage request forever — replication stops
+	// while the cell keeps serving reads and reporting healthy. AFTER
+	// recoverRunningVMs, because it reads the recovered vms map.
+	recoverCellS3Identities()
 	go func() {
 		defer guard("ensureAntispoof")
 		t := time.NewTicker(60 * time.Second)

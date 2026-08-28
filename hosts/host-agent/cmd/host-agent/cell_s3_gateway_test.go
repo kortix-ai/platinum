@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -182,10 +183,29 @@ func TestReleaseCellS3IdentityRevokesImmediately(t *testing.T) {
 	if lookupCellS3Identity(id.AccessKey) != nil {
 		t.Fatal("a released credential still resolves")
 	}
-	// And the sandbox index is clean, so a re-mint really is a fresh key.
-	again, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
-	if again.AccessKey == id.AccessKey {
-		t.Fatal("re-mint after release reissued the revoked key")
+
+	// A re-mint for the SAME SANDBOX now reissues the SAME key, and that is a
+	// deliberate change rather than a regression.
+	//
+	// This test used to assert the opposite — that a re-mint produced a fresh
+	// key — which was true while credentials were random, and which broke when
+	// they became derived. The property it was really guarding is the line
+	// above: a released credential stops RESOLVING. Derivation decides what a
+	// key IS; only membership of the live map decides whether it is accepted.
+	//
+	// Reissuing is what makes restart recovery possible at all, and it is safe
+	// because a sandbox id is a ULID that is never reused: the only thing that
+	// can re-mint sbx_A's credential is sbx_A coming back, which is recovery.
+	again, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.AccessKey != id.AccessKey {
+		t.Fatal("a recovered sandbox must get the credential its guest is already using")
+	}
+	// …and it is accepted again only because it is back in the map.
+	if lookupCellS3Identity(again.AccessKey) == nil {
+		t.Fatal("the re-minted credential does not resolve")
 	}
 }
 
@@ -580,5 +600,129 @@ func TestCellS3PrefixRefusesAnOrgIdThatCouldEscape(t *testing.T) {
 		if _, err := cellS3ScopeKey(ok, "k"); err != nil {
 			t.Fatalf("legitimate org id %q was refused: %v", ok, err)
 		}
+	}
+}
+
+// ── surviving a restart ─────────────────────────────────────────────────────
+
+// THE BUG THIS EXISTS FOR: the registry is in memory and the agent restarts on
+// every deploy, while the guests holding its credentials do not restart with it.
+//
+// Before the credential was derived, a restart meant every RUNNING cell on the
+// host held an access key the gateway no longer recognised — a permanent 403 on
+// every storage request, for the life of the sandbox. Replication stops while
+// the cell keeps serving reads from memory and reporting healthy, which is the
+// worst shape a failure can have.
+func TestACredentialSurvivesAnAgentRestart(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	old := cellS3HostSecretPath
+	cellS3HostSecretPath = filepath.Join(dir, "secret")
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	t.Cleanup(func() {
+		cellS3HostSecretPath = old
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
+
+	before, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE RESTART: the process dies, the maps go with it, the guest does not.
+	cellS3Mu.Lock()
+	cellS3ByAccessKey = map[string]*cellS3Identity{}
+	cellS3BySandbox = map[string]*cellS3Identity{}
+	cellS3Mu.Unlock()
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil // re-read from disk, as a fresh process would
+	cellS3SecretMu.Unlock()
+
+	if lookupCellS3Identity(before.AccessKey) != nil {
+		t.Fatal("the restart did not actually clear the registry")
+	}
+
+	after, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.AccessKey != before.AccessKey || after.SecretKey != before.SecretKey {
+		t.Fatalf("the guest's credential changed across a restart:\n  before %s\n  after  %s\n"+
+			"every running cell on this host would 403 forever", before.AccessKey, after.AccessKey)
+	}
+	// And the guest's still-signed requests authenticate again.
+	now := time.Now().UTC()
+	if _, err := authenticateCellS3(signCellS3(t, before, "GET", "/bkt/k", now, nil), cellS3TestRegion, now); err != nil {
+		t.Fatalf("a credential issued before the restart no longer authenticates: %v", err)
+	}
+}
+
+func TestDerivedCredentialsAreDistinctPerSandboxAndPerHost(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	old := cellS3HostSecretPath
+	t.Cleanup(func() {
+		cellS3HostSecretPath = old
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
+	useSecret := func(name string) {
+		cellS3HostSecretPath = filepath.Join(dir, name)
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	}
+
+	useSecret("hostA")
+	a1, _, _ := deriveCellS3Credential("sbx_A")
+	b1, _, _ := deriveCellS3Credential("sbx_B")
+	if a1 == b1 {
+		t.Fatal("two sandboxes on one host derived the same access key")
+	}
+	// Same host, same sandbox: stable. That is the whole point.
+	a2, _, _ := deriveCellS3Credential("sbx_A")
+	if a1 != a2 {
+		t.Fatal("derivation is not stable for one sandbox on one host")
+	}
+
+	// A DIFFERENT host must derive a different credential for the same sandbox
+	// id, or one host's secret leaking would mint credentials on every other.
+	useSecret("hostB")
+	a3, _, _ := deriveCellS3Credential("sbx_A")
+	if a3 == a1 {
+		t.Fatal("two hosts derived the same credential — one host's secret would mint the fleet's")
+	}
+}
+
+// Revocation must still be immediate. Derivation decides what a key IS, not
+// whether the gateway accepts it: only membership of the live map does that.
+func TestDerivationDoesNotWeakenRevocation(t *testing.T) {
+	resetCellS3(t)
+	dir := t.TempDir()
+	old := cellS3HostSecretPath
+	cellS3HostSecretPath = filepath.Join(dir, "secret")
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce = nil
+	cellS3SecretMu.Unlock()
+	t.Cleanup(func() {
+		cellS3HostSecretPath = old
+		cellS3SecretMu.Lock()
+		cellS3SecretOnce = nil
+		cellS3SecretMu.Unlock()
+	})
+
+	id, _ := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	releaseCellS3Identity("sbx_A")
+	if lookupCellS3Identity(id.AccessKey) != nil {
+		t.Fatal("a released credential still resolves")
+	}
+	now := time.Now().UTC()
+	if _, err := authenticateCellS3(signCellS3(t, id, "GET", "/bkt/k", now, nil), cellS3TestRegion, now); err == nil {
+		t.Fatal("a released credential still authenticates — derivation must not imply acceptance")
 	}
 }

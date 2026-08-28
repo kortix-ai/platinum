@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -582,7 +583,88 @@ func prepareCellStorage(sandboxID, orgID string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The marker recovery reads after a restart. It holds the ORG and nothing
+	// else — the credential is derived, so there is no secret material on disk
+	// per sandbox. It lives in the jaildir, which means it dies with the
+	// sandbox: a marker cannot outlive the thing it describes, so recovery can
+	// never resurrect a credential for a sandbox that is gone.
+	if err := writeCellOrgMarker(sandboxID, orgID); err != nil {
+		return nil, err
+	}
 	return cellS3GuestEnv(id, cfg), nil
+}
+
+// cellOrgMarkerPath is inside the sandbox's jaildir on purpose. See above.
+func cellOrgMarkerPath(sandboxID string) string {
+	return filepath.Join(dataRoot, "vms", sandboxID, "cell-org")
+}
+
+func writeCellOrgMarker(sandboxID, orgID string) error {
+	p := cellOrgMarkerPath(sandboxID)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return fmt.Errorf("cell org marker dir: %w", err)
+	}
+	if err := os.WriteFile(p, []byte(orgID), 0o600); err != nil {
+		return fmt.Errorf("cell org marker: %w", err)
+	}
+	return nil
+}
+
+// recoverCellS3Identities re-registers every cell this host is still running.
+//
+// MUST RUN AFTER recoverRunningVMs, and the agent is useless to a cell without
+// it. The registry is in memory; a restart empties it; and the guests are still
+// alive holding credentials they were given at spawn. Before this existed, a
+// deploy turned every running cell on the host into one that 403s every storage
+// request forever — replication silently stopped while the cell kept serving
+// reads from memory and reporting healthy.
+//
+// It is safe to run when there are no cells: it starts nothing and touches
+// nothing.
+func recoverCellS3Identities() {
+	vmsMu.Lock()
+	type cell struct{ id, ip string }
+	var found []cell
+	for id, v := range vms {
+		if v == nil {
+			continue
+		}
+		found = append(found, cell{id: id, ip: v.ip})
+	}
+	vmsMu.Unlock()
+
+	recovered := 0
+	for _, c := range found {
+		b, err := os.ReadFile(cellOrgMarkerPath(c.id))
+		if err != nil {
+			continue // not a cell; the overwhelmingly common case
+		}
+		org := strings.TrimSpace(string(b))
+		if org == "" {
+			log.Printf("[cell-s3] WARN %s has an empty org marker — cannot scope its storage, leaving it unregistered", c.id)
+			continue
+		}
+		if recovered == 0 {
+			// Only now, and only if this host actually runs a cell.
+			cfg := cellS3ConfigFromEnv()
+			if err := startCellS3Gateway(cfg); err != nil {
+				log.Printf("[cell-s3] ERROR cannot restore the gateway for %d recovered cell(s): %v", len(found), err)
+				return
+			}
+			if err := ensureCellS3Input(); err != nil {
+				log.Printf("[cell-s3] ERROR cannot reopen the gateway port: %v", err)
+				return
+			}
+		}
+		if _, err := mintCellS3Identity(c.id, org, c.ip); err != nil {
+			log.Printf("[cell-s3] WARN could not restore the credential for %s: %v", c.id, err)
+			continue
+		}
+		recovered++
+	}
+	if recovered > 0 {
+		log.Printf("[cell-s3] restored %d cell credential(s) after restart", recovered)
+	}
 }
 
 // cellS3ConfigFromEnv reads the provider credential this host already holds for

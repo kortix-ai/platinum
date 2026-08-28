@@ -29,13 +29,17 @@ package main
 // one can address exactly one prefix, and cannot discover that any other exists.
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -96,18 +100,14 @@ func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, erro
 		snapshot := *existing
 		return &snapshot, nil
 	}
-	ak, err := cellS3RandomToken(16)
-	if err != nil {
-		return nil, err
-	}
-	sk, err := cellS3RandomToken(32)
+	ak, sk, err := deriveCellS3Credential(sandboxID)
 	if err != nil {
 		return nil, err
 	}
 	id := &cellS3Identity{
 		SandboxID: sandboxID,
 		OrgID:     orgID,
-		AccessKey: cellS3AccessKeyPrefix + ak,
+		AccessKey: ak,
 		SecretKey: sk,
 		GuestIP:   guestIP,
 	}
@@ -159,6 +159,83 @@ func lookupCellS3Identity(accessKey string) *cellS3Identity {
 	}
 	snapshot := *id
 	return &snapshot
+}
+
+// deriveCellS3Credential produces this sandbox's credential from a per-host
+// secret, deterministically.
+//
+// IT IS DERIVED RATHER THAN RANDOM BECAUSE THE AGENT RESTARTS.
+//
+// The registry is in memory and dies with the process. host-agent restarts on
+// every deploy — and until this, a restart left every RUNNING cell on the host
+// holding a credential the gateway no longer recognised. Not a degradation: a
+// permanent 403 on every storage request, for the life of the sandbox, because
+// the credential was minted once at sandbox.create and never again. Replication
+// stops; the cell keeps serving reads from memory and reports healthy.
+//
+// Deriving it means recovery needs no persisted secret and no re-issue to the
+// guest: the same sandbox id yields the same credential, so a recovered node's
+// existing AWS_ACCESS_KEY_ID keeps working. What is persisted is one host-wide
+// secret, not per-sandbox material.
+//
+// Revocation is unaffected. The gateway only honours keys present in the live
+// map, so releaseCellS3Identity still closes access immediately; derivation
+// decides what a key IS, not whether it is accepted. Sandbox ids are ULIDs and
+// are never reused, so no future sandbox can derive a past one's credential.
+func deriveCellS3Credential(sandboxID string) (accessKey, secretKey string, err error) {
+	secret, err := cellS3HostSecret()
+	if err != nil {
+		return "", "", err
+	}
+	mac := func(tag string) string {
+		h := hmac.New(sha256.New, secret)
+		h.Write([]byte(tag))
+		h.Write([]byte{0})
+		h.Write([]byte(sandboxID))
+		return strings.TrimRight(base32.StdEncoding.EncodeToString(h.Sum(nil)), "=")
+	}
+	return cellS3AccessKeyPrefix + mac("ak")[:26], mac("sk")[:52], nil
+}
+
+var (
+	cellS3SecretMu   sync.Mutex
+	cellS3SecretOnce []byte
+)
+
+// cellS3HostSecretPath is where the per-host secret lives. Under the data root
+// rather than /etc so it shares the lifetime of the host's other state, and
+// 0600 because anything that can read it can mint every cell credential on the
+// box.
+var cellS3HostSecretPath = "/var/platinum/cell-s3-host-secret"
+
+func cellS3HostSecret() ([]byte, error) {
+	cellS3SecretMu.Lock()
+	defer cellS3SecretMu.Unlock()
+	if len(cellS3SecretOnce) > 0 {
+		return cellS3SecretOnce, nil
+	}
+	if b, err := os.ReadFile(cellS3HostSecretPath); err == nil && len(b) >= 32 {
+		cellS3SecretOnce = b
+		return b, nil
+	}
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return nil, fmt.Errorf("cell s3: entropy: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cellS3HostSecretPath), 0o700); err != nil {
+		return nil, fmt.Errorf("cell s3: secret dir: %w", err)
+	}
+	// Write-then-rename so a crash cannot leave a short file that would silently
+	// change every credential on the host.
+	tmp := cellS3HostSecretPath + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return nil, fmt.Errorf("cell s3: write secret: %w", err)
+	}
+	if err := os.Rename(tmp, cellS3HostSecretPath); err != nil {
+		return nil, fmt.Errorf("cell s3: install secret: %w", err)
+	}
+	cellS3SecretOnce = b
+	return b, nil
 }
 
 func cellS3RandomToken(n int) (string, error) {
