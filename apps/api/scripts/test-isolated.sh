@@ -46,8 +46,17 @@ comm -23 "$ALL_LIST" "$MOCK_LIST" > "$PLAIN_LIST"
 
 echo "── group A: $(wc -l < "$PLAIN_LIST" | tr -d ' ') files with NO global mock (one process)"
 A_OUT=$(bun test $(tr '\n' ' ' < "$PLAIN_LIST") 2>&1)
+A_STATUS=$?
 A_PASS=$(echo "$A_OUT" | grep -oE '^ [0-9]+ pass' | grep -oE '[0-9]+' | tail -1)
 A_FAIL=$(echo "$A_OUT" | grep -oE '^ [0-9]+ fail' | grep -oE '[0-9]+' | tail -1)
+if [ "$A_STATUS" -ne 0 ] && [ "${A_FAIL:-0}" -eq 0 ]; then
+  # A crashed/killed runner has no Bun summary. Treating the missing counters
+  # as zero used to make that process look green, silently skipping hundreds
+  # of tests. Preserve a bounded diagnostic and make the crash gate CI.
+  A_FAIL=1
+  echo "   runner exited $A_STATUS without a failure summary"
+  printf '%s\n' "$A_OUT" | tail -20
+fi
 echo "   pass=${A_PASS:-0} fail=${A_FAIL:-0}"
 
 echo "── group B: $(wc -l < "$MOCK_LIST" | tr -d ' ') files that call mock.module (one process each)"
@@ -55,8 +64,14 @@ B_PASS=0; B_FAIL=0; B_FILES_FAILED=()
 while read -r f; do
   [ -z "$f" ] && continue
   OUT=$(bun test "$f" 2>&1)
+  status=$?
   p=$(echo "$OUT" | grep -oE '^ [0-9]+ pass' | grep -oE '[0-9]+' | tail -1)
   fl=$(echo "$OUT" | grep -oE '^ [0-9]+ fail' | grep -oE '[0-9]+' | tail -1)
+  if [ "$status" -ne 0 ] && [ "${fl:-0}" -eq 0 ]; then
+    fl=1
+    echo "   $f: runner exited $status without a failure summary"
+    printf '%s\n' "$OUT" | tail -20
+  fi
   B_PASS=$((B_PASS + ${p:-0})); B_FAIL=$((B_FAIL + ${fl:-0}))
   [ "${fl:-0}" -gt 0 ] && B_FILES_FAILED+=("$f (${fl})")
 done < "$MOCK_LIST"
