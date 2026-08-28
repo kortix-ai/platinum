@@ -19,6 +19,7 @@
 #   pull    <profile>      write apps/api/.env.local from a profile (plaintext)
 #   diff    <profile>      compare the profile against the LIVE box (names only)
 #   render  <profile> [--apply]   install the profile as /etc/platinum.env
+#   host-volume <profile> <file>  render the six host-only volume keys (0600)
 #   keys    push|pull [profile]  share keys through the team vault (Dotenv Armor)
 #   keys    <dev|staging|prod|all>  print/copy a raw key — only when Armor isn't an option
 #
@@ -443,6 +444,50 @@ REMOTE
   echo "installed. restart the CP to pick it up (deploy does this for you)."
 }
 
+# Render only the host data-plane configuration. This deliberately writes to a
+# caller-supplied 0600 file and never stdout, so Actions logs cannot capture the
+# credentials. Exit 3 means the lane has no Shared Volume storage configured;
+# a partial configuration is always fatal.
+cmd_host_volume() {
+  local p="$1" out="$2" json rc
+  need_key "$p"
+  json="$(mktmp)"
+  dx get -f "$(profile_file "$p")" --format json > "$json"
+  umask 077
+  if node - "$json" "$out" <<'NODE'
+const fs = require('fs');
+const [input, output] = process.argv.slice(2);
+const env = JSON.parse(fs.readFileSync(input, 'utf8'));
+const keys = [
+  'PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET',
+  'PT_VOLUME_S3_PREFIX', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY',
+];
+const present = keys.filter((key) => String(env[key] ?? '').length > 0);
+if (present.length === 0) process.exit(3);
+if (present.length !== keys.length) {
+  console.error(`error: partial Shared Volume host config; missing ${keys.filter((key) => !present.includes(key)).join(', ')}`);
+  process.exit(1);
+}
+for (const key of keys) {
+  const value = String(env[key]);
+  if (/[\r\n\0]/.test(value)) {
+    console.error(`error: ${key} contains an unsafe control character`);
+    process.exit(1);
+  }
+}
+fs.writeFileSync(output, keys.map((key) => `${key}=${env[key]}\n`).join(''), { mode: 0o600 });
+fs.chmodSync(output, 0o600);
+NODE
+  then
+    echo "rendered six Shared Volume host keys to a 0600 carrier (values redacted)"
+    return 0
+  else
+    rc=$?
+    rm -f "$out"
+    return "$rc"
+  fi
+}
+
 case "${1:-}" in
   check)  cmd_check ;;
   ls)     cmd_ls "${2:?profile}" ;;
@@ -452,5 +497,6 @@ case "${1:-}" in
   keys)   cmd_keys "${2:-}" ;;
   diff)   cmd_diff "${2:?profile}" ;;
   render) cmd_render "${2:?profile}" "${3:-}" ;;
+  host-volume) cmd_host_volume "${2:?profile}" "${3:?output file}" ;;
   *)      sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

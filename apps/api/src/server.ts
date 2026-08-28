@@ -580,6 +580,28 @@ app.get('/install.sh', async (c) => {
   if (denied) return c.text(denied, 403);
   const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+  const volumeHostKeys = [
+    'PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET',
+    'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY', 'PT_VOLUME_S3_PREFIX',
+  ] as const;
+  const volumeHostValues = volumeHostKeys.map((key) => [key, process.env[key] ?? ''] as const);
+  const configuredVolumeHostValues = volumeHostValues.filter(([, value]) => value.length > 0);
+  if (configuredVolumeHostValues.length !== 0 && configuredVolumeHostValues.length !== volumeHostKeys.length) {
+    return c.text('host installer unavailable: Shared Volume storage configuration is incomplete', 503);
+  }
+  if (configuredVolumeHostValues.some(([, value]) => /[\r\n\0]/.test(value))) {
+    return c.text('host installer unavailable: Shared Volume storage configuration is invalid', 503);
+  }
+  // The values are inserted into an unquoted shell heredoc below. Backslash
+  // the three expansion metacharacters so a credential can never become shell
+  // syntax while still arriving byte-for-byte in the EnvironmentFile.
+  const heredocLiteral = (value: string) => value
+    .replaceAll('\\', '\\\\')
+    .replaceAll('$', '\\$')
+    .replaceAll('`', '\\`');
+  const volumeHostEnv = configuredVolumeHostValues
+    .map(([key, value]) => `${key}=${heredocLiteral(value)}`)
+    .join('\n');
   // Split-box vsock-rpc :18048 wiring — injected ONLY when the CP runs the proxy
   // (has PT_VSOCK_PROXY_TOKEN). Single-box installs skip it entirely. Built here as
   // flat strings so the heredoc body stays one template (no nested escaping).
@@ -895,15 +917,11 @@ ${[
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
-  // Independent customer-volume plane. These credentials remain host-only:
-  // the generated config is mode 0600 and the guest never receives it.
-  ['PT_VOLUME_S3_ENDPOINT',   process.env.PT_VOLUME_S3_ENDPOINT],
-  ['PT_VOLUME_S3_REGION',     process.env.PT_VOLUME_S3_REGION],
-  ['PT_VOLUME_S3_BUCKET',     process.env.PT_VOLUME_S3_BUCKET],
-  ['PT_VOLUME_S3_ACCESS_KEY', process.env.PT_VOLUME_S3_ACCESS_KEY],
-  ['PT_VOLUME_S3_SECRET_KEY', process.env.PT_VOLUME_S3_SECRET_KEY],
-  ['PT_VOLUME_S3_PREFIX',     process.env.PT_VOLUME_S3_PREFIX],
 ].filter(([_, v]) => v).map(([k, v]) => `${k}=${v}`).join('\n')}
+${volumeHostEnv}
+# RW admission remains fail-closed after enrollment. Operators deliberately
+# arm exactly one canary through the documented host rollout only after RO.
+PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0
 ${vsockEnv}EOF
 chmod 0600 /etc/platinum/host.env
 umask 022

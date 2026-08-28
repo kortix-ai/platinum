@@ -64,6 +64,14 @@ fi
 [ "${#HOSTS[@]}" -gt 0 ] || { echo "no hosts to roll (empty fleet)"; exit 1; }
 log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
+VOLUME_ENV_FILE="${PT_HOST_VOLUME_ENV_FILE:-}"
+if [ -n "$VOLUME_ENV_FILE" ]; then
+  [ -f "$VOLUME_ENV_FILE" ] && [ ! -L "$VOLUME_ENV_FILE" ] \
+    || { echo "PT_HOST_VOLUME_ENV_FILE must be a regular, non-symlink file"; exit 2; }
+  "$REPO_ROOT/infra/scripts/apply-host-volume-env.sh" --validate "$VOLUME_ENV_FILE" >/dev/null
+  log "Shared Volume host config carrier present (values redacted)"
+fi
+
 # Pre-flight: dist binaries must be the linux/amd64 ones that
 # deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
 # shipping a Darwin binary to a Linux host is the kind of silent failure
@@ -127,6 +135,12 @@ for H in "${HOSTS[@]}"; do
     --exclude 'verify/' \
     "$REPO_ROOT/" "$H:/tmp/pt-staging/" \
     || abort "$H rsync FAILED"
+  remote_volume_env=""
+  if [ -n "$VOLUME_ENV_FILE" ]; then
+    remote_volume_env="/tmp/platinum-host-volume-env-$$-$RANDOM"
+    ssh "$H" "umask 077; cat > '$remote_volume_env'" < "$VOLUME_ENV_FILE" \
+      || abort "$H Shared Volume config transfer FAILED"
+  fi
   # Keepalives are load-bearing, not hygiene. This one SSH session stays open
   # across the WHOLE roll, including the drain that waits up to 300s for
   # archives/backups/builds to finish — 300s of total silence on the channel.
@@ -138,6 +152,9 @@ for H in "${HOSTS[@]}"; do
   # lies, which is how a real failure gets waved through later.
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
+    volume_carrier='$remote_volume_env'
+    cleanup_volume_carrier() { [ -z \"\$volume_carrier\" ] || sudo rm -f \"\$volume_carrier\"; }
+    trap cleanup_volume_carrier EXIT
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
       actual_cp=\$(sudo sed -n 's/^CONTROL_PLANE_URL=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
@@ -152,6 +169,17 @@ for H in "${HOSTS[@]}"; do
       --filter='protect node_modules' \
       --filter='protect dist' \
       /tmp/pt-staging/ /opt/platinum/
+    if [ -n \"\$volume_carrier\" ]; then
+      sudo /opt/platinum/infra/scripts/apply-host-volume-env.sh \"\$volume_carrier\" /etc/platinum/host.env
+      sudo rm -f \"\$volume_carrier\"
+      volume_carrier=''
+      mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
+      keys=\$(sudo grep -c '^PT_VOLUME_S3_' /etc/platinum/host.env)
+      [ \"\$mode\" = 600 ] && [ \"\$keys\" -eq 6 ] || {
+        echo \"    GATE FAIL: Shared Volume host config is incomplete or not mode 0600\"; exit 27;
+      }
+      echo \"    Shared Volume config gate: six keys installed; host.env mode 0600\"
+    fi
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -226,6 +254,11 @@ for H in "${HOSTS[@]}"; do
     # added import can leave :80 crash-looping while :18048 host health remains
     # green. This caused node-2 to accept new VMs whose exposed URLs all 502'd.
     sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
+    # Older rolls created parts of node_modules as root. `install -d` fixes only
+    # the directory itself, leaving Bun unable to replace root-owned package
+    # links (EACCES/EEXIST) and aborting before the agent restart. Normalize the
+    # existing dependency tree before the lockfile-pinned install.
+    sudo chown -R platinum:platinum /opt/platinum/apps/edge/node_modules
     sudo /opt/platinum/infra/scripts/install-host-bun.sh
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
@@ -501,7 +534,12 @@ for H in "${HOSTS[@]}"; do
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
-  " || abort "$H failed health gate (ssh/gate exit non-zero)"
+  " || {
+    if [ -n "$remote_volume_env" ]; then
+      ssh "$H" "sudo rm -f '$remote_volume_env'" >/dev/null 2>&1 || true
+    fi
+    abort "$H failed health gate (ssh/gate exit non-zero)"
+  }
   ok "$H rolled and gated healthy"
   echo
 done
