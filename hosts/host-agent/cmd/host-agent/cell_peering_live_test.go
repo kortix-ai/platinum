@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,6 +61,77 @@ func liveCanReach(t *testing.T, port string) bool {
 		"timeout", "3", "bash", "-c",
 		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s", liveIP2, port))
 	return err == nil
+}
+
+// liveTopology builds the bridge, the two namespaces and the shipping ruleset —
+// the arrangement every live test here needs. The gateway address on the bridge
+// is the guests' ONLY route out, exactly as a sandbox has.
+func liveTopology(t *testing.T) {
+	t.Helper()
+	if out, _ := liveRun(t, "ip", "link", "show", l2iso.BridgeIface); out != "" && !strings.Contains(out, "does not exist") {
+		t.Fatalf("%s already exists — refusing to run against a host that may carry real guests", l2iso.BridgeIface)
+	}
+	liveMust(t, "ip", "link", "add", "name", l2iso.BridgeIface, "type", "bridge")
+	liveMust(t, "ip", "link", "set", l2iso.BridgeIface, "up")
+	liveMust(t, "ip", "addr", "add", hostGwIP+"/16", "dev", l2iso.BridgeIface)
+	t.Cleanup(func() {
+		liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
+		for _, ns := range []string{liveNS1, liveNS2} {
+			liveRun(t, "ip", "netns", "del", ns)
+		}
+		liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
+		liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
+	})
+	for _, g := range []struct{ ns, tap, ip string }{
+		{liveNS1, liveTap1, liveIP1},
+		{liveNS2, liveTap2, liveIP2},
+	} {
+		liveMust(t, "ip", "netns", "add", g.ns)
+		liveMust(t, "ip", "link", "add", g.tap, "type", "veth", "peer", "name", "eth0", "netns", g.ns)
+		liveMust(t, "ip", "link", "set", g.tap, "master", l2iso.BridgeIface)
+		liveMust(t, "ip", "link", "set", g.tap, "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "addr", "add", g.ip+"/16", "dev", "eth0")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "link", "set", "eth0", "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "link", "set", "lo", "up")
+		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "route", "add", "default", "via", hostGwIP)
+	}
+	exec.Command("modprobe", "nf_tables_bridge").Run()
+	for _, script := range []string{l2iso.L2Ruleset(), l2iso.L3Ruleset()} {
+		cmd := exec.Command("nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("nft -f: %v: %s", err, out)
+		}
+	}
+}
+
+// liveStartCelld runs one node in a namespace with the environment the host
+// gateway would hand it — nothing reusable anywhere else.
+func liveStartCelld(t *testing.T, ns, ip string, id *cellS3Identity, cfg cellS3Config, bin, node string) (*exec.Cmd, string) {
+	t.Helper()
+	logPath := fmt.Sprintf("/tmp/celld-%s.log", node)
+	lf, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := cellS3GuestEnv(id, cfg)
+	c := exec.Command("ip", "netns", "exec", ns, bin,
+		"--bucket", "s3://"+cfg.Bucket,
+		"--endpoint", env["CELLD_ENDPOINT"],
+		"--region", cfg.Region,
+		"--listen", "0.0.0.0:8080",
+		"--internal-listen", "0.0.0.0:8090",
+		"--advertise", ip+":8090")
+	c.Env = append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+id.AccessKey,
+		"AWS_SECRET_ACCESS_KEY="+id.SecretKey,
+		"AWS_REGION="+cfg.Region,
+		"CELLD_NODE="+node)
+	c.Stdout, c.Stderr = lf, lf
+	if err := c.Start(); err != nil {
+		t.Fatalf("start %s: %v", node, err)
+	}
+	return c, logPath
 }
 
 func TestL2PeeringOnARealKernel(t *testing.T) {
@@ -493,4 +565,182 @@ func tailLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// THE PRODUCT CLAIM, measured: an acknowledged write survives losing the node
+// that acknowledged it.
+//
+// Everything else proves the plumbing. This proves the reason for the plumbing.
+// A cell's whole promise is that a durable write is durable, and the fleet ack
+// tier is what makes it fast — the write is on a SECOND machine's disk before
+// the request returns, instead of waiting ~90 ms for the provider.
+//
+// So: peer two nodes, write through one, kill it uncleanly, and ask the other
+// what it has. The number it answers with is the entire argument for cross-VM
+// peering, and 37.2% of it was missing when the two nodes shared a failure
+// domain.
+//
+// It also drives the AGENT'S OWN reconcile path rather than the test's: the
+// elements come from setPeerGroups + reconcilePeerSets, fed the committed wire
+// fixture the control plane produces, applied to a real kernel by the real
+// shell-out. That is the last seam that was only ever exercised against a
+// recorder.
+func TestAckedWriteSurvivesLosingItsNode(t *testing.T) {
+	if os.Getenv("PT_L2_LIVE") != "1" || os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("needs PT_L2_LIVE=1 + PT_CELL_LIVE=1 + PT_S3_* + celld")
+	}
+	cfg := cellS3ConfigFromEnv()
+	celldBin := os.Getenv("PT_CELLD_BIN")
+	if celldBin == "" {
+		celldBin = "/usr/local/bin/celld"
+	}
+	project := os.Getenv("PT_CELL_WORKER")
+	if project == "" {
+		project = "/worker"
+	}
+	if cfg.Bucket == "" {
+		t.Fatal("PT_S3_* required")
+	}
+
+	liveTopology(t)
+	resetCellS3(t)
+	if err := startCellS3Gateway(cfg); err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	t.Cleanup(func() {
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	org := fmt.Sprintf("dur%d", time.Now().UnixNano()%100000)
+	idA, err := mintCellS3Identity("sbx_live_a", org, liveIP1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := mintCellS3Identity("sbx_live_b", org, liveIP2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("org prefix: %s", cellS3Prefix(org))
+
+	// ── peering, through the AGENT'S OWN path ───────────────────────────────
+	//
+	// Not l2iso.ReconcilePeers called directly. setPeerGroups is what the
+	// heartbeat calls, and reconcilePeerSets is what shells out to nft — the two
+	// functions that had only ever been run against a recorder.
+	if changed := setPeerGroups([]peerGroupWire{{
+		ID: org, Sandboxes: []string{"sbx_live_a", "sbx_live_b"},
+	}}); !changed {
+		t.Fatal("a first delivery must register as a change")
+	}
+	setVMsByID(t, map[string]*vmEntry{
+		"sbx_live_a": {tapName: liveTap1, ip: liveIP1},
+		"sbx_live_b": {tapName: liveTap2, ip: liveIP2},
+	})
+	reconcilePeerSets()
+	// Probe with a listener of our own on a spare port: celld has not started
+	// yet, and "cannot connect" to a port nothing is bound to would be
+	// indistinguishable from the drop this is trying to rule out. The first run
+	// of this test made exactly that mistake and failed with the elements
+	// correctly installed.
+	probe := exec.Command("ip", "netns", "exec", liveNS2, "nc", "-l", "-p", "9099", "-k")
+	if err := probe.Start(); err != nil {
+		t.Fatalf("probe listener: %v", err)
+	}
+	opened := false
+	for i := 0; i < 40; i++ {
+		if liveCanReach(t, "9099") {
+			opened = true
+			break
+		}
+		liveRun(t, "sleep", "0.25")
+	}
+	_ = probe.Process.Kill()
+	if !opened {
+		rules, _ := liveRun(t, "nft", "list", "table", "bridge", l2iso.BridgeTable)
+		t.Fatalf("the agent's own reconcile did not open the path:\n%s", rules)
+	}
+	t.Log("agent's own setPeerGroups + reconcilePeerSets opened the path on a real kernel")
+
+	// ── deploy + two nodes ──────────────────────────────────────────────────
+	envA := cellS3GuestEnv(idA, cfg)
+	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
+		"--bucket", "s3://"+cfg.Bucket, "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
+	dep.Env = append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+idA.AccessKey, "AWS_SECRET_ACCESS_KEY="+idA.SecretKey, "AWS_REGION="+cfg.Region)
+	if out, err := dep.CombinedOutput(); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	cA, logA := liveStartCelld(t, liveNS1, liveIP1, idA, cfg, celldBin, "dur-a")
+	cB, logB := liveStartCelld(t, liveNS2, liveIP2, idB, cfg, celldBin, "dur-b")
+	t.Cleanup(func() { _ = cA.Process.Kill(); _ = cB.Process.Kill() })
+
+	// Wait for the fleet tier, and refuse to measure durability without it —
+	// a bucket-acked write would survive for a reason that has nothing to do
+	// with peering, and would look like a pass.
+	deadline := time.Now().Add(90 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		ab, _ := os.ReadFile(logA)
+		bb, _ := os.ReadFile(logB)
+		if strings.Contains(string(ab), "fleet acks enabled") && strings.Contains(string(bb), "fleet acks enabled") &&
+			!strings.Contains(string(ab), "acks ride the bucket") && !strings.Contains(string(bb), "acks ride the bucket") {
+			ready = true
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if !ready {
+		ab, _ := os.ReadFile(logA)
+		t.Fatalf("fleet acks never held; measuring durability now would prove nothing:\n%s", tailLines(string(ab), 12))
+	}
+	t.Log("fleet acks holding on both nodes")
+
+	// ── write through A ─────────────────────────────────────────────────────
+	const writes = 200
+	acked := 0
+	for i := 0; i < writes; i++ {
+		out, err := liveRun(t, "ip", "netns", "exec", liveNS1,
+			"curl", "-sS", "-m", "10", fmt.Sprintf("http://%s:8080/inc?c=durable", liveIP1))
+		if err != nil || !strings.Contains(out, `"n"`) {
+			t.Fatalf("write %d failed: %v: %s", i, err, out)
+		}
+		acked++
+	}
+	t.Logf("acked %d writes through node A", acked)
+
+	// ── lose A, uncleanly ───────────────────────────────────────────────────
+	if err := cA.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("kill A: %v", err)
+	}
+	t.Log("SIGKILL node A")
+
+	// ── ask B ───────────────────────────────────────────────────────────────
+	var got string
+	recovered := false
+	until := time.Now().Add(120 * time.Second)
+	for time.Now().Before(until) {
+		out, err := liveRun(t, "ip", "netns", "exec", liveNS2,
+			"curl", "-sS", "-m", "10", fmt.Sprintf("http://%s:8080/?c=durable", liveIP2))
+		if err == nil && strings.Contains(out, `"n"`) {
+			got = out
+			recovered = true
+			break
+		}
+		time.Sleep(3 * time.Second)
+	}
+	if !recovered {
+		bb, _ := os.ReadFile(logB)
+		t.Fatalf("the surviving node never served the cell:\n%s", tailLines(string(bb), 15))
+	}
+	want := fmt.Sprintf(`"n":%d`, acked)
+	if !strings.Contains(strings.ReplaceAll(got, " ", ""), want) {
+		t.Fatalf("ACKNOWLEDGED WRITES WERE LOST: acked %d, the survivor has %s", acked, got)
+	}
+	t.Logf("PASS: %d/%d acknowledged writes survived the loss of the node that acked them — survivor reports %s",
+		acked, writes, strings.TrimSpace(got))
 }

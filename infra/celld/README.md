@@ -45,11 +45,13 @@ the root and never learns that a prefix exists.
 | resident cell cost | ~1.25 MiB RAM, **0 KiB host disk** |
 
 > **Durability.** `CELLD_NODES=2` on *guest loopback* shares one failure domain:
-> `SIGKILL` to both lost **37.2% of acknowledged writes** (1,070 of 2,874). Peering
-> **across microVMs** is the fix and it is proven — **2,283 of 2,283 acked writes
-> survived** an owner kill, served by the peer 13 s later. See
-> [PEERING.md](PEERING.md). Until the CP seeds peer groups for a running pair, a
-> single-VM `CELLD_NODES=2` is still a trade of durability for latency.
+> `SIGKILL` to both lost **37.2% of acknowledged writes** (1,070 of 2,874).
+> Peering **across the boundary** is the fix, and it is proven end to end —
+> **200 of 200 acknowledged writes survived** a `SIGKILL` of the node that acked
+> them, with the peer elements installed by the agent's own reconcile path from
+> the control plane's own wire shape. `CELLD_NODES` now defaults to **1**: the
+> durable arrangement is a SECOND SANDBOX in the same org, which the CP pairs
+> automatically. See [PEERING.md](PEERING.md).
 
 Cell state lives in the node's tmpfs plus the bucket, so cells cost RAM while resident
 and nothing durable on host NVMe. That is the opposite of a stopped microVM, which holds
