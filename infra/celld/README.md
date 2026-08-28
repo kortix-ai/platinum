@@ -52,6 +52,21 @@ the root and never learns that a prefix exists.
 See [RUNBOOK.md](RUNBOOK.md) for the failure modes and what each one looks like
 from the outside.
 
+## Billing
+
+A cell is charged **exactly like a microVM** — cpu, ram and storage, metered off
+the sandbox row — because `src/billing.ts` is runtime-blind.
+
+That is the wrong model for this runtime and the registry now says so rather
+than pretending otherwise. A hibernated cell costs no CPU and no RAM (1.25 MiB
+resident, 0 KiB host disk), so per-request is the only unit that charges for what
+a cell actually does. Building it means counting at the gateway, reporting on the
+heartbeat and metering in the control plane, and **none of that exists**.
+
+The registry entry previously claimed `billed: ['cpu','ram','requests']`, which
+was wrong twice: nothing counts a request, and storage IS charged. It now
+describes what the platform does.
+
 ## Measured behaviour
 
 | | |

@@ -6,7 +6,7 @@ import { test, expect } from 'bun:test';
 import {
   RUNTIMES, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS,
   knownRuntime, runtimeAvailable, runnerKindForRuntime, runtimeCapabilities,
-  hostRunnerKinds, hostSupportsRuntime,
+  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED,
 } from './runtimes';
 import { BACKENDS } from './backends';
 
@@ -126,12 +126,23 @@ test('a cell declares no shell and no second snapshot mechanism', () => {
   expect(caps.volumes).toBe(false);
 });
 
-test('a cell is metered as an isolate, not as a microVM', () => {
+test('a cell MODELS itself as an isolate but is BILLED as a microVM — and that gap is the point', () => {
   const r = RUNTIMES.cell.resources;
+  // The resource model is genuinely different: a cell's CPU is milliseconds of
+  // isolate time, not a reserved vCPU.
   expect(r.cpuUnit).toBe('cpu-ms');
-  expect(r.billed).toContain('requests');
   expect(RUNTIMES.microvm.resources.cpuUnit).toBe('vcpu');
-  expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
+
+  // But what it is CHARGED for is identical to a microVM, because billing.ts is
+  // runtime-blind and meters the sandbox row. This assertion used to read
+  // `expect(r.billed).toContain('requests')` — encoding the model the runtime
+  // WANTS as though the platform implemented it. Nothing counts a request.
+  //
+  // Per-request is the right unit for a runtime whose cells hibernate to
+  // nothing, and building it is one of the things that must happen before the
+  // operator flag is turned on. Until then this says so out loud.
+  expect([...r.billed].sort()).toEqual([...RUNTIMES.microvm.resources.billed].sort());
+  expect(r.billed).not.toContain('requests');
 });
 
 test('a cell lands on no host until an isolate runner advertises itself', () => {
@@ -145,4 +156,43 @@ test('v8-isolate is weaker than the microVM boundary — never the default', () 
   expect(RUNTIMES.cell.isolation).toBe('v8-isolate');
   expect(RUNTIMES.cell.isDefault).toBeUndefined();
   expect(RUNTIMES.microvm.isolation).toBe('kvm-microvm');
+});
+
+// ── the billing declaration must describe what actually happens ─────────────
+
+test('no runtime claims a billed unit the platform cannot meter', () => {
+  // src/billing.ts is runtime-BLIND — it reads cpu, ram_mb and disk_gb off the
+  // sandbox row for every runtime alike. Both `cell` and `wasm` claimed
+  // 'requests', which is counted by nothing, anywhere, on any path. A
+  // declaration nothing implements is worse than an absent one in a registry
+  // whose whole purpose is to be branched on.
+  const implemented = new Set(BILLED_UNITS_IMPLEMENTED);
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    for (const unit of def.resources.billed) {
+      expect(implemented.has(unit),
+        `runtime '${key}' claims it is billed by '${unit}', and nothing meters that`).toBe(true);
+    }
+    expect(def.resources.billed.length, `${key} must be billed by something`).toBeGreaterThan(0);
+  }
+});
+
+test('a runtime with a persistent disk declares storage', () => {
+  // disk_gb is metered off the row whether the entry mentions it or not, so an
+  // entry that omits it understates what the customer is charged.
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    if (def.resources.hasPersistentDisk) {
+      expect(def.resources.billed, `${key} keeps a disk and is charged for it`).toContain('storage');
+    }
+  }
+});
+
+test('FENCE: billing stays runtime-blind, or these declarations mean something else', async () => {
+  // The claim above rests on billing.ts not branching on runtime. If it ever
+  // does, `billed` stops being a description of the row and starts being an
+  // input — and every entry needs rereading.
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const src = readFileSync(join(import.meta.dir, 'billing.ts'), 'utf8');
+  const uses = src.split('\n').filter((l) => /\bruntime\b/.test(l) && !l.trim().startsWith('//'));
+  expect(uses, `billing.ts now reads runtime:\n${uses.join('\n')}`).toEqual([]);
 });

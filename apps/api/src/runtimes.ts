@@ -24,6 +24,19 @@
 
 export type RuntimeStatus = 'available' | 'planned' | 'experimental';
 
+export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
+
+// The units src/billing.ts can actually meter. It reads cpu, ram_mb and disk_gb
+// from the sandbox row and nothing else — there is no request counter anywhere
+// in the platform, on any path.
+//
+// 'requests' stays in BilledUnit because it is the model a cell runtime WANTS:
+// a hibernated cell costs no CPU and no RAM, so per-request is the only unit
+// that charges for what it does. Building it means counting at the gateway,
+// reporting on the heartbeat and metering in the CP, and none of that exists.
+// Until it does, no entry may claim it.
+export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram', 'storage'];
+
 // The host-side executor that can run a runtime. A host advertises which
 // runnerKinds it supports (hostRunnerKinds); the scheduler places a sandbox
 // only where its runtime's runnerKind is supported. Today every host runs the
@@ -47,7 +60,15 @@ export interface ResourceModel {
   cpuUnit: 'vcpu' | 'cpu-ms' | 'none';
   memoryUnit: 'mib' | 'pages' | 'none';
   hasPersistentDisk: boolean;                          // writable rootfs/volume that survives stop?
-  billed: ReadonlyArray<'cpu' | 'ram' | 'storage' | 'requests'>;
+  // WHAT THE PLATFORM ACTUALLY CHARGES FOR THIS RUNTIME TODAY — not the model
+  // it will have. src/billing.ts is runtime-BLIND: it meters s.cpu, s.ram_mb and
+  // s.disk_gb off the sandbox row for every runtime alike, so anything a
+  // registry entry claims beyond that is billed by nothing.
+  //
+  // A declaration nothing implements is worse here than an absent one, because
+  // this registry exists precisely so other code can branch on it. See
+  // BILLED_UNITS_IMPLEMENTED and its test.
+  billed: ReadonlyArray<BilledUnit>;
 }
 
 // What a runtime can do. Lifecycle routes + the API gate on these instead of
@@ -111,7 +132,10 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     description: 'WASM sandbox — registered type, backend not yet implemented (create returns 501).',
     runnerKind: 'wasm',
     isolation: 'wasm-sandbox',
-    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'pages', hasPersistentDisk: false, billed: ['cpu', 'ram', 'requests'] },
+    // Also billed as the row is metered. The entry claimed 'requests' for the
+    // same aspirational reason the cell entry did; both are corrected to what
+    // the platform charges rather than what it should.
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'pages', hasPersistentDisk: false, billed: ['cpu', 'ram'] },
     capabilities: {
       exec: true, pty: false, files: true, snapshot: false, pauseResume: false,
       volumes: false, gpu: false, resize: false, customImage: false,
@@ -148,7 +172,13 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — registered type, backend not yet implemented (create returns 501).',
     runnerKind: 'isolate',
     isolation: 'v8-isolate',
-    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'requests'] },
+    // Billed EXACTLY like a microVM today, because billing.ts is runtime-blind
+    // and meters the sandbox row. This said ['cpu','ram','requests'] — wrong
+    // twice: nothing counts a request, and storage IS charged. Per-request is
+    // the right model for a runtime whose cells hibernate to nothing, and it is
+    // one of the things that must be built before the operator flag is turned
+    // on. It is not built.
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
     capabilities: {
       exec: false, pty: false, files: false, snapshot: false, pauseResume: true,
       volumes: false, gpu: false, resize: false, customImage: false,
