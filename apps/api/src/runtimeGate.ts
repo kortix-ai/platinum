@@ -45,6 +45,36 @@ export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
   { test: /^\/[^/]+\/files(\/|$)/,             cap: 'files',    what: 'filesystem access' },
   { test: /^\/[^/]+\/snapshots?(\/|$)/,        cap: 'snapshot', what: 'snapshots' },
   { test: /^\/[^/]+\/archive$/,                cap: 'snapshot', what: 'archiving' },
+  { test: /^\/[^/]+\/restore$/,                cap: 'snapshot', what: 'restoring a snapshot' },
+  // FORK AND CLONE ARE NOT CONVENIENCE ROUTES FOR A CELL — THEY ARE THE
+  // SPLIT-OWNERSHIP HAZARD.
+  //
+  // Both copy a running sandbox's memory and disk into a NEW one. For a microVM
+  // that is the product. For a cell it produces a second celld node carrying the
+  // parent's node identity and pointed at the parent's bucket prefix — two nodes
+  // owning one cell, which is the exact condition celld's startup probe exists
+  // to refuse, and which it calls out in its own words: "the store accepts
+  // If-Match / If-None-Match and does not enforce it, SO TWO NODES CAN OWN ONE
+  // CELL."
+  //
+  // The child would also boot holding the PARENT's storage credential, baked
+  // into the snapshot's environment and bound to the parent's guest address —
+  // so the gateway would refuse it, and the visible symptom would be a
+  // permissions error rather than the ownership split underneath.
+  //
+  // Gated on `snapshot`, which a cell already declares false, because that is
+  // what both routes do: LTX replication is already a continuous snapshot, and
+  // a second one taken at the VM level is a stale duplicate of state the bucket
+  // already holds.
+  { test: /^\/[^/]+\/fork$/,                   cap: 'snapshot', what: 'forking' },
+  { test: /^\/[^/]+\/clone$/,                  cap: 'snapshot', what: 'cloning' },
+  // restore-from-backup is deliberately NOT here. A backup is an S3 tarball of
+  // the sandbox, a different mechanism from the `snapshot` capability, and it
+  // restores IN PLACE — same sandbox id, so no second node and no split
+  // ownership. For a cell it is merely pointless rather than dangerous: celld's
+  // state lives in the bucket, so the restored rootfs reads current state
+  // anyway. Gating it under `snapshot` would conflate two mechanisms, and an
+  // existing test correctly calls it a control-plane route.
   { test: /^\/[^/]+\/resize$/,                 cap: 'resize',   what: 'resizing' },
   { test: /^\/[^/]+\/volumes(\/|$)/,           cap: 'volumes',  what: 'volume attachment' },
 ];

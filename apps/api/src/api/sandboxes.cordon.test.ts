@@ -104,7 +104,12 @@ beforeEach(() => {
 test('clone is marked as a new placement and refuses a cordoned host', async () => {
   // loadSbx, caller-supplied snapshot ownership, active attachment rows, then
   // the pre-0052 Local Volume compatibility projection.
-  selectQueue = [[source], [{ id: 'snap_source' }], [], []];
+  // The runtime capability gate (src/runtimeGate.ts) loads the sandbox before
+  // the route does, to learn its runtime — /clone and /fork are gated because
+  // forking a CELL would produce two celld nodes owning one cell. Same row, and
+  // the loader caches it so the route's own read is free; this queue is
+  // sequenced, so it needs the entry.
+  selectQueue = [[source], [source], [{ id: 'snap_source' }], [], []];
 
   const response = await app.request('/sbx_source/clone', {
     method: 'POST',

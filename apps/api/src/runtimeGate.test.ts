@@ -134,3 +134,41 @@ test('FENCE: the check runs before the inline build', async () => {
   expect(build).toBeGreaterThan(0);
   expect(check, 'the capability check must precede the inline image build').toBeLessThan(build);
 });
+
+test('fork and clone are refused for a cell — they are the split-ownership hazard', () => {
+  // Both copy a running sandbox into a new one. For a cell that means a second
+  // celld node carrying the parent's identity, pointed at the parent's bucket
+  // prefix: two nodes owning one cell, which is the exact condition celld's
+  // startup probe refuses and names in its own words.
+  //
+  // The child would also boot holding the PARENT's storage credential, bound to
+  // the parent's guest address — so the symptom would read as permissions
+  // rather than as the ownership split underneath.
+  for (const path of ['/sbx_A/fork', '/sbx_A/clone', '/sbx_A/restore']) {
+    const r = runtimeRefusal(path, 'cell');
+    expect(r, `${path} must be refused for a cell`).toBeTruthy();
+    expect(r!.body.capability, path).toBe('snapshot');
+  }
+});
+
+test('and a microVM forks and clones exactly as before', () => {
+  // These are the product for a microVM. Gating them for everything would be a
+  // far worse bug than the one being fixed.
+  for (const path of ['/sbx_A/fork', '/sbx_A/clone', '/sbx_A/restore', '/sbx_A/restore-from-backup']) {
+    expect(runtimeRefusal(path, 'microvm'), path).toBeNull();
+    expect(runtimeRefusal(path, null), `${path} (default runtime)`).toBeNull();
+  }
+});
+
+test('restore-from-backup stays UNGATED, and that is a considered distinction', () => {
+  // A backup is an S3 tarball of the sandbox — a different mechanism from the
+  // `snapshot` capability — and it restores IN PLACE, same sandbox id. No second
+  // node, so no split ownership. For a cell it is pointless rather than
+  // dangerous: celld's state is in the bucket, so a restored rootfs reads
+  // current state anyway.
+  //
+  // I gated it in the first version of this change and an existing test caught
+  // it. Pinned so the next reader does not repeat the reach.
+  expect(runtimeRefusal('/sbx_A/restore-from-backup', 'cell')).toBeNull();
+  expect(requiredCapability('/sbx_A/restore-from-backup')).toBeNull();
+});

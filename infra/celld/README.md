@@ -52,6 +52,25 @@ the root and never learns that a prefix exists.
 See [RUNBOOK.md](RUNBOOK.md) for the failure modes and what each one looks like
 from the outside.
 
+## A cell cannot be forked or cloned
+
+Both routes copy a running sandbox into a NEW one. For a microVM that is the
+product; for a cell it produces a second celld node carrying the parent's
+identity and pointed at the parent's bucket prefix — **two nodes owning one
+cell**, which is the exact condition celld's startup probe exists to refuse and
+names in its own words.
+
+The child would also boot holding the parent's storage credential, baked into
+the snapshot's environment and bound to the parent's guest address, so the
+gateway would refuse it and the visible symptom would be a permissions error
+rather than the ownership split underneath.
+
+`/fork`, `/clone` and `/restore` are refused for a cell.
+`/restore-from-backup` is NOT: a backup restores IN PLACE, same sandbox id, so
+there is no second node — for a cell it is pointless rather than dangerous,
+because celld's state lives in the bucket and the restored rootfs reads current
+state anyway.
+
 ## Billing
 
 A cell is charged **exactly like a microVM** — cpu, ram and storage, metered off
