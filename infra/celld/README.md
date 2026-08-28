@@ -104,7 +104,12 @@ describes what the platform does.
 > them, with the peer elements installed by the agent's own reconcile path from
 > the control plane's own wire shape. `CELLD_NODES` now defaults to **1**: the
 > durable arrangement is a SECOND SANDBOX in the same org, which the CP pairs
-> automatically. See [PEERING.md](PEERING.md).
+> automatically.
+>
+> **The limit, in the same breath:** peering is same-host by construction, so
+> losing the HOST loses **1.5–16% of acknowledged writes** (five measurements).
+> A cell survives losing a microVM; it does not survive losing the box. See
+> [PEERING.md](PEERING.md).
 
 Cell state lives in the node's tmpfs plus the bucket, so cells cost RAM while resident
 and nothing durable on host NVMe. That is the opposite of a stopped microVM, which holds

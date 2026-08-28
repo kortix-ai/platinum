@@ -161,13 +161,23 @@ The org id comes from the sandbox row, not from the guest. This is the same
 split the peer allowlist uses (`src/peerGroups.ts`): the control plane decides
 identity, the host enforces it, the guest is never asked.
 
-## And the operational rule that comes with it
+## And a second property the same prefix buys
 
-From [PEERING.md](PEERING.md): a celld bucket prefix carries ensemble history,
-and once a formation fails there, later nodes evict each other on it. Per-org
-prefixes are therefore not only an isolation boundary — they are also what keeps
-one org's failed formation from poisoning another's. A gateway that mints the
-prefix from the sandbox row gets both properties from one mechanism.
+An earlier version of this section said, citing PEERING.md, that "a celld bucket
+prefix carries ensemble history, and once a formation fails there, later nodes
+evict each other on it". **PEERING.md has since retracted that**, and this was
+still quoting it — so the citation outlived the claim.
+
+The measured mechanism is narrower: the fleet ack tier degrades when an ensemble
+member's ADVERTISED ADDRESS cannot be reached. A stale prefix is one cause,
+because it holds a dead node's address, but so is a node advertising `127.0.0.1`
+to a peer in another microVM, and so is a missing allowlist entry. All three
+produce the same `gray follower evicted` line.
+
+Per-org prefixes still buy the second property, for the corrected reason: one
+org's abandoned node addresses cannot end up in another org's fleet registry.
+A gateway that mints the prefix from the sandbox row gets isolation and that
+containment from one mechanism.
 
 
 ## What was built

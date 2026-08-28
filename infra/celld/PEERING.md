@@ -1,9 +1,19 @@
 # Cross-VM peering for cell runners
 
-**Datapath implemented and proven on real microVMs, and stable under load.** Peering is the single change that makes a cell runtime both fast and durable, and the
-thing blocking it was our own policy rather than anything in celld. Proven end to end:
-1,051 writes/s with zero ack-tier degradation, and **zero data loss across an owner kill**
-with the peer serving the cell 13 s later.
+**Implemented and proven, with one limit stated up front.** Peering is the change
+that makes a cell runtime both fast and durable, and the thing blocking it was
+our own policy rather than anything in celld.
+
+- **Losing a microVM costs nothing.** 200 of 200 acknowledged writes survived a
+  `SIGKILL` of the node that acked them, at 1,051 writes/s with zero ack-tier
+  degradation.
+- **Losing the HOST costs 1.5–16%.** Peering is same-host by construction — a
+  bridge spans one machine — so both members die together and what survives is
+  whatever reached the bucket. Five measurements, further down.
+
+An earlier version of this paragraph said "zero data loss across an owner kill"
+and stopped there. That is true of the failure peering addresses and silent
+about the one it does not, which is the reading a summary invites.
 
 ## Why this matters — measured, not argued
 
@@ -163,10 +173,16 @@ most stable fleet-ack configuration is the smallest one — a single follower.
 `CELLD_LOG_EVICT_BACKSTOP_MS`, `CELLD_LOG_EVICT_BUDGET_MS` and `CELLD_LOG_EVICT_SUSTAIN_MS`
 are the knobs if it ever does.
 
-### Failover across the VM boundary — proven, zero loss
+### Failover across the VM boundary — the FIRST measurement, on the dev host
 
-The question this whole design exists to answer. Virgin prefix, both nodes clean at
-`epoch=1`, burst written through VM2, then `SIGKILL` on VM2's node:
+Kept because it is the original evidence and its conditions differ from the
+later one. This is a hand-seeded pair on real microVMs on the dev host; the
+200/200 figure further down is the same property re-measured with the CONTROL
+PLANE's own peer groups and the agent's own reconcile, in network namespaces.
+Two runs of one property, not two competing claims — and they agree.
+
+Virgin prefix, both nodes clean at `epoch=1`, burst written through VM2, then
+`SIGKILL` on VM2's node:
 
 ```
 acked 2283 writes; owner sees count=2283 max=2283
