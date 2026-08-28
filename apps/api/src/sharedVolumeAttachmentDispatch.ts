@@ -159,7 +159,7 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
          AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
-         AND h.shared_volume_v >= ${SHARED_VOLUME_HOST_WIRE_VERSION}
+         AND h.shared_volume_v = ${SHARED_VOLUME_HOST_WIRE_VERSION}
          AND h.shared_volume_config_fingerprint = ${namespaceFingerprint}
          AND (a.mode <> 'rw' OR (
            h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_WIRE_VERSION}

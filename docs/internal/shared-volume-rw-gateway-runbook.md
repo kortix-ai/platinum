@@ -1,6 +1,6 @@
 # Shared Volume mounted-RW gateway runbook
 
-Gateway v1 is a default-off private-beta path. Merging or deploying the code
+Gateway v1 is a default-off gated path. Merging or deploying the code
 does not enable mounted writes: the global Admin switch remains off, and hosts
 advertise v0/null unless a root-owned test or rollout profile explicitly arms
 v1. Direct file APIs and read-only mounts remain the supported fallback.
@@ -72,10 +72,18 @@ are recorded against the exact candidate SHA:
    secret flow. It must be stable across CP restarts and independent of auth
    key rotation. Never print or put it in git. Missing key fails closed.
 3. Roll the candidate host binary while v1 advertisement remains off. Verify
-   RO/direct API behavior and v0/null heartbeats.
+   RO/direct API behavior and v0/null heartbeats. The canonical installer,
+   manual host installer, and in-place host rollout all run the same root-only
+   runtime reconciler: pinned rclone, fuse3, virtiofsd, `pt-vms`/`pt-builds`
+   slices, root-owned attachment roots, and the narrow AppArmor mount rule.
+   It refuses to mutate an active attachment and preserves its cache/spool.
+   Before any host mutates, the rollout verifies the active CP manifest is the
+   exact candidate; after each serial restart it reads the authoritative CP row
+   for fresh `shared_volume_v=1`, exact storage fingerprint, candidate agent
+   SHA, and gateway v0/null. A failed receipt stops the fleet immediately.
 4. Arm v1 only on one designated test/canary host. Confirm its exact fresh
    fingerprint before granting any organization RW permission.
-5. Enable the Admin RW switch only for the approved private-beta organization,
+5. Enable the Admin RW switch only for the approved organization,
    run the gold flow again, then expand one host and organization at a time.
 6. Promote `main -> staging -> prod` only through the normal fast-forward
    workflows and prove the exact SHA separately in each lane.

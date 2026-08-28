@@ -57,6 +57,13 @@ const (
 var (
 	cpURL      = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
 	adminToken = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
+	// Preserve a bootstrap credential separately from adminToken only when it
+	// has the exact issued htok_ shape. Startup normally replaces adminToken
+	// with the persisted host key; this retained value is then usable for one
+	// narrowly scoped recovery retry of the initial /register request only.
+	// It is never used for heartbeats, commands, or any other host route.
+	initialRegisterBootstrapToken = validInitialRegisterBootstrapToken(adminToken)
+	persistedHostKeyAtBoot        bool
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -100,6 +107,16 @@ var (
 	// 401 on the first /commands/poll if we kept using it.
 	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
 )
+
+var initialRegisterBootstrapTokenShape = regexp.MustCompile(`^htok_[A-Za-z0-9]{8,128}$`)
+
+func validInitialRegisterBootstrapToken(token string) string {
+	token = strings.TrimSpace(token)
+	if !initialRegisterBootstrapTokenShape.MatchString(token) {
+		return ""
+	}
+	return token
+}
 
 // loadOrInitHostID reads /var/lib/platinum/host-id (persisted across restarts)
 // or returns "" so register() will create a new one.
@@ -827,8 +844,9 @@ func main() {
 	// token — the env one is the bootstrap token, which gets consumed on
 	// first register and is no longer valid.
 	hostID = loadHostID()
-	if k := loadHostKey(); k != "" {
+	if k := loadHostKey(); k != "" && hostKey == "" {
 		adminToken = k
+		persistedHostKeyAtBoot = true
 		log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
 	}
 	id, err := register()
@@ -1361,7 +1379,7 @@ func register() (string, error) {
 			"netPolicyV": netPolicyVersion,
 		},
 	}
-	addSharedVolumeCapability(body)
+	sharedCapabilityReason := addSharedVolumeCapability(body)
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
 	// which case the CP just stores empty strings and the host shows up as
@@ -1385,9 +1403,10 @@ func register() (string, error) {
 		ID     string `json:"id"`
 		ApiKey string `json:"api_key"` // returned only on bootstrap-token-authed registers
 	}
-	if err := postJSON("/internal/hosts/register", body, &resp); err != nil {
+	if err := postInitialRegisterWithBootstrapFallback(body, &resp); err != nil {
 		return "", err
 	}
+	noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 	// Swap in the long-lived key for every subsequent request. The bootstrap
 	// token we used to call /register has just been marked usedAt and would
 	// 401 on the next /commands/poll. Persist + adopt the new key.
@@ -1473,7 +1492,12 @@ func heartbeatLoop(ctx context.Context) {
 				inMap[id] = struct{}{}
 			}
 			body := map[string]any{"ownedSandboxes": owned}
-			addSharedVolumeCapability(body)
+			// A successful heartbeat is the CP's authoritative receipt for an
+			// in-place agent roll. Register only runs on process bootstrap, so
+			// without this the database could keep reporting an older candidate
+			// even while the new binary is serving mounts.
+			body["agentVersion"] = agentVersion
+			sharedCapabilityReason := addSharedVolumeCapability(body)
 			// Aggregate, non-secret Shared Volume gateway telemetry. This is sent
 			// on every beat, including when no RW attachment is mounted, so a
 			// rollback or disabled gateway cannot leave stale activity/capacity
@@ -1803,6 +1827,7 @@ func heartbeatLoop(ctx context.Context) {
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
 			}
+			noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 			noteAcceptedSecretsCapability(advertisedSecretsV)
 			if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {
 				if err := applyRegionalCacheHeartbeat(regionalCacheClient, regionalCacheHTTPConfig, hostID, region, *resp.RegionalCacheConfig); err != nil {
@@ -6139,6 +6164,31 @@ func postJSON(path string, body, out any) error {
 	return postJSONTimeout(path, body, out, 30*time.Second)
 }
 
+// postInitialRegisterWithBootstrapFallback repairs one interrupted/reimaged
+// host state: a stale persisted host key may 401 while the root-only installer
+// still has a live one-time bootstrap htok_. Persisted credentials remain the
+// first choice; only that initial register, only a typed HTTP 401, and only one
+// exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
+// anti-hijack transaction remains the authority for whether it succeeds.
+func postInitialRegisterWithBootstrapFallback(body, out any) error {
+	err := postJSON("/internal/hosts/register", body, out)
+	if err == nil || !persistedHostKeyAtBoot || hostKey != "" || !isHTTPStatus(err, http.StatusUnauthorized) {
+		return err
+	}
+	bootstrap := initialRegisterBootstrapToken
+	if bootstrap == "" {
+		return err
+	}
+	prior := adminToken
+	adminToken = bootstrap
+	retryErr := postJSON("/internal/hosts/register", body, out)
+	// The bootstrap token is single-use and scoped only to this retry. Restore
+	// the persisted credential on every outcome; register() installs the fresh
+	// response ApiKey after a successful bootstrap claim.
+	adminToken = prior
+	return retryErr
+}
+
 // bearerToken is the Authorization bearer for every host→CP call, computed PER
 // REQUEST so a key minted mid-process is used immediately. PT_HOST_KEY pins it
 // (override); otherwise it tracks adminToken — the env token at boot, then the
@@ -6150,6 +6200,18 @@ func bearerToken() string {
 		return hostKey
 	}
 	return adminToken
+}
+
+type httpStatusError struct {
+	status int
+	body   string
+}
+
+func (e *httpStatusError) Error() string { return fmt.Sprintf("status=%d body=%s", e.status, e.body) }
+
+func isHTTPStatus(err error, want int) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) && statusErr.status == want
 }
 
 // postJSONClient is postJSONTimeout with a caller-supplied client, so the command poll
@@ -6173,7 +6235,7 @@ func postJSONClient(client *http.Client, path string, body, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("status=%d body=%s", resp.StatusCode, b)
+		return &httpStatusError{status: resp.StatusCode, body: string(b)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
@@ -6199,7 +6261,7 @@ func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("status=%d body=%s", resp.StatusCode, b)
+		return &httpStatusError{status: resp.StatusCode, body: string(b)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)

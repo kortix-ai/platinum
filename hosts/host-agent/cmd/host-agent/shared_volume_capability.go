@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -35,6 +37,20 @@ var sharedVolumeRcloneProbe struct {
 	mtimeNS int64
 	mode    os.FileMode
 	valid   bool
+}
+
+// The rollout gate reads this transition-only journal record after a successful
+// control-plane request.  Logging the locally computed probe before the CP
+// accepts it would make a broken token/route look like a ready host; logging it
+// on every five-second beat would make the only useful event impossible to find.
+var acceptedSharedVolumeCapability struct {
+	sync.Mutex
+	seen               bool
+	version            int
+	fingerprint        string
+	gatewayV           int
+	gatewayFingerprint string
+	reason             string
 }
 
 var (
@@ -112,46 +128,94 @@ func sharedVolumeConfigFingerprint(c sharedVolumeConfig) (string, error) {
 // same pt-vms.slice scope mechanism that contains CH is live.
 func sharedVolumeScopedRuntimeAvailable() bool { return useSystemdRun() }
 
+func sharedVolumeAttachmentRootReadyForOwner(root string, uid, gid uint32) bool {
+	info, err := os.Lstat(filepath.Join(root, "shared-volumes", "attachments"))
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uid && stat.Gid == gid
+}
+
+func sharedVolumeAttachmentRootReady(root string) bool {
+	return sharedVolumeAttachmentRootReadyForOwner(root, 0, 0)
+}
+
+func sharedVolumeAppArmorRuleReady(root, profilePath, localRulePath string, parserAvailable bool) bool {
+	if !parserAvailable {
+		return true
+	}
+	if _, err := os.Stat(profilePath); os.IsNotExist(err) {
+		return true
+	} else if err != nil {
+		return false
+	}
+	rule, err := os.ReadFile(localRulePath)
+	return err == nil &&
+		bytes.Contains(rule, []byte("# BEGIN PLATINUM SHARED VOLUMES")) &&
+		bytes.Contains(rule, []byte(filepath.Join(root, "shared-volumes", "attachments")+"/**/mount/"))
+}
+
 func sharedVolumeCapabilityForBeat() (int, string) {
+	version, fingerprint, _ := sharedVolumeCapabilityForBeatReason()
+	return version, fingerprint
+}
+
+// sharedVolumeCapabilityForBeatReason keeps capability diagnostics structured
+// and non-secret.  The string is published only after the CP accepts the same
+// body, and only when the capability/reason transitions; no provider endpoint,
+// path, credential, or raw OS error is ever logged.
+func sharedVolumeCapabilityForBeatReason() (int, string, string) {
 	// Shared rclone processes are tenant-facing and must never inherit the
 	// host-agent's service cgroup. useSystemdRun is true only after the startup
 	// probe proved both systemd-run and the provisioned pt-vms.slice are ready.
 	// Keep ordinary sandbox capability independent, but advertise no Shared
 	// capability until that hard resource boundary exists.
 	if !sharedVolumeScopedRuntimeAvailable() {
-		return 0, ""
+		return 0, "", "runtime-scope-unavailable"
 	}
 	cfg, err := sharedVolumeConfigFromEnv()
 	if err != nil {
-		return 0, ""
+		return 0, "", "storage-config-invalid"
 	}
 	// Configuration alone is not a mount capability. Keep a partially
 	// provisioned host eligible for ordinary sandboxes while making Shared
 	// placement fail closed until every local runtime prerequisite exists.
 	if !sharedVolumeRcloneCompatible() {
-		return 0, ""
+		return 0, "", "rclone-incompatible"
 	}
 	if _, err := exec.LookPath("fusermount3"); err != nil {
-		return 0, ""
+		return 0, "", "fusermount3-missing"
 	}
 	if info, err := os.Stat("/dev/fuse"); err != nil || info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice == 0 {
-		return 0, ""
+		return 0, "", "fuse-device-unavailable"
 	}
 	if info, err := os.Stat("/usr/local/bin/virtiofsd"); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		return 0, ""
+		return 0, "", "virtiofsd-unavailable"
 	}
 	root, err := filepath.Abs(dataRoot)
-	if err != nil || root == string(filepath.Separator) {
-		return 0, ""
+	if err != nil || root == string(filepath.Separator) || filepath.Clean(dataRoot) != dataRoot {
+		return 0, "", "data-root-invalid"
 	}
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
-		return 0, ""
+		return 0, "", "data-root-unavailable"
+	}
+	if !sharedVolumeAttachmentRootReady(root) {
+		return 0, "", "attachment-root-unavailable"
+	}
+	// Ubuntu confines the setuid fusermount3 helper. A package/profile update
+	// can remove our local include after an otherwise successful rollout; keep
+	// advertising ordinary host readiness but retract Shared eligibility until
+	// the idempotent reconciler restores and smoke-tests the narrow rule.
+	_, parserErr := exec.LookPath("apparmor_parser")
+	if !sharedVolumeAppArmorRuleReady(root, "/etc/apparmor.d/fusermount3", "/etc/apparmor.d/local/fusermount3", parserErr == nil) {
+		return 0, "", "apparmor-rule-unavailable"
 	}
 	fingerprint, err := sharedVolumeConfigFingerprint(cfg)
 	if err != nil {
-		return 0, ""
+		return 0, "", "storage-fingerprint-invalid"
 	}
-	return sharedVolumeHostWireVersion, fingerprint
+	return sharedVolumeHostWireVersion, fingerprint, "ready"
 }
 
 // sharedVolumeRcloneCompatible is cached by executable identity. Fleet deploys
@@ -200,8 +264,8 @@ func sharedVolumeRcloneCompatible() bool {
 // reuses the heartbeat endpoint. The CP replaces these columns on every beat;
 // nil is intentional and retracts a stale capability after rollback/config
 // breakage. The payload carries neither credentials nor raw S3 coordinates.
-func addSharedVolumeCapability(body map[string]any) {
-	version, fingerprint := sharedVolumeCapabilityForBeat()
+func addSharedVolumeCapability(body map[string]any) string {
+	version, fingerprint, reason := sharedVolumeCapabilityForBeatReason()
 	body["sharedVolumeV"] = version
 	// Explicit opt-in is required in addition to every ordinary Shared runtime
 	// prerequisite. The shipped/default environment reports v0/null, so landing
@@ -210,7 +274,7 @@ func addSharedVolumeCapability(body map[string]any) {
 	body["sharedVolumeWriteGatewayFingerprint"] = nil
 	if fingerprint == "" {
 		body["sharedVolumeConfigFingerprint"] = nil
-		return
+		return reason
 	}
 	body["sharedVolumeConfigFingerprint"] = fingerprint
 	if version == sharedVolumeHostWireVersion && os.Geteuid() == 0 && os.Getenv("PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1") == "1" {
@@ -222,4 +286,50 @@ func addSharedVolumeCapability(body map[string]any) {
 			}
 		}
 	}
+	return reason
+}
+
+// noteAcceptedSharedVolumeCapability records only an accepted capability
+// transition. The body contains solely versions and SHA-256 fingerprints; it
+// must never grow storage coordinates, credentials, attachment IDs, or paths.
+func noteAcceptedSharedVolumeCapability(body map[string]any, reason string) {
+	version, _ := body["sharedVolumeV"].(int)
+	fingerprint, _ := body["sharedVolumeConfigFingerprint"].(string)
+	gatewayV, _ := body["sharedVolumeWriteGatewayV"].(int)
+	gatewayFingerprint, _ := body["sharedVolumeWriteGatewayFingerprint"].(string)
+	if version == 0 {
+		fingerprint = ""
+	}
+	if gatewayV == 0 {
+		gatewayFingerprint = ""
+	}
+	if reason == "" {
+		reason = "unknown"
+	}
+	acceptedSharedVolumeCapability.Lock()
+	changed := !acceptedSharedVolumeCapability.seen ||
+		acceptedSharedVolumeCapability.version != version ||
+		acceptedSharedVolumeCapability.fingerprint != fingerprint ||
+		acceptedSharedVolumeCapability.gatewayV != gatewayV ||
+		acceptedSharedVolumeCapability.gatewayFingerprint != gatewayFingerprint ||
+		acceptedSharedVolumeCapability.reason != reason
+	acceptedSharedVolumeCapability.seen = true
+	acceptedSharedVolumeCapability.version = version
+	acceptedSharedVolumeCapability.fingerprint = fingerprint
+	acceptedSharedVolumeCapability.gatewayV = gatewayV
+	acceptedSharedVolumeCapability.gatewayFingerprint = gatewayFingerprint
+	acceptedSharedVolumeCapability.reason = reason
+	acceptedSharedVolumeCapability.Unlock()
+	if !changed {
+		return
+	}
+	storage := "null"
+	if fingerprint != "" {
+		storage = fingerprint
+	}
+	gateway := "null"
+	if gatewayFingerprint != "" {
+		gateway = gatewayFingerprint
+	}
+	log.Printf("[shared-volume] capability heartbeat accepted: sharedVolumeV=%d storageFingerprint=%s gatewayV=%d gatewayFingerprint=%s reason=%s", version, storage, gatewayV, gateway, reason)
 }

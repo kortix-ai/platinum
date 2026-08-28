@@ -150,7 +150,31 @@ const TIER_NUMERIC_FIELDS = new Set([
 // flags.volumes_enabled descriptions). A validator that only understood numbers
 // would reject the documented dark-launch value {"apps": false}.
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
-const TIER_BOOLEAN_FIELDS = new Set(['sharedVolumeAllowRwMount', 'localVolumeAllowCreate']);
+const TIER_BOOLEAN_FIELDS = new Set([
+  'sharedVolumes', 'localVolumes', 'sharedVolumeAllowRwMount', 'localVolumeAllowCreate',
+]);
+
+// Fields which the Admin UI may patch on one organization.  This is deliberately
+// an allow-list for *writes*, while validateOrgOverrides remains forward
+// compatible for values already stored by a newer control plane.  A scoped
+// patch never deletes or overwrites an unknown field.
+export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
+  'tier',
+  'apps', 'volumes', 'sharedVolumes', 'localVolumes',
+  'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
+  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
+  'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
+  'sharedVolumeMaxCount', 'sharedVolumeMaxSizeGiB', 'sharedVolumeMaxTotalGiB',
+  'sharedVolumeMaxSnapshotsPerVolume', 'sharedVolumeMaxMountedPerSandbox',
+  'sharedVolumeMaxRwAttachments', 'sharedVolumeAllowRwMount',
+  'sharedVolumeCreatePerMinute', 'sharedVolumeCreatePerHour',
+  'sharedVolumeSnapshotPerTenMinutes', 'sharedVolumeSnapshotPerDay',
+  'localVolumeMaxCount', 'localVolumeMaxSizeGiB', 'localVolumeMaxTotalGiB',
+  'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
+  'localVolumeAllowCreate', 'localVolumeCreatePerMinute',
+  'localVolumeCreatePerHour', 'localVolumeSnapshotPerTenMinutes',
+  'localVolumeSnapshotPerDay',
+]);
 
 /**
  * Why unknown fields are ACCEPTED here.
@@ -666,11 +690,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
-  // Shared Volumes are deliberately a second, private-beta gate beneath the
+  // Shared Volumes are deliberately a second, rollout gate beneath the
   // volume master switch. A local volume remains available to every org that
   // has `volumes_enabled`; object-backed multi-attach storage is never exposed
   // merely because the legacy product is on.
-  'flags.shared_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PRIVATE BETA Shared Volumes. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].sharedVolumes=true grant.' },
+  'flags.shared_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Shared Volumes. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].sharedVolumes=true grant.' },
   'flags.shared_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume creation switch. Reads and deletes remain available while disabled.' },
   'flags.shared_volume_rw_mounts_enabled': {
     type: 'boolean', default: false, category: 'flags',
@@ -1370,13 +1394,20 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
   } catch { return true; }
 }
 
-/** Private-beta Shared Volumes gate. Unlike the legacy volume gate this is an
+/** Shared Volumes gate. Unlike the legacy volume gate this is an
  * explicit opt-in per organization. Admin is deliberately not a bypass: a
  * request-scoped bypass could admit an attachment that the durable background
  * dispatcher is forbidden to replay, stranding it in `pending`. */
 export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return false;
   void isAdmin;
+  return sharedVolumesGranted(orgId);
+}
+
+/** Raw organization grant, intentionally separate from global feature flags.
+ * Admin must be able to show and revoke a durable grant while the product is
+ * globally disabled; combining the two makes "not granted" ambiguous. */
+export function sharedVolumesGranted(orgId: string): boolean {
   try {
     const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.sharedVolumes === true;
@@ -1385,7 +1416,7 @@ export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
 
 /** Organizations the background attachment dispatcher may serve. Admin
  * bypasses are request-scoped and intentionally do not apply to autonomous
- * replay: only explicit private-beta grants are eligible here. */
+ * replay: only explicit organization grants are eligible here. */
 export function sharedVolumeEnabledOrgIds(): string[] {
   if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return [];
   try {
@@ -1493,6 +1524,11 @@ export type LocalVolumeLimits = {
 export function localVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.LOCAL_VOLUMES_ENABLED)) return false;
   void isAdmin;
+  return localVolumesGranted(orgId);
+}
+
+/** Raw Local Volume product grant; see sharedVolumesGranted(). */
+export function localVolumesGranted(orgId: string): boolean {
   try {
     const map = cfgJson<Record<string, { localVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.localVolumes === true;
@@ -1576,6 +1612,78 @@ export function effectiveConfig() {
     ...(def.min !== undefined ? { min: def.min } : {}),
     ...(def.max !== undefined ? { max: def.max } : {}),
   }));
+}
+
+export type OrgOverridePatch = {
+  set?: Record<string, unknown>;
+  unset?: string[];
+};
+
+/**
+ * Atomically edit fields owned by one Admin control in limits.org_overrides.
+ *
+ * The old dashboard sent the entire stale JSON map back to the generic config
+ * endpoint. Two operators editing different organizations could therefore
+ * silently erase each other's grants or quotas.  Serialize every mutation on
+ * this config key, reread it inside the transaction, and only alter the
+ * requested entry fields.  The advisory lock also covers the first write,
+ * where there is no app_config row yet for SELECT ... FOR UPDATE to lock.
+ */
+export async function patchOrgOverride(
+  orgId: string,
+  patch: OrgOverridePatch,
+  updatedBy: string,
+): Promise<{ old: Record<string, unknown>; value: Record<string, unknown>; entry: Record<string, unknown> | null }> {
+  if (!/^[A-Za-z0-9_-]+$/.test(orgId)) throw new Error('invalid organization id');
+  const set = patch?.set ?? {};
+  const unset = patch?.unset ?? [];
+  if (!set || typeof set !== 'object' || Array.isArray(set)) throw new Error('set must be an object');
+  if (!Array.isArray(unset) || unset.some((field) => typeof field !== 'string')) throw new Error('unset must be an array of field names');
+  const setFields = Object.keys(set);
+  const fields = [...setFields, ...unset];
+  if (!fields.length) throw new Error('set or unset at least one field');
+  if (new Set(fields).size !== fields.length) throw new Error('a field may appear only once');
+  // Unknown historical fields must remain writable only by their owning code,
+  // but an operator must always be able to remove one. Otherwise the generic
+  // whole-map API ban makes stale forward-compatible data impossible to clean
+  // up without direct SQL.
+  for (const field of setFields) {
+    if (!ORG_OVERRIDE_PATCH_FIELDS.has(field)) throw new Error(`field ${JSON.stringify(field)} is not patchable`);
+  }
+  for (const [field, value] of Object.entries(set)) {
+    if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
+  }
+
+  const result = await db.transaction(async (tx) => {
+    // hashtext is available on every PostgreSQL version Platinum supports.
+    // A collision can only serialize two unrelated config writers; it cannot
+    // weaken the lock for this key.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${K.ORG_OVERRIDES}))`);
+    const rows = await tx.execute(sql`
+      SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES} FOR UPDATE
+    `) as unknown as Array<{ value: unknown }>;
+    const current = rows[0]?.value ?? {};
+    const currentError = configValidationError(REGISTRY[K.ORG_OVERRIDES], current);
+    if (currentError) throw new Error(`stored ${K.ORG_OVERRIDES} is invalid: ${currentError}`);
+    // jsonb is JSON by construction.  Clone so no mutable cached object can
+    // leak into the new map while this transaction is in flight.
+    const next = structuredClone(current) as Record<string, Record<string, unknown>>;
+    const old = { ...(next[orgId] ?? {}) };
+    const entry = { ...old, ...set };
+    for (const field of unset) delete entry[field];
+    if (Object.keys(entry).length) next[orgId] = entry;
+    else delete next[orgId];
+    const why = configValidationError(REGISTRY[K.ORG_OVERRIDES], next);
+    if (why) throw new Error(`invalid ${K.ORG_OVERRIDES}: ${why}`);
+    await tx.insert(appConfig).values({ key: K.ORG_OVERRIDES, value: next as any, updatedBy, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: appConfig.key, set: { value: next as any, updatedBy, updatedAt: new Date() } });
+    return { old, value: next as Record<string, unknown>, entry: Object.keys(entry).length ? entry : null };
+  });
+  // Do not reload while the transaction is open: another node can only observe
+  // committed state, and a failed transaction must leave this process's cache
+  // untouched too.
+  await loadConfig();
+  return result;
 }
 
 // Validated write. Throws on unknown key or out-of-bounds value (caller -> 400).

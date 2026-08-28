@@ -190,7 +190,7 @@ const filesPresign = defineCommand({
   }), ctx.output)),
 });
 const filesUpload = defineCommand({
-  meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Direct uploads are size-admitted during private beta.' },
+  meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Direct uploads are size-admitted by the current rollout policy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume' } },
   run: handler(async (ctx, args) => {
     const source = bunStreamingIO().file(args.source);

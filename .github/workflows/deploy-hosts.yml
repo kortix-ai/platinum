@@ -32,11 +32,20 @@ on:
     paths:
       - 'hosts/**'
       - 'apps/edge/**'
+      - 'apps/api/src/sharedVolumeHostCapability.ts'
+      - 'apps/api/src/sharedVolumeWriteGateway.ts'
+      - 'apps/api/src/sharedVolumeAttachmentDispatch.ts'
+      - 'apps/api/src/api/sandboxes.ts'
       - 'infra/build-host-binaries.sh'
       - 'infra/deploy-hosts.sh'
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-volume-env.sh'
+      - 'infra/scripts/reconcile-shared-volume-runtime.sh'
+      - 'infra/scripts/verify-control-plane-manifest.sh'
+      - 'infra/scripts/verify-shared-volume-capability-readback.sh'
       - 'infra/test/apply-host-volume-env.test.sh'
+      - 'infra/test/shared-volume-runtime-delivery.test.sh'
+      - 'infra/test/verify-shared-volume-rollout-gates.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
       - 'infra/scripts/verify-fleet-list.sh'
@@ -80,7 +89,10 @@ jobs:
   roll:
     runs-on: ubuntu-latest
     environment: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
-    timeout-minutes: 30
+    # A host may deliberately drain a long backup/archive before restart. Keep
+    # this above the worst-case per-host drain so a serial rollout cannot be
+    # cancelled between a restart and its authoritative CP readback.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -230,28 +242,109 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -eq 3 ]; then
-            echo "::notice::Shared Volume storage is not configured for $FLEET_ENVIRONMENT; host config merge skipped"
+            echo "::notice::Shared Volume storage is not configured for $FLEET_ENVIRONMENT; the exact control-plane manifest must prove the feature is disabled"
             echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "fingerprint=" >> "$GITHUB_OUTPUT"
           elif [ "$rc" -ne 0 ]; then
             echo "::error::failed to render complete Shared Volume host config"
             exit "$rc"
           else
+            fingerprint=$(infra/scripts/apply-host-volume-env.sh --fingerprint "$carrier")
+            [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || {
+              echo "::error::could not derive a valid non-secret Shared Volume fingerprint"; exit 1;
+            }
             echo "configured=true" >> "$GITHUB_OUTPUT"
             echo "path=$carrier" >> "$GITHUB_OUTPUT"
+            echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Roll selected hosts (health-gated, abort-on-failure)
+      - name: Verify exact control-plane candidate before host mutation
+        # The host bundle/config must not outrun the control-plane protocol.
+        # Read the active listener's manifest, never branch state or an
+        # inactive environment-file value.
+        if: ${{ github.event.inputs.edge_only != 'true' }}
+        env:
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+          # A control-plane blue/green rollout can take several minutes. Fail
+          # closed before host mutation, but wait long enough for the matching
+          # main deployment to finish rather than racing it on the same push.
+          PT_MANIFEST_VERIFY_ATTEMPTS: '180'
+          PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
+          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ steps.volume-config.outputs.configured == 'false' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ] || {
+            echo "::error::CP_HOSTS is empty"; exit 1;
+          }
+          printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
+          # CP blue/green deploys each node serially and this workflow runs
+          # independently on the same push. Waiting for only node 1 lets new
+          # host protocol reach a stale scheduler/API on node 2. Every listed
+          # listener must serve the exact candidate before the first host is
+          # touched; failure on any node aborts the roll.
+          for cp_entry in $CP_HOSTS; do
+            cp_target="${cp_entry#*=}"
+            [ -n "$cp_target" ] || { echo "::error::invalid CP_HOSTS entry"; exit 1; }
+            infra/scripts/verify-control-plane-manifest.sh "$cp_target" "git:${GITHUB_SHA:0:12}"
+          done
+
+      - name: Roll one host at a time and read back the accepted capability
+        # deploy-hosts.sh is serial, but its host-local gate cannot inspect the
+        # authoritative CP row. Read it after each host; the first failure
+        # stops the fleet before the next host can be mutated.
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+          PT_MANIFEST_VERIFY_ATTEMPTS: '180'
+          PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
+          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ steps.volume-config.outputs.configured == 'false' && '1' || '0' }}
           PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
           PT_HOST_VOLUME_ENV_FILE: ${{ steps.volume-config.outputs.path }}
+          # The gateway is never armed by this normal rollout. Its v0/null
+          # state is itself a post-restart gate; a separately reviewed canary
+          # workflow must provide an exact host-scoped root-owned change first.
+          PT_EXPECT_SHARED_VOLUME_FINGERPRINT: ${{ steps.volume-config.outputs.fingerprint }}
+          PT_EXPECT_SHARED_VOLUME_V: ${{ steps.volume-config.outputs.configured == 'true' && '1' || '0' }}
+          PT_EXPECT_SHARED_VOLUME_GATEWAY_V: '0'
         run: |
+          set -euo pipefail
           read -r -a target_hosts <<< "$HOSTS_INPUT"
-          infra/deploy-hosts.sh "${target_hosts[@]}"
+          cp_target=$(printf '%s\n' $CP_HOSTS | head -1 | cut -d= -f2)
+          printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
+          expected_agent="git:${GITHUB_SHA:0:12}"
+          [ -n "$cp_target" ] || { echo "::error::CP_HOSTS is empty"; exit 1; }
+          verify_all_cp() {
+            local cp_entry candidate_cp
+            for cp_entry in $CP_HOSTS; do
+              candidate_cp="${cp_entry#*=}"
+              [ -n "$candidate_cp" ] || { echo "::error::invalid CP_HOSTS entry"; return 1; }
+              infra/scripts/verify-control-plane-manifest.sh "$candidate_cp" "$expected_agent"
+            done
+          }
+          verify_all_cp
+          for host in "${target_hosts[@]}"; do
+            # CP and host workflows have independent concurrency groups. Fence
+            # every mutation on every listener so a later CP release cannot
+            # overtake this long serial roll and still let it report green.
+            verify_all_cp
+            rollout_started_at=$(date +%s)
+            infra/deploy-hosts.sh "$host"
+            verify_all_cp
+            CP_TARGET="$cp_target" HOST_TARGET="$host" EXPECTED_AGENT_VERSION="$expected_agent" \
+              EXPECTED_FINGERPRINT="$PT_EXPECT_SHARED_VOLUME_FINGERPRINT" \
+              EXPECTED_SHARED_VOLUME_V="$PT_EXPECT_SHARED_VOLUME_V" \
+              EXPECTED_GATEWAY_V=0 ROLLOUT_STARTED_AT="$rollout_started_at" \
+              infra/scripts/verify-shared-volume-capability-readback.sh
+            verify_all_cp
+          done
+          verify_all_cp
 
       - name: Restart edge proxy only (health-gated)
         if: ${{ github.event.inputs.edge_only == 'true' }}

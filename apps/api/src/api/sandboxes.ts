@@ -1288,7 +1288,7 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
   }
   if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
   // This is not an admin-bypassable request feature. The dispatcher is the
-  // durable attachment executor, so admitting a row for a beta-off org would
+  // durable attachment executor, so admitting a row for an ungranted org would
   // strand it pending forever. Keep the check before placement/capacity work.
   if (!sharedVolumesEnabled(orgId, false)) {
     throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
@@ -6263,7 +6263,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                AND COALESCE((h.metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
                AND COALESCE(h.proxy_reachable, true)
                AND ${requiredSharedVolumeFingerprint
-                 ? sqlExpr`h.shared_volume_v >= 1 AND h.shared_volume_config_fingerprint = ${requiredSharedVolumeFingerprint}`
+                 ? sqlExpr`h.shared_volume_v = 1 AND h.shared_volume_config_fingerprint = ${requiredSharedVolumeFingerprint}`
                  : sqlExpr`true`}
                AND ${sourceUnavailable
                  ? sqlExpr`COALESCE(h.metadata->>'s3Configured', 'false') = 'true'`

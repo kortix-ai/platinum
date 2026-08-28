@@ -1,12 +1,81 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestAcceptedSharedVolumeCapabilityLogsOnlyTransitions(t *testing.T) {
+	acceptedSharedVolumeCapability.Lock()
+	oldSeen := acceptedSharedVolumeCapability.seen
+	oldVersion := acceptedSharedVolumeCapability.version
+	oldFingerprint := acceptedSharedVolumeCapability.fingerprint
+	oldGatewayV := acceptedSharedVolumeCapability.gatewayV
+	oldGatewayFingerprint := acceptedSharedVolumeCapability.gatewayFingerprint
+	oldReason := acceptedSharedVolumeCapability.reason
+	acceptedSharedVolumeCapability.seen = false
+	acceptedSharedVolumeCapability.version = 0
+	acceptedSharedVolumeCapability.fingerprint = ""
+	acceptedSharedVolumeCapability.gatewayV = 0
+	acceptedSharedVolumeCapability.gatewayFingerprint = ""
+	acceptedSharedVolumeCapability.reason = ""
+	acceptedSharedVolumeCapability.Unlock()
+	t.Cleanup(func() {
+		acceptedSharedVolumeCapability.Lock()
+		acceptedSharedVolumeCapability.seen = oldSeen
+		acceptedSharedVolumeCapability.version = oldVersion
+		acceptedSharedVolumeCapability.fingerprint = oldFingerprint
+		acceptedSharedVolumeCapability.gatewayV = oldGatewayV
+		acceptedSharedVolumeCapability.gatewayFingerprint = oldGatewayFingerprint
+		acceptedSharedVolumeCapability.reason = oldReason
+		acceptedSharedVolumeCapability.Unlock()
+	})
+	var out bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(oldWriter) })
+
+	body := map[string]any{
+		"sharedVolumeV":                       1,
+		"sharedVolumeConfigFingerprint":       strings.Repeat("a", 64),
+		"sharedVolumeWriteGatewayV":           0,
+		"sharedVolumeWriteGatewayFingerprint": nil,
+	}
+	noteAcceptedSharedVolumeCapability(body, "ready")
+	noteAcceptedSharedVolumeCapability(body, "ready")
+	if got := strings.Count(out.String(), "[shared-volume] capability heartbeat accepted:"); got != 1 {
+		t.Fatalf("accepted capability log count=%d, want one transition: %s", got, out.String())
+	}
+	if !strings.Contains(out.String(), "sharedVolumeV=1 storageFingerprint="+strings.Repeat("a", 64)+" gatewayV=0 gatewayFingerprint=null") {
+		t.Fatalf("accepted capability log misses the non-secret rollout contract: %s", out.String())
+	}
+	// Gateway drift is an admission change too. It must be observable once, but
+	// a steady five-second heartbeat must not turn the journal into a log flood.
+	body["sharedVolumeWriteGatewayV"] = 1
+	body["sharedVolumeWriteGatewayFingerprint"] = strings.Repeat("b", 64)
+	noteAcceptedSharedVolumeCapability(body, "ready")
+	noteAcceptedSharedVolumeCapability(body, "ready")
+	if got := strings.Count(out.String(), "[shared-volume] capability heartbeat accepted:"); got != 2 {
+		t.Fatalf("gateway capability transition log count=%d, want two transitions: %s", got, out.String())
+	}
+	body["sharedVolumeV"] = 0
+	body["sharedVolumeConfigFingerprint"] = nil
+	body["sharedVolumeWriteGatewayV"] = 0
+	body["sharedVolumeWriteGatewayFingerprint"] = nil
+	noteAcceptedSharedVolumeCapability(body, "rclone-incompatible")
+	if got := strings.Count(out.String(), "[shared-volume] capability heartbeat accepted:"); got != 3 {
+		t.Fatalf("capability retraction was not logged exactly once: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "sharedVolumeV=0 storageFingerprint=null gatewayV=0 gatewayFingerprint=null reason=rclone-incompatible") {
+		t.Fatalf("capability retraction did not carry its stable reason code: %s", out.String())
+	}
+}
 
 func TestSharedVolumeConfigFingerprintStableVector(t *testing.T) {
 	c := sharedVolumeConfig{
@@ -58,6 +127,16 @@ func TestCanonicalSharedVolumeEndpointRejectsTopologyAmbiguity(t *testing.T) {
 	}
 }
 
+func TestCanonicalSharedVolumeEndpointRetainsIPv6AndPathParameters(t *testing.T) {
+	got, err := canonicalSharedVolumeEndpoint("HTTP://[::1]:80/api;v=1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "http://[::1]/api;v=1"; got != want {
+		t.Fatalf("canonical endpoint=%q want %q", got, want)
+	}
+}
+
 func TestSharedVolumeCapabilityRequiresScopedRuntime(t *testing.T) {
 	snapshotLaunchState(t)
 	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})
@@ -67,6 +146,65 @@ func TestSharedVolumeCapabilityRequiresScopedRuntime(t *testing.T) {
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true})
 	if !sharedVolumeScopedRuntimeAvailable() {
 		t.Fatal("Shared capability rejected a ready pt-vms.slice")
+	}
+}
+
+func TestSharedVolumeAttachmentRootRequiresRealPrivateDirectory(t *testing.T) {
+	root := t.TempDir()
+	attachmentRoot := filepath.Join(root, "shared-volumes", "attachments")
+	if err := os.MkdirAll(attachmentRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !sharedVolumeAttachmentRootReadyForOwner(root, uint32(os.Getuid()), uint32(os.Getgid())) {
+		t.Fatal("private attachment root was rejected")
+	}
+	wrongUID := uint32(os.Getuid()) + 1
+	if sharedVolumeAttachmentRootReadyForOwner(root, wrongUID, uint32(os.Getgid())) {
+		t.Fatal("attachment root owned by a different user was accepted")
+	}
+	if err := os.Chmod(attachmentRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if sharedVolumeAttachmentRootReadyForOwner(root, uint32(os.Getuid()), uint32(os.Getgid())) {
+		t.Fatal("world-readable attachment root was accepted")
+	}
+	if err := os.RemoveAll(filepath.Join(root, "shared-volumes")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(attachmentRoot), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	if err := os.Symlink(target, attachmentRoot); err != nil {
+		t.Fatal(err)
+	}
+	if sharedVolumeAttachmentRootReadyForOwner(root, uint32(os.Getuid()), uint32(os.Getgid())) {
+		t.Fatal("symlink attachment root was accepted")
+	}
+}
+
+func TestSharedVolumeAppArmorRuleMustMatchDataRoot(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "profile")
+	rule := filepath.Join(root, "local-rule")
+	if err := os.WriteFile(profile, []byte("profile"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if sharedVolumeAppArmorRuleReady("/var/platinum/data", profile, rule, true) {
+		t.Fatal("missing local rule was accepted while AppArmor is active")
+	}
+	valid := "# BEGIN PLATINUM SHARED VOLUMES\n/var/platinum/data/shared-volumes/attachments/**/mount/\n"
+	if err := os.WriteFile(rule, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !sharedVolumeAppArmorRuleReady("/var/platinum/data", profile, rule, true) {
+		t.Fatal("matching managed AppArmor rule was rejected")
+	}
+	if sharedVolumeAppArmorRuleReady("/srv/platinum", profile, rule, true) {
+		t.Fatal("rule for a different data root was accepted")
+	}
+	if !sharedVolumeAppArmorRuleReady("/srv/platinum", profile, rule, false) {
+		t.Fatal("inactive AppArmor parser should not require a local rule")
 	}
 }
 

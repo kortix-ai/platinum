@@ -77,7 +77,7 @@ test('snapshot manifest reservation accounts for physical metadata bytes', async
   expect(() => sharedSnapshotManifestReservationBytes(-1)).toThrow();
 });
 
-test('RW private beta remains denied for every tier without an explicit org grant', async () => {
+test('RW rollout remains denied for every tier without an explicit org grant', async () => {
   await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 't4' } } }]);
   expect(sharedVolumeLimits(ORG).sharedVolumeAllowRwMount).toBeFalse();
   expect(sharedVolumeLimits(ORG).allowRwMount).toBeFalse();

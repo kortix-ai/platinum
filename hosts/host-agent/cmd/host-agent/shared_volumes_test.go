@@ -1351,6 +1351,19 @@ func TestSharedVolumeRecoveryTreatsRemovedHotplugAsIdempotent(t *testing.T) {
 	}
 }
 
+func TestSharedVolumeBucketContract(t *testing.T) {
+	for _, name := range []string{"platinum-shared-volumes", "test.bucket-01", "abc"} {
+		if !validSharedVolumeBucketName(name) {
+			t.Fatalf("valid bucket %q rejected", name)
+		}
+	}
+	for _, name := range []string{"bad/name", "BadBucket", "_hidden", "ab", "a..b", "127.0.0.1", "999.999.999.999", strings.Repeat("a", 64)} {
+		if validSharedVolumeBucketName(name) {
+			t.Fatalf("invalid bucket %q accepted", name)
+		}
+	}
+}
+
 func TestSharedVolumeRejectsCASNamespaceOverlap(t *testing.T) {
 	for key, value := range map[string]string{
 		"PT_VOLUME_S3_ENDPOINT":   "http://127.0.0.1:9000",
@@ -1992,20 +2005,28 @@ func TestSharedVolumeDeviceFenceIsPersistedBeforeGuestUnmount(t *testing.T) {
 }
 
 func TestHostInstallerPinsRcloneHandleCachingCapability(t *testing.T) {
-	b, err := os.ReadFile("../../../../infra/scripts/host-install.sh")
+	installerBytes, err := os.ReadFile("../../../../infra/scripts/host-install.sh")
 	if err != nil {
 		t.Skipf("installer not reachable from here: %v", err)
 	}
-	installer := string(b)
+	runtimeBytes, err := os.ReadFile("../../../../infra/scripts/reconcile-shared-volume-runtime.sh")
+	if err != nil {
+		t.Skipf("runtime reconciler not reachable from here: %v", err)
+	}
+	if !strings.Contains(string(installerBytes), "reconcile-shared-volume-runtime.sh") {
+		t.Fatal("host installer does not invoke the canonical Shared Volume runtime reconciler")
+	}
+	runtime := string(runtimeBytes)
 	for _, required := range []string{
-		"RCLONE_VERSION=1.75.0",
-		"RCLONE_DEB_SHA256=",
+		`RCLONE_VERSION="1.75.0"`,
+		"266598b5c66a42b821571332013cc85a88ffcff8939cf0643861c8d033dd3a4a",
+		"081c605cbf47ade3114e78db2130766a23281a12b79cdd5774b11dad6c6c0931",
 		"sha256sum -c -",
 		"rclone mount --help",
 		"--vfs-handle-caching",
 	} {
-		if !strings.Contains(installer, required) {
-			t.Fatalf("host installer does not enforce %q", required)
+		if !strings.Contains(runtime, required) {
+			t.Fatalf("Shared Volume runtime reconciler does not enforce %q", required)
 		}
 	}
 }
