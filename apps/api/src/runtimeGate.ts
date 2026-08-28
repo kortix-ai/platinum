@@ -10,6 +10,20 @@
 //
 // ONE TABLE, not fifteen route edits. A per-route check is fifteen chances to
 // forget one, and the one that gets forgotten is the one that hangs.
+//
+// THIS GATE DELIBERATELY DIFFERS FROM scopes.ts, and the difference is not an
+// oversight. That gate faces the same hazard — it and Hono's router can read
+// different strings for one request — and answers it by REFUSING any path
+// containing `%` or a dot segment, because "decoding makes this gate's
+// correctness depend on reproducing another component's decoder exactly,
+// forever". That reasoning is right for it: it reads
+// `new URL(c.req.url).pathname`, which is a DIFFERENT string from the router's.
+//
+// This gate reads `c.req.path` — the string Hono itself routes on. There is no
+// decoder to reproduce and no second reading to diverge from, so the gate and
+// the router agree by construction rather than by policy. That is why it does
+// not also refuse `%`, and runtimeGate.routing.test.ts pins the property over a
+// real socket so a future reader does not "fix" this to match the other file.
 import { RUNTIMES, DEFAULT_RUNTIME, type RuntimeCapabilities } from './runtimes';
 
 export interface GatedRoute {
