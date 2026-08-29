@@ -249,6 +249,38 @@ What it is NOT is a rolling one. Because the two versions cannot share a fleet,
 — a host-at-a-time roll would produce exactly the mixed fleet the release notes
 forbid. Plan it as a stop, upgrade, start; see RUNBOOK.md.
 
+## A cell is not automatically recovered after host loss
+
+The reconciler's host-loss and failed-start recovery paths relocate a sandbox
+and restore it from its backup. They select on
+`backup_s3_key IS NOT NULL AND last_backup_at IS NOT NULL`, and a cell now has
+neither, because the automatic backup sweep is restricted to runtimes that
+declare the `snapshot` capability.
+
+**This is a trade-off, made deliberately, and it is worth stating both halves.**
+
+Excluding cells from the backup sweep is right on its own terms: a cell
+declares `snapshot: false`, the API refuses `/snapshots` and `/archive` on
+exactly that declaration, and the rootfs image duplicates state LTX already
+replicates to `orgs/<org>/` — hourly, per sandbox. An automatic VM-image backup
+is that capability model being contradicted by a cron.
+
+But it costs something that was previously working by accident: with backups,
+a cell whose host died WAS relocated and restored automatically. Without them
+it is skipped, and the sandbox stays down until someone creates a new one. The
+DATA is not the thing at risk — it is in the bucket, minus the measured
+1.5–16% RPO of an unreplicated tail — the SANDBOX is.
+
+**The right fix is not to restore cells from a rootfs image.** It is to
+recognise that a runtime whose storage the host manages does not need one: the
+correct recovery is a fresh boot from the template on another host, after which
+celld reads its state back out of `orgs/<org>/`. That is a change to the
+recovery path (which is delicate — manifests, volume attachments, claim
+ordering) and it is NOT in this branch.
+
+Until it exists, treat host loss for a cell as operator-visible: the org's cells
+on that host stop, and are recreated rather than recovered.
+
 ## Known ceilings
 
 - ~~**No cross-VM fleets.**~~ **Solved.** `internal/l2iso` now carries a peer
