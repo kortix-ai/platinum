@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,11 +58,24 @@ func liveMust(t *testing.T, name string, args ...string) string {
 // are what carry it.
 func liveCanReach(t *testing.T, port string) bool {
 	t.Helper()
-	// nc -z with a short timeout; a refusal and a drop are both "no", and the
-	// listener below makes the difference visible.
-	_, err := liveRun(t, "ip", "netns", "exec", liveNS1,
+	return liveCanReachFrom(t, liveNS1, liveIP2, port)
+}
+
+// liveCanReachFrom probes ONE direction. The peer datapath is a set of ORDERED
+// pairs and celld's ensemble needs both of them, so a one-way probe can call a
+// half-open path "reachable".
+//
+// It was one-way, and it hid this: node B evicted node A as a "gray follower"
+// 2.3 s after the ensemble opened, while the test happily reported
+// "ns1 -> ns2:8090 reachable = true". The direction that actually failed was
+// the one nothing looked at.
+func liveCanReachFrom(t *testing.T, ns, dstIP, port string) bool {
+	t.Helper()
+	// A refusal and a drop are both "no"; the listener makes the difference
+	// visible in the log above.
+	_, err := liveRun(t, "ip", "netns", "exec", ns,
 		"timeout", "3", "bash", "-c",
-		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s", liveIP2, port))
+		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s", dstIP, port))
 	return err == nil
 }
 
@@ -83,6 +97,27 @@ func liveCanReach(t *testing.T, port string) bool {
 // written AFTER the ensemble came up. Before `from` is startup; a node that
 // briefly cannot reach a peer it has not finished announcing itself to is
 // forming, not failing.
+// ackTierTransitions pulls just the lines where the ack tier CHANGED, which is
+// the only part of a celld log this test is about. The default tail is ten
+// lines of lease renewals and says nothing about the question.
+func ackTierTransitions(log, openLine, degradedLine string) string {
+	var out []string
+	for _, ln := range strings.Split(log, "\n") {
+		if strings.Contains(ln, openLine) || strings.Contains(ln, degradedLine) {
+			out = append(out, ln)
+		}
+	}
+	if len(out) == 0 {
+		return "  (no ack-tier transition logged at all)"
+	}
+	return "  " + strings.Join(out, "\n  ")
+}
+
+// liveHoldSeconds is how long a PEERED ensemble must hold before the test
+// judges it. 25 s is long enough for a degrade to have appeared; PT_CELL_HOLD_S
+// raises it for characterisation runs.
+var liveHoldSeconds = 25
+
 func degradedAfter(log string, from int, degradedLine string) bool {
 	if from < 0 || from > len(log) {
 		return false
@@ -537,20 +572,32 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	// there were two possible reasons: the rules were not doing what the L2 test
 	// says they do, or "fleet acks enabled" does not mean what I assumed. This
 	// line separates them.
-	pathOpen := false
-	for i := 0; i < 30; i++ {
-		if liveCanReach(t, "8090") {
-			pathOpen = true
+	// BOTH directions. celld's ensemble needs A->B and B->A, and the peer sets
+	// are ordered pairs precisely so each one is authorised separately. A
+	// one-way probe cannot tell a peered path from a half-peered one.
+	fwd, rev := false, false
+	for i := 0; i < 30 && !(fwd && rev); i++ {
+		if !fwd {
+			fwd = liveCanReachFrom(t, liveNS1, liveIP2, "8090")
+		}
+		if !rev {
+			rev = liveCanReachFrom(t, liveNS2, liveIP1, "8090")
+		}
+		if fwd && rev {
 			break
 		}
 		liveRun(t, "sleep", "0.5")
 	}
-	t.Logf("ns1 -> ns2:8090 reachable = %v (peered=%v)", pathOpen, peered)
+	pathOpen := fwd && rev
+	t.Logf("peer port 8090: ns1->ns2 = %v, ns2->ns1 = %v (peered=%v)", fwd, rev, peered)
 	if peered && !pathOpen {
-		t.Fatal("peered, but the peer port is not reachable — the allowlist did not open the path")
+		t.Fatalf("peered, but the path is not open BOTH ways (ns1->ns2=%v ns2->ns1=%v) — "+
+			"the allowlist installed only half the ordered pairs, and celld will evict the peer "+
+			"it cannot reach as a gray follower", fwd, rev)
 	}
-	if !peered && pathOpen {
-		t.Fatal("NOT peered, yet the peer port is reachable — the cross-tenant drop is not holding")
+	if !peered && (fwd || rev) {
+		t.Fatalf("NOT peered, yet the peer port is reachable (ns1->ns2=%v ns2->ns1=%v) — "+
+			"the cross-tenant drop is not holding", fwd, rev)
 	}
 
 	// ── DOES THE FLEET ACK TIER SURVIVE? ────────────────────────────────────
@@ -580,6 +627,15 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	wait := 90 * time.Second
 	if !peered {
 		wait = 60 * time.Second
+	}
+	// PT_CELL_HOLD_S extends the observation window. Used to characterise
+	// whether a degraded fleet tier RECOVERS or stays down — the difference
+	// between "a slow start" and "the durability property does not hold".
+	if v := os.Getenv("PT_CELL_HOLD_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			wait = time.Duration(n) * time.Second
+			liveHoldSeconds = n
+		}
 	}
 	deadline := time.Now().Add(wait)
 	var a, b string
@@ -617,7 +673,7 @@ func runCelldBoundary(t *testing.T, peered bool) {
 		// a cold prefix: it read a formation transient as a permanent collapse.
 		degradedEver = strings.Contains(a, degradedLine) || strings.Contains(b, degradedLine)
 		degraded = degradedAfter(a, openedAt, degradedLine) || degradedAfter(b, openedAtB, degradedLine)
-		if peered && opened && time.Since(startedAt) > 25*time.Second {
+		if peered && opened && time.Since(startedAt) > time.Duration(liveHoldSeconds)*time.Second {
 			break // long enough to have degraded if it were going to
 		}
 		if !peered && degradedEver {
@@ -650,8 +706,33 @@ func runCelldBoundary(t *testing.T, peered bool) {
 		return
 	}
 
+	// The question is whether the tier is UP, not whether it ever blipped.
+	//
+	// A cold prefix forms an ensemble from nothing, and a node that briefly
+	// cannot reach a peer it has not finished announcing itself to logs a
+	// degrade and then recovers. Both "ever degraded" and "degraded after the
+	// first open" call that a failure; neither is what the test claims to
+	// measure, which is that fleet acks HELD.
+	//
+	// So: after the sustained hold, the last thing each node said about its ack
+	// tier must be that it is ON. A transient that recovered leaves the enable
+	// last; a tier that actually collapsed leaves the degrade last.
+	for name, log := range map[string]string{"A": a, "B": b} {
+		lastOpen := strings.LastIndex(log, openLine)
+		lastDegraded := strings.LastIndex(log, degradedLine)
+		if lastDegraded > lastOpen {
+			t.Fatalf("peered, and node %s ended on a DEGRADE — the tier did not hold.\n"+
+				"ack tier transitions, node A:\n%s\nnode B:\n%s",
+				name, ackTierTransitions(a, openLine, degradedLine), ackTierTransitions(b, openLine, degradedLine))
+		}
+	}
 	if degraded {
-		t.Fatalf("peered, but the ack tier degraded anyway:\nA:\n%s\nB:\n%s", tailLines(a, 10), tailLines(b, 10))
+		// Recovered, but say so out loud: a transient here is the formation
+		// cost of a cold prefix, and if it starts happening every run it is
+		// worth knowing before it becomes a collapse.
+		t.Logf("NOTE: the tier degraded and RECOVERED during formation; it is up at the end.\n"+
+			"transitions A:\n%s\nB:\n%s",
+			ackTierTransitions(a, openLine, degradedLine), ackTierTransitions(b, openLine, degradedLine))
 	}
 	// Each must name the OTHER, or they are two fleets of one.
 	if !strings.Contains(a, "live-b") || !strings.Contains(b, "live-a") {

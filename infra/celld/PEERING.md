@@ -493,3 +493,30 @@ Two details that matter:
 It logs loudly, every beat it stays true. An allowlist that silently authorises
 less than it was told to is the kind of thing that gets diagnosed as "celld is
 slow" for a week.
+
+## The control plane's read had nothing to stand on
+
+`peerGroupsForHost` runs FLEET-WIDE every 10 seconds:
+
+```sql
+WHERE deleted_at IS NULL AND state='running' AND runtime='cell' AND host_id IS NOT NULL
+```
+
+No index covered `runtime`. Measured on 200,000 sandboxes with 20,000 live and
+**zero cells — which is every fleet today** — Postgres fell back to
+`sandboxes_created_idx`, walked all 20,000 live rows, filtered every one of them
+out, and returned nothing:
+
+| | buffers | time |
+|---|---:|---:|
+| before | 2,855 | 8.419 ms |
+| after (`sbx_cell_peers_idx`) | 1 | **0.011 ms** |
+| after, with 400 real cells | 293 | 0.114 ms |
+
+765x, and the index is 40 kB against a 21 MB table because it is partial on all
+three predicates — it is EMPTY until a cell actually runs.
+
+For scale, `sbx_template_id_idx` exists in this schema because a comparable
+query at 2,405 buffers / 7.96 ms was **54% of all DB time** in production. This
+one was worse, ran every 10 seconds, and returned no rows at all. The caching in
+`peerGroups.ts` bounded how OFTEN it ran; it could not make the scan cheaper.
