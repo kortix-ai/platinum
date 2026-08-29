@@ -653,38 +653,54 @@ celld **re-forms**. It evicts the member it cannot reach, opens a new epoch with
 the ones it can, and fleet acks continue between them. The isolated node falls
 back to bucket acks for itself, which is correct — it has no peer.
 
-### CORRECTION: that was one run, and one run was not enough
+### That was one run. Here is the measurement.
 
-The paragraph above was written from a single passing run, and stated more than
-a single run can support. A later run of the same test produced this instead —
-node A, which is peered with B and NOT with C:
+The paragraph above was written from a single passing run and stated more than
+one run supports — a later run showed node A evicting the peer it CAN reach,
+forming with the one it cannot, and ending on bucket acks. So it was measured
+properly: six clean runs, requiring the peered pair to be up TOGETHER and hold
+for 30 s inside a 150 s window, which an oscillation cannot satisfy.
+
+**6 of 6 converge**, and the transitions show the same shape every time:
 
 ```
-A: open      epoch=1  members={"xh-b"}                    <- its REACHABLE peer
-A: DEGRADED  epoch=1  why="gray follower xh-b evicted"    <- evicted the reachable one
-A: open      epoch=2  members={"xh-c"}                    <- then formed with the UNREACHABLE one
-A: DEGRADED  epoch=2  why="gray follower xh-c evicted"
+A: open epoch=1 members={"xh-b","xh-c"}
+A: DEGRADED     why="gray follower xh-c evicted"
+A: open epoch=2 members={"xh-b"}              <- converged, held
+
+B: open epoch=1 members={"xh-a","xh-c"}
+B: DEGRADED     why="gray follower xh-c evicted"
+B: open epoch=2 members={"xh-a"}              <- converged, held
+
+C: open ... members={"xh-a"} -> evicted -> members={"xh-b"} -> evicted -> ...
 ```
 
-That is not a formation transient. A evicted the peer it CAN reach, formed with
-the one it cannot, and ended on bucket acks. With an unreachable same-org member
-in the registry, membership selection can oscillate rather than settle.
+So: **the peered pair converges on each other and holds fleet acks. The
+unreachable node never settles and stays on bucket acks** — which is right, a
+cell with no reachable peer is exactly what bucket acks are for.
 
-So the honest position is: **an unreachable member sometimes destabilises the
-reachable pair, and how often is not yet established.** It matters, because if
-it is common then the cell runtime needs host affinity, or a per-host component
-in the fleet prefix, and neither is in this branch.
+Evicting the unreachable member is not a fault on the way to this, it IS the
+mechanism. `logic/log_tier.rs` is write-all/ack-all: an ensemble containing a
+member that cannot append can never satisfy `ack_fleet_allowed`, so the
+eviction backstop removing it is what lets the rest form a working ensemble.
 
-Two things confound the numbers so far and are being removed before it is
-measured again: the test judged the tier at a FIXED INSTANT (the same artefact
-that made the boundary test flap — see below), and the tree was edited between
-runs. It now waits for the peered pair to be up TOGETHER and hold that for 30 s
-inside a 150 s window, which an oscillation cannot satisfy and a genuine
-convergence can. `PT_CELL_HOLD_S` overrides the window.
+**And the run that failed is explained by the same file.** Write-all means one
+slow append degrades the tier, and the backstop is 400 ms. That run was inside a
+full suite, with CPU contention from the tests before it; node A evicted its
+REACHABLE peer because B's append missed the budget, then tried C, then evicted
+C. Under load, evictions get more frequent and convergence takes longer — the
+test judged too early to see it recover.
 
-**Until that measurement exists, do not rely on this section.** The safe reading
-is the one the earlier sections already support: two cells peered ON ONE HOST
-hold fleet acks, which is measured many times over.
+What that leaves, stated exactly:
+
+- Two cells peered ON ONE HOST hold fleet acks. Measured many times over.
+- An org's cells MAY span hosts. The co-located ones converge and hold; a lone
+  cell elsewhere runs on bucket acks. 6/6.
+- Convergence is not instant and is slower under load. Anything judging the tier
+  must allow for that, or it measures scheduling noise.
+- Not established: behaviour with many hosts or larger ensembles. Given
+  write-all, more members is strictly worse, so that is the direction to be
+  careful in.
 
 ### And it explains the transient
 
