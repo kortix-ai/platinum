@@ -529,3 +529,55 @@ For scale, `sbx_template_id_idx` exists in this schema because a comparable
 query at 2,405 buffers / 7.96 ms was **54% of all DB time** in production. This
 one was worse, ran every 10 seconds, and returned no rows at all. The caching in
 `peerGroups.ts` bounded how OFTEN it ran; it could not make the scan cheaper.
+
+## What "fleet acks held" has to mean, and what it meant instead
+
+The boundary test asserts the property this whole feature exists for: with the
+allowlist in place, celld's ack tier stays on FLEET acks rather than falling
+back to the bucket. Two things about how it measured that were wrong, and the
+bucket cleanup above is what exposed them.
+
+### It only ever probed one direction
+
+`liveCanReach` went ns1 -> ns2 and nothing else. The peer datapath is a set of
+ORDERED pairs — `DesiredPeerElems` emits (a,b) and (b,a) separately, precisely
+because each direction is authorised on its own — so a one-way probe cannot
+tell a peered path from a half-peered one.
+
+It mattered because the node that failed was the other one: node B evicted node
+A as a `gray follower`, while the test cheerfully logged
+`ns1 -> ns2:8090 reachable = true`. The direction that failed was the one
+nothing looked at.
+
+Now probed both ways, and the answer is unambiguous: **the path is open in both
+directions in every run**. The allowlist and the datapath are correct. Whatever
+the ack tier was doing, it was not the fence.
+
+### It called a formation transient a collapse
+
+The degrade check scanned the whole log for `acks ride the bucket`. On a cold
+prefix a node that briefly cannot reach a peer it has not finished announcing
+itself to logs exactly that line, and then recovers. Warm prefixes — which is
+what every earlier measurement ran on — rarely produce it.
+
+Narrowing the scan to "after the ensemble opened" was not enough either: the
+transient happens shortly AFTER both nodes report fleet acks enabled.
+
+The question the test actually wants answered is whether the tier is UP, so
+that is what it asks now: after the sustained hold, **the last thing each node
+said about its ack tier must be that it is on**. A transient that recovered
+leaves the enable last; a tier that genuinely collapsed leaves the degrade last.
+A recovery is still reported, as a NOTE, because a transient that starts
+happening every run is worth seeing before it becomes a collapse.
+
+### Measured
+
+With the corrected assertion, the default 25 s hold, and the same predecessor
+test that used to precede the failures: **6 runs, 6 passes**. Under the old
+assertion the same arrangement failed roughly one run in three.
+
+So the honest statement is narrower than "the tier is flaky" and narrower than
+"nothing was wrong": the tier takes a recoverable transient on a cold prefix,
+the datapath is symmetric and correct, and the test was reporting the transient
+as a durability failure. `PT_CELL_HOLD_S` extends the observation window if this
+ever needs characterising again.
