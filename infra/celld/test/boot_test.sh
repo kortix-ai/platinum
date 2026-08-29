@@ -185,12 +185,11 @@ fi
 # The install step used to fetch releases/latest. v0.4.0 is already published,
 # so the first template build would have shipped a version nobody verified,
 # into the tenant boundary, with no change in this repo.
-install_cmd=$(python3 - <<'PYEOF'
+install_cmd=$(python3 -c "
 import json
-d = json.load(open("pt-celld.spec.json"))
-print(next((s.get("cmd","") for s in d["steps"] if s.get("op") == "run"), ""))
-PYEOF
-)
+d = json.load(open('$HERE/../pt-celld.spec.json'))
+print(next((s.get('cmd','') for s in d['steps'] if s.get('op') == 'run'), ''))
+")
 case "$install_cmd" in
   *releases/latest*) fail "celld version pin" "the install step still fetches releases/latest" ;;
   *"V=v0.3.0"*)      pass "the template pins the celld version it was measured against" ;;
