@@ -43,7 +43,7 @@ async function host(o: { alive?: boolean; s3?: boolean; family?: string } = {}):
                SET last_heartbeat = ${o.alive === false ? pg!`now() - interval '10 minutes'` : pg!`now()`},
                    family = ${o.family ?? 'amd-siena-nl-ams'},
                    region = 'nl-ams',
-                   metadata = COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('s3Configured', ${o.s3 !== false})
+                   metadata = COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('s3Configured', ${o.s3 !== false}::boolean)
              WHERE id = ${id}`;
   return id;
 }

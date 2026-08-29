@@ -56,7 +56,7 @@ async function host(fam: string, o: { alive?: boolean; s3?: boolean; ramMb?: num
       last_heartbeat = ${o.alive === false ? pg!`now() - interval '10 minutes'` : pg!`now()`},
       metadata = jsonb_build_object(
         'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1,
-        's3Configured', ${o.s3 !== false},
+        's3Configured', ${o.s3 !== false}::boolean,
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000)
       )
     WHERE id = ${id}`;
