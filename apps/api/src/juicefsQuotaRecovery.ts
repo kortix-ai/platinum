@@ -12,11 +12,11 @@
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
-import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs, juicefsGitProjects, juicefsVolumeOperations, volumeAttachments, volumes } from './db/schema';
+import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs, juicefsGitProjects, juicefsHostEnrollments, juicefsVolumeOperations, volumeAttachments, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { getOrCreateJuicefsOperation, juicefsHostStageOperationId } from './juicefsVolumeOperations';
-import { readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 
 const ID = /^[A-Za-z0-9_-]{1,200}$/;
@@ -297,6 +297,32 @@ async function fenceAllGitProjectsForFilesystemRecovery(tx: any, input: {
   return true;
 }
 
+/** A filesystem recovery incident write-locks every JuiceFS volume in every
+ * organization, so the reporting host must actually belong to the JuiceFS
+ * fleet. Current capability alone cannot be the test: a host reports this
+ * incident precisely because its root client is gone, and the heartbeat has
+ * already committed its v0 capability by the time the incident is read. The
+ * durable enrollment row is the membership proof that survives that
+ * retraction -- it exists only for a host that proved the root-only carrier
+ * or a healthy mount at some point -- and a still-capable host is accepted
+ * directly. Any other credential is refused before it can fence anything. */
+export const FILESYSTEM_RECOVERY_INCIDENT_COOLDOWN_MS = 15 * 60_000;
+
+async function hostMayFenceFilesystemRecovery(hostId: string): Promise<boolean> {
+  const [host] = await db.select({
+    id: hosts.id,
+    juicefsVolumeV: hosts.juicefsVolumeV,
+    juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+  }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  if (!host) return false;
+  if (hostSupportsJuicefs(host, await readyJuicefsConfigFingerprint())) return true;
+  const [enrolled] = await db.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
+    eq(juicefsHostEnrollments.namespace, 'development'),
+    eq(juicefsHostEnrollments.hostId, hostId),
+  )).limit(1);
+  return !!enrolled;
+}
+
 /** Start the filesystem-wide fence from the mandatory host incident, before
  * inspecting either bounded child manifest. A false completeness bit means
  * the only safe interpretation is "repair all canonical quota roots". */
@@ -305,9 +331,27 @@ export async function recordJuicefsFilesystemRecoveryIncident(
   incident: JuicefsFilesystemRecoveryIncident,
 ): Promise<void> {
   if (!validFilesystemIncident(incident)) return;
+  if (!(await hostMayFenceFilesystemRecovery(hostId))) {
+    throw new Error('host is not a member of the Development JuiceFS filesystem');
+  }
   await db.transaction(async (tx) => {
     // Global singleton first, then every organization advisory, then resource
     // rows. Every signal/dispatcher follows this same total order.
+    //
+    // A second, different incident id escalates the singleton epoch to
+    // `manual_required`, which needs an operator before any JuiceFS write can
+    // resume. That escalation is correct for two hosts losing their roots, but
+    // one flapping agent must not be able to reach it by cycling ids: while
+    // this host's own epoch is still young and live, a different id from the
+    // same host is dropped rather than escalated. A genuinely persistent
+    // second incident still escalates once the cooldown has passed.
+    const [live] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    if (live && live.sourceHostId === hostId && live.incidentId !== incident.incidentId
+      && ['quiescing', 'repairing', 'reattaching'].includes(live.state)
+      && Date.now() - live.startedAt.getTime() < FILESYSTEM_RECOVERY_INCIDENT_COOLDOWN_MS) {
+      return;
+    }
     const epochResult = await ensureFilesystemRecoveryEpoch(tx, { incidentId: incident.incidentId, sourceHostId: hostId });
     let epoch = epochResult.epoch;
     if (epoch.incidentId !== incident.incidentId || epoch.sourceHostId !== hostId || epoch.state === 'manual_required') return;
