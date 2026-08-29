@@ -1,5 +1,20 @@
 -- Development-only JuiceFS Shared Volumes are an additive storage driver.
 --
+-- LOCKS. This whole file runs inside ONE transaction (the drizzle migrator
+-- wraps the pending batch), on every deploy, in every environment -- the
+-- runtime feature is Development-only but the schema change is not gated. So
+-- every CHECK below on `volumes`, `volume_attachments`, `volume_snapshots` and
+-- `shared_volume_rw_capabilities` is added `NOT VALID`, and none of them sets
+-- a column NOT NULL. `NOT VALID` still enforces the constraint for every new
+-- and updated row; it only skips the validating scan of the existing table,
+-- which would otherwise hold ACCESS EXCLUSIVE on a sandbox attach/create path
+-- for the length of that scan. The scans are moved to
+-- apps/api/migrations/2026-08-30-juicefs-driver-validate.sql, which the deploy
+-- applies with psql immediately after this file and outside any transaction,
+-- so each `VALIDATE CONSTRAINT` takes only SHARE UPDATE EXCLUSIVE. This is the
+-- same routing the repo already uses to keep a non-concurrent index build out
+-- of the transactional migrator.
+--
 -- `type = shared` already means object-FUSE; recording that fact is an
 -- explicit preservation of existing semantics, never a migration to JuiceFS.
 -- A DB trigger also fills the value for a rolling old writer that does not yet
@@ -18,13 +33,13 @@ ALTER TABLE "volumes" ADD CONSTRAINT "volumes_driver_ck"
     "driver" IS NULL OR
     ("type" = 'local' AND "driver" = 'local') OR
     ("type" = 'shared' AND "driver" IN ('object_fuse', 'juicefs'))
-  );
+  ) NOT VALID;
 ALTER TABLE "volumes" DROP CONSTRAINT IF EXISTS "volumes_inode_quota_ck";
 ALTER TABLE "volumes" ADD CONSTRAINT "volumes_inode_quota_ck"
-  CHECK ("inode_quota" IS NULL OR "inode_quota" > 0);
+  CHECK ("inode_quota" IS NULL OR "inode_quota" > 0) NOT VALID;
 ALTER TABLE "volumes" DROP CONSTRAINT IF EXISTS "volumes_usage_inodes_ck";
 ALTER TABLE "volumes" ADD CONSTRAINT "volumes_usage_inodes_ck"
-  CHECK ("usage_inodes" >= 0 AND "generation" > 0);
+  CHECK ("usage_inodes" >= 0 AND "generation" > 0) NOT VALID;
 UPDATE "volumes" SET "driver" = CASE WHEN "type" = 'local' THEN 'local' ELSE 'object_fuse' END
  WHERE "driver" IS NULL;
 CREATE OR REPLACE FUNCTION volume_driver_default()
@@ -46,7 +61,9 @@ $$;
 DROP TRIGGER IF EXISTS volumes_driver_default ON "volumes";
 CREATE TRIGGER volumes_driver_default BEFORE INSERT OR UPDATE OF "driver", "type" ON "volumes"
   FOR EACH ROW EXECUTE FUNCTION volume_driver_default();
-ALTER TABLE "volumes" ALTER COLUMN "driver" SET NOT NULL;
+ALTER TABLE "volumes" DROP CONSTRAINT IF EXISTS "volumes_driver_present_ck";
+ALTER TABLE "volumes" ADD CONSTRAINT "volumes_driver_present_ck"
+  CHECK ("driver" IS NOT NULL) NOT VALID;
 CREATE INDEX IF NOT EXISTS "volumes_juicefs_org_live_idx"
   ON "volumes" ("org_id", "created_at")
   WHERE "driver" = 'juicefs' AND "deleted_at" IS NULL;
@@ -61,7 +78,7 @@ UPDATE "volume_attachments" a
  WHERE a."volume_id" = v."id" AND a."driver" IS NULL;
 ALTER TABLE "volume_attachments" DROP CONSTRAINT IF EXISTS "volume_attachments_driver_ck";
 ALTER TABLE "volume_attachments" ADD CONSTRAINT "volume_attachments_driver_ck"
-  CHECK ("driver" IN ('local', 'object_fuse', 'juicefs'));
+  CHECK ("driver" IN ('local', 'object_fuse', 'juicefs')) NOT VALID;
 CREATE OR REPLACE FUNCTION volume_attachment_driver_default()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE parent_driver text;
@@ -85,7 +102,9 @@ $$;
 DROP TRIGGER IF EXISTS volume_attachments_driver_default ON "volume_attachments";
 CREATE TRIGGER volume_attachments_driver_default BEFORE INSERT OR UPDATE OF "driver", "volume_id" ON "volume_attachments"
   FOR EACH ROW EXECUTE FUNCTION volume_attachment_driver_default();
-ALTER TABLE "volume_attachments" ALTER COLUMN "driver" SET NOT NULL;
+ALTER TABLE "volume_attachments" DROP CONSTRAINT IF EXISTS "volume_attachments_driver_present_ck";
+ALTER TABLE "volume_attachments" ADD CONSTRAINT "volume_attachments_driver_present_ck"
+  CHECK ("driver" IS NOT NULL) NOT VALID;
 -- Do not let the legacy one-RW index scope change choose a winner if an
 -- operator previously removed its old global predecessor.  A migration retry
 -- must stop with a stable, actionable error before it could admit two live
@@ -121,7 +140,7 @@ UPDATE "shared_volume_rw_capabilities" c
  WHERE c."volume_id" = v."id" AND c."driver" IS NULL;
 ALTER TABLE "shared_volume_rw_capabilities" DROP CONSTRAINT IF EXISTS "shared_volume_rw_capabilities_driver_ck";
 ALTER TABLE "shared_volume_rw_capabilities" ADD CONSTRAINT "shared_volume_rw_capabilities_driver_ck"
-  CHECK ("driver" IS NULL OR "driver" = 'object_fuse');
+  CHECK ("driver" IS NULL OR "driver" = 'object_fuse') NOT VALID;
 CREATE OR REPLACE FUNCTION shared_volume_gateway_driver_default()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE parent_driver text;
@@ -143,7 +162,9 @@ $$;
 DROP TRIGGER IF EXISTS shared_volume_gateway_driver_default ON "shared_volume_rw_capabilities";
 CREATE TRIGGER shared_volume_gateway_driver_default BEFORE INSERT OR UPDATE OF "driver", "volume_id" ON "shared_volume_rw_capabilities"
   FOR EACH ROW EXECUTE FUNCTION shared_volume_gateway_driver_default();
-ALTER TABLE "shared_volume_rw_capabilities" ALTER COLUMN "driver" SET NOT NULL;
+ALTER TABLE "shared_volume_rw_capabilities" DROP CONSTRAINT IF EXISTS "shared_volume_rw_capabilities_driver_present_ck";
+ALTER TABLE "shared_volume_rw_capabilities" ADD CONSTRAINT "shared_volume_rw_capabilities_driver_present_ck"
+  CHECK ("driver" IS NOT NULL) NOT VALID;
 DROP INDEX IF EXISTS "shared_volume_rw_capabilities_one_open_volume_uq";
 CREATE UNIQUE INDEX "shared_volume_rw_capabilities_one_open_object_fuse_volume_uq"
   ON "shared_volume_rw_capabilities" ("volume_id")
@@ -252,15 +273,15 @@ ALTER TABLE "volume_snapshots" ADD COLUMN IF NOT EXISTS "restore_volume_id" text
 ALTER TABLE "volume_snapshots" ADD COLUMN IF NOT EXISTS "retention_until" timestamp with time zone;
 ALTER TABLE "volume_snapshots" DROP CONSTRAINT IF EXISTS "volume_snapshots_state_ck";
 ALTER TABLE "volume_snapshots" ADD CONSTRAINT "volume_snapshots_state_ck"
-  CHECK ("state" IN ('creating', 'ready', 'deleting', 'failed', 'deleted'));
+  CHECK ("state" IN ('creating', 'ready', 'deleting', 'failed', 'deleted')) NOT VALID;
 ALTER TABLE "volume_snapshots" DROP CONSTRAINT IF EXISTS "volume_snapshots_driver_ck";
 ALTER TABLE "volume_snapshots" ADD CONSTRAINT "volume_snapshots_driver_ck"
-  CHECK ("driver" IS NULL OR "driver" IN ('local', 'object_fuse', 'juicefs'));
+  CHECK ("driver" IS NULL OR "driver" IN ('local', 'object_fuse', 'juicefs')) NOT VALID;
 UPDATE "volume_snapshots" SET "driver" = CASE WHEN "type" = 'local' THEN 'local' ELSE 'object_fuse' END
  WHERE "driver" IS NULL;
 ALTER TABLE "volume_snapshots" DROP CONSTRAINT IF EXISTS "volume_snapshots_type_ck";
 ALTER TABLE "volume_snapshots" ADD CONSTRAINT "volume_snapshots_type_ck"
-  CHECK ("type" IN ('local', 'shared'));
+  CHECK ("type" IN ('local', 'shared')) NOT VALID;
 CREATE OR REPLACE FUNCTION volume_snapshot_driver_default()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE parent_driver text;
@@ -286,7 +307,9 @@ $$;
 DROP TRIGGER IF EXISTS volume_snapshots_driver_default ON "volume_snapshots";
 CREATE TRIGGER volume_snapshots_driver_default BEFORE INSERT OR UPDATE OF "driver", "volume_id", "type" ON "volume_snapshots"
   FOR EACH ROW EXECUTE FUNCTION volume_snapshot_driver_default();
-ALTER TABLE "volume_snapshots" ALTER COLUMN "driver" SET NOT NULL;
+ALTER TABLE "volume_snapshots" DROP CONSTRAINT IF EXISTS "volume_snapshots_driver_present_ck";
+ALTER TABLE "volume_snapshots" ADD CONSTRAINT "volume_snapshots_driver_present_ck"
+  CHECK ("driver" IS NOT NULL) NOT VALID;
 
 -- The canonical bare repository itself stays in JuiceFS' hidden system
 -- namespace. This table carries only stable IDs/branch/commit metadata; never
@@ -358,7 +381,7 @@ ALTER TABLE "volume_snapshots" ADD COLUMN IF NOT EXISTS "reserved_bytes" bigint 
 ALTER TABLE "volume_snapshots" ADD COLUMN IF NOT EXISTS "reserved_inodes" bigint NOT NULL DEFAULT 0;
 ALTER TABLE "volume_snapshots" ADD COLUMN IF NOT EXISTS "staging_cleanup_after" timestamp with time zone;
 ALTER TABLE "volume_snapshots" ADD CONSTRAINT "volume_snapshots_juicefs_logical_ck"
-  CHECK ("logical_bytes" >= 0 AND "inode_count" >= 0 AND "reserved_bytes" >= 0 AND "reserved_inodes" >= 0);
+  CHECK ("logical_bytes" >= 0 AND "inode_count" >= 0 AND "reserved_bytes" >= 0 AND "reserved_inodes" >= 0) NOT VALID;
 CREATE INDEX IF NOT EXISTS "volume_snapshots_juicefs_retention_idx"
   ON "volume_snapshots" ("retention_until")
   WHERE "driver" = 'juicefs' AND "state" = 'ready' AND "deleted_at" IS NULL;
@@ -1739,7 +1762,7 @@ ALTER TABLE "volumes" ADD CONSTRAINT "volumes_juicefs_quota_recovery_ck" CHECK (
       AND "juicefs_quota_recovery_lease_id" IS NOT NULL
       AND "juicefs_quota_recovery_operation_id" IS NOT NULL
       AND "juicefs_quota_recovery_started_at" IS NOT NULL)
-);
+) NOT VALID;
 CREATE INDEX IF NOT EXISTS "volumes_juicefs_quota_recovery_idx"
   ON "volumes" ("juicefs_quota_recovery_state", "juicefs_quota_recovery_started_at")
   WHERE "juicefs_quota_recovery_state" IS NOT NULL;
@@ -1817,7 +1840,7 @@ ALTER TABLE "volumes" ADD CONSTRAINT "volumes_juicefs_quota_recovery_ck" CHECK (
       AND "juicefs_quota_recovery_lease_id" IS NOT NULL
       AND "juicefs_quota_recovery_operation_id" IS NOT NULL
       AND "juicefs_quota_recovery_started_at" IS NOT NULL)
-);
+) NOT VALID;
 
 ALTER TABLE "juicefs_volume_operations" DROP CONSTRAINT IF EXISTS "juicefs_volume_operations_kind_ck";
 ALTER TABLE "juicefs_volume_operations" ADD CONSTRAINT "juicefs_volume_operations_kind_ck" CHECK ("kind" IN (

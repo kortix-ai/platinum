@@ -9,6 +9,7 @@ const incidentAckMigration = await Bun.file(new URL('../drizzle/migrations/0066_
 const postDrainRecoveryMigration = await Bun.file(new URL('../drizzle/migrations/0066_juicefs_shared_volumes.sql', import.meta.url)).text();
 const operationKinds = await Bun.file(new URL('./juicefsVolumeOperations.ts', import.meta.url)).text();
 const journal = await Bun.file(new URL('../drizzle/migrations/meta/_journal.json', import.meta.url)).text();
+const driverValidate = await Bun.file(new URL('../migrations/2026-08-30-juicefs-driver-validate.sql', import.meta.url)).text();
 
 test('JuiceFS migration preserves legacy one-RW fence while scoping it away from the new driver', () => {
   expect(migration).toContain('UPDATE "volumes" SET "driver" = CASE WHEN "type" = \'local\' THEN \'local\' ELSE \'object_fuse\' END');
@@ -31,8 +32,11 @@ test('driver invariants reject mismatch and mutation while preserving the existi
   expect(migration).toContain('CREATE TRIGGER volume_snapshots_driver_default BEFORE INSERT OR UPDATE OF "driver", "volume_id", "type" ON "volume_snapshots"');
   expect(migration).toContain("RAISE EXCEPTION 'volume snapshot driver is immutable'");
   expect(migration).toContain("RAISE EXCEPTION 'volume snapshot driver does not match parent volume'");
-  expect(migration).toContain('ALTER TABLE "volume_attachments" ALTER COLUMN "driver" SET NOT NULL');
-  expect(migration).toContain('ALTER TABLE "volume_snapshots" ALTER COLUMN "driver" SET NOT NULL');
+  // The NOT NULL conversion itself lives in the hand-applied lane; see the
+  // lock-profile test below.
+  expect(driverValidate).toContain("ALTER TABLE public.%I ALTER COLUMN %I SET NOT NULL");
+  expect(driverValidate).toContain("'volume_attachments',            'driver', 'volume_attachments_driver_present_ck'");
+  expect(driverValidate).toContain("'volume_snapshots',              'driver', 'volume_snapshots_driver_present_ck'");
   expect(migration).toContain('CHECK ("type" IN (\'local\', \'shared\'))');
   expect(migration).not.toContain("'shared', 'juicefs'");
 });
@@ -123,4 +127,26 @@ test('the global root incident acknowledgement is a host command, not a phantom 
   // the SQL CHECK and the TypeScript operation union aligned.
   expect(incidentAckMigration).not.toContain("'root_recovery_incident_ack'");
   expect(operationKinds).not.toContain("| 'root_recovery_incident_ack'");
+});
+
+// The drizzle migrator wraps the whole pending batch in ONE transaction and is
+// not environment-gated, so a plain ADD CONSTRAINT or SET NOT NULL on the
+// sandbox attach/create tables would hold ACCESS EXCLUSIVE for a full
+// validating scan in production. Every one of those must be NOT VALID here and
+// validated in the psql lane, where the scan takes SHARE UPDATE EXCLUSIVE.
+test('0066 never scans a hot volume table under ACCESS EXCLUSIVE', () => {
+  const hot = ['volumes', 'volume_attachments', 'volume_snapshots', 'shared_volume_rw_capabilities'];
+  for (const table of hot) {
+    const scanning = new RegExp(`ALTER TABLE "${table}" ALTER COLUMN "\\w+" SET NOT NULL`);
+    expect(migration).not.toMatch(scanning);
+  }
+  const added = [...migration.matchAll(/ALTER TABLE "(\w+)" ADD CONSTRAINT "(\w+)"\s*\n?\s*CHECK[\s\S]*?;/g)];
+  const unguarded = added.filter(([stmt, table]) => hot.includes(table) && !stmt.includes('NOT VALID'));
+  expect(unguarded.map(([, , name]) => name)).toEqual([]);
+  // Each of those constraints has to actually be validated somewhere, or the
+  // existing rows are never checked at all.
+  for (const [, , name] of added.filter(([, table]) => hot.includes(table))) {
+    expect(driverValidate).toContain(`'${name}'`);
+  }
+  expect(driverValidate).toContain('VALIDATE CONSTRAINT');
 });
