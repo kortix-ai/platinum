@@ -107,9 +107,41 @@ esac
 # merely within one guest, or two sandboxes evict each other as gray followers.
 out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
 case "$out" in
-  *"CELLD_NODE_ENV: 10-42-3-7-0"*) pass "node id derives from the guest address, so two sandboxes cannot collide" ;;
-  *) fail "node id from the address" "$(echo "$out" | grep NODE_ENV | head -1)" ;;
+  *"CELLD_NODE_ENV: 10-42-3-7-0"*) pass "node id falls back to the guest address outside Platinum" ;;
+  *) fail "node id fallback" "$(echo "$out" | grep NODE_ENV | head -1)" ;;
 esac
+
+# THAT FALLBACK IS ONLY UNIQUE WITHIN ONE HOST, and this case used to be named
+# "so two sandboxes cannot collide", which is not true and is the failure it was
+# supposed to be guarding.
+#
+# The agent's IP allocator is a per-process pool over 10.42.0.0/16 whose offset
+# defaults to 0, so every host starts at 10.42.1.1 and hands out the same
+# addresses in the same order. The celld fleet registry is per ORG in the shared
+# bucket prefix and spans every host. One org's two cells on two hosts would
+# both be 10.42.1.1 -> both "10-42-1-1-0" -> mutual eviction, fleet acks down to
+# bucket acks, ~4ms writes becoming ~165ms, with only a WARN.
+#
+# So the HOST supplies CELLD_NODE_PREFIX from the sandbox id, and what this
+# actually has to prove is that the script prefers it over the address.
+out=$(run_boot "10.42.1.1/16" "02:42:00:00:01:01" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k \
+      CELLD_NODE_PREFIX=sbx-01JABC)
+case "$out" in
+  *"CELLD_NODE_ENV: sbx-01JABC-0"*) pass "CELLD_NODE_PREFIX from the host wins over the guest address" ;;
+  *) fail "node prefix override" "$(echo "$out" | grep NODE_ENV | head -1)" ;;
+esac
+
+# And the two colliding hosts, side by side: same address, different sandbox,
+# different node id. This is the property the fleet registry actually needs.
+a=$(run_boot "10.42.1.1/16" "02:42:00:00:01:01" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k \
+     CELLD_NODE_PREFIX=sbx-onhostA | grep "CELLD_NODE_ENV:" | head -1)
+b=$(run_boot "10.42.1.1/16" "02:42:00:00:01:01" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k \
+     CELLD_NODE_PREFIX=sbx-onhostB | grep "CELLD_NODE_ENV:" | head -1)
+if [ -n "$a" ] && [ "$a" != "$b" ]; then
+  pass "two hosts that hand out the SAME guest address still get distinct node ids"
+else
+  fail "cross-host node id collision" "A=$a B=$b"
+fi
 
 # One node per microVM is the durable default: two in one guest share a failure
 # domain and lost 37.2% of ACKNOWLEDGED writes on a SIGKILL to both.

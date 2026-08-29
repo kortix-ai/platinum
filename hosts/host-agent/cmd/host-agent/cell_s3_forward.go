@@ -826,6 +826,50 @@ func ensureCellS3Input() error {
 // any credential that works anywhere but this host's gateway, and any mention of
 // the org's prefix. The guest addresses its own namespace from the root, and the
 // prefix is applied on the way through.
+// cellNodePrefix builds the celld node-id prefix for a sandbox.
+//
+// It exists because celld-boot.sh's fallback — the GUEST ADDRESS — is unique
+// per HOST and the celld fleet registry is per ORG, spanning every host.
+// allocIP draws from a per-agent in-process pool over 10.42.0.0/16 and
+// ipOffset defaults to 0, so every host starts at 10.42.1.1 and hands out the
+// same addresses in the same order: the first cell on host A and the first cell
+// on host B are both 10.42.1.1, both derive node "10-42-1-1-0", and if they
+// belong to one org they register the same id in the same fleet.
+//
+// The boot script names what happens next: nodes with a colliding id evict each
+// other as gray followers, fleet acks collapse to bucket acks, and every
+// durable write goes from ~4 ms to ~165 ms — with only a WARN. That is the 36x
+// regression, reached by the scheduler simply doing its job and placing an
+// org's two cells on two hosts.
+//
+// The sandbox id is the right source because the CONTROL PLANE guarantees it
+// unique, which is exactly the scope the fleet registry spans.
+//
+// Sanitised because the value becomes a node id, and a node id ends up in
+// bucket keys and log lines: anything outside [A-Za-z0-9-] becomes '-'. Bounded
+// at 48 so the suffix celld-boot.sh appends ("-0", "-1") leaves a sane id.
+func cellNodePrefix(sandboxID string) string {
+	const maxLen = 48
+	out := make([]rune, 0, maxLen)
+	for _, r := range sandboxID {
+		if len(out) == maxLen {
+			break
+		}
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-':
+			out = append(out, r)
+		default:
+			out = append(out, '-')
+		}
+	}
+	if len(out) == 0 {
+		// Never empty: an empty prefix makes celld-boot.sh fall back to the
+		// guest address, which is the collision this function exists to close.
+		return "cell"
+	}
+	return string(out)
+}
+
 func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
 	endpoint := fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port)
 	return map[string]string{
@@ -845,6 +889,9 @@ func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
 		"AWS_ACCESS_KEY_ID":     id.AccessKey,
 		"AWS_SECRET_ACCESS_KEY": id.SecretKey,
 		"AWS_REGION":            cfg.Region,
+		// Fleet-unique node id. Without this celld-boot.sh falls back to the
+		// guest address, which repeats on every host — see cellNodePrefix.
+		"CELLD_NODE_PREFIX": cellNodePrefix(id.SandboxID),
 	}
 }
 

@@ -581,3 +581,38 @@ So the honest statement is narrower than "the tier is flaky" and narrower than
 the datapath is symmetric and correct, and the test was reporting the transient
 as a durability failure. `PT_CELL_HOLD_S` extends the observation window if this
 ever needs characterising again.
+
+## The node id was unique per host, and the fleet is per org
+
+`celld-boot.sh` derives its node id from the guest address, and said doing so
+made fleet-wide uniqueness "automatic". It did not, and the comment saying so
+sat directly above the paragraph explaining why a collision is expensive.
+
+Guest addresses are unique per **host**. `allocIP` is a per-agent, in-process
+pool over `10.42.0.0/16`, and `ipOffset` defaults to `0` — so every host starts
+at `10.42.1.1` and hands out the same addresses in the same order. The first
+cell on host A and the first cell on host B are both `10.42.1.1`.
+
+The celld fleet registry is per **org**, in the shared bucket prefix, and spans
+every host. So one org's two cells, placed on two hosts by an ordinary
+scheduling decision, both register node `10-42-1-1-0`.
+
+The boot script names the consequence itself, two paragraphs up: nodes with a
+colliding id evict each other as gray followers, fleet acks collapse to bucket
+acks, and every durable write goes from **~4 ms to ~165 ms** — with only a WARN
+in the log. That is the 36x regression, reached without any misconfiguration at
+all. Note the shape: this is NOT the same failure as an unreachable advertised
+address, though it produces the same `gray follower` line — which is precisely
+why that line needed the correction recorded earlier in this file.
+
+The host now sets `CELLD_NODE_PREFIX` from the **sandbox id**, which the control
+plane guarantees unique over exactly the scope the registry spans
+(`cellNodePrefix`, sanitised to `[A-Za-z0-9-]` and bounded, because the value
+becomes a node id and lands in bucket keys and log lines). The guest-address
+fallback stays for running the script outside Platinum, where there is one host
+and the collision cannot arise.
+
+`test/boot_test.sh` had a case named "node id derives from the guest address, so
+two sandboxes cannot collide" — asserting the very guarantee that does not hold.
+It now proves the real property instead: two hosts handing out the SAME guest
+address still produce distinct node ids.

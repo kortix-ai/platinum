@@ -1885,3 +1885,73 @@ func TestOneOrgCannotTakeTheWholeGatewayFromEveryoneElse(t *testing.T) {
 		"because a neighbour is busy.",
 		admitted, cellS3MaxInFlightPerHost, len(greedy), why)
 }
+
+// celld-boot.sh derives its node id from the GUEST ADDRESS, and says doing so
+// makes fleet-wide uniqueness "automatic". It does not.
+//
+// allocIP draws from a per-agent, in-process pool over 10.42.0.0/16, and
+// ipOffset defaults to 0, so EVERY host starts at 10.42.1.1 and allocates the
+// same addresses in the same order. The first cell on host A and the first cell
+// on host B both come up as 10.42.1.1 and both derive node id "10-42-1-1-0".
+//
+// Guest addresses are unique per HOST. The celld fleet registry is per ORG, in
+// the shared bucket prefix, and spans every host. So two cells of one org placed
+// on two hosts — the ordinary result of the scheduler doing its job — register
+// the same node id in the same fleet.
+//
+// The boot script names the consequence itself: nodes with a colliding id evict
+// each other as gray followers, fleet acks collapse to bucket acks, and every
+// durable write goes from ~4 ms to ~165 ms with only a WARN in the log. That is
+// the 36x regression the comment above it exists to prevent.
+//
+// The fix is to prefix from something the CONTROL PLANE guarantees unique: the
+// sandbox id.
+func TestNodePrefixIsUniqueAcrossHostsNotJustWithinOne(t *testing.T) {
+	resetCellS3(t)
+	cfg := cellS3Config{Bucket: "bkt", Region: cellS3TestRegion, Endpoint: "http://x", AccessKey: "a", SecretKey: "b"}
+
+	// Two sandboxes, same org, on two DIFFERENT hosts — and therefore, because
+	// each host's allocator starts from the same place, the same guest address.
+	const sharedGuestIP = "10.42.1.1"
+	a := mustMintCellS3(t, "sbx_on_host_A", "org_1", sharedGuestIP)
+	envA := cellS3GuestEnv(a, cfg)
+
+	resetCellS3(t)
+	b := mustMintCellS3(t, "sbx_on_host_B", "org_1", sharedGuestIP)
+	envB := cellS3GuestEnv(b, cfg)
+
+	pa, oka := envA["CELLD_NODE_PREFIX"]
+	pb := envB["CELLD_NODE_PREFIX"]
+	if !oka || pa == "" {
+		t.Fatalf("the guest env carries nothing sandbox-unique, so celld-boot.sh falls back to the "+
+			"guest address (%s). Two cells of one org on two hosts both become node \"10-42-1-1-0\" "+
+			"and evict each other. env=%v", sharedGuestIP, envA)
+	}
+	if pa == pb {
+		t.Fatalf("two sandboxes on different hosts got the same node prefix %q — they will collide in "+
+			"their org's fleet registry", pa)
+	}
+}
+
+// The prefix becomes a celld node id and lands in bucket keys and log lines, so
+// it must not carry anything that needs escaping.
+func TestNodePrefixIsSafeAsANodeId(t *testing.T) {
+	for _, sid := range []string{
+		"sbx_01JABCDEF", "sbx-with-dash", "sbx.with.dot", "sbx/with/slash",
+		"sbx with space", "SBX_UPPER_123", "", "sbx_" + strings.Repeat("x", 300),
+	} {
+		got := cellNodePrefix(sid)
+		if got == "" {
+			t.Fatalf("%q produced an empty prefix; celld would fall back to the guest address", sid)
+		}
+		if len(got) > 64 {
+			t.Fatalf("%q produced a %d-char prefix", sid, len(got))
+		}
+		for _, r := range got {
+			ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-'
+			if !ok {
+				t.Fatalf("%q produced %q, which contains %q — a node id ends up in bucket keys and log lines", sid, got, r)
+			}
+		}
+	}
+}

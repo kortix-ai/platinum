@@ -80,7 +80,22 @@ fi
 #     The node id is also what a peer is known by, so it must be unique across
 #     the ORG's whole fleet, not merely within this guest — two sandboxes each
 #     called "cell-0" would evict each other exactly as two local nodes did.
-#     Defaulting the prefix to the guest address makes that automatic.
+#
+#     THE GUEST ADDRESS IS NOT ENOUGH FOR THAT, and an earlier version of this
+#     comment claimed it was. Guest addresses are unique per HOST: the agent's
+#     allocator is a per-process pool over 10.42.0.0/16 and its offset defaults
+#     to 0, so every host starts at 10.42.1.1 and hands out the same addresses
+#     in the same order. The first cell on two different hosts is 10.42.1.1 on
+#     both. The fleet registry, though, is per ORG in the shared bucket prefix
+#     and spans every host — so one org's two cells, placed on two hosts by an
+#     ordinary scheduling decision, would both register "10-42-1-1-0" and evict
+#     each other. Exactly the failure the paragraph above is about.
+#
+#     So the host sets CELLD_NODE_PREFIX from the SANDBOX ID, which the control
+#     plane guarantees unique over the scope the registry actually spans (see
+#     cellNodePrefix in hosts/host-agent/cmd/host-agent/cell_s3_forward.go).
+#     The guest-address fallback below is for running this script outside
+#     Platinum, where there is one host and the collision cannot arise.
 PREFIX="${CELLD_NODE_PREFIX:-$(echo "${GUEST_IP:-local}" | tr '.' '-')}"
 
 i=0
