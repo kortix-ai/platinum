@@ -56,6 +56,13 @@ code="$(sed 's/[[:space:]]*#.*$//' "$fixture/remote.sh")"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 has() { grep -qF "$1" <<<"$code" || fail "$2"; }
 
+# The Shared Volume capability line contains spaces. Its non-empty poll must
+# keep the expansion quoted in the reconstructed remote script; otherwise `[`
+# receives every log word as a separate argument, emits "too many arguments"
+# on every iteration, and delays a healthy rollout until the poll expires.
+has '[ -n "$shared_cap_line" ] && break' \
+  'the Shared Volume capability poll loses quoting in the remote script'
+
 # The probe is ONE line, and every property below is a property of THAT line.
 # Asserting them against the whole file is how a guard passes while the thing it
 # guards is gone: the cgroup path also appears in the readability gate below, so

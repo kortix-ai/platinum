@@ -437,7 +437,7 @@ for H in "${HOSTS[@]}"; do
       for _ in \$(seq 1 24); do
         shared_cap_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \\
           | grep '\[shared-volume\] capability heartbeat accepted:' | tail -1)
-        [ -n "\$shared_cap_line" ] && break
+        [ -n \"\$shared_cap_line\" ] && break
         sleep 1
       done
       expected_shared_line=\"sharedVolumeV=1 storageFingerprint=\$expected_shared_fingerprint gatewayV=\$expected_shared_gateway_v\"
