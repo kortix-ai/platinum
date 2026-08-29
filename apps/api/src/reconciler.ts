@@ -36,6 +36,7 @@ import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
+import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
@@ -1872,6 +1873,8 @@ async function cycle(): Promise<void> {
   // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
   // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
   // See restorePhantomReaped().
+  try { await recreateHostManagedReaped(); }
+  catch (e: any) { console.warn(`[reconciler] recreateHostManagedReaped: ${e?.message ?? e}`); }
   try { await restorePhantomReaped(); }
   catch (e: any) { console.warn(`[reconciler] phantom-restore err: ${e.message}`); }
 
@@ -4138,6 +4141,125 @@ export async function restorePhantomReaped(): Promise<void> {
     console.log(`[reconciler] phantom-restore ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
   }
 }
+
+/**
+ * Host-loss recovery for runtimes whose storage the HOST manages.
+ *
+ * restorePhantomReaped above walks a reaped sandbox back by restoring its
+ * backup image, and requires `backup_s3_key IS NOT NULL`. A cell never has one:
+ * the automatic backup sweep is restricted to runtimes that declare `snapshot`,
+ * because a cell's rootfs is a cache and everything that matters is already
+ * replicated to orgs/<org>/. So a cell whose host died was never a candidate
+ * and stayed down until a human recreated it.
+ *
+ * Restoring an image would have been the wrong repair anyway. The right one is
+ * to boot the template again on another host and let the runtime read its own
+ * state back out of the bucket — which is what this does.
+ *
+ * SEPARATE from restorePhantomReaped ON PURPOSE, rather than a branch inside
+ * it. That function carries the Shared Volume manifest machinery (admission,
+ * supersession, manifest equality) which exists to keep a restored IMAGE
+ * consistent with the volumes it was captured against. None of it applies to a
+ * runtime that declares `volumes: false` and restores no image, and threading a
+ * second mode through it is how the microVM path acquires a bug it never asked
+ * for. Additive is a property worth having here.
+ *
+ * Every fence restorePhantomReaped uses is kept: the same recoverable marks,
+ * the same reap window, the same once-per-reap `autoRestoredAt` fence (a later
+ * reap re-arms it, because the fence is compared against the CURRENT
+ * stopped_at), and the same region scope.
+ */
+export async function recreateHostManagedReaped(): Promise<void> {
+  if (TEMPLATE_RECOVERABLE_RUNTIMES.length === 0) return;
+  const rows = await db.execute(sql`
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+           s.gpus, s.region, s.runtime, s.stopped_at
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       -- NO backup requirement: that is the whole point. These runtimes never
+       -- have one, and do not need one.
+       AND s.runtime IN (${sql.join(TEMPLATE_RECOVERABLE_RUNTIMES.map(r => sql`${r}`), sql`, `)})
+       AND s.template_id IS NOT NULL
+       AND ${RECOVERABLE_MARKS_SQL}
+       AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       AND (s.metadata->>'autoRestoredAt' IS NULL
+            OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
+       AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+     LIMIT 20
+  `) as any[];
+  if (!rows.length) return;
+
+  const { schedule } = await import('./scheduler');
+  const { templates: tpl } = await import('./db/schema');
+
+  for (const row of rows) {
+    const sbxId = row.id as string;
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    // Re-place onto a host that can RUN this runtime, not merely fit it — the
+    // runner-kind gate is what keeps a cell off a host with no isolate runner.
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      runtime: row.runtime,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
+      continue;
+    }
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    try {
+      await db.transaction(async (tx) => {
+        const cur = await tx.execute(sql`
+          SELECT state, host_id, org_id FROM ${sandboxes}
+           WHERE id = ${sbxId} AND deleted_at IS NULL FOR UPDATE
+        `) as Array<{ state: string; host_id: string | null; org_id: string | null }>;
+        const current = cur[0];
+        // Re-check under the lock: the row may have been restored, deleted or
+        // re-reaped between the SELECT above and here.
+        if (!current || current.state !== 'failed-start') return;
+        if (current.host_id) {
+          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          state: 'provisioning', prevHostId: current.host_id, hostId: sched.hostId,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.create',
+          payload: {
+            sandboxId: sbxId,
+            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            vsockCid: sched.vsockCid,
+            kernelPath: (tplRow as any).kernelPath ?? undefined,
+            rootfsPath: (tplRow as any).rootfsPath ?? undefined,
+            templateId: row.template_id,
+            envVars: {},
+            volumes: [],
+            // The two fields the host needs to mint this sandbox's storage
+            // identity. orgId comes from the ROW, never from anything a caller
+            // supplied, so nothing can move the prefix.
+            runtime: row.runtime,
+            orgId: current.org_id ?? row.org_id,
+          },
+        }, tx);
+      });
+      wakeHost(sched.hostId);
+      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${row.template_id}`);
+    } catch (error: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] recreate ${sbxId}: ${error?.message ?? error}`);
+    }
+  }
+}
+
 
 // Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
