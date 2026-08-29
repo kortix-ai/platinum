@@ -99,6 +99,7 @@ fi
 PREFIX="${CELLD_NODE_PREFIX:-$(echo "${GUEST_IP:-local}" | tr '.' '-')}"
 
 i=0
+PIDS=""
 while [ "$i" -lt "$NODES" ]; do
   LP=$((BASE_PORT + i)); IP=$((INT_PORT + i))
   # NODE_ID is a variable and not only a command prefix: a prefix is invisible to
@@ -113,10 +114,33 @@ while [ "$i" -lt "$NODES" ]; do
     --internal-listen "$INTERNAL_BIND:$IP" \
     --advertise "$ADVERTISE_HOST:$IP" \
     >>"$LOG_DIR/celld-$i.log" 2>&1 </dev/null &
+  PIDS="$PIDS $!"
   echo "[boot] node $NODE_ID listen=$LP internal=$INTERNAL_BIND:$IP advertise=$ADVERTISE_HOST:$IP"
   i=$((i + 1))
   sleep 2
 done
 
 echo "[boot] $NODES node(s) started; peers discovered through $CELLD_BUCKET"
-tail -f /dev/null
+
+# SUPERVISE, do not sleep. This was `tail -f /dev/null`, and that made the
+# entrypoint outlive the thing it exists to run.
+#
+# celld starts in the BACKGROUND, so when it dies — a crash, an OOM, or the
+# ordinary case of a fleet with no deployment, where it exits with
+# `read s3://.../deploy/current.json: no such key` — the boot script went on
+# blocking, PID 1 stayed up, invm-agent kept answering vsock pings, and the
+# control plane reported the sandbox `running`. MEASURED ON DEV 2026-08-29:
+# two cells, both `state=running`, celld dead in both, nothing anywhere said so.
+#
+# A dead node has to take the entrypoint with it, because the entrypoint exiting
+# is the only signal the platform can see. POSIX sh has no `wait -n`, so poll:
+# `kill -0` costs nothing and 5s is far inside any reaper window.
+while :; do
+  for p in $PIDS; do
+    if ! kill -0 "$p" 2>/dev/null; then
+      echo "[boot] node pid $p EXITED — failing the entrypoint so the platform sees a dead cell"
+      exit 1
+    fi
+  done
+  sleep 5
+done

@@ -51,7 +51,7 @@ TAILEOF
     export PATH="$dir/bin:$PATH"
     for kv in "$@"; do export "${kv?}"; done
     # The script logs under CELLD_LOG_DIR, which exists for exactly this.
-    CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" sh "$SCRIPT" >/dev/null 2>&1
+    CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" sh "$SCRIPT" >/dev/null 2>&1 || true
     cat "$dir/var/log/celld-boot.log" "$dir"/var/log/celld-*.log 2>/dev/null
   )
   rm -rf "$dir"
@@ -204,6 +204,27 @@ esac
 case "$install_cmd" in
   *'--version | grep -qx "celld 0.3.0"'*) pass "the build fails if the binary is not the pinned version" ;;
   *)                                      fail "celld version assertion" "--version is not asserted" ;;
+esac
+
+# THE ENTRYPOINT MUST DIE WITH ITS NODE.
+#
+# celld runs in the BACKGROUND and this script used to end in `tail -f
+# /dev/null`, so when celld exited — crash, OOM, or the ordinary no-deployment
+# case (`read s3://.../deploy/current.json: no such key`) — PID 1 stayed up,
+# invm-agent kept answering pings, and the control plane reported the sandbox
+# `running`. Measured on dev 2026-08-29: two cells `state=running`, celld dead
+# in both. The stubbed celld here exits immediately, which is exactly the case
+# that used to be invisible — and the stubbed `tail` returning 0 is why this
+# suite never caught it.
+case "$(grep -c '^[[:space:]]*tail -f /dev/null' "$SCRIPT" || true)" in
+  0) pass "the entrypoint does not block on tail -f /dev/null" ;;
+  *) fail "entrypoint supervision" "still ends in tail -f /dev/null; a dead celld would be invisible" ;;
+esac
+
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+case "$out" in
+  *"EXITED — failing the entrypoint"*) pass "a node that exits takes the entrypoint down with it" ;;
+  *) fail "dead node detection" "$(echo "$out" | tail -2 | tr '\n' ' ')" ;;
 esac
 
 exit $FAILED
