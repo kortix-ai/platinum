@@ -369,7 +369,7 @@ for H in "${HOSTS[@]}"; do
       # shell and the command-substitution shell or pgrep reports two phantom
       # long ops and every rollout burns the full 300-second escape window.
       busy=\$(pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
-        | awk -v main=\"\$\$\" -v sub=\"\$BASHPID\" '\$1 != main && \$1 != sub { n++ } END { print n + 0 }')
+        | awk -v main=\"\$\$\" -v child=\"\$BASHPID\" '\$1 != main && \$1 != child { n++ } END { print n + 0 }')
       [ -z \"\$busy\" ] && busy=0
       # Sampled twice, 1s apart: ordinary disk I/O also parks a thread in D for
       # an instant. 12 one-second samples on live pt-host-ams-1 scored 0 every

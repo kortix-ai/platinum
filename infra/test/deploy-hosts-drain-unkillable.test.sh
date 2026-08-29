@@ -67,8 +67,15 @@ has '[ -n "$shared_cap_line" ] && break' \
 # therefore sees both that shell and the command-substitution shell as matches
 # for words that occur anywhere in the program, yielding the observed phantom
 # busy=2 on an idle Allen Metal host. Both shell pids must be excluded.
-has 'awk -v main="$$" -v sub="$BASHPID"' \
+has 'awk -v main="$$" -v child="$BASHPID"' \
   'the long-op drain counts its own remote shell processes'
+
+# GNU awk rejects builtin function names (notably `sub`) as -v variable names.
+# Execute the same filter shape so macOS/one-true-awk cannot hide that Linux
+# portability failure until a live host roll.
+printf '%s\n' "$$ bash bash -c tar marker" \
+  | awk -v main="$$" -v child="$$" '$1 != main && $1 != child { n++ } END { print n + 0 }' \
+  | grep -qx 0 || fail 'the long-op pid filter is not executable and self-excluding'
 
 # The probe is ONE line, and every property below is a property of THAT line.
 # Asserting them against the whole file is how a guard passes while the thing it
