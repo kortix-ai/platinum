@@ -36,7 +36,16 @@ fi
 
 # HOST_TARGET is constrained above before interpolation.  DATABASE_URL remains
 # root-only on the CP and is expanded only by the remote shell, never echoed.
-remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint, shared_volume_v, COALESCE(shared_volume_config_fingerprint, ''), shared_volume_write_gateway_v, COALESCE(shared_volume_write_gateway_fingerprint, '') FROM hosts WHERE public_ip = '$HOST_TARGET'\""
+#
+# Scoped to rows that heartbeated since this roll began.  `hosts` has no unique
+# constraint on public_ip and no soft delete, so a reinstall — or any
+# re-registration under a fresh host id — leaves the old row behind forever.
+# Matching on the address alone then returns two rows, the "exactly one row"
+# check below can never be satisfied, and a host that is ready and correct on
+# every field aborts the whole fleet roll.  A stale row cannot have beaten the
+# rollout clock, so this selects the registration that is live for THIS roll
+# while still refusing a genuinely ambiguous address (two fresh rows).
+remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint, shared_volume_v, COALESCE(shared_volume_config_fingerprint, ''), shared_volume_write_gateway_v, COALESCE(shared_volume_write_gateway_fingerprint, '') FROM hosts WHERE public_ip = '$HOST_TARGET' AND last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)\""
 for attempt in $(seq 1 "$ATTEMPTS"); do
   rows="$($SSH_BIN -o BatchMode=yes -o ConnectTimeout=15 "$CP_TARGET" "$remote_query" 2>/dev/null || true)"
   row_count="$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')"

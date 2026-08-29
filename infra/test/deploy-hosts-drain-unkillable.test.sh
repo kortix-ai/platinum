@@ -56,6 +56,29 @@ code="$(sed 's/[[:space:]]*#.*$//' "$fixture/remote.sh")"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 has() { grep -qF "$1" <<<"$code" || fail "$2"; }
 
+# The Shared Volume capability line contains spaces. Its non-empty poll must
+# keep the expansion quoted in the reconstructed remote script; otherwise `[`
+# receives every log word as a separate argument, emits "too many arguments"
+# on every iteration, and delays a healthy rollout until the poll expires.
+has '[ -n "$shared_cap_line" ] && break' \
+  'the Shared Volume capability poll loses quoting in the remote script'
+
+# ssh runs the whole reconstructed program as bash -c text. A pgrep -f scan
+# therefore sees both that shell and the command-substitution shell as matches
+# for words that occur anywhere in the program, yielding the observed phantom
+# busy=2 on an idle Allen Metal host. Both shell pids must be excluded.
+has 'drain_subshell=$BASHPID' \
+  'the drain captures BASHPID before entering the command-substitution shell'
+has 'awk -v main="$$" -v child="$drain_subshell"' \
+  'the long-op drain counts its own remote shell processes'
+
+# GNU awk rejects builtin function names (notably `sub`) as -v variable names.
+# Execute the same filter shape so macOS/one-true-awk cannot hide that Linux
+# portability failure until a live host roll.
+printf '%s\n' "$$ bash bash -c tar marker" \
+  | awk -v main="$$" -v child="$$" '$1 != main && $1 != child { n++ } END { print n + 0 }' \
+  | grep -qx 0 || fail 'the long-op pid filter is not executable and self-excluding'
+
 # The probe is ONE line, and every property below is a property of THAT line.
 # Asserting them against the whole file is how a guard passes while the thing it
 # guards is gone: the cgroup path also appears in the readability gate below, so
@@ -95,14 +118,14 @@ grep -qE 'if \[ -n "?\$agent_cg"? \] && \[ .*wc -l' <<<"$code" ||
   fail 'the unreadable-probe gate fires when the agent is simply not running'
 
 # stuck_blocks_break: stuck must be part of the condition that ends the wait.
-grep -qE '\[ \$busy -eq 0 \] && \[ \$stuck -eq 0 \]' <<<"$code" ||
+grep -qF '[ "$busy" -eq 0 ] && [ "$stuck" -eq 0 ]' <<<"$code" ||
   fail 'the drain stops waiting without consulting $stuck'
 
 # stuck_never_rolls: the "roll anyway, it retries" escape is only true for ops
 # that DO retry. An orphaned agent does not retry; it strands the host.
-grep -qE '\[ \$drain_i -ge 30 \] && \[ \$stuck -eq 0 \]' <<<"$code" ||
+grep -qF '[ "$drain_i" -ge 30 ] && [ "$stuck" -eq 0 ]' <<<"$code" ||
   fail 'the 300s escape can fire while a thread is unkillable — that is exactly the ams-3 roll'
-grep -qE 'if \[ \$drain_i -eq 180 \]' <<<"$code" ||
+grep -qF 'if [ "$drain_i" -eq 180 ]' <<<"$code" ||
   fail 'no upper bound on the unkillable wait — a genuinely wedged filesystem must reach a human'
 
 # The drain still has to happen BEFORE the restart, or none of it means anything.

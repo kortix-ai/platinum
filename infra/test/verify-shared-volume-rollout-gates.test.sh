@@ -113,4 +113,25 @@ grep -Fq 'reason apt-update-failed' "$RUNTIME"
 ! grep -Fq 'must be configured in every release lane' "$ENV_SCRIPT"
 grep -Fq 'new Set(volumeNamespaces).size !== volumeNamespaces.length' "$ENV_SCRIPT"
 
+# The body is interpolated into a double-quoted ssh command. Every quote that
+# belongs to the remote shell must therefore be escaped locally. In particular,
+# the old `first != ""` became `first !=` on the host and aborted after restart.
+! grep -Fq 'first != ""' "$DEPLOY"
+grep -Fq 'if (length(first)) print first' "$DEPLOY"
+! sed -n '/TCPKeepAlive=yes "\$H" "/,/"$/p' "$DEPLOY" | grep -Eq '(^|[^\\])"'
+# The remote script is assembled with a double-quoted local SSH argument, so
+# even prose comments must not contain a live local command substitution.
+! sed -n '/TCPKeepAlive=yes "\$H" "/,/"$/p' "$DEPLOY" | sed 's/\\`//g' | grep -F '`'
+
+# `hosts` has no unique constraint on public_ip and no soft delete, so a
+# reinstall under a fresh host id leaves the old row behind forever. Matching on
+# the address alone returned both rows, the single-row check could never pass,
+# and a host that was ready and exact on every field aborted the whole fleet
+# roll. The query is scoped to the rows that are live for THIS roll instead.
+grep -Fq 'last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)' "$READBACK"
+run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|
+${want_agent}|lost|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
+  echo 'two live rows for one address is ambiguous and must be refused' >&2; exit 1; }
+grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
+
 printf 'verify-shared-volume-rollout-gates: pass\n'

@@ -188,9 +188,9 @@ for H in "${HOSTS[@]}"; do
     # running agent and its on-disk executable on the old known-good version.
     shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
     shared_data_root=\${shared_data_root:-/var/platinum/data}
-    sudo env PT_REPO=/opt/platinum DATA_ROOT="\$shared_data_root" \
+    sudo env PT_REPO=/opt/platinum DATA_ROOT=\"\$shared_data_root\" \
       /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
-    echo "    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready"
+    echo \"    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready\"
 
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
@@ -266,7 +266,7 @@ for H in "${HOSTS[@]}"; do
     # added import can leave :80 crash-looping while :18048 host health remains
     # green. This caused node-2 to accept new VMs whose exposed URLs all 502'd.
     sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
-    # Older rolls created parts of node_modules as root. `install -d` fixes only
+    # Older rolls created parts of node_modules as root. \`install -d\` fixes only
     # the directory itself, leaving Bun unable to replace root-owned package
     # links (EACCES/EEXIST) and aborting before the agent restart. Normalize the
     # existing dependency tree before the lockfile-pinned install.
@@ -286,19 +286,19 @@ for H in "${HOSTS[@]}"; do
     if ! sudo systemctl is-active --quiet platinum-edge-proxy \
       || ! sudo ss -ltn | grep -qE ':80[[:space:]]'; then
       sudo systemctl status platinum-edge-proxy --no-pager --full || true
-      echo "    GATE FAIL: edge proxy is not active and listening on :80"; exit 15
+      echo \"    GATE FAIL: edge proxy is not active and listening on :80\"; exit 15
     fi
     edge_code=\$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/)
-    case "\$edge_code" in
+    case \"\$edge_code\" in
       2*|3*|4*) ;;
-      *) echo "    GATE FAIL: edge loopback returned HTTP \$edge_code"; exit 16;;
+      *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
-    echo "    edge gate: active, listening on :80, loopback HTTP \$edge_code"
+    echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
     # Promotion reads those counters only after VM recovery passes below.
-    if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+    if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh
     fi
 
@@ -349,9 +349,9 @@ for H in "${HOSTS[@]}"; do
     # permissions moved, and we must say so rather than roll on a probe that
     # measures air.
     if [ -n \"\$agent_cg\" ] && [ \"\$(ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | wc -l)\" -eq 0 ]; then
-      echo "    GATE FAIL: no thread states readable for host-agent cgroup \$agent_cg - the unkillable-thread drain would silently score 0"; exit 26
+      echo \"    GATE FAIL: no thread states readable for host-agent cgroup \$agent_cg - the unkillable-thread drain would silently score 0\"; exit 26
     fi
-    [ -n \"\$agent_cg\" ] || echo "    drain: host-agent is not running - nothing to drain"
+    [ -n \"\$agent_cg\" ] || echo \"    drain: host-agent is not running - nothing to drain\"
     # 180 iterations, not 30. The tar/podman escape still fires at 300s, but an
     # unkillable thread is given the full 30 min, because rolling through one is
     # not a degraded roll -- it is a guaranteed orphaned agent and a guaranteed
@@ -364,26 +364,37 @@ for H in "${HOSTS[@]}"; do
       # keyed on the word "archive" and therefore missed every BACKUP, which
       # writes to data/backups/<id>.tar.zst — verified against a live prod
       # backup that the old pattern scored 0 on and this one scores 3.
-      busy=\$(pgrep -fc '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null || true)
-      [ -z "\$busy" ] && busy=0
+      # The entire remote program is the argv of this bash -c, so it contains
+      # the words below even while the host is idle. Exclude both that main
+      # shell and the command-substitution shell or pgrep reports two phantom
+      # long ops and every rollout burns the full 300-second escape window.
+      busy=\$(
+        # BASHPID must be read after entering this command substitution. If it
+        # is expanded in the parent while constructing \$(...), it equals the
+        # main shell pid and leaves this subshell as one phantom match.
+        drain_subshell=\$BASHPID
+        pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
+          | awk -v main=\"\$\$\" -v child=\"\$drain_subshell\" '\$1 != main && \$1 != child { n++ } END { print n + 0 }'
+      )
+      [ -z \"\$busy\" ] && busy=0
       # Sampled twice, 1s apart: ordinary disk I/O also parks a thread in D for
       # an instant. 12 one-second samples on live pt-host-ams-1 scored 0 every
       # time; pt-host-ams-2 scored 1 once. A clone holds D for minutes, so a
       # second look separates the two with no threshold to tune.
       stuck=\$(unkillable)
-      if [ "\$stuck" -gt 0 ]; then sleep 1; stuck=\$(unkillable); fi
-      if [ "\$busy" -eq 0 ] && [ "\$stuck" -eq 0 ]; then
-        [ "\$drain_i" -gt 1 ] && echo "    drain: long ops finished, rolling"
+      if [ \"\$stuck\" -gt 0 ]; then sleep 1; stuck=\$(unkillable); fi
+      if [ \"\$busy\" -eq 0 ] && [ \"\$stuck\" -eq 0 ]; then
+        [ \"\$drain_i\" -gt 1 ] && echo \"    drain: long ops finished, rolling\"
         break
       fi
-      if [ "\$drain_i" -ge 30 ] && [ "\$stuck" -eq 0 ]; then
-        echo "    drain: \$busy long op still running after 300s - rolling anyway, it retries"
+      if [ \"\$drain_i\" -ge 30 ] && [ \"\$stuck\" -eq 0 ]; then
+        echo \"    drain: \$busy long op still running after 300s - rolling anyway, it retries\"
         break
       fi
-      if [ "\$drain_i" -eq 180 ]; then
-        echo "    GATE FAIL: \$stuck threads in the host-agent cgroup uninterruptible for 30min - a restart cannot stop this agent and rolling would strand the host"; exit 25
+      if [ \"\$drain_i\" -eq 180 ]; then
+        echo \"    GATE FAIL: \$stuck threads in the host-agent cgroup uninterruptible for 30min - a restart cannot stop this agent and rolling would strand the host\"; exit 25
       fi
-      echo "    drain: waiting for \$busy long op / \$stuck unkillable thread before the restart"
+      echo \"    drain: waiting for \$busy long op / \$stuck unkillable thread before the restart\"
       sleep 10
     done
 
@@ -400,15 +411,24 @@ for H in "${HOSTS[@]}"; do
     if ! sudo systemctl is-active --quiet platinum-host-agent; then
       echo \"    GATE FAIL: host-agent not active after restart\"; exit 11
     fi
-    agent_processes=\$(pgrep -xc host-agent 2>/dev/null || true)
-    agent_processes=\${agent_processes:-0}
+    # systemd can report the service active in the tiny window before ExecStart
+    # has replaced the service process image with host-agent. A single pgrep in
+    # that gap falsely reports zero on a healthy restart. Poll the process-name
+    # invariant just like the service-state invariant above.
+    agent_processes=0
+    for i in \$(seq 1 20); do
+      agent_processes=\$(pgrep -xc host-agent 2>/dev/null || true)
+      agent_processes=\${agent_processes:-0}
+      [ \"\$agent_processes\" -eq 1 ] && break
+      sleep 1
+    done
     if [ \"\$agent_processes\" -ne 1 ]; then
       pgrep -af '[h]ost-agent' || true
       echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
     fi
-    if [ -n "\$expected_agent" ]; then
+    if [ -n \"\$expected_agent\" ]; then
       actual_agent=\$(strings /usr/local/bin/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=\$0 } END { if (length(first)) print first }')
-      if [ "\$actual_agent" != "\$expected_agent" ]; then
+      if [ \"\$actual_agent\" != \"\$expected_agent\" ]; then
         echo \"    GATE FAIL: host-agent binary version mismatch (expected \$expected_agent, found \${actual_agent:-unknown})\"; exit 28
       fi
       echo \"    host-agent binary gate: \$actual_agent\"
@@ -432,21 +452,21 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: host-agent could not publish protected-secret capability\"; exit 20
     fi
     echo \"    secret carrier process gate: LimitCORE=0 MemorySwapMax=0; credential arena armed; initial capability heartbeat accepted\"
-    if [ -n "\$expected_shared_fingerprint" ]; then
-      shared_cap_line=""
+    if [ -n \"\$expected_shared_fingerprint\" ]; then
+      shared_cap_line=\"\"
       for _ in \$(seq 1 24); do
-        shared_cap_line=\$(journalctl -u platinum-host-agent --since "@\$restart_epoch" --no-pager 2>/dev/null \\
+        shared_cap_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \\
           | grep '\[shared-volume\] capability heartbeat accepted:' | tail -1)
-        [ -n "\$shared_cap_line" ] && break
+        [ -n \"\$shared_cap_line\" ] && break
         sleep 1
       done
-      expected_shared_line="sharedVolumeV=1 storageFingerprint=\$expected_shared_fingerprint gatewayV=\$expected_shared_gateway_v"
-      if ! printf '%s\n' "\$shared_cap_line" | grep -Fq "\$expected_shared_line"; then
-        printf '%s\n' "\$shared_cap_line"
+      expected_shared_line=\"sharedVolumeV=1 storageFingerprint=\$expected_shared_fingerprint gatewayV=\$expected_shared_gateway_v\"
+      if ! printf '%s\n' \"\$shared_cap_line\" | grep -Fq \"\$expected_shared_line\"; then
+        printf '%s\n' \"\$shared_cap_line\"
         echo \"    GATE FAIL: control plane did not accept the exact fresh Shared Volume capability\"; exit 29
       fi
-      if [ "\$expected_shared_gateway_v" = 0 ] && ! printf '%s\n' "\$shared_cap_line" | grep -Fq 'gatewayFingerprint=null'; then
-        printf '%s\n' "\$shared_cap_line"
+      if [ \"\$expected_shared_gateway_v\" = 0 ] && ! printf '%s\n' \"\$shared_cap_line\" | grep -Fq 'gatewayFingerprint=null'; then
+        printf '%s\n' \"\$shared_cap_line\"
         echo \"    GATE FAIL: Shared Volume gateway advertised unexpectedly while the rollout requires v0\"; exit 30
       fi
       echo \"    Shared Volume capability gate: CP accepted v1 with exact storage fingerprint; gateway v\$expected_shared_gateway_v\"
@@ -466,14 +486,14 @@ for H in "${HOSTS[@]}"; do
     # seconds later, because recovery runs AFTER the self-test (kvm, tap, data,
     # cloud-hypervisor, virtiofsd, invm-agent, kernel, builder, podman, zstd,
     # host modules). The single-shot grep ran in the gap, saw nothing, printed
-    # `recovered=?` and exited 13. All 31 VMs had in fact been re-adopted, and
+    # \`recovered=?\` and exited 13. All 31 VMs had in fact been re-adopted, and
     # the abort left the fleet half-rolled needing a human to confirm.
     #
     # A false abort here is expensive twice over: it stops the roll AND it
     # teaches the operator that this gate cries wolf. Poll for up to 90 s (the
     # measured gap is ~13 s; the self-test itself can take tens of seconds on a
     # loaded box) and fail only when it genuinely never appears.
-    rec_line=""
+    rec_line=\"\"
     for _ in \$(seq 1 45); do
       rec_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
@@ -492,7 +512,7 @@ for H in "${HOSTS[@]}"; do
     if [ \"\$pre_ch\" -gt 0 ] && [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / pt-vms.slice)\"; exit 12
     fi
-    if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+    if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       # Source IP identifies the tenant at the egress proxy. The helper refuses
       # any missing or non-zero spoof counter before it enables enforcement.
       sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh
