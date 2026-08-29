@@ -516,6 +516,15 @@ out, and returned nothing:
 765x, and the index is 40 kB against a 21 MB table because it is partial on all
 three predicates — it is EMPTY until a cell actually runs.
 
+It ships as `apps/api/migrations/2026-08-29-cell-peer-group-index.sql`, NOT as a
+drizzle migration. `sandboxes` is a hot table, and `src/db/lint-migrations.ts`
+refuses a plain `CREATE INDEX` on one inside the transactional migrator: the
+build holds a lock that blocks writers for its whole duration, and
+`CONCURRENTLY` is illegal inside a transaction. That directory is applied by
+psql outside any transaction. **Apply it after `db:migrate` and before the
+deploy that turns the cell runtime on** — until then the read still returns
+correct rows, just slowly.
+
 For scale, `sbx_template_id_idx` exists in this schema because a comparable
 query at 2,405 buffers / 7.96 ms was **54% of all DB time** in production. This
 one was worse, ran every 10 seconds, and returned no rows at all. The caching in

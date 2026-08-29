@@ -773,6 +773,11 @@ export const sandboxes = pgTable('sandboxes', {
   // Partial on all three predicates, so it is EMPTY until a cell actually runs
   // and costs nothing to maintain before then. host_id leads because the read
   // buckets by host; org_id and id follow so the scan stays index-only.
+  // Created live via CREATE INDEX CONCURRENTLY (migrations/2026-08-29-cell-
+  // peer-group-index.sql), because `sandboxes` is a hot table and a plain
+  // CREATE INDEX in the transactional migrator blocks writers for the whole
+  // build. Declared here so fresh deploys stay in sync — the same split
+  // sbx_template_id_idx above uses.
   cellPeersIdx: index('sbx_cell_peers_idx').on(t.hostId, t.orgId, t.id)
     .where(sql`${t.deletedAt} is null and ${t.state} = 'running' and ${t.runtime} = 'cell'`),
 }));
