@@ -525,6 +525,45 @@ func TestJuiceFSVolumeDeleteQuotaRemovalFenceIsTypedAndDoesNotLeakPath(t *testin
 	if absent < 0 || quota < absent || stateRemoval < quota {
 		t.Fatal("volume delete can remove durable state before canonical absence and quota removal are proven")
 	}
+	// The local attachment checks cannot see a sibling host's writer, so the
+	// shared-filesystem fence has to be consulted before anything is removed.
+	fence := strings.Index(deleteBody, "juicefsVolumeHasRWAttachmentMarker")
+	rmr := strings.Index(deleteBody, "juicefsRmrSkipTrash")
+	if fence < 0 || rmr < 0 || fence > rmr {
+		t.Fatal("volume delete can destroy a volume before the cross-host read-write attachment fence is proven")
+	}
+	attachBody := funcBody(t, srcOf(t, "juicefs_volumes.go"), "func attachJuiceFSVolumeWithRootRecovery(")
+	publish := strings.Index(attachBody, "juicefsWriteRWAttachmentMarker")
+	bind := strings.Index(attachBody, "bindJuiceFSConfinedExport")
+	if publish < 0 || bind < 0 || publish > bind {
+		t.Fatal("a read-write attachment can export a volume before its cross-host fence is published")
+	}
+	// Deletion is gated on a control-plane lease like every other destructive
+	// operation. The refusal happens before any host configuration is read, so
+	// this exercises the real entry point rather than a source shape.
+	leaseless := juicefsVolumeRequest{
+		VolumeID: "vol_lease", OrganizationID: "org_lease", NamespaceFingerprint: strings.Repeat("a", 64),
+		OperationID: "op_lease", QuotaBytes: 1 << 30, InodeQuota: 1000, VolumeGeneration: "4",
+	}
+	if err := deleteJuiceFSVolume(leaseless); err == nil || !strings.Contains(err.Error(), "delete lease") {
+		t.Fatalf("volume delete ran without a control-plane lease: %v", err)
+	}
+	mismatched := leaseless
+	mismatched.DeleteLeaseID = "op_other"
+	if err := deleteJuiceFSVolume(mismatched); err == nil || !strings.Contains(err.Error(), "delete lease") {
+		t.Fatalf("volume delete accepted a lease from a different operation: %v", err)
+	}
+	unsafe := leaseless
+	unsafe.DeleteLeaseID, unsafe.OperationID = "../escape", "../escape"
+	if err := deleteJuiceFSVolume(unsafe); err == nil {
+		t.Fatal("volume delete accepted an unsafe delete lease")
+	}
+	finalizeBody := funcBody(t, srcOf(t, "juicefs_volumes.go"), "func juicefsFinalizeDetachedAttachment(")
+	proven := strings.Index(finalizeBody, "juicefsProveAttachmentAbsent")
+	retract := strings.Index(finalizeBody, "juicefsRemoveRWAttachmentMarker")
+	if proven < 0 || retract < 0 || retract < proven {
+		t.Fatal("detach retracts the cross-host fence before local attachment absence is proven")
+	}
 }
 
 func TestJuiceFSAttachmentIdentityToleratesOnlineQuotaResize(t *testing.T) {

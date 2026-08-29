@@ -303,3 +303,16 @@ test('sandbox create takes every storage-driver org advisory before locking requ
   expect(admission.indexOf('lockSharedVolumeOrgInTransaction')).toBeLessThan(admission.indexOf('lockJuicefsVolumeOrgInTransaction'));
   expect(admission.indexOf('lockJuicefsVolumeOrgInTransaction')).toBeLessThan(admission.indexOf('.for(\'update\')'));
 });
+
+test('a JuiceFS volume delete carries the exclusive lease minted by its own admission', () => {
+  const dispatch = volumes.indexOf("op: 'volume.juicefs_delete'");
+  expect(dispatch).toBeGreaterThan(-1);
+  const enqueue = volumes.slice(volumes.lastIndexOf('enqueueHostCommand', dispatch), volumes.indexOf('}, tx);', dispatch));
+  // The lease is the durable delete-operation row, minted only after the org
+  // advisory lock, the volume-row claim and the emptiness fences.
+  expect(enqueue).toContain('deleteLeaseId: replay.row.id');
+  expect(enqueue).toContain('operationId: replay.row.id');
+  const claim = volumes.indexOf("state: 'deleting', deletionStartedAt: new Date()");
+  expect(claim).toBeGreaterThan(-1);
+  expect(dispatch).toBeGreaterThan(claim);
+});

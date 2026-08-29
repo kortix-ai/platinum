@@ -36,7 +36,7 @@ const (
 	juicefsMetricsWireVersion   = 1
 	juicefsMetricsMaxCounter    = uint64(1<<53 - 1) // exact in JSON/JS and CP DB numerics
 	juicefsMetricsMaxAttachment = int64(100000)
-	juicefsVolumeWireVersion    = 2
+	juicefsVolumeWireVersion    = 3
 	juicefsGitWireVersion       = 1
 	juicefsSnapshotWireVersion  = 1
 	juicefsBootstrapWireVersion = 1
@@ -2348,6 +2348,13 @@ type juicefsVolumeRequest struct {
 	QuotaBytes, InodeQuota                                      int64
 	VolumeGeneration                                            string
 	CheckpointLeaseID                                           string
+	// DeleteLeaseID is the durable delete-operation row the control plane
+	// created inside the exclusive delete admission transaction, the same
+	// place a checkpoint mints CheckpointLeaseID. Its presence is what proves
+	// a destructive `volume.juicefs_delete` came through that admission and
+	// its volume-row claim, rather than from any other producer of host
+	// commands. Deletion refuses to run without it.
+	DeleteLeaseID string
 }
 
 // juicefsQuotaRepairRequest is dispatched only after the control plane has
@@ -2569,14 +2576,14 @@ func (p juicefsQuotaRepairRequest) validated() error {
 
 func (p *juicefsVolumeRequest) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		VolumeID, OrganizationID, NamespaceFingerprint, OperationID, CheckpointLeaseID string
-		QuotaBytes, InodeQuota                                                         int64
-		VolumeGeneration                                                               json.RawMessage `json:"volumeGeneration"`
+		VolumeID, OrganizationID, NamespaceFingerprint, OperationID, CheckpointLeaseID, DeleteLeaseID string
+		QuotaBytes, InodeQuota                                                                        int64
+		VolumeGeneration                                                                              json.RawMessage `json:"volumeGeneration"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*p = juicefsVolumeRequest{VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, NamespaceFingerprint: raw.NamespaceFingerprint, OperationID: raw.OperationID, CheckpointLeaseID: raw.CheckpointLeaseID, QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota}
+	*p = juicefsVolumeRequest{VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, NamespaceFingerprint: raw.NamespaceFingerprint, OperationID: raw.OperationID, CheckpointLeaseID: raw.CheckpointLeaseID, DeleteLeaseID: raw.DeleteLeaseID, QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota}
 	generation, err := juicefsCanonicalDecimal(raw.VolumeGeneration)
 	if err != nil {
 		return err
@@ -5232,22 +5239,32 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		}
 		return nil, errors.New("mount path overlaps an existing managed volume")
 	}
+	// Publish the cross-host writer fence before anything can write. Every
+	// local attachment record is invisible to a sibling host, so this shared
+	// filesystem marker is the only thing standing between a live RW writer
+	// here and a volume delete dispatched to another host.
+	if err := juicefsWriteRWAttachmentMarker(c, hostID, meta); err != nil {
+		return nil, err
+	}
+	removeAttachmentFence := func() error {
+		return juicefsRemoveRWAttachmentMarker(c, meta.OrganizationID, meta.VolumeID, meta.AttachmentID)
+	}
 	source, err := openJuiceFSConfinedExport(c, meta)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, removeAttachmentFence())
 	}
 	defer source.Close()
 	base := filepath.Join(juicefsAttachmentRoot, meta.AttachmentID)
 	export := filepath.Join(base, "export")
 	socket := filepath.Join(jail, "juicefs-"+sharedVolumeTag(meta.AttachmentID)+".sock")
 	if err := os.MkdirAll(export, 0o700); err != nil {
-		return nil, err
+		return nil, errors.Join(err, removeAttachmentFence())
 	}
 	if err := bindJuiceFSConfinedExport(source, export, meta.Mode == "ro"); err != nil {
-		return nil, err
+		return nil, errors.Join(err, juicefsRemoveAttachmentBase(base, export), removeAttachmentFence())
 	}
 	rollbackExport := func() error {
-		return juicefsRemoveAttachmentBase(base, export)
+		return errors.Join(juicefsRemoveAttachmentBase(base, export), removeAttachmentFence())
 	}
 	m := &juicefsVolumeMount{meta: meta, export: export, socket: socket, epoch: epoch, generation: uint64(time.Now().UnixNano()), rootMountGeneration: rootMountGeneration, done: make(chan struct{})}
 	if err := writeJuiceFSAttachmentState(m, "attaching", ""); err != nil {
@@ -5974,7 +5991,22 @@ func juicefsFinalizeDetachedAttachment(p juicefsDetachRequest) error {
 			return removeErr
 		}
 	}
-	return juicefsProveAttachmentAbsent(p)
+	if err := juicefsProveAttachmentAbsent(p); err != nil {
+		return err
+	}
+	// The cross-host fence is retracted last and only once every local record
+	// is provably gone. Retracting it earlier would open a window where this
+	// host still holds transport while a sibling host sees an unfenced volume.
+	// A failure here is a real detach failure: the exact-op replay re-runs it,
+	// and reporting success would leave the volume permanently undeletable.
+	c, cfgErr := juicefsConfigFromEnv()
+	if cfgErr != nil {
+		return errors.New("JuiceFS attachment fence cannot be retracted without host configuration")
+	}
+	if err := juicefsRemoveRWAttachmentMarker(c, p.OrganizationID, p.VolumeID, p.AttachmentID); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Prove the negative before accepting a detach retry whose in-memory and
@@ -7071,6 +7103,15 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 	if err := p.validated(true); err != nil {
 		return err
 	}
+	// Every other destructive JuiceFS operation is gated on a control-plane
+	// lease before it can touch bytes; deletion is the least reversible of
+	// them and takes the same fence. The lease is the durable delete-operation
+	// row, so it must be the operation this command was dispatched under: a
+	// payload that carries no lease, or a lease that does not match its own
+	// operation, never reaches a destructive call.
+	if p.DeleteLeaseID == "" || validateSharedID("delete_lease_id", p.DeleteLeaseID) != nil || p.DeleteLeaseID != p.OperationID {
+		return errors.New("JuiceFS volume delete requires a matching control-plane delete lease")
+	}
 	if juicefsVolumeHasAttachment(p.VolumeID) || juicefsVolumeHasPersistedAttachment(p.VolumeID) {
 		return errors.New("JuiceFS volume has active attachment")
 	}
@@ -7085,6 +7126,16 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 		return fenceErr
 	} else if hasWorkspace {
 		return errors.New("JuiceFS volume has a Git workspace deletion fence")
+	}
+	// The two checks above are local-only: they cannot see a read-write
+	// attachment held by a sibling host on the same filesystem. This fence is
+	// on the shared filesystem itself. Self-reclaim is safe here and only
+	// here, because the guards at the top of this function have already proven
+	// that this host holds no attachment for the volume.
+	if hasWriter, fenceErr := juicefsVolumeHasRWAttachmentMarker(c, p.OrganizationID, p.VolumeID, hostID, true); fenceErr != nil {
+		return fenceErr
+	} else if hasWriter {
+		return errors.New("JuiceFS volume has a live read-write attachment on another host")
 	}
 	// This is the host-side boundary for the final lifecycle mutation too.
 	// Do not turn a failed sync into an apparently-clean volume deletion.

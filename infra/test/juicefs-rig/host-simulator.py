@@ -138,7 +138,7 @@ class Simulator:
         # This is explicitly a CP/API contract simulator. Git v1 here proves
         # only fenced commands/replay/tenant projections; verify.sh owns the
         # separate real CE Git worktree test.
-        return 2, fingerprint, 1, 1
+        return 3, fingerprint, 1, 1
 
     def register(self) -> None:
         volume_v, fingerprint, snapshot_v, git_v = self.capability()

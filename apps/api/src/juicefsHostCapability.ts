@@ -11,7 +11,7 @@ import { eq, sql } from 'drizzle-orm';
 import { hosts, juicefsFilesystemBootstraps } from './db/schema';
 import { db } from './db/client';
 
-export const JUICEFS_VOLUME_WIRE_VERSION = 2;
+export const JUICEFS_VOLUME_WIRE_VERSION = 3;
 export const JUICEFS_GIT_WIRE_VERSION = 1;
 export const JUICEFS_SNAPSHOT_WIRE_VERSION = 1;
 export const JUICEFS_BOOTSTRAP_WIRE_VERSION = 1;

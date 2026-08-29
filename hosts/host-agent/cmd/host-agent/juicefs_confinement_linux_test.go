@@ -174,6 +174,97 @@ func TestJuiceFSVolumeDeleteFencesGuestWorkspaceDirectory(t *testing.T) {
 	}
 }
 
+// A read-write attachment on one host has to be visible to every other host:
+// the in-memory map and the per-host state directory are both local, so only
+// this shared-filesystem marker can stop a sibling host from erasing a volume
+// somebody is actively writing.
+func TestJuiceFSVolumeDeleteFencesCrossHostReadWriteAttachment(t *testing.T) {
+	c, _, _ := juicefsConfinementFixture(t)
+	meta := juicefsAttachmentMeta{
+		AttachmentID: "att_a", VolumeID: "vol_a", OrganizationID: "org_a", SandboxID: "sbx_a",
+		Mode: "rw", AttachEpoch: 3,
+	}
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_b", true); err != nil || has {
+		t.Fatalf("a volume with no attachment was not a safe absence proof: has=%v err=%v", has, err)
+	}
+	// A read-only attachment never blocks a delete.
+	ro := meta
+	ro.Mode, ro.AttachmentID = "ro", "att_ro"
+	if err := juicefsWriteRWAttachmentMarker(c, "host_a", ro); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_b", true); err != nil || has {
+		t.Fatalf("a read-only attachment fenced deletion: has=%v err=%v", has, err)
+	}
+
+	if err := juicefsWriteRWAttachmentMarker(c, "host_a", meta); err != nil {
+		t.Fatal(err)
+	}
+	// The marker is not guest-visible and does not live under the quota-bearing
+	// live generation.
+	if _, err := os.Lstat(filepath.Join(c.MountRoot, "orgs", "org_a", "volumes", "vol_a", "live", juicefsRWAttachmentMarkerDir)); !os.IsNotExist(err) {
+		t.Fatalf("attachment fence leaked into the guest-visible live generation: %v", err)
+	}
+	// Another host must fail closed, and must never reclaim host_a's marker.
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_b", true); err != nil || !has {
+		t.Fatalf("a live read-write attachment on another host did not fence deletion: has=%v err=%v", has, err)
+	}
+	markers := filepath.Join(c.MountRoot, "orgs", "org_a", "volumes", "vol_a", juicefsRWAttachmentMarkerDir)
+	if _, err := os.Lstat(filepath.Join(markers, "att_a")); err != nil {
+		t.Fatalf("another host's attachment fence was reclaimed: %v", err)
+	}
+	// The owning host reclaims only its own leftover, and only when the caller
+	// has already proven it holds no attachment for the volume.
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_a", false); err != nil || !has {
+		t.Fatalf("own marker was ignored without a reclaim authorization: has=%v err=%v", has, err)
+	}
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_a", true); err != nil || has {
+		t.Fatalf("owning host could not reclaim its own stale fence: has=%v err=%v", has, err)
+	}
+
+	// Detach retracts the fence; retracting twice, or on a volume that is
+	// already gone, is not an error.
+	if err := juicefsWriteRWAttachmentMarker(c, "host_a", meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRemoveRWAttachmentMarker(c, "org_a", "vol_a", "att_a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRemoveRWAttachmentMarker(c, "org_a", "vol_a", "att_a"); err != nil {
+		t.Fatalf("retracting an absent fence was an error: %v", err)
+	}
+	if err := juicefsRemoveRWAttachmentMarker(c, "org_a", "vol_missing", "att_a"); err != nil {
+		t.Fatalf("retracting a fence on an absent volume was an error: %v", err)
+	}
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_b", true); err != nil || has {
+		t.Fatalf("a detached attachment still fenced deletion: has=%v err=%v", has, err)
+	}
+
+	// An unreadable or swapped fence directory is uncertainty, never absence.
+	if err := os.RemoveAll(markers); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(c.MountRoot, "outside"), markers); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_a", true); err == nil || has {
+		t.Fatalf("symlinked attachment fence was treated as safely absent: has=%v err=%v", has, err)
+	}
+	if err := juicefsWriteRWAttachmentMarker(c, "host_a", meta); err == nil {
+		t.Fatal("a symlinked fence directory accepted a marker write")
+	}
+	if err := os.Remove(markers); err != nil {
+		t.Fatal(err)
+	}
+	// A non-regular entry inside the fence directory is uncertainty too.
+	if err := os.MkdirAll(filepath.Join(markers, "att_dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := juicefsVolumeHasRWAttachmentMarker(c, "org_a", "vol_a", "host_a", true); err == nil || has {
+		t.Fatalf("a non-regular fence entry was treated as reclaimable: has=%v err=%v", has, err)
+	}
+}
+
 func TestJuiceFSObjectStoreProbeUsesHiddenPinnedSentinel(t *testing.T) {
 	c, _, _ := juicefsConfinementFixture(t)
 	if err := juicefsObjectStoreHealthProbe(c); err != nil {

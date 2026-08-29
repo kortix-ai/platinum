@@ -2394,7 +2394,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           volumeId: v.id, hostId: host.id,
         });
         if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
-        const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_delete', payload: { volumeId: v.id, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, namespaceFingerprint, operationId: replay.row.id } }, tx);
+        // The durable delete-operation row is also the exclusive delete lease.
+        // It is minted here, inside the transaction that holds the org
+        // advisory lock and has just compare-and-set the volume into
+        // `deleting`, exactly as a checkpoint mints its lease. The host
+        // refuses a destructive delete that does not carry it.
+        const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_delete', payload: { volumeId: v.id, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, namespaceFingerprint, deleteLeaseId: replay.row.id, operationId: replay.row.id } }, tx);
         const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
         return { kind: 'ok' as const, operation: operation!, hostId: host.id };
       });

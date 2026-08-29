@@ -108,9 +108,9 @@ then starts and proves the mount. The operation has a durable receipt tied to
 the operation ID, UUID, and bootstrap fingerprint, so a lost response can be
 recovered with `volume.juicefs_status` but a changed replay is refused.
 
-The host heartbeat advertises `juicefsVolumeV=2` only when the exact service is
+The host heartbeat advertises `juicefsVolumeV=3` only when the exact service is
 active, its mount is actually `fuse.juicefs`, cache free-space floor is met,
-configuration is complete and Development-only, and its non-secret v2
+configuration is complete and Development-only, and its non-secret v3
 fingerprint matches (JuiceFS version/wire, verified UUID, hashed metadata
 identity, canonical object namespace, mount/cache safety settings). A bounded
 root-only metadata status probe and a descriptor-confined hidden object-store
@@ -177,3 +177,18 @@ directory absence and quota removal before returning `{deleted:true,
 quotaReleased:true}`. A missing repository is an idempotent success only after
 the same quota-absence proof; a mismatched marker, unreadable directory, or
 remaining hidden workspace fails closed.
+
+Volume deletion is fenced the same way every other destructive operation is.
+The control plane mints an exclusive delete lease -- the durable delete
+operation row -- inside the transaction that holds the organization advisory
+lock and compare-and-sets the volume into `deleting`; the host refuses a
+destructive delete whose payload does not carry that lease. The host's own
+attachment map and its durable attachment state directory are per-host records
+and cannot see a writer on a sibling host, so every read-write attach also
+publishes a small root-only marker under `orgs/<org>/volumes/<id>/attachments`
+on the shared filesystem before the export bind exists, and retracts it only
+once finalize-detach has proven local absence. That directory sits outside the
+guest-visible `live` generation, so it is neither exported nor counted against
+the volume's hard quota. Deletion fails closed on any marker; a host may
+reclaim only a marker carrying its own host ID, and only after it has proven it
+holds no attachment for the volume.

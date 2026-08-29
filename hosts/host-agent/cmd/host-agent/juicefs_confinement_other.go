@@ -56,6 +56,15 @@ func juicefsConfinedRelativeAbsent(juicefsConfig, []string) (bool, error) {
 func juicefsVolumeHasWorkspaceMarker(juicefsConfig, string, string) (bool, error) {
 	return false, errors.New("JuiceFS workspace deletion fence requires Linux openat2")
 }
+func juicefsWriteRWAttachmentMarker(juicefsConfig, string, juicefsAttachmentMeta) error {
+	return errors.New("JuiceFS cross-host attachment fence requires Linux openat2")
+}
+func juicefsRemoveRWAttachmentMarker(juicefsConfig, string, string, string) error {
+	return errors.New("JuiceFS cross-host attachment fence requires Linux openat2")
+}
+func juicefsVolumeHasRWAttachmentMarker(juicefsConfig, string, string, string, bool) (bool, error) {
+	return false, errors.New("JuiceFS cross-host attachment fence requires Linux openat2")
+}
 func juicefsObjectStoreHealthProbe(juicefsConfig) error {
 	return errors.New("JuiceFS object health probe requires Linux descriptor confinement")
 }

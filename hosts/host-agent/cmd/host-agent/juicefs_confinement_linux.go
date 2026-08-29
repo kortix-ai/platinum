@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -505,6 +506,245 @@ func juicefsCanonicalVolumeAbsent(c juicefsConfig, orgID, volumeID string) (bool
 	}
 	_ = unix.Close(fd)
 	return false, nil
+}
+
+// juicefsRWAttachmentMarkerDir holds one small root-only file per live
+// read-write attachment. It is the only record of an attachment that every
+// host can see: the in-memory attachment map and the per-host durable state
+// directory are both local, so a delete dispatched to host B is otherwise
+// blind to a writer held by host A. It is deliberately a sibling of the
+// guest-visible `live` generation, so it is never exported to a sandbox and
+// never counted against the volume's hard live quota.
+const juicefsRWAttachmentMarkerDir = "attachments"
+
+// juicefsRWAttachmentMarker is written before the export bind and removed only
+// on finalize-detach. HostID is evidence for an operator and for the bounded
+// self-reclaim below; it is never an authorization input.
+type juicefsRWAttachmentMarker struct {
+	HostID       string    `json:"hostId"`
+	AttachmentID string    `json:"attachmentId"`
+	SandboxID    string    `json:"sandboxId"`
+	AttachEpoch  int64     `json:"attachEpoch"`
+	WrittenAt    time.Time `json:"writtenAt"`
+}
+
+// juicefsOpenVolumeDir pins the exact canonical volume directory. Like every
+// other confinement entry point it resolves each component in the kernel and
+// never re-resolves a caller-visible pathname. A missing directory is returned
+// as unix.ENOENT so callers can distinguish absence from uncertainty.
+func juicefsOpenVolumeDir(c juicefsConfig, orgID, volumeID string) (int, error) {
+	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "volume_id": volumeID}); err != nil {
+		return -1, err
+	}
+	rootFD, err := unix.Open(c.MountRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, errors.New("JuiceFS mount root is unavailable")
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, strings.Join([]string{"orgs", orgID, "volumes", volumeID}, "/"), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// juicefsOpenRWAttachmentMarkerDir pins the marker directory below an already
+// pinned volume directory, optionally creating it.
+func juicefsOpenRWAttachmentMarkerDir(volumeFD int, create bool) (int, error) {
+	if create {
+		if err := unix.Mkdirat(volumeFD, juicefsRWAttachmentMarkerDir, 0o700); err != nil && err != unix.EEXIST {
+			return -1, errors.New("JuiceFS attachment fence directory cannot be created")
+		}
+	}
+	return unix.Openat2(volumeFD, juicefsRWAttachmentMarkerDir, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+}
+
+// juicefsWriteRWAttachmentMarker publishes the cross-host writer fence. It is
+// a no-op for a read-only attachment: a reader never blocks a delete.
+func juicefsWriteRWAttachmentMarker(c juicefsConfig, hostID string, meta juicefsAttachmentMeta) error {
+	if meta.Mode != "rw" {
+		return nil
+	}
+	if err := validateJuiceFSIDs(map[string]string{"attachment_id": meta.AttachmentID}); err != nil {
+		return err
+	}
+	volumeFD, err := juicefsOpenVolumeDir(c, meta.OrganizationID, meta.VolumeID)
+	if err != nil {
+		return errors.New("JuiceFS volume directory is unavailable for the attachment fence")
+	}
+	defer unix.Close(volumeFD)
+	dirFD, err := juicefsOpenRWAttachmentMarkerDir(volumeFD, true)
+	if err != nil {
+		return errors.New("JuiceFS attachment fence directory is unavailable or unsafe")
+	}
+	defer unix.Close(dirFD)
+	payload, err := json.Marshal(juicefsRWAttachmentMarker{
+		HostID: hostID, AttachmentID: meta.AttachmentID, SandboxID: meta.SandboxID,
+		AttachEpoch: meta.AttachEpoch, WrittenAt: time.Now().UTC(),
+	})
+	if err != nil {
+		return errors.New("JuiceFS attachment fence payload cannot be encoded")
+	}
+	fd, err := unix.Openat2(dirFD, meta.AttachmentID, &unix.OpenHow{
+		Flags:   unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Mode:    0o600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return errors.New("JuiceFS attachment fence cannot be published")
+	}
+	if n, err := unix.Write(fd, payload); err != nil || n != len(payload) {
+		_ = unix.Close(fd)
+		return errors.New("JuiceFS attachment fence write failed")
+	}
+	// The fence has to survive the crash that leaves the writer live, so it is
+	// durable before the export bind is created.
+	if err := unix.Fsync(fd); err != nil {
+		_ = unix.Close(fd)
+		return errors.New("JuiceFS attachment fence fsync failed")
+	}
+	if err := unix.Close(fd); err != nil {
+		return errors.New("JuiceFS attachment fence cannot be closed")
+	}
+	return nil
+}
+
+// juicefsRemoveRWAttachmentMarker retracts the fence. A volume or marker
+// directory that no longer exists is success: there is nothing left to fence.
+func juicefsRemoveRWAttachmentMarker(c juicefsConfig, orgID, volumeID, attachmentID string) error {
+	if err := validateJuiceFSIDs(map[string]string{"attachment_id": attachmentID}); err != nil {
+		return err
+	}
+	volumeFD, err := juicefsOpenVolumeDir(c, orgID, volumeID)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("JuiceFS volume directory is unavailable for the attachment fence")
+	}
+	defer unix.Close(volumeFD)
+	dirFD, err := juicefsOpenRWAttachmentMarkerDir(volumeFD, false)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("JuiceFS attachment fence directory is unavailable or unsafe")
+	}
+	defer unix.Close(dirFD)
+	if err := unix.Unlinkat(dirFD, attachmentID, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return errors.New("JuiceFS attachment fence cannot be retracted")
+	}
+	return nil
+}
+
+// juicefsVolumeHasRWAttachmentMarker is the cross-host deletion fence. Any
+// marker at all refuses the delete, and any unreadable or unsafe entry is
+// uncertainty rather than an absence proof.
+//
+// selfReclaimable bounds the one leak this fence can otherwise create. A host
+// that dies between publishing a marker and completing its detach would fence
+// the volume forever. The caller passes true only once it has proven that this
+// host holds neither an in-memory nor a durable attachment for the volume, so
+// a marker carrying this host's own ID is then provably stale and is removed
+// in place. A marker written by any other host is never reclaimed here.
+func juicefsVolumeHasRWAttachmentMarker(c juicefsConfig, orgID, volumeID, selfHostID string, selfReclaimable bool) (bool, error) {
+	volumeFD, err := juicefsOpenVolumeDir(c, orgID, volumeID)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS attachment deletion fence cannot be read")
+	}
+	defer unix.Close(volumeFD)
+	dirFD, err := juicefsOpenRWAttachmentMarkerDir(volumeFD, false)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS attachment deletion fence cannot be read")
+	}
+	dir := os.NewFile(uintptr(dirFD), "juicefs-attachment-fence")
+	if dir == nil {
+		_ = unix.Close(dirFD)
+		return false, errors.New("JuiceFS attachment deletion fence is unavailable")
+	}
+	names, readErr := dir.Readdirnames(-1)
+	closeErr := dir.Close()
+	if (readErr != nil && !errors.Is(readErr, io.EOF)) || closeErr != nil {
+		return false, errors.New("JuiceFS attachment deletion fence cannot be read")
+	}
+	if len(names) == 0 {
+		return false, nil
+	}
+	if !selfReclaimable || selfHostID == "" {
+		return true, nil
+	}
+	// Re-pin the directory: the descriptor above was consumed by the read.
+	reclaimFD, err := juicefsOpenRWAttachmentMarkerDir(volumeFD, false)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS attachment deletion fence cannot be read")
+	}
+	defer unix.Close(reclaimFD)
+	for _, name := range names {
+		owned, err := juicefsRWAttachmentMarkerOwnedBy(reclaimFD, name, selfHostID)
+		if err != nil {
+			return false, err
+		}
+		if !owned {
+			return true, nil
+		}
+		if err := unix.Unlinkat(reclaimFD, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return false, errors.New("JuiceFS stale attachment fence cannot be retracted")
+		}
+	}
+	return false, nil
+}
+
+// juicefsRWAttachmentMarkerOwnedBy reads one marker from a pinned descriptor.
+// An entry that is not a small regular file, or that does not decode, is never
+// treated as owned: uncertainty keeps the fence up.
+func juicefsRWAttachmentMarkerOwnedBy(dirFD int, name, selfHostID string) (bool, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return false, errors.New("JuiceFS attachment deletion fence has an unsafe entry")
+	}
+	fd, err := unix.Openat2(dirFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errors.New("JuiceFS attachment deletion fence entry cannot be read")
+	}
+	f := os.NewFile(uintptr(fd), "juicefs-attachment-fence-entry")
+	if f == nil {
+		_ = unix.Close(fd)
+		return false, errors.New("JuiceFS attachment deletion fence entry is unavailable")
+	}
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return false, errors.New("JuiceFS attachment deletion fence entry is unsafe")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(raw) > 4096 {
+		return false, errors.New("JuiceFS attachment deletion fence entry cannot be read")
+	}
+	var marker juicefsRWAttachmentMarker
+	if err := json.Unmarshal(raw, &marker); err != nil || marker.HostID == "" {
+		return false, nil
+	}
+	return marker.HostID == selfHostID, nil
 }
 
 // juicefsVolumeHasWorkspaceMarker is a final host-side deletion fence. The
