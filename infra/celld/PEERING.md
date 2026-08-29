@@ -418,3 +418,38 @@ of work rather than a tuning parameter.
 
 The dev HOST specifically: real microVMs, the CP's own heartbeat, and the
 agent's own 60s tick, rather than the same code driven from a test.
+
+## A caveat on every measurement above, and what it cost
+
+Until 2026-08-29 the live tests never deleted their bucket prefixes. Each run
+inherited the previous run's fleet state, so every ensemble in every result
+above formed **WARM** — against a prefix that already held `fleet/peer-auth.json`
+and a node registry.
+
+That is not what a real cell does on first boot, and it hid a test bug. The
+ensemble check scanned the WHOLE node log for the degrade line, so a transient
+`gray follower` during formation counted the same as a tier that never
+recovered. Warm prefixes rarely produce that transient; cold ones routinely do.
+The moment cleanup was added, `TestCelldEnsembleFormsAcrossTheBoundary` failed
+on a line printed 20 seconds before the window it claims to measure — while the
+tier it was measuring had held fleet acks for the full 25 s.
+
+The two tests ask different questions and now use different windows: unpeered
+asks "does it degrade at all" and reads the whole log, because with no path to
+the peer the degrade IS the formation. Peered asks "does it stay up", and only
+what happens after the ensemble opens can answer that.
+
+**Re-measured cold, after the fix, all of it holds.** 200/200 acknowledged
+writes still survived a SIGKILL of the acking node on a prefix that started
+empty, fleet acks still held >25 s across the namespace boundary, and the
+unpeered case still degrades to bucket acks. Nothing above needs revising —
+but it was measured on a warm prefix when it was first written, and that was
+not stated, because it was not known.
+
+### And the leftovers
+
+380 objects across 14 abandoned prefixes, sitting in `orgs/` — the namespace
+production cells will occupy. Removed, and `liveOrg` now mints the prefix and
+registers its deletion in the same call, so there is no way to get one without
+also arranging for it to go away. The same rule the host interfaces already
+followed, applied to the bucket: a live test hands back what it borrowed.

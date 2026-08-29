@@ -79,6 +79,17 @@ func liveCanReach(t *testing.T, port string) bool {
 //
 // The veth is therefore deleted EXPLICITLY and first, and the whole thing is
 // retried, because a dying process releases its namespace on its own schedule.
+// degradedAfter reports whether the degrade line appears in the part of a log
+// written AFTER the ensemble came up. Before `from` is startup; a node that
+// briefly cannot reach a peer it has not finished announcing itself to is
+// forming, not failing.
+func degradedAfter(log string, from int, degradedLine string) bool {
+	if from < 0 || from > len(log) {
+		return false
+	}
+	return strings.Contains(log[from:], degradedLine)
+}
+
 func liveScrub(t *testing.T) []string {
 	t.Helper()
 	var left []string
@@ -572,17 +583,44 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	}
 	deadline := time.Now().Add(wait)
 	var a, b string
-	opened, degraded := false, false
+	opened, degraded, degradedEver := false, false, false
+	// Where each log stood when the ensemble first came up. A degrade BEFORE
+	// this point is formation noise; only what comes after says the tier failed
+	// to hold.
+	//
+	// Scanning the whole log conflated the two, and it passed for a year only
+	// because these tests never cleaned their bucket prefixes: every run
+	// inherited the previous run's fleet state and the ensemble came up warm.
+	// Once the prefixes were cleaned (see liveOrg) the nodes formed COLD, took
+	// the ordinary transient "gray follower" on the way up, recovered, held
+	// fleet acks for the full 25 s — and the test still failed, on a line
+	// printed 20 s before the window it claims to be measuring.
+	openedAt, openedAtB := -1, -1
 	for time.Now().Before(deadline) {
 		ab, _ := os.ReadFile(logA)
 		bb, _ := os.ReadFile(logB)
 		a, b = string(ab), string(bb)
 		opened = strings.Contains(a, openLine) && strings.Contains(b, openLine)
-		degraded = strings.Contains(a, degradedLine) || strings.Contains(b, degradedLine)
+		if opened && openedAt < 0 {
+			// Both are appended to, so a length taken now is a valid cut point
+			// for both. Recorded once, at the first moment both nodes are up.
+			openedAt, openedAtB = len(a), len(b)
+		}
+		// TWO different questions, so two different windows.
+		//
+		// Unpeered asks "does it degrade AT ALL" — and with no path to the peer
+		// it degrades while forming, which is the whole point, so that one looks
+		// at the entire log.
+		//
+		// Peered asks "does it STAY up", and only what happens after the ensemble
+		// is open can answer that. Conflating them is what made this test fail on
+		// a cold prefix: it read a formation transient as a permanent collapse.
+		degradedEver = strings.Contains(a, degradedLine) || strings.Contains(b, degradedLine)
+		degraded = degradedAfter(a, openedAt, degradedLine) || degradedAfter(b, openedAtB, degradedLine)
 		if peered && opened && time.Since(startedAt) > 25*time.Second {
 			break // long enough to have degraded if it were going to
 		}
-		if !peered && degraded {
+		if !peered && degradedEver {
 			break
 		}
 		time.Sleep(2 * time.Second)
@@ -600,7 +638,7 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	}
 
 	if !peered {
-		if !degraded {
+		if !degradedEver {
 			t.Fatal("the peer port is unreachable and the ack tier did NOT degrade — either celld reached " +
 				"the peer by a path this design does not control, or the degrade signal has changed")
 		}
