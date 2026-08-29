@@ -951,6 +951,24 @@ func recoverCellS3Identities() {
 			continue
 		}
 		if recovered == 0 {
+			// This host HAS cells on disk. If the secret was minted by this
+			// process rather than read, the bytes every one of those cells'
+			// credentials was derived from are gone, and the credentials cannot
+			// be reconstructed — the guests hold keys nothing can derive again.
+			//
+			// It is silent everywhere else by design: a guest reads AWS_* once
+			// at startup and never refreshes, and the gateway answers every
+			// rejection identically so it cannot be used as an oracle. So the
+			// only symptom is that replication stops, which looks like celld
+			// being slow. This log is the sole place the real cause appears.
+			if cellS3SecretWasGenerated() {
+				log.Printf("[cell-s3] ERROR the host secret was MISSING and has been regenerated, but this host "+
+					"already has cell sandbox(es) on disk. Every credential is derived from that secret, so the "+
+					"running guests now hold keys this gateway cannot derive: their storage requests will all be "+
+					"refused and their replication has stopped. They must be recreated. If %s was lost by a restore, "+
+					"a wipe of /var/platinum, or a crash before it reached disk, restoring it fixes this.",
+					cellS3HostSecretPath)
+			}
 			// Only now, and only if this host actually runs a cell.
 			cfg := cellS3ConfigFromEnv()
 			if err := startCellS3Gateway(cfg); err != nil {

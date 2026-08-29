@@ -273,3 +273,40 @@ looking at in the tenant's workload, or an ensemble larger than this cap was
 sized for — check how many cell sandboxes that org runs on this host before
 raising anything. Raising `cellS3MaxInFlightPerOrg` above the host cap minus a
 reserve puts the starvation back.
+
+## Every cell on a host stops replicating at once, and nothing else changed
+
+Look for this in the agent log at startup:
+
+```
+[cell-s3] ERROR the host secret was MISSING and has been regenerated, but this
+host already has cell sandbox(es) on disk. ...
+```
+
+**The host secret was lost.** Credentials are derived — `HMAC(host secret,
+sandbox id)` — which is what lets them survive an agent restart without storing
+a secret per sandbox. It also makes `/var/platinum/cell-s3-host-secret` the
+single point of failure for every cell on the box.
+
+If it is regenerated while cells are running, each guest keeps presenting the
+key it read at startup (celld: `Using Static credential provider`, read once,
+never refreshed), the gateway derives a different one, and every request is
+refused. It is silent in every other place by design: the gateway answers all
+rejections identically so it cannot be used as an oracle, so the only symptom
+is that replication stops — which looks like celld being slow.
+
+**If you still have the old secret** (a snapshot, a backup, the previous root
+filesystem), restore it to that path and restart the agent. Every credential
+comes back, because they are derived rather than stored.
+
+**If it is genuinely gone**, the running cells cannot be repaired: nothing can
+reconstruct a key their guests already hold. Recreate those sandboxes. Data in
+the bucket is not lost — it is under `orgs/<org>/` and a new cell for the same
+org reads it — but everything not yet replicated at the moment access was lost
+is gone.
+
+Causes worth ruling out: a restore from an image taken before the secret
+existed, a wipe of `/var/platinum`, or a crash before the write reached the
+platter. The last one is now closed — the write is fsynced before the rename
+that publishes it, and the rename is fsynced too — but a host that crashed
+before that fix shipped can still land here.

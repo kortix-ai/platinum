@@ -200,6 +200,9 @@ func deriveCellS3Credential(sandboxID string) (accessKey, secretKey string, err 
 var (
 	cellS3SecretMu   sync.Mutex
 	cellS3SecretOnce []byte
+	// True when THIS process generated the secret instead of reading it. See
+	// cellS3SecretWasGenerated.
+	cellS3SecretGenerated bool
 )
 
 // cellS3HostSecretPath is where the per-host secret lives. Under the data root
@@ -226,16 +229,42 @@ func cellS3HostSecret() ([]byte, error) {
 		return nil, fmt.Errorf("cell s3: secret dir: %w", err)
 	}
 	// Write-then-rename so a crash cannot leave a short file that would silently
-	// change every credential on the host.
+	// change every credential on the host — and FSYNCED, because rename alone
+	// orders nothing. Without the sync the rename can reach the platter while
+	// the 32 bytes it points at have not, which is exactly the short file the
+	// rename was there to prevent. ext4's rename heuristic usually hides this;
+	// "usually" is not the property wanted from the root of every credential on
+	// the host.
 	tmp := cellS3HostSecretPath + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return nil, fmt.Errorf("cell s3: write secret: %w", err)
 	}
+	if err := fsyncFileAndParent(tmp); err != nil {
+		return nil, fmt.Errorf("cell s3: sync secret: %w", err)
+	}
 	if err := os.Rename(tmp, cellS3HostSecretPath); err != nil {
 		return nil, fmt.Errorf("cell s3: install secret: %w", err)
 	}
+	// Again on the final name: fsyncFileAndParent syncs the parent directory
+	// too, which is what makes the RENAME itself durable.
+	if err := fsyncFileAndParent(cellS3HostSecretPath); err != nil {
+		return nil, fmt.Errorf("cell s3: sync secret dir: %w", err)
+	}
+	// Remembered so recovery can tell the difference between "this host has
+	// never run a cell" and "this host has run cells and the secret they were
+	// derived from is GONE". Both look identical here; only the marker scan can
+	// tell them apart, and the second one is an incident.
+	cellS3SecretGenerated = true
 	cellS3SecretOnce = b
 	return b, nil
+}
+
+// cellS3SecretWasGenerated reports whether this process MINTED the host secret
+// rather than reading one that already existed.
+func cellS3SecretWasGenerated() bool {
+	cellS3SecretMu.Lock()
+	defer cellS3SecretMu.Unlock()
+	return cellS3SecretGenerated
 }
 
 // ---------------------------------------------------------------------------

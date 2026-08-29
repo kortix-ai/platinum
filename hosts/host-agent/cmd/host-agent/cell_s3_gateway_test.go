@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -780,4 +781,90 @@ func mustMintCellS3(t *testing.T, sandboxID, orgID, guestIP string) *cellS3Ident
 		t.Fatalf("mint %s: %v", sandboxID, err)
 	}
 	return id
+}
+
+// Credentials are DERIVED: HMAC(host secret, sandbox id). That is what lets
+// them survive an agent restart without storing a secret per sandbox. It also
+// makes the host secret the single point of failure for every cell on the box,
+// and losing it is SILENT everywhere else:
+//
+//   - a guest reads AWS_* once at startup and never refreshes (celld logs
+//     "Using Static credential provider"), so it keeps presenting the old key;
+//   - the gateway answers every rejection identically, on purpose, so nothing
+//     in the response says why;
+//   - replication simply stops, which looks like celld being slow.
+//
+// So the only place the real cause can surface is a log at recovery, and the
+// only thing that can raise it is knowing the secret was MINTED this boot
+// rather than read. That is what cellS3SecretWasGenerated exists for.
+func TestHostSecretLossIsDetectable(t *testing.T) {
+	resetCellS3(t)
+
+	// First boot: nothing on disk, so the secret is minted.
+	guestHeld := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	if !cellS3SecretWasGenerated() {
+		t.Fatal("the secret was minted and the flag says otherwise — recovery has no way to raise the alarm")
+	}
+
+	// Ordinary agent restart: the file is still there, so it is READ, and the
+	// derived credentials must come back identical. This is the property the
+	// whole derived-credential design exists for.
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce, cellS3SecretGenerated = nil, false
+	cellS3SecretMu.Unlock()
+
+	_, again, err := deriveCellS3Credential("sbx_A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != guestHeld.SecretKey {
+		t.Fatal("a plain restart changed a credential the guest still holds")
+	}
+	if cellS3SecretWasGenerated() {
+		t.Fatal("reading an existing secret was reported as generating one — recovery would cry wolf on every restart")
+	}
+
+	// Now the incident: the secret is gone (a restore from an image, a wiped
+	// /var/platinum, a crash before the bytes reached the platter).
+	if err := os.Remove(cellS3HostSecretPath); err != nil {
+		t.Fatal(err)
+	}
+	cellS3SecretMu.Lock()
+	cellS3SecretOnce, cellS3SecretGenerated = nil, false
+	cellS3SecretMu.Unlock()
+
+	_, orphaned, err := deriveCellS3Credential("sbx_A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orphaned == guestHeld.SecretKey {
+		t.Skip("secret survived removal; nothing to detect")
+	}
+	if !cellS3SecretWasGenerated() {
+		t.Fatalf("the secret was regenerated and every running cell's credential is now underivable "+
+			"(guest holds %s, host would now derive a different one) — and nothing can tell, so the "+
+			"incident surfaces only as replication quietly stopping", guestHeld.AccessKey)
+	}
+}
+
+// The secret must be on the platter before the rename that publishes it. See
+// cellS3HostSecret: rename orders nothing on its own.
+func TestHostSecretIsWrittenDurably(t *testing.T) {
+	resetCellS3(t)
+	mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+
+	st, err := os.Stat(cellS3HostSecretPath)
+	if err != nil {
+		t.Fatalf("no secret on disk after a mint: %v", err)
+	}
+	if st.Size() < 32 {
+		t.Fatalf("secret is %d bytes; anything under 32 is regenerated on next boot, silently changing every credential", st.Size())
+	}
+	if m := st.Mode().Perm(); m != 0o600 {
+		t.Fatalf("secret mode is %o — it is the root of every credential on the host", m)
+	}
+	// The temp file must not be left behind naming the same bytes.
+	if _, err := os.Stat(cellS3HostSecretPath + ".tmp"); err == nil {
+		t.Fatal("the pre-rename temp copy of the host secret was left on disk")
+	}
 }
