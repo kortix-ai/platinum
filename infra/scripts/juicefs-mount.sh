@@ -11,7 +11,7 @@ set -euo pipefail
 : "${PT_JUICEFS_FREE_SPACE_RATIO:?}"
 : "${PT_JUICEFS_LOG_DIR:?}"
 test "$(stat -c '%a' "$PT_JUICEFS_META_PASSWORD_FILE")" = 600
-test -f /etc/platinum/juicefs-meta-ca.pem && test ! -L /etc/platinum/juicefs-meta-ca.pem
+[ -f /etc/platinum/juicefs-meta-ca.pem ] && [ ! -L /etc/platinum/juicefs-meta-ca.pem ] || exit 2
 test "$(stat -c '%a' /etc/platinum/juicefs-meta-ca.pem)" = 600
 [ "$(sha256sum /etc/platinum/juicefs-meta-ca.pem | awk '{print $1}')" = "$PT_JUICEFS_META_TLS_CA_SHA256" ] || { echo 'JuiceFS metadata CA file mismatches carrier identity' >&2; exit 2; }
 install -d -m 0700 -o root -g root "$PT_JUICEFS_MOUNT_ROOT" "$PT_JUICEFS_CACHE_DIR" "$PT_JUICEFS_LOG_DIR"

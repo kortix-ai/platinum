@@ -367,7 +367,7 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
-    if [ "\$juicefs_development_roll" = Development ] && [ "\$juicefs_enabled" = 1 ]; then
+    if [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo install -m 0644 \
         /opt/platinum/infra/systemd/platinum-juicefs-bootstrap.service \
         /opt/platinum/infra/systemd/platinum-juicefs-mount.service \
@@ -386,7 +386,7 @@ for H in "${HOSTS[@]}"; do
         /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
     fi
     sudo systemctl daemon-reload
-    if [ "\$juicefs_development_roll" = Development ] && [ "\$juicefs_enabled" = 1 ]; then
+    if [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo systemctl enable platinum-juicefs-mount >/dev/null
       sudo systemctl enable --now platinum-juicefs-health.timer >/dev/null
     fi

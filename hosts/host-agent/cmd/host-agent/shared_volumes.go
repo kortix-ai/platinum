@@ -501,6 +501,14 @@ func validateSharedID(label, value string) error {
 	if len(value) == 0 || len(value) > 128 {
 		return fmt.Errorf("%s must be 1-128 ASCII letters, numbers, underscores, or hyphens", label)
 	}
+	// A leading hyphen would let an identifier that reaches a git argv as a
+	// positional ref be read as an option instead. Every such use is already
+	// either a flag value or `refs/heads/`-prefixed, and the argvs below now
+	// carry an explicit `--`, but a value that can never look like a flag is
+	// one fewer thing to keep true.
+	if value[0] == '-' {
+		return fmt.Errorf("%s must not begin with a hyphen", label)
+	}
 	for _, r := range value {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
 			return fmt.Errorf("%s must be 1-128 ASCII letters, numbers, underscores, or hyphens", label)

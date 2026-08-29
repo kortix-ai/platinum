@@ -19,9 +19,9 @@ set -euo pipefail
 : "${PT_JUICEFS_BOOTSTRAP_OWNER:?PT_JUICEFS_BOOTSTRAP_OWNER must be explicitly 0 or 1}"
 case "$PT_JUICEFS_BOOTSTRAP_OWNER" in 0|1) ;; *) echo 'invalid JuiceFS bootstrap owner flag' >&2; exit 2;; esac
 
-test -f "$PT_JUICEFS_META_PASSWORD_FILE" && test ! -L "$PT_JUICEFS_META_PASSWORD_FILE"
+[ -f "$PT_JUICEFS_META_PASSWORD_FILE" ] && [ ! -L "$PT_JUICEFS_META_PASSWORD_FILE" ] || exit 2
 test "$(stat -c '%a' "$PT_JUICEFS_META_PASSWORD_FILE")" = 600
-test -f /etc/platinum/juicefs-meta-ca.pem && test ! -L /etc/platinum/juicefs-meta-ca.pem
+[ -f /etc/platinum/juicefs-meta-ca.pem ] && [ ! -L /etc/platinum/juicefs-meta-ca.pem ] || exit 2
 test "$(stat -c '%a' /etc/platinum/juicefs-meta-ca.pem)" = 600
 [ "$(sha256sum /etc/platinum/juicefs-meta-ca.pem | awk '{print $1}')" = "$PT_JUICEFS_META_TLS_CA_SHA256" ] || { echo 'JuiceFS metadata CA file mismatches carrier identity' >&2; exit 2; }
 # JuiceFS CE documents ACCESS_KEY/SECRET_KEY (rather than command arguments)

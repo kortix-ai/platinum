@@ -1238,10 +1238,10 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 	if baseCommit == "" {
 		baseCommit = "refs/heads/main"
 	}
-	if _, err = juicefsGitRun(ctx, gitDir, dir, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always"}, "fetch", bare, baseCommit); err != nil {
+	if _, err = juicefsGitRun(ctx, gitDir, dir, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always"}, "fetch", "--", bare, baseCommit); err != nil {
 		return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace fetch", err)
 	}
-	if _, err = juicefsGitRun(ctx, gitDir, dir, nil, "checkout", "-B", p.Branch, "FETCH_HEAD"); err != nil {
+	if _, err = juicefsGitRun(ctx, gitDir, dir, nil, "checkout", "-B", p.Branch, "FETCH_HEAD", "--"); err != nil {
 		return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace checkout", err)
 	}
 	state := juicefsGitWorkspace{WorkspaceID: p.WorkspaceID, ProjectID: p.ProjectID, OrganizationID: p.OrganizationID, VolumeID: p.VolumeID, SandboxID: p.SandboxID, Branch: p.Branch, BaseCommit: p.BaseCommit, State: "active", OperationID: p.OperationID, UpdatedAt: time.Now().UTC()}
@@ -1915,10 +1915,10 @@ func juicefsGitMerge(p juicefsGitRequest, sourceBranch, targetBranch, expectedTa
 		return nil, err
 	}
 	env := []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always"}
-	if _, err = juicefsGitHostRun(ctx, base, env, "fetch", bare, "refs/heads/"+sourceBranch+":refs/remotes/platinum/"+sourceBranch, "refs/heads/"+targetBranch+":refs/remotes/platinum/"+targetBranch); err != nil {
+	if _, err = juicefsGitHostRun(ctx, base, env, "fetch", "--", bare, "refs/heads/"+sourceBranch+":refs/remotes/platinum/"+sourceBranch, "refs/heads/"+targetBranch+":refs/remotes/platinum/"+targetBranch); err != nil {
 		return nil, errors.New("Git merge branches are unavailable")
 	}
-	if _, err = juicefsGitHostRun(ctx, base, nil, "checkout", "-B", targetBranch, "refs/remotes/platinum/"+targetBranch); err != nil {
+	if _, err = juicefsGitHostRun(ctx, base, nil, "checkout", "-B", targetBranch, "refs/remotes/platinum/"+targetBranch, "--"); err != nil {
 		return nil, err
 	}
 	head, err := juicefsGitHostRun(ctx, base, nil, "rev-parse", "HEAD")

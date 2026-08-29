@@ -12,7 +12,15 @@ grep -Fq 'PT_HOST_DEPLOY_ENVIRONMENT: ${{ github.event_name == '\''push'\'' && '
 grep -Fq 'Development JuiceFS host rolls must run from main' "$WORKFLOW"
 grep -Fq 'infra/env.sh host-juicefs dev' "$WORKFLOW"
 grep -Fq "'infra/scripts/juicefs-safe-log.sh'" "$WORKFLOW"
-grep -Fq 'if [ "\$juicefs_development_roll" = Development ] && [ "\$juicefs_enabled" = 1 ]; then' "$DEPLOY"
+grep -Fq 'if [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then' "$DEPLOY"
+# The whole remote script is one double-quoted argument to ssh, so an inner
+# quote must be escaped or it closes that argument locally and the remote
+# receives an unquoted `[ $var = Development ]` -- which prints
+# "unary operator expected" on every host outside the Development lane.
+if grep -n 'juicefs_development_roll' "$DEPLOY" | grep -v "juicefs_development_roll='" | grep -qv '\\"\\$juicefs_development_roll\\"'; then
+  echo 'a Development roll gate is not quote-escaped for the remote shell' >&2
+  exit 1
+fi
 enabled_install_line=$(grep -n 'sudo bash /opt/platinum/infra/scripts/install-juicefs.sh' "$DEPLOY" | head -1 | cut -d: -f1)
 bootstrap_gate_line=$(grep -n 'sudo test -s /var/lib/platinum/juicefs/bootstrap.json' "$DEPLOY" | head -1 | cut -d: -f1)
 [ -n "$enabled_install_line" ] && [ -n "$bootstrap_gate_line" ] && [ "$enabled_install_line" -lt "$bootstrap_gate_line" ] || {

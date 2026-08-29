@@ -1641,9 +1641,8 @@ func juicefsRecoveryAttachmentTransportActive(meta juicefsAttachmentMeta) bool {
 // attachment directory can be removed.  A retry after a lost completion is
 // allowed to return the existing, positively proven rebuilt transport.
 func juicefsPrepareRootRecoveryAttach(p juicefsRootRecoveryAttachRequest) (bool, error) {
-	l := juicefsAttachmentLock(p.AttachmentID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
 	if value, ok := juicefsVolumes.Load(p.AttachmentID); ok {
 		m := value.(*juicefsVolumeMount)
 		if !juicefsAttachmentIdentityMatches(m.meta, p.juicefsAttachmentMeta) {
@@ -2037,9 +2036,8 @@ func juicefsQuiesceForRootMountRecovery(m *juicefsVolumeMount) error {
 	if m == nil {
 		return errors.New("JuiceFS root recovery attachment is unavailable")
 	}
-	l := juicefsAttachmentLock(m.meta.AttachmentID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := juicefsAttachmentLock(m.meta.AttachmentID)
+	defer unlock()
 	if current, ok := juicefsVolumes.Load(m.meta.AttachmentID); !ok || current != m {
 		return nil
 	}
@@ -2949,11 +2947,43 @@ type juicefsAttachmentState struct {
 }
 
 var juicefsVolumes sync.Map // attachment ID -> *juicefsVolumeMount
-var juicefsAttachmentLocks sync.Map
 
-func juicefsAttachmentLock(id string) *sync.Mutex {
-	l, _ := juicefsAttachmentLocks.LoadOrStore(id, &sync.Mutex{})
-	return l.(*sync.Mutex)
+// juicefsAttachmentGuard serializes every operation on one attachment ID. The
+// guards are reference-counted rather than kept forever: an attachment ID is
+// never reused after its detach, so an unreaped map would grow for the life of
+// the agent. Counting is what makes the reap safe -- an entry is removed only
+// once no caller holds or is waiting on it, so two callers can never end up
+// serializing on two different mutexes for the same attachment.
+type juicefsAttachmentGuard struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var juicefsAttachmentLocksMu sync.Mutex
+var juicefsAttachmentLocks = map[string]*juicefsAttachmentGuard{}
+
+// juicefsAttachmentLock acquires the attachment's lock and returns the release
+// function. Every caller must call it exactly once, after which the guard is
+// dropped if nobody else wants it.
+func juicefsAttachmentLock(id string) func() {
+	juicefsAttachmentLocksMu.Lock()
+	g := juicefsAttachmentLocks[id]
+	if g == nil {
+		g = &juicefsAttachmentGuard{}
+		juicefsAttachmentLocks[id] = g
+	}
+	g.refs++
+	juicefsAttachmentLocksMu.Unlock()
+	g.mu.Lock()
+	return func() {
+		g.mu.Unlock()
+		juicefsAttachmentLocksMu.Lock()
+		g.refs--
+		if g.refs == 0 && juicefsAttachmentLocks[id] == g {
+			delete(juicefsAttachmentLocks, id)
+		}
+		juicefsAttachmentLocksMu.Unlock()
+	}
 }
 
 func juicefsStatePath(root, id string) string { return filepath.Join(root, id+".json") }
@@ -5179,9 +5209,8 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 	if err != nil {
 		return nil, errors.New("JuiceFS root mount generation is unavailable for attachment")
 	}
-	l := juicefsAttachmentLock(meta.AttachmentID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := juicefsAttachmentLock(meta.AttachmentID)
+	defer unlock()
 	if v, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
 		m := v.(*juicefsVolumeMount)
 		if !juicefsAttachmentIdentityMatches(m.meta, meta) {
@@ -5569,9 +5598,8 @@ func checkpointQuiesceJuiceFSAttachment(p juicefsCheckpointQuiesceRequest) (map[
 	if err := p.validated(); err != nil {
 		return nil, err
 	}
-	l := juicefsAttachmentLock(p.AttachmentID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
 	if prior, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID); err == nil {
 		if !juicefsCheckpointQuiesceStateMatches(prior, p) {
 			return nil, errors.New("JuiceFS checkpoint quiesce conflicts with durable attachment identity")
@@ -5628,9 +5656,8 @@ func checkpointResumeJuiceFSAttachment(p juicefsCheckpointQuiesceRequest) (map[s
 	if err := p.validated(); err != nil {
 		return nil, err
 	}
-	l := juicefsAttachmentLock(p.AttachmentID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
 	state, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID)
 	if err != nil || !juicefsCheckpointQuiesceIdentityMatches(state, p) {
 		return nil, errors.New("JuiceFS checkpoint resume lacks exact quiesce evidence")
@@ -6196,9 +6223,8 @@ func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	if err := p.validated(); err != nil {
 		return "", err
 	}
-	l := juicefsAttachmentLock(p.AttachmentID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
 	v, ok := juicefsVolumes.Load(p.AttachmentID)
 	if !ok {
 		if err := juicefsFinalizeDetachedAttachment(p); err != nil {
@@ -6260,8 +6286,7 @@ func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID string) {
 		if m.meta.SandboxID != sandboxID {
 			return true
 		}
-		l := juicefsAttachmentLock(m.meta.AttachmentID)
-		l.Lock()
+		unlock := juicefsAttachmentLock(m.meta.AttachmentID)
 		// An unclean guest cannot provide its own close/sync proof. Flush the
 		// host-pinned JuiceFS export before stopping its transport; otherwise a
 		// failed client write could be hidden by teardown and replayed as clean.
@@ -6269,7 +6294,7 @@ func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID string) {
 		if err != nil {
 			juicefsMarkRecovery(m, "flush_uncertain", err)
 			log.Printf("[host-agent] JuiceFS stop recovery retains attachment %s after host export flush uncertainty", m.meta.AttachmentID)
-			l.Unlock()
+			unlock()
 			return true
 		}
 		err = juicefsStopVirtiofsd(m)
@@ -6283,7 +6308,7 @@ func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID string) {
 			juicefsVolumes.Delete(m.meta.AttachmentID)
 			_ = os.Remove(m.socket)
 		}
-		l.Unlock()
+		unlock()
 		return true
 	})
 }
@@ -6365,10 +6390,9 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 			juicefsRootMountState.fenced = true
 			juicefsRootMountState.Unlock()
 		}
-		l := juicefsAttachmentLock(attachmentID)
-		l.Lock()
+		unlock := juicefsAttachmentLock(attachmentID)
 		if _, active := juicefsVolumes.Load(attachmentID); active {
-			l.Unlock()
+			unlock()
 			continue
 		}
 		vmsMu.Lock()
@@ -6383,13 +6407,13 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		}
 		vmsMu.Unlock()
 		if api == "" || !waitForGuestReady(sandboxID, 10*time.Second) {
-			l.Unlock()
+			unlock()
 			return errors.New("JuiceFS desired attachment guest is unavailable for recovery")
 		}
 		if barrierActive {
 			if generationChanged {
 				_ = writeJuiceFSAttachmentRecoveryState(state, "checkpoint_manual_required")
-				l.Unlock()
+				unlock()
 				return errors.New("JuiceFS checkpoint barrier crossed a root mount generation and requires manual recovery")
 			}
 			if err := juicefsAdoptCheckpointQuiescedAttachment(state, barrier, api, jail, vmEpoch); err != nil {
@@ -6397,10 +6421,10 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 				juicefsRootMountState.Lock()
 				juicefsRootMountState.fenced = true
 				juicefsRootMountState.Unlock()
-				l.Unlock()
+				unlock()
 				return errors.New("JuiceFS checkpoint barrier cannot be safely rehydrated")
 			}
-			l.Unlock()
+			unlock()
 			continue
 		}
 		// A timeout/failed guest unmount means a stale transport could still
@@ -6408,20 +6432,20 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		// attaching a second device with the same tag.
 		_, guestErr := juicefsUnmountGuestIfMounted(sandboxID, state.Meta.MountPath)
 		if guestErr != nil {
-			l.Unlock()
+			unlock()
 			return errors.New("JuiceFS desired attachment guest cleanup is uncertain")
 		}
 		if err := juicefsRemoveStaleCHDevice(api, attachmentID); err != nil {
-			l.Unlock()
+			unlock()
 			return errors.New("JuiceFS desired attachment device cleanup is uncertain")
 		}
 		if err := stopRecordedSharedVolumeProcess(state.VirtiofsPID, state.VirtiofsStart, state.VirtiofsScope); err != nil {
-			l.Unlock()
+			unlock()
 			return errors.New("JuiceFS desired attachment daemon cleanup is uncertain")
 		}
 		export := filepath.Join(juicefsAttachmentRoot, attachmentID, "export")
 		if _, _, mounted, mountErr := sharedVolumeMountState(export); mountErr != nil || (mounted && unmountJuiceFSExport(export) != nil) {
-			l.Unlock()
+			unlock()
 			return errors.New("JuiceFS desired attachment export cleanup is uncertain")
 		}
 		if generationChanged {
@@ -6431,25 +6455,25 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 			}
 			if err := writeJuiceFSAttachmentRecoveryState(state, recoveryState); err != nil {
 				if state.Meta.Mode == "ro" {
-					l.Unlock()
+					unlock()
 					return errors.New("JuiceFS root recovery attachment state could not be persisted")
 				}
-				l.Unlock()
+				unlock()
 				return errors.New("JuiceFS quota-recovery state could not be persisted")
 			}
 			if state.Meta.Mode == "ro" {
 				if err := juicefsWriteRootTransportRecovery(state.Meta, incidentID, state.RootMountGeneration, currentRootGeneration); err != nil {
-					l.Unlock()
+					unlock()
 					return errors.New("JuiceFS root transport recovery could not be persisted")
 				}
 			}
-			l.Unlock()
+			unlock()
 			if state.Meta.Mode == "rw" {
 				return errors.New("JuiceFS RW attachment is fenced pending strict quota repair")
 			}
 			return errors.New("JuiceFS RO attachment is fenced pending exact transport reconciliation")
 		}
-		l.Unlock()
+		unlock()
 		if _, err := attachJuiceFSVolume(state.Meta); err != nil {
 			return fmt.Errorf("JuiceFS desired attachment replay failed: %w", err)
 		}

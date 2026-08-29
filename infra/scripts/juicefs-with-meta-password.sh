@@ -8,7 +8,7 @@ set -euo pipefail
 
 : "${PT_JUICEFS_META_PASSWORD_FILE:?}"
 [ "$#" -gt 0 ] || { echo 'usage: juicefs-with-meta-password.sh COMMAND [ARGS...]' >&2; exit 2; }
-test -f "$PT_JUICEFS_META_PASSWORD_FILE" && test ! -L "$PT_JUICEFS_META_PASSWORD_FILE"
+[ -f "$PT_JUICEFS_META_PASSWORD_FILE" ] && [ ! -L "$PT_JUICEFS_META_PASSWORD_FILE" ] || exit 2
 password_mode=$(stat -c '%a' "$PT_JUICEFS_META_PASSWORD_FILE" 2>/dev/null || stat -f '%Lp' "$PT_JUICEFS_META_PASSWORD_FILE")
 test "$password_mode" = 600
 

@@ -1528,3 +1528,50 @@ func TestJuiceFSGitPostPushReplayFindsCanonicalOperationCommit(t *testing.T) {
 		t.Fatalf("post-push operation/target readback did not recover exact success: commit=%q tree=%q outcome=%q err=%v", recovered, tree, outcome, err)
 	}
 }
+
+// An attachment ID is never reused after its detach, so a guard map that is
+// only ever written grows for the life of the agent. Reaping has to stay safe
+// under contention: two callers must never serialize on two different mutexes
+// for the same attachment.
+func TestJuiceFSAttachmentGuardsAreReapedAndStillSerialize(t *testing.T) {
+	const id = "att_guard_reap"
+	present := func() bool {
+		juicefsAttachmentLocksMu.Lock()
+		defer juicefsAttachmentLocksMu.Unlock()
+		_, ok := juicefsAttachmentLocks[id]
+		return ok
+	}
+	unlock := juicefsAttachmentLock(id)
+	if !present() {
+		t.Fatal("an acquired attachment guard was not registered")
+	}
+	unlock()
+	if present() {
+		t.Fatal("a fully released attachment guard leaked into the guard map")
+	}
+
+	// A second caller arriving while the first still holds the guard must get
+	// the same one, and the entry must survive until both have left.
+	first := juicefsAttachmentLock(id)
+	entered := make(chan struct{})
+	acquired := make(chan func(), 1)
+	go func() {
+		close(entered)
+		acquired <- juicefsAttachmentLock(id)
+	}()
+	<-entered
+	select {
+	case <-acquired:
+		t.Fatal("a second caller acquired the same attachment guard while it was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	first()
+	second := <-acquired
+	if !present() {
+		t.Fatal("the attachment guard was reaped while a caller still held it")
+	}
+	second()
+	if present() {
+		t.Fatal("the attachment guard survived its last release")
+	}
+}
