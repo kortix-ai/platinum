@@ -466,9 +466,12 @@ func juicefsGitWorkspaceReadProof(p juicefsGitRequest, wantHead string) (juicefs
 	if err := juicefsGitVerifyProjectQuota(c, p); err != nil {
 		return juicefsGitWorkspace{}, "", err
 	}
-	if _, err := juicefsGitOpenBare(context.Background(), c, p.ProjectID, p.OrganizationID); err != nil {
-		return juicefsGitWorkspace{}, "", err
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
+	if _, err := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID); err != nil {
+		cancelBare()
+		return juicefsGitWorkspace{}, "", juicefsGitSharedFSUncertain(bareCtx, "Git workspace read proof", err)
 	}
+	cancelBare()
 	export, err := openJuiceFSGitWorkspace(c, p.OrganizationID, p.VolumeID, p.WorkspaceID)
 	if err != nil {
 		return juicefsGitWorkspace{}, "", err
@@ -775,7 +778,9 @@ func juicefsGitProjectUsage(p juicefsGitRequest) (map[string]any, error) {
 	if err != nil || !juicefsGitRuntimeHealthy(c) || juicefsReady(c, p.NamespaceFingerprint) != nil {
 		return nil, errors.New("Development JuiceFS Git capability is unavailable")
 	}
-	if _, err := juicefsGitOpenBare(context.Background(), c, p.ProjectID, p.OrganizationID); err != nil {
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
+	defer cancelBare()
+	if _, err := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID); err != nil {
 		return nil, err
 	}
 	return juicefsGitProjectEvidence(c, p)
@@ -953,9 +958,53 @@ func juicefsGitEnvironment(extra []string) []string {
 	return append(env, extra...)
 }
 
+// Every git process in this file runs against the shared JuiceFS FUSE mount.
+// When that client wedges -- object-store back-pressure or a metadata stall --
+// an unbounded exec parks a root `git` in uninterruptible sleep that nothing
+// short of an agent restart reaps, and each redispatch of the same operation
+// parks another. These bounds are the same shape as the 60-90s bound on
+// `juicefsCommand` and the 15s caller-side return bound on `juicefsSyncFS`.
+const (
+	// juicefsGitReadBound covers a bare `rev-parse`/`show-ref` identity probe.
+	juicefsGitReadBound = 30 * time.Second
+	// juicefsGitMutateBound covers repository initialization and the seeding
+	// of a project's default branch.
+	juicefsGitMutateBound = 60 * time.Second
+	// juicefsGitWaitDelay returns the caller after the bound expires even when
+	// the killed process is still stuck in kernel I/O, exactly as juicefsSyncFS
+	// returns while its native syncfs stays blocked.
+	juicefsGitWaitDelay = 5 * time.Second
+)
+
+func juicefsGitBoundedContext(bound time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), bound)
+}
+
+// juicefsGitBoundedCommand is the only constructor for a git process here. It
+// pins the WaitDelay so a wedged mount cannot hold the caller forever.
+func juicefsGitBoundedCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.WaitDelay = juicefsGitWaitDelay
+	return cmd
+}
+
+// juicefsGitSharedFSUncertain converts an expired shared-mount bound into the
+// fenced "effect uncertain" result. A wedged client proves nothing about
+// whether an earlier attempt already applied its effect, so an operation that
+// could already have landed must not be reported as a definite failure.
+// It deliberately keys on the expired deadline, never on plain cancellation:
+// callers cancel the bound as soon as the call returns, so treating any
+// non-nil ctx.Err() as uncertainty would fence every ordinary failure.
+func juicefsGitSharedFSUncertain(ctx context.Context, boundary string, err error) error {
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return juicefsPostEffectUncertain(boundary, err)
+	}
+	return err
+}
+
 func juicefsGitRun(ctx context.Context, gitDir, workTree string, env []string, args ...string) ([]byte, error) {
 	base := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesfile=/dev/null", "--git-dir=" + gitDir, "--work-tree=" + workTree}
-	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd := juicefsGitBoundedCommand(ctx, append(base, args...)...)
 	cmd.Env = juicefsGitEnvironment(env)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -966,7 +1015,7 @@ func juicefsGitRun(ctx context.Context, gitDir, workTree string, env []string, a
 
 func juicefsGitHostRun(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
 	base := []string{"-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesfile=/dev/null"}
-	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd := juicefsGitBoundedCommand(ctx, append(base, args...)...)
 	cmd.Env = juicefsGitEnvironment(env)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1012,7 +1061,7 @@ func juicefsGitEnsureBare(ctx context.Context, c juicefsConfig, projectID, organ
 	} else if !os.IsNotExist(err) {
 		return "", errors.New("canonical Git project cannot be inspected")
 	}
-	cmd := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch=main", bare)
+	cmd := juicefsGitBoundedCommand(ctx, "init", "--bare", "--initial-branch=main", bare)
 	cmd.Env = juicefsGitEnvironment(nil)
 	if err := cmd.Run(); err != nil {
 		return "", juicefsPostEffectUncertain("canonical Git repository initialization", errors.New("canonical Git repository initialization failed"))
@@ -1048,7 +1097,7 @@ func juicefsGitOpenBare(ctx context.Context, c juicefsConfig, projectID, organiz
 	if err != nil || strings.TrimSpace(string(marker)) != organizationID {
 		return "", errors.New("canonical Git project identity conflicts with organization")
 	}
-	check := exec.CommandContext(ctx, "git", "--git-dir="+bare, "rev-parse", "--verify", "refs/heads/main")
+	check := juicefsGitBoundedCommand(ctx, "--git-dir="+bare, "rev-parse", "--verify", "refs/heads/main")
 	check.Env = juicefsGitEnvironment(nil)
 	if err := check.Run(); err != nil {
 		return "", errors.New("canonical Git default branch is unavailable")
@@ -1057,7 +1106,7 @@ func juicefsGitOpenBare(ctx context.Context, c juicefsConfig, projectID, organiz
 }
 
 func juicefsGitSeedDefaultBranch(ctx context.Context, bare string) error {
-	check := exec.CommandContext(ctx, "git", "--git-dir="+bare, "rev-parse", "--verify", "refs/heads/main")
+	check := juicefsGitBoundedCommand(ctx, "--git-dir="+bare, "rev-parse", "--verify", "refs/heads/main")
 	check.Env = juicefsGitEnvironment(nil)
 	if err := check.Run(); err == nil {
 		return nil
@@ -1079,7 +1128,7 @@ func juicefsGitSeedDefaultBranch(ctx context.Context, bare string) error {
 	}
 	// A compatible host can win the same initialization race. Accept it only
 	// after readback proves the canonical default ref now exists.
-	check = exec.CommandContext(ctx, "git", "--git-dir="+bare, "rev-parse", "--verify", "refs/heads/main")
+	check = juicefsGitBoundedCommand(ctx, "--git-dir="+bare, "rev-parse", "--verify", "refs/heads/main")
 	check.Env = juicefsGitEnvironment(nil)
 	if err := check.Run(); err == nil {
 		return nil
@@ -1105,9 +1154,11 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 	if _, err := juicefsGitPrepareProject(c, p); err != nil {
 		return juicefsGitWorkspace{}, err
 	}
-	bare, err := juicefsGitEnsureBare(context.Background(), c, p.ProjectID, p.OrganizationID)
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitMutateBound)
+	bare, err := juicefsGitEnsureBare(bareCtx, c, p.ProjectID, p.OrganizationID)
+	cancelBare()
 	if err != nil {
-		return juicefsGitWorkspace{}, err
+		return juicefsGitWorkspace{}, juicefsGitSharedFSUncertain(bareCtx, "canonical Git project preparation", err)
 	}
 	statePath := juicefsGitWorkspaceStatePath(p.WorkspaceID)
 	var existing juicefsGitWorkspace
@@ -1172,7 +1223,7 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 		return juicefsGitWorkspace{}, err
 	}
 	if _, err = os.Stat(gitDir); os.IsNotExist(err) {
-		init := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch="+p.Branch, gitDir)
+		init := juicefsGitBoundedCommand(ctx, "init", "--bare", "--initial-branch="+p.Branch, gitDir)
 		init.Env = juicefsGitEnvironment(nil)
 		if err = init.Run(); err != nil {
 			return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace metadata initialization", err)
@@ -1243,7 +1294,9 @@ func withJuiceFSGitWorkspace(p juicefsGitRequest, fn func(context.Context, strin
 	if err := juicefsGitVerifyProjectQuota(c, p); err != nil {
 		return nil, err
 	}
-	bare, err := juicefsGitOpenBare(context.Background(), c, p.ProjectID, p.OrganizationID)
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
+	bare, err := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID)
+	cancelBare()
 	if err != nil {
 		return nil, err
 	}
@@ -1303,11 +1356,13 @@ func juicefsGitProjectRead(p juicefsGitRequest, mode string) (map[string]any, er
 	if err := juicefsGitVerifyProjectQuota(c, p); err != nil {
 		return nil, err
 	}
-	bare, err := juicefsGitOpenBare(context.Background(), c, p.ProjectID, p.OrganizationID)
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
+	bare, err := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID)
+	cancelBare()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := juicefsGitBoundedContext(juicefsGitReadBound)
 	defer cancel()
 	var args []string
 	switch mode {
@@ -1318,7 +1373,7 @@ func juicefsGitProjectRead(p juicefsGitRequest, mode string) (map[string]any, er
 	default:
 		return nil, errors.New("invalid canonical Git read mode")
 	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesfile=/dev/null", "--git-dir=" + bare}, args...)...)
+	cmd := juicefsGitBoundedCommand(ctx, append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesfile=/dev/null", "--git-dir=" + bare}, args...)...)
 	cmd.Env = juicefsGitEnvironment(nil)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1428,7 +1483,7 @@ const (
 // error into a missing ref. show-ref exit 1 is the sole proved-absent result;
 // a timeout, corrupt repository, or other exit remains ambiguous.
 func juicefsGitCanonicalRef(ctx context.Context, bare, ref string) (string, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", bare, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesfile=/dev/null", "show-ref", "--verify", "--quiet", ref)
+	cmd := juicefsGitBoundedCommand(ctx, "-C", bare, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesfile=/dev/null", "show-ref", "--verify", "--quiet", ref)
 	cmd.Env = juicefsGitEnvironment(nil)
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
@@ -1762,8 +1817,11 @@ func juicefsGitDelete(p juicefsGitRequest, retainUntil time.Time) (map[string]an
 	}
 	// Bare identity is enough for retained deletion. Never require the old
 	// sandbox/worktree to still exist merely to update retention metadata.
-	if _, err := juicefsGitOpenBare(context.Background(), c, p.ProjectID, p.OrganizationID); err != nil {
-		return nil, err
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
+	_, bareErr := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID)
+	cancelBare()
+	if bareErr != nil {
+		return nil, bareErr
 	}
 	var state juicefsGitWorkspace
 	if err := readJuiceFSJSON(juicefsGitWorkspaceStatePath(p.WorkspaceID), &state); err != nil {
@@ -1826,17 +1884,25 @@ func juicefsGitMerge(p juicefsGitRequest, sourceBranch, targetBranch, expectedTa
 	if _, err := juicefsGitPrepareProject(c, p); err != nil {
 		return nil, err
 	}
-	bare, err := juicefsGitEnsureBare(context.Background(), c, p.ProjectID, p.OrganizationID)
+	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitMutateBound)
+	bare, err := juicefsGitEnsureBare(bareCtx, c, p.ProjectID, p.OrganizationID)
+	cancelBare()
 	if err != nil {
-		return nil, err
+		return nil, juicefsGitSharedFSUncertain(bareCtx, "canonical Git project preparation", err)
 	}
 	if p.MergeID == "" || validateSharedID("merge_id", p.MergeID) != nil {
 		return nil, errors.New("invalid Git merge identity")
 	}
-	if commit, tree, found, findErr := juicefsGitFindOperationCommit(context.Background(), bare, "merges", p.MergeID, p.OperationID, "refs/heads/"+targetBranch); findErr != nil {
-		return nil, findErr
+	findCtx, cancelFind := juicefsGitBoundedContext(juicefsGitReadBound)
+	replayCommit, replayTree, found, findErr := juicefsGitFindOperationCommit(findCtx, bare, "merges", p.MergeID, p.OperationID, "refs/heads/"+targetBranch)
+	cancelFind()
+	if findErr != nil {
+		// This probe is how an already-applied merge is recognized. A bound
+		// that expired against a wedged mount cannot distinguish "not merged"
+		// from "merged by an earlier attempt", so it stays fenced.
+		return nil, juicefsGitSharedFSUncertain(findCtx, "Git merge replay probe", findErr)
 	} else if found {
-		return map[string]any{"projectId": p.ProjectID, "mergeId": p.MergeID, "sourceBranch": sourceBranch, "targetBranch": targetBranch, "commit": commit, "tree": tree, "merged": true}, nil
+		return map[string]any{"projectId": p.ProjectID, "mergeId": p.MergeID, "sourceBranch": sourceBranch, "targetBranch": targetBranch, "commit": replayCommit, "tree": replayTree, "merged": true}, nil
 	}
 	base, err := juicefsResetGitMergeScratch(p.OperationID)
 	if err != nil {

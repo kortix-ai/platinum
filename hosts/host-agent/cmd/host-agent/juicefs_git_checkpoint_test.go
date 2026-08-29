@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,5 +228,57 @@ func TestJuiceFSGitCheckpointRejectedPushRestoresLocalBranchAndIndex(t *testing.
 				t.Fatalf("%s rollback left a retry unable to produce a checkpoint", outcome)
 			}
 		})
+	}
+}
+
+// Every git process here runs against the shared JuiceFS mount, so none of
+// them may be launched without a bound. An unbounded exec parks a root `git`
+// in uninterruptible sleep when the FUSE client wedges, and each redispatch of
+// the same operation parks another.
+func TestJuiceFSGitSharedMountCommandsAreBounded(t *testing.T) {
+	body := srcOf(t, "juicefs_git.go")
+	for _, call := range []string{
+		"juicefsGitOpenBare(context.Background()",
+		"juicefsGitEnsureBare(context.Background()",
+		"juicefsGitFindOperationCommit(context.Background()",
+	} {
+		if strings.Contains(body, call) {
+			t.Fatalf("a shared-mount Git call is still unbounded: %s", call)
+		}
+	}
+	// Only the bounded constructor may build a git process.
+	if strings.Count(body, `exec.CommandContext(ctx, "git"`) != 1 || !strings.Contains(body, "cmd.WaitDelay = juicefsGitWaitDelay") {
+		t.Fatal("a git process is constructed outside the bounded constructor")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := juicefsGitBoundedCommand(ctx, "--version")
+	if cmd.WaitDelay <= 0 {
+		t.Fatal("a bounded git command can still block after its context expires")
+	}
+}
+
+// A bound that expired leaves the effect unknown; a bound that was merely
+// cancelled after an ordinary failure must not fence the operation.
+func TestJuiceFSGitExpiredSharedMountBoundStaysFenced(t *testing.T) {
+	failure := errors.New("canonical Git project is absent")
+
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	cancelExpired()
+	fenced := juicefsGitSharedFSUncertain(expired, "canonical Git project preparation", failure)
+	if !juicefsIsPostEffectUncertain(fenced) {
+		t.Fatalf("an expired shared-mount bound was reported as a definite failure: %v", fenced)
+	}
+
+	cancelled, cancelNow := context.WithTimeout(context.Background(), time.Minute)
+	cancelNow()
+	if got := juicefsGitSharedFSUncertain(cancelled, "canonical Git project preparation", failure); !errors.Is(got, failure) || juicefsIsPostEffectUncertain(got) {
+		t.Fatalf("an ordinary failure was fenced as uncertain: %v", got)
+	}
+
+	live, cancelLive := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelLive()
+	if got := juicefsGitSharedFSUncertain(live, "canonical Git project preparation", nil); got != nil {
+		t.Fatalf("a successful call was turned into an error: %v", got)
 	}
 }
