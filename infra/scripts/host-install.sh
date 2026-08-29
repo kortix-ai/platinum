@@ -72,7 +72,7 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != 
   exit 1
 fi
 
-log "1/7 apt deps (go, virtiofsd, fuse3, pinned rclone, nft, qemu, podman, zstd, build deps)"
+log "1/7 apt deps (go, virtiofsd, fuse3, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 KREL="$(uname -r)"
@@ -91,61 +91,7 @@ apt-get install -y -q --no-install-recommends \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
-ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
-
-# Ubuntu's rclone 1.60 package predates --vfs-handle-caching. Shared Volumes
-# must disable that five-second handle cache so a sandbox cannot keep serving
-# an older whole object after another sandbox closes a newer write. Pin an
-# upstream release and verify the artifact before installing it; do not use the
-# moving "current" URL in host provisioning.
-RCLONE_VERSION=1.75.0
-case "$(dpkg --print-architecture)" in
-  amd64)
-    RCLONE_DEB_SHA256=266598b5c66a42b821571332013cc85a88ffcff8939cf0643861c8d033dd3a4a ;;
-  arm64)
-    RCLONE_DEB_SHA256=081c605cbf47ade3114e78db2130766a23281a12b79cdd5774b11dad6c6c0931 ;;
-  *)
-    echo "FATAL: Shared Volumes require a pinned rclone build for $(dpkg --print-architecture)" >&2
-    exit 1 ;;
-esac
-if ! command -v rclone >/dev/null 2>&1 ||
-   ! rclone version | sed -n '1p' | grep -qx "rclone v${RCLONE_VERSION}"; then
-  RCLONE_DEB=$(mktemp --suffix=.deb)
-  trap '[ -z "${RCLONE_DEB:-}" ] || rm -f "$RCLONE_DEB"' EXIT
-  curl -fsSLo "$RCLONE_DEB" --retry 3 --retry-all-errors --connect-timeout 10 --max-time 300 \
-    "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-linux-$(dpkg --print-architecture).deb"
-  printf '%s  %s\n' "$RCLONE_DEB_SHA256" "$RCLONE_DEB" | sha256sum -c -
-  dpkg -i "$RCLONE_DEB"
-  rm -f "$RCLONE_DEB"
-  RCLONE_DEB=
-  trap - EXIT
-fi
-if ! rclone version | sed -n '1p' | grep -qx "rclone v${RCLONE_VERSION}"; then
-  echo "FATAL: PATH resolves an unexpected rclone after installing v${RCLONE_VERSION}" >&2
-  exit 1
-fi
-if ! rclone mount --help | grep -- '--vfs-handle-caching' >/dev/null; then
-  echo "FATAL: rclone does not support --vfs-handle-caching; Shared Volumes would serve stale data" >&2
-  exit 1
-fi
-
-# JuiceFS is intentionally pinned separately from the existing object-FUSE
-# Shared Volume client. `install-juicefs.sh` is the sole canonical installer:
-# it uses the immutable release URL and committed per-architecture checksum.
-# Do not replace this with the convenience curl installer, which resolves a
-# mutable release.
-if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
-  "$REPO_DIR/infra/scripts/install-juicefs.sh"
-  /usr/local/bin/juicefs version | sed -n '1p'
-fi
-
-# Ubuntu 24.04 confines fusermount3. Reconcile its supported local include on
-# both fresh installation and existing-host rolls; the helper adds the JuiceFS
-# rule only for an explicitly enabled Development carrier.
-DATA_ROOT="${DATA_ROOT:-/var/platinum/data}"
-PT_JUICEFS_VOLUMES_ENABLED="$JUICEFS_DEVELOPMENT_ENABLED" \
-  PT_JUICEFS_ENVIRONMENT="${PT_JUICEFS_ENVIRONMENT:-}" \
-  DATA_ROOT="$DATA_ROOT" "$REPO_DIR/infra/scripts/configure-fusermount-apparmor.sh"
+go version
 
 # Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
 # COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
@@ -250,6 +196,33 @@ log "   scheduler now: $(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || e
 
 log "4/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
+# This is intentionally after DATA_ROOT exists and before the host agent can
+# register.  The same idempotent reconciler is also run by the UI installer and
+# in-place host rolls; no provisioning path may silently skip the pinned
+# rclone/FUSE/AppArmor contract required for Shared Volume eligibility.
+PT_REPO="$REPO_DIR" DATA_ROOT="${DATA_ROOT:-/var/platinum/data}" \
+  bash "$REPO_DIR/infra/scripts/reconcile-shared-volume-runtime.sh"
+
+# JuiceFS is intentionally pinned separately from the existing object-FUSE
+# Shared Volume client. `install-juicefs.sh` is the sole canonical installer:
+# it uses the immutable release URL and committed per-architecture checksum.
+# Do not replace this with the convenience curl installer, which resolves a
+# mutable release.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  "$REPO_DIR/infra/scripts/install-juicefs.sh"
+  /usr/local/bin/juicefs version | sed -n '1p'
+fi
+
+# Ubuntu 24.04 confines fusermount3. Reconcile its supported local include on
+# both fresh installation and existing-host rolls; the helper adds the JuiceFS
+# rule only for an explicitly enabled Development carrier. This must run AFTER
+# reconcile-shared-volume-runtime.sh: both own the same managed block in
+# /etc/apparmor.d/local/fusermount3, and only this helper emits the JuiceFS
+# host-mount rule, so it has to write the superset last.
+DATA_ROOT="${DATA_ROOT:-/var/platinum/data}"
+PT_JUICEFS_VOLUMES_ENABLED="$JUICEFS_DEVELOPMENT_ENABLED" \
+  PT_JUICEFS_ENVIRONMENT="${PT_JUICEFS_ENVIRONMENT:-}" \
+  DATA_ROOT="$DATA_ROOT" "$REPO_DIR/infra/scripts/configure-fusermount-apparmor.sh"
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
 mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
@@ -355,7 +328,18 @@ if [ "$volume_s3_set" -ne 0 ] && [ "$volume_s3_set" -ne "${#VOLUME_S3_KEYS[@]}" 
   echo "FATAL: PT_VOLUME_S3_* must be supplied as a complete six-value set" >&2
   exit 1
 fi
+valid_volume_bucket() {
+  local name="$1"
+  [ "${#name}" -ge 3 ] && [ "${#name}" -le 63 ] || return 1
+  [[ "$name" =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]$ ]] || return 1
+  case "$name" in *..*) return 1 ;; esac
+  [[ ! "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
 if [ "$volume_s3_set" -gt 0 ]; then
+  valid_volume_bucket "$PT_VOLUME_S3_BUCKET" || {
+    echo "FATAL: PT_VOLUME_S3_BUCKET is invalid" >&2
+    exit 1
+  }
   for key in "${VOLUME_S3_KEYS[@]}"; do
     value="${!key}"
     case "$value" in

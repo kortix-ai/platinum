@@ -1,0 +1,46 @@
+-- The peer-group read for the `cell` runtime (src/peerGroups.ts).
+--
+-- It runs FLEET-WIDE every 10 seconds and had no index to stand on:
+--
+--   WHERE deleted_at IS NULL AND state='running' AND runtime='cell'
+--     AND host_id IS NOT NULL
+--
+-- Measured on 200,000 sandboxes with 20,000 live and ZERO cells — which is
+-- every fleet today — Postgres fell back to sandboxes_created_idx, walked all
+-- 20,000 live rows, filtered every one of them out, and returned nothing:
+--
+--     before   2855 buffers   8.419 ms
+--     after       1 buffer    0.011 ms    (index-only scan, 765x)
+--     with 400 real cells, 40 hosts:  293 buffers, 0.114 ms
+--
+-- For scale: sbx_template_id_idx exists because a comparable query at 2405
+-- buffers / 7.96 ms was 54% of all DB time in production. This one was worse,
+-- ran every 10 s, and returned no rows at all. The 10 s cache in peerGroups.ts
+-- bounds how OFTEN it runs; it cannot make the scan cheaper.
+--
+-- PARTIAL on all three predicates, so it indexes only LIVE RUNNING CELLS: it is
+-- EMPTY on a fleet with no cell sandboxes and costs nothing to maintain there.
+-- 40 kB with 400 cells, against a 21 MB table. host_id leads because the read
+-- buckets by host; org_id and id follow so the scan stays index-only and never
+-- touches the heap.
+--
+-- Lives here rather than in drizzle/migrations/ because `sandboxes` is a HOT
+-- table (see src/db/lint-migrations.ts): a plain CREATE INDEX inside the
+-- transactional migrator holds a write-blocking lock for the whole build, and
+-- CONCURRENTLY is illegal inside a transaction (25001). This dir is applied by
+-- psql outside any transaction. IDEMPOTENT + expand-only; safe to re-run.
+--
+-- OPERATIONAL NOTE: an interrupted CREATE INDEX CONCURRENTLY can leave an
+-- INVALID index that a later `IF NOT EXISTS` silently skips. Before/after
+-- deploy, check and recover:
+--   SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+--   -- if sbx_cell_peers_idx is listed:
+--   DROP INDEX CONCURRENTLY IF EXISTS sbx_cell_peers_idx;
+--   -- then re-run this file.
+--
+-- Apply AFTER db:migrate and BEFORE the deploy that turns the cell runtime on.
+-- Until it exists the read still returns correct rows, just slowly.
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS sbx_cell_peers_idx
+    ON sandboxes (host_id, org_id, id)
+ WHERE deleted_at IS NULL AND state = 'running' AND runtime = 'cell';

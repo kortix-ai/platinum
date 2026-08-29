@@ -15,6 +15,6 @@ test('the volume chooser communicates explicit Local, object-FUSE and JuiceFS dr
   expect(dashboard).toContain('h(VolumePeopleIcon, { shared: true })');
 });
 
-test('Shared Volumes have no private-beta label in the customer frontend', () => {
+test('Shared Volumes have no rollout-status label in the customer frontend', () => {
   expect(`${dashboard}\n${spawnModal}`).not.toMatch(/private[ -]beta/i);
 });

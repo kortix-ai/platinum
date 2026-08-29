@@ -36,6 +36,7 @@ import { ulid } from 'ulid';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
+import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
@@ -221,6 +222,14 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
         FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
+         -- Only runtimes that declare the snapshot capability.
+         -- backup_interval_min defaults to 60 for EVERY sandbox, so without
+         -- this the sweep backs up any runtime that exists -- including a cell,
+         -- which declares snapshot:false and has the API gate /snapshots and
+         -- /archive on exactly that. An automatic VM-image backup is that
+         -- capability model being contradicted by a cron, and it duplicates,
+         -- hourly and per sandbox, state LTX already replicates to orgs/<org>/.
+         AND s.runtime IN (${sql.join(BACKUP_ELIGIBLE_RUNTIMES.map(r => sql`${r}`), sql`, `)})
          AND NOT EXISTS (SELECT 1 FROM live l WHERE l.sandbox_id = s.id)
          AND host_id IS NOT NULL
          AND COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0)
@@ -3504,7 +3513,9 @@ async function cycle(): Promise<void> {
   const lostSbx = await db.execute(sql`
     SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
            s.gpus, s.region, s.org_id, s.backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min, s.backup_volume_attachment_manifest
+           s.last_backup_at, s.backup_interval_min, s.backup_volume_attachment_manifest,
+           -- Which backend to re-place onto. schedule() gates the host on it.
+           s.runtime
       FROM ${sandboxes} s
       JOIN hosts h ON h.id = s.host_id
      WHERE s.state IN ('running', 'starting', 'resuming')
@@ -3609,6 +3620,8 @@ async function cycle(): Promise<void> {
       const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        // Re-place onto a host that can RUN this backend, not merely fit it.
+        runtime: row.runtime,
         // Keep the box IN its region — failover never crosses regions (S3 CAS +
         // host-local volumes are region-local, so a cross-region restore 404s).
         region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -5910,7 +5923,7 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.backup_s3_key, s.backup_volume_attachment_manifest,
            s.last_backup_at, s.backup_interval_min, s.stopped_at
       FROM ${sandboxes} s
@@ -5961,6 +5974,8 @@ export async function restorePhantomReaped(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
     });
@@ -6681,7 +6696,7 @@ async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
-async function reconcileRestoringFailures(): Promise<void> {
+export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
     WITH latest AS (
@@ -6691,7 +6706,7 @@ async function reconcileRestoringFailures(): Promise<void> {
          AND op = 'sandbox.restore_from_backup'
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.template_id, s.backup_s3_key, s.backup_volume_attachment_manifest,
            s.metadata, l.error_message
       FROM ${sandboxes} s
@@ -6781,6 +6796,8 @@ async function reconcileRestoringFailures(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
@@ -6883,7 +6900,7 @@ async function reconcileRestoringFailures(): Promise<void> {
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
 const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
-async function reconcileFailedColdBoots(): Promise<void> {
+export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
   // Only rows whose LATEST creating cmd was a plain cold-boot create (not
@@ -6898,7 +6915,7 @@ async function reconcileFailedColdBoots(): Promise<void> {
          AND op IN ('sandbox.create','sandbox.restore_clone')
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
            s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
@@ -6958,6 +6975,8 @@ async function reconcileFailedColdBoots(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
@@ -7680,7 +7699,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
            s.region, s.backup_s3_key, s.backup_volume_attachment_manifest,
            s.last_backup_at, s.backup_interval_min
       FROM ${sandboxes} s
@@ -7738,6 +7757,8 @@ export async function restoreLostStopSnap(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
     });

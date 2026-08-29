@@ -4,7 +4,12 @@
 set -euo pipefail
 
 VALIDATE_ONLY=0
-if [ "${1:-}" = "--validate" ]; then
+PRINT_FINGERPRINT=0
+if [ "${1:-}" = "--fingerprint" ]; then
+  PRINT_FINGERPRINT=1
+  SOURCE="${2:?usage: apply-host-volume-env.sh --fingerprint <carrier>}"
+  TARGET=""
+elif [ "${1:-}" = "--validate" ]; then
   VALIDATE_ONLY=1
   SOURCE="${2:?usage: apply-host-volume-env.sh --validate <carrier>}"
   TARGET=""
@@ -42,7 +47,14 @@ fi
 value_of() { sed -n "s/^$1=//p" "$2"; }
 volume_bucket="$(value_of PT_VOLUME_S3_BUCKET "$SOURCE")"
 volume_prefix="$(value_of PT_VOLUME_S3_PREFIX "$SOURCE")"
-case "$volume_bucket" in *[!A-Za-z0-9._-]*|'') die "PT_VOLUME_S3_BUCKET is invalid";; esac
+valid_bucket_name() {
+  local name="$1"
+  [ "${#name}" -ge 3 ] && [ "${#name}" -le 63 ] || return 1
+  [[ "$name" =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]$ ]] || return 1
+  case "$name" in *..*) return 1 ;; esac
+  [[ ! "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+valid_bucket_name "$volume_bucket" || die "PT_VOLUME_S3_BUCKET is invalid"
 case "/$volume_prefix/" in
   *'//'*) die "PT_VOLUME_S3_PREFIX must not contain an empty segment" ;;
   *'/./'*|*'/../'*) die "PT_VOLUME_S3_PREFIX must not contain traversal" ;;
@@ -51,6 +63,47 @@ case "$volume_prefix" in /*|*/|*\\*|*%*|'') die "PT_VOLUME_S3_PREFIX must be a n
 
 if [ "$VALIDATE_ONLY" = 1 ]; then
   echo "apply-host-volume-env: validated six keys (values redacted)"
+  exit 0
+fi
+if [ "$PRINT_FINGERPRINT" = 1 ]; then
+  # Same non-secret, length-framed SHA-256 algorithm as the control plane and
+  # host agent. Credentials intentionally never enter this calculation or its
+  # output. URL normalization is deliberately performed by Python's stdlib so
+  # CI does not depend on a third-party package just to gate a host rollout.
+  endpoint="$(value_of PT_VOLUME_S3_ENDPOINT "$SOURCE")"
+  region="$(value_of PT_VOLUME_S3_REGION "$SOURCE")"
+  # Feed the non-secret coordinates over stdin rather than process arguments:
+  # this helper runs on a shared CI runner where argv is more easily observed.
+  # The carrier's one-key-per-line validation above excludes embedded newlines.
+  printf '%s\n%s\n%s\n%s\n' "$endpoint" "$region" "$volume_bucket" "$volume_prefix" | python3 -c '
+import hashlib
+import sys
+from urllib.parse import urlparse
+
+endpoint, region, bucket, prefix = sys.stdin.read().splitlines()
+raw = endpoint.strip()
+if "://" not in raw:
+    raw = "https://" + raw
+u = urlparse(raw)
+if u.scheme.lower() not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment:
+    raise SystemExit("invalid Shared Volume endpoint")
+scheme = u.scheme.lower()
+host = u.hostname.lower()
+port = u.port
+if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+    port = None
+if ":" in host:
+    host = "[" + host + "]"
+if port is not None:
+    host += ":" + str(port)
+path = (u.path + ((";" + u.params) if u.params else "")).rstrip("/")
+canonical = scheme + "://" + host + path
+fields = [canonical, region.strip(), bucket.strip(), prefix.strip("/")]
+if any(not f or "\x00" in f for f in fields):
+    raise SystemExit("invalid Shared Volume coordinate")
+payload = "|".join(f"{len(f.encode()):d}:{f}" for f in fields).encode()
+print(hashlib.sha256(payload).hexdigest())
+'
   exit 0
 fi
 [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || die "target must be a regular, non-symlink file"

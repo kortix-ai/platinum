@@ -38,7 +38,7 @@ export class SharedVolumeDirectoryTooLargeError extends Error {
 
 export class SharedVolumeSnapshotTooLargeError extends Error {
   constructor(public readonly maxObjects: number, public readonly maxManifestBytes: number) {
-    super(`Shared Volume snapshots are limited to ${maxObjects} stored objects and ${maxManifestBytes} manifest bytes during private beta`);
+    super(`Shared Volume snapshots are limited to ${maxObjects} stored objects and ${maxManifestBytes} manifest bytes by the current rollout policy`);
     this.name = 'SharedVolumeSnapshotTooLargeError';
   }
 }
@@ -46,6 +46,16 @@ export class SharedVolumeSnapshotTooLargeError extends Error {
 export const SHARED_VOLUME_DIRECTORY_DELETE_MAX_OBJECTS = 10_000;
 export const SHARED_VOLUME_SNAPSHOT_MAX_OBJECTS = 10_000;
 export const SHARED_VOLUME_SNAPSHOT_MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+
+/** DNS-compatible S3 bucket contract shared by CP admission and host rollout. */
+export function validSharedVolumeBucketName(value: string): boolean {
+  const name = value.trim();
+  return name.length >= 3
+    && name.length <= 63
+    && /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(name)
+    && !name.includes('..')
+    && !/^\d+\.\d+\.\d+\.\d+$/.test(name);
+}
 
 /** Read only the dedicated shared-volume configuration plane. */
 export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = process.env): SharedVolumeS3Cfg | null {
@@ -56,7 +66,7 @@ export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = proc
   const accessSecret = env.PT_VOLUME_S3_SECRET_KEY; // gitleaks:allow -- env lookup, never a credential value
   // The host agent has always required this. Defaulting the CP to us-east-1
   // could make direct APIs sign a different scope from the mounted volume.
-  if (!bucket || !endpointRaw || !region || !access || !accessSecret) return null;
+  if (!bucket || !validSharedVolumeBucketName(bucket) || !endpointRaw || !region || !access || !accessSecret) return null;
 
   const endpoint = endpointRaw.includes('://') ? endpointRaw : `https://${endpointRaw}`;
   try {

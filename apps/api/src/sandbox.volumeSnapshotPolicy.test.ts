@@ -50,7 +50,7 @@ test('clone, fork, and backup restore revalidate Shared Volumes at commit time',
   expect(backupRestore).toContain('releaseCapacity(sched.hostId');
 });
 
-test('Shared reattach admission is denied before placement when the private beta is disabled', () => {
+test('Shared reattach admission is denied before placement when the rollout is disabled', () => {
   const helper = route.slice(route.indexOf('async function sharedReattachPlans'), route.indexOf('function volumePolicyResponse'));
   // `shared` is a legacy public type. Reattach planning splits it explicitly
   // by driver so a JuiceFS manifest cannot accidentally use the object-FUSE

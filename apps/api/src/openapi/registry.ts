@@ -332,7 +332,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeSnapshot: {
     type: 'object',
-    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment.',
+    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.',
     properties: {
       id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
       state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },

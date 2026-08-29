@@ -20,6 +20,7 @@ const attachmentDispatch = src('sharedVolumeAttachmentDispatch.ts');
 const installer = src('server.ts');
 const hostInstaller = readFileSync(join(import.meta.dir, '../../../infra/scripts/host-install.sh'), 'utf8');
 const fusermountAppArmor = readFileSync(join(import.meta.dir, '../../../infra/scripts/configure-fusermount-apparmor.sh'), 'utf8');
+const hostRuntime = readFileSync(join(import.meta.dir, '../../../infra/scripts/reconcile-shared-volume-runtime.sh'), 'utf8');
 const reconciler = src('reconciler.ts');
 
 test('shared host commands have interactive policies and an explicit no-TAP class', () => {
@@ -104,9 +105,18 @@ test('the generated host env carries the dedicated credentials but gate checks b
     expect(installer).toContain(key);
   }
   expect(installer).toContain('configuredVolumeHostValues.length !== volumeHostKeys.length');
-  expect(installer).toContain('Shared Volume storage configuration is incomplete');
+  expect(installer).toContain('complete isolated Shared Volume storage configuration is required');
   expect(installer).toContain(".replaceAll('$', '\\\\$')");
   expect(installer).toContain('PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0');
+});
+
+test('host provisioning permits only the Shared Volume FUSE mount boundary through AppArmor', () => {
+  expect(hostInstaller).toContain('reconcile-shared-volume-runtime.sh');
+  expect(hostRuntime).toContain('/etc/apparmor.d/local/fusermount3');
+  expect(hostRuntime).toContain('${DATA_ROOT}/shared-volumes/attachments/**/mount/');
+  expect(hostRuntime).toContain('mount fstype=@{fuse_types} options=(nosuid,nodev)');
+  expect(hostRuntime).toContain('umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/');
+  expect(hostRuntime).toContain('apparmor_parser -r /etc/apparmor.d/fusermount3');
 });
 
 test('host provisioning delegates the narrowly scoped FUSE AppArmor boundary to its verified helper', () => {
@@ -119,8 +129,7 @@ test('host provisioning delegates the narrowly scoped FUSE AppArmor boundary to 
   expect(fusermountAppArmor).toContain('mount fstype=@{fuse_types} options=(nosuid,nodev)');
   expect(fusermountAppArmor).toContain('umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/');
   expect(fusermountAppArmor).toContain('"$APPARMOR_PARSER" -r "$APPARMOR_ROOT/fusermount3"');
-  expect(fusermountAppArmor).toContain('if [ "$JUICEFS_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]');
-});
+  expect(fusermountAppArmor).toContain('if [ "$JUICEFS_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]');});
 
 test('snapshot generations carry durable operation identity and crash recovery', () => {
   expect(migration56).toContain('snapshot_operation_id');
@@ -135,12 +144,12 @@ test('snapshot generations carry durable operation identity and crash recovery',
   expect(reconciler).toContain('snapshotOperationError');
 });
 
-test('beta-off object-FUSE volumes are hidden from reads while JuiceFS rows retain cleanup visibility', () => {
+test('gated-off object-FUSE volumes are hidden from reads while JuiceFS rows retain cleanup visibility', () => {
   const list = volumesRoute.slice(volumesRoute.indexOf(".get('/',"), volumesRoute.indexOf(".get('/:id/attachments'"));
   const detail = volumesRoute.slice(volumesRoute.indexOf(".get('/:id',"), volumesRoute.indexOf(".patch('/:id'"));
   const readable = volumesRoute.slice(volumesRoute.indexOf('function volumeReadableForOrg'), volumesRoute.indexOf('const CreateBody'));
   // Visibility is centralized so every read surface shares the driver-specific
-  // gate: legacy object-FUSE is private-beta, while an existing JuiceFS row
+  // gate: legacy object-FUSE is rollout-gated, while an existing JuiceFS row
   // stays discoverable for detach/delete/recovery after new admission closes.
   expect(list).toContain(".filter((row) => volumeReadableForOrg(row, auth.role === 'admin'))");
   expect(detail).toContain("!volumeReadableForOrg(v, auth.role === 'admin')");

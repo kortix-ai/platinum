@@ -147,12 +147,13 @@ func snapshotOrphanSweep() {
 		"casTrashV": cas.TrashWireVersion,
 		"secretsV":  secretsCapability(),
 	}
-	addSharedVolumeCapability(body)
+	sharedCapabilityReason := addSharedVolumeCapability(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		// Fail-closed: on ANY CP error we delete nothing this cycle.
 		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)
 		return
 	}
+	noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 	// FAIL CLOSED against a CP that does not send reapSnapshots yet. Leaving an
 	// orphan snapshot dir costs disk; deleting a live one costs the customer
 	// their only copy. During a rollout the CP leads the hosts, but never assume

@@ -124,7 +124,7 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
 }
 
 export interface OpenApiFeatureOptions {
-  /** Global private-beta gate. Per-org authorization is still enforced at runtime. */
+  /** Global rollout gate. Per-org authorization is still enforced at runtime. */
   sharedVolumes?: boolean;
   /** JuiceFS is independently dark-launched; its async operations must not
    * appear in a contract merely because object-FUSE Shared Volumes are on. */

@@ -1362,7 +1362,7 @@ export interface components {
             /** @enum {string} */
             type: "local" | "shared";
         };
-        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest during private beta. Local snapshots are verified offline reflink captures and require detachment. */
+        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment. */
         VolumeSnapshot: {
             id: string;
             volume_id: string;

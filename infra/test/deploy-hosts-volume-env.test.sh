@@ -17,7 +17,8 @@ grep -Fq 'sudo rm -f' "$DEPLOY"
 grep -Fq 'infra/env.sh host-volume' "$WORKFLOW"
 grep -Fq 'secrets.DOTENV_PRIVATE_KEY' "$WORKFLOW"
 grep -Fq 'PT_HOST_VOLUME_ENV_FILE:' "$WORKFLOW"
-grep -Fq 'Shared Volume storage is not configured' "$WORKFLOW"
+grep -Fq 'the exact control-plane manifest must prove the feature is disabled' "$WORKFLOW"
+grep -Fq 'configured=false' "$WORKFLOW"
 grep -Fq 'chown -R platinum:platinum /opt/platinum/apps/edge/node_modules' "$DEPLOY"
 
 printf 'deploy-hosts-volume-env: pass\n'

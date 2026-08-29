@@ -81,7 +81,7 @@ dbTest('migration defaults an unadvertised host to Shared Volume v0/null', async
 
 dbTest('the database placement predicate admits only v1 with the exact namespace', async () => {
   const eligible = () => pg!`SELECT id FROM hosts WHERE id = ${hostId}
-    AND shared_volume_v >= 1 AND shared_volume_config_fingerprint = ${fingerprint}`;
+    AND shared_volume_v = 1 AND shared_volume_config_fingerprint = ${fingerprint}`;
   expect((await eligible()).length).toBe(0);
   await pg!`UPDATE hosts SET shared_volume_v = 1, shared_volume_config_fingerprint = ${'2'.repeat(64)} WHERE id = ${hostId}`;
   expect((await eligible()).length).toBe(0);

@@ -249,6 +249,13 @@ if (new Set(storageNamespaces).size !== envs.length) {
   errors.push('PT_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
 }
 const volumeKeys = ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_PREFIX', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY'];
+const validVolumeBucket = (raw) => {
+  const name = String(raw || '').trim();
+  return name.length >= 3 && name.length <= 63
+    && /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(name)
+    && !name.includes('..')
+    && !/^\d+\.\d+\.\d+\.\d+$/.test(name);
+};
 const volumeNamespaces = [];
 for (let i = 0; i < envs.length; i++) {
   const configured = volumeKeys.filter((key) => Boolean(envs[i][key]));
@@ -257,6 +264,9 @@ for (let i = 0; i < envs.length; i++) {
     continue;
   }
   if (configured.length === volumeKeys.length) {
+    if (!validVolumeBucket(envs[i].PT_VOLUME_S3_BUCKET)) {
+      errors.push(`${names[i]}.PT_VOLUME_S3_BUCKET is not a valid DNS-compatible S3 bucket name`);
+    }
     const volumePrefix = String(envs[i].PT_VOLUME_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
     const casPrefix = String(envs[i].PT_S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
     if (!volumePrefix) errors.push(`${names[i]}.PT_VOLUME_S3_PREFIX must be nonempty`);
@@ -273,11 +283,11 @@ for (let i = 0; i < envs.length; i++) {
     volumeNamespaces.push(`${envs[i].PT_VOLUME_S3_ENDPOINT}/${envs[i].PT_VOLUME_S3_BUCKET}/${volumePrefix}`);
   }
 }
-// Shared Volumes are enabled per release lane behind independent control-plane
-// gates. Requiring credentials in every profile would turn a Development
-// canary into a cross-lane credential rollout, and risks copying a production
-// storage boundary into a lower environment. A configured lane must be
-// complete above; every configured namespace must still be distinct.
+// Shared Volumes roll out one environment at a time. Requiring all three
+// profiles to gain credentials simultaneously defeats that isolation and
+// encourages copying a production storage boundary into lower lanes. Each
+// configured lane must be complete above, and configured namespaces must
+// remain distinct from one another.
 if (new Set(volumeNamespaces).size !== volumeNamespaces.length) {
   errors.push('PT_VOLUME_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
 }

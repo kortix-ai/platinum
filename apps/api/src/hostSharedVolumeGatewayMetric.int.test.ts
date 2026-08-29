@@ -34,17 +34,28 @@ const metrics = {
   cacheBytes: 8192,
 };
 
-async function beat(sharedVolumeGatewayMetrics?: unknown): Promise<Response> {
+async function beat(sharedVolumeGatewayMetrics?: unknown, agentVersion?: string): Promise<Response> {
   return app.request(`/h/${host}/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       ownedSandboxes: [],
+      agentVersion,
       sharedVolumeWriteGatewayV: sharedVolumeGatewayMetrics === undefined ? undefined : 1,
       sharedVolumeGatewayMetrics,
     }),
   });
 }
+
+dbTest('heartbeat persists the exact in-place agent candidate and omission does not invent drift', async () => {
+  expect((await beat(undefined, 'git:0123456789ab')).status).toBe(200);
+  let [row] = await pg!`SELECT agent_version FROM hosts WHERE id = ${host}`;
+  expect(row.agent_version).toBe('git:0123456789ab');
+  expect((await beat()).status).toBe(200);
+  [row] = await pg!`SELECT agent_version FROM hosts WHERE id = ${host}`;
+  expect(row.agent_version).toBe('git:0123456789ab');
+  expect((await beat(undefined, 'x'.repeat(129))).status).toBe(400);
+});
 
 async function metadata(): Promise<any> {
   const [row] = await pg!`SELECT metadata FROM hosts WHERE id = ${host}`;

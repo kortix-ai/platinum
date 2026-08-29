@@ -24,12 +24,30 @@
 
 export type RuntimeStatus = 'available' | 'planned' | 'experimental';
 
+export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
+
+// The units src/billing.ts can actually meter. It reads cpu, ram_mb and disk_gb
+// from the sandbox row and nothing else — there is no request counter anywhere
+// in the platform, on any path.
+//
+// 'requests' stays in BilledUnit because it is the model a cell runtime WANTS:
+// a hibernated cell costs no CPU and no RAM, so per-request is the only unit
+// that charges for what it does. Building it means counting at the gateway,
+// reporting on the heartbeat and metering in the CP, and none of that exists.
+// Until it does, no entry may claim it.
+export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram', 'storage'];
+
 // The host-side executor that can run a runtime. A host advertises which
 // runnerKinds it supports (hostRunnerKinds); the scheduler places a sandbox
 // only where its runtime's runnerKind is supported. Today every host runs the
 // 'microvm' runner (host-agent + Cloud Hypervisor); a WASM backend would be a
 // different runner kind, advertised only by hosts that run it.
-export type RunnerKind = 'microvm' | 'wasm' | 'isolate' | 'container';
+// A VALUE, not only a type, because the heartbeat has to validate against it
+// (api/hosts.ts) and the scheduler has to gate on it. A second hand-written
+// list of these strings would drift, and drift means a host advertising a
+// runner the CP silently drops, or accepting one nothing can run.
+export const RUNNER_KINDS = ['microvm', 'wasm', 'isolate', 'container'] as const;
+export type RunnerKind = typeof RUNNER_KINDS[number];
 
 // Isolation boundary — the security/placement story per runtime.
 export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
@@ -42,7 +60,15 @@ export interface ResourceModel {
   cpuUnit: 'vcpu' | 'cpu-ms' | 'none';
   memoryUnit: 'mib' | 'pages' | 'none';
   hasPersistentDisk: boolean;                          // writable rootfs/volume that survives stop?
-  billed: ReadonlyArray<'cpu' | 'ram' | 'storage' | 'requests'>;
+  // WHAT THE PLATFORM ACTUALLY CHARGES FOR THIS RUNTIME TODAY — not the model
+  // it will have. src/billing.ts is runtime-BLIND: it meters s.cpu, s.ram_mb and
+  // s.disk_gb off the sandbox row for every runtime alike, so anything a
+  // registry entry claims beyond that is billed by nothing.
+  //
+  // A declaration nothing implements is worse here than an absent one, because
+  // this registry exists precisely so other code can branch on it. See
+  // BILLED_UNITS_IMPLEMENTED and its test.
+  billed: ReadonlyArray<BilledUnit>;
 }
 
 // What a runtime can do. Lifecycle routes + the API gate on these instead of
@@ -106,9 +132,55 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     description: 'WASM sandbox — registered type, backend not yet implemented (create returns 501).',
     runnerKind: 'wasm',
     isolation: 'wasm-sandbox',
-    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'pages', hasPersistentDisk: false, billed: ['cpu', 'ram', 'requests'] },
+    // Also billed as the row is metered. The entry claimed 'requests' for the
+    // same aspirational reason the cell entry did; both are corrected to what
+    // the platform charges rather than what it should.
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'pages', hasPersistentDisk: false, billed: ['cpu', 'ram'] },
     capabilities: {
       exec: true, pty: false, files: true, snapshot: false, pauseResume: false,
+      volumes: false, gpu: false, resize: false, customImage: false,
+    },
+  },
+  // PLANNED — structure only, same rules as `wasm` above.
+  //
+  // A DURABLE CELL: a named, single-threaded V8 isolate with a private SQLite
+  // database, continuously replicated to object storage (celld's model, which
+  // is Cloudflare's Durable Objects). Deliberately a SEPARATE key from `wasm`:
+  // that entry describes an EPHEMERAL backend (hasPersistentDisk false, no
+  // pause/resume, no snapshot) and a cell is the opposite — durability is the
+  // entire point. Reusing it would put a lie in the capability table that the
+  // scheduler and biller then read. `wasm` stays unclaimed for a Wasmtime/Spin
+  // -class backend where the wasm sandbox IS the isolation boundary; here wasm
+  // would run INSIDE V8 and is a language option, not a boundary.
+  //
+  // Isolation is 'v8-isolate' — strictly weaker than a microVM, so a cell
+  // runtime is only safe when every cell on one runner belongs to ONE tenant
+  // (celld's own docs: "not safe for hostile multi-tenant use"). The tenant
+  // boundary stays the hypervisor; runnerKind 'isolate' keeps these off every
+  // host until one explicitly advertises that runner.
+  //
+  // Capabilities measured against celld v0.3.0, 2026-08-27:
+  //   pauseResume  hibernate → wake, 0.99 ms warm read
+  //   snapshot     FALSE on purpose — LTX replication already IS a continuous
+  //                snapshot; a second VM-level one would be a stale duplicate
+  //   exec/pty     a cell is not a shell
+  //   files        storage is a SQLite handle, not a filesystem
+  cell: {
+    key: 'cell',
+    label: 'Durable cell',
+    status: 'available',
+    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — registered type, backend not yet implemented (create returns 501).',
+    runnerKind: 'isolate',
+    isolation: 'v8-isolate',
+    // Billed EXACTLY like a microVM today, because billing.ts is runtime-blind
+    // and meters the sandbox row. This said ['cpu','ram','requests'] — wrong
+    // twice: nothing counts a request, and storage IS charged. Per-request is
+    // the right model for a runtime whose cells hibernate to nothing, and it is
+    // one of the things that must be built before the operator flag is turned
+    // on. It is not built.
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
+    capabilities: {
+      exec: false, pty: false, files: false, snapshot: false, pauseResume: true,
       volumes: false, gpu: false, resize: false, customImage: false,
     },
   },
@@ -130,6 +202,25 @@ export function hostRunnerKinds(host: { metadata?: unknown } | null | undefined)
   const rk = (host?.metadata as any)?.runnerKinds;
   return Array.isArray(rk) && rk.length ? (rk as RunnerKind[]) : DEFAULT_RUNNER_KINDS;
 }
+
+// Runtimes whose sandboxes the automatic backup sweep should touch.
+//
+// The sweep (claimDueBackups in reconciler.ts) selects on state and
+// backup_interval_min, which defaults to 60 for EVERY sandbox — so without this
+// it backs up any runtime that exists, hourly, reflinking and uploading a
+// rootfs image.
+//
+// For a cell that is both wrong and wasteful. It declares `snapshot: false` and
+// the API gates /snapshots and /archive on exactly that, so an automatic
+// VM-image backup is the capability model being contradicted by a cron. And a
+// cell's durable state is not IN the rootfs — it is continuously replicated to
+// orgs/<org>/ by LTX, so the image duplicates, hourly and per sandbox,
+// something the bucket already holds.
+//
+// Derived from the registry rather than listed, so a new runtime is included
+// or excluded by what it declares, not by remembering to edit a second place.
+export const BACKUP_ELIGIBLE_RUNTIMES: ReadonlyArray<string> =
+  Object.values(RUNTIMES).filter(r => r.capabilities.snapshot).map(r => r.key);
 
 // Can this host execute this runtime? The scheduler should consult this when
 // placing a non-microVM sandbox. Today it is true for microVM on every host and

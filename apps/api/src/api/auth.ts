@@ -209,7 +209,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
       // Persistent volumes (flags.volumes_enabled) — gates the dashboard Volumes tab.
       volumesEnabled: volumesEnabled(auth.orgId, auth.role === 'admin'),
-      // Private-beta Shared Volumes require both volume master flags and an
+      // Gated Shared Volumes require both volume master flags and an
       // explicit organization opt-in. The dashboard uses this independently
       // from volumesEnabled so Local Volumes remain available when Shared is off.
       sharedVolumesEnabled: sharedVolumesEnabled(auth.orgId, auth.role === 'admin'),
