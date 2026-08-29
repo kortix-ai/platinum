@@ -113,4 +113,11 @@ grep -Fq 'reason apt-update-failed' "$RUNTIME"
 ! grep -Fq 'must be configured in every release lane' "$ENV_SCRIPT"
 grep -Fq 'new Set(volumeNamespaces).size !== volumeNamespaces.length' "$ENV_SCRIPT"
 
+# The body is interpolated into a double-quoted ssh command. Every quote that
+# belongs to the remote shell must therefore be escaped locally. In particular,
+# the old `first != ""` became `first !=` on the host and aborted after restart.
+! grep -Fq 'first != ""' "$DEPLOY"
+grep -Fq 'if (length(first)) print first' "$DEPLOY"
+! sed -n '/TCPKeepAlive=yes "\$H" "/,/"$/p' "$DEPLOY" | grep -Eq '(^|[^\\])"'
+
 printf 'verify-shared-volume-rollout-gates: pass\n'
