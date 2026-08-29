@@ -67,7 +67,9 @@ has '[ -n "$shared_cap_line" ] && break' \
 # therefore sees both that shell and the command-substitution shell as matches
 # for words that occur anywhere in the program, yielding the observed phantom
 # busy=2 on an idle Allen Metal host. Both shell pids must be excluded.
-has 'awk -v main="$$" -v child="$BASHPID"' \
+has 'drain_subshell=$BASHPID' \
+  'the drain captures BASHPID before entering the command-substitution shell'
+has 'awk -v main="$$" -v child="$drain_subshell"' \
   'the long-op drain counts its own remote shell processes'
 
 # GNU awk rejects builtin function names (notably `sub`) as -v variable names.

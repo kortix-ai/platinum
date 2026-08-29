@@ -368,8 +368,14 @@ for H in "${HOSTS[@]}"; do
       # the words below even while the host is idle. Exclude both that main
       # shell and the command-substitution shell or pgrep reports two phantom
       # long ops and every rollout burns the full 300-second escape window.
-      busy=\$(pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
-        | awk -v main=\"\$\$\" -v child=\"\$BASHPID\" '\$1 != main && \$1 != child { n++ } END { print n + 0 }')
+      busy=\$(
+        # BASHPID must be read after entering this command substitution. If it
+        # is expanded in the parent while constructing \$(...), it equals the
+        # main shell pid and leaves this subshell as one phantom match.
+        drain_subshell=\$BASHPID
+        pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
+          | awk -v main=\"\$\$\" -v child=\"\$drain_subshell\" '\$1 != main && \$1 != child { n++ } END { print n + 0 }'
+      )
       [ -z \"\$busy\" ] && busy=0
       # Sampled twice, 1s apart: ordinary disk I/O also parks a thread in D for
       # an instant. 12 one-second samples on live pt-host-ams-1 scored 0 every
