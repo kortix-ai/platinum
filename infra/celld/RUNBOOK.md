@@ -310,3 +310,32 @@ existed, a wipe of `/var/platinum`, or a crash before the write reached the
 platter. The last one is now closed — the write is fsynced before the rename
 that publishes it, and the rename is fsynced too — but a host that crashed
 before that fix shipped can still land here.
+
+## Upgrading celld
+
+**Not a rolling operation.** celld's v0.4.0 release notes:
+
+> A v0.3.0 fleet must stop completely before v0.4.0 is deployed. The two
+> versions cannot share a fleet because the peer tunnel protocol and large
+> Workers KV value references are incompatible.
+
+A fleet is per ORG (`orgs/<org>/nodes/`), so "the fleet" means **every cell
+sandbox that org has, on every host** — not the cells on one host. Rolling
+hosts one at a time, which is how `deploy-hosts.yml` correctly rolls the agent,
+would produce precisely the mixed fleet the release notes forbid.
+
+The order:
+
+1. Stop every cell sandbox in the org (or fleet-wide, if upgrading everyone).
+2. Bump the tag AND the sha256 in `pt-celld.spec.json` together, and the
+   `--version` assertion beside them. `test/boot_test.sh` fails if any of the
+   three is dropped.
+3. Rebuild the template.
+4. Start the cells again.
+
+Data is not at risk across this: a cell's state is in the bucket under
+`orgs/<org>/`, and a stopped cell has already replicated. What IS at risk is
+running the two versions concurrently, which is why step 1 is not optional.
+
+v0.4.0 has been verified against this integration — the full live suite passes
+10/10 against it — so the bump itself is expected to be uneventful.

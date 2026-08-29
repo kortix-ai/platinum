@@ -222,9 +222,32 @@ template at different times would otherwise get different celld versions, and
 an org's cells on those hosts share one fleet. Different protocol versions in
 one distributed log is not a risk worth taking for a convenience.
 
+**celld says so itself.** The v0.4.0 release notes, published 2026-08-28:
+
+> A v0.3.0 fleet must stop completely before v0.4.0 is deployed. The two
+> versions cannot share a fleet because the peer tunnel protocol and large
+> Workers KV value references are incompatible.
+
+That is the exact hazard, stated by the vendor. An unpinned template makes it
+reachable by ordinary operation: rebuild the template after a celld release and
+cells created before and after it share one org fleet while speaking
+incompatible peer-tunnel protocols. Pinning makes a template rebuild
+reproducible, which is what removes it.
+
 **Moving to a newer celld is a deliberate change**: bump the tag and the
 checksum together, re-run the live suite, and re-check the strings above.
 `test/boot_test.sh` fails if the pin, the checksum or the assertion is removed.
+
+**v0.4.0 is already verified against this integration** — the full live suite
+passes 10/10 against it: the conditional-write storage probe through the
+gateway, the payload signature style, every degrade string the tests grep for,
+the `--advertise` / `--internal-listen` flags, and the ack-tier behaviour. So
+the upgrade is a version bump, not a re-engineering job.
+
+What it is NOT is a rolling one. Because the two versions cannot share a fleet,
+**every cell in an org must be stopped before any of them runs the new version**
+— a host-at-a-time roll would produce exactly the mixed fleet the release notes
+forbid. Plan it as a stop, upgrade, start; see RUNBOOK.md.
 
 ## Known ceilings
 
