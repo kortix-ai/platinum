@@ -4081,20 +4081,9 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.3) Sweep orphan pending volumes — a POST /v1/volumes that crashed
-  // mid-create (CP killed, network drop) leaves a row in state='pending'
-  // with no path forward. The HTTP handler's defensive HARD-DELETE catches
-  // the common cases; this is the safety net for the rest. 5 min grace
-  // gives in-flight creates plenty of room (timeout is 30s).
-  const orphanVols = await db.execute(sql`
-    DELETE FROM ${volumes}
-     WHERE state = 'pending'
-       AND created_at < NOW() - INTERVAL '5 minutes'
-     RETURNING id
-  `);
-  if ((orphanVols as any[]).length) {
-    console.log(`[reconciler] swept ${(orphanVols as any[]).length} orphan pending volumes`);
-  }
+  // 3.3) Sweep orphan pending volumes. Extracted below so the exact predicate
+  // is testable and so a failure cannot cost the rest of the cycle.
+  await sweepOrphanPendingVolumes();
 
   // Shared Volume deletion is explicitly asynchronous. The user-visible
   // tombstone is committed by DELETE /v1/volumes/:id first; this bounded,
@@ -5279,6 +5268,41 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
               OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
     `);
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
+}
+
+// Orphan pending-volume sweep — see the call site in cycle() step 3.3. A POST
+// /v1/volumes that crashed mid-create (CP killed, network drop) leaves a row
+// in state='pending' with no path forward. The HTTP handler's defensive
+// HARD-DELETE catches the common cases; this is the safety net for the rest,
+// and the 5 min grace gives in-flight creates plenty of room (timeout is 30s).
+//
+// Scoped to the driver this sweep actually owns. A Local volume is the only
+// one whose pending row has no other owner: an object-FUSE create lands
+// `available`, and a JuiceFS create writes its pending row together with a
+// durable operation row that references it ON DELETE RESTRICT. A JuiceFS
+// create whose host is slow therefore made this multi-row statement abort with
+// FK 23503 once the row aged past the grace, and because the statement was
+// inline and unguarded that abort threw out of cycle() and skipped every
+// JuiceFS reconcile, replay and dispatch pass below it — including the ones
+// that would have resolved the stuck row. Split out with its own try/catch so
+// no future constraint can cost the rest of the cycle for the same reason.
+export async function sweepOrphanPendingVolumes(): Promise<number> {
+  try {
+    const orphanVols = await db.execute(sql`
+      DELETE FROM ${volumes}
+       WHERE state = 'pending'
+         AND driver = 'local'
+         AND created_at < NOW() - INTERVAL '5 minutes'
+       RETURNING id
+    `) as Array<{ id: string }>;
+    if (orphanVols.length) {
+      console.log(`[reconciler] swept ${orphanVols.length} orphan pending volumes`);
+    }
+    return orphanVols.length;
+  } catch (e: any) {
+    console.warn(`[reconciler] orphan pending volume sweep err: ${e.message}`);
+    return 0;
+  }
 }
 
 // Negative-balance reaper — see the call site in cycle() step 3.52. Split out
