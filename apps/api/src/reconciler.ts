@@ -35,6 +35,7 @@ import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
+import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
@@ -211,6 +212,14 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
         FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
+         -- Only runtimes that declare the snapshot capability.
+         -- backup_interval_min defaults to 60 for EVERY sandbox, so without
+         -- this the sweep backs up any runtime that exists -- including a cell,
+         -- which declares snapshot:false and has the API gate /snapshots and
+         -- /archive on exactly that. An automatic VM-image backup is that
+         -- capability model being contradicted by a cron, and it duplicates,
+         -- hourly and per sandbox, state LTX already replicates to orgs/<org>/.
+         AND s.runtime IN (${sql.join(BACKUP_ELIGIBLE_RUNTIMES.map(r => sql`${r}`), sql`, `)})
          AND NOT EXISTS (SELECT 1 FROM live l WHERE l.sandbox_id = s.id)
          AND host_id IS NOT NULL
          AND COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0)

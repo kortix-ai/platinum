@@ -2,12 +2,11 @@
 // These lock the invariants that keep adding a backend ADDITIVE: every runtime
 // fully declares its contract, the seams resolve to microVM-everywhere today,
 // and nothing non-microVM is accidentally wired (BACKENDS empty / wasm planned).
-import { test, expect } from 'bun:test';
+import { test, expect, describe } from 'bun:test';
 import {
   RUNTIMES, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS,
   knownRuntime, runtimeAvailable, runnerKindForRuntime, runtimeCapabilities,
-  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED,
-} from './runtimes';
+  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED, BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { BACKENDS } from './backends';
 
 test('default runtime is microvm, available, and flagged default', () => {
@@ -195,4 +194,32 @@ test('FENCE: billing stays runtime-blind, or these declarations mean something e
   const src = readFileSync(join(import.meta.dir, 'billing.ts'), 'utf8');
   const uses = src.split('\n').filter((l) => /\bruntime\b/.test(l) && !l.trim().startsWith('//'));
   expect(uses, `billing.ts now reads runtime:\n${uses.join('\n')}`).toEqual([]);
+});
+
+// The automatic backup sweep selects on state and backup_interval_min, which
+// defaults to 60 for EVERY sandbox. Without a runtime filter it backs up any
+// runtime that exists, hourly — including a cell, which declares
+// snapshot:false and has the API gate /snapshots and /archive on exactly that.
+//
+// A cell's durable state is not in the rootfs: LTX replicates it continuously
+// to orgs/<org>/, so the image duplicates what the bucket already holds.
+describe('BACKUP_ELIGIBLE_RUNTIMES', () => {
+  test('is derived from the declared capability, not a hand-written list', () => {
+    for (const [key, def] of Object.entries(RUNTIMES)) {
+      expect(BACKUP_ELIGIBLE_RUNTIMES.includes(key)).toBe(def.capabilities.snapshot);
+    }
+  });
+
+  test('includes microvm — nothing changes for the runtime that exists today', () => {
+    expect(BACKUP_ELIGIBLE_RUNTIMES).toContain('microvm');
+  });
+
+  test('excludes cell, which cannot be snapshotted and does not need to be', () => {
+    expect(RUNTIMES.cell.capabilities.snapshot).toBe(false);
+    expect(BACKUP_ELIGIBLE_RUNTIMES).not.toContain('cell');
+  });
+
+  test('is never empty — an empty IN list would silently stop ALL backups', () => {
+    expect(BACKUP_ELIGIBLE_RUNTIMES.length).toBeGreaterThan(0);
+  });
 });

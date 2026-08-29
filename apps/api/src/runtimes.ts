@@ -203,6 +203,25 @@ export function hostRunnerKinds(host: { metadata?: unknown } | null | undefined)
   return Array.isArray(rk) && rk.length ? (rk as RunnerKind[]) : DEFAULT_RUNNER_KINDS;
 }
 
+// Runtimes whose sandboxes the automatic backup sweep should touch.
+//
+// The sweep (claimDueBackups in reconciler.ts) selects on state and
+// backup_interval_min, which defaults to 60 for EVERY sandbox — so without this
+// it backs up any runtime that exists, hourly, reflinking and uploading a
+// rootfs image.
+//
+// For a cell that is both wrong and wasteful. It declares `snapshot: false` and
+// the API gates /snapshots and /archive on exactly that, so an automatic
+// VM-image backup is the capability model being contradicted by a cron. And a
+// cell's durable state is not IN the rootfs — it is continuously replicated to
+// orgs/<org>/ by LTX, so the image duplicates, hourly and per sandbox,
+// something the bucket already holds.
+//
+// Derived from the registry rather than listed, so a new runtime is included
+// or excluded by what it declares, not by remembering to edit a second place.
+export const BACKUP_ELIGIBLE_RUNTIMES: ReadonlyArray<string> =
+  Object.values(RUNTIMES).filter(r => r.capabilities.snapshot).map(r => r.key);
+
 // Can this host execute this runtime? The scheduler should consult this when
 // placing a non-microVM sandbox. Today it is true for microVM on every host and
 // is NOT yet wired into schedule() — wiring it is step 4 of adding a backend.
