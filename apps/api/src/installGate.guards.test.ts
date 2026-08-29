@@ -79,6 +79,54 @@ test('/install.sh does not trigger the outbound public-IP probe before the gate'
   expect(before).not.toContain('cpPublicIp');
 });
 
+test('generated installer never prints the bootstrap token or a prefix', () => {
+  const body = handlerBody('/install.sh');
+  // The token is necessarily referenced for authenticated requests and the
+  // root-only EnvironmentFile, but it must never flow to stdout/stderr. This
+  // specifically catches the tempting `${TOKEN:0:12}` progress diagnostic.
+  expect(body).not.toContain('${TOKEN:0:');
+  expect(body).not.toMatch(/\b(?:echo|printf)\b[^\n]*(?:\$TOKEN|\$\{TOKEN)/);
+  expect(body).not.toMatch(/\[install\][^\n]*\btoken\b/i);
+});
+
+test('generated installer installs the host-agent failure alert unit', () => {
+  const body = handlerBody('/install.sh');
+  expect(body).toContain('infra/systemd/platinum-host-agent-alert.service');
+  expect(body).toContain('/etc/systemd/system/');
+});
+
+test('/install.sh requires Shared Volume storage only when configured or globally enabled', () => {
+  const body = handlerBody('/install.sh');
+  expect(body).toContain('configuredVolumeHostValues.length !== 0');
+  expect(body).toContain('configuredVolumeHostValues.length !== volumeHostKeys.length');
+  expect(body).toContain('sharedVolumeS3Cfg(process.env)');
+  expect(body).toContain('cfgBool(K.SHARED_VOLUMES_ENABLED) && !volumeStorage');
+  expect(body).toContain('complete isolated Shared Volume storage configuration is required');
+});
+
+test('private health exposes rollout metadata without coupling API health to the optional installer', () => {
+  const start = SRC.indexOf('const healthPort =');
+  const end = SRC.indexOf('// Graceful shutdown.', start);
+  const body = SRC.slice(start, end);
+  expect(body).toContain('sourceVersion: SOURCE_VERSION');
+  expect(body).toContain('sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED)');
+  expect(body).not.toContain('INSTALL_BUNDLE_SNAPSHOT');
+  expect(body).not.toContain("status: 'install_bundle_unavailable'");
+});
+
+test('generated installer binds both load-balanced downloads to one exact artifact', () => {
+  const script = handlerBody('/install.sh');
+  const bundle = handlerBody('/install/source.tar.gz');
+  expect(script).toContain('X-Platinum-Expected-Version: $EXPECTED_SOURCE_VERSION');
+  expect(script).toContain('RESPONSE_VERSION');
+  expect(script).toContain('ARCHIVE_VERSION');
+  expect(script).toContain('AGENT_VERSION=');
+  expect(script).toContain('[ "$AGENT_VERSION" = "$EXPECTED_SOURCE_VERSION" ]');
+  expect(script).not.toContain('| tar xz -C "$INSTALL_DIR"');
+  expect(bundle).toContain("c.req.header('x-platinum-expected-version')");
+  expect(bundle).toContain('INSTALL_BUNDLE_SNAPSHOT.path');
+});
+
 // The whole point of the fix: these two must never diverge again. Pre-fix,
 // source.tar.gz hand-rolled a token check and install.sh had none at all.
 test('neither handler hand-rolls its own token check', () => {

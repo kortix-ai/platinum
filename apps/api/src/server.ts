@@ -81,6 +81,8 @@ import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from 
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
+import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
+import { sharedVolumeS3Cfg } from './sharedVolumeStorage';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -436,6 +438,59 @@ const VERSION_FILE_PATH = (() => {
   return file;
 })();
 
+// Snapshot the complete host bundle once per CP process. `/opt/platinum` is a
+// shared mutable deploy path: while blue/green swaps, the old listener stays
+// alive as rsync installs the next tree. Building a tarball per request could
+// therefore label new files with the old process's SOURCE_VERSION. A boot-time
+// immutable snapshot makes one listener serve exactly one artifact forever.
+const INSTALL_BUNDLE_SNAPSHOT = (() => {
+  const p = require('node:path');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const repoRoot = p.resolve(process.cwd(), '..', '..');
+  const distDir = p.join(repoRoot, 'dist');
+  const hostAgentBin = p.join(distDir, 'host-agent');
+  const invmAgentBin = p.join(distDir, 'invm-agent');
+  let root = '';
+  try {
+    if (!fs.existsSync(hostAgentBin) || !fs.existsSync(invmAgentBin)) {
+      throw new Error('dist/{host-agent,invm-agent} missing');
+    }
+    if (!hostAgentCarriesSourceVersion(hostAgentBin, SOURCE_VERSION)) {
+      throw new Error('host-agent source version does not match control plane');
+    }
+    root = fs.mkdtempSync(p.join(os.tmpdir(), 'pt-install-bundle-'));
+    const binStage = p.join(root, 'bin');
+    fs.mkdirSync(binStage, { recursive: true });
+    fs.copyFileSync(hostAgentBin, p.join(binStage, 'host-agent'));
+    fs.copyFileSync(invmAgentBin, p.join(binStage, 'invm-agent'));
+    fs.chmodSync(p.join(binStage, 'host-agent'), 0o755);
+    fs.chmodSync(p.join(binStage, 'invm-agent'), 0o755);
+    const vmlinuxBin = p.join(distDir, 'vmlinux');
+    if (fs.existsSync(vmlinuxBin)) {
+      fs.copyFileSync(vmlinuxBin, p.join(binStage, 'vmlinux'));
+      fs.chmodSync(p.join(binStage, 'vmlinux'), 0o644);
+    }
+    const bundlePath = p.join(root, 'source.tar.gz');
+    const proc = Bun.spawnSync([
+      'tar', '-czf', bundlePath,
+      '-C', p.dirname(VERSION_FILE_PATH), './VERSION',
+      '-C', root, './bin',
+      '-C', repoRoot, './infra',
+    ]);
+    if (proc.exitCode !== 0) throw new Error(`tar exited ${proc.exitCode}`);
+    fs.rmSync(binStage, { recursive: true, force: true });
+    const size = fs.statSync(bundlePath).size;
+    process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
+    return { path: bundlePath, size, error: '' };
+  } catch (error: any) {
+    if (root) { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} }
+    const reason = error?.message ?? String(error);
+    console.error(`[control-plane] host install bundle unavailable: ${reason}`);
+    return { path: '', size: 0, error: reason };
+  }
+})();
+
 // Host install bundle: pre-built host-agent + invm-agent binaries + just
 // the infra/ scripts a sandbox host actually needs. A sandbox host doesn't
 // need the rest of the repo (apps/, packages/, research/...), and doesn't
@@ -461,73 +516,23 @@ app.get('/install/source.tar.gz', async (c) => {
   // the token is consumed by /internal/hosts/register, not by the download.
   const denied = await denyUnlessBootstrapped(c);
   if (denied) return c.text(denied, 403);
-  // Repo root: CP runs from /opt/platinum/apps/api (per the systemd unit),
-  // so the source tree is two levels up. Streamed with tar | gzip — no
-  // intermediate file, scales to 100 MB+ without buffering.
-  const apiCwd = process.cwd();
-  const path = await import('node:path');
-  const fs = await import('node:fs');
-  const os = await import('node:os');
-  const repoRoot = path.resolve(apiCwd, '..', '..');
-  const distDir = path.join(repoRoot, 'dist');
-  // Verify pre-built binaries exist. They're built by the deploy pipeline
-  // and dropped at /opt/platinum/dist/{host-agent,invm-agent}. Fail loud
-  // if they're missing — a fresh host can't bootstrap without them.
-  const hostAgentBin = path.join(distDir, 'host-agent');
-  const invmAgentBin = path.join(distDir, 'invm-agent');
-  if (!fs.existsSync(hostAgentBin) || !fs.existsSync(invmAgentBin)) {
-    return c.text('install bundle not ready: dist/{host-agent,invm-agent} missing on CP', 503);
+  const expected = c.req.header('x-platinum-expected-version') ?? '';
+  if (expected !== SOURCE_VERSION) {
+    return new Response('install bundle version mismatch', {
+      status: 409,
+      headers: { 'content-type': 'text/plain', 'cache-control': 'no-store', 'x-platinum-version': SOURCE_VERSION },
+    });
   }
-  // Write to a tmp file then stream — Bun's ReadableStream-from-spawn
-  // truncated at the pipe buffer in prod; on-disk is bulletproof.
-  const tmpFile = path.join(os.tmpdir(), `pt-bundle-${Date.now()}-${Math.random().toString(36).slice(2,8)}.tar.gz`);
-  const versionDir = path.dirname(VERSION_FILE_PATH);
-  // Layout: ./VERSION (from versionDir), ./bin/* (from distDir), ./infra/*
-  // (from repoRoot). The three -C blocks let one tar call lay each subtree
-  // at the right path inside the archive.
-  const binStage = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-bin-'));
-  fs.mkdirSync(path.join(binStage, 'bin'), { recursive: true });
-  fs.copyFileSync(hostAgentBin, path.join(binStage, 'bin', 'host-agent'));
-  fs.copyFileSync(invmAgentBin, path.join(binStage, 'bin', 'invm-agent'));
-  fs.chmodSync(path.join(binStage, 'bin', 'host-agent'), 0o755);
-  fs.chmodSync(path.join(binStage, 'bin', 'invm-agent'), 0o755);
-  // Ship the guest vmlinux INSIDE the bundle when present. install.sh
-  // prefers this over running get-vmlinux.sh (which 404'd on the upstream
-  // azureedge URL during the waw-3 install and silently fell back to the
-  // local host kernel — version mismatch with the rootfs's baked modules
-  // → vsock-timeout on every cold boot). The vmlinux file is cached at
-  // /opt/platinum/dist/vmlinux on the CP; ~15 MB so the bundle grows from
-  // ~12 MB → ~27 MB which is fine. If the file isn't present on the CP
-  // (cold deploy), install.sh falls back to get-vmlinux.sh.
-  const vmlinuxBin = path.join(distDir, 'vmlinux');
-  if (fs.existsSync(vmlinuxBin)) {
-    fs.copyFileSync(vmlinuxBin, path.join(binStage, 'bin', 'vmlinux'));
-    fs.chmodSync(path.join(binStage, 'bin', 'vmlinux'), 0o644);
+  if (!INSTALL_BUNDLE_SNAPSHOT.path) {
+    return c.text('install bundle not ready for this control-plane release', 503);
   }
-  const proc = Bun.spawn(
-    [
-      'tar', '-czf', tmpFile,
-      '-C', versionDir, './VERSION',
-      '-C', binStage,   './bin',
-      '-C', repoRoot,   './infra',
-    ],
-    { stdout: 'inherit', stderr: 'inherit' },
-  );
-  const exitCode = await proc.exited;
-  try { fs.rmSync(binStage, { recursive: true, force: true }); } catch {}
-  if (exitCode !== 0) {
-    try { fs.unlinkSync(tmpFile); } catch {}
-    return c.text(`tar exited ${exitCode}`, 500);
-  }
-  const stat = fs.statSync(tmpFile);
-  setTimeout(() => { try { fs.unlinkSync(tmpFile); } catch {} }, 10 * 60 * 1000);
-  return new Response(Bun.file(tmpFile) as any, {
+  return new Response(Bun.file(INSTALL_BUNDLE_SNAPSHOT.path) as any, {
     headers: {
       'content-type': 'application/gzip',
       'cache-control': 'no-store',
       'content-disposition': 'attachment; filename="platinum-host-bundle.tar.gz"',
       'x-platinum-version': SOURCE_VERSION,
-      'content-length': String(stat.size),
+      'content-length': String(INSTALL_BUNDLE_SNAPSHOT.size),
     },
   });
 });
@@ -586,8 +591,16 @@ app.get('/install.sh', async (c) => {
   ] as const;
   const volumeHostValues = volumeHostKeys.map((key) => [key, process.env[key] ?? ''] as const);
   const configuredVolumeHostValues = volumeHostValues.filter(([, value]) => value.length > 0);
-  if (configuredVolumeHostValues.length !== 0 && configuredVolumeHostValues.length !== volumeHostKeys.length) {
-    return c.text('host installer unavailable: Shared Volume storage configuration is incomplete', 503);
+  const volumeStorage = sharedVolumeS3Cfg(process.env);
+  if (configuredVolumeHostValues.length !== 0
+    && (configuredVolumeHostValues.length !== volumeHostKeys.length || !volumeStorage)) {
+    return c.text('host installer unavailable: Shared Volume storage configuration is incomplete or invalid', 503);
+  }
+  if (cfgBool(K.SHARED_VOLUMES_ENABLED) && !volumeStorage) {
+    // Once the global feature is enabled, every newly enrolled host must be
+    // able to advertise the matching capability. Feature-off/self-hosted
+    // installations remain valid without an unrelated object-store lane.
+    return c.text('host installer unavailable: complete isolated Shared Volume storage configuration is required', 503);
   }
   if (configuredVolumeHostValues.some(([, value]) => /[\r\n\0]/.test(value))) {
     return c.text('host installer unavailable: Shared Volume storage configuration is invalid', 503);
@@ -679,6 +692,7 @@ if [ -n "\$MIG_KEY" ]; then
 fi
 
 ` : '';
+  const installerSourceVersionB64 = Buffer.from(SOURCE_VERSION, 'utf8').toString('base64');
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
@@ -688,6 +702,7 @@ set -euo pipefail
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
+EXPECTED_SOURCE_VERSION="\$(printf %s '${installerSourceVersionB64}' | base64 -d)"
 # Region/zone via positional args — sudo strips env vars by default, so
 # \`PT_REGION=foo sudo bash ...\` silently lands the host as eu-west. Passing
 # them after API_URL is sudo-safe. Env vars still work if set INSIDE the
@@ -699,7 +714,6 @@ INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
-echo "[install]   token    = \${TOKEN:0:12}…"
 echo "[install]   target   = $INSTALL_DIR"
 
 # Pre-flight
@@ -807,19 +821,47 @@ apt-get update -qq
 apt-get install -y -q curl tar gzip
 mkdir -p "$INSTALL_DIR"
 echo "[install] fetching host bundle from $API_URL/install/source.tar.gz"
-curl --fail --show-error --silent --location \\
-  -H "Authorization: Bearer $TOKEN" \\
-  "$API_URL/install/source.tar.gz" \\
-  | tar xz -C "$INSTALL_DIR"
+BUNDLE_READY=0
+for BUNDLE_ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  BUNDLE_FILE=\$(mktemp)
+  BUNDLE_HEADERS=\$(mktemp)
+  BUNDLE_AGENT=\$(mktemp)
+  if curl --fail --show-error --silent --location \\
+      --connect-timeout 10 --max-time 300 \\
+      -D "$BUNDLE_HEADERS" -o "$BUNDLE_FILE" \\
+      -H "Authorization: Bearer $TOKEN" \\
+      -H "X-Platinum-Expected-Version: $EXPECTED_SOURCE_VERSION" \\
+      "$API_URL/install/source.tar.gz"; then
+    RESPONSE_VERSION=\$(awk 'BEGIN { IGNORECASE=1 } /^x-platinum-version:/ { sub(/\r$/, ""); sub(/^[^:]*:[[:space:]]*/, ""); v=$0 } END { print v }' "$BUNDLE_HEADERS")
+    ARCHIVE_VERSION=\$(tar -xOf "$BUNDLE_FILE" ./VERSION 2>/dev/null | sed -n '1p' || true)
+    tar -xOf "$BUNDLE_FILE" ./bin/host-agent > "$BUNDLE_AGENT" 2>/dev/null || true
+    AGENT_VERSION=\$(LC_ALL=C grep -aoE 'git:[0-9a-f]{12}(-dirty)?' "$BUNDLE_AGENT" 2>/dev/null | sort -u || true)
+    if [ -s "$BUNDLE_AGENT" ] \\
+        && [ "$RESPONSE_VERSION" = "$EXPECTED_SOURCE_VERSION" ] \\
+        && [ "$ARCHIVE_VERSION" = "$EXPECTED_SOURCE_VERSION" ] \\
+        && [ "$AGENT_VERSION" = "$EXPECTED_SOURCE_VERSION" ]; then
+      BUNDLE_READY=1
+    fi
+  fi
+  rm -f "$BUNDLE_HEADERS" "$BUNDLE_AGENT"
+  [ "$BUNDLE_READY" = 1 ] && break
+  rm -f "$BUNDLE_FILE"
+  echo "[install] bundle attempt $BUNDLE_ATTEMPT did not match $EXPECTED_SOURCE_VERSION; retrying another control-plane listener"
+  sleep 2
+done
+if [ "$BUNDLE_READY" != 1 ]; then
+  echo "[install] FATAL: no control-plane listener served one exact $EXPECTED_SOURCE_VERSION host artifact" >&2
+  exit 1
+fi
+tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"
+rm -f "$BUNDLE_FILE"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
 
 # Record installed version (from ./VERSION shipped inside the tarball) so
 # operators + the topology dashboard can detect drift between hosts.
-if [ -f "$INSTALL_DIR/VERSION" ]; then
-  mkdir -p /etc/platinum
-  cp "$INSTALL_DIR/VERSION" /etc/platinum/install-version
-  echo "[install] version: \$(head -n1 /etc/platinum/install-version)"
-fi
+mkdir -p /etc/platinum
+cp "$INSTALL_DIR/VERSION" /etc/platinum/install-version
+echo "[install] version: \$(sed -n '1p' /etc/platinum/install-version)"
 
 # host-agent goes to /usr/local/bin — outside the XFS mount, install it now.
 install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
@@ -926,6 +968,15 @@ ${vsockEnv}EOF
 chmod 0600 /etc/platinum/host.env
 umask 022
 
+# Converge the Shared Volume runtime before this host can register on reboot.
+# /install.sh used to bypass host-install.sh's pinned rclone/FUSE/AppArmor
+# contract entirely, leaving newly provisioned hosts healthy for ordinary VMs
+# but permanently ineligible for Shared Volumes.  This helper owns no storage
+# coordinates or credentials and is shared with manual installs and upgrades.
+stage "6b/10 Shared Volume runtime (pinned rclone + FUSE + AppArmor)"
+PT_REPO="$INSTALL_DIR" DATA_ROOT="\${DATA_ROOT:-/var/platinum/data}" \\
+  bash infra/scripts/reconcile-shared-volume-runtime.sh
+
 ${migrateStage}# Authorize the control-plane deploy key (PUBLIC; the private half is the
 # CP_DEPLOY_SSH_KEY GitHub Actions secret) so this host is rollable via the
 # admin "roll host" button / deploy-hosts.yml the MOMENT it registers. Without
@@ -945,7 +996,10 @@ fi
 # Install the shipped unit. No drop-in override needed — the unit already
 # points at /etc/platinum/host.env.
 stage "7/10 systemd unit + enable"
-install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+install -m 0644 \
+  infra/systemd/platinum-host-agent.service \
+  infra/systemd/platinum-host-agent-alert.service \
+  /etc/systemd/system/
 systemctl daemon-reload
 # Enable (so it auto-starts on the post-reboot boot) but don't start now —
 # GRUB hardening only applies after reboot, and we don't want to register
@@ -2170,6 +2224,10 @@ app.get('/', (c) => c.json({
   name: 'Platinum',
   description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
   version: '0.1',
+  // This is the per-process manifest used by the CP deployment and host-roll
+  // gates. It is deliberately non-secret and avoids treating a branch name or
+  // an environment-file value as proof of what this listener is serving.
+  sourceVersion: SOURCE_VERSION,
   routes: {
     health: '/health', openapi: '/openapi.json',
     metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
@@ -2196,7 +2254,7 @@ const hiddenApiPrefixes = (): string[] => [
   ...(cfgBool(K.VOLUMES_ENABLED) ? [] : ['/v1/volumes']),
   // The Local endpoints remain available under the master gate. Direct object
   // file operations exist only for Shared Volumes and disappear from the
-  // generated contract when the global private-beta gate is off.
+  // generated contract when the global rollout gate is off.
   ...(!cfgBool(K.SHARED_VOLUMES_ENABLED) && cfgBool(K.VOLUMES_ENABLED)
     ? ['/v1/volumes/{id}/files']
     : []),
@@ -2819,9 +2877,14 @@ if (healthPort > 0) {
     port: healthPort,
     hostname: '127.0.0.1',
     async fetch() {
+      const version = {
+        version: SOURCE_VERSION,
+        sourceVersion: SOURCE_VERSION,
+        sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED),
+      };
       try { await sql`select 1`; }
-      catch { return Response.json({ status: 'db_unreachable', version: SOURCE_VERSION }, { status: 503 }); }
-      return Response.json({ status: shuttingDown ? 'draining' : 'ok', version: SOURCE_VERSION });
+      catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
+      return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
     },
   });
   console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);

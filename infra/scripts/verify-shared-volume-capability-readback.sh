@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Read the control plane's authoritative accepted host capability after ONE
+# host roll.  The host-side journal says a request was accepted; this verifies
+# the transactional row that scheduler admission will actually read.
+set -euo pipefail
+
+CP_TARGET="${CP_TARGET:?CP_TARGET is required}"
+HOST_TARGET="${HOST_TARGET:?HOST_TARGET is required}"
+EXPECTED_AGENT_VERSION="${EXPECTED_AGENT_VERSION:?EXPECTED_AGENT_VERSION is required}"
+EXPECTED_FINGERPRINT="${EXPECTED_FINGERPRINT:-}"
+EXPECTED_SHARED_VOLUME_V="${EXPECTED_SHARED_VOLUME_V:-1}"
+EXPECTED_GATEWAY_V="${EXPECTED_GATEWAY_V:-0}"
+EXPECTED_GATEWAY_FINGERPRINT="${EXPECTED_GATEWAY_FINGERPRINT:-}"
+ROLLOUT_STARTED_AT="${ROLLOUT_STARTED_AT:?ROLLOUT_STARTED_AT is required}"
+SSH_BIN="${SSH_BIN:-ssh}"
+ATTEMPTS="${PT_SHARED_VOLUME_READBACK_ATTEMPTS:-30}"
+SLEEP_SECONDS="${PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS:-2}"
+
+unavailable() { echo "shared-volume-readback: unavailable:$1" >&2; exit "${2:-1}"; }
+[[ "$HOST_TARGET" =~ ^[0-9A-Fa-f:.]+$ ]] || unavailable invalid-host-target 64
+[[ "$EXPECTED_AGENT_VERSION" =~ ^git:[0-9a-f]{12}$ ]] || unavailable invalid-candidate-version 64
+[[ "$EXPECTED_SHARED_VOLUME_V" = 0 || "$EXPECTED_SHARED_VOLUME_V" = 1 ]] || unavailable invalid-shared-volume-version 64
+if [ "$EXPECTED_SHARED_VOLUME_V" = 0 ]; then
+  [ -z "$EXPECTED_FINGERPRINT" ] || unavailable unexpected-storage-fingerprint 64
+else
+  [[ "$EXPECTED_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || unavailable invalid-storage-fingerprint 64
+fi
+[[ "$EXPECTED_GATEWAY_V" = 0 || "$EXPECTED_GATEWAY_V" = 1 ]] || unavailable invalid-gateway-version 64
+[[ "$ROLLOUT_STARTED_AT" =~ ^[0-9]{10,}$ ]] || unavailable invalid-rollout-epoch 64
+[[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ && "$SLEEP_SECONDS" =~ ^[0-9]+$ ]] || unavailable invalid-retry-policy 64
+if [ "$EXPECTED_GATEWAY_V" = 0 ]; then
+  [ -z "$EXPECTED_GATEWAY_FINGERPRINT" ] || unavailable unexpected-gateway-fingerprint 64
+else
+  [[ "$EXPECTED_GATEWAY_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || unavailable invalid-gateway-fingerprint 64
+fi
+
+# HOST_TARGET is constrained above before interpolation.  DATABASE_URL remains
+# root-only on the CP and is expanded only by the remote shell, never echoed.
+remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint, shared_volume_v, COALESCE(shared_volume_config_fingerprint, ''), shared_volume_write_gateway_v, COALESCE(shared_volume_write_gateway_fingerprint, '') FROM hosts WHERE public_ip = '$HOST_TARGET'\""
+for attempt in $(seq 1 "$ATTEMPTS"); do
+  rows="$($SSH_BIN -o BatchMode=yes -o ConnectTimeout=15 "$CP_TARGET" "$remote_query" 2>/dev/null || true)"
+  row_count="$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [ "$row_count" = 1 ]; then
+    IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$rows"
+    if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && [ "$state" = ready ] \
+      && [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] && [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] \
+      && [ "$fingerprint" = "$EXPECTED_FINGERPRINT" ] && [ "$gateway" = "$EXPECTED_GATEWAY_V" ] \
+      && [ "$gateway_fp" = "$EXPECTED_GATEWAY_FINGERPRINT" ]; then
+      echo "shared-volume-readback: ready"
+      exit 0
+    fi
+  fi
+  [ "$attempt" -lt "$ATTEMPTS" ] && sleep "$SLEEP_SECONDS"
+done
+unavailable candidate-ready-fresh-exact-capability-not-accepted

@@ -210,7 +210,7 @@ async function lockBoundCapability(
        `}
        AND v.org_id = c.org_id AND v.type = 'shared' AND v.deletion_completed_at IS NULL
        AND ${options.lifecycleCleanup ? sql`true` : sql`
-         h.shared_volume_v >= ${1} AND h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_VERSION}
+         h.shared_volume_v = ${1} AND h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_VERSION}
          AND h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', 'false') <> 'true'
          AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
@@ -287,7 +287,7 @@ export async function openSharedVolumeWriteGateway(input: { hostId: string; orga
          AND v.org_id = ${preliminary[0].org_id} AND v.type = 'shared' AND v.deletion_completed_at IS NULL
          AND s.org_id = v.org_id AND s.host_id = ${input.hostId}
          AND s.state IN ('running', 'starting', 'resuming', 'restoring') AND s.deleted_at IS NULL
-         AND h.shared_volume_v >= ${1} AND h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_VERSION}
+         AND h.shared_volume_v = ${1} AND h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_VERSION}
          AND h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', 'false') <> 'true'
          AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'

@@ -540,7 +540,7 @@ class _Volumes:
     Local Volumes are host-pinned virtio-blk disks. Shared Volumes are
     object-storage-backed, may attach to multiple sandboxes, and are not
     database/POSIX-transaction storage. Shared operations need the server's
-    per-org private-beta flag in addition to the main volumes flag.
+    per-org rollout flag in addition to the main volumes flag.
     """
 
     def __init__(self, client: "Platinum"):
@@ -684,7 +684,7 @@ class _Volumes:
                 content_type: Optional[str] = None) -> dict[str, Any]:
         """Return a short-lived path-bound Shared Volume download URL.
 
-        Upload presigns are intentionally refused during private beta because
+        Upload presigns are intentionally refused by the current rollout policy because
         they bypass snapshot write barriers and direct upload quota admission.
         """
         if operation != "download":

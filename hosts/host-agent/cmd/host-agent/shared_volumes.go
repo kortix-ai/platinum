@@ -426,6 +426,9 @@ func sharedVolumeConfigFromEnv() (sharedVolumeConfig, error) {
 	if c.Endpoint == "" || c.Region == "" || c.Bucket == "" || c.Prefix == "" || c.AccessKey == "" || c.SecretKey == "" {
 		return sharedVolumeConfig{}, fmt.Errorf("shared volumes require PT_VOLUME_S3_ENDPOINT, PT_VOLUME_S3_REGION, PT_VOLUME_S3_BUCKET, PT_VOLUME_S3_PREFIX, PT_VOLUME_S3_ACCESS_KEY, and PT_VOLUME_S3_SECRET_KEY on the host")
 	}
+	if !validSharedVolumeBucketName(c.Bucket) {
+		return sharedVolumeConfig{}, fmt.Errorf("PT_VOLUME_S3_BUCKET is invalid")
+	}
 	for _, value := range []string{c.Endpoint, c.Region, c.Bucket, c.AccessKey, c.SecretKey} {
 		if strings.ContainsAny(value, "\r\n\x00") {
 			return sharedVolumeConfig{}, fmt.Errorf("shared-volume S3 configuration is invalid")
@@ -445,6 +448,46 @@ func sharedVolumeConfigFromEnv() (sharedVolumeConfig, error) {
 		return sharedVolumeConfig{}, fmt.Errorf("PT_VOLUME_S3_PREFIX %q overlaps CAS PT_S3_PREFIX %q in bucket %q", c.Prefix, casPrefix, c.Bucket)
 	}
 	return c, nil
+}
+
+// Keep this semantic contract aligned with
+// sharedVolumeStorage.validSharedVolumeBucketName and the root-only carrier.
+func validSharedVolumeBucketName(name string) bool {
+	if len(name) < 3 || len(name) > 63 {
+		return false
+	}
+	isLowerOrDigit := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	if !isLowerOrDigit(name[0]) || !isLowerOrDigit(name[len(name)-1]) || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !isLowerOrDigit(c) && c != '.' && c != '-' {
+			return false
+		}
+	}
+	parts := strings.Split(name, ".")
+	if len(parts) == 4 {
+		numeric := true
+		for _, part := range parts {
+			if part == "" {
+				numeric = false
+				break
+			}
+			for i := 0; i < len(part); i++ {
+				if part[i] < '0' || part[i] > '9' {
+					numeric = false
+					break
+				}
+			}
+		}
+		if numeric {
+			return false
+		}
+	}
+	return true
 }
 
 func sharedVolumePrefixesOverlap(a, b string) bool {

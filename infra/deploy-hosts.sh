@@ -100,7 +100,7 @@ file dist/host-agent | grep -q "ELF.*x86-64" \
 if head_sha="$(git rev-parse --short=12 HEAD 2>/dev/null)"; then
 want="git:${head_sha}"
 [ -n "$(git status --porcelain 2>/dev/null | head -1)" ] && want="${want}-dirty"
-got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | head -1)"
+got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=$0 } END { if (first != "") print first }')"
 if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
   echo "dist/host-agent is STALE: built at ${got:-unknown}, rolling ${want}."
   echo "  Rebuild with: infra/build-host-binaries.sh"
@@ -153,6 +153,9 @@ for H in "${HOSTS[@]}"; do
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     volume_carrier='$remote_volume_env'
+    expected_agent='${want:-}'
+    expected_shared_fingerprint='${PT_EXPECT_SHARED_VOLUME_FINGERPRINT:-}'
+    expected_shared_gateway_v='${PT_EXPECT_SHARED_VOLUME_GATEWAY_V:-0}'
     cleanup_volume_carrier() { [ -z \"\$volume_carrier\" ] || sudo rm -f \"\$volume_carrier\"; }
     trap cleanup_volume_carrier EXIT
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
@@ -180,6 +183,15 @@ for H in "${HOSTS[@]}"; do
       }
       echo \"    Shared Volume config gate: six keys installed; host.env mode 0600\"
     fi
+    # Repair and prove the host runtime before replacing either agent binary.
+    # A first-roll mirror/AppArmor/FUSE failure then leaves the currently
+    # running agent and its on-disk executable on the old known-good version.
+    shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+    shared_data_root=\${shared_data_root:-/var/platinum/data}
+    sudo env PT_REPO=/opt/platinum DATA_ROOT="\$shared_data_root" \
+      /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
+    echo "    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready"
+
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -394,6 +406,13 @@ for H in "${HOSTS[@]}"; do
       pgrep -af '[h]ost-agent' || true
       echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
     fi
+    if [ -n "\$expected_agent" ]; then
+      actual_agent=\$(strings /usr/local/bin/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=\$0 } END { if (first != "") print first }')
+      if [ "\$actual_agent" != "\$expected_agent" ]; then
+        echo \"    GATE FAIL: host-agent binary version mismatch (expected \$expected_agent, found \${actual_agent:-unknown})\"; exit 28
+      fi
+      echo \"    host-agent binary gate: \$actual_agent\"
+    fi
     sleep 4   # let recoverRunningVMs() finish and log
     core_limit=\$(sudo systemctl show platinum-host-agent --property=LimitCORE --value)
     swap_limit=\$(sudo systemctl show platinum-host-agent --property=MemorySwapMax --value)
@@ -413,6 +432,25 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: host-agent could not publish protected-secret capability\"; exit 20
     fi
     echo \"    secret carrier process gate: LimitCORE=0 MemorySwapMax=0; credential arena armed; initial capability heartbeat accepted\"
+    if [ -n "\$expected_shared_fingerprint" ]; then
+      shared_cap_line=""
+      for _ in \$(seq 1 24); do
+        shared_cap_line=\$(journalctl -u platinum-host-agent --since "@\$restart_epoch" --no-pager 2>/dev/null \\
+          | grep '\[shared-volume\] capability heartbeat accepted:' | tail -1)
+        [ -n "\$shared_cap_line" ] && break
+        sleep 1
+      done
+      expected_shared_line="sharedVolumeV=1 storageFingerprint=\$expected_shared_fingerprint gatewayV=\$expected_shared_gateway_v"
+      if ! printf '%s\n' "\$shared_cap_line" | grep -Fq "\$expected_shared_line"; then
+        printf '%s\n' "\$shared_cap_line"
+        echo \"    GATE FAIL: control plane did not accept the exact fresh Shared Volume capability\"; exit 29
+      fi
+      if [ "\$expected_shared_gateway_v" = 0 ] && ! printf '%s\n' "\$shared_cap_line" | grep -Fq 'gatewayFingerprint=null'; then
+        printf '%s\n' "\$shared_cap_line"
+        echo \"    GATE FAIL: Shared Volume gateway advertised unexpectedly while the rollout requires v0\"; exit 30
+      fi
+      echo \"    Shared Volume capability gate: CP accepted v1 with exact storage fingerprint; gateway v\$expected_shared_gateway_v\"
+    fi
     post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     # recoverRunningVMs() re-scans /var/platinum/data/vms/sbx_*/api.sock and re-adopts
     # every LIVE session VM; its count is authoritative. Detect that the recovery

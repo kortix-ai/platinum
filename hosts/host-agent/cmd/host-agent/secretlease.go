@@ -2158,10 +2158,11 @@ func publishSecretsCapability() error {
 		// close the chunk sweep's gate every time secrets are republished.
 		"casTrashV": cas.TrashWireVersion,
 	}
-	addSharedVolumeCapability(body)
+	sharedCapabilityReason := addSharedVolumeCapability(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		return err
 	}
+	noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 	noteAcceptedSecretsCapability(advertisedSecretsV)
 	noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 	return nil

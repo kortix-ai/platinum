@@ -123,7 +123,7 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
 }
 
 export interface OpenApiFeatureOptions {
-  /** Global private-beta gate. Per-org authorization is still enforced at runtime. */
+  /** Global rollout gate. Per-org authorization is still enforced at runtime. */
   sharedVolumes?: boolean;
 }
 
@@ -131,7 +131,7 @@ function requestBodyFor(key: string, features: OpenApiFeatureOptions): Record<st
   const registered = REQUEST_BODIES[key];
   if (!registered || features.sharedVolumes !== false) return registered;
   // The Local product remains public under the master volumes gate. When the
-  // Shared private-beta gate is globally off, keep the mixed endpoints but do
+  // Shared rollout gate is globally off, keep the mixed endpoints but do
   // not advertise Shared-only enum values or attachment fields in their schema.
   const body = structuredClone(registered) as any;
   if (key === 'POST /v1/volumes') {
