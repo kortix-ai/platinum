@@ -616,3 +616,57 @@ and the collision cannot arise.
 two sandboxes cannot collide" — asserting the very guarantee that does not hold.
 It now proves the real property instead: two hosts handing out the SAME guest
 address still produce distinct node ids.
+
+## A fleet is per ORG. Peering is per HOST. That mismatch is fine, and here is why
+
+celld discovers fleet members by listing `orgs/<org>/nodes/` — measured from a
+live run, and there is no host component in that prefix. The peer allowlist only
+ever opens paths between sandboxes **on one host**, because a bridge drop is the
+only thing it can lift. So an org whose cells the scheduler places on two hosts
+gets ONE fleet whose members cannot all reach each other.
+
+That looked like it might be fatal. `TestNoEnsembleWithoutThePeerAllowlist`
+already shows what an unreachable member does when it is the ONLY peer: the
+ensemble opens from the bucket and degrades to bucket acks, ~4 ms becoming
+~165 ms. If an unreachable member dragged down the reachable ones too, cross-VM
+peering would only pay off when an org's cells happened to land together — and
+nothing makes them land together.
+
+**Measured, three nodes, one org: it does not.** A and B peered on this host, C
+registered in the same fleet and deliberately unreachable, standing in for a
+cell on another host:
+
+```
+A: ensemble open  epoch=1  members={"xh-b","xh-c"}
+A: DEGRADED       epoch=1  why="gray follower xh-c evicted"
+A: ensemble open  epoch=2  members={"xh-b"}          <- fleet acks, held
+
+B: ensemble open  epoch=3  members={"xh-a","xh-c"}
+B: DEGRADED       epoch=3  why="gray follower xh-c evicted"
+B: ensemble open  epoch=4  members={"xh-a"}          <- fleet acks, held
+
+C: ensemble open  epoch=1  members={"xh-a","xh-b"}
+C: DEGRADED       epoch=1  why="correlated member stall; suspecting ourselves"
+```
+
+celld **re-forms**. It evicts the member it cannot reach, opens a new epoch with
+the ones it can, and fleet acks continue between them. The isolated node falls
+back to bucket acks for itself, which is correct — it has no peer, and bucket
+acks are exactly what a lone cell should get.
+
+So the scope mismatch is safe: **an org's cells may span hosts. Those co-located
+keep fleet acks; a lone cell elsewhere runs on bucket acks.** No host affinity is
+required, which is worth knowing because adding it would have constrained the
+scheduler for every cell in the fleet.
+
+### And it explains the transient
+
+The degrade-then-reopen above is the SAME shape as the transient that made the
+boundary test flap: open with everyone, evict who cannot be reached, reopen at a
+new epoch. It is not a fault, it is formation — which is exactly why that test
+now asks whether the tier is up at the END rather than whether it ever dipped.
+
+Note also a second degrade reason, distinct from `gray follower … evicted`:
+`correlated member stall; suspecting ourselves`, which is what a node says when
+it is the one that cannot reach anybody. Three causes now produce a degrade, and
+they mean different things — see the correction earlier in this file.

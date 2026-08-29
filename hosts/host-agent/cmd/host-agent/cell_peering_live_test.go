@@ -36,6 +36,12 @@ const (
 	liveNS1, liveNS2   = "ptlive1", "ptlive2"
 	liveTap1, liveTap2 = "pt-tap-9001", "pt-tap-9002"
 	liveIP1, liveIP2   = "10.42.90.1", "10.42.90.2"
+	// A third guest, used only by the cross-host test below: it stands in for a
+	// cell of the SAME ORG that the scheduler placed on a DIFFERENT host, so it
+	// shares the bucket fleet prefix and is deliberately never peered.
+	liveNS3  = "ptlive3"
+	liveTap3 = "pt-tap-9003"
+	liveIP3  = "10.42.90.3"
 )
 
 func liveRun(t *testing.T, name string, args ...string) (string, error) {
@@ -130,13 +136,13 @@ func liveScrub(t *testing.T) []string {
 	var left []string
 	for attempt := 0; attempt < 20; attempt++ {
 		left = nil
-		for _, tap := range []string{liveTap1, liveTap2} {
+		for _, tap := range []string{liveTap1, liveTap2, liveTap3} {
 			liveRun(t, "ip", "link", "del", tap)
 			if out, _ := liveRun(t, "ip", "link", "show", tap); out != "" && !strings.Contains(out, "does not exist") {
 				left = append(left, "link "+tap)
 			}
 		}
-		for _, ns := range []string{liveNS1, liveNS2} {
+		for _, ns := range []string{liveNS1, liveNS2, liveNS3} {
 			liveRun(t, "ip", "netns", "del", ns)
 			if out, _ := liveRun(t, "ip", "netns", "list"); strings.Contains(out, ns) {
 				left = append(left, "netns "+ns)
@@ -1304,4 +1310,171 @@ func TestAdmissionCapAgainstRealCelldLoad(t *testing.T) {
 		t.Fatalf("a legitimate burst reached the cap (peak %d >= %d) — the limit is throttling normal work, not bounding abuse",
 			peak, cellS3MaxInFlightPerSandbox)
 	}
+}
+
+// THE SCOPE MISMATCH: a celld fleet is per ORG, peering is per HOST.
+//
+// celld discovers fleet members by listing `orgs/<org>/nodes/` — measured from a
+// live run, and there is no host component in that prefix. The peer allowlist,
+// by contrast, only ever opens paths BETWEEN SANDBOXES ON ONE HOST, because a
+// bridge drop is the only thing it can lift (peerGroups.ts: "same org · runtime
+// = 'cell' · state = 'running' · same host").
+//
+// So an org whose cells the scheduler places on two hosts gets ONE fleet whose
+// members cannot all reach each other. TestNoEnsembleWithoutThePeerAllowlist
+// already proves what an unreachable member does when it is the ONLY peer: the
+// ensemble opens from the bucket and degrades to bucket acks, and every durable
+// write goes from ~4 ms to ~165 ms.
+//
+// What nothing tested is the MIXED case, which is the one that actually occurs:
+// two cells peered on this host, a third registered in the same fleet from
+// another host and unreachable. If the unreachable member drags the reachable
+// pair down, then cross-VM peering only delivers its durability when an org's
+// cells happen to land together — and nothing makes them land together.
+//
+// This test answers that, and the answer decides whether host affinity is
+// required for the cell runtime or merely nice.
+func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
+	if os.Getenv("PT_L2_LIVE") != "1" || os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("needs PT_L2_LIVE=1 + PT_CELL_LIVE=1 + PT_S3_* + celld")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	celldBin := os.Getenv("PT_CELLD_BIN")
+	if celldBin == "" {
+		celldBin = "/usr/local/bin/celld"
+	}
+	if _, err := os.Stat(celldBin); err != nil {
+		t.Skipf("celld not at %s", celldBin)
+	}
+
+	liveTopology(t)
+	// The third guest, built exactly like the other two but never peered.
+	liveMust(t, "ip", "netns", "add", liveNS3)
+	liveMust(t, "ip", "link", "add", liveTap3, "type", "veth", "peer", "name", "eth0", "netns", liveNS3)
+	liveMust(t, "ip", "link", "set", liveTap3, "master", l2iso.BridgeIface)
+	liveMust(t, "ip", "link", "set", liveTap3, "up")
+	liveMust(t, "ip", "netns", "exec", liveNS3, "ip", "addr", "add", liveIP3+"/16", "dev", "eth0")
+	liveMust(t, "ip", "netns", "exec", liveNS3, "ip", "link", "set", "eth0", "up")
+	liveMust(t, "ip", "netns", "exec", liveNS3, "ip", "link", "set", "lo", "up")
+	liveMust(t, "ip", "netns", "exec", liveNS3, "ip", "route", "add", "default", "via", hostGwIP)
+
+	resetCellS3(t)
+	if err := startCellS3Gateway(cfg); err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	t.Cleanup(func() {
+		cellS3StartMu.Lock()
+		if cellS3Server != nil {
+			_ = cellS3Server.Close()
+			cellS3Server = nil
+		}
+		cellS3StartMu.Unlock()
+	})
+
+	// ONE org, three cells. That is the whole point: they share a fleet prefix.
+	org := liveOrg(t, cfg, fmt.Sprintf("xhost%d", time.Now().UnixNano()%100000))
+	t.Logf("org prefix under test: %s", cellS3Prefix(org))
+	idA := mustMintCellS3(t, "sbx_xh_a", org, liveIP1)
+	idB := mustMintCellS3(t, "sbx_xh_b", org, liveIP2)
+	idC := mustMintCellS3(t, "sbx_xh_c", org, liveIP3)
+
+	// The CP peers ONLY A and B — they are the two on this host. C is on another
+	// host as far as the allowlist is concerned, so it is in no group.
+	setVMsByID(t, map[string]*vmEntry{
+		"sbx_xh_a": {tapName: liveTap1, ip: liveIP1},
+		"sbx_xh_b": {tapName: liveTap2, ip: liveIP2},
+	})
+	setPeerGroups([]peerGroupWire{{ID: org, Sandboxes: []string{"sbx_xh_a", "sbx_xh_b"}}})
+	reconcilePeerSets()
+
+	// celld exits at startup against a fleet with no deployment, so deploy one
+	// first — through the GATEWAY, from inside ns1, using A's own identity.
+	// (From the root namespace the gateway answers 403, correctly: the identity
+	// is bound to the guest's address.)
+	project := os.Getenv("PT_CELL_WORKER")
+	if project == "" {
+		project = "/worker"
+	}
+	if _, err := os.Stat(project); err != nil {
+		t.Skipf("no worker project at %s", project)
+	}
+	envA := cellS3GuestEnv(idA, cfg)
+	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
+		"--bucket", "s3://"+cfg.Bucket,
+		"--endpoint", envA["CELLD_ENDPOINT"],
+		"--region", cfg.Region)
+	dep.Env = append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+idA.AccessKey,
+		"AWS_SECRET_ACCESS_KEY="+idA.SecretKey,
+		"AWS_REGION="+cfg.Region)
+	if out, err := dep.CombinedOutput(); err != nil {
+		t.Fatalf("celld deploy through the gateway failed: %v\n%s", err, out)
+	}
+
+	cA, logA := liveStartCelld(t, liveNS1, liveIP1, idA, cfg, celldBin, "xh-a")
+	t.Cleanup(func() { _ = cA.Process.Kill() })
+	cB, logB := liveStartCelld(t, liveNS2, liveIP2, idB, cfg, celldBin, "xh-b")
+	t.Cleanup(func() { _ = cB.Process.Kill() })
+	cC, logC := liveStartCelld(t, liveNS3, liveIP3, idC, cfg, celldBin, "xh-c")
+	t.Cleanup(func() { _ = cC.Process.Kill() })
+
+	const openLine = "fleet acks enabled"
+	const degradedLine = "acks ride the bucket"
+	deadline := time.Now().Add(100 * time.Second)
+	var a, b, c string
+	for time.Now().Before(deadline) {
+		ab, _ := os.ReadFile(logA)
+		bb, _ := os.ReadFile(logB)
+		cb, _ := os.ReadFile(logC)
+		a, b, c = string(ab), string(bb), string(cb)
+		if strings.Contains(a, openLine) && strings.Contains(b, openLine) &&
+			time.Since(deadline.Add(-100*time.Second)) > 45*time.Second {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+
+	for name, log := range map[string]string{"A": a, "B": b, "C": c} {
+		if !strings.Contains(log, "celld listening") {
+			t.Fatalf("node %s never came up:\n%s", name, tailLines(log, 12))
+		}
+	}
+
+	// NOW the shape is measurable — the peer ports are listening. A<->B must be
+	// open and neither may reach C, or this test is not testing what it claims.
+	okAB := liveCanReachFrom(t, liveNS1, liveIP2, "8090")
+	okAC := liveCanReachFrom(t, liveNS1, liveIP3, "8090")
+	t.Logf("ns1->ns2 = %v (peered, must be true), ns1->ns3 = %v (unpeered, must be false)", okAB, okAC)
+	if !okAB || okAC {
+		t.Fatalf("the arrangement is wrong: peered A->B=%v, unpeered A->C=%v", okAB, okAC)
+	}
+
+	// The question: does the peered pair still hold FLEET acks with an
+	// unreachable member of their own fleet registered alongside them?
+	pairHolds := true
+	for name, log := range map[string]string{"A": a, "B": b} {
+		lastOpen := strings.LastIndex(log, openLine)
+		lastDeg := strings.LastIndex(log, degradedLine)
+		if lastOpen < 0 || lastDeg > lastOpen {
+			pairHolds = false
+			t.Logf("node %s is NOT on fleet acks:\n%s", name, ackTierTransitions(log, openLine, degradedLine))
+		}
+	}
+	t.Logf("=== A ===\n%s", ackTierTransitions(a, openLine, degradedLine))
+	t.Logf("=== B ===\n%s", ackTierTransitions(b, openLine, degradedLine))
+	t.Logf("=== C (the other host's cell) ===\n%s", ackTierTransitions(c, openLine, degradedLine))
+
+	if !pairHolds {
+		t.Fatalf("AN ORG'S CELLS ON TWO HOSTS DEGRADE EACH OTHER.\n"+
+			"A and B are peered on this host and reach each other; C shares their fleet prefix "+
+			"(%s) from another host and is unreachable. The peered pair still fell back to bucket "+
+			"acks, so cross-VM peering only delivers its durability when an org's cells happen to "+
+			"land on ONE host — and nothing makes them do that. This needs host affinity for the "+
+			"cell runtime, or a per-host fleet prefix.", cellS3Prefix(org))
+	}
+	t.Log("PASS: the peered pair held fleet acks with an unreachable same-org member registered " +
+		"alongside them — an org's cells may span hosts without degrading the ones that are together")
 }
