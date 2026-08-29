@@ -83,14 +83,17 @@ dbTest('every s.runtime reference in reconciler.ts names a real column', async (
   const { join } = await import('node:path');
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const n = (src.match(/\bs\.runtime\b/g) ?? []).length;
-  // FIVE relocation SELECTs carry s.runtime so the scheduler can honour the
-  // runner-kind gate, plus ONE predicate in claimDueBackups that keeps the
-  // automatic backup sweep to runtimes which declare the snapshot capability
-  // (BACKUP_ELIGIBLE_RUNTIMES) — a cell declares snapshot:false and its state
-  // lives in the bucket, not the rootfs.
+  // EIGHT, and each one is deliberate:
+  //   5  relocation SELECTs, so the scheduler can honour the runner-kind gate
+  //   1  claimDueBackups predicate — the automatic backup sweep is limited to
+  //      runtimes declaring `snapshot` (BACKUP_ELIGIBLE_RUNTIMES); a cell
+  //      declares snapshot:false and its state lives in the bucket
+  //   2  recreateHostManagedReaped — its SELECT list and its predicate. That
+  //      path re-boots a reaped sandbox from its TEMPLATE for runtimes whose
+  //      storage the host manages, which have no backup image to restore
   //
-  // The count is pinned rather than merely non-zero because the typo class this
-  // guards is a column that does not exist, and a new reference should be a
-  // deliberate edit here as well as there.
-  expect(n, 'five relocation SELECTs + the backup-sweep predicate carry s.runtime').toBe(6);
+  // Pinned rather than merely non-zero because the typo class this guards is a
+  // column that does not exist, and a new reference should be a deliberate edit
+  // here as well as there.
+  expect(n, 'five relocation SELECTs + backup sweep + the two in recreateHostManagedReaped').toBe(8);
 });
