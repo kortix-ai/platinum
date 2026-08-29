@@ -249,37 +249,40 @@ What it is NOT is a rolling one. Because the two versions cannot share a fleet,
 — a host-at-a-time roll would produce exactly the mixed fleet the release notes
 forbid. Plan it as a stop, upgrade, start; see RUNBOOK.md.
 
-## A cell is not automatically recovered after host loss
+## Host-loss recovery for a cell is a fresh boot, not a restore
 
-The reconciler's host-loss and failed-start recovery paths relocate a sandbox
-and restore it from its backup. They select on
-`backup_s3_key IS NOT NULL AND last_backup_at IS NOT NULL`, and a cell now has
-neither, because the automatic backup sweep is restricted to runtimes that
-declare the `snapshot` capability.
+`restorePhantomReaped` walks a reaped sandbox back by restoring its BACKUP
+IMAGE, and requires `backup_s3_key IS NOT NULL`. A cell never has one — the
+backup sweep is restricted to runtimes that declare `snapshot` — so for a while
+a cell whose host died was simply never a candidate, and stayed down until
+someone recreated it by hand.
 
-**This is a trade-off, made deliberately, and it is worth stating both halves.**
+Restoring an image would have been the wrong repair regardless. A cell's rootfs
+is a cache; everything that matters is already replicated to `orgs/<org>/`. The
+right recovery is to boot the template again on another host and let celld read
+its own state back out of the bucket.
 
-Excluding cells from the backup sweep is right on its own terms: a cell
-declares `snapshot: false`, the API refuses `/snapshots` and `/archive` on
-exactly that declaration, and the rootfs image duplicates state LTX already
-replicates to `orgs/<org>/` — hourly, per sandbox. An automatic VM-image backup
-is that capability model being contradicted by a cron.
+`recreateHostManagedReaped` does exactly that, for every runtime where
+`storageIsHostManaged` — the same predicate, so a runtime cannot be in one set
+and not the other by an editing slip.
 
-But it costs something that was previously working by accident: with backups,
-a cell whose host died WAS relocated and restored automatically. Without them
-it is skipped, and the sandbox stays down until someone creates a new one. The
-DATA is not the thing at risk — it is in the bucket, minus the measured
-1.5–16% RPO of an unreplicated tail — the SANDBOX is.
+It is a SEPARATE function rather than a branch inside `restorePhantomReaped`,
+deliberately. That one carries the Shared Volume manifest machinery — admission,
+supersession, manifest equality — which exists to keep a restored image
+consistent with the volumes it was captured against. None of it applies to a
+runtime that declares `volumes: false` and restores no image, and threading a
+second mode through it is how the microVM path picks up a bug it never asked
+for.
 
-**The right fix is not to restore cells from a rootfs image.** It is to
-recognise that a runtime whose storage the host manages does not need one: the
-correct recovery is a fresh boot from the template on another host, after which
-celld reads its state back out of `orgs/<org>/`. That is a change to the
-recovery path (which is delicate — manifests, volume attachments, claim
-ordering) and it is NOT in this branch.
+Every fence is kept: the same recoverable marks, the same reap window, the same
+once-per-reap `autoRestoredAt` fence (a later reap re-arms it), the same region
+scope, and the runner-kind gate on re-placement so a cell cannot land on a host
+with no isolate runner.
 
-Until it exists, treat host loss for a cell as operator-visible: the org's cells
-on that host stop, and are recreated rather than recovered.
+**What this does NOT restore** is the unreplicated tail — the 1.5–16% RPO
+measured for host loss. The sandbox comes back and reads what reached the
+bucket; writes that were fleet-acked but not yet in object storage are gone,
+exactly as before.
 
 ## Known ceilings
 

@@ -80,6 +80,23 @@ export const CELL_MANAGED_ENV_KEYS: ReadonlyArray<string> = [
 // Which runtimes have their storage managed this way. Keyed off the runner
 // kind rather than the runtime key, so a second isolate-backed runtime inherits
 // the rule instead of quietly not having it.
+// Runtimes whose host-loss recovery is a FRESH BOOT, not a rootfs restore.
+//
+// restorePhantomReaped walks a reaped sandbox back by restoring its backup
+// image, and requires `backup_s3_key IS NOT NULL`. A runtime whose storage the
+// host manages never has one — its state is not in the rootfs — so it is never
+// a candidate and stays down until a human recreates it.
+//
+// Restoring an image would be the wrong repair anyway: the rootfs of a cell is
+// a cache, and everything that matters is already in orgs/<org>/. The right
+// recovery is to boot the template again on another host and let the runtime
+// read its own state back.
+//
+// Derived from the same predicate, so a runtime cannot be in one set and not
+// the other by an editing mistake.
+export const TEMPLATE_RECOVERABLE_RUNTIMES: ReadonlyArray<string> =
+  Object.keys(RUNTIMES).filter(storageIsHostManaged);
+
 export function storageIsHostManaged(runtimeKey: string): boolean {
   return RUNTIMES[runtimeKey]?.runnerKind === 'isolate';
 }

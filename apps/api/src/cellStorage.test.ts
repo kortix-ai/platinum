@@ -1,12 +1,11 @@
 // A cell's storage settings come from the host, not the caller. These tests are
 // about the second half of that sentence — what happens when the caller tries
 // anyway. See infra/celld/CREDENTIALS.md.
-import { test, expect } from 'bun:test';
+import { test, expect, describe } from 'bun:test';
 import {
-  rejectedCellEnvKeys, storageIsHostManaged,
-  CELL_MANAGED_ENV_KEYS, CELL_CREDENTIAL_ENV_KEYS, CELL_REDIRECT_ENV_KEYS, CELL_CORRECTNESS_ENV_KEYS,
-} from './cellStorage';
-import { RUNTIMES } from './runtimes';
+  rejectedCellEnvKeys, storageIsHostManaged, TEMPLATE_RECOVERABLE_RUNTIMES,
+  CELL_MANAGED_ENV_KEYS, CELL_CREDENTIAL_ENV_KEYS, CELL_REDIRECT_ENV_KEYS, CELL_CORRECTNESS_ENV_KEYS } from './cellStorage';
+import { RUNTIMES, BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 
 test('a microVM is unaffected — it has no host-managed storage', () => {
   expect(storageIsHostManaged('microvm')).toBe(false);
@@ -171,4 +170,34 @@ test('the gate keys off the same predicate the storage rules do', () => {
   // runtime cannot arrive gated for storage but ungated for creation.
   expect(storageIsHostManaged('cell')).toBe(true);
   expect(storageIsHostManaged('microvm')).toBe(false);
+});
+
+// restorePhantomReaped walks a reaped sandbox back by restoring its BACKUP
+// IMAGE and requires backup_s3_key. A runtime whose storage the host manages
+// never has one — the backup sweep is restricted to runtimes declaring
+// `snapshot` — so it was never a candidate and stayed down until a human
+// recreated it. recreateHostManagedReaped covers exactly that set.
+describe('TEMPLATE_RECOVERABLE_RUNTIMES', () => {
+  test('is the host-managed-storage set, derived not hand-listed', () => {
+    for (const key of Object.keys(RUNTIMES)) {
+      expect(TEMPLATE_RECOVERABLE_RUNTIMES.includes(key)).toBe(storageIsHostManaged(key));
+    }
+  });
+
+  test('contains cell — the runtime that has no backup to restore from', () => {
+    expect(TEMPLATE_RECOVERABLE_RUNTIMES).toContain('cell');
+  });
+
+  test('excludes microvm, whose state IS the rootfs and which restores from a backup', () => {
+    expect(TEMPLATE_RECOVERABLE_RUNTIMES).not.toContain('microvm');
+    expect(storageIsHostManaged('microvm')).toBe(false);
+  });
+
+  // The two sets must not overlap: a runtime is either restored from an image
+  // or booted fresh, never both, or two recovery paths race for one row.
+  test('is disjoint from the runtimes the backup sweep covers', () => {
+    for (const k of TEMPLATE_RECOVERABLE_RUNTIMES) {
+      expect(BACKUP_ELIGIBLE_RUNTIMES).not.toContain(k);
+    }
+  });
 });
