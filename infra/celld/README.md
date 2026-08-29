@@ -23,6 +23,68 @@ built a template named `pt-celld`. That is a gate by accident.
 measured, but measured in containers, network namespaces and integration tests.
 Turn the flag on per environment only after it has run on a host.
 
+## Turning it on for an environment
+
+The two things this runtime still needs — a real celld through the real gateway
+ON A HOST, and the control plane seeding peer groups for a running cell pair —
+both need it deployed somewhere. Nothing here is hand-SSH work; the designed
+path is safe and health-gated, and the order matters.
+
+**Which host.** Ask the control plane, do not infer it from a provider console:
+
+```
+curl -sH "Authorization: Bearer $ADMIN_TOKEN" \
+     https://api-dev.platinum.dev/internal/admin/hosts.json
+```
+
+That is the only authority on which hosts an environment owns. Guessing from
+IP adjacency picks the wrong machine — the addresses next to a dev host in the
+provider's range belong to other environments, or to other accounts entirely.
+
+**1. Apply the index first.** `migrations/2026-08-29-cell-peer-group-index.sql`,
+by psql, outside any transaction, AFTER `db:migrate`. Without it the peer read
+still returns correct rows, just slowly (2855 buffers / 8.4 ms per 10 s beat,
+fleet-wide). It is `CONCURRENTLY`, so it does not block writers, but check for
+an INVALID index afterwards — the file says how.
+
+**2. Deploy the control plane.** It auto-deploys blue-green with instant
+rollback. After it, `/v1/runtimes` lists `cell` as `available` — and creating
+one is still refused `501 runtime_not_enabled`, because the flag is off. That
+refusal is the safety property that makes this order work.
+
+**3. Roll the hosts.** `deploy-hosts.yml`, Development only. It restarts the
+host-agent unit, which is why it is deliberate rather than automatic — but
+`deploy-hosts.sh` health-gates every host: the unit must come active, the
+cloud-hypervisor count must not collapse, and the agent must RE-ADOPT its VMs,
+or the whole fleet roll aborts. Host keys are pinned by `ssh-keyscan` at roll
+time, so a host is rollable the moment it registers and there is nothing to
+maintain per host.
+
+After the roll, the host advertises `runnerKinds: ["microvm","isolate"]` on its
+next heartbeat, because it already has `PT_S3_*` for CAS and
+`advertisedRunnerKinds()` keys off exactly that. Confirm it in `hosts.json`
+before going further; a host that does not advertise `isolate` will never be
+given a cell, and `DEFAULT_RUNNER_KINDS` is `['microvm']` so an un-rolled host
+correctly refuses.
+
+**4. Only now flip `flags.cell_runtime_enabled`,** for that environment alone.
+
+**5. Verify, in this order.** Create one cell and check the agent logged
+`[cell-s3] gateway listening`; then create a SECOND cell in the same org on the
+same host and confirm the heartbeat response carries a `peerGroups` entry naming
+both. That second step is the whole of the control-plane half — the datapath
+half is already proven on a real kernel in `cell_peering_live_test.go`.
+
+**Rolling back** is the flag, not a deploy: turning it off refuses new cells
+immediately and leaves existing ones running. A CP rollback is blue-green and
+instant. A host rollback is another roll.
+
+**One thing to know before step 4.** Every host with `PT_S3_*` advertises
+`isolate` after the roll, and every Platinum host has those for CAS. So the
+flag is the ONLY thing standing between a deployed binary and a creatable cell,
+in every environment the binary reaches. That is why it is per-environment and
+why it defaults to false.
+
 ## Use it
 
 
