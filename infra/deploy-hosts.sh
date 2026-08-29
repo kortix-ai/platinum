@@ -266,7 +266,7 @@ for H in "${HOSTS[@]}"; do
     # added import can leave :80 crash-looping while :18048 host health remains
     # green. This caused node-2 to accept new VMs whose exposed URLs all 502'd.
     sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
-    # Older rolls created parts of node_modules as root. `install -d` fixes only
+    # Older rolls created parts of node_modules as root. \`install -d\` fixes only
     # the directory itself, leaving Bun unable to replace root-owned package
     # links (EACCES/EEXIST) and aborting before the agent restart. Normalize the
     # existing dependency tree before the lockfile-pinned install.
@@ -466,7 +466,7 @@ for H in "${HOSTS[@]}"; do
     # seconds later, because recovery runs AFTER the self-test (kvm, tap, data,
     # cloud-hypervisor, virtiofsd, invm-agent, kernel, builder, podman, zstd,
     # host modules). The single-shot grep ran in the gap, saw nothing, printed
-    # `recovered=?` and exited 13. All 31 VMs had in fact been re-adopted, and
+    # \`recovered=?\` and exited 13. All 31 VMs had in fact been re-adopted, and
     # the abort left the fleet half-rolled needing a human to confirm.
     #
     # A false abort here is expensive twice over: it stops the roll AND it

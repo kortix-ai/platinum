@@ -119,5 +119,8 @@ grep -Fq 'new Set(volumeNamespaces).size !== volumeNamespaces.length' "$ENV_SCRI
 ! grep -Fq 'first != ""' "$DEPLOY"
 grep -Fq 'if (length(first)) print first' "$DEPLOY"
 ! sed -n '/TCPKeepAlive=yes "\$H" "/,/"$/p' "$DEPLOY" | grep -Eq '(^|[^\\])"'
+# The remote script is assembled with a double-quoted local SSH argument, so
+# even prose comments must not contain a live local command substitution.
+! sed -n '/TCPKeepAlive=yes "\$H" "/,/"$/p' "$DEPLOY" | sed 's/\\`//g' | grep -F '`'
 
 printf 'verify-shared-volume-rollout-gates: pass\n'

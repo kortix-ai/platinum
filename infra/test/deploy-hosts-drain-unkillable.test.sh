@@ -95,14 +95,14 @@ grep -qE 'if \[ -n "?\$agent_cg"? \] && \[ .*wc -l' <<<"$code" ||
   fail 'the unreadable-probe gate fires when the agent is simply not running'
 
 # stuck_blocks_break: stuck must be part of the condition that ends the wait.
-grep -qE '\[ \$busy -eq 0 \] && \[ \$stuck -eq 0 \]' <<<"$code" ||
+grep -qF '[ "$busy" -eq 0 ] && [ "$stuck" -eq 0 ]' <<<"$code" ||
   fail 'the drain stops waiting without consulting $stuck'
 
 # stuck_never_rolls: the "roll anyway, it retries" escape is only true for ops
 # that DO retry. An orphaned agent does not retry; it strands the host.
-grep -qE '\[ \$drain_i -ge 30 \] && \[ \$stuck -eq 0 \]' <<<"$code" ||
+grep -qF '[ "$drain_i" -ge 30 ] && [ "$stuck" -eq 0 ]' <<<"$code" ||
   fail 'the 300s escape can fire while a thread is unkillable — that is exactly the ams-3 roll'
-grep -qE 'if \[ \$drain_i -eq 180 \]' <<<"$code" ||
+grep -qF 'if [ "$drain_i" -eq 180 ]' <<<"$code" ||
   fail 'no upper bound on the unkillable wait — a genuinely wedged filesystem must reach a human'
 
 # The drain still has to happen BEFORE the restart, or none of it means anything.
