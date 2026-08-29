@@ -9,7 +9,11 @@ set -euo pipefail
 : "${PT_JUICEFS_CACHE_DIR:?}"
 : "${PT_JUICEFS_FREE_SPACE_RATIO:?}"
 systemctl is-active --quiet platinum-juicefs-mount.service
-findmnt -rn -T "$PT_JUICEFS_MOUNT_ROOT" -o FSTYPE | grep -qx 'juicefs'
+# A JuiceFS CE mount is a FUSE mount, so the kernel reports `fuse.juicefs`
+# rather than a bare `juicefs`. Match the same tolerant substring the host
+# agent uses so a healthy mount is never reported as a regression.
+fstype=$(findmnt -rn -T "$PT_JUICEFS_MOUNT_ROOT" -o FSTYPE)
+case "$fstype" in *juicefs*) ;; *) exit 1;; esac
 read -r blocks available <<EOF
 $(df -PB1 "$PT_JUICEFS_CACHE_DIR" | awk 'NR == 2 { print $2, $4 }')
 EOF
