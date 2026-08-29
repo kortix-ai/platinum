@@ -730,3 +730,104 @@ func TestPeerReconcileIsOnTheTickAndNotInsideAntispoof(t *testing.T) {
 		t.Fatal("ensureAntispoof returns early on incomplete coverage; the peer sets must not be gated on it")
 	}
 }
+
+// The CP's cap on membership is POLICY; maxPeerElemsPerHost is this agent's own
+// RESOURCE ceiling, and the agent does not get to assume the CP applied its own.
+//
+// The cost is n², and the loop that spends it is the same one that maintains
+// anti-spoof for every sandbox on the host. So an implausible group does not
+// merely break peering for one org — it stalls source validation for every
+// other tenant on the box, cell or not.
+func TestPeerBudgetBoundsWhatOneHostWillSpend(t *testing.T) {
+	group := func(id string, n int) (peerGroupWire, map[string]*vmEntry) {
+		g := peerGroupWire{ID: id}
+		vmsFor := map[string]*vmEntry{}
+		for i := 0; i < n; i++ {
+			sid := fmt.Sprintf("%s_sbx_%04d", id, i)
+			g.Sandboxes = append(g.Sandboxes, sid)
+			vmsFor[sid] = &vmEntry{
+				tapName: fmt.Sprintf("pt-t-%s-%04d", id, i),
+				ip:      fmt.Sprintf("10.%d.%d.%d", 42+i/65536, (i/256)%256, i%256),
+			}
+		}
+		return g, vmsFor
+	}
+	merge := func(ms ...map[string]*vmEntry) map[string]*vmEntry {
+		out := map[string]*vmEntry{}
+		for _, m := range ms {
+			for k, v := range m {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	resolve := func() []l2iso.PeerGroup {
+		l2Mu.Lock()
+		defer l2Mu.Unlock()
+		return resolvePeerGroups()
+	}
+
+	t.Run("the CP's own worst case passes untouched", func(t *testing.T) {
+		// 32 groups of 8 — exactly PEER_GROUP_MAX_GROUPS x PEER_GROUP_MAX_MEMBERS.
+		var groups []peerGroupWire
+		all := map[string]*vmEntry{}
+		for i := 0; i < 32; i++ {
+			g, v := group(fmt.Sprintf("org%02d", i), 8)
+			groups = append(groups, g)
+			all = merge(all, v)
+		}
+		setVMsByID(t, all)
+		setPeerGroupsForTest(t, groups)
+
+		got := resolve()
+		if len(got) != 32 {
+			t.Fatalf("the agent's ceiling is BELOW the control plane's cap: only %d of 32 groups survived", len(got))
+		}
+		pairs, ips := l2iso.DesiredPeerElems(got)
+		t.Logf("CP worst case = %d elements against a budget of %d", len(pairs)+len(ips), maxPeerElemsPerHost)
+	})
+
+	t.Run("a group past the budget is dropped WHOLE", func(t *testing.T) {
+		g, v := group("huge", 128) // 2*128*127 = 32,512 elements
+		setVMsByID(t, v)
+		setPeerGroupsForTest(t, []peerGroupWire{g})
+
+		got := resolve()
+		if len(got) != 0 {
+			t.Fatalf("a %d-member group costing %d elements was admitted against a budget of %d (kept %d members)",
+				128, peerElemCost(128), maxPeerElemsPerHost, len(got[0].Members))
+		}
+		// Half a group is an allowlist nobody designed; the drop must be total.
+		pairs, ips := l2iso.DesiredPeerElems(got)
+		if n := len(pairs) + len(ips); n != 0 {
+			t.Fatalf("%d elements survived a group that should have been dropped whole", n)
+		}
+	})
+
+	t.Run("an affordable group survives an unaffordable one", func(t *testing.T) {
+		big, bv := group("huge", 128)
+		small, sv := group("small", 4)
+		setVMsByID(t, merge(bv, sv))
+		setPeerGroupsForTest(t, []peerGroupWire{big, small})
+
+		got := resolve()
+		if len(got) != 1 || got[0].ID != "small" {
+			t.Fatalf("the affordable group did not survive: %+v", got)
+		}
+	})
+
+	t.Run("cost counts RESOLVED members, not what the wire claimed", func(t *testing.T) {
+		// A group naming 4096 sandboxes that live on OTHER hosts costs this host
+		// nothing, and must not be dropped on the strength of its own claim.
+		g, _ := group("elsewhere", 4096)
+		here, hv := group("here", 4)
+		g.Sandboxes = append(g.Sandboxes, here.Sandboxes...)
+		setVMsByID(t, hv) // only the 4 local ones resolve
+		setPeerGroupsForTest(t, []peerGroupWire{g})
+
+		got := resolve()
+		if len(got) != 1 || len(got[0].Members) != 4 {
+			t.Fatalf("a group whose members are mostly elsewhere was mis-costed: %+v", got)
+		}
+	})
+}

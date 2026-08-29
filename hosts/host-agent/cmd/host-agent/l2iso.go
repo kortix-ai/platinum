@@ -506,6 +506,41 @@ func peerGroupsEqual(a, b []peerGroupWire) bool {
 // during a migration or a start the CP legitimately knows about a member before
 // or after this agent does, and the next tick converges. A group left with
 // fewer than two resolvable members authorises nothing.
+// The agent's OWN ceiling on peer elements, which is not the control plane's.
+//
+// peerGroups.ts caps membership at 8 and groups at 32, and that cap is a policy
+// decision about what peering should mean. This is a RESOURCE decision about
+// what this host will spend, and the agent does not get to assume the CP
+// applied its own limit — a regression there, or a CP newer than this agent,
+// arrives here as a number.
+//
+// It matters because peer elements grow n², measured:
+//
+//		  8 members ->        112 elements,  25 µs   (the CP's cap)
+//		 64 members ->      8,064 elements,   2.6 ms
+//		256 members ->    130,560 elements,    53 ms
+//	  1024 members ->  2,095,104 elements,   928 ms  -- to BUILD, before nft sees them
+//
+// And the loop this runs in is the same one that maintains ANTI-SPOOF for every
+// sandbox on the host. So an implausible peer group does not merely break
+// peering for one org; it stalls source validation for every other tenant on
+// the box, cell or not. That blast radius is the reason for a ceiling here
+// rather than trust in the sender.
+//
+// 8192 is ~4.5x the CP's worst case (32 groups x 112 = 3,584), so a legitimate
+// widening of the CP's policy does not trip it, while the pathological case
+// stays bounded.
+//
+// Truncation drops WHOLE GROUPS, never part of one: half a group is an
+// allowlist nobody designed, and celld reacts to a peer it cannot reach by
+// reconfiguring its ensemble. Dropping the group entirely puts that org on
+// bucket acks — slower, correct, and the same state it is in today.
+const maxPeerElemsPerHost = 8192
+
+// peerElemCost is what a group of n members costs across both layers: n*(n-1)
+// ordered pairs in the tap set, and the same again in the routed set.
+func peerElemCost(n int) int { return 2 * n * (n - 1) }
+
 func resolvePeerGroups() []l2iso.PeerGroup {
 	if len(peerGroups) == 0 {
 		return nil
@@ -513,6 +548,8 @@ func resolvePeerGroups() []l2iso.PeerGroup {
 	vmsMu.Lock()
 	defer vmsMu.Unlock()
 	out := make([]l2iso.PeerGroup, 0, len(peerGroups))
+	budget := maxPeerElemsPerHost
+	dropped := 0
 	for _, g := range peerGroups {
 		members := make([]l2iso.Binding, 0, len(g.Sandboxes))
 		for _, sid := range g.Sandboxes {
@@ -525,7 +562,24 @@ func resolvePeerGroups() []l2iso.PeerGroup {
 		if len(members) < 2 {
 			continue
 		}
+		// Costed AFTER resolution, because only members this agent actually
+		// bound can produce an element — a group naming a thousand sandboxes
+		// that live on other hosts costs nothing here.
+		cost := peerElemCost(len(members))
+		if cost > budget {
+			dropped++
+			continue
+		}
+		budget -= cost
 		out = append(out, l2iso.PeerGroup{ID: g.ID, Members: members})
+	}
+	if dropped > 0 {
+		// LOUD, and every beat it stays true. An allowlist that silently
+		// authorises less than it was told to is the kind of thing that gets
+		// diagnosed as "celld is slow" for a week.
+		log.Printf("[l2iso] WARN peer element budget %d exhausted: %d group(s) DROPPED and their sandboxes are NOT peered "+
+			"(they fall back to bucket acks). This host resolved more peer members than the control plane should ever send.",
+			maxPeerElemsPerHost, dropped)
 	}
 	return out
 }

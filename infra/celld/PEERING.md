@@ -453,3 +453,43 @@ production cells will occupy. Removed, and `liveOrg` now mints the prefix and
 registers its deletion in the same call, so there is no way to get one without
 also arranging for it to go away. The same rule the host interfaces already
 followed, applied to the bucket: a live test hands back what it borrowed.
+
+## The agent's own ceiling, which is not the control plane's
+
+`peerGroups.ts` caps membership at 8 and groups at 32. That cap is a POLICY
+decision about what peering should mean. It is not a limit on what this host
+will spend, and the agent does not get to assume the CP applied it — a
+regression there, or a CP newer than the agent, arrives as a number.
+
+Peer elements grow n², measured:
+
+| members | elements | build time |
+|---:|---:|---:|
+| 8 (the CP's cap) | 112 | 25 µs |
+| 64 | 8,064 | 2.6 ms |
+| 256 | 130,560 | 53 ms |
+| 1024 | 2,095,104 | 928 ms |
+
+The last figure is the time to BUILD the list, before `nft` has seen a byte of
+it. And the loop that spends it is the same one that maintains ANTI-SPOOF for
+every sandbox on the host. So an implausible peer group does not merely break
+peering for one org — it stalls source validation for every other tenant on the
+box, cell or not. That blast radius is why there is a ceiling here rather than
+trust in the sender.
+
+`maxPeerElemsPerHost = 8192` is ~4.4x the CP's worst case (32 × 8 resolves to
+1,848 elements), so a legitimate widening of policy will not trip it.
+
+Two details that matter:
+
+- **Cost is counted after resolution.** A group naming 4,096 sandboxes that
+  live on other hosts costs this host nothing, and is not dropped on the
+  strength of its own claim.
+- **Truncation drops WHOLE GROUPS.** Half a group is an allowlist nobody
+  designed, and celld reacts to a peer it cannot reach by reconfiguring its
+  ensemble. Dropping the group entirely puts that org on bucket acks — slower,
+  correct, and the state every org is in today.
+
+It logs loudly, every beat it stays true. An allowlist that silently authorises
+less than it was told to is the kind of thing that gets diagnosed as "celld is
+slow" for a week.
