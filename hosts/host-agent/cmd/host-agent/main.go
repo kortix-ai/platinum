@@ -3231,7 +3231,22 @@ func handle(ctx context.Context, c hostCommand) {
 			"capturedAt": time.Now().UTC().Format(time.RFC3339Nano),
 			"format":     "rootfs+meta-v1",
 		})
-		_ = os.WriteFile(metaPath, metaJSON, 0o644)
+		// Checked, not discarded. This write used to be `_ =`, so a failed meta
+		// write (ENOSPC, a transient EIO, a staging dir removed under us) was
+		// silent and the very next line handed tar a filename that did not
+		// exist. The operator then saw
+		//
+		//   backup tar: exit status 2: tar: sbx_….meta.json: Cannot stat:
+		//   No such file or directory
+		//
+		// which blames tar for a failure that happened one line above it, and
+		// hides the real reason (prod 2026-08-29). The backup is not lost — the
+		// sandbox is untouched and the next tick re-captures it — but the error
+		// must name its own cause.
+		if merr := os.WriteFile(metaPath, metaJSON, 0o644); merr != nil {
+			errMsg = fmt.Sprintf("backup meta: write %s: %v", filepath.Base(metaPath), merr)
+			break
+		}
 		// Tars the staged rootfs + meta AND proves the result is readable before we
 		// report the backup taken — see stageBackupTarball.
 		if berr := stageBackupTarball(bkDir, bkPath, filepath.Base(stagingRootfs), filepath.Base(metaPath)); berr != nil {
