@@ -123,4 +123,15 @@ grep -Fq 'if (length(first)) print first' "$DEPLOY"
 # even prose comments must not contain a live local command substitution.
 ! sed -n '/TCPKeepAlive=yes "\$H" "/,/"$/p' "$DEPLOY" | sed 's/\\`//g' | grep -F '`'
 
+# `hosts` has no unique constraint on public_ip and no soft delete, so a
+# reinstall under a fresh host id leaves the old row behind forever. Matching on
+# the address alone returned both rows, the single-row check could never pass,
+# and a host that was ready and exact on every field aborted the whole fleet
+# roll. The query is scoped to the rows that are live for THIS roll instead.
+grep -Fq 'last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)' "$READBACK"
+run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|
+${want_agent}|lost|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
+  echo 'two live rows for one address is ambiguous and must be refused' >&2; exit 1; }
+grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
+
 printf 'verify-shared-volume-rollout-gates: pass\n'
