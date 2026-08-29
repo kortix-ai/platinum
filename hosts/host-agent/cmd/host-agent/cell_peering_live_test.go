@@ -723,14 +723,44 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	// So: after the sustained hold, the last thing each node said about its ack
 	// tier must be that it is ON. A transient that recovered leaves the enable
 	// last; a tier that actually collapsed leaves the degrade last.
-	for name, log := range map[string]string{"A": a, "B": b} {
-		lastOpen := strings.LastIndex(log, openLine)
-		lastDegraded := strings.LastIndex(log, degradedLine)
-		if lastDegraded > lastOpen {
-			t.Fatalf("peered, and node %s ended on a DEGRADE — the tier did not hold.\n"+
-				"ack tier transitions, node A:\n%s\nnode B:\n%s",
-				name, ackTierTransitions(a, openLine, degradedLine), ackTierTransitions(b, openLine, degradedLine))
+	// The hold expires at a FIXED INSTANT, and a degrade landing near it has no
+	// time to re-open before being judged. That is not hypothetical: the
+	// cross-host test measured the recovery shape directly — evict the peer that
+	// cannot be reached, then open a NEW EPOCH with the ones that can, ~250-500 ms
+	// later. Judging at a fixed moment turns that into a coin flip whenever the
+	// two coincide, which is the residual flake this test had left.
+	//
+	// So a node that looks degraded gets a grace period and a re-read. A genuine
+	// collapse stays degraded through it; a transient re-opens, which is exactly
+	// the difference the test is trying to state.
+	settled := func() (string, string, string) {
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			down := ""
+			for _, nb := range []struct {
+				name string
+				log  *string
+			}{{"A", &a}, {"B", &b}} {
+				if strings.LastIndex(*nb.log, degradedLine) > strings.LastIndex(*nb.log, openLine) {
+					down = nb.name
+				}
+			}
+			if down == "" || time.Now().After(deadline) {
+				return down, a, b
+			}
+			time.Sleep(2 * time.Second)
+			if ab, err := os.ReadFile(logA); err == nil {
+				a = string(ab)
+			}
+			if bb, err := os.ReadFile(logB); err == nil {
+				b = string(bb)
+			}
 		}
+	}
+	if down, la, lb := settled(); down != "" {
+		t.Fatalf("peered, and node %s ended on a DEGRADE that did not recover within the grace period "+
+			"— the tier did not hold.\nack tier transitions, node A:\n%s\nnode B:\n%s",
+			down, ackTierTransitions(la, openLine, degradedLine), ackTierTransitions(lb, openLine, degradedLine))
 	}
 	if degraded {
 		// Recovered, but say so out loud: a transient here is the formation
@@ -1423,19 +1453,48 @@ func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
 
 	const openLine = "fleet acks enabled"
 	const degradedLine = "acks ride the bucket"
-	deadline := time.Now().Add(100 * time.Second)
-	var a, b, c string
-	for time.Now().Before(deadline) {
+	// How long to let the three-node fleet settle. Long by default because the
+	// question is CONVERGENCE, not speed: with an unreachable member in the
+	// registry the reachable pair has been seen to oscillate — pair up, evict
+	// the reachable partner, pair with the unreachable one, evict that — and a
+	// short window cannot tell an oscillation from a slow start.
+	window := 150 * time.Second
+	if v := os.Getenv("PT_CELL_HOLD_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			window = time.Duration(n) * time.Second
+		}
+	}
+	up := func(log string) bool {
+		o := strings.LastIndex(log, openLine)
+		return o >= 0 && o > strings.LastIndex(log, degradedLine)
+	}
+	read := func() (string, string, string) {
 		ab, _ := os.ReadFile(logA)
 		bb, _ := os.ReadFile(logB)
 		cb, _ := os.ReadFile(logC)
-		a, b, c = string(ab), string(bb), string(cb)
-		if strings.Contains(a, openLine) && strings.Contains(b, openLine) &&
-			time.Since(deadline.Add(-100*time.Second)) > 45*time.Second {
-			break
+		return string(ab), string(bb), string(cb)
+	}
+	var a, b, c string
+	deadline := time.Now().Add(window)
+	// Settle on the FIRST moment both peered nodes are up together, then hold
+	// that for a while — an oscillation will break the hold, a real convergence
+	// will not.
+	stableSince := time.Time{}
+	for time.Now().Before(deadline) {
+		a, b, c = read()
+		if up(a) && up(b) {
+			if stableSince.IsZero() {
+				stableSince = time.Now()
+			}
+			if time.Since(stableSince) > 30*time.Second {
+				break
+			}
+		} else {
+			stableSince = time.Time{}
 		}
 		time.Sleep(2 * time.Second)
 	}
+	a, b, c = read()
 
 	for name, log := range map[string]string{"A": a, "B": b, "C": c} {
 		if !strings.Contains(log, "celld listening") {
@@ -1454,15 +1513,7 @@ func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
 
 	// The question: does the peered pair still hold FLEET acks with an
 	// unreachable member of their own fleet registered alongside them?
-	pairHolds := true
-	for name, log := range map[string]string{"A": a, "B": b} {
-		lastOpen := strings.LastIndex(log, openLine)
-		lastDeg := strings.LastIndex(log, degradedLine)
-		if lastOpen < 0 || lastDeg > lastOpen {
-			pairHolds = false
-			t.Logf("node %s is NOT on fleet acks:\n%s", name, ackTierTransitions(log, openLine, degradedLine))
-		}
-	}
+	pairHolds := up(a) && up(b) && !stableSince.IsZero() && time.Since(stableSince) > 25*time.Second
 	t.Logf("=== A ===\n%s", ackTierTransitions(a, openLine, degradedLine))
 	t.Logf("=== B ===\n%s", ackTierTransitions(b, openLine, degradedLine))
 	t.Logf("=== C (the other host's cell) ===\n%s", ackTierTransitions(c, openLine, degradedLine))

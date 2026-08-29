@@ -210,10 +210,26 @@ guest                     host gateway                     provider
   |  <-- keys unscoped      |  <-- translates the response    |
 ```
 
-- **Identity is per sandbox**, minted at spawn, revoked at teardown — guest
-  addresses are recycled, so anything keyed to one has to die with it. Bound to
-  the address the CP assigned, which anti-spoof already guarantees a guest cannot
-  forge, so a leaked key only works from the guest it leaked from.
+- **Identity is per sandbox**, minted at spawn, revoked at teardown AND AT STOP
+  — guest addresses are recycled, so anything keyed to one has to die with it.
+  Bound to the address the CP assigned, which anti-spoof already guarantees a
+  guest cannot forge, so a leaked key only works from the guest it leaked from.
+
+  "And at stop" was missing, and its absence broke the sentence before it. A
+  stop releases the sandbox's address back into the allocator — `allocIP` can
+  hand `10.42.X.Y` to a brand-new sandbox while the old one sits stopped — but
+  the identity stayed registered with `GuestIP` still naming that address.
+  Whoever inherited the address inherited the binding, so a leaked credential
+  kept working, from a different sandbox in a different org.
+
+  It takes a prior leak to exploit, which is exactly the situation the source
+  binding exists to contain: the defence lapsed at the moment it was meant to
+  hold. Released on a SUCCESSFUL stop, and deliberately not before one — this is
+  the opposite call from `zeroizeSandbox`, which fires early because a box that
+  fails to stop regains its lease on the next reconcile tick. There is no such
+  backstop here: `prepareCellStorage` re-mints on `sandbox.start` and nowhere
+  else, so releasing ahead of a stop that then failed would strand a RUNNING
+  cell with no storage identity at all.
 - **Every rejection is byte-identical** — no-such-key, bad-signature and
   wrong-source all answer the same, or the gateway becomes an oracle for which
   sandboxes exist.

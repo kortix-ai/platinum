@@ -651,13 +651,40 @@ C: DEGRADED       epoch=1  why="correlated member stall; suspecting ourselves"
 
 celld **re-forms**. It evicts the member it cannot reach, opens a new epoch with
 the ones it can, and fleet acks continue between them. The isolated node falls
-back to bucket acks for itself, which is correct — it has no peer, and bucket
-acks are exactly what a lone cell should get.
+back to bucket acks for itself, which is correct — it has no peer.
 
-So the scope mismatch is safe: **an org's cells may span hosts. Those co-located
-keep fleet acks; a lone cell elsewhere runs on bucket acks.** No host affinity is
-required, which is worth knowing because adding it would have constrained the
-scheduler for every cell in the fleet.
+### CORRECTION: that was one run, and one run was not enough
+
+The paragraph above was written from a single passing run, and stated more than
+a single run can support. A later run of the same test produced this instead —
+node A, which is peered with B and NOT with C:
+
+```
+A: open      epoch=1  members={"xh-b"}                    <- its REACHABLE peer
+A: DEGRADED  epoch=1  why="gray follower xh-b evicted"    <- evicted the reachable one
+A: open      epoch=2  members={"xh-c"}                    <- then formed with the UNREACHABLE one
+A: DEGRADED  epoch=2  why="gray follower xh-c evicted"
+```
+
+That is not a formation transient. A evicted the peer it CAN reach, formed with
+the one it cannot, and ended on bucket acks. With an unreachable same-org member
+in the registry, membership selection can oscillate rather than settle.
+
+So the honest position is: **an unreachable member sometimes destabilises the
+reachable pair, and how often is not yet established.** It matters, because if
+it is common then the cell runtime needs host affinity, or a per-host component
+in the fleet prefix, and neither is in this branch.
+
+Two things confound the numbers so far and are being removed before it is
+measured again: the test judged the tier at a FIXED INSTANT (the same artefact
+that made the boundary test flap — see below), and the tree was edited between
+runs. It now waits for the peered pair to be up TOGETHER and hold that for 30 s
+inside a 150 s window, which an oscillation cannot satisfy and a genuine
+convergence can. `PT_CELL_HOLD_S` overrides the window.
+
+**Until that measurement exists, do not rely on this section.** The safe reading
+is the one the earlier sections already support: two cells peered ON ONE HOST
+hold fleet acks, which is measured many times over.
 
 ### And it explains the transient
 

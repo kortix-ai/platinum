@@ -868,3 +868,52 @@ func TestHostSecretIsWrittenDurably(t *testing.T) {
 		t.Fatal("the pre-rename temp copy of the host secret was left on disk")
 	}
 }
+
+// The source binding is what makes a leaked cell credential useless off-box:
+// CREDENTIALS.md — "Bound to the address the CP assigned ... so a leaked key
+// only works from the guest it leaked from."
+//
+// A STOP breaks that. Stopping releases the sandbox's address back into the
+// allocator (pause_ipreclaim_test.go: "A stop releases the sandbox's address
+// back into the pool, so while the box is stopped allocIP can hand 10.42.X.Y to
+// a brand-new sandbox"), while the cell's identity stayed registered with
+// GuestIP still naming it. Whoever inherited the address inherited the binding.
+//
+// Exploiting it needs a prior leak — which is precisely the situation the
+// binding exists to contain, so leaving it is a defence that lapses exactly
+// when it is meant to hold. releaseCellS3Identity's own comment states the
+// rule: "guest addresses are recycled, so anything keyed to one has to die with
+// it." It was wired only to sandbox.delete.
+//
+// Asserted at source level, the way the delete-path revocation next door is:
+// the ordering relative to the stop is the property, and it cannot be observed
+// by calling the handler.
+func TestStoppingACellReleasesItsAddressBinding(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopCase := strings.Index(string(src), `case "sandbox.stop":`)
+	if stopCase < 0 {
+		t.Fatal("sandbox.stop handler not found")
+	}
+	block := string(src)[stopCase:]
+	if end := strings.Index(block, "\n\tcase \""); end > 0 {
+		block = block[:end]
+	}
+	if !strings.Contains(block, "releaseCellS3Identity(p.SandboxID)") {
+		t.Fatal("sandbox.stop must release this sandbox's address binding: the stop hands its " +
+			"address back to allocIP, and a registered identity still naming that address means a " +
+			"leaked credential works from whoever inherits it")
+	}
+	// AFTER the stop succeeds. prepareCellStorage re-mints on sandbox.start and
+	// nowhere else, so releasing before a stop that then FAILED would leave a
+	// running cell with no storage identity — the opposite of zeroizeSandbox,
+	// which fails closed early because a running box regains its lease on the
+	// next reconcile tick.
+	zero := strings.Index(block, `zeroizeSandbox(p.SandboxID, "sandbox.stop")`)
+	rel := strings.Index(block, "releaseCellS3Identity(p.SandboxID)")
+	if zero < 0 || rel < zero {
+		t.Fatalf("release must come after the stop attempt, not before it (zeroize=%d release=%d)", zero, rel)
+	}
+}

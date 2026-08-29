@@ -3639,6 +3639,7 @@ func handle(ctx context.Context, c hostCommand) {
 				// auto-stop of a drifted deleted-but-'stopped' row) must not spam
 				// cmd_failed + 'not running on this host' host_events.
 				log.Printf("[host-agent] sandbox.stop %s: not running here — no-op (already stopped)", p.SandboxID)
+				releaseCellS3Identity(p.SandboxID)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
 			} else if errors.Is(err, errStopSuperseded) {
 				// A newer boot owns this id.  Finalize the stale command without a
@@ -3651,6 +3652,21 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
 			}
 		} else {
+			// A stop RELEASES THE GUEST ADDRESS back into the allocator (see
+			// pause_ipreclaim_test.go), so the identity's source binding now names
+			// an address allocIP can hand to a different sandbox in a different
+			// org. releaseCellS3Identity's own rule applies: "guest addresses are
+			// recycled, so anything keyed to one has to die with it." Without this
+			// a leaked credential keeps working — from whoever inherits the
+			// address, which is exactly the containment the binding exists for.
+			//
+			// AFTER the stop succeeds, not before, and this is the opposite call
+			// from zeroizeSandbox above. Zeroize fails closed early because a
+			// still-running box gets its lease back on the next reconcile tick.
+			// This has no such backstop: prepareCellStorage re-mints on
+			// sandbox.start and nowhere else, so releasing before a stop that then
+			// FAILED would leave a running cell with no storage identity at all.
+			releaseCellS3Identity(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
 		}
 
