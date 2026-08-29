@@ -197,6 +197,35 @@ Every one of these was a real failure during the spike.
 7. **The fd limit caps residency.** celld reads `ulimit -n` at startup: 4096 fds means it
    refuses to hold more than ~512 cells. `CELLD_NOFILE` raises it.
 
+## The celld version is pinned, and that is load-bearing
+
+`pt-celld.spec.json` installs **celld v0.3.0**, verified by sha256
+(`25385ab5…`) and asserted again from the binary's own `--version`. All three
+fail the BUILD rather than surfacing later.
+
+It used to install `releases/latest`, and **v0.4.0 is already published** — so
+the first template build would have shipped a version nobody had verified, into
+the tenant boundary, with no change in this repo.
+
+Everything measured in these documents is version-specific, and celld is
+**pre-1.0**, where none of it is API:
+
+- the payload signature style the gateway assumes (a real hex SHA-256 per
+  request, never `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`);
+- the exact strings the live tests grep for — `fleet acks enabled`,
+  `acks ride the bucket`, `gray follower … evicted`;
+- the `--advertise` and `--internal-listen` flags `celld-boot.sh` passes;
+- the write-all/ack-all tier and its 400 ms eviction backstop.
+
+A second reason to pin, specific to this design: two hosts building the
+template at different times would otherwise get different celld versions, and
+an org's cells on those hosts share one fleet. Different protocol versions in
+one distributed log is not a risk worth taking for a convenience.
+
+**Moving to a newer celld is a deliberate change**: bump the tag and the
+checksum together, re-run the live suite, and re-check the strings above.
+`test/boot_test.sh` fails if the pin, the checksum or the assertion is removed.
+
 ## Known ceilings
 
 - ~~**No cross-VM fleets.**~~ **Solved.** `internal/l2iso` now carries a peer

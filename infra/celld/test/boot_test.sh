@@ -175,4 +175,36 @@ else
   fail "spec embeds this script" "the embedded copy has drifted from celld-boot.sh"
 fi
 
+# THE TEMPLATE MUST PIN celld, and this is not a style preference.
+#
+# Every measurement in infra/celld/*.md is against celld 0.3.0: the payload
+# signature style the gateway assumes, the exact degrade strings the live tests
+# grep for, the --advertise/--internal-listen flags celld-boot.sh passes, the
+# write-all ack tier. celld is PRE-1.0 — none of that is API.
+#
+# The install step used to fetch releases/latest. v0.4.0 is already published,
+# so the first template build would have shipped a version nobody verified,
+# into the tenant boundary, with no change in this repo.
+install_cmd=$(python3 - <<'PYEOF'
+import json
+d = json.load(open("pt-celld.spec.json"))
+print(next((s.get("cmd","") for s in d["steps"] if s.get("op") == "run"), ""))
+PYEOF
+)
+case "$install_cmd" in
+  *releases/latest*) fail "celld version pin" "the install step still fetches releases/latest" ;;
+  *"V=v0.3.0"*)      pass "the template pins the celld version it was measured against" ;;
+  *)                 fail "celld version pin" "no pinned version found in the install step" ;;
+esac
+
+case "$install_cmd" in
+  *sha256sum*-c*) pass "the celld download is checksum-verified, not trusted" ;;
+  *)              fail "celld checksum" "the install step does not verify a checksum" ;;
+esac
+
+case "$install_cmd" in
+  *'--version | grep -qx "celld 0.3.0"'*) pass "the build fails if the binary is not the pinned version" ;;
+  *)                                      fail "celld version assertion" "--version is not asserted" ;;
+esac
+
 exit $FAILED
