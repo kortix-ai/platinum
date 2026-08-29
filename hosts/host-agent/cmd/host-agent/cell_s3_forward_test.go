@@ -1098,7 +1098,7 @@ func TestOneCellCannotExhaustTheGatewayForAnother(t *testing.T) {
 	if total >= cellS3MaxInFlightPerHost {
 		t.Fatalf("one sandbox consumed the whole host budget (%d)", total)
 	}
-	quietRelease, why := admitCellS3(quiet.SandboxID)
+	quietRelease, why := admitCellS3(quiet.SandboxID, quiet.OrgID)
 	if quietRelease == nil {
 		t.Fatalf("the quiet cell of another org was refused (%s limit) while one noisy cell was capped at %d", why, n)
 	}
@@ -1112,7 +1112,7 @@ func TestOneCellCannotExhaustTheGatewayForAnother(t *testing.T) {
 func TestAdmissionSlotsAreReleased(t *testing.T) {
 	resetCellS3(t)
 	for i := 0; i < cellS3MaxInFlightPerSandbox*4; i++ {
-		release, why := admitCellS3("sbx_A")
+		release, why := admitCellS3("sbx_A", "org_1")
 		if release == nil {
 			t.Fatalf("refused on iteration %d (%s) — slots are not being returned", i, why)
 		}
@@ -1836,4 +1836,52 @@ func TestGatewayDoesNotEditAStoredObjectThatHappensToBeXML(t *testing.T) {
 	if got := rec.Body.String(); got != stored {
 		t.Fatalf("the gateway edited a stored object:\n stored: %s\n  guest: %s", stored, got)
 	}
+}
+
+// The prefix fence stops one org READING another's data. Admission is supposed
+// to stop one org EXHAUSTING the gateway for another — the comment above
+// admitCellS3 says so in as many words.
+//
+// It does not. There are two scopes, per-sandbox (128) and per-host (256), and
+// nothing in between. Two sandboxes reach the host ceiling exactly, and nothing
+// requires those two sandboxes to belong to different orgs. One tenant with two
+// cells takes the whole gateway, and every OTHER tenant on the host is refused
+// on every storage request — which for a cell means its LTX replication stalls,
+// so the cost of one org's hot loop is another org's DURABILITY.
+//
+// "At which point the host genuinely is saturated and refusing more is the
+// right answer" is true of the host and false of the tenant: the host is
+// saturated BY ONE ORG, and the tenant being refused did nothing.
+func TestOneOrgCannotTakeTheWholeGatewayFromEveryoneElse(t *testing.T) {
+	resetCellS3(t)
+
+	// One org, two cells — the smallest ensemble the peer allowlist authorises,
+	// so this is an ordinary deployment and not a contrived one.
+	var releases []func()
+	t.Cleanup(func() {
+		for _, r := range releases {
+			r()
+		}
+	})
+	greedy := []string{"sbx_greedy_a", "sbx_greedy_b"}
+	admitted := 0
+	for i := 0; i < cellS3MaxInFlightPerHost*2; i++ {
+		rel, _ := admitCellS3(greedy[i%len(greedy)], "org_greedy")
+		if rel == nil {
+			break
+		}
+		releases = append(releases, rel)
+		admitted++
+	}
+
+	// Now an untouched neighbour asks for ONE slot.
+	rel, why := admitCellS3("sbx_victim", "org_victim")
+	if rel != nil {
+		releases = append(releases, rel)
+		return // fine — a neighbour can still get in
+	}
+	t.Fatalf("one org took %d of %d host slots across %d cells, and a different org "+
+		"was then refused its very first request (limit=%q). Its replication stalls "+
+		"because a neighbour is busy.",
+		admitted, cellS3MaxInFlightPerHost, len(greedy), why)
 }

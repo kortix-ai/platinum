@@ -128,22 +128,41 @@ const (
 	// 128 leaves ~2.7x headroom over measured demand and still stops one
 	// sandbox taking more than half the host.
 	cellS3MaxInFlightPerSandbox = 128
+	// PER ORG. The scope that was missing, and its absence made the two above a
+	// fence with a gap in the middle.
+	//
+	// Per-sandbox stops one CELL taking the host. Host-wide stops the fleet
+	// taking it between them. Neither stops one ORG: two sandboxes at 128 reach
+	// the host ceiling of 256 exactly, and nothing required those two to belong
+	// to different tenants. One org with the smallest ensemble the peer
+	// allowlist authorises took every slot, and the next org was refused its
+	// first request — its LTX replication stalling because a neighbour was busy.
+	// The cost of one tenant's hot loop was another tenant's DURABILITY.
+	//
+	// "The host is saturated so refusing is right" was true of the host and
+	// false of the tenant: the host was saturated BY ONE ORG.
+	//
+	// 160 is the host ceiling minus a 96-slot reserve that no single org can
+	// touch. It clears measured demand — 46 concurrent per sandbox, 2-3
+	// sandboxes in a realistic ensemble, so ~138 for a busy org — while
+	// guaranteeing that a neighbour always has somewhere to land. Orgs still
+	// contend for the remainder first-come; what they cannot do is take it all.
+	cellS3MaxInFlightPerOrg = 160
 	// HOST-WIDE. Each in-flight request holds one upstream connection, so this
-	// also bounds what the host opens to the provider. Two sandboxes bursting
-	// flat out reach it — at which point the host genuinely is saturated and
-	// refusing more is the right answer.
+	// also bounds what the host opens to the provider.
 	cellS3MaxInFlightPerHost = 256
 )
 
 var (
 	cellS3AdmitMu     sync.Mutex
 	cellS3InFlight    = map[string]int{}
+	cellS3OrgFlight   = map[string]int{}
 	cellS3TotalFlight int
 )
 
 // admitCellS3 reserves a slot, or reports which limit refused it. The caller
 // MUST call the returned release exactly once when admitted.
-func admitCellS3(sandboxID string) (release func(), why string) {
+func admitCellS3(sandboxID, orgID string) (release func(), why string) {
 	cellS3AdmitMu.Lock()
 	defer cellS3AdmitMu.Unlock()
 	if cellS3TotalFlight >= cellS3MaxInFlightPerHost {
@@ -152,7 +171,16 @@ func admitCellS3(sandboxID string) (release func(), why string) {
 	if cellS3InFlight[sandboxID] >= cellS3MaxInFlightPerSandbox {
 		return nil, "sandbox"
 	}
+	// Checked LAST of the three so the more specific refusals still name
+	// themselves: a cell that is itself the problem should not be told the org
+	// is. An empty orgID cannot happen for an admitted identity (the fence needs
+	// it to build a prefix), but if it ever did, sharing one bucket is the safe
+	// direction — it caps the anonymous pool rather than exempting it.
+	if cellS3OrgFlight[orgID] >= cellS3MaxInFlightPerOrg {
+		return nil, "org"
+	}
 	cellS3InFlight[sandboxID]++
+	cellS3OrgFlight[orgID]++
 	cellS3TotalFlight++
 	var once sync.Once
 	return func() {
@@ -163,6 +191,11 @@ func admitCellS3(sandboxID string) (release func(), why string) {
 				cellS3InFlight[sandboxID] = n
 			} else {
 				delete(cellS3InFlight, sandboxID)
+			}
+			if n := cellS3OrgFlight[orgID] - 1; n > 0 {
+				cellS3OrgFlight[orgID] = n
+			} else {
+				delete(cellS3OrgFlight, orgID)
 			}
 			cellS3TotalFlight--
 		})
@@ -242,7 +275,7 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s3GatewayError(w, http.StatusNotImplemented, "NotImplemented", why)
 		return
 	}
-	release, refused := admitCellS3(id.SandboxID)
+	release, refused := admitCellS3(id.SandboxID, id.OrgID)
 	if release == nil {
 		// 503 with Retry-After, not 429: this is the server declining to take
 		// more work right now, and celld's S3 client already retries 5xx with

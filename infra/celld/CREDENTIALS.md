@@ -180,6 +180,26 @@ A gateway that mints the prefix from the sandbox row gets isolation and that
 containment from one mechanism.
 
 
+### The fence had a gap in the middle
+
+The prefix fence stops one org READING another's data. Admission is what stops
+one org EXHAUSTING the gateway for another, and it had two scopes — per-sandbox
+(128) and per-host (256) — with nothing between them. Two sandboxes reach the
+host ceiling exactly, and nothing required those two to belong to different
+tenants: one org running the smallest ensemble the peer allowlist authorises
+took every slot on the host, and the next org was refused its first request.
+
+That is the same tenant-isolation failure as a cross-tenant read, wearing
+different clothes, and it needs no malice at all — a cell in a hot loop is
+enough. The cost lands on a tenant that did nothing: a cell refused storage
+cannot upload LTX segments, so a neighbour's hot loop becomes this tenant's
+DURABILITY problem.
+
+A per-ORG cap of 160 closes it — the host ceiling minus a 96-slot reserve no
+single org can touch. It clears measured demand (46 concurrent per sandbox,
+2-3 sandboxes in a realistic ensemble) while guaranteeing a neighbour always
+has somewhere to land.
+
 ## What was built
 
 ```

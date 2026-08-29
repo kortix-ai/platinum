@@ -33,6 +33,16 @@ func resetCellS3(t *testing.T) {
 	// Isolating it here rather than in each test: this helper already owns
 	// per-test isolation of the registry, and a mint that silently depends on
 	// host state is exactly what it exists to prevent.
+	// Admission counters are global too, and this helper never cleared them. A
+	// test that leaves a slot held makes the NEXT test's refusal look like the
+	// code under test — the same class of cross-test bleed the registry reset
+	// below exists to stop.
+	cellS3AdmitMu.Lock()
+	cellS3InFlight = map[string]int{}
+	cellS3OrgFlight = map[string]int{}
+	cellS3TotalFlight = 0
+	cellS3AdmitMu.Unlock()
+
 	oldSecret := cellS3HostSecretPath
 	cellS3HostSecretPath = filepath.Join(t.TempDir(), "cell-s3-host-secret")
 	cellS3SecretMu.Lock()

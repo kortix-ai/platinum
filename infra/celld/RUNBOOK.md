@@ -249,3 +249,27 @@ changing anything here.
 encoding rules. If a real need appears, that parsing belongs next to
 `cellS3ScopeKey`, with the same refuse-rather-than-resolve rule and its own
 tests, not in the strip list.
+
+## `503` with `admission refused for sandbox … (org limit reached)`
+
+One org's cells are holding 160 concurrent storage requests, which is the
+per-ORG ceiling. Three scopes exist and the message names which one refused:
+
+| scope | cap | means |
+|---|---:|---|
+| `sandbox` | 128 | one cell is the problem |
+| `org` | 160 | one tenant's cells together are |
+| `host` | 256 | the host genuinely is full |
+
+`org` is the scope that keeps a neighbour alive. Without it two sandboxes of a
+single tenant reach the host ceiling of 256 exactly, and every other org on the
+box is refused its first request — its LTX replication stalling because a
+neighbour is busy. One tenant's hot loop became another tenant's durability
+problem.
+
+Measured demand is 46 concurrent per sandbox, so 160 clears a 2-3 cell ensemble
+bursting flat out. Seeing `org` repeatedly means either a genuine hot loop worth
+looking at in the tenant's workload, or an ensemble larger than this cap was
+sized for — check how many cell sandboxes that org runs on this host before
+raising anything. Raising `cellS3MaxInFlightPerOrg` above the host cap minus a
+reserve puts the starvation back.
