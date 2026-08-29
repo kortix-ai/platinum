@@ -63,6 +63,13 @@ has() { grep -qF "$1" <<<"$code" || fail "$2"; }
 has '[ -n "$shared_cap_line" ] && break' \
   'the Shared Volume capability poll loses quoting in the remote script'
 
+# ssh runs the whole reconstructed program as bash -c text. A pgrep -f scan
+# therefore sees both that shell and the command-substitution shell as matches
+# for words that occur anywhere in the program, yielding the observed phantom
+# busy=2 on an idle Allen Metal host. Both shell pids must be excluded.
+has 'awk -v main="$$" -v sub="$BASHPID"' \
+  'the long-op drain counts its own remote shell processes'
+
 # The probe is ONE line, and every property below is a property of THAT line.
 # Asserting them against the whole file is how a guard passes while the thing it
 # guards is gone: the cgroup path also appears in the readability gate below, so

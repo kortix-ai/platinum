@@ -364,7 +364,12 @@ for H in "${HOSTS[@]}"; do
       # keyed on the word "archive" and therefore missed every BACKUP, which
       # writes to data/backups/<id>.tar.zst — verified against a live prod
       # backup that the old pattern scored 0 on and this one scores 3.
-      busy=\$(pgrep -fc '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null || true)
+      # The entire remote program is the argv of this bash -c, so it contains
+      # the words below even while the host is idle. Exclude both that main
+      # shell and the command-substitution shell or pgrep reports two phantom
+      # long ops and every rollout burns the full 300-second escape window.
+      busy=\$(pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
+        | awk -v main=\"\$\$\" -v sub=\"\$BASHPID\" '\$1 != main && \$1 != sub { n++ } END { print n + 0 }')
       [ -z \"\$busy\" ] && busy=0
       # Sampled twice, 1s apart: ordinary disk I/O also parks a thread in D for
       # an instant. 12 one-second samples on live pt-host-ams-1 scored 0 every
