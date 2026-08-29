@@ -111,6 +111,30 @@ grep -q 'SendSIGKILL=no' "$repo/infra/systemd/platinum-juicefs-mount.service"
 grep -q 'ProtectProc=invisible' "$repo/infra/systemd/platinum-juicefs-mount.service"
 grep -q 'juicefs-health' "$repo/infra/systemd/platinum-juicefs-health.timer"
 grep -q 'rotate 7' "$repo/infra/systemd/platinum-juicefs.logrotate"
+grep -q 'copytruncate' "$repo/infra/systemd/platinum-juicefs.logrotate"
+grep -q 'su root root' "$repo/infra/systemd/platinum-juicefs.logrotate"
+# PT_JUICEFS_LOG_DIR is a mandatory per-environment subdirectory, so the mount
+# log the unit actually writes lives one level below the log root. Match the
+# real path against the shipped globs rather than reading the file's text: a
+# glob that misses it lets a crash-looping mount fill the root filesystem.
+logrotate_globs=$(sed -n '1p' "$repo/infra/systemd/platinum-juicefs.logrotate")
+logrotate_covers() {
+  local candidate=$1 glob
+  for glob in $logrotate_globs; do
+    [ "$glob" = '{' ] && continue
+    # shellcheck disable=SC2053
+    case "$candidate" in $glob) return 0;; esac
+  done
+  return 1
+}
+logrotate_covers /var/lib/platinum/juicefs/log/dev/mount.log || {
+  echo 'logrotate does not cover the JuiceFS mount log the unit writes' >&2
+  exit 1
+}
+logrotate_covers /var/lib/platinum/juicefs/attachments/att-1/virtiofsd.log || {
+  echo 'logrotate does not cover per-attachment virtiofsd logs' >&2
+  exit 1
+}
 grep -q 'PT_HOST_JUICEFS_ENV_FILE' "$repo/infra/deploy-hosts.sh"
 
 # The canonical installer must never shell-source the root-only EnvironmentFile.
