@@ -48,6 +48,8 @@ grep -Fq 'capability stability diagnostics: tap_ip set' "$DEPLOY"
 grep -Fq 'PT_EXPECT_CONTROL_PLANE_URL' "$DEPLOY"
 grep -Fq 'host control-plane mismatch' "$DEPLOY"
 grep -Fq 'exactly one platinum-host-agent process' "$DEPLOY"
+grep -Fq 'for i in \$(seq 1 20); do' "$DEPLOY"
+grep -Fq '[ \"\$agent_processes\" -eq 1 ] && break' "$DEPLOY"
 
 WORKFLOW="$ROOT/.github/workflows/deploy-hosts.yml"
 grep -Fq "https://api-dev.platinum.dev" "$WORKFLOW"

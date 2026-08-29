@@ -411,8 +411,17 @@ for H in "${HOSTS[@]}"; do
     if ! sudo systemctl is-active --quiet platinum-host-agent; then
       echo \"    GATE FAIL: host-agent not active after restart\"; exit 11
     fi
-    agent_processes=\$(pgrep -xc host-agent 2>/dev/null || true)
-    agent_processes=\${agent_processes:-0}
+    # systemd can report the service active in the tiny window before ExecStart
+    # has replaced the service process image with host-agent. A single pgrep in
+    # that gap falsely reports zero on a healthy restart. Poll the process-name
+    # invariant just like the service-state invariant above.
+    agent_processes=0
+    for i in \$(seq 1 20); do
+      agent_processes=\$(pgrep -xc host-agent 2>/dev/null || true)
+      agent_processes=\${agent_processes:-0}
+      [ \"\$agent_processes\" -eq 1 ] && break
+      sleep 1
+    done
     if [ \"\$agent_processes\" -ne 1 ]; then
       pgrep -af '[h]ost-agent' || true
       echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
