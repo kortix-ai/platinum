@@ -134,4 +134,32 @@ ${want_agent}|lost|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
   echo 'two live rows for one address is ambiguous and must be refused' >&2; exit 1; }
 grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
 
+# A lane that renders no carrier must RETRACT storage config, not merely
+# decline to install it. Without the else-branch the rollout could only ever
+# ADD keys, so a host configured under an older lane state kept reporting
+# sharedVolumeV=1 while the readback demanded v0 — a healthy, fully rolled
+# host then failed the post-roll gate with no way to recover it.
+grep -Fq 'apply-host-volume-env.sh --clear /etc/platinum/host.env' "$DEPLOY"
+grep -Fq 'Shared Volume config still present after retraction' "$DEPLOY"
+grep -Fq 'host.env carries no volume keys' "$DEPLOY"
+# The retraction runs before the agent binary is swapped, so the restarted
+# agent is the one that reports the retracted capability.
+clear_line=$(grep -n 'apply-host-volume-env.sh --clear' "$DEPLOY" | head -1 | cut -d: -f1)
+binary_line=$(grep -n 'dist/host-agent /usr/local/bin/host-agent' "$DEPLOY" | head -1 | cut -d: -f1)
+[ "$clear_line" -lt "$binary_line" ]
+
+# The refusal must name the field that disagreed. It used to print one opaque
+# string with no observed values, which is why a host that rolled and gated
+# healthy could fail here and leave nothing to diagnose from.
+fresh=$(date +%s)
+EXPECTED_SHARED_VOLUME_V=0 EXPECTED_FINGERPRINT= FAKE_ROW="${want_agent}|ready|$((fresh + 10))|1|${want_fp}|0|" \
+  SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+  EXPECTED_AGENT_VERSION="$want_agent" EXPECTED_GATEWAY_V=0 ROLLOUT_STARTED_AT="$fresh" \
+  PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 \
+  "$READBACK" >"$TMP/out" 2>&1 && { echo 'expected v1 row to fail a v0 expectation' >&2; exit 1; }
+grep -Fq 'shared_volume_v' "$TMP/out"
+grep -Fq 'storage_fingerprint' "$TMP/out"
+grep -Fq 'lane renders no carrier' "$TMP/out"
+grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
+
 printf 'verify-shared-volume-rollout-gates: pass\n'

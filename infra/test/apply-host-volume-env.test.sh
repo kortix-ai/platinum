@@ -87,4 +87,37 @@ PT_S3_PREFIX=dev/cas
 EOF
 ! "$APPLY" "$carrier" "$fixture/overlap-target" >/dev/null 2>&1
 
+# --clear retracts Shared Volume config for a lane that renders no carrier.
+# Nothing else removes these keys, so without it a host configured once keeps
+# reporting sharedVolumeV=1 while its lane declares the feature off, and the
+# post-roll readback (which demands v0) can never pass on that host again.
+clear_target="$fixture/clear-target"
+cat > "$clear_target" <<'EOF'
+CONTROL_PLANE_URL=https://api-dev.example
+PT_S3_BUCKET=cas-bucket
+PT_S3_PREFIX=local
+PT_S3_SECRET_KEY=cas-secret
+
+# Shared Volume object storage — managed by the canonical host rollout.
+PT_VOLUME_S3_ENDPOINT=https://s3.example
+PT_VOLUME_S3_REGION=fr-par
+PT_VOLUME_S3_BUCKET=vol-bucket
+PT_VOLUME_S3_PREFIX=shared
+PT_VOLUME_S3_ACCESS_KEY=vol-access
+PT_VOLUME_S3_SECRET_KEY=vol-secret
+EOF
+chmod 600 "$clear_target"
+"$APPLY" --clear "$clear_target" >/dev/null
+[ "$(grep -c '^PT_VOLUME_S3_' "$clear_target" || true)" -eq 0 ]
+# The CAS namespace shares the PT_*_S3_ shape and must survive untouched.
+[ "$(grep -c '^PT_S3_' "$clear_target")" -eq 3 ]
+grep -q '^CONTROL_PLANE_URL=' "$clear_target"
+! grep -q 'managed by the canonical host rollout' "$clear_target"
+[ "$(stat -c '%a' "$clear_target" 2>/dev/null || stat -f '%Lp' "$clear_target")" = 600 ]
+# Idempotent: a lane with no carrier rolls repeatedly.
+"$APPLY" --clear "$clear_target" | grep -Fq 'no Shared Volume keys to retract'
+# A symlinked target is refused the same way the merge path refuses one.
+ln -s "$clear_target" "$fixture/clear-link"
+! "$APPLY" --clear "$fixture/clear-link" >/dev/null 2>&1
+
 printf 'apply-host-volume-env: pass\n'

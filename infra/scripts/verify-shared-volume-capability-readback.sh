@@ -46,11 +46,20 @@ fi
 # rollout clock, so this selects the registration that is live for THIS roll
 # while still refusing a genuinely ambiguous address (two fresh rows).
 remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint, shared_volume_v, COALESCE(shared_volume_config_fingerprint, ''), shared_volume_write_gateway_v, COALESCE(shared_volume_write_gateway_fingerprint, '') FROM hosts WHERE public_ip = '$HOST_TARGET' AND last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)\""
+# The refusal used to be a single opaque string with no observed values, so a
+# host that rolled and gated healthy could fail here and leave no way to tell
+# WHICH field disagreed. Every value compared below is non-secret by
+# construction — the fingerprint is a hash of coordinates, never a credential —
+# so the last observation is worth reporting.
+last_seen=''
+last_rows=0
 for attempt in $(seq 1 "$ATTEMPTS"); do
   rows="$($SSH_BIN -o BatchMode=yes -o ConnectTimeout=15 "$CP_TARGET" "$remote_query" 2>/dev/null || true)"
   row_count="$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')"
+  last_rows="$row_count"
   if [ "$row_count" = 1 ]; then
     IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$rows"
+    last_seen="$rows"
     if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && [ "$state" = ready ] \
       && [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] && [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] \
       && [ "$fingerprint" = "$EXPECTED_FINGERPRINT" ] && [ "$gateway" = "$EXPECTED_GATEWAY_V" ] \
@@ -61,4 +70,24 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   fi
   [ "$attempt" -lt "$ATTEMPTS" ] && sleep "$SLEEP_SECONDS"
 done
+
+# Name the disagreement rather than making the next operator guess it.
+if [ "$last_rows" != 1 ]; then
+  echo "shared-volume-readback: the control plane returned $last_rows rows fresh since the roll began for $HOST_TARGET (expected exactly 1)" >&2
+else
+  IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$last_seen"
+  echo "shared-volume-readback: the accepted capability disagrees with this rollout:" >&2
+  mismatch() { printf '  %-28s expected %-46s got %s\n' "$1" "${2:-<empty>}" "${3:-<empty>}" >&2; }
+  [ "$agent" = "$EXPECTED_AGENT_VERSION" ] || mismatch agent_version "$EXPECTED_AGENT_VERSION" "$agent"
+  [ "$state" = ready ] || mismatch state ready "$state"
+  [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] || mismatch last_heartbeat ">= $ROLLOUT_STARTED_AT" "${heartbeat:-0}"
+  [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] || mismatch shared_volume_v "$EXPECTED_SHARED_VOLUME_V" "$version"
+  [ "$fingerprint" = "$EXPECTED_FINGERPRINT" ] || mismatch storage_fingerprint "$EXPECTED_FINGERPRINT" "$fingerprint"
+  [ "$gateway" = "$EXPECTED_GATEWAY_V" ] || mismatch write_gateway_v "$EXPECTED_GATEWAY_V" "$gateway"
+  [ "$gateway_fp" = "$EXPECTED_GATEWAY_FINGERPRINT" ] || mismatch write_gateway_fingerprint "$EXPECTED_GATEWAY_FINGERPRINT" "$gateway_fp"
+  if [ "$version" != "$EXPECTED_SHARED_VOLUME_V" ] && [ "$EXPECTED_SHARED_VOLUME_V" = 0 ]; then
+    echo "  the host still carries Shared Volume storage config while this lane renders no carrier;" >&2
+    echo "  a roll of this lane now retracts those keys, so re-run the rollout for this host." >&2
+  fi
+fi
 unavailable candidate-ready-fresh-exact-capability-not-accepted

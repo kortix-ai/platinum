@@ -182,6 +182,19 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: Shared Volume host config is incomplete or not mode 0600\"; exit 27;
       }
       echo \"    Shared Volume config gate: six keys installed; host.env mode 0600\"
+    else
+      # A lane that renders no carrier must also RETRACT storage config, not
+      # merely decline to install it. Nothing else removes these keys, so a
+      # host configured under an older lane state keeps reporting
+      # sharedVolumeV=1 forever while the readback demands v0 — which is
+      # exactly how a healthy, fully rolled host failed the post-roll gate.
+      sudo /opt/platinum/infra/scripts/apply-host-volume-env.sh --clear /etc/platinum/host.env
+      residual=\$(sudo grep -c '^PT_VOLUME_S3_' /etc/platinum/host.env || true)
+      mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
+      [ \"\$residual\" -eq 0 ] && [ \"\$mode\" = 600 ] || {
+        echo \"    GATE FAIL: Shared Volume config still present after retraction\"; exit 28;
+      }
+      echo \"    Shared Volume config gate: no carrier for this lane; host.env carries no volume keys\"
     fi
     # Repair and prove the host runtime before replacing either agent binary.
     # A first-roll mirror/AppArmor/FUSE failure then leaves the currently

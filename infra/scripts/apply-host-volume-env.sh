@@ -5,7 +5,17 @@ set -euo pipefail
 
 VALIDATE_ONLY=0
 PRINT_FINGERPRINT=0
-if [ "${1:-}" = "--fingerprint" ]; then
+CLEAR_ONLY=0
+if [ "${1:-}" = "--clear" ]; then
+  # Retract Shared Volume config from a host whose lane renders no carrier.
+  # Without this the rollout can only ADD storage config: nothing removes the
+  # six keys, so a host configured once keeps reporting sharedVolumeV=1 while
+  # its lane declares the feature off, and the post-roll readback — which
+  # demands v0 and an empty fingerprint — can never pass on it again.
+  CLEAR_ONLY=1
+  SOURCE=""
+  TARGET="${2:-/etc/platinum/host.env}"
+elif [ "${1:-}" = "--fingerprint" ]; then
   PRINT_FINGERPRINT=1
   SOURCE="${2:?usage: apply-host-volume-env.sh --fingerprint <carrier>}"
   TARGET=""
@@ -27,6 +37,50 @@ KEYS=(
 )
 
 die() { echo "apply-host-volume-env: $*" >&2; exit 1; }
+
+if [ "$CLEAR_ONLY" = 1 ]; then
+  [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || die "target must be a regular, non-symlink file"
+  if ! grep -q '^PT_VOLUME_S3_' "$TARGET"; then
+    echo "apply-host-volume-env: no Shared Volume keys to retract"
+    exit 0
+  fi
+  # Never pull storage config out from under a live mount. The runtime
+  # reconciler refuses the same condition; retracting credentials while an
+  # attachment is mounted would break the running filesystem rather than
+  # fail closed.
+  clear_data_root="$(sed -n 's/^DATA_ROOT=//p' "$TARGET" | tail -1)"
+  clear_data_root="${clear_data_root:-/var/platinum/data}"
+  attachment_root="$clear_data_root/shared-volumes/attachments"
+  if [ -d "$attachment_root" ] && command -v findmnt >/dev/null 2>&1 \
+    && findmnt -rn -o TARGET 2>/dev/null | awk -v root="$attachment_root/" '
+      index($0, root) == 1 { found=1 }
+      END { exit !found }
+    '; then
+    die "refusing to retract Shared Volume config under a live attachment"
+  fi
+  clear_dir="$(dirname "$TARGET")"
+  clear_tmp="$(mktemp "$clear_dir/.host.env.shared-volume.XXXXXX")"
+  trap 'rm -f "$clear_tmp"' EXIT
+  umask 077
+  awk '
+    BEGIN {
+      drop["PT_VOLUME_S3_ENDPOINT"]=1; drop["PT_VOLUME_S3_REGION"]=1;
+      drop["PT_VOLUME_S3_BUCKET"]=1; drop["PT_VOLUME_S3_PREFIX"]=1;
+      drop["PT_VOLUME_S3_ACCESS_KEY"]=1; drop["PT_VOLUME_S3_SECRET_KEY"]=1;
+    }
+    $0 == "# Shared Volume object storage — managed by the canonical host rollout." { next }
+    { split($0, kv, "="); if (kv[1] in drop) next }
+    /^[[:space:]]*$/ { blanks++; next }
+    { while (blanks-- > 0) print ""; blanks=0; print }
+  ' "$TARGET" > "$clear_tmp"
+  grep -q '^PT_VOLUME_S3_' "$clear_tmp" && die "retraction left a Shared Volume key behind"
+  chmod 0600 "$clear_tmp"
+  mv -f "$clear_tmp" "$TARGET"
+  trap - EXIT
+  echo "apply-host-volume-env: retracted Shared Volume keys (lane renders no carrier)"
+  exit 0
+fi
+
 [ -f "$SOURCE" ] && [ ! -L "$SOURCE" ] || die "carrier must be a regular, non-symlink file"
 [ "$(wc -c < "$SOURCE" | tr -d ' ')" -le 65536 ] || die "carrier is unexpectedly large"
 source_mode="$(stat -c '%a' "$SOURCE" 2>/dev/null || stat -f '%Lp' "$SOURCE")"
