@@ -100,7 +100,7 @@ file dist/host-agent | grep -q "ELF.*x86-64" \
 if head_sha="$(git rev-parse --short=12 HEAD 2>/dev/null)"; then
 want="git:${head_sha}"
 [ -n "$(git status --porcelain 2>/dev/null | head -1)" ] && want="${want}-dirty"
-got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=$0 } END { if (first != "") print first }')"
+got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=$0 } END { if (length(first)) print first }')"
 if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
   echo "dist/host-agent is STALE: built at ${got:-unknown}, rolling ${want}."
   echo "  Rebuild with: infra/build-host-binaries.sh"
@@ -407,7 +407,7 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
     fi
     if [ -n "\$expected_agent" ]; then
-      actual_agent=\$(strings /usr/local/bin/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=\$0 } END { if (first != "") print first }')
+      actual_agent=\$(strings /usr/local/bin/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { first=\$0 } END { if (length(first)) print first }')
       if [ "\$actual_agent" != "\$expected_agent" ]; then
         echo \"    GATE FAIL: host-agent binary version mismatch (expected \$expected_agent, found \${actual_agent:-unknown})\"; exit 28
       fi
