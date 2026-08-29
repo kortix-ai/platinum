@@ -3225,13 +3225,37 @@ func handle(ctx context.Context, c hostCommand) {
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
 		// restore knows which template to fresh-boot against.
-		metaJSON, _ := json.Marshal(map[string]any{
+		metaJSON, merr := json.Marshal(map[string]any{
 			"sandboxId":  p.SandboxID,
 			"vsockCid":   v.vsockCid,
 			"capturedAt": time.Now().UTC().Format(time.RFC3339Nano),
 			"format":     "rootfs+meta-v1",
 		})
-		_ = os.WriteFile(metaPath, metaJSON, 0o644)
+		if merr != nil {
+			errMsg = fmt.Sprintf("backup meta: %v", merr)
+			break
+		}
+		// CHECKED. This was `_ = os.WriteFile(...)`, and discarding the error did
+		// not make the backup succeed — it moved the failure somewhere that could
+		// not explain itself. tar then ran against a file that was never written
+		// and the operator got:
+		//
+		//   backup tar: exit status 2: tar: <id>.meta.json: Cannot stat:
+		//   No such file or directory
+		//
+		// which names the symptom and hides the cause. Observed in dev
+		// 2026-08-29 on a sandbox that had been DELETED while its backup was in
+		// flight: the teardown removed the directory out from under this write,
+		// the error went in the bin, and the next thing anyone saw was tar
+		// failing on a missing path.
+		//
+		// Reporting the real error also lets the control plane classify it: a
+		// vanished sandbox is an expected race (see cmd_failed_benign), a full
+		// disk is not, and they are indistinguishable once this is discarded.
+		if werr := os.WriteFile(metaPath, metaJSON, 0o644); werr != nil {
+			errMsg = fmt.Sprintf("backup meta write %s: %v", metaPath, werr)
+			break
+		}
 		// Tars the staged rootfs + meta AND proves the result is readable before we
 		// report the backup taken — see stageBackupTarball.
 		if berr := stageBackupTarball(bkDir, bkPath, filepath.Base(stagingRootfs), filepath.Base(metaPath)); berr != nil {

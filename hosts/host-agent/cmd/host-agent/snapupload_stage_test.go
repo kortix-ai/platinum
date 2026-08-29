@@ -677,3 +677,47 @@ func TestStagingFailureIsNotDescribedAsAnRsyncFallback(t *testing.T) {
 		t.Fatal("the staging/upload failure log no longer names what actually happens to this sandbox")
 	}
 }
+
+// The backup used to discard the meta.json write error:
+//
+//	_ = os.WriteFile(metaPath, metaJSON, 0o644)
+//
+// Discarding it did not make the backup succeed. It moved the failure into tar,
+// which then ran against a file that was never written and reported:
+//
+//	backup tar: exit status 2: tar: <id>.meta.json: Cannot stat:
+//	No such file or directory
+//
+// — the symptom, with the cause thrown away. Observed on dev 2026-08-29 for a
+// sandbox DELETED while its backup was in flight: teardown removed the
+// directory under the write. A full disk produces the same tar line, and the
+// two are indistinguishable once the error is gone, so the control plane cannot
+// tell an expected race from an incident.
+func TestBackupReportsAMetaWriteFailureRatherThanLettingTarFindIt(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	if strings.Contains(s, "_ = os.WriteFile(metaPath") {
+		t.Fatal("the meta.json write error is discarded again; tar will report a missing file " +
+			"instead of the reason it is missing")
+	}
+	i := strings.Index(s, "os.WriteFile(metaPath")
+	if i < 0 {
+		t.Fatal("the meta.json write moved; this guard needs updating with it")
+	}
+	// The write must be error-checked, and the check must come BEFORE the tar
+	// that consumes the file.
+	if !strings.Contains(s[:i], "if werr := ") && !strings.Contains(s[i-40:i], "if ") {
+		t.Fatal("the meta.json write is not error-checked")
+	}
+	tarAt := strings.Index(s, "stageBackupTarball(bkDir, bkPath")
+	if tarAt < 0 || tarAt < i {
+		t.Fatalf("the tar must consume meta.json AFTER the checked write (write=%d tar=%d)", i, tarAt)
+	}
+	between := s[i:tarAt]
+	if !strings.Contains(between, "errMsg = ") {
+		t.Fatal("a failed meta write must set errMsg before the tar runs")
+	}
+}
