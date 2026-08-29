@@ -68,22 +68,82 @@ func liveCanReach(t *testing.T, port string) bool {
 // liveTopology builds the bridge, the two namespaces and the shipping ruleset —
 // the arrangement every live test here needs. The gateway address on the bridge
 // is the guests' ONLY route out, exactly as a sandbox has.
+// liveScrub removes every named resource these tests create, in the order that
+// actually works, and reports what refused to go.
+//
+// Deleting the netns is NOT enough to take the veth with it. A netns outlives
+// its name for as long as a process holds it, so a celld that has not finished
+// dying keeps pt-tap-900N alive — and the next test's `ip link add` fails with
+// "File exists" 0.2s in, which looks nothing like the cause. That is how three
+// live tests failed in a full run and passed one at a time.
+//
+// The veth is therefore deleted EXPLICITLY and first, and the whole thing is
+// retried, because a dying process releases its namespace on its own schedule.
+func liveScrub(t *testing.T) []string {
+	t.Helper()
+	var left []string
+	for attempt := 0; attempt < 20; attempt++ {
+		left = nil
+		for _, tap := range []string{liveTap1, liveTap2} {
+			liveRun(t, "ip", "link", "del", tap)
+			if out, _ := liveRun(t, "ip", "link", "show", tap); out != "" && !strings.Contains(out, "does not exist") {
+				left = append(left, "link "+tap)
+			}
+		}
+		for _, ns := range []string{liveNS1, liveNS2} {
+			liveRun(t, "ip", "netns", "del", ns)
+			if out, _ := liveRun(t, "ip", "netns", "list"); strings.Contains(out, ns) {
+				left = append(left, "netns "+ns)
+			}
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return left
+}
+
+// liveRestore is the cleanup EVERY live topology gets. It does not merely
+// attempt removal, it verifies it: a live test runs on a real host, and the
+// standing rule is that the host is handed back byte-identical. An unverified
+// best-effort cleanup is how a host quietly accumulates half-deleted interfaces
+// — and how the next test fails for a reason that has nothing to do with it.
+func liveRestore(t *testing.T) {
+	t.Helper()
+	left := liveScrub(t)
+	liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
+	liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
+	liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
+	if out, _ := liveRun(t, "ip", "link", "show", l2iso.BridgeIface); out != "" && !strings.Contains(out, "does not exist") {
+		left = append(left, "link "+l2iso.BridgeIface)
+	}
+	for _, tbl := range []struct{ fam, name string }{
+		{"bridge", l2iso.BridgeTable}, {"inet", l2iso.FilterTable},
+	} {
+		if out, _ := liveRun(t, "nft", "list", "table", tbl.fam, tbl.name); out != "" && !strings.Contains(out, "No such file") {
+			left = append(left, "nft "+tbl.fam+" "+tbl.name)
+		}
+	}
+	if len(left) > 0 {
+		t.Errorf("live test did not restore the host: %v still present", left)
+	}
+}
+
 func liveTopology(t *testing.T) {
 	t.Helper()
 	if out, _ := liveRun(t, "ip", "link", "show", l2iso.BridgeIface); out != "" && !strings.Contains(out, "does not exist") {
 		t.Fatalf("%s already exists — refusing to run against a host that may carry real guests", l2iso.BridgeIface)
 	}
+	// Idempotent setup: a predecessor that died badly does not get to fail this
+	// test with a message about its own leftovers.
+	if left := liveScrub(t); len(left) > 0 {
+		t.Fatalf("a previous live test left %v behind and they will not go — the host is not clean enough to test on", left)
+	}
 	liveMust(t, "ip", "link", "add", "name", l2iso.BridgeIface, "type", "bridge")
 	liveMust(t, "ip", "link", "set", l2iso.BridgeIface, "up")
 	liveMust(t, "ip", "addr", "add", hostGwIP+"/16", "dev", l2iso.BridgeIface)
-	t.Cleanup(func() {
-		liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
-		for _, ns := range []string{liveNS1, liveNS2} {
-			liveRun(t, "ip", "netns", "del", ns)
-		}
-		liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
-		liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
-	})
+	t.Cleanup(func() { liveRestore(t) })
 	for _, g := range []struct{ ns, tap, ip string }{
 		{liveNS1, liveTap1, liveIP1},
 		{liveNS2, liveTap2, liveIP2},
@@ -143,18 +203,16 @@ func TestL2PeeringOnARealKernel(t *testing.T) {
 	if out, _ := liveRun(t, "ip", "link", "show", l2iso.BridgeIface); out != "" && !strings.Contains(out, "does not exist") {
 		t.Fatalf("%s already exists — refusing to run against a host that may carry real guests", l2iso.BridgeIface)
 	}
+	// Idempotent setup: a predecessor that died badly does not get to fail this
+	// test with a message about its own leftovers.
+	if left := liveScrub(t); len(left) > 0 {
+		t.Fatalf("a previous live test left %v behind and they will not go — the host is not clean enough to test on", left)
+	}
 
 	// ── topology ────────────────────────────────────────────────────────────
 	liveMust(t, "ip", "link", "add", "name", l2iso.BridgeIface, "type", "bridge")
 	liveMust(t, "ip", "link", "set", l2iso.BridgeIface, "up")
-	t.Cleanup(func() {
-		liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
-		for _, ns := range []string{liveNS1, liveNS2} {
-			liveRun(t, "ip", "netns", "del", ns)
-		}
-		liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
-		liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
-	})
+	t.Cleanup(func() { liveRestore(t) })
 
 	for _, g := range []struct{ ns, tap, ip string }{
 		{liveNS1, liveTap1, liveIP1},
@@ -305,17 +363,21 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	}
 
 	// ── topology, as above plus a gateway address on the bridge ─────────────
+	//
+	// The same two pre-flight checks the other topologies do, which this one was
+	// missing: refuse a host that already has the bridge (it may carry real
+	// guests, and this test writes to the shared nft tables), then clear any
+	// leftovers a predecessor could not.
+	if out, _ := liveRun(t, "ip", "link", "show", l2iso.BridgeIface); out != "" && !strings.Contains(out, "does not exist") {
+		t.Fatalf("%s already exists — refusing to run against a host that may carry real guests", l2iso.BridgeIface)
+	}
+	if left := liveScrub(t); len(left) > 0 {
+		t.Fatalf("a previous live test left %v behind and they will not go — the host is not clean enough to test on", left)
+	}
 	liveMust(t, "ip", "link", "add", "name", l2iso.BridgeIface, "type", "bridge")
 	liveMust(t, "ip", "link", "set", l2iso.BridgeIface, "up")
 	liveMust(t, "ip", "addr", "add", hostGwIP+"/16", "dev", l2iso.BridgeIface)
-	t.Cleanup(func() {
-		liveRun(t, "ip", "link", "del", l2iso.BridgeIface)
-		for _, ns := range []string{liveNS1, liveNS2} {
-			liveRun(t, "ip", "netns", "del", ns)
-		}
-		liveRun(t, "nft", "delete", "table", "bridge", l2iso.BridgeTable)
-		liveRun(t, "nft", "delete", "table", "inet", l2iso.FilterTable)
-	})
+	t.Cleanup(func() { liveRestore(t) })
 	for _, g := range []struct{ ns, tap, ip string }{
 		{liveNS1, liveTap1, liveIP1},
 		{liveNS2, liveTap2, liveIP2},
@@ -359,7 +421,7 @@ func runCelldBoundary(t *testing.T, peered bool) {
 
 	// One org, one virgin prefix — PEERING.md's rule: a prefix that has seen a
 	// failed formation poisons every later one.
-	org := fmt.Sprintf("live%d", os.Getpid())
+	org := liveOrg(t, cfg, fmt.Sprintf("live%d", os.Getpid()))
 	idA, err := mintCellS3Identity("sbx_live_a", org, liveIP1)
 	if err != nil {
 		t.Fatal(err)
@@ -618,7 +680,7 @@ func TestAckedWriteSurvivesLosingItsNode(t *testing.T) {
 		cellS3StartMu.Unlock()
 	})
 
-	org := fmt.Sprintf("dur%d", time.Now().UnixNano()%100000)
+	org := liveOrg(t, cfg, fmt.Sprintf("dur%d", time.Now().UnixNano()%100000))
 	idA, err := mintCellS3Identity("sbx_live_a", org, liveIP1)
 	if err != nil {
 		t.Fatal(err)
@@ -890,7 +952,7 @@ func TestWhatSurvivesLosingTheWholeHost(t *testing.T) {
 		cellS3StartMu.Unlock()
 	})
 
-	org := fmt.Sprintf("host%d", time.Now().UnixNano()%100000)
+	org := liveOrg(t, cfg, fmt.Sprintf("host%d", time.Now().UnixNano()%100000))
 	idA, err := mintCellS3Identity("sbx_host_a", org, liveIP1)
 	if err != nil {
 		t.Fatal(err)
@@ -1035,7 +1097,7 @@ func TestAdmissionCapAgainstRealCelldLoad(t *testing.T) {
 		cellS3StartMu.Unlock()
 	})
 
-	org := fmt.Sprintf("load%d", time.Now().UnixNano()%100000)
+	org := liveOrg(t, cfg, fmt.Sprintf("load%d", time.Now().UnixNano()%100000))
 	idA, err := mintCellS3Identity("sbx_load_a", org, liveIP1)
 	if err != nil {
 		t.Fatal(err)

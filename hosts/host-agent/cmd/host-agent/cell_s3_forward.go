@@ -277,7 +277,7 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	g.writeResponse(w, resp, id)
+	g.writeResponse(w, r, resp, id)
 }
 
 // buildProviderRequest is the outbound half: scope the key, scope the
@@ -381,10 +381,10 @@ var cellS3StrippedResponseHeaders = map[string]bool{
 	"x-amz-id-2":       true,
 }
 
-func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, resp *http.Response, id *cellS3Identity) {
+func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, id *cellS3Identity) {
 	body := io.Reader(resp.Body)
 	rewritten := false
-	if isCellS3XMLKeyResponse(resp) {
+	if isCellS3XMLKeyResponse(r, resp) {
 		// Only XML listings and multipart results carry keys, and they are all
 		// small. Object bodies are never buffered.
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -396,6 +396,15 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, resp *http.Response
 		if err != nil {
 			// A response we cannot translate must not be forwarded: untranslated
 			// keys are the leak.
+			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
+			return
+		}
+		// The backstop. rewriteCellS3XMLKeys translates the elements it knows;
+		// this asks whether anything it did not know is still carrying the host's
+		// namespace. See cellS3LeaksScopedPrefix — the whole point is not to trust
+		// the element list to be complete.
+		if cellS3LeaksScopedPrefix(string(out)) {
+			log.Printf("[cell-s3] refusing a response for sandbox %s: an untranslated key survived the rewrite", id.SandboxID)
 			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
 			return
 		}
@@ -411,6 +420,21 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, resp *http.Response
 			continue // set explicitly below; the upstream length no longer holds
 		}
 		for _, v := range values {
+			// A key can ride back in a HEADER, which no amount of body rewriting
+			// sees. Location is the obvious one — S3 puts the full object URL in
+			// it on a redirect — but metadata the guest set is echoed too, so this
+			// unscopes every value rather than a listed few.
+			if cellS3LeaksScopedPrefix(v) {
+				v = cellS3UnscopeEmbedded(id.OrgID, v)
+				if cellS3LeaksScopedPrefix(v) {
+					// What is left names a namespace that is not this guest's.
+					// Same rule as the body: a response that cannot be translated
+					// is not forwarded.
+					log.Printf("[cell-s3] refusing a response for sandbox %s: header %s names a prefix outside its org", id.SandboxID, name)
+					s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
+					return
+				}
+			}
 			w.Header().Add(name, v)
 		}
 	}
@@ -421,9 +445,42 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, resp *http.Response
 	_, _ = io.Copy(w, body)
 }
 
-func isCellS3XMLKeyResponse(resp *http.Response) bool {
-	ct := resp.Header.Get("Content-Type")
-	return strings.Contains(ct, "xml")
+// isCellS3XMLKeyResponse reports whether this body is S3 PROTOCOL XML — which
+// the gateway is entitled to translate — as opposed to an object the guest
+// stored, which it must hand back byte for byte.
+//
+// The Content-Type alone cannot tell them apart, because S3 echoes back the
+// type an object was STORED with. Keying on it alone meant a guest that stored
+// an XML document could not read it back: the rewriter found a <Key> outside
+// the guest's prefix (the guest's own text, not a key at all) and refused the
+// whole response as an untranslatable listing. A gateway may translate the
+// protocol. It may not touch the tenant's data, and it may not fail a read of
+// it either.
+//
+// So the question is asked of the REQUEST, which the gateway issued and
+// therefore knows the meaning of, rather than of the response's content type,
+// which the guest controls.
+func isCellS3XMLKeyResponse(r *http.Request, resp *http.Response) bool {
+	if !strings.Contains(resp.Header.Get("Content-Type"), "xml") {
+		return false
+	}
+	// An error is the protocol speaking, whatever was asked for — and error XML
+	// names the object twice, so it is the case that most needs translating.
+	if resp.StatusCode >= 400 {
+		return true
+	}
+	// A bucket-level request: the key is empty and the answer describes keys.
+	if _, key := splitCellS3Path(r.URL.Path); key == "" {
+		return true
+	}
+	// Multipart and version results name keys too, and they hang off these.
+	q := r.URL.Query()
+	for _, p := range []string{"uploads", "uploadId", "list-type", "versions", "acl", "tagging"} {
+		if q.Has(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitCellS3Path takes `/bucket/some/key` apart. Path-style only: the guest is
@@ -478,6 +535,43 @@ var cellS3KeyElements = map[string]bool{
 // the strict choice on purpose: it can only happen if the forward path failed
 // to scope something, and the alternative is handing the guest a neighbour's
 // key while reporting success.
+// Elements whose text EMBEDS a key inside a longer string rather than BEING a
+// key. S3 error XML names the object twice — <Key>orgs/o/k</Key> alongside
+// <Resource>/bucket/orgs/o/k</Resource> — and only the first was listed, so
+// every error the guest ever saw carried its scoped path in the second.
+//
+// These cannot go through cellS3UnscopeKey, which requires the prefix at
+// position 0 and would reject "/bucket/orgs/o/k" outright, turning an honest
+// NoSuchKey into a 502. They are unscoped by substring instead, and the
+// backstop in writeResponse is what makes that safe: substring replacement can
+// MISS, and a miss is caught rather than forwarded.
+var cellS3EmbeddedKeyElements = map[string]bool{
+	"Resource": true,
+}
+
+// cellS3UnscopeEmbedded removes the org prefix wherever it appears in a longer
+// string. Used only for the elements above; a bare key still goes through the
+// strict path, which refuses anything not under the prefix.
+func cellS3UnscopeEmbedded(orgID, v string) string {
+	return strings.ReplaceAll(v, cellS3Prefix(orgID), "")
+}
+
+// cellS3LeaksScopedPrefix reports whether a string bound for the GUEST still
+// names the host's key namespace. This is the BACKSTOP, and it exists because
+// of how the two bugs above were found.
+//
+// Every fence test asked "can a key escape the prefix?" and looked where keys
+// were known to live. Both real holes were in a place no one had listed — a
+// request header, and a second element in an error body. Enumeration is how
+// they got there, so this stops enumerating: whatever the provider sent, and
+// wherever it put it, nothing carrying `orgs/` reaches the guest.
+//
+// It matches the ROOT, not the caller's own prefix, so it catches another
+// tenant's namespace as readily as an unscoped copy of the caller's own.
+func cellS3LeaksScopedPrefix(v string) bool {
+	return strings.Contains(v, cellS3OrgPrefixRoot+"/")
+}
+
 func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var out bytes.Buffer
@@ -525,7 +619,9 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 			t.Name.Space = ""
 			tok = t
 		case xml.CharData:
-			if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
+			if len(stack) > 0 && cellS3EmbeddedKeyElements[stack[len(stack)-1]] {
+				tok = xml.CharData([]byte(cellS3UnscopeEmbedded(orgID, string(t))))
+			} else if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
 				v := string(t)
 				if trimmed := strings.TrimSpace(v); trimmed != "" {
 					stripped, ok := cellS3UnscopeKey(orgID, trimmed)

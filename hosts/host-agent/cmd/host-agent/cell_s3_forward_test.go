@@ -1714,3 +1714,126 @@ func TestForbiddenHeaderKeysAreLowercased(t *testing.T) {
 		t.Fatal("a non-canonical spelling slipped past the lookup")
 	}
 }
+
+// The mirror of TestGatewayRefusesAKeyHiddenInAHeader, asked in the other
+// direction: where else can a key be ON THE WAY BACK?
+//
+// CREDENTIALS.md states the invariant as "both directions are translated", and
+// the request side is now covered in path, query, body and header. The response
+// side rewrites XML bodies and strips a fixed list of headers — both of which
+// enumerate the places a key was KNOWN to appear. This test does not enumerate.
+// It asserts the invariant globally: the scoped prefix is the host's business,
+// and no byte of it reaches the guest, wherever the provider chose to put it.
+//
+// A leaked prefix is not a cross-tenant read. It is the MAP for one: it tells a
+// guest that `orgs/<its own id>/` is the shape, hence that `orgs/<someone
+// else>/` is the target, and it hands that away for free to a runtime whose
+// whole storage isolation is that prefix.
+func TestNoScopedKeyReachesTheGuestInAnyDirection(t *testing.T) {
+	resetCellS3(t)
+
+	// Realistic responses, each putting the scoped key somewhere different.
+	cases := []struct {
+		name    string
+		status  int
+		headers map[string]string
+		body    string
+	}{
+		{
+			name:    "Location header on a redirect",
+			status:  307,
+			headers: map[string]string{"Location": "https://s3.fr-par.scw.cloud/bkt/orgs/org_1/log/1.ltx"},
+		},
+		{
+			name:    "Location header on a 200",
+			status:  200,
+			headers: map[string]string{"Location": "/bkt/orgs/org_1/log/1.ltx"},
+		},
+		{
+			// The one the Key-element list misses: S3 error XML names the object
+			// TWICE, and only one of the two spellings is in cellS3KeyElements.
+			name:   "Resource element in an error body",
+			status: 404,
+			body: `<?xml version="1.0" encoding="UTF-8"?>` +
+				`<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message>` +
+				`<Key>orgs/org_1/log/1.ltx</Key>` +
+				`<Resource>/bkt/orgs/org_1/log/1.ltx</Resource>` +
+				`<RequestId>TX123</RequestId></Error>`,
+		},
+		{
+			name:    "x-amz-meta echoed back",
+			status:  200,
+			headers: map[string]string{"x-amz-meta-src": "orgs/org_1/log/1.ltx"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := newFakeProvider(t)
+			fp.respond = func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				if tc.body != "" {
+					w.Header().Set("Content-Type", "application/xml")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}
+			g := newTestCellGateway(t, fp)
+			// Don't let the client chase the 307 into the fake provider; the
+			// question is what the GUEST is told, not what the client does next.
+			g.client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}
+			id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+
+			rec := httptest.NewRecorder()
+			g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/1.ltx", time.Now().UTC(), nil))
+
+			var seen []string
+			for name, vs := range rec.Header() {
+				for _, v := range vs {
+					if strings.Contains(v, cellS3OrgPrefixRoot+"/") {
+						seen = append(seen, fmt.Sprintf("header %s: %q", name, v))
+					}
+				}
+			}
+			if b := rec.Body.String(); strings.Contains(b, cellS3OrgPrefixRoot+"/") {
+				seen = append(seen, fmt.Sprintf("body: %q", b))
+			}
+			if len(seen) > 0 {
+				t.Fatalf("the scoped prefix reached the guest:\n  %s", strings.Join(seen, "\n  "))
+			}
+		})
+	}
+}
+
+// A gateway may translate the PROTOCOL. It may not touch the guest's DATA.
+//
+// isCellS3XMLKeyResponse asks only whether the Content-Type contains "xml", and
+// S3 echoes back the Content-Type an object was stored with. So a guest that
+// stores an XML document and reads it back gets a document the gateway has
+// edited: every element named Key, Prefix, Marker or StartAfter silently loses
+// its leading prefix, and the guest is never told. Silent corruption of a
+// tenant's own bytes is worse than a failed read, because nothing surfaces it.
+func TestGatewayDoesNotEditAStoredObjectThatHappensToBeXML(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	// What a guest stored, and what S3 hands back verbatim.
+	const stored = `<config><Key>orgs/my-own-data</Key><Prefix>keep me</Prefix></config>`
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, stored)
+	}
+	g := newTestCellGateway(t, fp)
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/my-config.xml", time.Now().UTC(), nil))
+
+	if got := rec.Body.String(); got != stored {
+		t.Fatalf("the gateway edited a stored object:\n stored: %s\n  guest: %s", stored, got)
+	}
+}

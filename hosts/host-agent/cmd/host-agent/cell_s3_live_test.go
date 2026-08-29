@@ -21,6 +21,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
@@ -54,7 +55,7 @@ func TestCellS3LiveThroughRealCelld(t *testing.T) {
 	// formation poisons every later one.
 	org := os.Getenv("PT_CELL_LIVE_ORG")
 	if org == "" {
-		org = fmt.Sprintf("live_%d", time.Now().UnixNano())
+		org = liveOrg(t, cfg, fmt.Sprintf("live_%d", time.Now().UnixNano()))
 	}
 	t.Logf("org prefix under test: %s", cellS3Prefix(org))
 
@@ -135,7 +136,7 @@ func TestCellS3LiveLatencyOverhead(t *testing.T) {
 	if v := os.Getenv("PT_CELL_LIVE_N"); v != "" {
 		fmt.Sscanf(v, "%d", &n)
 	}
-	org := fmt.Sprintf("lat_%d", time.Now().UnixNano())
+	org := liveOrg(t, cfg, fmt.Sprintf("lat_%d", time.Now().UnixNano()))
 	t.Cleanup(func() { t.Logf("prefix to clean: %s", cellS3Prefix(org)) })
 
 	resetCellS3(t)
@@ -239,4 +240,100 @@ func putThroughGateway(t *testing.T, addr string, id *cellS3Identity, cfg cellS3
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, nil
+}
+
+// liveOrg mints the org id a live test runs under AND registers the cleanup
+// that removes it from the bucket.
+//
+// The two belong together. Every live test in this package generated a fresh
+// org prefix and none of them ever deleted it, so a real Scaleway bucket
+// accumulated 380 objects across 14 abandoned prefixes — sitting directly in
+// `orgs/`, which is the namespace PRODUCTION cells will occupy. The standing
+// rule for this work is that a live test hands the host back byte-identically;
+// a bucket is part of the host's state even though it does not live on it.
+//
+// Returning the id from the same call that registers the cleanup is what stops
+// this recurring: there is no way to get a prefix without also arranging for it
+// to go away.
+func liveOrg(t *testing.T, cfg cellS3Config, name string) string {
+	t.Helper()
+	t.Cleanup(func() { livePurgePrefix(t, cfg, cellS3Prefix(name)) })
+	return name
+}
+
+// livePurgePrefix deletes every object under a prefix, straight at the provider
+// with the host's own credentials — not through the gateway, which is the thing
+// under test and must not be trusted to clean up after it.
+func livePurgePrefix(t *testing.T, cfg cellS3Config, prefix string) {
+	t.Helper()
+	client := &http.Client{Timeout: 30 * time.Second}
+	base := cfg.Endpoint
+	if !strings.HasPrefix(base, "http") {
+		base = "https://" + base
+	}
+
+	send := func(method, path, rawQuery string) (int, []byte) {
+		u, err := url.Parse(base)
+		if err != nil {
+			return 0, nil
+		}
+		u.Path = "/" + cfg.Bucket + path
+		u.RawQuery = rawQuery
+		req, err := http.NewRequest(method, u.String(), nil)
+		if err != nil {
+			return 0, nil
+		}
+		// The SHA-256 of an empty body: every request here is bodiless, and
+		// minio's signer needs the hash set before it signs.
+		req.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+		signer.SignV4(*req, cfg.AccessKey, cfg.SecretKey, "", cfg.Region)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return resp.StatusCode, b
+	}
+
+	var deleted int
+	for page := 0; page < 100; page++ {
+		code, body := send(http.MethodGet, "", "list-type=2&max-keys=1000&prefix="+url.QueryEscape(prefix))
+		if code != 200 {
+			t.Logf("live cleanup: could not list %s (status %d) — prefix may be left behind", prefix, code)
+			return
+		}
+		var lr struct {
+			Contents    []struct{ Key string }
+			IsTruncated bool
+		}
+		if err := xml.Unmarshal(body, &lr); err != nil {
+			t.Logf("live cleanup: unreadable listing for %s: %v", prefix, err)
+			return
+		}
+		if len(lr.Contents) == 0 {
+			break
+		}
+		for _, o := range lr.Contents {
+			// One DELETE per key: batch DeleteObjects is a POST ?delete, which is
+			// the very shape the gateway refuses, and using it here would make the
+			// cleanup path diverge from everything else these tests do.
+			if code, _ := send(http.MethodDelete, "/"+o.Key, ""); code == 204 || code == 200 {
+				deleted++
+			}
+		}
+		if !lr.IsTruncated {
+			break
+		}
+	}
+	if deleted > 0 {
+		t.Logf("live cleanup: removed %d objects under %s", deleted, prefix)
+	}
+	// Prove it, the same way liveRestore proves the interfaces are gone.
+	if code, body := send(http.MethodGet, "", "list-type=2&max-keys=1&prefix="+url.QueryEscape(prefix)); code == 200 {
+		var lr struct{ Contents []struct{ Key string } }
+		if xml.Unmarshal(body, &lr) == nil && len(lr.Contents) > 0 {
+			t.Errorf("live test did not clean the bucket: %s still holds %s", prefix, lr.Contents[0].Key)
+		}
+	}
 }

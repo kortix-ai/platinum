@@ -202,12 +202,37 @@ guest                     host gateway                     provider
   "resolve then check" is where every traversal bug lives.
 - **Both directions are translated.** A key the provider returns that is not
   under the prefix aborts the response rather than reaching the guest.
+  That was written before it was true in both directions. The rewriter only
+  ever looked at XML BODIES, and only at an enumerated list of elements, so the
+  scoped prefix still reached the guest three other ways — the `Location`
+  header on any redirect, `<Resource>` in every S3 error (which names the object
+  a second time, alongside the `<Key>` that WAS listed), and any metadata header
+  echoed back. None leaks another tenant's data; all of them hand the guest the
+  MAP — `orgs/<its own id>/` tells it the shape, hence that `orgs/<someone
+  else>/` is the target, for a runtime whose entire storage isolation is that
+  prefix.
+
+  Fixed, and then made unable to recur: `cellS3LeaksScopedPrefix` is a BACKSTOP
+  run over everything bound for the guest, headers and body alike, after all
+  translation. Anything still carrying `orgs/` aborts the response. The element
+  list is now an optimisation rather than the security boundary — a new S3
+  response shape that names keys somewhere nobody predicted fails closed
+  instead of leaking.
 - **A LIST with no `prefix` gets one filled in.** The absent parameter is the
   dangerous case — it means "the whole bucket".
 - **`If-Match` / `If-None-Match` survive**, because that is how celld's
   bucket-as-coordinator elects a leader. `x-amz-request-id` does not; it
   identifies our account's request, not the guest's.
-- **Bodies stream.** Only XML is buffered, because only XML carries keys.
+- **Bodies stream.** Only XML is buffered, because only XML carries keys — and
+  only PROTOCOL XML, which is a distinction the first version missed. It asked
+  whether the Content-Type contained "xml", and S3 echoes back the type an
+  object was STORED with, so a guest that stored an XML document could not read
+  it back: the rewriter found a `<Key>` outside the prefix (the guest's own
+  text, not a key at all) and refused the whole response as an untranslatable
+  listing. The question is now asked of the REQUEST, which the gateway issued
+  and therefore knows the meaning of, rather than of a content type the guest
+  controls. A gateway may translate the protocol; it may not touch the tenant's
+  data, and it may not fail a read of it either.
 - **A key can hide in a HEADER, and the path fence cannot see it.** The worst
   case is a full cross-tenant read and it needs no traversal at all:
 
