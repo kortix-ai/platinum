@@ -2989,8 +2989,43 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("sandbox %s not running on this host", p.SandboxID)
 			break
 		}
+		// ONE BACKUP PER SANDBOX AT A TIME, and the ordering here is the whole fix.
+		// Every staging path under backups/ is keyed on the sandbox id alone, while
+		// inflightCmds — the agent's only duplicate guard — is keyed on the COMMAND
+		// id, so two command rows for one sandbox sail straight past it and collide
+		// on disk. Prod node-1 2026-08-29: two sandbox.backup commands 69s apart,
+		// backup N's cleanup defer unlinking backups/<id>.meta.json while backup N+1
+		// was mid-tar on the same path ("tar: <sbx>.meta.json: Cannot stat: No such
+		// file or directory").
+		//
+		// TAKEN HERE, before acquireArchiveSlot(): a wait for this lock must never be
+		// a wait taken while holding one of the host's two archive slots, or one
+		// sandbox's duplicate command stalls every OTHER sandbox's backup and archive
+		// on the box. See backupStagingLocks for why an in-process mutex is the
+		// complete answer and per-command staging directories are not.
+		//
+		// REGISTERED BEFORE THE CLEANUP DEFER, so LIFO unwinding at handle()'s return
+		// runs cleanup → releaseArchiveSlot → unlock. That is the property that
+		// matters: backup N+1 cannot touch backups/<id>.* until backup N's cleanup has
+		// finished — including when that cleanup only fires after the completion
+		// POST's retry loop (4 attempts, 30s deadline each), which is exactly the
+		// window the incident fell into.
+		stagingLock := getBackupStagingLock(p.SandboxID)
+		stagingLock.Lock()
+		defer stagingLock.Unlock()
 		bkDir := filepath.Join(dataRoot, "backups")
-		_ = os.MkdirAll(bkDir, 0o755)
+		// CHECKED. This was `_ = os.MkdirAll(bkDir, 0o755)`, and discarding the error
+		// did not make the backup work — it made the failure lie. With no staging
+		// directory the reflink below cannot create its destination, so cp fails, and
+		// the operator is handed the cpErr diagnosis: "reflink unavailable … the data
+		// root must be on a reflink-capable filesystem (XFS reflink=1)". That sends
+		// whoever reads it to check mkfs options on a host whose filesystem is fine,
+		// when the actual fault is a full disk, a read-only remount, or a permissions
+		// change under dataRoot. Name the directory and the real errno instead.
+		if mkErr := os.MkdirAll(bkDir, 0o755); mkErr != nil {
+			errMsg = fmt.Sprintf("backup staging dir %s: %v", bkDir, mkErr)
+			break
+		}
 		stagingRootfs := filepath.Join(bkDir, p.SandboxID+".rootfs.ext4")
 		liveRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
 		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
@@ -3194,7 +3229,7 @@ func handle(ctx context.Context, c hostCommand) {
 			if !froze || freezeExpired {
 				errMsg = fmt.Sprintf("%s%v", unfrozenCaptureRefusalPrefix, ferr)
 			} else {
-				errMsg = fmt.Sprintf("backup rootfs integrity gate (FROZEN capture — this is real): %v", ferr)
+				errMsg = fmt.Sprintf("%s%v", frozenCaptureRefusalPrefix, ferr)
 			}
 			break
 		}
@@ -4546,10 +4581,32 @@ func handle(ctx context.Context, c hostCommand) {
 		// and only for build ops. Everything else — s3 deadlines, disk-full, podman
 		// broken on this host — still pages, which is why this call site exists
 		// (the 2026-07-21 archive storm festered invisibly without it).
+		//
+		// AND ONE MORE NARROWING, on repetition rather than on class. A FROZEN
+		// capture tripping the integrity gate is real damage and pages — that
+		// judgement is unchanged. What changed is that it pages ONCE per sandbox per
+		// damage shape: prod node-1 2026-08-29/30 turned one sandbox's permanently
+		// failing backup into 1428 identical pages in 9.4h (100% of the host's alert
+		// volume), and page 1428 carried exactly what page 1 did. See
+		// admitFrozenCaptureRefusalPage — a different box or a different findings
+		// signature still pages immediately, and every suppressed occurrence is still
+		// written to the journal.
+		//
+		// Evaluated LAST, and only via &&'s short-circuit, so the window is opened
+		// only for a refusal that would genuinely have paged: recording a page that
+		// another predicate then silenced would start a 6h silence nobody was told
+		// about.
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) {
-			captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
-				map[string]string{"op": c.Op, "commandId": c.ID})
+			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
+				kv := map[string]string{"op": c.Op, "commandId": c.ID}
+				if suppressed > 0 {
+					// The page that reopens a window has to carry what happened during
+					// it, or the gap reads as "it stopped" instead of "it never did".
+					kv["suppressedRepeats"] = strconv.Itoa(suppressed)
+				}
+				captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command", kv)
+			}
 		}
 	}
 	body := map[string]any{
