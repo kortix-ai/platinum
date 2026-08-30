@@ -2460,12 +2460,40 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!rotated) return c.json({ ok: true, duplicate: true });
       wakeHost(hostId);
       console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
-      if (isBuild) {
+      // EVERY retried op leaves a row, not just builds.
+      //
+      // A retry that later succeeds used to be invisible to anything but the
+      // process log: the command row is rewritten in place under a fresh id, so
+      // the failing attempt's error_message is overwritten by the next one and
+      // the only terminal row left says 'done'. host_events is the queryable
+      // timeline, and until now a non-build retry wrote nothing to it at all.
+      //
+      // Measured 2026-08-29 while chasing the duplicate-backup collision: a
+      // fleet-wide host_events query for the `Cannot stat: No such file or
+      // directory` meta.json signature returned ZERO rows, for a failure that
+      // demonstrably happened and was demonstrably retried. Everything the
+      // investigation needed — which command, which sandbox, which host, how
+      // many attempts, what the host actually said — existed only in a log line
+      // on one machine, subject to journald retention.
+      //
+      // severity 'warn' ON PURPOSE: a retry is not an incident. Only 'error'
+      // reaches Better Stack (hostEvents.shouldCapture), so this widens what an
+      // operator can QUERY without adding a single page. The 2026-08-29 chain
+      // that produced 1,428 pages is the standing proof that noise here is not
+      // free.
+      //
+      // Builds keep kind 'build_retry' — saved queries, alert history and the
+      // buildRetry runbook are all keyed on it, and quietly renaming it would
+      // break them for a cosmetic gain.
+      {
         const { recordHostEvent } = await import('../hostEvents');
         recordHostEvent({
-          hostId, sandboxId: origCmd!.sandboxId, kind: 'build_retry', severity: 'warn',
-          message: `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`,
-          context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, reason: (body.errorMessage ?? '').slice(0, 300) },
+          hostId, sandboxId: origCmd!.sandboxId,
+          kind: isBuild ? 'build_retry' : 'cmd_retry', severity: 'warn',
+          message: isBuild
+            ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
+            : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
+          context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300) },
         });
       }
       return c.json({ ok: true, retry: true, attempts: attemptsAfter });
@@ -2515,6 +2543,77 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await tx.delete(localVolumeQuotaReservations)
             .where(eq(localVolumeQuotaReservations.volumeId, deletedVolumeId));
         }
+      }
+
+      // sandbox.backup completes WITHOUT a sandboxStateUpdate (the box is still
+      // running) — its result lives on an orthogonal column set (backup_state /
+      // last_backup_at / backup_s3_*) so the lifecycle is never disturbed.
+      //
+      // IT IS WRITTEN HERE, INSIDE THE FINALIZE TRANSACTION, and that placement
+      // is the fix. It used to run after the transaction committed, which made
+      // "this command is finished" and "this sandbox has a fresh copy" two
+      // separate commits with a gap between them. claimDueBackups (reconciler.ts)
+      // reads exactly those two facts: a command stops being live the instant
+      // finished_at is set (LIVE_BACKUP_CMDS), while last_backup_at is still the
+      // PREVIOUS backup's timestamp until this second statement lands. Any
+      // reconciler cycle landing in that window sees a sandbox with no live
+      // backup command and a stale last_backup_at — due, by both rules — and
+      // claims it again.
+      //
+      // Prod node-1, 2026-08-29: two sandbox.backup commands were queued for the
+      // SAME sandbox 69 seconds apart with backup_interval_min = 60. The second
+      // ran into the first one's staging files on the host and died with
+      // `tar: <sbx>.meta.json: Cannot stat: No such file or directory` — a full
+      // duplicate rootfs tar+upload, and a paging failure, produced entirely by
+      // the ordering.
+      //
+      // WHY THIS BLOCK AND NOTHING ELSE MOVED. Everything between the commit and
+      // the old call site is deliberately post-commit: the shared-attachment
+      // replay needs the host to observe a COMMITTED running row before it is
+      // handed a vsock-dependent attach, and recordHostEvent / the webhook / the
+      // audit insert are best-effort network side effects behind dynamic imports
+      // and `.catch(() => {})` that must never be able to roll a state change
+      // back (the sandbox.snapshot insert has its own dynamic imports too). This
+      // block is the only piece of pure, statically-imported, two-statement DB
+      // work in that tail — replayVolumeAttachmentManifest is a local function —
+      // so it is the only one that can join the transaction without dragging a
+      // network call or a lazy module load inside a held row lock.
+      //
+      // A losing duplicate completion still skips this, exactly as it always
+      // did — the old call site sat below the duplicate-race early return
+      // further down the handler, and the early return at the top of this
+      // callback now reaches it first instead. Same outcome by a shorter path:
+      // this move does not change duplicate handling in either direction.
+      //
+      // LIVE_BACKUP_CMDS is deliberately untouched — see the backoff note in
+      // reconciler.ts for why the claim gate stays a self-expiring fact.
+      if (origCmd?.op === 'sandbox.backup' && origCmd.sandboxId) {
+        const backupUpd: any = {};
+        if (body.status === 'done') {
+          const r = (body.result ?? {}) as any;
+          backupUpd.backupState = 'completed';
+          backupUpd.lastBackupAt = new Date();
+          if (r.s3Bucket) backupUpd.backupS3Bucket = r.s3Bucket;
+          if (r.s3Key)    backupUpd.backupS3Key    = r.s3Key;
+          if (r.s3ETag)   backupUpd.backupS3Etag   = r.s3ETag;
+          if (typeof r.sizeBytes === 'number') backupUpd.backupSizeBytes = r.sizeBytes;
+          // Preserve metadata only.  Volume data remains in its own backing
+          // system and is never copied into sandbox backups.
+          backupUpd.backupVolumeAttachmentManifest =
+            replayVolumeAttachmentManifest((origCmd.payload as any)?.volumeAttachmentManifest);
+        } else if (/not running on this host/i.test(String(body.errorMessage ?? ''))) {
+          // The hourly backup racing auto-stop: interval fires the same minute the
+          // sandbox stops (interval=60m, auto-stop=60m ⇒ deterministic collision).
+          // Not a backup failure — the box is simply no longer running. A latched
+          // 'error' here was PERMANENT (nothing re-evaluates a stopped box), so
+          // sandboxes showed backup_state=error forever, some without ever having
+          // had a backup. Reset to the neutral state; the reconciler re-queues the
+          // backup on the next running interval.
+          backupUpd.backupState = 'none';
+        } else {
+          backupUpd.backupState = 'error';
+        }
+        await tx.update(sandboxes).set(backupUpd).where(eq(sandboxes.id, origCmd.sandboxId));
       }
 
       // Lifecycle routes take the sandbox lock before touching attachment
@@ -3063,11 +3162,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } catch {}
     }
 
-    // sandbox.backup completes WITHOUT a sandboxStateUpdate (the sandbox is
-    // still running) — its result lives on a separate orthogonal column set
-    // (backupState / lastBackupAt / backupS3*) so the lifecycle isn't
-    // disturbed. Reconciler / cron uses backupState to decide what to do
-    // next.
+    // sandbox.backup's own result columns are written INSIDE the finalize
+    // transaction above, not here — see the note there for the 2026-08-29
+    // duplicate-claim window that separating the two commits opened.
+    //
     // sandbox.snapshot completion: INSERT the snapshots row here, in the
     // complete handler, so the API timeout path can't lose the result.
     // The /snapshot POST handler waits up to 60-180 s for done, but kortix
@@ -3104,34 +3202,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           volumeAttachmentManifest: replayVolumeAttachmentManifest(payload.volumeAttachmentManifest),
         }).onConflictDoNothing();
       }
-    }
-
-    if (origCmd?.op === 'sandbox.backup' && origCmd.sandboxId) {
-      const upd: any = {};
-      if (body.status === 'done') {
-        const r = (body.result ?? {}) as any;
-        upd.backupState = 'completed';
-        upd.lastBackupAt = new Date();
-        if (r.s3Bucket) upd.backupS3Bucket = r.s3Bucket;
-        if (r.s3Key)    upd.backupS3Key    = r.s3Key;
-        if (r.s3ETag)   upd.backupS3Etag   = r.s3ETag;
-        if (typeof r.sizeBytes === 'number') upd.backupSizeBytes = r.sizeBytes;
-        // Preserve metadata only.  Volume data remains in its own backing
-        // system and is never copied into sandbox backups.
-        upd.backupVolumeAttachmentManifest = replayVolumeAttachmentManifest((origCmd.payload as any)?.volumeAttachmentManifest);
-      } else if (/not running on this host/i.test(String(body.errorMessage ?? ''))) {
-        // The hourly backup racing auto-stop: interval fires the same minute the
-        // sandbox stops (interval=60m, auto-stop=60m ⇒ deterministic collision).
-        // Not a backup failure — the box is simply no longer running. A latched
-        // 'error' here was PERMANENT (nothing re-evaluates a stopped box), so
-        // sandboxes showed backup_state=error forever, some without ever having
-        // had a backup. Reset to the neutral state; the reconciler re-queues the
-        // backup on the next running interval.
-        upd.backupState = 'none';
-      } else {
-        upd.backupState = 'error';
-      }
-      await db.update(sandboxes).set(upd).where(eq(sandboxes.id, origCmd.sandboxId));
     }
 
     // Template build completion: ratify state + persist buildLogs + content_hash.

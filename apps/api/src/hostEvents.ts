@@ -66,6 +66,7 @@ export type HostEventKind =
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
   | 'build_retry'             // template.build_* reported a TRANSIENT failure (see buildRetry.ts) → re-enqueued on the same host, template stays 'building'
+  | 'cmd_retry'               // any NON-build command was re-enqueued under a fresh id after a 'failed' completion with retry budget left. warn, never pages. Exists because a retry that later succeeds leaves no queryable trace otherwise: the command row is rewritten in place, so the failing attempt's error_message is gone and the terminal row reads 'done'. On 2026-08-29 a fleet-wide search for a backup failure signature that had demonstrably happened returned 0 rows.
   | 'build_failed_terminal'   // template.build_* failed terminally (deterministic) or exhausted BUILD_MAX_ATTEMPTS → template marked 'failed'
   | 'template_build_host_lost_retry' // reconciler: build's target host went 'lost' before claiming the command → re-enqueued on a fresh host
   | 'template_build_host_lost'       // reconciler: build's target host went 'lost' and no retry was possible/left → template terminalized to failed

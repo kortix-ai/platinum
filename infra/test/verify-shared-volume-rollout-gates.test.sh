@@ -71,6 +71,23 @@ for bad in \
 done
 ! grep -Fq "$want_fp" "$TMP/out"
 
+# Normal host rolls enforce the core receipt but merely observe the optional
+# Shared Volume capability. A stale/different capability must not poison main.
+FAKE_ROW="${want_agent}|ready|1700000001|1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" \
+  SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+  EXPECTED_AGENT_VERSION="$want_agent" ROLLOUT_STARTED_AT=1700000000 \
+  PT_SHARED_VOLUME_READBACK_MODE=observe PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
+  PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >"$TMP/out"
+grep -Fq 'core receipt exact; optional capability storage-v=1 gateway-v=1' "$TMP/out"
+if FAKE_ROW="git:bbbbbbbbbbbb|ready|1700000001|1|${want_fp}|0|" \
+  SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+  EXPECTED_AGENT_VERSION="$want_agent" ROLLOUT_STARTED_AT=1700000000 \
+  PT_SHARED_VOLUME_READBACK_MODE=observe PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
+  PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >"$TMP/out" 2>&1; then
+  echo 'observe mode must still reject the wrong core agent version' >&2; exit 1
+fi
+grep -Fq 'agent_version' "$TMP/out"
+
 # Reconciliation must detect an attachment before its first mutating apt/rclone
 # operation. This pins the regression where an in-use cache/spool was modified
 # during an existing-host roll. The bounded FUSE smoke path must likewise be
@@ -84,12 +101,14 @@ grep -Fq 'active-attachment-runtime-mutation-refused' "$RUNTIME"
 grep -Fq 'shared-volumes/attachments/.runtime-smoke.XXXXXX' "$RUNTIME"
 ! grep -Fq '"$DATA_ROOT/.sv-runtime-fuse.XXXXXX"' "$RUNTIME"
 
-# A missing lane config is permitted only while every exact serving CP reports
-# the feature disabled; the per-host readback must then prove v0/null rather
-# than silently skipping capability validation.
-grep -Fq 'configured=false' "$WORKFLOW"
+# Normal rolls preserve optional capability state. Configure and disable are
+# explicit operations; disable alone requires the CP feature flag to be off.
+grep -Fq 'shared_volume_mode:' "$WORKFLOW"
+grep -Fq 'options: [preserve, configure, disable]' "$WORKFLOW"
+grep -Fq "github.event_name == 'push' && 'preserve'" "$WORKFLOW"
 grep -Fq 'PT_REQUIRE_SHARED_VOLUMES_DISABLED:' "$WORKFLOW"
 grep -Fq 'PT_EXPECT_SHARED_VOLUME_V:' "$WORKFLOW"
+grep -Fq 'PT_SHARED_VOLUME_READBACK_MODE:' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-control-plane-manifest.sh' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-shared-volume-capability-readback.sh' "$WORKFLOW"
 grep -Fq 'for cp_entry in $CP_HOSTS; do' "$WORKFLOW"
@@ -133,5 +152,13 @@ run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|
 ${want_agent}|lost|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
   echo 'two live rows for one address is ambiguous and must be refused' >&2; exit 1; }
 grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
+
+# Deconfiguration is explicit, preserves CAS keys, and runs before the agent
+# binary swap. Preserve mode never reaches it.
+grep -Fq 'apply-host-volume-env.sh --clear /etc/platinum/host.env' "$DEPLOY"
+grep -Fq 'Shared Volume config: preserved (optional capability is outside this roll)' "$DEPLOY"
+clear_line=$(grep -n 'apply-host-volume-env.sh --clear' "$DEPLOY" | head -1 | cut -d: -f1)
+binary_line=$(grep -n 'dist/host-agent /usr/local/bin/host-agent' "$DEPLOY" | head -1 | cut -d: -f1)
+[ "$clear_line" -lt "$binary_line" ]
 
 printf 'verify-shared-volume-rollout-gates: pass\n'
