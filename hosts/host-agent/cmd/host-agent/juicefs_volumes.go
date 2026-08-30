@@ -652,13 +652,29 @@ func juicefsConfigFromEnv() (juicefsConfig, error) {
 	if c.Prefix != c.FilesystemName {
 		return juicefsConfig{}, errors.New("PT_JUICEFS_S3_PREFIX must equal PT_JUICEFS_FILESYSTEM_NAME for JuiceFS CE object isolation")
 	}
-	// CE applies the filesystem name below the bucket itself.  A distinct path
-	// within a shared CAS/object-FUSE bucket is not sufficient isolation, and
-	// each host must fail closed even if a local installer bypassed the profile
-	// renderer.
-	for _, existingBucketKey := range []string{"PT_S3_BUCKET", "PT_VOLUME_S3_BUCKET"} {
-		if existingBucket := strings.TrimSpace(os.Getenv(existingBucketKey)); existingBucket != "" && existingBucket == c.Bucket {
-			return juicefsConfig{}, fmt.Errorf("PT_JUICEFS_S3_BUCKET must differ from %s", existingBucketKey)
+	// A shared bucket is allowed; an overlapping key namespace is not. CE
+	// applies the filesystem name as the physical prefix, so the driver never
+	// addresses a key outside it and prefix disjointness is what actually
+	// bounds the blast radius. This rule previously demanded a wholly distinct
+	// bucket, which no fleet already spending its buckets on CAS and the
+	// object-FUSE volumes could satisfy, and it disagreed with `infra/env.sh`,
+	// which has always allowed a shared bucket with non-overlapping prefixes.
+	//
+	// The same policy is enforced in three places — here, in
+	// `infra/scripts/apply-host-juicefs-env.sh` and in `infra/env.sh`. This
+	// copy is the one that must fail closed even if a local installer bypassed
+	// the profile renderer, so keep all three in step.
+	for _, existing := range []struct{ bucketKey, prefixKey string }{
+		{"PT_S3_BUCKET", "PT_S3_PREFIX"},
+		{"PT_VOLUME_S3_BUCKET", "PT_VOLUME_S3_PREFIX"},
+	} {
+		existingBucket := strings.TrimSpace(os.Getenv(existing.bucketKey))
+		if existingBucket == "" || existingBucket != c.Bucket {
+			continue
+		}
+		existingPrefix := strings.Trim(strings.TrimSpace(os.Getenv(existing.prefixKey)), "/")
+		if juicefsNamespacesOverlap(c.Prefix, existingPrefix) {
+			return juicefsConfig{}, fmt.Errorf("PT_JUICEFS_S3_PREFIX must not overlap %s in the shared bucket", existing.prefixKey)
 		}
 	}
 	if _, err := juicefsBucketURL(c); err != nil {
@@ -986,6 +1002,96 @@ func juicefsRecoveryIncidentForRoot(previousRootGeneration string) string {
 		juicefsRootMountState.incidentID = juicefsOpaqueRecoveryIncident(previousRootGeneration)
 	}
 	return juicefsRootMountState.incidentID
+}
+
+// juicefsLogFenceBlocker names the single reason this host is not advertising
+// its JuiceFS capability. Without it a host with a healthy mount, a matching
+// fingerprint and every gate green simply reports v0 forever and is silently
+// dropped from JuiceFS scheduling — there was no log line anywhere in the
+// agent, the units or the control plane that said why, which turned a
+// one-line misconfiguration into a blind hunt through the capability code.
+// Rate-limited to one line a minute so a persistently fenced host cannot
+// flood the journal.
+var juicefsFenceLogState struct {
+	sync.Mutex
+	last   time.Time
+	reason string
+}
+
+func juicefsLogFenceBlocker(c juicefsConfig) {
+	reason := ""
+	switch {
+	case !juicefsAllQuotaRecoveryFencesAcknowledged():
+		reason = "a RW quota-recovery fence is not acknowledged by the control plane"
+	case !juicefsAllGitQuotaRecoveryFencesAcknowledged():
+		reason = "a Git quota-recovery fence is not acknowledged by the control plane"
+	case !juicefsAllRootTransportRecoveriesResolved():
+		reason = "a root transport recovery is unresolved"
+	case !juicefsAllRootRecoveryIncidentsAcknowledged():
+		reason = "a root recovery incident is not acknowledged by the control plane"
+	case !juicefsRuntimeHealthyUnfenced(c):
+		reason = juicefsRuntimeUnhealthyReason(c)
+	default:
+		return
+	}
+	juicefsLogFenceReason(reason)
+}
+
+func juicefsLogFenceReason(reason string) {
+	juicefsFenceLogState.Lock()
+	defer juicefsFenceLogState.Unlock()
+	if reason == juicefsFenceLogState.reason && time.Since(juicefsFenceLogState.last) < time.Minute {
+		return
+	}
+	juicefsFenceLogState.last, juicefsFenceLogState.reason = time.Now(), reason
+	log.Printf("[juicefs] capability withheld (advertising v0, host will not be scheduled JuiceFS work): %s", reason)
+}
+
+// juicefsRuntimeUnhealthyReason mirrors juicefsRuntimeHealthyUnfenced check for
+// check so the operator is told which probe failed rather than just "unhealthy".
+func juicefsRuntimeUnhealthyReason(c juicefsConfig) string {
+	if os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" {
+		return "PT_JUICEFS_VOLUMES_ENABLED is not 1"
+	}
+	if _, err := juicefsLookPath("juicefs"); err != nil {
+		return "the juicefs client binary is not on PATH"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if juicefsSystemctl(ctx, "is-active", "--quiet", "platinum-juicefs-mount.service") != nil {
+		return "platinum-juicefs-mount.service is not active"
+	}
+	if st, err := os.Stat(c.MountRoot); err != nil || !st.IsDir() {
+		return "the mount root is missing or not a directory"
+	}
+	fstype, _, present, err := sharedVolumeMountState(c.MountRoot)
+	if err != nil || !present {
+		return "the mount root is not a mountpoint in this namespace"
+	}
+	if !strings.Contains(fstype, "juicefs") {
+		return "the mount root has fstype " + fstype + ", not a juicefs FUSE mount"
+	}
+	if !juicefsCacheHasFreeFloor(c) {
+		return "the cache filesystem is below PT_JUICEFS_FREE_SPACE_RATIO"
+	}
+	if !juicefsMetadataHealthy(c) {
+		return "the metadata database probe failed"
+	}
+	if !juicefsObjectStoreHealthy(c) {
+		return "the object store probe failed"
+	}
+	return "an unclassified runtime health probe failed"
+}
+
+// juicefsNamespacesOverlap compares two object-store key prefixes as path
+// segments, so "a" collides with "a/b" but not with "ab". An empty prefix
+// addresses the whole bucket and therefore overlaps everything.
+func juicefsNamespacesOverlap(a, b string) bool {
+	a, b = strings.Trim(a, "/"), strings.Trim(b, "/")
+	if a == "" || b == "" || a == b {
+		return true
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 func juicefsRootMountFenced() bool {
@@ -1340,6 +1446,7 @@ func juicefsInitializeRootRecoveryFence() {
 // records are ready.
 func juicefsMaybeUnfenceAfterQuotaRepair(c juicefsConfig) {
 	if !juicefsAllQuotaRecoveryFencesAcknowledged() || !juicefsAllGitQuotaRecoveryFencesAcknowledged() || !juicefsAllRootTransportRecoveriesResolved() || !juicefsAllRootRecoveryIncidentsAcknowledged() || !juicefsRuntimeHealthyUnfenced(c) {
+		juicefsLogFenceBlocker(c)
 		return
 	}
 	// Clear the epoch cache before opening ordinary capability again. The
@@ -2171,6 +2278,13 @@ func juicefsRecoverRootMount(c juicefsConfig) (string, error) {
 func juicefsObserveRootMountGeneration() {
 	c, err := juicefsConfigFromEnv()
 	if err != nil || os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" {
+		// A rejected carrier is the single most common reason a host silently
+		// never advertises JuiceFS, and it used to produce no output at all —
+		// not in the agent, not in the units, not in the control plane. The
+		// error text names only configuration keys, never their values.
+		if err != nil && os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") == "1" {
+			juicefsLogFenceReason("the host carrier was rejected: " + err.Error())
+		}
 		return
 	}
 	// This is intentionally before baseline generation initialization. Without
@@ -2181,8 +2295,27 @@ func juicefsObserveRootMountGeneration() {
 	generation, generationErr := juicefsMountGenerationProbe(c)
 	healthy := generationErr == nil && juicefsRuntimeHealthyUnfenced(c)
 	juicefsRootMountState.Lock()
-	if juicefsRootMountState.recovering || juicefsRootMountState.fenced {
+	if juicefsRootMountState.recovering {
 		juicefsRootMountState.Unlock()
+		return
+	}
+	if juicefsRootMountState.fenced {
+		juicefsRootMountState.Unlock()
+		// The process starts fenced (fail-closed), and this early return used
+		// to be unconditional — so on a host that booted with a healthy mount
+		// and no outstanding recovery records, NOTHING ever opened the fence.
+		// Every other opener (quota repair, git repair, root-recovery ack)
+		// requires a pre-existing recovery record, and the recovery branch
+		// below is unreachable while fenced. The capability therefore stayed
+		// v0 forever and the host was silently unschedulable for JuiceFS work
+		// — observed on a live host with a healthy `fuse.juicefs` mount,
+		// matching fingerprint, and every other gate green.
+		//
+		// Opening is still fully fail-closed: this helper re-proves that all
+		// quota, git-quota, transport and root-recovery records are
+		// acknowledged AND that the runtime is healthy before it clears the
+		// bit, so a host with any outstanding fence stays v0 exactly as before.
+		juicefsMaybeUnfenceAfterQuotaRepair(c)
 		return
 	}
 	if juicefsRootMountState.generation == "" && generationErr == nil {

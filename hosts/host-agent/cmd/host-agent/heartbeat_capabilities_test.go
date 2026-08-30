@@ -95,6 +95,12 @@ func TestEveryHeartbeatSenderCarriesTheCapabilityFields(t *testing.T) {
 		if !strings.Contains(src, "addSharedVolumeCapability(body)") {
 			t.Errorf("%s posts to the heartbeat endpoint but does not add the replace-on-beat Shared Volume capability", filepath.Base(name))
 		}
+		if !strings.Contains(src, "addJuiceFSVolumeCapability(body)") {
+			t.Errorf("%s posts to the heartbeat endpoint but does not add the replace-on-beat JuiceFS capability — "+
+				"the CP writes juicefs_volume_v with absent⇒0, so this sender retracts it every time it runs. "+
+				"A healthy, mounted, correctly-fingerprinted host then reports juicefsVolumeV=0 and is silently "+
+				"excluded from JuiceFS scheduling with no log line explaining why.", filepath.Base(name))
+		}
 	}
 	// If the route ever gets renamed this test would silently pass over an empty
 	// set and defend nothing — the exact failure mode it exists to prevent.
@@ -116,6 +122,7 @@ func TestTheProbeThatCausedTheIncidentSendsBoth(t *testing.T) {
 		`"casTrashV": cas.TrashWireVersion`,
 		`"secretsV":  secretsCapability()`,
 		`addSharedVolumeCapability(body)`,
+		`addJuiceFSVolumeCapability(body)`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("snapshot_orphan_sweep.go no longer sends %s — its CP probe retracts the "+
