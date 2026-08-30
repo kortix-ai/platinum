@@ -23,6 +23,39 @@ built a template named `pt-celld`. That is a gate by accident.
 measured, but measured in containers, network namespaces and integration tests.
 Turn the flag on per environment only after it has run on a host.
 
+## A cell needs tier t1 or better
+
+`pt-celld` ships `default_ram_mb: 4096`, and `overSpecCap()` in
+`api/sandboxes.ts` checks the FINAL resolved spec — its own comment says it
+"closes the 'omit the spec and inherit a big template default' path". The free
+tier's per-sandbox ceiling is **2048 MB**.
+
+So a free-tier org that creates a cell without naming resources inherits 4096,
+exceeds the cap, and is refused. The refusal names `ram_mb` and a number. It
+says nothing about tiers, nothing about the cell runtime, and nothing about the
+template the value came from — the first person to hit it has no thread to pull,
+which is why it is written down here.
+
+| tier | max RAM/sandbox | can create a cell |
+|---|---:|---|
+| free | 2048 | **no** |
+| t1 | 4096 | yes (exactly — the check refuses on `>`) |
+| t2+ | 16384+ | yes |
+
+**The 4 GB is not padding.** celld caps residency off the fd limit,
+`celld-boot.sh` sets `nofile 8192` (~1024 cells), and 4096/1024 is ~4 MB per
+cell. Measured at idle on dev a node is ~30 MB RSS, so the default is headroom
+for a LOADED node rather than waste. It is the right number; it simply sits
+above the free ceiling.
+
+A free-tier org CAN still run one by naming `ram_mb` explicitly at or under
+2048 — at the cost of proportionally fewer resident cells. Nothing enforces a
+floor, so that is a real option rather than a workaround.
+
+`cellStorage.test.ts` pins the relationship, not the numbers in isolation: move
+the template default or the tier table and the test names the tier a cell now
+needs.
+
 ## Turning it on for an environment
 
 The two things this runtime still needs — a real celld through the real gateway

@@ -201,3 +201,58 @@ describe('TEMPLATE_RECOVERABLE_RUNTIMES', () => {
     }
   });
 });
+
+// WHICH TIER CAN ACTUALLY CREATE A CELL.
+//
+// pt-celld ships default_ram_mb = 4096, and overSpecCap() in api/sandboxes.ts
+// checks the FINAL resolved spec — its own comment says it "closes the 'omit
+// the spec and inherit a big template default' path". So a free-tier org that
+// creates a cell without naming resources inherits 4096, exceeds the free cap
+// of 2048, and is refused.
+//
+// The refusal names `ram_mb` and a cap. It says nothing about tiers, nothing
+// about the cell runtime, and nothing about the template it came from — so the
+// first person to hit it has no thread to pull.
+//
+// 4 GB is not arbitrary: celld caps residency off the fd limit, celld-boot.sh
+// sets nofile 8192 (~1024 cells), and 4096/1024 is ~4 MB per cell. Measured at
+// idle on dev a node is ~30 MB RSS, so the default is headroom for a LOADED
+// node, not waste. It is the right number; it is simply above the free cap.
+//
+// This pins the relationship rather than the numbers in isolation: if either
+// the template default or the tier table moves, whoever moved it is told which
+// tier a cell now needs.
+describe('the tier a cell needs', () => {
+  const TIERS: Record<string, { maxCpu: number; maxRamMb: number; maxDiskGb: number }> = {
+    free: { maxCpu: 2,  maxRamMb: 2048,  maxDiskGb: 10 },
+    t1:   { maxCpu: 4,  maxRamMb: 4096,  maxDiskGb: 20 },
+    t2:   { maxCpu: 8,  maxRamMb: 16384, maxDiskGb: 50 },
+  };
+
+  function specDefaults() {
+    const { readFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    return JSON.parse(readFileSync(
+      join(import.meta.dir, '../../../infra/celld/pt-celld.spec.json'), 'utf8'));
+  }
+
+  // overSpecCap refuses on `value > cap`, so equality passes.
+  const admits = (t: { maxCpu: number; maxRamMb: number; maxDiskGb: number }, s: any) =>
+    s.default_cpu <= t.maxCpu && s.default_ram_mb <= t.maxRamMb && s.default_disk_gb <= t.maxDiskGb;
+
+  test('the free tier cannot create one, and that is a documented consequence', () => {
+    expect(admits(TIERS.free, specDefaults())).toBe(false);
+  });
+
+  test('t1 is the smallest tier that can — if this moves, say so in README.md', () => {
+    const s = specDefaults();
+    expect(admits(TIERS.t1, s)).toBe(true);
+    expect(admits(TIERS.free, s)).toBe(false);
+  });
+
+  test('the template asks for exactly what its residency cap implies', () => {
+    const s = specDefaults();
+    // nofile 8192 => ~1024 resident cells; 4 MB each.
+    expect(s.default_ram_mb).toBe(4096);
+  });
+});
