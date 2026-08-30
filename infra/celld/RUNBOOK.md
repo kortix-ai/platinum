@@ -214,7 +214,29 @@ cell sandbox on a rolled-back host is not serving.
 
 ## What to watch
 
-There are no dashboards for this yet. The signals that exist:
+One alert exists, and it covers the failure that is otherwise invisible.
+
+**`cell <id> has no peer on host <h> — durable writes are on BUCKET acks`**
+(`apps/api/src/cellPairingWatch.ts`, warning, once per (host, org) per hour).
+
+That is the quiet one, made loud. A cell with no reachable peer serves requests
+normally, passes its health check — invm-agent answers the vsock ping whatever
+celld is doing — and reports `running`. The only thing that changed is a
+durability property: ~4 ms fleet acks that survive losing a microVM become
+~90 ms bucket acks that survive only the bucket.
+
+The control plane cannot see the ack tier. It CAN see the condition that forces
+it: an org with exactly ONE running cell on a host has nothing to pair with.
+`buildPeerGroups` already computes and discards this — it drops groups smaller
+than two — so the watch reports precisely what that function throws away, using
+the same predicate so the two cannot describe different populations.
+
+It is a WARNING, not an error: one cell is a legitimate thing to run, and a
+pair mid-provision is briefly one (hence a ten-minute grace, well outside the
+~1 min a partner takes to boot and form its ensemble). The fix belongs to the
+tenant — run a second cell in the same org — not to an operator.
+
+Still no dashboards. The other signals remain log- and nft-side:
 
 | where | signal |
 |---|---|

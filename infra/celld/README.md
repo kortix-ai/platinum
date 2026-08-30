@@ -359,9 +359,28 @@ does not.
 
 ### Reaching a cell from outside on dev
 
-Caddy on the dev CP has no vhost for the sandbox domain, so preview URLs do not
-resolve to anything (`server: Caddy`, empty 200; and no certificate at all for
-`*.sbx-dev.platinum.dev`). The harness therefore talks to the **host
+Caddy on the dev CP has **no vhost for the sandbox domain at all** — no
+certificate AND no route to `sandboxProxy`. Two measurements settle it, and the
+second is the one that distinguishes a TLS problem from a missing vhost:
+
+```
+SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev (valid LE)
+SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error, no peer certificate
+
+Host: api-dev.platinum.dev             -> 200, 47 bytes, answered by the CP
+Host: <port>-<id>.eu-west.sbx-dev...   -> 200, `server: Caddy`, EMPTY body
+```
+
+The probe hostname is not a sandbox, which rules out anything cell-specific.
+And borrowing the API's certificate — SNI and Host are independent — reaches
+the listener despite the missing cert: `server: Caddy` on an empty 200 is
+Caddy's default for an unknown vhost, so the request never reaches the control
+plane and `sandboxProxy` never runs. Not issuance, and not routing inside the
+CP (`matchSandboxHost()` even tolerates the extra region label). There is
+simply no vhost, and the fix is the front end `sandboxProxy.ts` documents:
+"client → Caddy (:443, `*.sbx.<dom>`) → Bun CP".
+
+The harness therefore talks to the **host
 edge-proxy directly** on `:80`, carrying the CP-signed route hint
 (`x-pt-route` + `x-pt-route-sig`, HMAC-SHA256 over the base64 payload with
 `EDGE_HINT_SECRET`) that `sandboxProxy.ts` would normally attach. That is the
