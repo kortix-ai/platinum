@@ -63,13 +63,35 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$input"
 has_key() { grep -q "^${1}=" "$input"; }
 value_of() { sed -n "s/^${1}=//p" "$input"; }
+# Object-store key namespaces compare as path segments, so `a` must collide
+# with `a/b` but not with `ab`.  Both sides are stripped of leading/trailing
+# slashes first; an empty prefix means the whole bucket and therefore overlaps
+# everything.
+trim_namespace() { printf '%s' "$1" | sed -e 's#^/*##' -e 's#/*$##'; }
+namespaces_overlap() {
+  local a=$1 b=$2
+  # An AND-OR list whose last command fails would abort the script under
+  # `set -e`, so every early exit here is an explicit `if`.
+  if [ -z "$a" ] || [ -z "$b" ]; then return 0; fi
+  if [ "$a" = "$b" ]; then return 0; fi
+  case "$a" in "$b"/*) return 0;; esac
+  case "$b" in "$a"/*) return 0;; esac
+  return 1
+}
 # Never source host.env: it contains credentials on some host types.  We need
 # only these non-secret namespace coordinates to prevent a fresh install from
 # attaching JuiceFS to a CAS or legacy object-FUSE bucket.  An explicit path is
 # accepted solely for root-owned provisioning/tests; the normal apply path
 # reads the host's existing carrier.
 host_env=${PT_JUICEFS_HOST_ENV_FILE:-}
-if [ -z "$host_env" ] && [ "$mode" = apply ]; then host_env=/etc/platinum/host.env; fi
+# `--validate` used to skip this block entirely, so a carrier validated
+# anywhere but the target host reported PASS and then aborted the roll at
+# apply time on a namespace collision it could have caught. Validate now reads
+# the same file whenever it exists; off-host it still degrades to a skip, so
+# the pass is only as strong as where you ran it.
+if [ -z "$host_env" ] && { [ "$mode" = apply ] || [ -f /etc/platinum/host.env ]; }; then
+  host_env=/etc/platinum/host.env
+fi
 host_value_of() {
   local key=$1 matches
   matches=$(grep -c "^${key}=" "$host_env" 2>/dev/null || true)
@@ -105,11 +127,24 @@ elif [ "$enabled" = 1 ]; then
   }
   if [ -n "$host_env" ]; then
     [ -f "$host_env" ] && [ ! -L "$host_env" ] || { echo 'host namespace carrier must be a regular file' >&2; exit 2; }
+    # A shared bucket is allowed; an overlapping key namespace is not. The
+    # driver only ever addresses objects under its own prefix, so prefix
+    # disjointness — not bucket disjointness — is what actually isolates the
+    # blast radius. Requiring a third bucket blocked every fleet that already
+    # spends both of its buckets on CAS and the object-FUSE volumes, and it
+    # disagreed with `infra/env.sh`, which has always allowed a shared bucket
+    # with non-overlapping prefixes. Endpoints are deliberately NOT compared:
+    # the carrier spells one with a scheme and host.env spells one without, so
+    # an endpoint comparison would read "different store" and skip the check.
     juicefs_bucket=$(value_of PT_JUICEFS_S3_BUCKET)
-    for existing_key in PT_S3_BUCKET PT_VOLUME_S3_BUCKET; do
-      existing_bucket=$(host_value_of "$existing_key")
-      if [ -n "$existing_bucket" ] && [ "$existing_bucket" = "$juicefs_bucket" ]; then
-        echo "PT_JUICEFS_S3_BUCKET must differ from $existing_key" >&2
+    juicefs_prefix=$(trim_namespace "$(value_of PT_JUICEFS_S3_PREFIX)")
+    for existing_key in PT_S3 PT_VOLUME_S3; do
+      existing_bucket=$(host_value_of "${existing_key}_BUCKET")
+      [ -n "$existing_bucket" ] || continue
+      [ "$existing_bucket" = "$juicefs_bucket" ] || continue
+      existing_prefix=$(trim_namespace "$(host_value_of "${existing_key}_PREFIX")")
+      if namespaces_overlap "$juicefs_prefix" "$existing_prefix"; then
+        echo "PT_JUICEFS_S3_PREFIX must not overlap ${existing_key}_PREFIX in the shared bucket" >&2
         exit 2
       fi
     done
