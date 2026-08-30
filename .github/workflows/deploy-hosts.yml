@@ -71,6 +71,12 @@ on:
       hosts:
         description: 'Optional explicit space-separated public IPs; blank uses that GitHub Environment HOSTS variable'
         required: false
+      shared_volume_mode:
+        description: 'Shared Volume state: preserve host state, configure from this lane, or disable after the CP flag is off.'
+        type: choice
+        options: [preserve, configure, disable]
+        default: preserve
+        required: true
       edge_only:
         description: 'Emergency repair: restart and health-gate only platinum-edge-proxy; do not sync source or restart host-agent.'
         required: false
@@ -215,12 +221,14 @@ jobs:
         run: infra/build-host-binaries.sh
 
       - uses: oven-sh/setup-bun@v2
-        if: ${{ github.event.inputs.edge_only != 'true' }}
+        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
         with: { bun-version: 1.3.14 }
 
       - name: Render encrypted Shared Volume host config
         id: volume-config
-        if: ${{ github.event.inputs.edge_only != 'true' }}
+        # Normal binary rolls preserve optional capability state. Credentials
+        # change only during an explicit, watched configure operation.
+        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
         env:
           FLEET_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
           DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
@@ -242,10 +250,8 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -eq 3 ]; then
-            echo "::notice::Shared Volume storage is not configured for $FLEET_ENVIRONMENT; the exact control-plane manifest must prove the feature is disabled"
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "path=" >> "$GITHUB_OUTPUT"
-            echo "fingerprint=" >> "$GITHUB_OUTPUT"
+            echo "::error::Shared Volume configure mode was requested, but storage is not configured for $FLEET_ENVIRONMENT"
+            exit 1
           elif [ "$rc" -ne 0 ]; then
             echo "::error::failed to render complete Shared Volume host config"
             exit "$rc"
@@ -272,7 +278,9 @@ jobs:
           # main deployment to finish rather than racing it on the same push.
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
-          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ steps.volume-config.outputs.configured == 'false' && '1' || '0' }}
+          # Removing capability is safe only after the CP kill-switch is off.
+          # Preserve/configure rolls do not couple core deployment to the flag.
+          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
         run: |
           set -euo pipefail
           [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ] || {
@@ -290,10 +298,9 @@ jobs:
             infra/scripts/verify-control-plane-manifest.sh "$cp_target" "git:${GITHUB_SHA:0:12}"
           done
 
-      - name: Roll one host at a time and read back the accepted capability
-        # deploy-hosts.sh is serial, but its host-local gate cannot inspect the
-        # authoritative CP row. Read it after each host; the first failure
-        # stops the fleet before the next host can be mutated.
+      - name: Roll one host at a time and read back core health
+        # Version/readiness/heartbeat always fail closed. Shared Volume fields
+        # are exact only for an explicit configure/disable operation.
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
@@ -301,17 +308,20 @@ jobs:
           CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
-          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ steps.volume-config.outputs.configured == 'false' && '1' || '0' }}
+          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
           PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
           PT_HOST_VOLUME_ENV_FILE: ${{ steps.volume-config.outputs.path }}
+          PT_HOST_VOLUME_ENV_MODE: ${{ github.event_name == 'push' && 'preserve' || inputs.shared_volume_mode }}
+          PT_SHARED_VOLUME_DISABLE_CONFIRMED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
+          PT_SHARED_VOLUME_READBACK_MODE: ${{ (inputs.shared_volume_mode == 'configure' || inputs.shared_volume_mode == 'disable') && 'enforce' || 'observe' }}
           # The gateway is never armed by this normal rollout. Its v0/null
           # state is itself a post-restart gate; a separately reviewed canary
           # workflow must provide an exact host-scoped root-owned change first.
           PT_EXPECT_SHARED_VOLUME_FINGERPRINT: ${{ steps.volume-config.outputs.fingerprint }}
-          PT_EXPECT_SHARED_VOLUME_V: ${{ steps.volume-config.outputs.configured == 'true' && '1' || '0' }}
+          PT_EXPECT_SHARED_VOLUME_V: ${{ inputs.shared_volume_mode == 'configure' && '1' || '0' }}
           PT_EXPECT_SHARED_VOLUME_GATEWAY_V: '0'
         run: |
           set -euo pipefail
@@ -341,6 +351,7 @@ jobs:
               EXPECTED_FINGERPRINT="$PT_EXPECT_SHARED_VOLUME_FINGERPRINT" \
               EXPECTED_SHARED_VOLUME_V="$PT_EXPECT_SHARED_VOLUME_V" \
               EXPECTED_GATEWAY_V=0 ROLLOUT_STARTED_AT="$rollout_started_at" \
+              PT_SHARED_VOLUME_READBACK_MODE="$PT_SHARED_VOLUME_READBACK_MODE" \
               infra/scripts/verify-shared-volume-capability-readback.sh
             verify_all_cp
           done
