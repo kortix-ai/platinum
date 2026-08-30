@@ -65,6 +65,25 @@ fi
 log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
 VOLUME_ENV_FILE="${PT_HOST_VOLUME_ENV_FILE:-}"
+VOLUME_ENV_MODE="${PT_HOST_VOLUME_ENV_MODE:-}"
+if [ -z "$VOLUME_ENV_MODE" ]; then
+  # Preserve direct-call compatibility: a supplied carrier historically meant
+  # configure; an ordinary roll without one left host state untouched.
+  [ -n "$VOLUME_ENV_FILE" ] && VOLUME_ENV_MODE=configure || VOLUME_ENV_MODE=preserve
+fi
+case "$VOLUME_ENV_MODE" in
+  preserve|configure|disable) ;;
+  *) echo "PT_HOST_VOLUME_ENV_MODE must be preserve, configure, or disable"; exit 2 ;;
+esac
+if [ "$VOLUME_ENV_MODE" = configure ] && [ -z "$VOLUME_ENV_FILE" ]; then
+  echo "PT_HOST_VOLUME_ENV_MODE=configure requires PT_HOST_VOLUME_ENV_FILE"; exit 2
+fi
+if [ "$VOLUME_ENV_MODE" != configure ] && [ -n "$VOLUME_ENV_FILE" ]; then
+  echo "PT_HOST_VOLUME_ENV_FILE is valid only in configure mode"; exit 2
+fi
+if [ "$VOLUME_ENV_MODE" = disable ] && [ "${PT_SHARED_VOLUME_DISABLE_CONFIRMED:-0}" != 1 ]; then
+  echo "disable mode requires PT_SHARED_VOLUME_DISABLE_CONFIRMED=1 after proving the CP feature flag is off"; exit 2
+fi
 if [ -n "$VOLUME_ENV_FILE" ]; then
   [ -f "$VOLUME_ENV_FILE" ] && [ ! -L "$VOLUME_ENV_FILE" ] \
     || { echo "PT_HOST_VOLUME_ENV_FILE must be a regular, non-symlink file"; exit 2; }
@@ -153,6 +172,7 @@ for H in "${HOSTS[@]}"; do
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     volume_carrier='$remote_volume_env'
+    volume_mode='$VOLUME_ENV_MODE'
     expected_agent='${want:-}'
     expected_shared_fingerprint='${PT_EXPECT_SHARED_VOLUME_FINGERPRINT:-}'
     expected_shared_gateway_v='${PT_EXPECT_SHARED_VOLUME_GATEWAY_V:-0}'
@@ -172,7 +192,7 @@ for H in "${HOSTS[@]}"; do
       --filter='protect node_modules' \
       --filter='protect dist' \
       /tmp/pt-staging/ /opt/platinum/
-    if [ -n \"\$volume_carrier\" ]; then
+    if [ \"\$volume_mode\" = configure ]; then
       sudo /opt/platinum/infra/scripts/apply-host-volume-env.sh \"\$volume_carrier\" /etc/platinum/host.env
       sudo rm -f \"\$volume_carrier\"
       volume_carrier=''
@@ -182,15 +202,28 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: Shared Volume host config is incomplete or not mode 0600\"; exit 27;
       }
       echo \"    Shared Volume config gate: six keys installed; host.env mode 0600\"
+    elif [ \"\$volume_mode\" = disable ]; then
+      # Deconfiguration is explicit and feature-flag-gated by the workflow.
+      # The helper refuses to remove credentials under a live attachment.
+      sudo /opt/platinum/infra/scripts/apply-host-volume-env.sh --clear /etc/platinum/host.env
+      residual=\$(sudo grep -c '^PT_VOLUME_S3_' /etc/platinum/host.env || true)
+      mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
+      [ \"\$residual\" -eq 0 ] && [ \"\$mode\" = 600 ] || {
+        echo \"    GATE FAIL: Shared Volume config still present after explicit disable\"; exit 28;
+      }
+      echo \"    Shared Volume config gate: explicitly disabled; host.env carries no volume keys\"
+    else
+      echo \"    Shared Volume config: preserved (optional capability is outside this roll)\"
     fi
-    # Repair and prove the host runtime before replacing either agent binary.
-    # A first-roll mirror/AppArmor/FUSE failure then leaves the currently
-    # running agent and its on-disk executable on the old known-good version.
-    shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
-    shared_data_root=\${shared_data_root:-/var/platinum/data}
-    sudo env PT_REPO=/opt/platinum DATA_ROOT=\"\$shared_data_root\" \
-      /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
-    echo \"    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready\"
+    if [ \"\$volume_mode\" = configure ]; then
+      # Optional runtime mutation belongs only to an explicit configure roll.
+      # A normal agent update must not acquire a new apt/rclone failure mode.
+      shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+      shared_data_root=\${shared_data_root:-/var/platinum/data}
+      sudo env PT_REPO=/opt/platinum DATA_ROOT=\"\$shared_data_root\" \
+        /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
+      echo \"    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready\"
+    fi
 
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist

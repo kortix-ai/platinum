@@ -87,4 +87,54 @@ PT_S3_PREFIX=dev/cas
 EOF
 ! "$APPLY" "$carrier" "$fixture/overlap-target" >/dev/null 2>&1
 
+# Explicit disable retracts only Shared Volume credentials. Normal host rolls
+# use preserve mode and never reach this mutation path.
+clear_target="$fixture/clear-target"
+cat > "$clear_target" <<'EOF'
+CONTROL_PLANE_URL=https://api-dev.example
+PT_S3_BUCKET=cas-bucket
+PT_S3_PREFIX=local
+PT_S3_SECRET_KEY=cas-secret
+
+# Shared Volume object storage — managed by the canonical host rollout.
+PT_VOLUME_S3_ENDPOINT=https://s3.example
+PT_VOLUME_S3_REGION=fr-par
+PT_VOLUME_S3_BUCKET=vol-bucket
+PT_VOLUME_S3_PREFIX=shared
+PT_VOLUME_S3_ACCESS_KEY=vol-access
+PT_VOLUME_S3_SECRET_KEY=vol-secret
+EOF
+chmod 600 "$clear_target"
+"$APPLY" --clear "$clear_target" >/dev/null
+[ "$(grep -c '^PT_VOLUME_S3_' "$clear_target" || true)" -eq 0 ]
+[ "$(grep -c '^PT_S3_' "$clear_target")" -eq 3 ]
+grep -q '^CONTROL_PLANE_URL=' "$clear_target"
+[ "$(stat -c '%a' "$clear_target" 2>/dev/null || stat -f '%Lp' "$clear_target")" = 600 ]
+"$APPLY" --clear "$clear_target" | grep -Fq 'no Shared Volume keys to retract'
+ln -s "$clear_target" "$fixture/clear-link"
+! "$APPLY" --clear "$fixture/clear-link" >/dev/null 2>&1
+
+# A process can outlive or temporarily hide its mount; that is still active
+# state and credentials must remain installed.
+live_root="$fixture/live-data"
+mkdir -p "$live_root/shared-volumes/attachments/a/mount" "$fixture/bin"
+live_target="$fixture/live-target"
+cat > "$live_target" <<EOF
+DATA_ROOT=$live_root
+PT_VOLUME_S3_ENDPOINT=https://s3.example
+PT_VOLUME_S3_REGION=fr-par
+PT_VOLUME_S3_BUCKET=vol-bucket
+PT_VOLUME_S3_PREFIX=shared
+PT_VOLUME_S3_ACCESS_KEY=vol-access
+PT_VOLUME_S3_SECRET_KEY=vol-secret
+EOF
+chmod 600 "$live_target"
+cat > "$fixture/bin/ps" <<EOF
+#!/usr/bin/env bash
+echo 'rclone mount remote: $live_root/shared-volumes/attachments/a/mount'
+EOF
+chmod +x "$fixture/bin/ps"
+! PATH="$fixture/bin:$PATH" "$APPLY" --clear "$live_target" >/dev/null 2>&1
+[ "$(grep -c '^PT_VOLUME_S3_' "$live_target")" -eq 6 ]
+
 printf 'apply-host-volume-env: pass\n'
