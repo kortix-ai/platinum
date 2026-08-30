@@ -48,12 +48,12 @@ adminApp.route('/', clusterRoute);
 const AS_HOST = { orgId: 'org_admin', apiKeyId: 'key_h', role: 'host', hostId: HOST, scopes: ['host:*'] };
 const AS_ADMIN = { orgId: 'org_admin', apiKeyId: null, role: 'admin' };
 
-const setState = async (p: any, state: string) => {
-  await p`UPDATE hosts SET state = ${state} WHERE id = ${HOST}`;
+const setState = async (p: any, state: string, owner = 'operator') => {
+  await p`UPDATE hosts SET state = ${state}, state_owner = ${owner} WHERE id = ${HOST}`;
 };
-const readState = async (p: any): Promise<string> => {
-  const [r] = await p`SELECT state FROM hosts WHERE id = ${HOST}`;
-  return r?.state as string;
+const readState = async (p: any): Promise<{ state: string; owner: string }> => {
+  const [r] = await p`SELECT state, state_owner FROM hosts WHERE id = ${HOST}`;
+  return { state: r?.state as string, owner: r?.state_owner as string };
 };
 const postState = (auth: any, state: string, id = HOST) => {
   currentAuth = auth;
@@ -77,35 +77,44 @@ afterAll(async () => {
   if (pg) { await pg`DELETE FROM hosts WHERE id = ${HOST}`; await pg.end(); }
 });
 
-afterEach(async () => { if (pg) await setState(pg, 'ready'); });
+afterEach(async () => { if (pg) await setState(pg, 'ready', 'system'); });
 
 dbTest('a host cannot promote itself out of quarantined', async () => {
   await setState(pg, 'quarantined');
   const res = await postState(AS_HOST, 'ready');
   expect(res.status).toBe(200);
-  expect(await readState(pg)).toBe('quarantined');
+  expect(await readState(pg)).toEqual({ state: 'quarantined', owner: 'operator' });
   expect((await res.json() as any).state).toBe('quarantined');
 });
 
 dbTest('a host cannot promote itself out of draining', async () => {
   await setState(pg, 'draining');
   await postState(AS_HOST, 'ready');
-  expect(await readState(pg)).toBe('draining');
+  expect(await readState(pg)).toEqual({ state: 'draining', owner: 'operator' });
 });
 
 dbTest('a host CAN still recover itself from lost', async () => {
   // The automatic state must stay automatically revertable, or a host that
   // merely lost its network never comes back without a human.
-  await setState(pg, 'lost');
+  await setState(pg, 'lost', 'system');
   await postState(AS_HOST, 'ready');
-  expect(await readState(pg)).toBe('ready');
+  expect(await readState(pg)).toEqual({ state: 'ready', owner: 'system' });
 });
 
-dbTest('a host can still DEGRADE itself while quarantined or ready', async () => {
-  // The capability probe self-quarantines; gating that would hide a sick host.
-  await setState(pg, 'ready');
+dbTest('an agent capability quarantine owns and can heal itself', async () => {
+  await setState(pg, 'ready', 'system');
   await postState(AS_HOST, 'quarantined');
-  expect(await readState(pg)).toBe('quarantined');
+  expect(await readState(pg)).toEqual({ state: 'quarantined', owner: 'agent' });
+  await postState(AS_HOST, 'ready');
+  expect(await readState(pg)).toEqual({ state: 'ready', owner: 'system' });
+});
+
+dbTest('an agent quarantine cannot steal an operator cordon', async () => {
+  await setState(pg, 'quarantined', 'operator');
+  const res = await postState(AS_HOST, 'quarantined');
+  expect(res.status).toBe(200);
+  expect(await readState(pg)).toEqual({ state: 'quarantined', owner: 'operator' });
+  expect((await res.json() as any).ignored).toBe('operator-set state preserved');
 });
 
 dbTest('a host credential cannot aim the promotion at another host', async () => {
@@ -136,21 +145,21 @@ dbTest('the operator route still un-quarantines and drains unconditionally', asy
     body: JSON.stringify({ state: 'ready' }),
   });
   expect(up.status).toBe(200);
-  expect(await readState(pg)).toBe('ready');
+  expect(await readState(pg)).toEqual({ state: 'ready', owner: 'operator' });
 
   const dr = await adminApp.request(`/hosts/${HOST}/state`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ state: 'draining' }),
   });
   expect(dr.status).toBe(200);
-  expect(await readState(pg)).toBe('draining');
+  expect(await readState(pg)).toEqual({ state: 'draining', owner: 'operator' });
 });
 
 dbTest('promotion is idempotent on an already-ready host', async () => {
-  await setState(pg, 'ready');
+  await setState(pg, 'ready', 'system');
   const res = await postState(AS_HOST, 'ready');
   expect(res.status).toBe(200);
-  expect(await readState(pg)).toBe('ready');
+  expect(await readState(pg)).toEqual({ state: 'ready', owner: 'system' });
 });
 
 dbTest('a quarantine racing a self-promotion is never lost', async () => {
@@ -164,12 +173,31 @@ dbTest('a quarantine racing a self-promotion is never lost', async () => {
   const ROUNDS = 60;
   const violations: number[] = [];
   for (let i = 0; i < ROUNDS; i++) {
-    await setState(pg, 'ready');
+    await setState(pg, 'ready', 'system');
     await Promise.all([
       postState(AS_HOST, 'ready'),
-      pg!`UPDATE hosts SET state = 'quarantined' WHERE id = ${HOST}`,
+      pg!`UPDATE hosts SET state = 'quarantined', state_owner = 'operator' WHERE id = ${HOST}`,
     ]);
-    if ((await readState(pg)) !== 'quarantined') violations.push(i);
+    if ((await readState(pg)).state !== 'quarantined') violations.push(i);
+  }
+  expect(violations).toEqual([]);
+});
+
+dbTest('an operator cordon racing an agent quarantine always owns the result', async () => {
+  // The agent demotion is conditional for the same reason promotion is: if a
+  // human cordon commits first it must not be relabelled as agent-owned and
+  // subsequently auto-cleared. If the agent commits first, the unconditional
+  // operator write lands last and takes ownership.
+  const ROUNDS = 60;
+  const violations: number[] = [];
+  for (let i = 0; i < ROUNDS; i++) {
+    await setState(pg, 'ready', 'system');
+    await Promise.all([
+      postState(AS_HOST, 'quarantined'),
+      pg!`UPDATE hosts SET state = 'quarantined', state_owner = 'operator' WHERE id = ${HOST}`,
+    ]);
+    const current = await readState(pg);
+    if (current.state !== 'quarantined' || current.owner !== 'operator') violations.push(i);
   }
   expect(violations).toEqual([]);
 });

@@ -1337,11 +1337,15 @@ func runSelfTestAndMarkReady() error {
 	// admin; our host api key carries 'host:*' scope which authenticate()
 	// upgrades to admin role.
 	body := map[string]any{"state": "ready"}
-	var resp any
+	var resp hostStateResponse
 	if err := postJSON("/internal/hosts/"+hostID+"/state", body, &resp); err != nil {
 		return fmt.Errorf("POST /state ready: %w", err)
 	}
-	log.Printf("[host-agent] self-test passed (kvm + tap + data + cloud-hypervisor + virtiofsd + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
+	if resp.State == "ready" {
+		log.Printf("[host-agent] self-test passed (kvm + tap + data + cloud-hypervisor + virtiofsd + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
+	} else {
+		log.Printf("[host-agent] self-test passed; control plane preserved state=%s owner=%s", resp.State, resp.StateOwner)
+	}
 	return nil
 }
 

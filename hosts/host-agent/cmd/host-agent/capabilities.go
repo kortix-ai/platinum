@@ -505,6 +505,12 @@ var (
 	capSelfQuarantine bool
 )
 
+type hostStateResponse struct {
+	State      string `json:"state"`
+	StateOwner string `json:"state_owner"`
+	Ignored    string `json:"ignored"`
+}
+
 // capabilityWatcher periodically re-verifies (and heals) every boot-critical
 // capability on a RUNNING host. The startup self-test proves them once; this
 // closes the runtime window where `tun`/`kvm` is rmmod'd, a /dev node is
@@ -541,13 +547,16 @@ func capabilityWatcher(ctx context.Context) {
 			if already {
 				continue // already demoted; don't spam /state
 			}
-			if serr := postJSON("/internal/hosts/"+hostID+"/state", map[string]any{"state": "quarantined"}, nil); serr != nil {
+			var stateResp hostStateResponse
+			if serr := postJSON("/internal/hosts/"+hostID+"/state", map[string]any{"state": "quarantined"}, &stateResp); serr != nil {
 				log.Printf("[host-agent] cap-watch: failed to POST /state quarantined: %v", serr)
-			} else {
+			} else if stateResp.State == "quarantined" && stateResp.StateOwner == "agent" {
 				capQuarMu.Lock()
 				capSelfQuarantine = true
 				capQuarMu.Unlock()
 				log.Printf("[host-agent] cap-watch: host state → quarantined (scheduler will skip this host until capability recovers)")
+			} else {
+				log.Printf("[host-agent] cap-watch: capability quarantine did not take ownership; control plane preserved state=%s owner=%s", stateResp.State, stateResp.StateOwner)
 			}
 			continue
 		}
@@ -556,13 +565,21 @@ func capabilityWatcher(ctx context.Context) {
 		ours := capSelfQuarantine
 		capQuarMu.Unlock()
 		if ours {
-			if serr := postJSON("/internal/hosts/"+hostID+"/state", map[string]any{"state": "ready"}, nil); serr != nil {
+			var stateResp hostStateResponse
+			if serr := postJSON("/internal/hosts/"+hostID+"/state", map[string]any{"state": "ready"}, &stateResp); serr != nil {
 				log.Printf("[host-agent] cap-watch: capability recovered but failed to POST /state ready: %v — retrying next cycle", serr)
-			} else {
+			} else if stateResp.State == "ready" {
 				capQuarMu.Lock()
 				capSelfQuarantine = false
 				capQuarMu.Unlock()
 				log.Printf("[host-agent] cap-watch: capability recovered → host state back to ready")
+			} else if stateResp.StateOwner == "operator" {
+				capQuarMu.Lock()
+				capSelfQuarantine = false
+				capQuarMu.Unlock()
+				log.Printf("[host-agent] cap-watch: capability recovered; control plane preserved operator state=%s", stateResp.State)
+			} else {
+				log.Printf("[host-agent] cap-watch: capability recovered but control plane returned state=%s owner=%s — retrying next cycle", stateResp.State, stateResp.StateOwner)
 			}
 		}
 	}

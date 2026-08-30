@@ -1275,7 +1275,7 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
   }
 
   const justLost = await db.execute(sql`
-    UPDATE hosts h SET state = 'lost'
+    UPDATE hosts h SET state = 'lost', state_owner = 'system'
       FROM hosts prev
      WHERE prev.id = h.id
        AND ${SILENT_HOST}
@@ -2926,7 +2926,7 @@ async function cycle(): Promise<void> {
          GROUP BY host_id
         HAVING count(*) >= ${autoDrainThr}
       )
-      UPDATE hosts h SET state = 'draining'
+      UPDATE hosts h SET state = 'draining', state_owner = 'system'
         FROM bad
        WHERE h.id = bad.host_id
          AND h.state = 'ready'
@@ -3107,6 +3107,7 @@ async function cycle(): Promise<void> {
         await db.execute(sql`
           UPDATE hosts
              SET state = 'draining',
+                 state_owner = 'system',
                  metadata = COALESCE(metadata, '{}'::jsonb)
                           || jsonb_build_object('autoDrainedAt', now()::text)
            WHERE id = ${r.id} AND state = 'ready'`);

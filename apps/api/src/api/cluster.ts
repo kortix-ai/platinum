@@ -105,7 +105,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({ state: z.enum(['ready', 'draining', 'quarantined']) }).parse(await c.req.json());
     const id = c.req.param('id');
-    const r = await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
+    const r = await db.update(hosts).set({ state: body.state, stateOwner: 'operator' })
+      .where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
     // Un-draining cancels any scheduled maintenance — clear the notice so the
     // user dashboard stops showing a restart that's no longer happening.
@@ -247,7 +248,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         note: targets.length ? 'set draining to begin; stopped sandboxes evacuate automatically (reconciler)' : 'NO compatible ready target — host cannot be drained yet' });
     }
 
-    await db.update(hosts).set({ state: 'draining' }).where(eq(hosts.id, id));
+    await db.update(hosts).set({ state: 'draining', stateOwner: 'operator' }).where(eq(hosts.id, id));
 
     const forced: string[] = [];
     const notified: string[] = [];

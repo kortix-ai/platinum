@@ -181,6 +181,12 @@ export const hosts = pgTable('hosts', {
   publicIp: text('public_ip').notNull(),
   internalIp: text('internal_ip'),
   state: text('state').notNull(), // registering | ready | draining | quarantined | gone
+  // The actor that owns the current scheduling state. This is deliberately
+  // separate from `state`: an operator quarantine is a sticky cordon, while an
+  // agent capability quarantine must be allowed to heal once the capability
+  // recovers. Conflating those two made both rollout receipts and recovery
+  // guess from the word "quarantined" alone.
+  stateOwner: text('state_owner').notNull().default('system'), // operator | agent | system
   cpuTotal: integer('cpu_total').notNull(),
   ramTotalMb: integer('ram_total_mb').notNull(),
   diskTotalGb: integer('disk_total_gb').notNull(),

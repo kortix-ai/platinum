@@ -161,6 +161,12 @@ func TestCapabilityGuardRunsPeriodically(t *testing.T) {
 	if !strings.Contains(src, "capSelfQuarantine") {
 		t.Fatal("watcher must only re-ready a quarantine it set itself (capSelfQuarantine) — never undo an operator's")
 	}
+	if !strings.Contains(src, `stateResp.StateOwner == "agent"`) {
+		t.Fatal("watcher must confirm the CP accepted agent ownership before treating the quarantine as its own")
+	}
+	if !strings.Contains(src, `stateResp.StateOwner == "operator"`) {
+		t.Fatal("watcher must recognize a CP-preserved operator cordon instead of falsely logging recovery")
+	}
 }
 
 func TestCapabilityGuardHealsThenVerifies(t *testing.T) {

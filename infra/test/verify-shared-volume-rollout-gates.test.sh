@@ -53,17 +53,17 @@ run_readback() {
     ROLLOUT_STARTED_AT=1700000000 PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
     PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK"
 }
-run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|" >/dev/null
-FAKE_ROW="${want_agent}|ready|1700000001|0||0|" SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+run_readback "${want_agent}|ready|system|1700000001|1|${want_fp}|0|" >/dev/null
+FAKE_ROW="${want_agent}|ready|system|1700000001|0||0|" SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
   EXPECTED_AGENT_VERSION="$want_agent" EXPECTED_FINGERPRINT= EXPECTED_SHARED_VOLUME_V=0 EXPECTED_GATEWAY_V=0 \
   ROLLOUT_STARTED_AT=1700000000 PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
   PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >/dev/null
 for bad in \
-  "git:bbbbbbbbbbbb|ready|1700000001|1|${want_fp}|0|" \
-  "${want_agent}|ready|1699999999|1|${want_fp}|0|" \
-  "${want_agent}|ready|1700000001|0|${want_fp}|0|" \
-  "${want_agent}|ready|1700000001|1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|0|" \
-  "${want_agent}|ready|1700000001|1|${want_fp}|1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"; do
+  "git:bbbbbbbbbbbb|ready|system|1700000001|1|${want_fp}|0|" \
+  "${want_agent}|ready|system|1699999999|1|${want_fp}|0|" \
+  "${want_agent}|ready|system|1700000001|0|${want_fp}|0|" \
+  "${want_agent}|ready|system|1700000001|1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|0|" \
+  "${want_agent}|ready|system|1700000001|1|${want_fp}|1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"; do
   if run_readback "$bad" >"$TMP/out" 2>&1; then
     echo 'expected bad shared-volume CP receipt to fail' >&2; exit 1
   fi
@@ -73,13 +73,13 @@ done
 
 # Normal host rolls enforce the core receipt but merely observe the optional
 # Shared Volume capability. A stale/different capability must not poison main.
-FAKE_ROW="${want_agent}|ready|1700000001|1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" \
+FAKE_ROW="${want_agent}|ready|system|1700000001|1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" \
   SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
   EXPECTED_AGENT_VERSION="$want_agent" ROLLOUT_STARTED_AT=1700000000 \
   PT_SHARED_VOLUME_READBACK_MODE=observe PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
   PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >"$TMP/out"
-grep -Fq 'core receipt exact; optional capability storage-v=1 gateway-v=1' "$TMP/out"
-if FAKE_ROW="git:bbbbbbbbbbbb|ready|1700000001|1|${want_fp}|0|" \
+grep -Fq 'core receipt exact; scheduling state=ready owner=system; optional capability storage-v=1 gateway-v=1' "$TMP/out"
+if FAKE_ROW="git:bbbbbbbbbbbb|ready|system|1700000001|1|${want_fp}|0|" \
   SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
   EXPECTED_AGENT_VERSION="$want_agent" ROLLOUT_STARTED_AT=1700000000 \
   PT_SHARED_VOLUME_READBACK_MODE=observe PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
@@ -87,6 +87,23 @@ if FAKE_ROW="git:bbbbbbbbbbbb|ready|1700000001|1|${want_fp}|0|" \
   echo 'observe mode must still reject the wrong core agent version' >&2; exit 1
 fi
 grep -Fq 'agent_version' "$TMP/out"
+
+# An intentional operator cordon must not make an otherwise exact rollout
+# impossible. An agent/self-health quarantine is evidence of a broken host and
+# must still stop the fleet before it advances.
+run_readback "${want_agent}|quarantined|operator|1700000001|1|${want_fp}|0|" >"$TMP/out"
+grep -Fq 'scheduling state=quarantined owner=operator' "$TMP/out"
+run_readback "${want_agent}|draining|operator|1700000001|1|${want_fp}|0|" >"$TMP/out"
+grep -Fq 'scheduling state=draining owner=operator' "$TMP/out"
+for bad_state in \
+  "${want_agent}|quarantined|agent|1700000001|1|${want_fp}|0|" \
+  "${want_agent}|draining|system|1700000001|1|${want_fp}|0|" \
+  "${want_agent}|lost|system|1700000001|1|${want_fp}|0|"; do
+  if run_readback "$bad_state" >"$TMP/out" 2>&1; then
+    echo 'expected non-operator unhealthy state to fail the CP receipt' >&2; exit 1
+  fi
+  grep -Fq 'scheduling_state' "$TMP/out"
+done
 
 # Reconciliation must detect an attachment before its first mutating apt/rclone
 # operation. This pins the regression where an in-use cache/spool was modified
@@ -148,8 +165,8 @@ grep -Fq 'if (length(first)) print first' "$DEPLOY"
 # and a host that was ready and exact on every field aborted the whole fleet
 # roll. The query is scoped to the rows that are live for THIS roll instead.
 grep -Fq 'last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)' "$READBACK"
-run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|
-${want_agent}|lost|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
+run_readback "${want_agent}|ready|system|1700000001|1|${want_fp}|0|
+${want_agent}|lost|system|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
   echo 'two live rows for one address is ambiguous and must be refused' >&2; exit 1; }
 grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
 

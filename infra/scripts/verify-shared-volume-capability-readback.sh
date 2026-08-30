@@ -49,7 +49,7 @@ fi
 # every field aborts the whole fleet roll.  A stale row cannot have beaten the
 # rollout clock, so this selects the registration that is live for THIS roll
 # while still refusing a genuinely ambiguous address (two fresh rows).
-remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint, shared_volume_v, COALESCE(shared_volume_config_fingerprint, ''), shared_volume_write_gateway_v, COALESCE(shared_volume_write_gateway_fingerprint, '') FROM hosts WHERE public_ip = '$HOST_TARGET' AND last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)\""
+remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, state_owner, EXTRACT(EPOCH FROM last_heartbeat)::bigint, shared_volume_v, COALESCE(shared_volume_config_fingerprint, ''), shared_volume_write_gateway_v, COALESCE(shared_volume_write_gateway_fingerprint, '') FROM hosts WHERE public_ip = '$HOST_TARGET' AND last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)\""
 last_seen=''
 last_rows=0
 for attempt in $(seq 1 "$ATTEMPTS"); do
@@ -57,18 +57,22 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   row_count="$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')"
   last_rows="$row_count"
   if [ "$row_count" = 1 ]; then
-    IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$rows"
+    IFS='|' read -r agent state state_owner heartbeat version fingerprint gateway gateway_fp <<< "$rows"
     last_seen="$rows"
-    if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && [ "$state" = ready ] \
+    state_accepted=false
+    if [ "$state" = ready ] || { [ "$state_owner" = operator ] && [[ "$state" =~ ^(draining|quarantined)$ ]]; }; then
+      state_accepted=true
+    fi
+    if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && [ "$state_accepted" = true ] \
       && [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ]; then
       if [ "$READBACK_MODE" = observe ]; then
-        echo "shared-volume-readback: ready (core receipt exact; optional capability storage-v=${version:-0} gateway-v=${gateway:-0})"
+        echo "shared-volume-readback: ready (core receipt exact; scheduling state=${state} owner=${state_owner}; optional capability storage-v=${version:-0} gateway-v=${gateway:-0})"
         exit 0
       fi
       if [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] \
         && [ "$fingerprint" = "$EXPECTED_FINGERPRINT" ] && [ "$gateway" = "$EXPECTED_GATEWAY_V" ] \
         && [ "$gateway_fp" = "$EXPECTED_GATEWAY_FINGERPRINT" ]; then
-        echo "shared-volume-readback: ready"
+        echo "shared-volume-readback: ready (scheduling state=${state} owner=${state_owner})"
         exit 0
       fi
     fi
@@ -79,11 +83,13 @@ done
 if [ "$last_rows" != 1 ]; then
   echo "shared-volume-readback: the control plane returned $last_rows fresh rows for $HOST_TARGET (expected exactly 1)" >&2
 elif [ -n "$last_seen" ]; then
-  IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$last_seen"
+  IFS='|' read -r agent state state_owner heartbeat version fingerprint gateway gateway_fp <<< "$last_seen"
   echo "shared-volume-readback: accepted host receipt disagrees with this rollout:" >&2
   mismatch() { printf '  %-28s expected %-46s got %s\n' "$1" "${2:-<empty>}" "${3:-<empty>}" >&2; }
   [ "$agent" = "$EXPECTED_AGENT_VERSION" ] || mismatch agent_version "$EXPECTED_AGENT_VERSION" "$agent"
-  [ "$state" = ready ] || mismatch state ready "$state"
+  if [ "$state" != ready ] && ! { [ "$state_owner" = operator ] && [[ "$state" =~ ^(draining|quarantined)$ ]]; }; then
+    mismatch scheduling_state 'ready or operator-owned draining/quarantined' "${state} (owner=${state_owner:-<empty>})"
+  fi
   [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] || mismatch last_heartbeat ">= $ROLLOUT_STARTED_AT" "${heartbeat:-0}"
   if [ "$READBACK_MODE" = enforce ]; then
     [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] || mismatch shared_volume_v "$EXPECTED_SHARED_VOLUME_V" "$version"

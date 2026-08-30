@@ -1194,7 +1194,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'invalid state' }, 400);
     }
     // A host may DEGRADE itself (capability probe -> quarantined) but must never
-    // PROMOTE itself out of a state an operator set. host-agent posts
+    // PROMOTE itself out of a state an operator set. `state_owner` makes the
+    // distinction durable across agent and control-plane restarts: an
+    // agent-owned quarantine heals automatically, an operator cordon does not.
+    // host-agent posts
     // {"state":"ready"} at the end of runSelfTestAndMarkReady, which runs on
     // EVERY process start — so without this guard a reboot, a crash-loop
     // restart, or a routine fleet host-roll silently un-quarantines a box a
@@ -1213,20 +1216,40 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // operator quarantine landing in that window is still clobbered by the
       // host's promotion — which is the whole bug. The predicate travels in the
       // WHERE, so the database decides and there is no window.
-      const promoted = await db.update(hosts).set({ state: 'ready' })
-        .where(and(eq(hosts.id, id), sql`${hosts.state} NOT IN ('draining', 'quarantined')`))
-        .returning({ id: hosts.id, state: hosts.state });
-      if (promoted[0]) return c.json({ id, state: promoted[0].state });
+      const promoted = await db.update(hosts).set({ state: 'ready', stateOwner: 'system' })
+        .where(and(eq(hosts.id, id), sql`(
+          ${hosts.state} NOT IN ('draining', 'quarantined')
+          OR (${hosts.state} = 'quarantined' AND ${hosts.stateOwner} = 'agent')
+        )`))
+        .returning({ id: hosts.id, state: hosts.state, stateOwner: hosts.stateOwner });
+      if (promoted[0]) return c.json({ id, state: promoted[0].state, state_owner: promoted[0].stateOwner });
       // Matched no row: the host is either absent or in an operator-set state.
       // This read feeds only the RESPONSE — the decision already happened
       // atomically above — so a stale value here cannot produce a wrong write.
-      const [cur] = await db.select({ state: hosts.state })
+      const [cur] = await db.select({ state: hosts.state, stateOwner: hosts.stateOwner })
         .from(hosts).where(eq(hosts.id, id)).limit(1);
       if (!cur) return c.json({ error: 'host not found' }, 404);
-      console.log(`[hosts] ${id} self-reported ready; keeping operator-set state=${cur.state}`);
-      return c.json({ id, state: cur.state, ignored: 'operator-set state preserved' });
+      console.log(`[hosts] ${id} self-reported ready; keeping ${cur.stateOwner}-owned state=${cur.state}`);
+      return c.json({ id, state: cur.state, state_owner: cur.stateOwner, ignored: 'owned state preserved' });
     }
-    await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
+    if (auth.role === 'host' && body.state === 'quarantined') {
+      // Do not let a capability report take ownership of an operator cordon.
+      // Otherwise the next capability recovery could clear the human's state.
+      const demoted = await db.update(hosts).set({ state: 'quarantined', stateOwner: 'agent' })
+        .where(and(eq(hosts.id, id), sql`NOT (
+          ${hosts.stateOwner} = 'operator' AND ${hosts.state} IN ('draining', 'quarantined')
+        )`))
+        .returning({ id: hosts.id, state: hosts.state, stateOwner: hosts.stateOwner });
+      if (demoted[0]) return c.json({ id, state: demoted[0].state, state_owner: demoted[0].stateOwner });
+      const [cur] = await db.select({ state: hosts.state, stateOwner: hosts.stateOwner })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      if (!cur) return c.json({ error: 'host not found' }, 404);
+      return c.json({ id, state: cur.state, state_owner: cur.stateOwner, ignored: 'operator-set state preserved' });
+    }
+    if (auth.role === 'host') {
+      return c.json({ error: 'host may only report ready or quarantined' }, 403);
+    }
+    await db.update(hosts).set({ state: body.state, stateOwner: 'operator' }).where(eq(hosts.id, id));
     return c.json({ id, state: body.state });
   })
 
@@ -1247,6 +1270,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const upd: any = {
       lastHeartbeat: new Date(),
       state: sql`CASE WHEN state = 'lost' THEN 'ready' ELSE state END`,
+      stateOwner: sql`CASE WHEN state = 'lost' THEN 'system' ELSE state_owner END`,
     };
     // host_recovered event on the lost → ready transition. Fired AFTER the
     // UPDATE lands (deferred to bottom of handler) so the row is committed
