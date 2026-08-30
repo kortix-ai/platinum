@@ -41,3 +41,33 @@ describe('unpaired-cell escalation', () => {
     expect(CELL_UNPAIRED_AFTER_MS).toBeGreaterThanOrEqual(3 * 60_000);
   });
 });
+
+// The alert says WHEN a cell is unpaired; the metric says HOW MANY, and a
+// dashboard needs the second. Both must read the same population or the graph
+// and the page disagree about the same fleet.
+describe('cell metrics agree with the pairing watch', () => {
+  const src = () => {
+    const { readFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    return readFileSync(join(import.meta.dir, 'server.ts'), 'utf8') as string;
+  };
+
+  test('/metrics exposes a cell count and an unpaired count', () => {
+    const s = src();
+    expect(s).toContain('aec_cells_running');
+    expect(s).toContain('aec_cells_unpaired');
+  });
+
+  test('the unpaired metric uses the same predicate as the watch', () => {
+    const s = src();
+    const at = s.indexOf('AS cells_unpaired');
+    expect(at, 'the cells_unpaired subquery moved').toBeGreaterThan(0);
+    const q = s.slice(Math.max(0, at - 500), at);
+    // Same four conditions the watch and peerGroups.ts use. A drift here means
+    // the graph counts a different fleet than the page.
+    for (const cond of ["runtime = 'cell'", "state = 'running'", 'deleted_at IS NULL', 'HAVING count(*) = 1']) {
+      expect(q, `cells_unpaired must filter on ${cond}`).toContain(cond);
+    }
+    expect(q).toContain('GROUP BY host_id, org_id');
+  });
+});

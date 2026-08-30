@@ -1954,6 +1954,23 @@ app.get('/metrics', async (c) => {
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'stopped' AND deleted_at IS NULL) AS sandboxes_stopped,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed,
+      -- Cells, separately. aec_sandboxes counts every runtime together, so a
+      -- fleet could go from zero cells to hundreds without a single series
+      -- moving — there is nothing to build a dashboard on.
+      (SELECT count(*)::int FROM ${sbxT}
+        WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL) AS cells_running,
+      -- The durability one. An org with exactly ONE running cell on a host has
+      -- no peer, so its durable writes ride the BUCKET (~90 ms, surviving only
+      -- object storage) instead of the fleet (~4 ms, surviving a lost microVM).
+      -- Same predicate as peerGroups.ts, which drops these groups, and as
+      -- cellPairingWatch.ts, which alerts on them: the alert says WHEN, this
+      -- says HOW MANY, and a dashboard needs the second.
+      (SELECT COALESCE(count(*)::int, 0) FROM (
+         SELECT 1 FROM ${sbxT}
+          WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL
+            AND host_id IS NOT NULL AND org_id IS NOT NULL
+          GROUP BY host_id, org_id HAVING count(*) = 1
+       ) unpaired) AS cells_unpaired,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
@@ -2089,6 +2106,12 @@ app.get('/metrics', async (c) => {
     `aec_sandboxes{state="stopped"} ${m.sandboxes_stopped ?? 0}`,
     `aec_sandboxes{state="archived"} ${m.sandboxes_archived ?? 0}`,
     `aec_sandboxes{state="failed-start"} ${m.sandboxes_failed ?? 0}`,
+    `# HELP aec_cells_running Running sandboxes on the cell runtime`,
+    `# TYPE aec_cells_running gauge`,
+    `aec_cells_running ${m.cells_running ?? 0}`,
+    `# HELP aec_cells_unpaired Running cells with no peer on their host — their durable writes ride the bucket (~90ms) instead of the fleet (~4ms), surviving object storage only`,
+    `# TYPE aec_cells_unpaired gauge`,
+    `aec_cells_unpaired ${m.cells_unpaired ?? 0}`,
     `# HELP aec_commands Host commands by status`,
     `# TYPE aec_commands gauge`,
     `aec_commands{status="pending"} ${m.commands_pending ?? 0}`,

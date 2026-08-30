@@ -236,7 +236,25 @@ pair mid-provision is briefly one (hence a ten-minute grace, well outside the
 ~1 min a partner takes to boot and form its ensemble). The fix belongs to the
 tenant — run a second cell in the same org — not to an operator.
 
-Still no dashboards. The other signals remain log- and nft-side:
+Two metrics now exist on the control plane's `/metrics`, which is what a
+dashboard can actually be built on:
+
+| metric | meaning |
+|---|---|
+| `aec_cells_running` | running sandboxes on the cell runtime |
+| `aec_cells_unpaired` | running cells with **no peer on their host** |
+
+`aec_sandboxes` counts every runtime together, so a fleet could go from zero
+cells to hundreds without a single series moving. `aec_cells_unpaired` is the
+durability one, and it reads the SAME population as the alert above and as
+`buildPeerGroups` — the alert says WHEN, the metric says HOW MANY, and a graph
+that counted a different fleet than the page would be worse than no graph. A
+test pins the predicate.
+
+Worth graphing as a ratio: `aec_cells_unpaired / aec_cells_running` is the
+fraction of the fleet whose durable writes are riding the bucket.
+
+The other signals remain log- and nft-side:
 
 | where | signal |
 |---|---|
