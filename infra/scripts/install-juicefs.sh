@@ -72,4 +72,9 @@ extracted_checksum=$(sha256sum "$tmp/juicefs" | awk '{print $1}')
 install -o root -g root -m 0755 "$tmp/juicefs" /usr/local/bin/juicefs
 installed_checksum=$(sha256sum /usr/local/bin/juicefs | awk '{print $1}')
 [ "$installed_checksum" = "$binary_checksum" ] || { echo 'JuiceFS installed binary checksum verification failed' >&2; exit 1; }
-/usr/local/bin/juicefs version 2>/dev/null | grep -Fq "JuiceFS version $version" || { echo 'JuiceFS version verification failed' >&2; exit 1; }
+# The real CE binary prints `juicefs version 1.4.1+2026-07-30.0b90c7d` — all
+# lowercase, with a build suffix. A `-F` match on "JuiceFS version 1.4.1"
+# therefore failed on the genuine pinned artifact and exited 1 after a
+# successful, fully checksum-verified install, aborting the host roll. Match
+# case-insensitively, and anchor the boundary so 1.4.1 cannot match 1.4.10.
+/usr/local/bin/juicefs version 2>/dev/null | grep -Eqi "^juicefs version ${version//./\\.}([^0-9]|$)" || { echo 'JuiceFS version verification failed' >&2; exit 1; }
