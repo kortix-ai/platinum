@@ -284,6 +284,47 @@ measured for host loss. The sandbox comes back and reads what reached the
 bucket; writes that were fleet-acked but not yet in object storage are gone,
 exactly as before.
 
+## The durable-object harness, and why it cannot run on dev yet
+
+`test/harness-durable-object.sh` drives the shape a real consumer needs, which
+is not what the rest of this directory tests. Everything else here exercises
+celld's STORAGE and PEERING. The consumer is a pi-worker session
+(`kortix-ai/suna@pi-worker`, `apps/kortix-worker`): a durable transcript per
+session, resumable, served over HTTP, with no filesystem of its own. That is a
+Durable Object, which is what a cell is.
+
+Four things, in the order they build on each other:
+
+| | |
+|---|---|
+| a | inbound HTTP reaches the cell (preview URL → CP `sandboxProxy` → host edge-proxy → guest:8080) |
+| b | DO state survives ACROSS REQUESTS through that path |
+| c | DO state survives a sandbox STOP then START — **session resume** |
+| d | the cell can make an OUTBOUND call (an LLM gateway, for pi) |
+
+(c) is the one that matters: it is "a resumed session comes back with its
+conversation", the property pi-worker exists to provide.
+
+**It cannot run against Development today, and the reason is not the cell
+runtime.** The dev control plane cannot serve TLS for any name under the
+sandbox domain — measured 2026-08-30:
+
+```
+SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev   (valid LE cert)
+SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error
+                                   no peer certificate available
+```
+
+The second name is **not a sandbox**, so this is on-demand issuance failing for
+the whole `*.sbx-dev.platinum.dev` domain — not routing, and not cells.
+`matchSandboxHost()` in `sandboxProxy.ts` even tolerates the extra region label
+the generated URL carries (`8080-<id>.eu-west.sbx-dev…`), so requests would
+route correctly if the handshake ever completed. **Every** sandbox's preview URL
+on dev is unreachable from outside, microVM included.
+
+So the harness is written against the contract and left runnable. Fix the
+preview TLS, point it at a cell, and it answers (a)–(c) in one pass.
+
 ## Known ceilings
 
 - ~~**No cross-VM fleets.**~~ **Solved.** `internal/l2iso` now carries a peer
