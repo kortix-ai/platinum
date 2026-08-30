@@ -21,7 +21,22 @@ export class Counter {
 }
 export default {
   async fetch(req, env) {
-    const cell = new URL(req.url).searchParams.get("c") ?? "default";
+    const url = new URL(req.url);
+    // EGRESS. A pi worker's whole job is calling a model gateway, so "can a
+    // cell reach the network at all" is not a detail — it is the difference
+    // between a harness and a demo. Reports the outcome rather than throwing,
+    // because a DENIED egress is a legitimate answer worth seeing.
+    if (url.pathname === "/egress") {
+      const target = url.searchParams.get("u") ?? "https://example.com/";
+      const t0 = Date.now();
+      try {
+        const r = await fetch(target, { method: "GET" });
+        return Response.json({ ok: true, status: r.status, ms: Date.now() - t0 });
+      } catch (e) {
+        return Response.json({ ok: false, error: String(e), ms: Date.now() - t0 });
+      }
+    }
+    const cell = url.searchParams.get("c") ?? "default";
     return env.COUNTER.get(env.COUNTER.idFromName(cell)).fetch(req);
   },
 };
