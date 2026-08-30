@@ -116,10 +116,21 @@ describe('a lost completion does not permanently exclude a sandbox', () => {
     // reconciler §3.1 marks the command failed on visibility timeout and never
     // touches backup_state. This is the host-roll path: the agent restarts, the
     // in-flight backup is dropped, the reaper terminalizes the command.
+    //
+    // The failed row is aged past the failure backoff on purpose. A backup that
+    // failed MOMENTS ago now backs the sandbox off for its own interval (capped
+    // at BACKUP_FAILURE_BACKOFF_MAX_MIN) — the fix for the 2026-08-29 chain that
+    // re-queued a doomed backup every 64 s for 9.4 hours. That backoff expires
+    // on its own; the wedge this file is about never did, which is the whole
+    // distinction. What must still be true is that a terminalized command
+    // NEVER excludes permanently, and that is what this asserts.
     const h = await host();
     const id = await wedgedSbx(h);
-    await makeHostCommand(pg!, { hostId: h, sandboxId: id },
-      { op: 'sandbox.backup', status: 'failed', finishedAt: new Date() });
+    await makeHostCommand(pg!, { hostId: h, sandboxId: id }, {
+      op: 'sandbox.backup', status: 'failed',
+      createdAt: new Date(Date.now() - 3 * 60 * 60_000),
+      finishedAt: new Date(Date.now() - 2 * 60 * 60_000),
+    });
     expect(await claim()).toContain(id);
   });
 
