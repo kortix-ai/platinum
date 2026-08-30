@@ -73,6 +73,7 @@ import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -2434,6 +2435,10 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
+// only the bucket — and nothing else says so: the sandbox is running, its
+// health check passes, and requests are served. See cellPairingWatch.ts.
+startCellPairingWatch(() => globalLeader.isLeader());
 
 const server = Bun.serve({
   port,
