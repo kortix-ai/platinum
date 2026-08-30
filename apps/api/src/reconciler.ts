@@ -198,13 +198,18 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  *     callback nor a stuck command can wedge a sandbox, or a whole host, out of
  *     backups. Starvation is impossible by construction, not by a reaper that
  *     also has to work.
- *   • a backup that FAILED recently backs this sandbox off for the interval it
- *     failed in (capped at BACKUP_FAILURE_BACKOFF_MAX_MIN). last_backup_at moves
- *     only on 'done', so without this a permanently-failing sandbox is
- *     permanently due: 475 failed commands / 1,425 attempts in 9.4 h and 1,428
- *     pages from ONE box on prod, 2026-08-29. Like the in-flight window it is a
- *     fact that expires on its own — finished_at is written once and never
- *     refreshed — so no state has to be cleared for a healthy sandbox to resume.
+ *   • a backup chain that recently EXHAUSTED ITS RETRY BUDGET backs this sandbox
+ *     off for the interval it failed in (capped at
+ *     BACKUP_FAILURE_BACKOFF_MAX_MIN). last_backup_at moves only on 'done', so
+ *     without this a permanently-failing sandbox is permanently due: 475 failed
+ *     commands / 1,425 attempts in 9.4 h and 1,428 pages from ONE box on prod,
+ *     2026-08-29. Like the in-flight window it is a fact that expires on its own
+ *     — finished_at is written once and never refreshed — so no state has to be
+ *     cleared for a healthy sandbox to resume. attempts >= max_attempts is what
+ *     keeps it off the failures the platform does NOT call failures: a benign
+ *     one (the auto-stop race, "not running on this host") is finalized on
+ *     attempt 1 by design and must never cost a stopped-then-restarted sandbox
+ *     its first off-host copy.
  *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
  *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
  *     copy anywhere (recent created_at) BELOW one that already has an hour-old
@@ -260,8 +265,10 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
                    THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
                    ELSE last_backup_at < NOW() - (backup_interval_min || ' minutes')::INTERVAL
               END)
-         -- A terminally-failed backup chain consumes the interval it failed in,
-         -- capped at BACKUP_FAILURE_BACKOFF_MAX_MIN.
+         -- A backup chain that EXHAUSTED ITS RETRY BUDGET consumes the interval
+         -- it failed in, capped at BACKUP_FAILURE_BACKOFF_MAX_MIN. A failure the
+         -- retry machinery itself declined to retry is not one — see the
+         -- attempts/max_attempts note below.
          --
          -- last_backup_at only advances on a 'done' completion, so a sandbox
          -- whose backup fails for a reason that will not go away is due on
@@ -297,11 +304,82 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
          -- explicitly asks for a backup must never be refused because an
          -- automatic one failed — and with the per-host in-flight count, where a
          -- finished command must stop occupying an archiveGate slot immediately.
+         --
+         -- WHICH FAILURES COUNT, AND WHY THE TEST IS THE RETRY COUNTER.
+         --
+         -- status='failed' alone is far too wide, because this platform
+         -- deliberately routes non-failures through that same terminal status.
+         -- The expensive one is the auto-stop race: backup_interval_min=60 and
+         -- the auto-stop reaper at 60 min collide deterministically, the host
+         -- answers "not running on this host", and api/hosts.ts files that as
+         -- backup_state='none' — "not a backup failure — the box is simply no
+         -- longer running". Prod over 7 days: 26 such failures, 25 of them
+         -- against a box already stopped or deleted. Backing THOSE off would
+         -- mean a sandbox that stopped and restarted goes up to a whole interval
+         -- (6 h at the cap) with no off-host copy and never reaches
+         -- FIRST_BACKUP_AFTER_MIN — the node-2 data-loss shape, reintroduced by
+         -- the fix for a paging storm.
+         --
+         -- attempts vs max_attempts separates the two with no new state and no
+         -- text matching, because the retry machinery ALREADY encodes the
+         -- distinction on this very row:
+         --
+         --   • isBenignCommandFailure (buildRetry.ts), consulted at
+         --     api/hosts.ts §complete, SHORT-CIRCUITS the retry — "there is
+         --     nothing a retry can do except send the host another no-op". A
+         --     benign backup failure therefore finalizes on attempt 1 of 3.
+         --   • every other failure reaches status='failed' only by running out
+         --     of budget: the completion path retries while
+         --     attempts+1 < max_attempts, and the visibility reaper (§3.1)
+         --     re-enqueues on exactly the same test before its sibling UPDATE
+         --     marks the survivor failed with attempts+1.
+         --
+         -- The benign short-circuit is the ONLY early-terminal path a
+         -- sandbox.backup has (it is not a build op, so the classified
+         -- build-terminal arm cannot fire, and the orphan sweep at §3 only
+         -- touches commands whose sandbox is already deleted — rows this claim
+         -- excludes anyway). So attempts >= max_attempts IS "the system tried
+         -- everything it knows and the copy still does not exist".
+         --
+         -- The incident matches it exactly: 1,425 attempts across 475 commands
+         -- on 2026-08-29 is 3.0 attempts per chain — every single one of them
+         -- exhausted. Nothing this predicate needs to catch is lost.
+         --
+         -- ONE MECHANISM, NOT A DENYLIST, and deliberately not a second one.
+         -- The unfrozen-capture refusal (isSelfHealingCaptureRefusal, whose
+         -- observed 2026-08-21/22 cases uploaded clean on retry within ~2
+         -- minutes) and errReflinkBusy ("saturated, not broken ... retry
+         -- elsewhere") both KEEP their retry budget on purpose, so they only
+         -- ever produce a row this clause sees after failing three times in a
+         -- row — which is no longer the self-healing case and is worth an
+         -- interval's pause either way, especially for a saturated host where
+         -- re-queueing adds queue to the thing that is queue-bound. Matching
+         -- their message text here would mean a copy of the host's exact wording
+         -- living inside a SQL template literal that no compiler checks, going
+         -- stale the day the host rewords it, and the failure mode of that drift
+         -- is silent. The host-side isDeferredNotFailed is sandbox.delete-only
+         -- and cannot reach this op; isSubjectGoneFailure is the host's mirror
+         -- of the same "not running" wording the benign short-circuit above
+         -- already handles. One rule covers all of them.
+         --
+         -- THIS IS NOT backup_state-AS-A-GATE COMING BACK — read the
+         -- LIVE_BACKUP_CMDS note (hostCommandPolicy.ts) in full. What wedged 12
+         -- running prod sandboxes out of backup for up to 4.81 days was an
+         -- exclusion keyed on a COLUMN WITH NO CLOCK ON IT, cleared by exactly
+         -- one code path, so one lost completion excluded a sandbox for ever.
+         -- Neither half of this clause is that. attempts/max_attempts live on
+         -- the same immutable failed row as finished_at, are never touched again
+         -- once it is terminal, and are not a status anything has to reset; and
+         -- the TIME clause, not the counter, is still the only thing that
+         -- decides when the exclusion ENDS. The counter can only ever NARROW the
+         -- excluded set — it cannot exclude a row the interval was not already
+         -- excluding — so the worst it can do is back a failing box off LESS.
          AND NOT EXISTS (
            SELECT 1 FROM ${hostCommands} f
             WHERE f.sandbox_id = s.id
               AND f.op = 'sandbox.backup'
               AND f.status = 'failed'
+              AND f.attempts >= f.max_attempts
               AND f.finished_at > NOW() - make_interval(
                     mins => LEAST(s.backup_interval_min, ${BACKUP_FAILURE_BACKOFF_MAX_MIN}))
          )

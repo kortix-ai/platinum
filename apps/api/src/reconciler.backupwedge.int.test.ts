@@ -43,7 +43,7 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type postgres from 'postgres';
-import { dbTest, intPg, DB_READY } from './test/integration';
+import { dbTest, intPg, DB_READY, parkAmbientBackups } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, makeHostCommand, cleanupOrg } from './test/factories';
 import { claimDueBackups } from './reconciler';
 
@@ -52,6 +52,8 @@ let orgId = '';
 let tplId = '';
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
+/** Undo for the ambient-backup park taken in beforeAll (see parkAmbientBackups). */
+let unpark: (() => Promise<void>) | null = null;
 
 async function host(): Promise<string> {
   const id = await makeHost(pg!, { state: 'ready' });
@@ -87,12 +89,19 @@ beforeAll(async () => {
   // Opt every ambient row out of continuous backup so only this suite's
   // fixtures can be claimed. NOT via backup_state — that is precisely the
   // exclusion this file proves is gone.
-  await pg`UPDATE sandboxes SET backup_interval_min = 0 WHERE backup_interval_min > 0`;
+  //
+  // Through the shared helper, which refuses a database that is not obviously
+  // disposable and hands back the undo — the raw statement this replaces left
+  // 456 sandboxes at backup_interval_min = 0 on a local dev Postgres.
+  unpark = await parkAmbientBackups(pg);
   orgId = await makeOrg(pg);
   tplId = await makeTemplate(pg);
 });
 afterAll(async () => {
   if (!pg) return;
+  // Fixtures first, then the ambient rows this suite parked: restoring the
+  // parked intervals before deleting the fixtures would hand a live claim
+  // window to rows the next statement is about to remove.
   for (const id of sbxIds) {
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
@@ -100,6 +109,7 @@ afterAll(async () => {
   if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`;
   for (const id of hostIds) await pg`DELETE FROM hosts WHERE id = ${id}`;   // cascades host_commands
   if (orgId) await cleanupOrg(pg, orgId);
+  await unpark?.();
   await pg.end();
 });
 

@@ -26,6 +26,17 @@
 // extended, or that needed clearing, would be the permanent-wedge bug this
 // subsystem has already paid for twice.
 //
+// AND IT MUST ONLY CATCH REAL FAILURES. status='failed' alone is too wide: the
+// auto-stop race ends a backup the same way, and api/hosts.ts deliberately calls
+// that one "not a backup failure — the box is simply no longer running". Backing
+// THAT off would put a stopped-then-restarted sandbox up to 6 hours from its
+// next off-host copy and past FIRST_BACKUP_AFTER_MIN entirely — the node-2
+// data-loss shape, reintroduced by the fix for a paging storm. The separator is
+// the retry budget already on the row: benign failures skip the retry and
+// finalize at attempt 1 of 3, everything else only goes terminal by exhausting
+// all three. The 2026-08-29 chains were 1,425/475 = 3.0 attempts each, so the
+// incident is caught exactly and no message text is read.
+//
 // Drives the REAL claimDueBackups() against real Postgres — never a copy of the
 // SQL, which is how a predicate quietly drifts.
 
@@ -33,15 +44,17 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type postgres from 'postgres';
-import { dbTest, intPg, DB_READY } from './test/integration';
+import { dbTest, intPg, DB_READY, parkAmbientBackups } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, makeHostCommand, cleanupOrg } from './test/factories';
-import { BACKUP_FAILURE_BACKOFF_MAX_MIN, claimDueBackups } from './reconciler';
+import { BACKUP_FAILURE_BACKOFF_MAX_MIN, FIRST_BACKUP_AFTER_MIN, claimDueBackups } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
 let tplId = '';
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
+/** Undo for the ambient-backup park taken in beforeAll (see parkAmbientBackups). */
+let unpark: (() => Promise<void>) | null = null;
 
 /** A ready, heartbeating host in the region the reconciler scopes to. */
 async function host(): Promise<string> {
@@ -68,12 +81,26 @@ async function overdueSbx(hostId: string, intervalMin = 60): Promise<string> {
   return id;
 }
 
-/** A terminal sandbox.backup row that finished `minAgo` minutes ago. */
+/**
+ * A terminal sandbox.backup row that finished `minAgo` minutes ago.
+ *
+ * `attempts` is NOT decoration. Production enqueues sandbox.backup with
+ * max_attempts=3 (hostCommandPolicy.ts) and a row only reaches status='failed'
+ * two ways: it burned all three (api/hosts.ts retries while
+ * attempts+1 < max_attempts, and the §3.1 reaper re-enqueues on the same test),
+ * or isBenignCommandFailure short-circuited the retry and it finalized on
+ * attempt 1. That pair IS the predicate's classifier, so every fixture here
+ * states which of the two it is. The factory defaults (attempts 0,
+ * max_attempts 1) match neither, which is why they are never relied on: a
+ * default-shaped row is one no production path produces, and a backoff test
+ * built on it asserts nothing.
+ */
 function finishedBackup(
   hostId: string,
   sandboxId: string | null,
   status: 'failed' | 'done',
   minAgo: number,
+  o: { attempts?: number; maxAttempts?: number; errorMessage?: string } = {},
 ): Promise<string> {
   const finishedAt = new Date(Date.now() - minAgo * 60_000);
   return makeHostCommand(pg!, { hostId, sandboxId }, {
@@ -83,8 +110,31 @@ function finishedBackup(
     // is not what any assertion below is really testing.
     createdAt: new Date(finishedAt.getTime() - 60_000),
     finishedAt,
+    attempts:    o.attempts    ?? 3,      // the exhausted chain, unless a test says otherwise
+    maxAttempts: o.maxAttempts ?? 3,
   });
 }
+
+/**
+ * The prod shape this whole file exists for: a chain that ran out of retries.
+ * 2026-08-29 measured 1,425 attempts across 475 commands — 3.0 per chain, every
+ * one of them exhausted — so this is what the backoff must catch.
+ */
+const exhaustedBackup = (hostId: string, sandboxId: string | null, minAgo: number) =>
+  finishedBackup(hostId, sandboxId, 'failed', minAgo, { attempts: 3, maxAttempts: 3 });
+
+/**
+ * The auto-stop race: the host answered "not running on this host",
+ * isBenignCommandFailure declined the retry ("nothing a retry can do except send
+ * the host another no-op"), and the command finalized on attempt 1 of 3. Not a
+ * backup failure — api/hosts.ts files it as backup_state='none' — and it must
+ * not cost the sandbox its next copy.
+ */
+const benignBackupFailure = (hostId: string, sandboxId: string, minAgo: number) =>
+  finishedBackup(hostId, sandboxId, 'failed', minAgo, {
+    attempts: 1, maxAttempts: 3,
+    errorMessage: `sandbox ${sandboxId} not running on this host`,
+  });
 
 /** Run the reconciler's real claim, then undo the flip so tests stay independent. */
 async function claim(): Promise<string[]> {
@@ -99,12 +149,19 @@ beforeAll(async () => {
   // Opt every ambient row out of continuous backup so only this suite's
   // fixtures can be claimed. NOT via backup_state — that flag deliberately
   // gates nothing any more (see LIVE_BACKUP_CMDS).
-  await pg`UPDATE sandboxes SET backup_interval_min = 0 WHERE backup_interval_min > 0`;
+  //
+  // Through the shared helper, which refuses a database that is not obviously
+  // disposable and hands back the undo — the raw statement this replaces left
+  // 456 sandboxes at backup_interval_min = 0 on a local dev Postgres.
+  unpark = await parkAmbientBackups(pg);
   orgId = await makeOrg(pg);
   tplId = await makeTemplate(pg);
 });
 afterAll(async () => {
   if (!pg) return;
+  // Fixtures first, then the ambient rows this suite parked: restoring the
+  // parked intervals before deleting the fixtures would hand a live claim
+  // window to rows the next statement is about to remove.
   for (const id of sbxIds) {
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
@@ -112,6 +169,7 @@ afterAll(async () => {
   if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`;
   for (const id of hostIds) await pg`DELETE FROM hosts WHERE id = ${id}`;  // cascades host_commands
   if (orgId) await cleanupOrg(pg, orgId);
+  await unpark?.();
   await pg.end();
 });
 
@@ -121,7 +179,7 @@ describe('a recent FAILED backup backs the sandbox off', () => {
     // interval rule and would be picked again on the very next 10 s cycle.
     const h = await host();
     const id = await overdueSbx(h);
-    await finishedBackup(h, id, 'failed', 1);
+    await exhaustedBackup(h, id, 1);
     expect(await claim()).not.toContain(id);
   });
 
@@ -131,7 +189,7 @@ describe('a recent FAILED backup backs the sandbox off', () => {
     // permanent wedge backup_state already was.
     const h = await host();
     const id = await overdueSbx(h);                       // interval 60
-    const cmd = await finishedBackup(h, id, 'failed', 1);
+    const cmd = await exhaustedBackup(h, id, 1);
     expect(await claim()).not.toContain(id);
 
     await pg!`UPDATE host_commands SET finished_at = now() - interval '61 minutes' WHERE id = ${cmd}`;
@@ -145,8 +203,8 @@ describe('a recent FAILED backup backs the sandbox off', () => {
     const b = await host();
     const quick = await overdueSbx(a, 5);
     const slow  = await overdueSbx(b, 5);
-    await finishedBackup(a, quick, 'failed', 6);   // past its 5-min window
-    await finishedBackup(b, slow,  'failed', 2);   // still inside it
+    await exhaustedBackup(a, quick, 6);   // past its 5-min window
+    await exhaustedBackup(b, slow,  2);   // still inside it
     const got = await claim();
     expect(got).toContain(quick);
     expect(got).not.toContain(slow);
@@ -159,11 +217,32 @@ describe('a recent FAILED backup backs the sandbox off', () => {
     const b = await host();
     const past   = await overdueSbx(a, 24 * 60);
     const inside = await overdueSbx(b, 24 * 60);
-    await finishedBackup(a, past,   'failed', BACKUP_FAILURE_BACKOFF_MAX_MIN + 5);
-    await finishedBackup(b, inside, 'failed', BACKUP_FAILURE_BACKOFF_MAX_MIN - 5);
+    await exhaustedBackup(a, past,   BACKUP_FAILURE_BACKOFF_MAX_MIN + 5);
+    await exhaustedBackup(b, inside, BACKUP_FAILURE_BACKOFF_MAX_MIN - 5);
     const got = await claim();
     expect(got).toContain(past);
     expect(got).not.toContain(inside);
+  });
+
+  dbTest('a SELF-HEALING-class message still backs off once it has exhausted 3 attempts', async () => {
+    // The unfrozen-capture refusal is the one failure with measured self-healing
+    // — every observed case on 2026-08-21/22 uploaded clean on retry within ~2
+    // minutes — and it is deliberately NOT special-cased here, because
+    // api/hosts.ts keeps its full retry budget for exactly that reason. So the
+    // retry counter already spends the self-heal: a row that reaches this
+    // predicate has re-rolled the dice three times and lost three times, which
+    // is no longer the healing case. errReflinkBusy ("saturated, not broken ...
+    // retry elsewhere") is the same story, and re-queueing a saturated host 64 s
+    // later only adds queue to the thing that is queue-bound.
+    const h = await host();
+    const id = await overdueSbx(h);
+    await finishedBackup(h, id, 'failed', 1, {
+      attempts: 3, maxAttempts: 3,
+      errorMessage: 'backup rootfs integrity gate (unfrozen capture, retrying): refusing to upload '
+        + `/var/platinum/data/backups/${id}.rootfs.ext4: e2fsck corrected structural damage: `
+        + 'Multiply-claimed block(s) in inode 393402',
+    });
+    expect(await claim()).not.toContain(id);
   });
 
   dbTest('the cap is a bound on the WAIT, not a new interval floor', () => {
@@ -199,7 +278,7 @@ describe('what the backoff must NOT swallow', () => {
     // NULL. See the caller note on LIVE_BACKUP_CMDS.
     const h = await host();
     const id = await overdueSbx(h);
-    await finishedBackup(h, null, 'failed', 1);
+    await exhaustedBackup(h, null, 1);
     expect(await claim()).toContain(id);
   });
 
@@ -208,7 +287,7 @@ describe('what the backoff must NOT swallow', () => {
     const b = await host();
     const failing = await overdueSbx(a);
     const healthy = await overdueSbx(b);
-    await finishedBackup(a, failing, 'failed', 1);
+    await exhaustedBackup(a, failing, 1);
     const got = await claim();
     expect(got).not.toContain(failing);
     expect(got).toContain(healthy);
@@ -233,9 +312,63 @@ describe('what the backoff must NOT swallow', () => {
     // one, and it must never leave a residue that outlives the row.
     const h = await host();
     const id = await overdueSbx(h);
-    const cmd = await finishedBackup(h, id, 'failed', 1);
+    const cmd = await exhaustedBackup(h, id, 1);
     expect(await claim()).not.toContain(id);
     await pg!`DELETE FROM host_commands WHERE id = ${cmd}`;
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('THE AUTO-STOP RACE: a benign "not running" failure backs NOTHING off', async () => {
+    // The regression this clause exists to avoid. backup_interval_min=60 and the
+    // auto-stop reaper at 60 min collide deterministically; the host answers
+    // "not running on this host"; api/hosts.ts files it as backup_state='none'
+    // — "not a backup failure — the box is simply no longer running" — and
+    // isBenignCommandFailure declines the retry, so the row terminalizes on
+    // attempt 1 of 3. Prod over 7 days: 26 of these, 25 against a box already
+    // stopped or deleted.
+    //
+    // Under a status='failed'-only backoff, a box that stopped and came back
+    // would sit up to a whole interval (6 h at the cap) with no off-host copy.
+    // That is the node-2 data-loss shape, and it would have been introduced by
+    // the fix for a paging storm.
+    const h = await host();
+    const id = await overdueSbx(h);
+    await benignBackupFailure(h, id, 1);
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('...and the restarted box still gets its FIRST copy at the 3-minute floor', async () => {
+    // The worst version of the same bug: a sandbox that has NEVER been backed
+    // up, stopped inside its first interval, restarted, and now has a benign
+    // failure on record. FIRST_BACKUP_AFTER_MIN is a durability floor precisely
+    // because the newest boxes are the ones a host loss destroys outright, so
+    // nothing about a stop/start race may defer it.
+    const h = await host();
+    const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId: h }, { state: 'running' });
+    sbxIds.push(id);
+    await pg!`UPDATE sandboxes
+                 SET created_at = now() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN + 1}),
+                     last_backup_at = NULL, backup_interval_min = 60
+               WHERE id = ${id}`;
+    await benignBackupFailure(h, id, 1);
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('THE COUNTER PIN: an unexhausted failure of ANY wording backs nothing off', async () => {
+    // The rule is the retry budget, not the message text, and this is what makes
+    // the difference observable. A row still holding budget cannot be terminal by
+    // any route except the benign short-circuit — the completion path retries
+    // while attempts+1 < max_attempts and the §3.1 reaper re-enqueues on exactly
+    // the same test — so "failed with budget left" IS "the platform decided this
+    // was not worth retrying", whatever the host wrote in error_message.
+    //
+    // Keeping this text-free is the point: matching the host's exact wording in
+    // a SQL template literal that no compiler checks would go stale the day the
+    // host rewords it, and the failure mode of that drift is a durability
+    // regression with no symptom.
+    const h = await host();
+    const id = await overdueSbx(h);
+    await finishedBackup(h, id, 'failed', 1, { attempts: 2, maxAttempts: 3 });
     expect(await claim()).toContain(id);
   });
 
@@ -284,6 +417,15 @@ dbTest('MUTANT: the backoff is NOT EXISTS, never NOT IN', () => {
   expect(body).toContain("f.status = 'failed'");
   // The window is bounded by the sandbox's own interval AND the cap.
   expect(body).toMatch(/LEAST\(s\.backup_interval_min,\s*\$\{BACKUP_FAILURE_BACKOFF_MAX_MIN\}\)/);
+});
+
+dbTest('MUTANT: the backoff needs an EXHAUSTED chain, not merely a failed row', () => {
+  const body = claimBody();
+  // Dropping this conjunct is invisible in every steady-state test — the
+  // predicate still catches the incident — and its only symptom is a sandbox
+  // that stopped and restarted quietly losing up to 6 hours of durability,
+  // because api/hosts.ts terminalizes the auto-stop race on attempt 1 by design.
+  expect(body).toMatch(/f\.attempts\s*>=\s*f\.max_attempts/);
 });
 
 dbTest('MUTANT: the backoff reads finished_at, so it can only decay', () => {
