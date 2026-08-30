@@ -247,6 +247,14 @@ function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid
 }
 
 const HeartbeatCounter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+// The host marshals its JuiceFS counters with `omitempty`, so a counter that is
+// still ZERO is absent from the wire entirely — which is the state of every
+// freshly installed host, and of any host whose mount is not currently healthy
+// (activeClients is 0 then by construction). Requiring these outright rejected
+// the WHOLE heartbeat with a 400, not merely the metrics block: the host then
+// stopped beating, aged out to `lost`, and lost every unrelated capability and
+// all scheduling with it. Absent therefore has to mean zero.
+const HeartbeatCounterOrZero = HeartbeatCounter.optional().default(0);
 // Aggregate host-local RW gateway telemetry. Counters are process-lifetime;
 // gauges are sampled from attachment roots. It intentionally has no tenant,
 // object, endpoint, credential, header, or file-content fields.
@@ -296,23 +304,23 @@ const JuicefsHeartbeatMetricsV1 = z.object({
 // map is accepted, so new host fields require another deliberate wire bump.
 const JuicefsHeartbeatMetricsV2 = JuicefsHeartbeatMetricsV1.extend({
   version: z.literal(2),
-  cacheUsedBytes: HeartbeatCounter,
-  cacheConfiguredBytes: HeartbeatCounter,
+  cacheUsedBytes: HeartbeatCounterOrZero,
+  cacheConfiguredBytes: HeartbeatCounterOrZero,
   metadataDbHealthy: z.boolean(),
-  metadataDbAgeMillis: HeartbeatCounter,
+  metadataDbAgeMillis: HeartbeatCounterOrZero,
   objectStoreHealthy: z.boolean(),
-  objectStoreAgeMillis: HeartbeatCounter,
-  activeClients: z.number().int().nonnegative().max(100_000),
-  mountRecoveryAttempts: HeartbeatCounter,
-  mountRecoverySuccesses: HeartbeatCounter,
-  attachLatencyMicros: HeartbeatCounter,
-  attachFailures: HeartbeatCounter,
-  detachLatencyMicros: HeartbeatCounter,
-  detachFailures: HeartbeatCounter,
-  snapshotLatencyMicros: HeartbeatCounter,
-  snapshotFailures: HeartbeatCounter,
-  gitLatencyMicros: HeartbeatCounter,
-  gitFailures: HeartbeatCounter,
+  objectStoreAgeMillis: HeartbeatCounterOrZero,
+  activeClients: z.number().int().nonnegative().max(100_000).optional().default(0),
+  mountRecoveryAttempts: HeartbeatCounterOrZero,
+  mountRecoverySuccesses: HeartbeatCounterOrZero,
+  attachLatencyMicros: HeartbeatCounterOrZero,
+  attachFailures: HeartbeatCounterOrZero,
+  detachLatencyMicros: HeartbeatCounterOrZero,
+  detachFailures: HeartbeatCounterOrZero,
+  snapshotLatencyMicros: HeartbeatCounterOrZero,
+  snapshotFailures: HeartbeatCounterOrZero,
+  gitLatencyMicros: HeartbeatCounterOrZero,
+  gitFailures: HeartbeatCounterOrZero,
 }).strict();
 
 export const JuicefsHeartbeatMetrics = z.discriminatedUnion('version', [JuicefsHeartbeatMetricsV1, JuicefsHeartbeatMetricsV2]);

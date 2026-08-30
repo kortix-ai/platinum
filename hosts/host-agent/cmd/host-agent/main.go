@@ -1509,6 +1509,25 @@ func republishVsockCert() {
 	}
 }
 
+// heartbeatFailureState rate-limits the heartbeat-failure log: one line when
+// the failure starts, then at most one a minute while it persists.
+var heartbeatFailureState struct {
+	sync.Mutex
+	reason string
+	last   time.Time
+}
+
+func noteHeartbeatPostFailure(err error) {
+	reason := err.Error()
+	heartbeatFailureState.Lock()
+	defer heartbeatFailureState.Unlock()
+	if reason == heartbeatFailureState.reason && time.Since(heartbeatFailureState.last) < time.Minute {
+		return
+	}
+	heartbeatFailureState.reason, heartbeatFailureState.last = reason, time.Now()
+	log.Printf("[host-agent] heartbeat POST failed (the control plane will age this host out to `lost`): %v", err)
+}
+
 func heartbeatLoop(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -1895,8 +1914,18 @@ func heartbeatLoop(ctx context.Context) {
 				PeerGroups []peerGroupWire `json:"peerGroups"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+				// A silently dropped heartbeat is indistinguishable from a
+				// healthy agent: the loop keeps ticking, the process keeps
+				// logging everything else, and the only symptom is the host
+				// ageing out to `lost` on the control plane while every other
+				// route from the same process still works. Say it out loud,
+				// rate-limited so a CP outage cannot flood the journal.
+				noteHeartbeatPostFailure(err)
 				continue
 			}
+			heartbeatFailureState.Lock()
+			heartbeatFailureState.reason = ""
+			heartbeatFailureState.Unlock()
 			noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 			noteAcceptedSecretsCapability(advertisedSecretsV)
 			if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {

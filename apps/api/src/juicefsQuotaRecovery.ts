@@ -16,7 +16,12 @@ import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs, juicefsGitProject
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { getOrCreateJuicefsOperation, juicefsHostStageOperationId } from './juicefsVolumeOperations';
-import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import {
+  hostSupportsJuicefs,
+  hostSupportsJuicefsBootstrap,
+  juicefsBootstrapConfigFingerprint,
+  readyJuicefsConfigFingerprint,
+} from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 
 const ID = /^[A-Za-z0-9_-]{1,200}$/;
@@ -313,9 +318,25 @@ async function hostMayFenceFilesystemRecovery(hostId: string): Promise<boolean> 
     id: hosts.id,
     juicefsVolumeV: hosts.juicefsVolumeV,
     juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+    juicefsBootstrapV: hosts.juicefsBootstrapV,
+    juicefsBootstrapConfigFingerprint: hosts.juicefsBootstrapConfigFingerprint,
   }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
   if (!host) return false;
   if (hostSupportsJuicefs(host, await readyJuicefsConfigFingerprint())) return true;
+  // A host reports a root-recovery incident precisely BECAUSE its root client
+  // is gone, so it is advertising v0 at that moment and the capability check
+  // above can never pass for a genuine first incident. Requiring capability
+  // alone deadlocks a legitimate host: fenced -> v0 -> incident refused ->
+  // never acknowledged -> stays fenced forever, advertising v0 with a healthy
+  // mount. Observed on a live host.
+  //
+  // A matching bootstrap carrier is the same membership proof the formatter
+  // selection already trusts: the host must present the exact non-secret
+  // bootstrap fingerprint this control plane expects, which a host outside the
+  // Development filesystem cannot produce. That keeps the property this gate
+  // exists for — one arbitrary host credential must not be able to write-lock
+  // every organization's volumes — without stranding a real member.
+  if (hostSupportsJuicefsBootstrap(host, juicefsBootstrapConfigFingerprint())) return true;
   const [enrolled] = await db.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
     eq(juicefsHostEnrollments.namespace, 'development'),
     eq(juicefsHostEnrollments.hostId, hostId),
