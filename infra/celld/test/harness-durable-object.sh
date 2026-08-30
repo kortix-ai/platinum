@@ -23,22 +23,36 @@
 # new_sqlite_classes, so its state is real celld storage rather than memory.
 #
 # ── KNOWN BLOCKER, measured 2026-08-30 ──────────────────────────────────────
-# This cannot run against Development today, and NOT because of the cell
-# runtime. The dev control plane cannot serve TLS for any name under the
-# sandbox domain:
+# This cannot run against Development, and NOT because of the cell runtime:
+# Caddy on the dev control plane has no vhost for the sandbox domain at all —
+# no certificate AND no route to the CP's sandboxProxy.
 #
-#   SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev (valid)
-#   SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error,
-#                                      no peer certificate available
+# Two independent measurements, both against 151.115.144.133:
 #
-# The second name is not a sandbox, so this is on-demand issuance failing for
-# the whole `*.sbx-dev.platinum.dev` domain, not routing and not cells —
-# matchSandboxHost() in sandboxProxy.ts even tolerates the extra region label
-# in the generated URL. Every sandbox's preview URL on dev is unreachable from
-# outside, microVM included.
+#   TLS, by SNI:
+#     api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev (valid LE)
+#     probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error,
+#                                    no peer certificate available
 #
-# So this script is written against the contract and left runnable: fix the
-# preview TLS, point it at a cell, and it answers (a)-(c) in one pass.
+#   HTTP, borrowing the API's cert and overriding only the Host header
+#   (SNI and Host are independent, so this reaches the listener regardless
+#   of the missing sandbox cert):
+#     Host: api-dev.platinum.dev            -> 200, 47 bytes, answered by the CP
+#     Host: <port>-<id>.eu-west.sbx-dev...  -> 200, `server: Caddy`, EMPTY
+#
+# The second pair is what settles it. `server: Caddy` on an empty 200 is
+# Caddy's default for an unknown vhost — the request never reaches the CP, so
+# sandboxProxy never runs. It is not on-demand issuance failing (the first
+# reading), and it is not routing inside the CP: matchSandboxHost() even
+# tolerates the extra region label the generated URL carries.
+#
+# The probe hostname in the first pair is NOT a sandbox, which rules out
+# anything sandbox- or cell-specific. Every sandbox preview URL on dev is
+# unreachable from outside, microVM included.
+#
+# What it needs: a Caddy vhost for *.<PT_SBX_DOMAIN> on the CP that terminates
+# TLS and proxies to the control plane, which is what sandboxProxy.ts documents
+# as its front end ("client -> Caddy (:443, *.sbx.<dom>) -> Bun CP").
 #
 # usage: harness-durable-object.sh <sandbox-id> <preview-url>
 set -euo pipefail

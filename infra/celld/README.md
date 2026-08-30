@@ -339,8 +339,8 @@ Four things, in the order they build on each other:
 conversation", the property pi-worker exists to provide.
 
 **It cannot run against Development today, and the reason is not the cell
-runtime.** The dev control plane cannot serve TLS for any name under the
-sandbox domain — measured 2026-08-30:
+runtime.** Caddy on the dev control plane has no vhost for the sandbox domain
+at all — no certificate AND no route to `sandboxProxy`. Measured 2026-08-30:
 
 ```
 SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev   (valid LE cert)
@@ -348,12 +348,25 @@ SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error
                                    no peer certificate available
 ```
 
-The second name is **not a sandbox**, so this is on-demand issuance failing for
-the whole `*.sbx-dev.platinum.dev` domain — not routing, and not cells.
-`matchSandboxHost()` in `sandboxProxy.ts` even tolerates the extra region label
-the generated URL carries (`8080-<id>.eu-west.sbx-dev…`), so requests would
-route correctly if the handshake ever completed. **Every** sandbox's preview URL
-on dev is unreachable from outside, microVM included.
+The second name is **not a sandbox**, which rules out anything sandbox- or
+cell-specific. And borrowing the API's certificate — SNI and Host are
+independent, so this reaches the listener despite the missing sandbox cert —
+settles what is actually wrong:
+
+```
+Host: api-dev.platinum.dev             -> 200, 47 bytes, answered by the CP
+Host: <port>-<id>.eu-west.sbx-dev...   -> 200, `server: Caddy`, EMPTY body
+```
+
+`server: Caddy` on an empty 200 is Caddy's default for an **unknown vhost**: the
+request never reaches the control plane, so `sandboxProxy` never runs. So it is
+not on-demand issuance failing, and it is not routing inside the CP —
+`matchSandboxHost()` even tolerates the extra region label the generated URL
+carries. There is simply no vhost.
+
+What it needs is the front end `sandboxProxy.ts` documents — "client → Caddy
+(:443, `*.sbx.<dom>`) → Bun CP" — configured on the dev CP. **Every** sandbox
+preview URL on dev is unreachable from outside until then, microVM included.
 
 So the harness is written against the contract and left runnable. Fix the
 preview TLS, point it at a cell, and it answers (a)–(c) in one pass.
