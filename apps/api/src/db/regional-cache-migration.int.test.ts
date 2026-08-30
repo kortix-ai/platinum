@@ -93,6 +93,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeGatewayDeleteFence: boolean;
       sharedVolumeGatewayRateAction: boolean;
       sharedVolumeGatewayHashKeyVersion: boolean;
+      hostStateOwner: boolean;
+      hostStateOwnerConstraint: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -192,7 +194,18 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and pg_get_constraintdef(oid) like '%gateway_mutation%') as "sharedVolumeGatewayRateAction",
         exists(select 1 from information_schema.columns
           where table_schema = 'public' and table_name = 'shared_volume_rw_capabilities'
-            and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion"`;
+            and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion",
+        -- 0066: scheduling state provenance distinguishes a sticky operator
+        -- cordon from an automatically recoverable agent quarantine.
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public' and table_name = 'hosts'
+            and column_name = 'state_owner' and data_type = 'text'
+            and is_nullable = 'NO' and column_default = '''system''::text') as "hostStateOwner",
+        exists(select 1 from pg_constraint
+          where conname = 'hosts_state_owner_ck' and conrelid = 'hosts'::regclass
+            and contype = 'c' and pg_get_constraintdef(oid) like '%operator%'
+            and pg_get_constraintdef(oid) like '%agent%'
+            and pg_get_constraintdef(oid) like '%system%') as "hostStateOwnerConstraint"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -221,6 +234,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeGatewayDeleteFence: true,
       sharedVolumeGatewayRateAction: true,
       sharedVolumeGatewayHashKeyVersion: true,
+      hostStateOwner: true,
+      hostStateOwnerConstraint: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -251,7 +266,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787896800000);
+  expect(finalMigration.folderMillis).toBe(1788089634000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -270,9 +285,23 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
 
     const main = postgres(databaseUrl(names[1]), { max: 1, prepare: false, onnotice: () => {} });
     await applyPrefix(main, migrations.length - 1);
+    await main`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
+                                  disk_total_gb, last_heartbeat)
+               VALUES ('state_owner_ready_legacy', 'test', 'test', '203.0.113.71', 'ready', 8, 16384, 500, now()),
+                      ('state_owner_drain_legacy', 'test', 'test', '203.0.113.72', 'draining', 8, 16384, 500, now()),
+                      ('state_owner_quarantine_legacy', 'test', 'test', '203.0.113.73', 'quarantined', 8, 16384, 500, now())`;
     await main.end();
     await runMigrator(databaseUrl(names[1]));
     await assertFinalSchema(databaseUrl(names[1]));
+    const upgraded = postgres(databaseUrl(names[1]), { max: 1, prepare: false });
+    const ownership = await upgraded<{ id: string; state_owner: string }[]>`
+      SELECT id, state_owner FROM hosts WHERE id LIKE 'state_owner_%_legacy' ORDER BY id`;
+    expect(Array.from(ownership, (row) => ({ id: row.id, state_owner: row.state_owner }))).toEqual([
+      { id: 'state_owner_drain_legacy', state_owner: 'operator' },
+      { id: 'state_owner_quarantine_legacy', state_owner: 'operator' },
+      { id: 'state_owner_ready_legacy', state_owner: 'system' },
+    ]);
+    await upgraded.end();
 
     // Simulates a DB where 0049's schema was applied by hand (no ledger row)
     // before this test suite's migrator ever ran: ledger tracked through the
