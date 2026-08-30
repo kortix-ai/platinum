@@ -379,3 +379,38 @@ running the two versions concurrently, which is why step 1 is not optional.
 
 v0.4.0 has been verified against this integration — the full live suite passes
 10/10 against it — so the bump itself is expected to be uneventful.
+
+## I deployed a new worker and the cells still run the old one
+
+Expected on celld 0.3.0, and not a fault.
+
+celld loads a deployment **at process start**. A Platinum `sandbox.stop` is
+`pauseAndSave` — a memory snapshot — and `sandbox.start` restores it, so the
+guest RESUMES with celld's process exactly where it was. It never re-reads
+`deploy/current.json`, so a stop/start is not a restart and the new version is
+not picked up.
+
+Measured on dev 2026-08-30: after deploying version `5508bbb4` and
+stop/starting the sandbox, the cell still served `226cef93`. A sandbox created
+fresh at the same moment served `5508bbb4` immediately.
+
+**How to tell which version a cell is serving** without guessing: request a
+path only the new script handles. The old one answers it too (a Worker's
+default export usually forwards unknown paths onward), so a stale deployment
+looks like a wrong-shaped response rather than a 404 — which is exactly how
+this was found.
+
+**To roll a new worker out:** recreate the sandboxes. Deleting and creating is
+safe for a cell in a way it is not for a microVM — the cell's state is in
+`orgs/<org>/`, not the rootfs, so a fresh cell reads its data back. The
+sandbox id changes, which changes the celld node id (`cellNodePrefix`), and a
+node that has gone away expires out of `nodes/` on its own.
+
+**For a fleet you cannot recreate**, celld 0.4.0 lists "nodes can adopt a new
+deployment without restarting" as a new feature — which is itself the
+confirmation that 0.3.0 does not. See "Upgrading celld" above; it is not a
+rolling upgrade, and the version pin exists for that reason.
+
+This is the operative constraint for anything session-shaped running on cells:
+**shipping a new bundle does not reach running sessions.** Plan a deploy as a
+recreate, or plan for the upgrade.
