@@ -1969,6 +1969,14 @@ app.get('/metrics', async (c) => {
          SELECT 1 FROM ${sbxT}
           WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL
             AND host_id IS NOT NULL AND org_id IS NOT NULL
+            -- The SAME ten-minute grace cellPairingWatch applies. Without it
+            -- the gauge counts a cell whose partner is still provisioning, so
+            -- it spikes on every pair creation and disagrees with the alert
+            -- about the same fleet at the same instant. Verified against a
+            -- seeded database: a 2-minute-old lone cell made this read 3 while
+            -- the alert reported 2.
+            AND started_at IS NOT NULL
+            AND started_at < NOW() - INTERVAL '10 minutes'
           GROUP BY host_id, org_id HAVING count(*) = 1
        ) unpaired) AS cells_unpaired,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,

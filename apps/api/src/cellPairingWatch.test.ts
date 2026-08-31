@@ -62,10 +62,14 @@ describe('cell metrics agree with the pairing watch', () => {
     const s = src();
     const at = s.indexOf('AS cells_unpaired');
     expect(at, 'the cells_unpaired subquery moved').toBeGreaterThan(0);
-    const q = s.slice(Math.max(0, at - 500), at);
+    const q = s.slice(Math.max(0, at - 1400), at);
     // Same four conditions the watch and peerGroups.ts use. A drift here means
     // the graph counts a different fleet than the page.
-    for (const cond of ["runtime = 'cell'", "state = 'running'", 'deleted_at IS NULL', 'HAVING count(*) = 1']) {
+    // The grace is part of the population, not a detail: without it the gauge
+    // counts a cell whose partner is still provisioning and disagrees with the
+    // alert about the same fleet at the same instant.
+    for (const cond of ["runtime = 'cell'", "state = 'running'", 'deleted_at IS NULL',
+                        'HAVING count(*) = 1', "INTERVAL '10 minutes'"]) {
       expect(q, `cells_unpaired must filter on ${cond}`).toContain(cond);
     }
     expect(q).toContain('GROUP BY host_id, org_id');
