@@ -64,6 +64,28 @@ afterAll(async () => {
   await pg.end();
 });
 
+
+// A NEGATIVE TEST NEEDS A POSITIVE CONTROL.
+//
+// "the row stayed failed-start and no command was queued" is exactly what a
+// function that never ran produces, so on its own it proves nothing about the
+// exclusion it claims to test. Measured: stubbing recreateHostManagedReaped()
+// to `return` immediately left three of these four tests passing.
+//
+// So each negative case now recovers a healthy cell IN THE SAME CALL. The
+// control must come back running; the case under test must not move.
+async function control(n: string): Promise<string> {
+  const id = sbx(`ctl_${n}`), h = host(`ctl_${n}`);
+  await capableHost(h, ['microvm', 'isolate']);
+  await reaped(id, 'cell', h, 'host hardware unreachable: no heartbeat');
+  return id;
+}
+async function expectRecovered(id: string) {
+  const row = await rowOf(id);
+  expect(row.state, 'the control cell proves recreateHostManagedReaped actually ran').toBe('provisioning');
+  expect(await cmdsFor(id), 'the control cell must have been enqueued').not.toHaveLength(0);
+}
+
 dbTest('a reaped cell is re-provisioned from its template on a host that runs isolates', async () => {
   const id = sbx('a'), h = host('a');
   await capableHost(h, ['microvm', 'isolate']);
@@ -91,10 +113,12 @@ dbTest('a microvm is left to restorePhantomReaped, not touched here', async () =
   const id = sbx('b'), h = host('b');
   await capableHost(h, ['microvm', 'isolate']);
   await reaped(id, 'microvm', h, 'host hardware unreachable: no heartbeat');
+  const ctl = await control('b');
 
   await recreateHostManagedReaped();
 
-  expect((await rowOf(id)).state).toBe('failed-start');
+  await expectRecovered(ctl);
+  expect((await rowOf(id)).state, 'a microvm must be left for restorePhantomReaped').toBe('failed-start');
   expect(await cmdsFor(id)).toHaveLength(0);
 });
 
@@ -102,10 +126,12 @@ dbTest('a non-recoverable failure is not resurrected', async () => {
   const id = sbx('c'), h = host('c');
   await capableHost(h, ['microvm', 'isolate']);
   await reaped(id, 'cell', h, 'boot failed: kernel panic');
+  const ctl = await control('c');
 
   await recreateHostManagedReaped();
 
-  expect((await rowOf(id)).state).toBe('failed-start');
+  await expectRecovered(ctl);
+  expect((await rowOf(id)).state, 'a kernel panic must not be retried as host loss').toBe('failed-start');
   expect(await cmdsFor(id)).toHaveLength(0);
 });
 
@@ -120,8 +146,24 @@ dbTest('a cell is not placed on a fleet with no isolate runner', async () => {
              WHERE id LIKE ${'host_rec_' + uid + '%'}`;
   await reaped(id, 'cell', h, 'host hardware unreachable: no heartbeat');
 
-  await recreateHostManagedReaped();
+  // This case cannot use a control cell: the whole premise is that NO host in
+  // the fleet runs isolates, and schedule() searches the whole fleet, so a
+  // recoverable control would need a capable host — which would then also take
+  // this cell. The function's own capacity refusal is the evidence instead: it
+  // is only emitted by a call that looked at this row and declined.
+  const said: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { said.push(a.join(' ')); };
+  try {
+    await recreateHostManagedReaped();
+  } finally {
+    console.warn = warn;
+  }
 
+  expect(
+    said.some((l) => l.includes(id) && l.includes('no capacity')),
+    `expected a capacity refusal naming ${id}; got: ${JSON.stringify(said)}`,
+  ).toBe(true);
   // Left alone for the next tick rather than placed somewhere it cannot boot.
   expect((await rowOf(id)).state).toBe('failed-start');
   expect(await cmdsFor(id)).toHaveLength(0);
