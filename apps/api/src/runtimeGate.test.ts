@@ -1,7 +1,7 @@
 // The gate that refuses an operation a runtime never claimed. Its two failure
 // modes are opposite and both bad: too narrow and /exec on a cell hangs on a
 // guest with no agent; too wide and it refuses something that works today.
-import { test, expect } from 'bun:test';
+import { test, expect, describe } from 'bun:test';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal, GATED_ROUTES } from './runtimeGate';
 import { RUNTIMES } from './runtimes';
 
@@ -200,4 +200,55 @@ test('FENCE: every sandbox.start enqueue carries runtime and orgId', async () =>
   expect(missing,
     `these sandbox.start enqueues omit runtime/orgId, so a cell started there loses storage silently`)
     .toEqual([]);
+});
+
+// THE TERMINAL IS NOT A HONO ROUTE, and that is the whole point of this block.
+//
+// The WebSocket upgrade for /v1/sandboxes/:id/terminal is handled in server.ts
+// BEFORE app.fetch(), so no Hono middleware sees it — the file says so, and it
+// re-enforces auth, host confinement, scope and object confinement explicitly
+// for exactly that reason. The capability gate was the one guard nobody added.
+//
+// Measured on a dev cell before the fix: /exec, /files, /snapshots, /fork,
+// /resize and /volumes all answered 501 runtime_capability_unsupported, while
+// the WebSocket returned
+//     root@aec-sandbox:/# echo PTYPROOF_$((6*7))
+//     PTYPROOF_42
+// — a root shell, with full filesystem access, on a runtime declaring
+// exec:false, files:false, pty:false.
+describe('the pre-Hono terminal upgrade enforces pty', () => {
+  const serverSrc = () => {
+    const { readFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    return readFileSync(join(import.meta.dir, 'server.ts'), 'utf8') as string;
+  };
+
+  test('the websocket open handler consults runtimeCapabilities', () => {
+    const s = serverSrc();
+    const at = s.indexOf('runtimeCapabilities');
+    expect(at, 'server.ts must consult runtimeCapabilities for the terminal upgrade').toBeGreaterThan(0);
+    // It must gate on pty specifically, and close rather than proceed.
+    const win = s.slice(at, at + 400);
+    expect(win).toContain('.pty');
+    expect(win).toContain('ws.close(');
+  });
+
+  test('the check sits inside the terminal path, after the org-scope check', () => {
+    const s = serverSrc();
+    const org = s.indexOf("ws.close(1008, 'forbidden')");
+    const cap = s.indexOf('runtimeCapabilities');
+    expect(org).toBeGreaterThan(0);
+    // After ownership (so a stranger is refused first) and before the tunnel is
+    // opened to the guest.
+    expect(cap).toBeGreaterThan(org);
+    expect(s.indexOf('aec-pty', cap)).toBeGreaterThan(cap);
+  });
+
+  test('a cell declares no pty, so the gate must refuse it', () => {
+    expect(RUNTIMES.cell.capabilities.pty).toBe(false);
+  });
+
+  test('a microvm keeps its terminal', () => {
+    expect(RUNTIMES.microvm.capabilities.pty).toBe(true);
+  });
 });
