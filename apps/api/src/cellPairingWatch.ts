@@ -93,6 +93,8 @@ export function __resetCellPairingWatchForTests(): void { escalated.clear(); }
  * allowlist does not serve.
  */
 export async function checkUnpairedCells(now = new Date()): Promise<UnpairedCellRow[]> {
+  // `now` drives the SUPPRESSION clock below; the window itself is computed in
+  // SQL so no JS Date is ever bound as a parameter.
   const rows = (await db.execute(sql`
     SELECT host_id, org_id, min(id) AS sandbox_id, min(started_at) AS started_at
       FROM sandboxes
@@ -102,7 +104,7 @@ export async function checkUnpairedCells(now = new Date()): Promise<UnpairedCell
        AND host_id IS NOT NULL
        AND org_id IS NOT NULL
        AND started_at IS NOT NULL
-       AND started_at < ${new Date(now.getTime() - CELL_UNPAIRED_AFTER_MS)}
+       AND started_at < NOW() - (${CELL_UNPAIRED_AFTER_MS / 1000} || ' seconds')::INTERVAL
      GROUP BY host_id, org_id
     HAVING count(*) = 1
      LIMIT 200
