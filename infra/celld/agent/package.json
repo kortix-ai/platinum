@@ -14,7 +14,8 @@
     "crash": "./test/crash.sh",
     "compaction": "node test/compaction-logic.mjs",
     "streaming": "./test/streaming.sh",
-    "test": "./test/all.sh"
+    "test": "./test/all.sh",
+    "safety": "node test/daemon-safety.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

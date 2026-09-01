@@ -14,6 +14,7 @@ Five suites, nineteen claims. Two need nothing but node.
 |---|---|---|
 | `npm run shapes` | every Platinum request matches the route's zod schema | nothing |
 | `npm run compaction` | the cut never orphans a tool result | nothing |
+| `npm run safety` | 15 claims: the daemon boundary — auth, path confinement, symlinks, session isolation, idempotency, single flight, truncation, timeouts | nothing |
 | `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
 | `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
 | `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |
@@ -445,9 +446,23 @@ Two things came out of it that are worth keeping regardless:
 
 - **The daemon's ledger is in memory.** A daemon restart forgets it, so a retry
   spanning that restart *will* re-run. Persisting it is a SQLite file.
-- **The daemon is the security boundary** and belongs in a container. Paths are
-  resolved and confined to the session directory, but a symlink could still
-  escape.
+- **The daemon is the security boundary** and belongs in a container. It is now
+  tested like one (`npm run safety`, 15 claims, no Docker), and that testing
+  found two real holes:
+
+  **A symlink inside a session escaped it.** `resolve()` is textual — it
+  collapses `..` and knows nothing about links — so a link pointing at `/etc`
+  passed the containment check and `read escape/hosts` returned the host's
+  `/etc/hosts`. The file's own comment had admitted this was possible and left
+  it. Paths are now resolved with `realpath` (walking up to the deepest existing
+  ancestor, so a write to a not-yet-existing file is still checked), and the
+  containment test sees where a path actually *lands*.
+
+  **Single flight had a race.** The in-flight registration sat after
+  `await mkdir(...)`, and an await is exactly where three concurrent retries
+  slip past each other: all three checked, all three found nothing, all three
+  yielded, and only then did they register. Measured: three retries, **two
+  executions**. Registration now happens before the first await.
 - **No streaming.** The WebSocket route broadcasts event types only; token
   streaming is unnecessary while the cell hibernates between turns.
 - **No compaction.** That transcript table is also the LLM bill — it is the

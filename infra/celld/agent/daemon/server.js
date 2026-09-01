@@ -16,7 +16,7 @@
 // restart WILL re-run. Persisting it is a SQLite file and a day's work; the
 // shape of the fix does not change.
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, normalize, resolve } from "node:path";
 
@@ -49,16 +49,35 @@ const workdirFor = (sessionId) => {
   return join(ROOT, safe || "default");
 };
 
-// Same reasoning for paths inside a session: resolve, then require the result to
-// still be under the session directory. A symlink could still defeat this; on a
-// real deployment the daemon is the security boundary and belongs in a container.
-function safePath(sessionId, p) {
-  const base = workdirFor(sessionId);
-  const full = resolve(base, normalize(String(p ?? "")));
-  if (full !== base && !full.startsWith(base + "/")) {
+// Same reasoning for paths inside a session, and one more step than the obvious
+// one. `resolve()` is TEXTUAL: it collapses `..` but knows nothing about
+// symlinks, so a link inside the session pointing at /etc passes it and then
+// reads /etc. An earlier version of this file admitted that in a comment and
+// left it; the test that finally asked found `read escape/hosts` returning the
+// host's /etc/hosts.
+//
+// realpath resolves the link, so the containment check sees where the path
+// actually LANDS. For a write the target may not exist yet, so the deepest
+// existing ancestor is what gets resolved — a link anywhere along the way is
+// still caught.
+async function safePath(sessionId, p) {
+  const base = await realpath(workdirFor(sessionId)).catch(() => workdirFor(sessionId));
+  const wanted = resolve(base, normalize(String(p ?? "")));
+
+  let probe = wanted;
+  let real = null;
+  // Walk up to the first component that exists, and resolve THAT.
+  for (let i = 0; i < 64; i++) {
+    try { real = await realpath(probe); break; } catch { /* keep walking up */ }
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const landed = real ? real + wanted.slice(probe.length) : wanted;
+  if (landed !== base && !landed.startsWith(base + "/")) {
     throw new Error(`path escapes the session workspace: ${p}`);
   }
-  return full;
+  return landed;
 }
 
 function runShell(cwd, command, timeoutSec) {
@@ -125,11 +144,19 @@ export function createDaemon() {
         return json(res, 200, { ...(await inflight.get(opId)), replayed: true, joined: true });
       }
 
+      // REGISTER BEFORE THE FIRST AWAIT. This used to sit after
+      // `await mkdir(...)`, and an await is exactly where three concurrent
+      // retries slip past each other: all three checked `inflight`, all three
+      // found it empty, all three yielded at the mkdir, and only then did they
+      // register. Measured: three retries, TWO executions.
+      //
+      // Nothing may await between the check above and this line.
+      currentOp = opId;
+      inflight.set(opId, new Promise((r) => { settle = r; }));
+
       const cwd = workdirFor(sessionId);
       await mkdir(cwd, { recursive: true });
       let result;
-      currentOp = opId;
-      inflight.set(opId, new Promise((r) => { settle = r; }));
 
       if (url.pathname === "/exec") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
@@ -137,7 +164,7 @@ export function createDaemon() {
       } else if (url.pathname === "/read") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
         try {
-          const text = await readFile(safePath(sessionId, body.path), "utf8");
+          const text = await readFile(await safePath(sessionId, body.path), "utf8");
           const lines = text.split("\n");
           const offset = Number(body.offset ?? 0);
           const limit = Number(body.limit ?? lines.length);
@@ -146,7 +173,7 @@ export function createDaemon() {
       } else if (url.pathname === "/write") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
         try {
-          const full = safePath(sessionId, body.path);
+          const full = await safePath(sessionId, body.path);
           await mkdir(dirname(full), { recursive: true });
           await writeFile(full, String(body.content ?? ""), "utf8");
           result = { ok: true, path: body.path };
