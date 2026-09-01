@@ -38,7 +38,7 @@ const run = async (id, command, signal) => {
         return { ms: Date.now() - t0, text: r.content?.[0]?.text ?? "" }; }
   catch (e) { return { ms: Date.now() - t0, threw: String(e?.message ?? e) }; }
 };
-const there = async (p) => await stat(`${process.env.WORK_ROOT}/sess/${p}`).then(() => true, () => false);
+const there = async (p, sess = "sess") => await stat(`${process.env.WORK_ROOT}/${sess}/${p}`).then(() => true, () => false);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── the caller is released promptly ─────────────────────────────────────────
@@ -99,6 +99,48 @@ check("and a slow one is not cancelled by its own duration", /SLOW_OK/.test(slow
   await sleep(2600);
   check("a command whose caller merely vanished RUNS TO COMPLETION",
     (await there("survived.txt")) === true, "the command was killed by a disconnect alone");
+}
+
+// ── /stop: THE ONLY THING THAT CAN TRIGGER ANY OF THE ABOVE ─────────────────
+// Everything above is unreachable without a way to abort from outside the run.
+// pi creates the abort signal inside agent.prompt(), so the cell has to hold the
+// running agent and call abort() on it. It did not, which made a runaway
+// command unstoppable for its full timeout however well the layers beneath it
+// behaved.
+{
+  const { installWorkerGlobals, makeCell } = await import("./cell-harness.mjs");
+  installWorkerGlobals();
+  const { AgentCell } = await import("../dist/worker.js");
+  const cell = makeCell(AgentCell, {
+    TOOL_DAEMON_URL: `http://127.0.0.1:${PORT}`,
+    TOOL_DAEMON_TOKEN: "cancel-token",
+    SCRIPT: JSON.stringify([{ text: "idle" }]),
+  });
+  const post = (p, b) => cell.fetch(p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+
+  const idle = await (await post("/stop?c=z", {})).json();
+  check("/stop on an idle cell says so instead of pretending", idle.stopped === false, JSON.stringify(idle));
+
+  const t0 = Date.now();
+  const turn = post("/prompt?c=z", {
+    text: "long", script: [{ tool: "bash", id: "stop_me", args: { command: "sleep 6; echo NEVER > never.txt" } }, { text: "done" }],
+  });
+  await sleep(700);
+  const stopped = await (await post("/stop?c=z", {})).json();
+  check("/stop reports that it stopped a running turn", stopped.stopped === true, JSON.stringify(stopped));
+  await turn.catch(() => {});
+  const elapsed = Date.now() - t0;
+  check("the turn ends promptly rather than running its command out", elapsed < 4000, `${elapsed}ms`);
+  await sleep(6000);
+  check("AND THE COMMAND IS DEAD — /stop reaches all the way to the process",
+    (await there("never.txt", "z")) === false, "the command finished after /stop");
+
+  // A stopped turn must not wedge the queue: 'running' is the state the alarm
+  // claim checks, so a turn stuck there stops every later turn forever.
+  const after = await (await post("/prompt?c=z", { text: "after", script: [{ tool: "bash", id: "after_stop", args: { command: "echo AFTER" } }, { text: "ok" }] })).json();
+  check("the session still accepts work after a stop", after && !after.error, JSON.stringify(after).slice(0, 120));
+  const stuck = cell.rows("SELECT status FROM turns WHERE status='running'");
+  check("no turn is left stranded at 'running', which would wedge the queue", stuck.length === 0, JSON.stringify(stuck));
 }
 
 await new Promise((r) => server.close(r));

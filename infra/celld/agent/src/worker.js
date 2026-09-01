@@ -270,8 +270,13 @@ export class AgentCell {
     this.broadcast({ type: "turn_started", turn: next.i, text: String(next.text).slice(0, 120) });
     try {
       const script = next.script ? JSON.parse(next.script) : undefined;
-      const { block } = await this.skills();
+      const { block } = await this.skills(sessionId);
       const agent = this.buildAgent(sessionId, script, withSkills(SYSTEM_PROMPT, block));
+      // Held so /stop has something to abort. Without a reference to the
+      // running agent there is no way to stop a turn at all: pi creates the
+      // abort signal inside the run, and every cancellation the ExecutionEnv
+      // and daemon can honour is unreachable from outside.
+      this.running = { agent, turn: next.i, sessionId };
       this.saveMessage("user", { role: "user", content: [{ type: "text", text: next.text }] });
       await agent.prompt(next.text);
       const compacted = await this.compactIfNeeded(sessionId, streamFnOf(agent), agent.state.model, next.window || undefined);
@@ -288,6 +293,8 @@ export class AgentCell {
     // the queue is the only ordering mechanism, so a gap is latency for no gain.
     // Reschedule while anything is still pending. The alarm that finds another
     // turn running will simply leave, so an extra wake costs nothing.
+    this.running = null;
+
     const more = this.sql.exec("SELECT COUNT(*) AS n FROM turns WHERE status='pending'").toArray()[0].n;
     if (more > 0) await this.state.storage.setAlarm(Date.now() + 1);
   }
@@ -333,13 +340,20 @@ export class AgentCell {
   // workspace rarely changes underneath a session. Held in memory rather than
   // SQLite deliberately — an evicted cell rebuilds it on wake, which is also
   // how a skill added since the cell started gets picked up.
-  async skills({ reload = false } = {}) {
-    if (this.skillsCache && !reload) return this.skillsCache;
-    this.skillsCache = await loadWorkspaceSkills(
+  async skills(sessionId, { reload = false } = {}) {
+    // KEYED BY SESSION, because the daemon roots each session at its own
+    // workspace directory. Loading them under a fixed id read skills from a
+    // directory no session works in — the agent's own `.pi/skills` was
+    // invisible, and the suite passed only because its fixture was written to
+    // that other path.
+    this.skillsCache ??= new Map();
+    if (this.skillsCache.has(sessionId) && !reload) return this.skillsCache.get(sessionId);
+    const loaded = await loadWorkspaceSkills(
       this.env,
-      (opId) => executionEnvFor(this.env, "skills", opId),
+      (opId) => executionEnvFor(this.env, sessionId, opId),
     );
-    return this.skillsCache;
+    this.skillsCache.set(sessionId, loaded);
+    return loaded;
   }
 
   buildAgent(sessionId, script, systemPrompt = SYSTEM_PROMPT) {
@@ -510,6 +524,29 @@ export class AgentCell {
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
+    // STOP THE RUNNING TURN.
+    //
+    // The whole cancellation path — pi's abortSignal, the env's /cancel, the
+    // daemon killing the process group — is unreachable without this: pi
+    // creates the signal inside the run, so something has to call abort() from
+    // outside. Nothing did, which made a runaway command unstoppable for its
+    // full timeout however well the layers beneath it behaved.
+    //
+    // `?queue=1` also drops what has not started. Off by default: stopping the
+    // command someone is watching is a different intent from discarding work
+    // they queued.
+    if (url.pathname === "/stop" && req.method === "POST") {
+      const running = this.running;
+      let dropped = 0;
+      if (url.searchParams.get("queue") === "1") {
+        dropped = this.sql.exec("SELECT COUNT(*) AS n FROM turns WHERE status='pending'").toArray()[0].n;
+        this.sql.exec("UPDATE turns SET status='error', error='dropped by /stop' WHERE status='pending'");
+      }
+      if (!running) return Response.json({ stopped: false, reason: "no turn is running", dropped });
+      running.agent.abort();
+      return Response.json({ stopped: true, turn: running.turn, dropped });
+    }
+
     // WHAT SKILLS THIS CELL CAN SEE, and why one is missing.
     //
     // A skill with broken frontmatter is skipped with a diagnostic, and without
@@ -518,7 +555,7 @@ export class AgentCell {
     // matters because the agent can WRITE skills into it.
     if (url.pathname === "/skills") {
       const reload = url.searchParams.get("reload") === "1";
-      const { skills, diagnostics, dirs } = await this.skills({ reload });
+      const { skills, diagnostics, dirs } = await this.skills(sessionId, { reload });
       return Response.json({
         dirs,
         skills: skills.map((sk) => ({ name: sk.name, description: sk.description, path: sk.filePath, bytes: sk.content.length })),
@@ -534,7 +571,7 @@ export class AgentCell {
       // itself, so a named skill enters the conversation the way pi's own
       // harness enters it rather than as prose this cell invented.
       if (body.skill) {
-        const { skills } = await this.skills();
+        const { skills } = await this.skills(sessionId);
         const invocation = invokeSkill(skills, body.skill, text);
         // 404 rather than sending the model a prompt about a skill that is not
         // there: a typo'd skill name should fail loudly at the caller.
@@ -576,8 +613,9 @@ export class AgentCell {
       // transcript) after the previous turn has finished writing it, or it
       // starts from a context that is already out of date.
       const result = this.tail.then(async () => {
-        const { block } = await this.skills();
+        const { block } = await this.skills(sessionId);
         const agent = this.buildAgent(sessionId, script, withSkills(SYSTEM_PROMPT, block));
+        this.running = { agent, turn: null, sessionId };
         // The user message is persisted BEFORE the model runs. If the turn dies
         // mid-flight the prompt is still in the transcript, so a resume continues
         // rather than silently dropping what the user asked for.
@@ -585,6 +623,7 @@ export class AgentCell {
         await agent.prompt(text);
         const compacted = await this.compactIfNeeded(sessionId, streamFnOf(agent), agent.state.model, contextWindow);
         if (compacted) this.broadcast({ type: "compacted", ...compacted });
+        this.running = null;
         return this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n;
       });
       // The chain must survive a failed turn, or one error wedges the session

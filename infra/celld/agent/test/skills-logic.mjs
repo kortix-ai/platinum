@@ -14,7 +14,12 @@ import { installWorkerGlobals, makeCell } from "./cell-harness.mjs";
 process.env.TOKEN = "skills-token";
 process.env.WORK_ROOT = "/tmp/skills-cell-work";
 const PORT = 7153;
-const SKILLS = `${process.env.WORK_ROOT}/skills/.pi/skills`;
+// The workspace of the session under test: the daemon roots each session at
+// WORK_ROOT/<sessionId>, and skills must come from the session the AGENT works
+// in. Written under "s1" so a fixture in some other directory cannot make the
+// claims pass.
+const SESSION = "s1";
+const SKILLS = `${process.env.WORK_ROOT}/${SESSION}/.pi/skills`;
 await rm(process.env.WORK_ROOT, { recursive: true, force: true });
 await mkdir(`${SKILLS}/deploy`, { recursive: true });
 await mkdir(`${SKILLS}/review`, { recursive: true });
@@ -50,7 +55,7 @@ const call = (c) => ({
 const { get, post } = call(cell);
 
 // ── what the cell can see ───────────────────────────────────────────────────
-let s = await get("/skills");
+let s = await get(`/skills?c=${SESSION}`);
 check("the workspace's skills are found", s.skills.length === 2 && s.skills.map((k) => k.name).sort().join(",") === "deploy,review",
   JSON.stringify(s.skills).slice(0, 140));
 check("the skills directory is reported as an absolute path the model could use",
@@ -63,7 +68,7 @@ check("a clean workspace produces no diagnostics", (s.diagnostics ?? []).length 
 // would bill every turn for every skill.
 const { loadWorkspaceSkills, withSkills } = await import("../src/skills.js");
 const { executionEnvFor } = await import("../src/pitools.js");
-const loaded = await loadWorkspaceSkills(ENV, (opId) => executionEnvFor(ENV, "skills", opId));
+const loaded = await loadWorkspaceSkills(ENV, (opId) => executionEnvFor(ENV, SESSION, opId));
 check("the system prompt block names each skill and where it lives",
   loaded.block.includes("deploy") && loaded.block.includes("How to ship") && loaded.block.includes("SKILL.md"),
   loaded.block.slice(0, 120));
@@ -79,11 +84,11 @@ check("with no skills the prompt is returned untouched, with no empty block",
 // SKILL.md, reload, and get the old description back. The prefix is fresh per
 // load precisely so this claim can hold.
 await skillFile("deploy", "deploy", "CHANGED - ship it to production", "Run deploy.sh, then verify /health.");
-const cached = await get("/skills");
+const cached = await get(`/skills?c=${SESSION}`);
 check("without a reload the cell serves what it already had",
   cached.skills.find((k) => k.name === "deploy").description === "How to ship this service to dev",
   JSON.stringify(cached.skills.find((k) => k.name === "deploy")));
-const reloaded = await get("/skills?reload=1");
+const reloaded = await get(`/skills?c=${SESSION}&reload=1`);
 check("A RELOAD RE-READS THE FILE rather than replaying the cached op",
   reloaded.skills.find((k) => k.name === "deploy").description === "CHANGED - ship it to production",
   JSON.stringify(reloaded.skills.find((k) => k.name === "deploy")));
@@ -91,29 +96,29 @@ check("A RELOAD RE-READS THE FILE rather than replaying the cached op",
 // ── a broken skill is reported, not fatal ───────────────────────────────────
 await mkdir(`${SKILLS}/bad`, { recursive: true });
 await writeFile(`${SKILLS}/bad/SKILL.md`, "---\nname:\ndescription:\n---\n\nnothing valid here\n");
-const withBad = await get("/skills?reload=1");
+const withBad = await get(`/skills?c=${SESSION}&reload=1`);
 check("a skill with invalid metadata is skipped and reported, not silently absent",
   (withBad.diagnostics ?? []).length >= 1, JSON.stringify(withBad.diagnostics).slice(0, 160));
 check("and the good skills still load alongside it",
   withBad.skills.length === 2, JSON.stringify(withBad.skills.map((k) => k.name)));
 
 // ── a turn still runs when skills are broken ────────────────────────────────
-const ran = await post("/prompt?c=s1", { text: "hello" });
+const ran = await post(`/prompt?c=${SESSION}`, { text: "hello" });
 check("a turn runs with a broken skills directory present", ran.status === 200, JSON.stringify(ran).slice(0, 120));
 
 // ── explicit invocation ─────────────────────────────────────────────────────
-const invoked = await post("/prompt?c=s2", { skill: "review", text: "check the migration" });
+const invoked = await post(`/prompt?c=${SESSION}`, { skill: "review", text: "check the migration" });
 check("invoking a skill by name is accepted", invoked.status === 200, JSON.stringify(invoked).slice(0, 120));
 // A cell IS a session: `c` names the session the agent runs under, but the
 // transcript is the cell's one table — so this is the LAST user message, not
 // the first, which is still the earlier turn's "hello".
-const hist = await get("/history?c=s2");
+const hist = await get(`/history?c=${SESSION}`);
 const last = [...hist.messages].reverse().find((m) => m.role === "user");
 const text = JSON.stringify(last?.message ?? {});
 check("the user message is pi's own skill invocation, carrying the instructions",
   text.includes("review") && text.includes("check the migration"), text.slice(0, 200));
 
-const missing = await post("/prompt?c=s3", { skill: "nope", text: "x" });
+const missing = await post(`/prompt?c=${SESSION}`, { skill: "nope", text: "x" });
 check("an unknown skill is a 404 naming what IS available, not a prompt about a skill that does not exist",
   missing.status === 404 && JSON.stringify(missing.body.available).includes("deploy"),
   JSON.stringify(missing).slice(0, 160));
@@ -121,10 +126,10 @@ check("an unknown skill is a 404 naming what IS available, not a prompt about a 
 // ── a missing skills directory is normal ────────────────────────────────────
 const bare = makeCell(AgentCell, { ...ENV, SKILLS_DIR: ".pi/does-not-exist" });
 const bareCall = call(bare);
-const none = await bareCall.get("/skills");
+const none = await bareCall.get(`/skills?c=${SESSION}`);
 check("a workspace with no skills directory loads zero skills without erroring",
   none.skills.length === 0 && (none.diagnostics ?? []).length === 0, JSON.stringify(none).slice(0, 140));
-const bareRan = await bareCall.post("/prompt?c=n1", { text: "hi" });
+const bareRan = await bareCall.post(`/prompt?c=${SESSION}`, { text: "hi" });
 check("and a turn runs normally there", bareRan.status === 200, JSON.stringify(bareRan).slice(0, 120));
 
 await new Promise((r) => server.close(r));

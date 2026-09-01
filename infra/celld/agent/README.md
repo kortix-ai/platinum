@@ -516,6 +516,10 @@ daemon, which caches every op by id. A fixed op prefix would replay the first
 load's reads forever — edit a `SKILL.md`, reload, get the old text back. The
 prefix is fresh per load precisely so a reload is a reload.
 
+Skills are loaded **per session**, because the daemon roots each session at its
+own workspace: loading them under a fixed id read from a directory no session
+works in, and the agent's own `.pi/skills` was invisible.
+
 `POST /prompt {skill, text}` invokes one by name, formatted by pi rather than by
 prose this cell invented. An unknown name is a 404 listing what does exist.
 
@@ -547,6 +551,13 @@ disconnect means nothing. Both directions are claims now.
 On the Platinum path the signal releases the caller, but `/exec` has no cancel
 channel, so the command runs on in the sandbox until its own timeout. That is
 the honest limit of that path.
+
+`POST /stop?c=<session>` is what triggers any of it. pi creates the abort signal
+inside `agent.prompt()`, so the cell holds the running agent and calls `abort()`
+from outside. Without that route every layer beneath it was unreachable and a
+runaway command was unstoppable for its full timeout. `?queue=1` also drops what
+has not started — off by default, because stopping the command someone is
+watching is a different intent from discarding work they queued.
 
 ## Forking a session
 
