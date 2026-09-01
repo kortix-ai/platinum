@@ -48,6 +48,50 @@ dbTest('a cell is REFUSED the terminal, and told why', () => {
   expect(p.reason).toContain('terminal');
 });
 
+// THE OTHER THREE GUARDS ON THIS PATH.
+//
+// Each one is here for the same reason the capability check now is: the upgrade
+// is served before app.fetch(), so authMiddleware, the /v1 scope middleware and
+// the object-confinement middleware never run. Each comment in server.ts says
+// so, and each guard protects the same thing — a root PTY. None of them was
+// exercised by anything until this file existed, which is exactly how the
+// capability gate came to be missing for so long.
+//
+// These three refuse BEFORE the upgrade, so they answer with an HTTP status.
+dbTest('a host credential cannot open a terminal', () => {
+  const p = probeFor('host-credential');
+  expect(p.code).toBe(403);
+  expect(p.reason).toContain('host credentials cannot open a terminal');
+});
+
+dbTest('a read-only key is not handed a shell', () => {
+  const p = probeFor('read-only-scope');
+  expect(p.code).toBe(403);
+  expect(p.reason).toContain('sandboxes:write');
+});
+
+dbTest('a sandbox-scoped key cannot terminal into a DIFFERENT sandbox', () => {
+  // The key is scoped to the cell; it is asking for the microVM. It passes the
+  // scope check (it is a write-class credential), so only object confinement
+  // stands between it and a root PTY on every sandbox in the org.
+  const p = probeFor('object-confined');
+  expect(p.code).toBe(403);
+  expect(p.reason).toContain('scoped to another sandbox');
+});
+
+dbTest('THE POSITIVE CONTROL: a properly scoped key is let through', () => {
+  // Without this, all four refusals above would still pass if the terminal
+  // route were simply broken for everyone.
+  const p = probeFor('write-scope-allowed');
+  expect(p.code, 'sandboxes:write on your own sandbox must reach the upgrade').toBe(101);
+});
+
+dbTest('an org cannot terminal into another org\'s sandbox', () => {
+  const p = probeFor('cross-org');
+  expect(p.code).toBe(1008);
+  expect(p.reason).toBe('forbidden');
+});
+
 dbTest('A MICROVM IS UNTOUCHED — it must fail at the guest, never at the gate', () => {
   // The fixture host has no agent behind it, so this cannot reach a shell here.
   // What matters is WHICH failure: a microVM must never receive the capability
