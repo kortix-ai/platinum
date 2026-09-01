@@ -115,5 +115,25 @@
       "That writes auth.json HERE (the CLI resolves it relative to the cwd).",
       "celldctl reads it automatically; auth.json is gitignored."
     ]
+  },
+  "tools": {
+    "_comment": [
+      "WHICH TOOL BACKEND the cell uses.",
+      "",
+      "platinum  the platform own sandbox API (/exec, /files, /files/list,",
+      "          /files/grep) with a sandbox:<id>-scoped key. sandboxScope.ts:",
+      "          \"a key confined to ONE sandbox and its children, so you can hand",
+      "          an agent running inside a sandbox a credential that cannot touch",
+      "          the rest of the org.\" That is this, already built.",
+      "daemon    the standalone HTTP service in daemon/. For local runs where",
+      "          there is no control plane to call.",
+      "",
+      "Selection is by PRESENCE of PT_API_URL + PT_SANDBOX_KEY + PT_WORKSPACE_ID,",
+      "not by this field: a deployment that has a scoped key must not keep talking",
+      "to a daemon that is not there."
+    ],
+    "backend": "platinum",
+    "workspace_env": "PT_WORKSPACE_ID",
+    "key_env": "PT_SANDBOX_KEY"
   }
 }

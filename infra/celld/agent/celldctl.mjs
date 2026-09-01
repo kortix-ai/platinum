@@ -68,6 +68,13 @@ function dockerEnv() {
     // would be the one path nothing tests. Now every e2e tool call proves it.
     "-e", `CELLD_VAR_MODEL_API_KEY=${modelCredential()}`,
     "-e", `CELLD_VAR_TOOL_DAEMON_TOKEN=${process.env.TOOL_DAEMON_TOKEN ?? "dev-token"}`,
+    // The platinum tool backend. The scoped key is a secret and rides the same
+    // node-var channel; the URL and the workspace id are not, but travel with it
+    // so the three are always set or unset together — a half-configured backend
+    // is worse than either one.
+    "-e", `CELLD_VAR_PT_API_URL=${process.env.PT_API_URL ?? ""}`,
+    "-e", `CELLD_VAR_PT_SANDBOX_KEY=${process.env.PT_SANDBOX_KEY ?? ""}`,
+    "-e", `CELLD_VAR_PT_WORKSPACE_ID=${process.env.PT_WORKSPACE_ID ?? ""}`,
   ];
 }
 

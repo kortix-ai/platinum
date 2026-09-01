@@ -45,6 +45,7 @@ globalThis.atob = (input) => {
 
 import { Agent } from "@earendil-works/pi-agent-core";
 import { allRemoteTools } from "./tools.js";
+import { platinumTools } from "./tools.platinum.js";
 import { providerStream, resolveModel, scriptedStream, supportedProviders } from "./model.js";
 
 const SYSTEM_PROMPT =
@@ -60,6 +61,19 @@ const SCRIPTED_MODEL = { id: "scripted", api: "anthropic-messages", provider: "s
 // azure-openai-responses, ...); MODEL_BASE_URL redirects an OpenAI-compatible
 // one at a gateway or a test double. With no key it stays scripted, so the
 // tests neither need credentials nor spend money.
+// WHICH TOOL BACKEND. `platinum` calls the platform's own sandbox API with a
+// `sandbox:<id>`-scoped key — the credential sandboxScope.ts was built to hand
+// an agent. `daemon` is the standalone HTTP service, kept for local runs where
+// there is no control plane to call.
+//
+// Defaulting to platinum when its three variables are present, rather than to a
+// config flag, so a deployment that HAS a scoped key cannot accidentally keep
+// talking to a daemon that is not there.
+function toolsFor(env, sessionId, sql) {
+  const wantsPlatinum = env.PT_API_URL && env.PT_SANDBOX_KEY && env.PT_WORKSPACE_ID;
+  return wantsPlatinum ? platinumTools(env, sessionId, sql) : allRemoteTools(env, sessionId, sql);
+}
+
 function modelConfig(env) {
   const provider = env.MODEL_PROVIDER;
   const apiKey = env.MODEL_API_KEY;
@@ -160,7 +174,7 @@ export class AgentCell {
       initialState: {
         systemPrompt: SYSTEM_PROMPT,
         model: configured?.model ?? SCRIPTED_MODEL,
-        tools: allRemoteTools(this.env, sessionId, this.sql),
+        tools: toolsFor(this.env, sessionId, this.sql),
         messages: this.loadMessages(),
       },
     });
@@ -233,6 +247,9 @@ export class AgentCell {
         claimOk = !!JSON.parse(atob(key.split(".")[1]))?.["https://api.openai.com/auth"]?.chatgpt_account_id;
       } catch (e) { claimOk = `decode failed: ${e.message}`; }
       return Response.json({
+        tools: (this.env.PT_API_URL && this.env.PT_SANDBOX_KEY && this.env.PT_WORKSPACE_ID)
+          ? { backend: "platinum", api: this.env.PT_API_URL, workspace: this.env.PT_WORKSPACE_ID }
+          : { backend: "daemon", url: this.env.TOOL_DAEMON_URL },
         active: c ? { provider: c.model.provider, id: c.model.id, api: c.model.api, baseUrl: c.model.baseUrl } : "scripted",
         credential: { length: key.length, segments: key.split(".").length, accountIdClaim: claimOk },
         available: supportedProviders(),
