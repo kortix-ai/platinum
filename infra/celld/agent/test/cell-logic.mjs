@@ -206,5 +206,43 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   check("/reset clears the transcript and the ledger", after.messages === 0 && after.ops === 0, JSON.stringify(after));
 }
 
+// ── pi's edit tool, THROUGH the cell, against a real daemon ─────────────────
+// Everything above tolerates a dead daemon because it tests the queue. This one
+// starts the real daemon in-process, drives an `edit` turn through /prompt, and
+// asserts the file on disk changed exactly as asked — the whole reason
+// ExecutionEnv exists, proven where it will actually run.
+{
+  const { rm, mkdir, readFile } = await import("node:fs/promises");
+  process.env.TOKEN = "cell-edit-token";
+  process.env.WORK_ROOT = "/tmp/cell-edit-work";
+  await rm(process.env.WORK_ROOT, { recursive: true, force: true });
+  await mkdir(process.env.WORK_ROOT, { recursive: true });
+  const { createDaemon } = await import("../daemon/server.js");
+  const server = createDaemon();
+  await new Promise((r) => server.listen(7127, "127.0.0.1", r));
+
+  const h = makeCell(AgentCell, { ...ENV, TOOL_DAEMON_URL: "http://127.0.0.1:7127", TOOL_DAEMON_TOKEN: "cell-edit-token" }, { id: "s" });
+  const prompt = (text, script) => h.fetch("/prompt?c=s&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, script }),
+  });
+  await prompt("seed", [{ tool: "write", id: "w1", args: { path: "app.py", content: "alpha\nbeta\ngamma\n" } }, { text: "ok" }]);
+  await h.drain();
+  await prompt("edit", [{ tool: "edit", id: "e1", args: { path: "app.py", edits: [{ oldText: "beta", newText: "BETA" }] } }, { text: "ok" }]);
+  await h.drain();
+
+  const disk = await readFile("/tmp/cell-edit-work/s/app.py", "utf8");
+  check("pi's edit tool, driven through the cell, changed exactly the target line",
+    disk === "alpha\nBETA\ngamma\n", JSON.stringify(disk));
+  const ops = h.rows("SELECT id, kind, status FROM ops ORDER BY started_at");
+  check("both tool calls are in the ledger under pi's tool names",
+    ops.map((o) => o.kind).join(",") === "write,edit", JSON.stringify(ops));
+  check("both resolved to done, not stranded at running",
+    ops.every((o) => o.status === "done"), JSON.stringify(ops));
+  const names = (await (await h.fetch("/model?c=s")).json()).tools.backend;
+  check("the daemon backend is the one that ran them", names === "daemon", names);
+  server.close();
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);

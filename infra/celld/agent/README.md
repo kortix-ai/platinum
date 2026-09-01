@@ -71,6 +71,26 @@ No SSH and no agent protocol: three POST routes and a bearer token.
 | `/read` | `{opId, sessionId, path, offset?, limit?}` | `{content, lines}` | `read` |
 | `/write` | `{opId, sessionId, path, content}` | `{ok}` | `write` |
 
+## The tools are pi's own
+
+pi's `createBashTool`, `createReadTool`, `createWriteTool` and `createEditTool`
+run in the cell unmodified. Their only host dependency is an `ExecutionEnv`
+(`FileSystem & Shell`), which `src/execenv.js` implements over the workspace
+daemon; `src/pitools.js` binds that env per session and wraps each call in the
+op ledger. The hand-rolled bash/read/write in `tools.js` are retired as the
+default — they were three tools maintained worse than pi maintains them, and
+there was no `edit` at all, so every change to a file cost a whole-file rewrite.
+
+`edit` is `{path, edits: [{oldText, newText}]}` with a unified diff back. On a
+500-line file that is a few hundred output tokens against several thousand,
+every edit. After compaction it is the largest cost lever here.
+
+Proven where it runs: an `edit` turn through `/prompt`, against a real daemon,
+changes exactly the target line on disk and lands in the ledger as `edit`,
+`done`. The Platinum backend still uses its own five tools (`tools.platinum.js`)
+until `ExecutionEnv` is implemented over `/files*` — Platinum has `stat`, `list`
+and `grep` natively, so that is mostly plumbing.
+
 ## The two invariants
 
 **1. `opId` is pi's own `toolCallId`.** It is stable across a retry, so a cell
