@@ -57,13 +57,31 @@
       }
     },
     "platinum": {
-      "_comment": "Every value here comes from the environment, because these are secrets and org identity, not settings.",
+      "_comment": [
+        "PLATINUM ALREADY HAS AN OBJECT-STORAGE STORY, and this uses it rather than",
+        "inventing a second one. The variable names are the canonical ones from",
+        "apps/api/src/s3.ts \u2014 the module that exists because casGC.ts, reconciler.ts",
+        "and api/sandboxes.ts had each grown their own copy of this block and had",
+        "already drifted. A fourth copy here would be the same mistake.",
+        "",
+        "THE PREFIX IS NOT OURS TO CHOOSE. A cell's namespace is orgs/<org_id>/,",
+        "and hosts/host-agent/.../cell_s3_gateway.go cellS3Prefix() calls itself",
+        "'the one place an org's storage namespace is decided' \u2014 derived from the",
+        "sandbox row, never from anything the guest sends. The host mints the",
+        "sandbox its own scoped S3 identity and points CELLD_ENDPOINT at the on-host",
+        "gateway, which holds the provider key. So a cell never receives AWS_*, and",
+        "deploy-time tooling must not pin a prefix the platform owns.",
+        "",
+        "See ../CREDENTIALS.md: passing raw AWS_* in envVars hands the sandbox the",
+        "whole bucket, which is exactly what that gateway exists to stop."
+      ],
       "api_url": "${PT_API_URL}",
       "token": "${PT_TOKEN}",
-      "bucket": "${PT_BUCKET}",
-      "org_id": "${PT_ORG_ID}",
-      "endpoint": "${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}",
-      "region": "${S3_REGION:-fr-par}"
+      "bucket": "${PT_S3_BUCKET}",
+      "endpoint": "${PT_S3_ENDPOINT}",
+      "region": "${PT_S3_REGION:-us-east-1}",
+      "prefix": "${PT_S3_PREFIX}",
+      "_prefix": "The FLEET prefix from s3.ts, not the org namespace. orgs/<org>/ is appended by the host."
     }
   },
   "model": {

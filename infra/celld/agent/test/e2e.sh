@@ -180,5 +180,36 @@ done
   && pass "six concurrent prompts produced six clean turns, none interleaved" \
   || fail "interleaved transcript (${#P[@]} messages): ${PATTERN}"
 
+echo "== 8. no secret reaches the bucket =="
+# `celld deploy` uploads wrangler.json's vars into the deployment manifest. That
+# is how a complete ChatGPT OAuth JWT ended up in three manifests under
+# deploy/ptagent/ — in the org's S3 prefix on Platinum, versioned, readable by
+# anything with bucket access, surviving every redeploy.
+#
+# Secrets now ride CELLD_VAR_* at the node instead. This asserts the outcome
+# rather than the mechanism: scan every deployed object for anything that looks
+# like a credential.
+OBJS=$(docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
+  "mc alias set m http://127.0.0.1:${MINIO_PORT} celldev celldev123 >/dev/null 2>&1
+   mc find m/${BUCKET}/${PREFIX}/deploy --name '*.json' 2>/dev/null" 2>/dev/null | tr -d '\r')
+# Feed path\0body\0 pairs to a real parser. Detection lives in
+# test/scan-secrets.py because doing it with shell quoting inside a heredoc is
+# how the first two versions of this check were wrong in opposite directions.
+# In the `if` CONDITION, not before it: scan-secrets.py exits non-zero on a
+# finding, and under `set -e` a plain assignment from it kills the suite before
+# this claim can report. That is how the first mutation check "passed" — claim 8
+# never ran at all.
+if SCAN=$(while read -r obj; do
+  [ -z "$obj" ] && continue
+  printf '%s\0' "$obj"
+  docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
+    "mc alias set m http://127.0.0.1:${MINIO_PORT} celldev celldev123 >/dev/null 2>&1; mc cat '$obj' 2>/dev/null" 2>/dev/null
+  printf '\0'
+done <<< "$OBJS" | python3 test/scan-secrets.py); then
+  pass "no credential value in any deployed object ($(echo "$SCAN" | grep -o 'scanned=[0-9]*'))"
+else
+  fail "credential values in the bucket: $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')"
+fi
+
 echo
-echo "all seven claims hold."
+echo "all eight claims hold."

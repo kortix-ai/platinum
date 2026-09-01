@@ -12,6 +12,7 @@
 //   node celldctl.mjs restart   nodes load a deployment AT STARTUP
 //   node celldctl.mjs down      stop the node
 //   node celldctl.mjs status    what is running, and what it is serving
+//   node celldctl.mjs purge     drop old deployment versions (they keep secrets)
 //
 // `--target platinum` is accepted and refused with the reason, rather than
 // pretending: see the note in cmdUp.
@@ -59,9 +60,14 @@ function dockerEnv() {
     "-e", `AWS_REGION=${target.region}`,
     // The one that cost an afternoon. See agent.config.json cell._node.
     "-e", `CELLD_NODE=${CFG.cell.node}`,
-    // Worker var override at the node: same name the worker reads, never
+    // Worker var overrides at the node: same names the worker reads, never
     // written to the bucket. Empty is fine — the worker falls back to scripted.
+    //
+    // The daemon token goes this way too, and not only for tidiness: if local
+    // used wrangler.json while deploy.sh used CELLD_VAR_*, the CELLD_VAR_ path
+    // would be the one path nothing tests. Now every e2e tool call proves it.
     "-e", `CELLD_VAR_MODEL_API_KEY=${modelCredential()}`,
+    "-e", `CELLD_VAR_TOOL_DAEMON_TOKEN=${process.env.TOOL_DAEMON_TOKEN ?? "dev-token"}`,
   ];
 }
 
@@ -84,6 +90,8 @@ function syncWorkerVars() {
   const w = JSON.parse(readFileSync(wpath, "utf8"));
   const m = CFG.model ?? {};
   w.vars = { ...w.vars };
+  // Belt and braces: anything secret that ever lands here would be uploaded.
+  delete w.vars.TOOL_DAEMON_TOKEN;
   w.vars.MODEL_PROVIDER = m.provider ?? "";
   w.vars.MODEL_ID = m.id ?? "";
   w.vars.MODEL_BASE_URL = m.base_url ?? "";
@@ -98,7 +106,7 @@ function syncWorkerVars() {
   // worse than a failing one.
   if (process.env.PT_AGENT_SCRIPTED === "1") {
     w.vars.MODEL_PROVIDER = "";
-    w.vars.MODEL_API_KEY = "";
+    delete w.vars.MODEL_API_KEY;
     writeFileSync(wpath, JSON.stringify(w, null, 2) + "\n");
     return "scripted (forced by PT_AGENT_SCRIPTED=1)";
   }
@@ -259,6 +267,38 @@ function cmdDown() {
   console.log("cell down, daemon stopped");
 }
 
+// PURGE OLD DEPLOYMENT VERSIONS.
+//
+// celld keeps every version it has ever been given, and `deploy/current.json`
+// only names the newest. That is good for rollback and bad for secrets: a
+// credential that was in wrangler.json once stays in that version's manifest
+// forever, and fixing the code does not remove it. Rotating a leaked secret
+// therefore means purging history as well as rotating the value.
+//
+// Keeps the current version. Local target only — on Platinum the bucket is the
+// org's, reached through the host gateway, and this is not the tool for it.
+function cmdPurge() {
+  requireLocal();
+  const mc = (cmd) => out("docker", [
+    "run", "--rm", "--network", "host", "--entrypoint", "sh", "quay.io/minio/mc", "-c",
+    `mc alias set m ${target.endpoint.replace("host.docker.internal", "127.0.0.1")} ` +
+    `${target.credentials.access_key} ${target.credentials.secret_key} >/dev/null 2>&1; ${cmd}`,
+  ]);
+  const base = target.bucket.replace(/^s3:\/\//, "");
+  const cur = mc(`mc cat m/${base}/deploy/current.json 2>/dev/null`);
+  let keep = "";
+  try { keep = JSON.parse(cur).version ?? ""; } catch { /* no deployment yet */ }
+  const listing = mc(`mc ls m/${base}/deploy/${CFG.name === "pi-agent" ? "ptagent" : CFG.name} 2>/dev/null`);
+  const versions = listing.split("\n").map((l) => l.trim().split(/\s+/).pop()?.replace(/\/$/, "")).filter(Boolean);
+  let removed = 0;
+  for (const v of versions) {
+    if (!v || v === keep) continue;
+    mc(`mc rm --recursive --force m/${base}/deploy/${CFG.name === "pi-agent" ? "ptagent" : CFG.name}/${v} >/dev/null 2>&1`);
+    removed++;
+  }
+  console.log(`purged ${removed} old version(s); kept ${keep || "<none>"}`);
+}
+
 function cmdStatus() {
   const running = out("docker", ["ps", "--filter", `name=${CONTAINER}`, "--format", "{{.Status}}"]);
   console.log(`config     ${CFG.name} (target ${targetName})`);
@@ -277,5 +317,5 @@ function cmdStatus() {
   }
 }
 
-({ up: cmdUp, deploy: cmdDeploy, restart: cmdRestart, down: cmdDown, status: cmdStatus }[cmd]
+({ up: cmdUp, deploy: cmdDeploy, restart: cmdRestart, down: cmdDown, status: cmdStatus, purge: cmdPurge }[cmd]
   ?? (() => die(`unknown command '${cmd}'`)))();

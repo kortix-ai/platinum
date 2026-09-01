@@ -5,9 +5,10 @@
   "scripts": {
     "build": "node build.mjs",
     "daemon": "node daemon/server.js",
-    "spec": "node build-spec.mjs",
+    "spec": "node build-images.mjs",
     "e2e": "./test/e2e.sh",
-    "bench": "./test/bench.sh"
+    "bench": "./test/bench.sh",
+    "images": "node build-images.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

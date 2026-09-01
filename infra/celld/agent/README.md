@@ -192,6 +192,18 @@ celld's own `--help` is the authority; this is the chain, in order.
 | 6. secrets | **`CELLD_VAR_*` / `CELLD_VARS_FILE`** | override worker vars at the node — see below |
 | 7. all of it, locally | `agent.config.json` → `celldctl.mjs` | one file, one launch path |
 
+### Old versions keep secrets forever
+
+celld retains **every** version it has been deployed; `deploy/current.json` only
+names the newest. That is right for rollback and wrong for credentials: a secret
+that was in `wrangler.json` once stays in that version's manifest, and fixing the
+code does not remove it. Measured — after the fix below, 19 historical manifests
+still held `TOOL_DAEMON_TOKEN` and a test API key, and claim 8 kept failing until
+they were purged.
+
+**Rotating a leaked credential means purging history as well as rotating the
+value.** `node celldctl.mjs purge` drops every version but the current one.
+
 ### The credential must not go through step 5
 
 `celld deploy` uploads `wrangler.json`'s vars into the deployment manifest **in
@@ -199,6 +211,14 @@ the bucket**. celldctl used to put `MODEL_API_KEY` there, and it did exactly wha
 that implies — three manifests under `deploy/ptagent/` contained a complete
 ChatGPT OAuth JWT. On Platinum that is the org's S3 prefix: a subscription token,
 versioned, readable by anything with bucket access, surviving every redeploy.
+
+Where they land is worth knowing, because it is not where you would grep: vars
+become `raw_metadata.bindings[] = {name, text, type: "plain_text"}`, not
+`"NAME": "value"`. Two earlier versions of the check were wrong in opposite
+directions because they pattern-matched the serialisation instead of parsing it
+— one reported clean with a planted canary in the manifest, the other flagged 14
+innocent objects because a var NAME appeared with an empty value.
+`test/scan-secrets.py` parses.
 
 celld already provides the answer, and it is step 6. The credential now rides
 `CELLD_VAR_MODEL_API_KEY` in the node's environment, which overrides the worker
