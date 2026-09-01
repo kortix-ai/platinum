@@ -16,9 +16,9 @@
 // restart WILL re-run. Persisting it is a SQLite file and a day's work; the
 // shape of the fix does not change.
 import { spawn } from "node:child_process";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, join, normalize, resolve } from "node:path";
+import { basename, dirname, join, normalize, resolve } from "node:path";
 
 const PORT = Number(process.env.PORT ?? 7070);
 const TOKEN = process.env.TOKEN ?? "dev-token";
@@ -113,6 +113,75 @@ const readBody = (req) => new Promise((done, fail) => {
   req.on("end", () => { try { done(raw ? JSON.parse(raw) : {}); } catch (e) { fail(e); } });
 });
 
+// The filesystem operations pi's ExecutionEnv needs beyond read/write. Returns
+// a plain object; the caller shapes it into pi's Result.
+async function fsOp(sessionId, body) {
+  const op = String(body.op ?? "");
+  try {
+    switch (op) {
+      case "stat": {
+        const st = await stat(await safePath(sessionId, body.path));
+        // pi's FileInfo is {name, path, kind, size, mtimeMs} with kind a string
+        // — not isFile/isDirectory booleans. Its edit tool checks
+        // `kind !== "file" && kind !== "symlink"` and refuses otherwise, which
+        // is how the wrong shape shows up: "Path is not a file" on a file.
+        const kind = st.isDirectory() ? "directory" : st.isSymbolicLink?.() ? "symlink" : st.isFile() ? "file" : "other";
+        return { ok: true, info: { name: basename(String(body.path)), path: body.path, kind, size: st.size, mtimeMs: st.mtimeMs } };
+      }
+      case "list": {
+        const dir = await safePath(sessionId, body.path ?? ".");
+        const entries = await readdir(dir, { withFileTypes: true });
+        return {
+          ok: true,
+          entries: entries.map((d) => ({
+            name: d.name,
+            path: `${body.path ?? "."}/${d.name}`.replace(/^\.\//, ""),
+            kind: d.isDirectory() ? "directory" : d.isSymbolicLink() ? "symlink" : d.isFile() ? "file" : "other",
+            size: 0,
+            mtimeMs: 0,
+          })),
+        };
+      }
+      case "exists": {
+        try { await stat(await safePath(sessionId, body.path)); return { ok: true, exists: true }; }
+        catch { return { ok: true, exists: false }; }
+      }
+      case "append": {
+        const full = await safePath(sessionId, body.path);
+        await mkdir(dirname(full), { recursive: true });
+        await appendFile(full, String(body.content ?? ""), "utf8");
+        return { ok: true };
+      }
+      case "rename": {
+        await rename(await safePath(sessionId, body.from), await safePath(sessionId, body.to));
+        return { ok: true };
+      }
+      case "mkdir": {
+        await mkdir(await safePath(sessionId, body.path), { recursive: body.recursive !== false });
+        return { ok: true };
+      }
+      case "remove": {
+        await rm(await safePath(sessionId, body.path), { recursive: !!body.recursive, force: true });
+        return { ok: true };
+      }
+      case "canonical": {
+        // pi calls this for paths that do NOT exist yet — its file-mutation
+        // queue keys on the canonical path before creating the file, so a
+        // strict realpath makes every first write fail. safePath already walks
+        // up to the deepest existing ancestor and resolves symlinks there, so
+        // its answer is the canonical one for a path that is about to exist.
+        return { ok: true, path: await safePath(sessionId, body.path) };
+      }
+      default:
+        return { ok: false, error: `unknown fs op '${op}'` };
+    }
+  } catch (e) {
+    // The message matters: pi surfaces it to the model, and "ENOENT" tells it
+    // something actionable where "failed" does not.
+    return { ok: false, error: String(e?.message ?? e), code: e?.code };
+  }
+}
+
 export function createDaemon() {
   return createServer(async (req, res) => {
     // Declared out here so the catch can clear the in-flight registration. An
@@ -163,6 +232,17 @@ export function createDaemon() {
         result = await runShell(cwd, String(body.command ?? ""), Number(body.timeout ?? 120));
       } else if (url.pathname === "/read") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
+        // pi's edit tool reads a file as BYTES before rewriting it, so that an
+        // edit cannot silently change the file's encoding. Text-only would have
+        // made the whole ExecutionEnv unusable for editing.
+        if (body.binary) {
+          try {
+            const buf = await readFile(await safePath(sessionId, body.path));
+            result = { base64: buf.toString("base64"), bytes: buf.length };
+          } catch (e) { result = { error: String(e.message ?? e), code: e.code }; }
+          seen.set(opId, result); inflight.delete(opId); settle(result);
+          return json(res, 200, result);
+        }
         try {
           const text = await readFile(await safePath(sessionId, body.path), "utf8");
           const lines = text.split("\n");
@@ -178,6 +258,13 @@ export function createDaemon() {
           await writeFile(full, String(body.content ?? ""), "utf8");
           result = { ok: true, path: body.path };
         } catch (e) { result = { ok: false, error: String(e.message ?? e) }; }
+      } else if (url.pathname === "/fs") {
+        // ONE ROUTE FOR THE FILESYSTEM, because pi's ExecutionEnv wants about a
+        // dozen operations and a dozen routes is a dozen places to forget the
+        // path fence. Every op resolves through safePath, so containment is
+        // decided once.
+        ran.set(opId, (ran.get(opId) ?? 0) + 1);
+        result = await fsOp(sessionId, body);
       } else {
         return json(res, 404, { error: "no such route" });
       }

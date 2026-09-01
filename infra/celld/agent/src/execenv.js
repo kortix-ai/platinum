@@ -1,0 +1,187 @@
+// pi's ExecutionEnv, implemented over the remote workspace.
+//
+// THIS IS THE THING WORTH TAKING FROM PI, and it was hiding in plain sight.
+// pi's built-in tools do not touch node:fs directly — they take an
+// `ExecutionToolContext { env: ExecutionEnv }`, and `ExecutionEnv` is just
+// `FileSystem & Shell`. So the tools are already abstracted over "somewhere that
+// has files and a shell", which is exactly what a cell does not have and what
+// the workspace does.
+//
+// Implement this one interface and pi's REAL tools work — most importantly
+// `createEditTool`, which takes `{path, edits: [{oldText, newText}]}` and returns
+// a unified diff. Our hand-written `write` tool makes a model reproduce an entire
+// file to change one line, and on a 500-line file that is the difference between
+// a few hundred output tokens and several thousand, every edit. After compaction
+// this is the largest cost lever in the design.
+//
+// It also stops three tools being maintained here that pi maintains better:
+// read with line windows, write with parent creation, bash with streaming.
+//
+// Every method returns pi's Result — {ok: true, value} or {ok: false, error} —
+// and never throws, because the tools branch on it.
+import { FileError, ok } from "@earendil-works/pi-agent-core";
+import { ExecutionError, err } from "@earendil-works/pi-agent-core";
+
+// pi's FileError is a CLASS with a snake_case `code`, not a plain object with a
+// `kind`. Returning the wrong shape does not fail loudly — the tools read
+// `error.code`, find undefined, and report something unhelpful — so it is worth
+// constructing the real thing.
+const CODES = { ENOENT: "not_found", EACCES: "permission_denied", EPERM: "permission_denied",
+                ENOTDIR: "not_directory", EISDIR: "is_directory", EINVAL: "invalid" };
+const fail = (message, path, code = "unknown") => err(new FileError(code, String(message), path));
+const codeFor = (r) => CODES[r?.code] ?? (/no such file|ENOENT/i.test(String(r?.error)) ? "not_found" : "unknown");
+
+/** Normalise a path the way the workspace expects: relative, no leading slash. */
+function rel(p, cwd) {
+  const s = String(p ?? "");
+  if (!s.startsWith("/")) return s;
+  // An absolute path inside the workspace is addressed relative to it; anything
+  // else is caught by the daemon's own containment check, not guessed at here.
+  return s.startsWith(cwd) ? s.slice(cwd.length).replace(/^\/+/, "") : s.replace(/^\/+/, "");
+}
+
+export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId }) {
+  // Every call carries an op id. The daemon caches by it, so a retry of a
+  // FILESYSTEM operation is as safe as a retry of a command — and pi's tools
+  // retry.
+  let seq = 0;
+  const nextOp = (kind) => `${opId ?? sessionId}-${kind}-${seq++}`;
+
+  async function call(path, payload) {
+    const res = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, ...payload }),
+    });
+    if (!res.ok) throw new Error(`${path} -> ${res.status} ${(await res.text()).slice(0, 200)}`);
+    return await res.json();
+  }
+
+  const fs = async (op, payload) => {
+    try {
+      const r = await call("/fs", { opId: nextOp(op), op, ...payload });
+      return r.ok ? r : { ok: false, error: r.error ?? `fs ${op} failed`, code: r.code };
+    } catch (e) {
+      return { ok: false, error: String(e?.message ?? e) };
+    }
+  };
+
+  return {
+    cwd,
+
+    async absolutePath(path) {
+      const p = rel(path, cwd);
+      return ok(p.startsWith("/") ? p : `${cwd}/${p}`.replace(/\/+/g, "/"));
+    },
+
+    async joinPath(parts) {
+      return ok(parts.filter(Boolean).join("/").replace(/\/+/g, "/"));
+    },
+
+    async readTextFile(path) {
+      try {
+        const r = await call("/read", { opId: nextOp("read"), path: rel(path, cwd) });
+        if (r.error) return fail(r.error, path, codeFor(r));
+        return ok(r.content ?? "");
+      } catch (e) { return fail(String(e?.message ?? e), path); }
+    },
+
+    async readTextLines(path, options = {}) {
+      try {
+        const r = await call("/read", { opId: nextOp("readlines"), path: rel(path, cwd), offset: 0, limit: options.maxLines });
+        if (r.error) return fail(r.error, path, codeFor(r));
+        return ok(String(r.content ?? "").split("\n"));
+      } catch (e) { return fail(String(e?.message ?? e), path); }
+    },
+
+    async readBinaryFile(path) {
+      // Not optional: pi's edit tool reads bytes before rewriting, so that an
+      // edit cannot change a file's encoding as a side effect. base64 over the
+      // same route keeps the protocol JSON.
+      try {
+        const r = await call("/read", { opId: nextOp("readbin"), path: rel(path, cwd), binary: true });
+        if (r.error) return fail(r.error, path, codeFor(r));
+        return ok(Uint8Array.from(atob(r.base64 ?? ""), (c) => c.charCodeAt(0)));
+      } catch (e) { return fail(String(e?.message ?? e), path); }
+    },
+
+    async writeFile(path, content) {
+      try {
+        const r = await call("/write", { opId: nextOp("write"), path: rel(path, cwd), content: String(content) });
+        return r.ok ? ok(undefined) : fail(r.error ?? "write failed", path);
+      } catch (e) { return fail(String(e?.message ?? e), path); }
+    },
+
+    async appendFile(path, content) {
+      const r = await fs("append", { path: rel(path, cwd), content: String(content) });
+      return r.ok ? ok(undefined) : fail(r.error, path);
+    },
+
+    async renameFile(from, to) {
+      const r = await fs("rename", { from: rel(from, cwd), to: rel(to, cwd) });
+      return r.ok ? ok(undefined) : fail(r.error, from);
+    },
+
+    async fileInfo(path) {
+      const r = await fs("stat", { path: rel(path, cwd) });
+      if (!r.ok) return fail(r.error, path, codeFor(r));
+      // pi wants the ABSOLUTE addressed path back, and its `kind` is a string.
+      return ok({ ...r.info, path: `${cwd}/${rel(path, cwd)}`.replace(/\/+/g, "/") });
+    },
+
+    async listDir(path) {
+      const r = await fs("list", { path: rel(path, cwd) });
+      if (!r.ok) return fail(r.error, path, codeFor(r));
+      return ok(r.entries);
+    },
+
+    async canonicalPath(path) {
+      const r = await fs("canonical", { path: rel(path, cwd) });
+      return r.ok ? ok(r.path) : fail(r.error, path);
+    },
+
+    async exists(path) {
+      const r = await fs("exists", { path: rel(path, cwd) });
+      return r.ok ? ok(!!r.exists) : fail(r.error, path);
+    },
+
+    async createDir(path, options = {}) {
+      const r = await fs("mkdir", { path: rel(path, cwd), recursive: options.recursive !== false });
+      return r.ok ? ok(undefined) : fail(r.error, path);
+    },
+
+    async remove(path, options = {}) {
+      const r = await fs("remove", { path: rel(path, cwd), recursive: !!options.recursive });
+      return r.ok ? ok(undefined) : fail(r.error, path);
+    },
+
+    async createTempDir(prefix = "tmp") {
+      const p = `.tmp/${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      const r = await fs("mkdir", { path: p, recursive: true });
+      return r.ok ? ok(`${cwd}/${p}`) : fail(r.error, p);
+    },
+
+    async createTempFile(options = {}) {
+      const p = `.tmp/${options.prefix ?? "tmp"}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}${options.suffix ?? ""}`;
+      const r = await call("/write", { opId: nextOp("tmpfile"), path: p, content: "" });
+      return r.ok ? ok(`${cwd}/${p}`) : fail(r.error ?? "could not create temp file", p);
+    },
+
+    async cleanup() { /* the workspace outlives the cell; nothing local to release */ },
+
+    async exec(command, options = {}) {
+      try {
+        const r = await call("/exec", {
+          opId: nextOp("exec"),
+          command,
+          timeout: options.timeout ?? 120,
+        });
+        // pi expects the command's own failure INSIDE the result, not as an
+        // error — a non-zero exit is information, not a broken environment.
+        return ok({ stdout: r.stdout ?? "", stderr: r.stderr ?? "", exitCode: r.exitCode ?? -1 });
+      } catch (e) {
+        return err(new ExecutionError("unknown", String(e?.message ?? e)));
+      }
+    },
+  };
+}

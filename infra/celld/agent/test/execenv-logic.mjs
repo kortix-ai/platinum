@@ -1,0 +1,87 @@
+// pi's REAL edit tool, driven against the remote workspace.
+//
+// The point of implementing ExecutionEnv is createEditTool: {path, edits:
+// [{oldText, newText}]} instead of making the model reproduce a whole file to
+// change one line. This drives the actual tool from pi against the actual
+// daemon, in-process, and asserts the file really changed.
+import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-agent-core";
+import { remoteExecutionEnv } from "../src/execenv.js";
+import { rm, mkdir, readFile } from "node:fs/promises";
+
+process.env.TOKEN = "env-token";
+process.env.WORK_ROOT = "/tmp/execenv-work";
+const PORT = 7126;
+const { createDaemon } = await import("../daemon/server.js");
+await rm(process.env.WORK_ROOT, { recursive: true, force: true });
+await mkdir(process.env.WORK_ROOT, { recursive: true });
+const server = createDaemon();
+await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
+
+let bad = 0;
+const check = (n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+
+const env = remoteExecutionEnv({ base: `http://127.0.0.1:${PORT}`, token: "env-token", sessionId: "s", cwd: "/work" });
+const ctx = { env };
+const onDisk = (p) => readFile(`${process.env.WORK_ROOT}/s/${p}`, "utf8");
+
+// ── the env itself ──────────────────────────────────────────────────────────
+let r = await env.writeFile("src/app.py", "line one\nline two\nline three\n");
+check("writeFile succeeds through the workspace", r.ok, JSON.stringify(r));
+check("the file is really on the workspace disk", (await onDisk("src/app.py")).includes("line two"));
+r = await env.readTextFile("src/app.py");
+check("readTextFile round-trips", r.ok && r.value.includes("line three"), JSON.stringify(r).slice(0, 90));
+r = await env.exists("src/app.py");
+check("exists is true for a written file", r.ok && r.value === true, JSON.stringify(r));
+r = await env.exists("src/nope.py");
+check("exists is FALSE, not an error, for a missing file", r.ok && r.value === false, JSON.stringify(r));
+r = await env.fileInfo("src/app.py");
+// pi's FileInfo is {name, path, kind, size, mtimeMs}. Getting `kind` wrong is
+// not cosmetic: the edit tool refuses anything that is not "file" or "symlink".
+check("fileInfo reports pi's shape, with kind as a string",
+  r.ok && r.value.kind === "file" && r.value.size > 0 && typeof r.value.mtimeMs === "number",
+  JSON.stringify(r).slice(0, 110));
+r = await env.listDir("src");
+check("listDir lists children with a kind", r.ok && r.value.some((e) => e.name === "app.py" && e.kind === "file"), JSON.stringify(r).slice(0, 90));
+r = await env.createDir("pkg/sub");
+check("createDir is recursive", r.ok, JSON.stringify(r));
+r = await env.appendFile("src/app.py", "line four\n");
+check("appendFile appends", r.ok && (await onDisk("src/app.py")).includes("line four"));
+r = await env.exec("echo hi");
+check("exec returns stdout and an exit code", r.ok && r.value.stdout.includes("hi") && r.value.exitCode === 0, JSON.stringify(r).slice(0, 90));
+r = await env.exec("exit 3");
+check("a non-zero exit is a RESULT, not an error", r.ok && r.value.exitCode === 3, JSON.stringify(r).slice(0, 90));
+r = await env.readTextFile("src/missing.py");
+// pi's FileError carries a snake_case `code`, not a `kind`. The tools branch on
+// it, so the wrong spelling degrades silently into "unknown".
+check("a missing file is a not_found FileError, not a throw",
+  !r.ok && r.error.code === "not_found" && r.error instanceof Error,
+  JSON.stringify(r).slice(0, 110));
+
+// ── pi's OWN tools, unmodified ──────────────────────────────────────────────
+const edit = createEditTool();
+const before = await onDisk("src/app.py");
+// pi's HARNESS tools take the context as the FIFTH argument —
+// (toolCallId, input, signal, onUpdate, ctx) — where an AgentTool takes four.
+// That difference is exactly what an adapter has to bridge.
+const res = await edit.execute("op-edit-1", { path: "src/app.py", edits: [{ oldText: "line two", newText: "LINE TWO CHANGED" }] }, undefined, undefined, ctx);
+const after = await onDisk("src/app.py");
+check("pi's edit tool changed exactly the target line",
+  after.includes("LINE TWO CHANGED") && after.includes("line one") && after.includes("line three"),
+  JSON.stringify(after));
+check("the untouched lines are byte-identical",
+  after.replace("LINE TWO CHANGED", "line two") === before, JSON.stringify(after));
+check("the edit returns a diff, which is what a UI shows",
+  typeof res?.details?.diff === "string" && res.details.diff.length > 0, JSON.stringify(res?.details ?? {}).slice(0, 100));
+
+const readTool = createReadTool();
+const rr = await readTool.execute("op-read-1", { path: "src/app.py" }, undefined, undefined, ctx);
+check("pi's read tool works against the workspace",
+  JSON.stringify(rr).includes("LINE TWO CHANGED"), JSON.stringify(rr).slice(0, 120));
+
+const writeTool = createWriteTool();
+await writeTool.execute("op-write-1", { path: "fresh/new.txt", content: "written by pi" }, undefined, undefined, ctx);
+check("pi's write tool creates parent directories", (await onDisk("fresh/new.txt")) === "written by pi");
+
+server.close();
+console.log(bad ? `\n  ${bad} failure(s)` : "\n  pi's own tools run against the remote workspace");
+process.exit(bad ? 1 : 0);
