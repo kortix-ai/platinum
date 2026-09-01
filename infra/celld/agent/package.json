@@ -13,7 +13,8 @@
     "platinum": "./test/platinum.sh",
     "crash": "./test/crash.sh",
     "compaction": "node test/compaction-logic.mjs",
-    "streaming": "./test/streaming.sh"
+    "streaming": "./test/streaming.sh",
+    "test": "./test/all.sh"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

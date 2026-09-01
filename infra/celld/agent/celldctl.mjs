@@ -188,6 +188,15 @@ function cmdDeploy() {
   const version = (r.stdout ?? "").match(/Current Version ID: (\S+)/)?.[1];
   if (!version) die(`deploy failed:\n${r.stdout}${r.stderr}`);
   console.log(`deployed ${CFG.name} version ${version}`);
+  return version;
+}
+
+// Which deployment the RUNNING container was started against. Kept next to the
+// container rather than in a file, so it cannot go stale behind a manual
+// `docker rm`.
+function lastStartedVersion() {
+  const labels = out("docker", ["inspect", CONTAINER, "--format", "{{index .Config.Labels \"pt.deployment\"}}"]);
+  return labels && labels !== "<no value>" ? labels : null;
 }
 
 // THE WORKSPACE IS HALF THE SYSTEM, so `up` starts it too.
@@ -222,10 +231,31 @@ function cmdUp() {
   requireLocal();
   const port = startDaemon();
   console.log(`workspace  daemon on :${port}`);
-  cmdDeploy();
+  const version = cmdDeploy();
+
+  // DO NOT RESTART A NODE THAT IS ALREADY SERVING THIS BUNDLE.
+  //
+  // Every suite called `up`, and `up` always did rm -f + run, so a full run
+  // restarted the cell node six or more times. Restarts are the operation this
+  // machine's Docker VM keeps dying under, and most of them bought nothing: the
+  // bundle is usually identical between suites, and celld 0.3.0 only needs a
+  // restart when the DEPLOYMENT CHANGED.
+  //
+  // So: same version, container up, health 200 -> leave it alone.
+  const running = out("docker", ["ps", "--filter", `name=^/${CONTAINER}$`, "--format", "{{.Status}}"]);
+  if (running && version && version === lastStartedVersion()) {
+    const code = out("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "2",
+      `http://127.0.0.1:${target.host_ports.cell}/health`]);
+    if (code === "200") {
+      console.log(`cell already serving ${version} — not restarting`);
+      return;
+    }
+  }
   sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
   const started = sh("docker", [
     "run", "-d", "--name", CONTAINER, "--platform", "linux/amd64",
+    // Stamped so a later `up` can tell whether a restart would change anything.
+    "--label", `pt.deployment=${version ?? "unknown"}`,
     // HARD MEMORY BOUND, because an unbounded cell node took the host down.
     //
     // celld holds cells resident until memory pressure (CELLD_IDLE_EVICT_S is

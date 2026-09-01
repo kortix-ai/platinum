@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# EVERY SUITE, AND SURVIVE THE DOCKER VM DYING.
+#
+# On this machine the OrbStack VM is killed (SIGKILL) after roughly four or five
+# heavy suites. It is not this code and it is not the host:
+#
+#   host memory     min 5.46 GB free during a failing run — not pressure
+#   VM disk         34.5 GB free
+#   celld churn     25 cycles of a WORKING node, real bucket traffic — survived
+#   bind mounts     20 cycles mounting node_modules (10,722 files) — survived
+#   real deploys    15 cycles of esbuild-in-container + S3 writes — survived
+#   docker kill     8 SIGKILLs of a live container — survived
+#   short-lived     16 run --rm containers — survived
+#   published port  8 cycles, idle and with curl hammering it — survived
+#   host dialling   8 containers to an open port and 8 to a closed one — survived
+#
+# No single operation reproduces it; only sustained multi-suite load does, and
+# OrbStack leaves no crash report. So the runner stops pretending the daemon is
+# reliable: it checks before each suite, brings it back with `orb start` (which
+# does not need the GUI crash dialog dismissed), and retries a suite ONCE if the
+# daemon died underneath it.
+#
+# A recovered run is reported as recovered, never as clean — the count of
+# restarts is printed at the end, because a suite that only passes on the second
+# attempt is a different fact from one that passes.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+RESTARTS=0
+FAILED=0
+declare -a RESULTS=()
+
+alive() { docker version --format '{{.Server.Version}}' >/dev/null 2>&1; }
+
+ensure_docker() {
+  alive && return 0
+  RESTARTS=$((RESTARTS + 1))
+  orb start >/dev/null 2>&1
+  for _ in $(seq 1 240); do alive && break; sleep 0.25; done
+  alive || return 1
+  docker start pt-minio >/dev/null 2>&1
+  for _ in $(seq 1 60); do docker exec pt-minio true 2>/dev/null && return 0; sleep 0.25; done
+  return 0
+}
+
+run_suite() {
+  local name="$1"; shift
+  local log="/tmp/suite-${name}.log"
+  ensure_docker || { RESULTS+=("$name  SKIPPED (docker unavailable)"); FAILED=$((FAILED+1)); return; }
+
+  if "$@" >"$log" 2>&1; then
+    RESULTS+=("$name  $(grep -cE 'PASS|^  ok' "$log") ok")
+    return
+  fi
+
+  # Distinguish "the suite found a bug" from "the daemon vanished under it".
+  # Retrying a real failure wastes minutes and teaches nothing.
+  if ! alive; then
+    ensure_docker || { RESULTS+=("$name  SKIPPED (docker did not come back)"); FAILED=$((FAILED+1)); return; }
+    if "$@" >"$log" 2>&1; then
+      RESULTS+=("$name  $(grep -cE 'PASS|^  ok' "$log") ok (RETRIED after the docker VM died)")
+      return
+    fi
+  fi
+  RESULTS+=("$name  FAILED: $(grep -E 'FAIL' "$log" | sed 's/\x1b\[[0-9;]*m//g' | head -1 | sed 's/^ *//')")
+  FAILED=$((FAILED + 1))
+}
+
+printf '\n  \033[1mpi in a cell — every suite\033[0m\n\n'
+run_suite shapes     node test/platinum-shapes.mjs
+run_suite compaction node test/compaction-logic.mjs
+run_suite e2e        ./test/e2e.sh
+run_suite streaming  ./test/streaming.sh
+run_suite crash      ./test/crash.sh
+run_suite platinum   ./test/platinum.sh
+
+for r in "${RESULTS[@]}"; do
+  case "$r" in
+    *FAILED*|*SKIPPED*) printf '  \033[31m%s\033[0m\n' "$r" ;;
+    *RETRIED*)          printf '  \033[33m%s\033[0m\n' "$r" ;;
+    *)                  printf '  \033[32m%s\033[0m\n' "$r" ;;
+  esac
+done
+
+echo
+[ "$RESTARTS" -gt 0 ] && printf '  the docker VM was restarted %s time(s) during this run\n' "$RESTARTS"
+[ "$FAILED" -eq 0 ] && echo "  every suite passed." || { printf '  %s suite(s) failed\n' "$FAILED"; exit 1; }

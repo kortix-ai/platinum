@@ -407,6 +407,40 @@ surviving an eviction and did not: the eviction lines in the log belonged to a
 different cell. So "a parked session costs a file descriptor, not an isolate"
 rests on using the right API, not on a measurement I have taken.
 
+## The Docker VM keeps dying, and it is not this code
+
+On this machine the OrbStack VM is SIGKILLed after roughly four or five heavy
+suites. Everything below was tested to find out why, and none of it reproduces
+the crash:
+
+| suspected | tested | result |
+|---|---|---|
+| host memory | sampled through a failing run | min **5.46 GB free** — not pressure |
+| VM disk | `df` inside the VM | 34.5 GB free |
+| celld churn | 25 cycles of a **working** node, real bucket traffic | survived |
+| bind mounts | 20 cycles mounting `node_modules` (10,722 files) | survived |
+| real deploys | 15 cycles of esbuild-in-container + S3 writes | survived |
+| `docker kill` | 8 SIGKILLs of a live container | survived |
+| short-lived containers | 16 `run --rm` | survived |
+| published ports | 8 cycles idle, 8 with curl hammering | survived |
+| host dialling | 8 to an open host port, 8 to a closed one | survived |
+
+Only sustained multi-suite load does it, and OrbStack leaves no crash report in
+`DiagnosticReports` — the VM is killed, the app does not crash. **OrbStack 2.2.3.**
+
+Two things came out of it that are worth keeping regardless:
+
+* `celldctl up` no longer restarts a node that is already serving the current
+  bundle. Every suite called `up`, so a full run restarted the cell six or more
+  times for no reason; celld 0.3.0 only needs a restart when the deployment
+  actually changed, and the container is now labelled with the version it was
+  started against.
+* `npm test` runs every suite, checks the daemon before each one, brings it back
+  with `orb start` (which does not need the GUI crash dialog dismissed), and
+  retries a suite **once** if the daemon died underneath it. A recovered run is
+  reported as recovered and the restart count is printed — a suite that only
+  passes on the second attempt is a different fact from one that passes.
+
 ## What this is not
 
 - **The daemon's ledger is in memory.** A daemon restart forgets it, so a retry
