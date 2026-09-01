@@ -28,6 +28,33 @@ function ledger(sql) {
   };
 }
 
+/**
+ * Run a tool call with the ledger kept honest on BOTH paths.
+ *
+ * `log.begin` then `await` then `log.finish` looks complete and is not: when the
+ * daemon is unreachable the fetch throws, finish never runs, and the op is left
+ * at 'running' forever. That is the state that means "may have run" — so a
+ * clean, total failure became indistinguishable from a crash mid-command, and
+ * the platinum backend's guard would refuse a legitimate retry on the strength
+ * of it.
+ *
+ * Found by the in-process cell tests: a tool call against a dead daemon left
+ * status='running'.
+ */
+async function withLedger(log, toolCallId, kind, detail, run) {
+  log.begin(toolCallId, kind, detail);
+  try {
+    const { text, details } = await run();
+    log.finish(toolCallId, details?.error ? "error" : "done", text);
+    return { content: [{ type: "text", text }], details: details ?? {} };
+  } catch (e) {
+    // 'error' and not 'running': this call is over, it failed, and a retry is
+    // an ordinary retry rather than a decision about an unknown outcome.
+    log.finish(toolCallId, "error", String(e?.message ?? e));
+    throw e;
+  }
+}
+
 async function callDaemon(env, path, payload) {
   const res = await fetch(`${env.TOOL_DAEMON_URL}${path}`, {
     method: "POST",
@@ -48,19 +75,17 @@ export function remoteBash(env, sessionId, sql) {
       command: Type.String({ description: "The shell command to run." }),
       timeout: Type.Optional(Type.Number({ description: "Seconds before the command is killed." })),
     }),
-    execute: async (toolCallId, { command, timeout = 120 }) => {
-      // Intent is recorded BEFORE the command runs. If the isolate dies here, the
-      // row survives in the cell's SQLite as `running`, which is how anyone
-      // (including the resumed cell) can tell "never started" from "may have run".
-      log.begin(toolCallId, "bash", command);
-      const r = await callDaemon(env, "/exec", { opId: toolCallId, sessionId, command, timeout });
-      const text = `${r.stdout ?? ""}${r.stderr ?? ""}\n[exit ${r.exitCode}]${r.killed ? " (timed out)" : ""}`;
-      log.finish(toolCallId, "done", text);
-      return {
-        content: [{ type: "text", text }],
-        details: { exitCode: r.exitCode, killed: !!r.killed, replayed: !!r.replayed },
-      };
-    },
+    // Intent is recorded BEFORE the command runs. If the isolate dies mid-call
+    // the row survives in the cell's SQLite as `running`, which is how anyone
+    // (including the resumed cell) tells "never started" from "may have run".
+    execute: (toolCallId, { command, timeout = 120 }) =>
+      withLedger(log, toolCallId, "bash", command, async () => {
+        const r = await callDaemon(env, "/exec", { opId: toolCallId, sessionId, command, timeout });
+        return {
+          text: `${r.stdout ?? ""}${r.stderr ?? ""}\n[exit ${r.exitCode}]${r.killed ? " (timed out)" : ""}`,
+          details: { exitCode: r.exitCode, killed: !!r.killed, replayed: !!r.replayed },
+        };
+      }),
   };
 }
 
@@ -75,13 +100,11 @@ export function remoteRead(env, sessionId, sql) {
       offset: Type.Optional(Type.Number({ description: "First line to return (0-based)." })),
       limit: Type.Optional(Type.Number({ description: "How many lines to return." })),
     }),
-    execute: async (toolCallId, { path, offset, limit }) => {
-      log.begin(toolCallId, "read", path);
-      const r = await callDaemon(env, "/read", { opId: toolCallId, sessionId, path, offset, limit });
-      const text = r.error ? `error: ${r.error}` : r.content;
-      log.finish(toolCallId, r.error ? "error" : "done", text);
-      return { content: [{ type: "text", text }], details: { lines: r.lines, error: r.error } };
-    },
+    execute: (toolCallId, { path, offset, limit }) =>
+      withLedger(log, toolCallId, "read", path, async () => {
+        const r = await callDaemon(env, "/read", { opId: toolCallId, sessionId, path, offset, limit });
+        return { text: r.error ? `error: ${r.error}` : r.content, details: { lines: r.lines, error: r.error } };
+      }),
   };
 }
 
@@ -92,13 +115,11 @@ export function remoteWrite(env, sessionId, sql) {
     label: "Write file (remote workspace)",
     description: "Write a file in the project workspace, creating parent directories as needed.",
     parameters: Type.Object({ path: Type.String(), content: Type.String() }),
-    execute: async (toolCallId, { path, content }) => {
-      log.begin(toolCallId, "write", path);
-      const r = await callDaemon(env, "/write", { opId: toolCallId, sessionId, path, content });
-      const text = r.ok ? `wrote ${path}` : `error: ${r.error}`;
-      log.finish(toolCallId, r.ok ? "done" : "error", text);
-      return { content: [{ type: "text", text }], details: { ok: !!r.ok, error: r.error } };
-    },
+    execute: (toolCallId, { path, content }) =>
+      withLedger(log, toolCallId, "write", path, async () => {
+        const r = await callDaemon(env, "/write", { opId: toolCallId, sessionId, path, content });
+        return { text: r.ok ? `wrote ${path}` : `error: ${r.error}`, details: { ok: !!r.ok, error: r.error } };
+      }),
   };
 }
 

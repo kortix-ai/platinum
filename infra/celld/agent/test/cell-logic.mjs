@@ -149,5 +149,62 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
     hist.messages.length === before && before > 0, `${hist.messages.length} vs ${before}`);
 }
 
+// ── compaction, in the cell rather than in the abstract ─────────────────────
+{
+  // A tiny window so compaction is reachable in a handful of turns. The
+  // per-request override exists precisely so this needs no restart and no
+  // 200k-token transcript.
+  const h = makeCell(AgentCell, ENV);
+  const PAD = "padding ".repeat(120);
+  for (let i = 1; i <= 10; i++) {
+    await h.fetch("/prompt?c=s&async=1", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: `turn ${i} ${PAD}`, contextWindow: 3000, script: JSON.parse(SCRIPT(`c${i}`, i)) }),
+    });
+  }
+  await h.drain(20000);
+
+  const roles = h.rows("SELECT role FROM msgs ORDER BY i").map((r) => r.role);
+  check("compaction fired and left a summary at the head",
+    roles[0] === "compactionSummary", roles.slice(0, 4).join(","));
+  check("the summary keeps its own role rather than becoming an assistant turn",
+    h.rows("SELECT COUNT(*) AS n FROM msgs WHERE role='compactionSummary'")[0].n >= 1);
+  check("the retained tail begins at a user message",
+    roles[1] === "user", roles.slice(0, 3).join(","));
+
+  // The rewrite writes the new rows and THEN deletes the old ones by id. If the
+  // order were reversed a crash between them would lose the conversation, so
+  // this asserts the outcome: nothing is left behind and nothing is duplicated.
+  const summaries = h.rows("SELECT COUNT(*) AS n FROM msgs WHERE role='compactionSummary'")[0].n;
+  check("the rewrite leaves no orphaned copies of the transcript",
+    roles.length < 40 && summaries <= 3, `${roles.length} messages, ${summaries} summaries`);
+
+  const ctx = await (await h.fetch("/context?c=s&window=3000")).json();
+  check("/context reports the compacted size", ctx.messages === roles.length, JSON.stringify(ctx).slice(0, 90));
+}
+
+// ── the queue and ledger are observable ─────────────────────────────────────
+{
+  const h = makeCell(AgentCell, ENV);
+  await h.fetch("/prompt?c=s&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "t", script: JSON.parse(SCRIPT("t1", "x")) }),
+  });
+  await h.drain();
+  const turns = await (await h.fetch("/turns?c=s")).json();
+  check("/turns exposes the queue with terminal status",
+    turns.turns.length === 1 && ["done", "error"].includes(turns.turns[0].status),
+    JSON.stringify(turns.turns[0] ?? {}).slice(0, 90));
+  const ops = await (await h.fetch("/ops?c=s")).json();
+  check("the op ledger recorded the tool call", ops.ops.length === 1 && ops.ops[0].kind === "bash",
+    JSON.stringify(ops.ops[0] ?? {}).slice(0, 90));
+  check("a failed tool leaves the op resolved, not stuck at running",
+    ops.ops[0].status !== "running", ops.ops[0].status);
+
+  await h.fetch("/reset?c=s");
+  const after = await (await h.fetch("/?c=s")).json();
+  check("/reset clears the transcript and the ledger", after.messages === 0 && after.ops === 0, JSON.stringify(after));
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);
