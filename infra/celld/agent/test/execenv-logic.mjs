@@ -20,7 +20,9 @@ await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 let bad = 0;
 const check = (n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
 
-const env = remoteExecutionEnv({ base: `http://127.0.0.1:${PORT}`, token: "env-token", sessionId: "s", cwd: "/work" });
+// The opId prefix is the tool call id in the worker; here it only has to be
+// present, because a missing one is refused — the last claim in this file.
+const env = remoteExecutionEnv({ base: `http://127.0.0.1:${PORT}`, token: "env-token", sessionId: "s", cwd: "/work", opId: "call_env" });
 const ctx = { env };
 const onDisk = (p) => readFile(`${process.env.WORK_ROOT}/s/${p}`, "utf8");
 
@@ -94,6 +96,16 @@ check("pi's bash tool receives the command's OUTPUT, not '(no output)'",
   JSON.stringify(bres).slice(0, 120));
 const bfail = await createBashTool().execute("op-bash-2", { command: "echo to-stderr >&2; exit 0" }, undefined, undefined, ctx);
 check("stderr reaches the tool too", JSON.stringify(bfail).includes("to-stderr"), JSON.stringify(bfail).slice(0, 120));
+
+// ── the prefix is not optional ──────────────────────────────────────────────
+// A session-wide prefix collides across turns: seq restarts with each env, so
+// the first op of every turn shares an id and the daemon answers the later ones
+// from the earlier one's entry. Construction refuses rather than allowing it.
+let threw = "";
+try { remoteExecutionEnv({ base: `http://127.0.0.1:${PORT}`, token: "env-token", sessionId: "s", cwd: "/work" }); }
+catch (e) { threw = String(e?.message ?? e); }
+check("an env built without an op id prefix is refused, not silently session-scoped",
+  /opId/.test(threw), threw || "constructed without complaint");
 
 server.close();
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  pi's own tools run against the remote workspace");

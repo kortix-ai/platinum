@@ -38,7 +38,7 @@ const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
 const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
 
-const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs } =
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint } =
   await import("../celldctl.mjs");
 
 // ── an API key from the environment ─────────────────────────────────────────
@@ -105,6 +105,27 @@ const args = celldArgs().join(" ");
 for (const flag of ["--bucket", "--endpoint", "--region", "--listen", "--internal-listen", "--advertise"]) {
   check(`celld is invoked with ${flag}`, args.includes(flag), args.slice(0, 100));
 }
+
+// ── a config change must restart the node ───────────────────────────────────
+// `up` skips the restart when the deployment version is unchanged, which is
+// what stopped this machine's Docker VM dying under six restarts a run. But the
+// skip compared the BUNDLE only, and node vars are passed with `docker run -e`:
+// changing one and re-running `up` printed "already serving" and kept the old
+// value. Repointing the workspace at another sandbox, or rotating the sandbox
+// key, silently did not apply.
+const fpBefore = configFingerprint();
+const savedWs = process.env.PT_WORKSPACE_ID;
+process.env.PT_WORKSPACE_ID = "sbx_somewhere_else";
+check("changing the workspace changes the config fingerprint, so `up` restarts",
+  configFingerprint() !== fpBefore, `${fpBefore} vs ${configFingerprint()}`);
+process.env.PT_WORKSPACE_ID = savedWs === undefined ? "" : savedWs;
+if (savedWs === undefined) delete process.env.PT_WORKSPACE_ID;
+check("and an unchanged config keeps the same fingerprint, so `up` still skips",
+  configFingerprint() === fpBefore, `${fpBefore} vs ${configFingerprint()}`);
+// The label lands on the container where anyone on the host can read it.
+check("the fingerprint is a hash, never the secret values themselves",
+  !configFingerprint().includes(modelCredential() || "\u0000") && /^[0-9a-f]{16}$/.test(configFingerprint()),
+  configFingerprint());
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");
 process.exit(bad ? 1 : 0);

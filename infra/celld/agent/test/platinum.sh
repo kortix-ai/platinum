@@ -48,6 +48,12 @@ for _ in $(seq 1 40); do grep -q 'platinum-stub' /tmp/stub.log 2>/dev/null && br
 export PT_API_URL=http://host.docker.internal:7098
 export PT_SANDBOX_KEY=pt_live_stubkey
 export PT_WORKSPACE_ID=sbx_workspace
+# Where commands run inside the sandbox. In a real sandbox this is /home/user
+# in the VM; the stub executes on the host, so it is the stub's work root.
+# Without it every bash call is `cd /home/user && ...` on a host that has no
+# such directory, and only the shell-backed operations fail — the file routes
+# keep working, which makes it look like a bash bug rather than a cwd one.
+export PT_WORKSPACE_CWD=/tmp/platinum-stub-work
 start_cell || fail "cell did not come up on the platinum backend"
 BACKEND=$(cell "/model?c=x" | pyjson "print(d['tools']['backend'])")
 [ "$BACKEND" = "platinum" ] || fail "backend is ${BACKEND}, not platinum"
@@ -57,10 +63,13 @@ cell "/prompt?c=${PS}" -X POST -H 'content-type: application/json' -d '{
  "text":"exercise","script":[
   {"tool":"write","id":"pw1","args":{"path":"src/app.py","content":"import os\nSECRET_MARKER = 1\nprint(\"hi\")"}},
   {"tool":"bash","id":"pb1","args":{"command":"python3 src/app.py"}},
-  {"tool":"read","id":"pr1","args":{"path":"src/app.py","offset":1,"limit":1}},
+  {"tool":"read","id":"pr1","args":{"path":"src/app.py","offset":2,"limit":1}},
   {"tool":"list","id":"pl1","args":{"path":"/"}},
   {"tool":"grep","id":"pg1","args":{"pattern":"SECRET_MARKER"}},
   {"text":"done"}]}' >/dev/null
+# pi's read tool numbers lines from 1, and treats offset 0 as 1 — the
+# hand-rolled tool it replaced was 0-based, so the same arguments now mean a
+# different line.
 RES=$(cell "/history?c=${PS}" | pyjson "
 out=[]
 for m in d['messages']:
@@ -68,11 +77,21 @@ for m in d['messages']:
         c=m['message'].get('content') or [{}]
         out.append((c[0].get('text') or '').strip().replace(chr(10),' '))
 print('|'.join(out))")
-case "$RES" in
-  "wrote src/app.py|hi  [exit 0]|SECRET_MARKER = 1|d src|/src/app.py:2: SECRET_MARKER = 1")
-    pass "write, bash, read, list and grep all ran through Platinum's API" ;;
-  *) fail "platinum backend returned: ${RES}" ;;
-esac
+# Claimed per tool rather than as one exact string. The exact-match version of
+# this assertion held the OLD hand-rolled tools' wording and kept failing as a
+# single opaque blob after the switch to pi's tools, which said nothing about
+# which of the five was wrong.
+part() { echo "$RES" | cut -d'|' -f"$1"; }
+case "$(part 1)" in *"src/app.py"*) pass "write went through Platinum's API" ;;
+  *) fail "write: $(part 1)" ;; esac
+case "$(part 2)" in *"hi"*) pass "bash ran python3 in the workspace cwd" ;;
+  *) fail "bash: $(part 2)" ;; esac
+case "$(part 3)" in *"SECRET_MARKER = 1"*) pass "read returned the addressed line" ;;
+  *) fail "read: $(part 3)" ;; esac
+case "$(part 4)" in *"src"*) pass "list saw the directory" ;;
+  *) fail "list: $(part 4)" ;; esac
+case "$(part 5)" in *"app.py:2: SECRET_MARKER"*) pass "grep found the match with a line number" ;;
+  *) fail "grep: $(part 5)" ;; esac
 
 echo "== 2. a sandbox-scoped key cannot reach another sandbox =="
 # sandboxScope.ts exists so an agent can be handed a credential that "cannot
@@ -92,12 +111,12 @@ for m in d['messages']:
 print(out[:120])")
 LEDGER=$(cell "/ops?c=${CS2}" | pyjson "print(','.join(o['status'] for o in d['ops']))")
 case "$REFUSAL" in
-  *403*sandbox_scope*) [ "$LEDGER" = "error" ] \
+  *sandbox_scope*) [ "$LEDGER" = "error" ] \
       && pass "refused with the platform's own sandbox_scope, and the op is recorded failed" \
       || fail "refused, but the ledger says '${LEDGER}' rather than error" ;;
   *) fail "expected a scope refusal, got: ${REFUSAL}" ;;
 esac
-unset PT_API_URL PT_SANDBOX_KEY PT_WORKSPACE_ID
+unset PT_API_URL PT_SANDBOX_KEY PT_WORKSPACE_ID PT_WORKSPACE_CWD
 kill "$STUB_PID" 2>/dev/null || true
 
 

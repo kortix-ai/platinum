@@ -446,6 +446,25 @@ timeout with 504 rather than re-dispatching. So the cell does the same from its
 side: an op still `running` in its ledger is reported to the model as an unknown
 outcome rather than repeated.
 
+## Two things the exact-match assertions hid
+
+Switching to pi's own tools changed what every tool RETURNS, and three suites
+compared results as one exact string. They failed as a single opaque blob that
+said nothing about which tool was wrong, so the real regressions underneath went
+unread. Those assertions are per tool now.
+
+**pi numbers file lines from 1**, and treats offset 0 as 1. The hand-rolled read
+tool it replaced was 0-based, so identical arguments now address a different
+line.
+
+**A config change did not restart the node.** `up` skips the restart when the
+deployment version is unchanged, which is what stopped this machine's Docker VM
+dying under six restarts a run. But node vars are passed with `docker run -e`,
+and the skip compared the bundle only: changing one printed "already serving"
+and kept the old value. Repointing `PT_WORKSPACE_ID` at another sandbox, or
+rotating `PT_SANDBOX_KEY`, silently did not apply. The container now carries a
+hash of its vars — hashed, because the label is readable by anyone on the host.
+
 ## Forking a session
 
 `POST /fork {to, upTo?}` branches a conversation: the target session ends up

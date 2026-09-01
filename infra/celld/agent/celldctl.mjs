@@ -16,6 +16,7 @@
 //
 // `--target platinum` is accepted and refused with the reason, rather than
 // pretending: see the note in cmdUp.
+import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -85,6 +86,10 @@ function dockerEnv() {
     "-e", `CELLD_VAR_PT_API_URL=${process.env.PT_API_URL ?? ""}`,
     "-e", `CELLD_VAR_PT_SANDBOX_KEY=${process.env.PT_SANDBOX_KEY ?? ""}`,
     "-e", `CELLD_VAR_PT_WORKSPACE_ID=${process.env.PT_WORKSPACE_ID ?? ""}`,
+    // Where commands run inside the sandbox. Empty means the agent's default
+    // (/home/user); it is a var rather than a constant because the workspace
+    // is not always a VM whose home directory exists.
+    "-e", `CELLD_VAR_PT_WORKSPACE_CWD=${process.env.PT_WORKSPACE_CWD ?? ""}`,
     // Lets a test trigger compaction without generating 200k tokens.
     "-e", `CELLD_VAR_CONTEXT_WINDOW=${process.env.CONTEXT_WINDOW ?? ""}`,
   ];
@@ -199,6 +204,29 @@ function lastStartedVersion() {
   return labels && labels !== "<no value>" ? labels : null;
 }
 
+// WHAT THE RUNNING CONTAINER WAS STARTED WITH, not just which bundle.
+//
+// The restart skip compared the deployment version alone. Node vars are passed
+// with `docker run -e`, so changing one and re-running `up` printed "already
+// serving" and kept the OLD value — the change silently did not apply. That is
+// worst exactly where it matters most: repointing PT_WORKSPACE_ID at another
+// sandbox, or rotating PT_SANDBOX_KEY, looked like it worked. A confinement
+// test caught it by pointing the cell at a sandbox its key cannot reach and
+// watching the command run anyway.
+//
+// Hashed, never stamped in the clear: these values include the model key and
+// the sandbox key, and `docker inspect` labels are readable by anyone on the
+// host.
+function configFingerprint() {
+  const vars = dockerEnv().filter((a) => a !== "-e").sort().join("\u0000");
+  return createHash("sha256").update(vars).digest("hex").slice(0, 16);
+}
+
+function lastStartedConfig() {
+  const l = out("docker", ["inspect", CONTAINER, "--format", "{{index .Config.Labels \"pt.config\"}}"]);
+  return l && l !== "<no value>" ? l : null;
+}
+
 // THE WORKSPACE IS HALF THE SYSTEM, so `up` starts it too.
 //
 // It did not, and the result was a cell whose every tool call failed with
@@ -243,7 +271,8 @@ function cmdUp() {
   //
   // So: same version, container up, health 200 -> leave it alone.
   const running = out("docker", ["ps", "--filter", `name=^/${CONTAINER}$`, "--format", "{{.Status}}"]);
-  if (running && version && version === lastStartedVersion()) {
+  const fingerprint = configFingerprint();
+  if (running && version && version === lastStartedVersion() && fingerprint === lastStartedConfig()) {
     const code = out("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "2",
       `http://127.0.0.1:${target.host_ports.cell}/health`]);
     if (code === "200") {
@@ -256,6 +285,9 @@ function cmdUp() {
     "run", "-d", "--name", CONTAINER, "--platform", "linux/amd64",
     // Stamped so a later `up` can tell whether a restart would change anything.
     "--label", `pt.deployment=${version ?? "unknown"}`,
+    // The node vars this container was started with, hashed. A later `up` with
+    // a different key or workspace must restart rather than report success.
+    "--label", `pt.config=${fingerprint}`,
     // HARD MEMORY BOUND, because an unbounded cell node took the host down.
     //
     // celld holds cells resident until memory pressure (CELLD_IDLE_EVICT_S is
@@ -393,4 +425,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, configFingerprint, CFG };

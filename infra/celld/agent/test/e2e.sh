@@ -132,7 +132,7 @@ cell "/prompt?c=${TOOLS_SESSION}" -X POST -H 'content-type: application/json' -d
  "text":"exercise every tool",
  "script":[
   {"tool":"write","id":"w1","args":{"path":"notes/hello.txt","content":"line-one\nline-two\nline-three"}},
-  {"tool":"read","id":"r1","args":{"path":"notes/hello.txt","offset":1,"limit":1}},
+  {"tool":"read","id":"r1","args":{"path":"notes/hello.txt","offset":2,"limit":1}},
   {"tool":"bash","id":"b1","args":{"command":"wc -l < notes/hello.txt"}},
   {"text":"all three tools used"}
  ]}' >/dev/null
@@ -142,12 +142,24 @@ out=[]
 for m in d['messages']:
     if m['role']=='toolResult':
         c=m['message'].get('content') or [{}]
-        out.append((c[0].get('text') or '').strip())
+        # Newlines flattened before the fields are split with cut, which works
+        # a line at a time: a multi-line result silently truncates every field
+        # after it. pi read appends a more-lines hint on its own line, which is
+        # exactly what made the bash claim read as empty.
+        out.append((c[0].get('text') or '').strip().replace(chr(10),' '))
 print('|'.join(out))")
-case "$RESULTS" in
-  "wrote notes/hello.txt|line-two|2"*) pass "write, read (sliced) and bash all worked: ${RESULTS}" ;;
-  *) fail "tool results were: ${RESULTS}" ;;
-esac
+# pi's read numbers lines from 1, so offset 2 is the second line. The
+# hand-rolled tool this replaced was 0-based, and these claims kept its wording
+# and its arithmetic until the exact-match below was split into three.
+part() { echo "$RESULTS" | cut -d'|' -f"$1"; }
+case "$(part 1)" in *"notes/hello.txt"*) pass "write created a nested path" ;;
+  *) fail "write: $(part 1)" ;; esac
+case "$(part 2)" in *"line-two"*) [ "${RESULTS#*line-one}" = "$RESULTS" ] \
+      && pass "read returned the addressed line, not the whole file" \
+      || fail "read returned the whole file: $(part 2)" ;;
+  *) fail "read: $(part 2)" ;; esac
+case "$(part 3)" in *"2"*) pass "bash observed what write wrote" ;;
+  *) fail "bash: $(part 3)" ;; esac
 KINDS=$(cell "/ops?c=${TOOLS_SESSION}" | pyjson "print(','.join(sorted(o['kind'] for o in d['ops'])))")
 [ "$KINDS" = "bash,read,write" ] \
   && pass "all three are in the op ledger (${KINDS})" \
@@ -264,12 +276,12 @@ TAIL1=$(cell "/history?c=${KS}" | pyjson "print(d['messages'][1]['role'] if len(
 
 # A count, not a closing sentence. The suite once aborted mid-claim and still
 # printed a clean-looking tail; this makes a short run impossible to miss.
-EXPECTED_PASSES=10
+EXPECTED_PASSES=12
 echo
 if [ "$PASSED" -eq "$EXPECTED_PASSES" ]; then
   echo "all nine claims hold (${PASSED} assertions)."
 else
-  printf '  \033[31mINCOMPLETE\033[0m only %s of %s assertions ran\n' "$PASSED" "$EXPECTED_PASSES"
+  printf '  \033[31mINCOMPLETE\033[0m %s assertions ran, expected %s\n' "$PASSED" "$EXPECTED_PASSES"
   exit 1
 fi
 echo "(the Platinum tool backend is test/platinum.sh — run it separately)"

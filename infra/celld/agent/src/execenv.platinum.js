@@ -186,7 +186,14 @@ export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user
       if (!r.ok) {
         // 504 exec_timeout is Platinum refusing to re-dispatch a delivered
         // command — a timeout, not a broken environment.
-        return err(new ExecutionError(r.code === "exec_timeout" ? "timeout" : "unknown", r.error));
+        // The platform's own code travels with the message. pi's ExecutionError
+        // kinds are a short list — a 403 is "unknown" to pi — and without this
+        // a scope refusal reaches the transcript as prose with no
+        // machine-readable reason left in it.
+        return err(new ExecutionError(
+          r.code === "exec_timeout" ? "timeout" : "unknown",
+          r.code ? `${r.error} [${r.status ?? ""} ${r.code}]`.replace(/\s+/g, " ") : String(r.error),
+        ));
       }
       return ok({ stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode });
     },
