@@ -82,6 +82,19 @@ const writeTool = createWriteTool();
 await writeTool.execute("op-write-1", { path: "fresh/new.txt", content: "written by pi" }, undefined, undefined, ctx);
 check("pi's write tool creates parent directories", (await onDisk("fresh/new.txt")) === "written by pi");
 
+// pi's bash tool reads a command's output from the onStdout/onStderr CALLBACKS,
+// not from the returned stdout. This file tested edit, read and write and never
+// bash, so an env that ignored the callbacks reported "(no output)" for every
+// successful command and nothing here noticed. Found on the Platinum env; the
+// daemon env had it too.
+const { createBashTool } = await import("@earendil-works/pi-agent-core");
+const bres = await createBashTool().execute("op-bash-1", { command: "cat src/app.py" }, undefined, undefined, ctx);
+check("pi's bash tool receives the command's OUTPUT, not '(no output)'",
+  JSON.stringify(bres).includes("LINE TWO CHANGED") && !JSON.stringify(bres).includes("no output"),
+  JSON.stringify(bres).slice(0, 120));
+const bfail = await createBashTool().execute("op-bash-2", { command: "echo to-stderr >&2; exit 0" }, undefined, undefined, ctx);
+check("stderr reaches the tool too", JSON.stringify(bfail).includes("to-stderr"), JSON.stringify(bfail).slice(0, 120));
+
 server.close();
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  pi's own tools run against the remote workspace");
 process.exit(bad ? 1 : 0);

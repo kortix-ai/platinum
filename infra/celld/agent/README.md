@@ -85,11 +85,19 @@ there was no `edit` at all, so every change to a file cost a whole-file rewrite.
 500-line file that is a few hundred output tokens against several thousand,
 every edit. After compaction it is the largest cost lever here.
 
+**Both backends run pi's tools now.** `src/execenv.js` implements ExecutionEnv
+over the workspace daemon; `src/execenv.platinum.js` implements it over
+Platinum's own API — `/exec` and `/files*` with a `sandbox:<id>`-scoped key, so
+audit, billing, quotas, the spend gate and org isolation come with it. Platinum
+serves `stat`, `list` and `grep` natively; `append`, `rename`, `mkdir`, `remove`
+and `canonical` have no route and go through `/exec`, which is not a workaround
+— the sandbox *is* a shell, and a route per filesystem verb would be
+re-implementing coreutils over vsock.
+
 Proven where it runs: an `edit` turn through `/prompt`, against a real daemon,
 changes exactly the target line on disk and lands in the ledger as `edit`,
-`done`. The Platinum backend still uses its own five tools (`tools.platinum.js`)
-until `ExecutionEnv` is implemented over `/files*` — Platinum has `stat`, `list`
-and `grep` natively, so that is mostly plumbing.
+`done`. And the same four tools over Platinum's API against the stub, with the
+scope refusal still holding underneath.
 
 ## The two invariants
 

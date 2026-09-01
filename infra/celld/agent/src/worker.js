@@ -44,7 +44,7 @@ globalThis.atob = (input) => {
 };
 
 import { Agent } from "@earendil-works/pi-agent-core";
-import { piTools } from "./pitools.js";
+import { piTools, piToolsPlatinum } from "./pitools.js";
 import { platinumTools } from "./tools.platinum.js";
 import { providerStream, resolveModel, scriptedStream, supportedProviders } from "./model.js";
 import { SUMMARY_PROMPT, compactionState, maybeCompact } from "./compaction.js";
@@ -78,7 +78,11 @@ function toolsFor(env, sessionId, sql) {
   // read, write and, the one that matters, edit. tools.js's hand-rolled set is
   // retired: it maintained three tools worse than pi does and had no edit at
   // all, so every change to a file cost a whole-file rewrite.
-  return wantsPlatinum ? platinumTools(env, sessionId, sql) : piTools(env, sessionId, sql);
+  if (!wantsPlatinum) return piTools(env, sessionId, sql);
+  // Platinum: pi's bash/read/write/edit over the sandbox API, plus the two
+  // tools Platinum serves natively that pi's core set lacks.
+  const native = platinumTools(env, sessionId, sql).filter((t) => t.name === "list" || t.name === "grep");
+  return piToolsPlatinum(env, sessionId, sql, native);
 }
 
 function modelConfig(env) {

@@ -21,6 +21,7 @@
 //      outcome — done, error, never a stranded 'running' — after.
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-agent-core";
 import { remoteExecutionEnv } from "./execenv.js";
+import { platinumExecutionEnv } from "./execenv.platinum.js";
 
 function ledger(sql) {
   return {
@@ -79,4 +80,25 @@ export function piTools(env, sessionId, sql) {
   const ctx = { env: execEnv };
   const log = ledger(sql);
   return [createBashTool(), createReadTool(), createWriteTool(), createEditTool()].map((t) => adapt(t, ctx, log));
+}
+
+/**
+ * The same four tools over Platinum's own API. This retires tools.platinum.js's
+ * bash/read/write in favour of pi's — and adds `edit`, which it never had — while
+ * keeping its `list` and `grep`, which Platinum serves natively and pi's core
+ * tool set does not include.
+ */
+export function piToolsPlatinum(env, sessionId, sql, extras = []) {
+  const execEnv = platinumExecutionEnv({
+    apiUrl: env.PT_API_URL,
+    key: env.PT_SANDBOX_KEY,
+    sandboxId: env.PT_WORKSPACE_ID,
+    cwd: env.PT_WORKSPACE_CWD || "/home/user",
+  });
+  const ctx = { env: execEnv };
+  const log = ledger(sql);
+  return [
+    ...[createBashTool(), createReadTool(), createWriteTool(), createEditTool()].map((t) => adapt(t, ctx, log)),
+    ...extras,
+  ];
 }

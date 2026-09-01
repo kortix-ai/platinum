@@ -16,7 +16,7 @@
 // than assumed: the stub refuses a request for a sandbox the key is not scoped
 // to, exactly as sandboxScope.ts does.
 import { spawn } from "node:child_process";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 
@@ -41,7 +41,12 @@ function guestPath(p, fallback = "/") {
   const raw = p ?? fallback;
   if (raw.includes("\0")) throw new Error("path contains NUL byte");
   if (String(raw).split("/").includes("..")) throw new Error("path contains .. segment");
-  const full = resolve(ROOT, String(raw).replace(/^\/+/, ""));
+  // A path already under ROOT is a real host path — the case the ExecutionEnv
+  // produces, because its exec-based ops (mkdir, mv, rm) run on the host in
+  // this stub and must land where the file routes land. In the real sandbox
+  // both are inside the VM and this branch never fires.
+  const s = String(raw);
+  const full = s.startsWith(ROOT + "/") || s === ROOT ? resolve(s) : resolve(ROOT, s.replace(/^\/+/, ""));
   if (full !== ROOT && !full.startsWith(ROOT + "/")) throw new Error("path escapes the sandbox");
   return full;
 }
@@ -121,11 +126,23 @@ createServer(async (req, res) => {
       return json(res, 200, { ok: true, path: p });
     }
 
+    if (rest === "/files/stat" && req.method === "GET") {
+      // {ok, size, mode, is_dir, mtime} from invmAgent.statFile; 404 when missing.
+      const p = url.searchParams.get("path");
+      if (!p) return json(res, 400, { error: "path required" });
+      let full;
+      try { full = guestPath(p); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const st = await stat(full);
+        return json(res, 200, { ok: true, size: st.size, mode: st.mode, is_dir: st.isDirectory(), mtime: Math.floor(st.mtimeMs / 1000) });
+      } catch { return json(res, 404, { error: "not found" }); }
+    }
+
     if (rest === "/files/list" && req.method === "GET") {
       let full;
       try { full = guestPath(url.searchParams.get("path"), "/"); } catch (e) { return json(res, 400, { error: e.message }); }
       const items = await readdir(full, { withFileTypes: true });
-      return json(res, 200, { ok: true, entries: items.map((d) => ({ name: d.name, type: d.isDirectory() ? "dir" : "file" })) });
+      return json(res, 200, { ok: true, entries: items.map((d) => ({ name: d.name, size: 0, mode: 0, is_dir: d.isDirectory() })) });
     }
 
     if (rest === "/files/grep" && req.method === "GET") {

@@ -176,6 +176,11 @@ export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId
           command,
           timeout: options.timeout ?? 120,
         });
+        // pi's bash tool reads what a command printed from these callbacks, not
+        // from the returned stdout. Without them it reports "(no output)" for a
+        // command that printed and exited 0.
+        if (r.stdout && options.onStdout) options.onStdout(r.stdout);
+        if (r.stderr && options.onStderr) options.onStderr(r.stderr);
         // pi expects the command's own failure INSIDE the result, not as an
         // error — a non-zero exit is information, not a broken environment.
         return ok({ stdout: r.stdout ?? "", stderr: r.stderr ?? "", exitCode: r.exitCode ?? -1 });
