@@ -66,7 +66,9 @@ start_cell() { node celldctl.mjs up >/dev/null 2>&1; }
 
 echo "== setup =="
 docker inspect pt-minio >/dev/null 2>&1 || {
-  docker run -d --name pt-minio -p "${MINIO_PORT}:9000" \
+  # Bounded for the same reason as the cell node: nothing this suite starts
+  # should be able to take the host's memory.
+  docker run -d --name pt-minio -p "${MINIO_PORT}:9000" --memory 512m --memory-swap 512m \
     -e MINIO_ROOT_USER=celldev -e MINIO_ROOT_PASSWORD=celldev123 \
     quay.io/minio/minio server /data >/dev/null
   sleep 3

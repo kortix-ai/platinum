@@ -1,0 +1,128 @@
+// DO THE PLATINUM TOOLS SEND WHAT THE ROUTES ACTUALLY ACCEPT?
+//
+// The stub answers that end to end, but it needs Docker, MinIO and a cell — and
+// when any of those is unavailable the most important question goes unasked. It
+// does not need any of them: the tools build a request, and the route's zod
+// schema is a fact in the repo. So this stubs `fetch`, drives each tool once,
+// and asserts the exact method, URL and body against
+// apps/api/src/api/sandboxes.ts.
+//
+// The details it pins are the ones that are easy to get wrong and silent when
+// wrong:
+//
+//   ExecBody = { cmd: string | string[],
+//                timeout_ms: int 100..300000 default 30000 }
+//
+//   • timeout_ms is MILLISECONDS. A tool that passes seconds gives a 120 ms
+//     budget to a two-minute command and every build "fails" instantly.
+//   • the ceiling is 300000. Passing more is a 400 from zod, not a clamp.
+//   • the floor is 100.
+//   • /files takes `path` as a QUERY parameter, not a body field.
+//
+// Run: node test/platinum-shapes.mjs
+import { platinumTools } from "../src/tools.platinum.js";
+
+let failures = 0;
+const check = (name, cond, detail = "") => {
+  if (cond) { console.log(`  ok    ${name}`); }
+  else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); failures++; }
+};
+
+// A minimal stand-in for the cell's SQLite: the tools write their op ledger to
+// it, and a shape test should still exercise that path rather than stub it out.
+const ops = [];
+const sql = { exec: (q, ...args) => { ops.push({ q, args }); return { toArray: () => [] }; } };
+
+const ENV = {
+  PT_API_URL: "https://api-dev.platinum.dev/",   // trailing slash on purpose
+  PT_SANDBOX_KEY: "pt_live_key_secret",
+  PT_WORKSPACE_ID: "sbx_ws",
+};
+
+let seen = null;
+globalThis.fetch = async (url, init) => {
+  seen = { url: new URL(url), method: init?.method, headers: init?.headers, body: init?.body ? JSON.parse(init.body) : undefined };
+  // Answer in the shape the real route does, so the tool's parsing is exercised.
+  const p = seen.url.pathname;
+  if (p.endsWith("/exec")) {
+    return new Response(JSON.stringify({ result: { ok: true, stdout: "out", stderr: "", exit_code: 0 } }), { status: 200 });
+  }
+  if (p.endsWith("/files/list")) return new Response(JSON.stringify({ ok: true, entries: [{ name: "a", type: "file" }] }), { status: 200 });
+  if (p.endsWith("/files/grep")) return new Response(JSON.stringify({ ok: true, matches: [{ path: "/a", line: 3, text: "hit" }] }), { status: 200 });
+  return new Response("file-body", { status: 200 });
+};
+
+const tools = Object.fromEntries(platinumTools(ENV, "sess", sql).map((t) => [t.name, t]));
+
+// ── bash ────────────────────────────────────────────────────────────────────
+await tools.bash.execute("op1", { command: "echo hi", timeout: 90 });
+check("bash posts to /v1/sandboxes/<id>/exec",
+  seen.method === "POST" && seen.url.pathname === "/v1/sandboxes/sbx_ws/exec",
+  `got ${seen.method} ${seen.url.pathname}`);
+check("bash sends cmd as a string (the route wraps it as sh -c)",
+  typeof seen.body.cmd === "string" && seen.body.cmd === "echo hi",
+  JSON.stringify(seen.body));
+check("bash converts seconds to timeout_ms",
+  seen.body.timeout_ms === 90_000,
+  `timeout_ms=${seen.body.timeout_ms} for timeout: 90 — sending seconds here gives a 90 ms budget`);
+check("bearer token is sent, base URL slash normalised",
+  seen.headers.authorization === "Bearer pt_live_key_secret" && !seen.url.pathname.includes("//"),
+  seen.url.href);
+
+await tools.bash.execute("op2", { command: "x", timeout: 99999 });
+check("timeout is clamped to the route's 300000 ceiling",
+  seen.body.timeout_ms === 300_000,
+  `timeout_ms=${seen.body.timeout_ms} would be a 400 from zod, not a clamp`);
+
+await tools.bash.execute("op3", { command: "x", timeout: 0 });
+check("timeout is clamped to the route's 100 floor",
+  seen.body.timeout_ms === 100, `timeout_ms=${seen.body.timeout_ms}`);
+
+await tools.bash.execute("op4", { command: "x" });
+check("default timeout is within range when omitted",
+  seen.body.timeout_ms >= 100 && seen.body.timeout_ms <= 300_000,
+  `timeout_ms=${seen.body.timeout_ms}`);
+
+// ── files ───────────────────────────────────────────────────────────────────
+await tools.read.execute("op5", { path: "src/a.py", offset: 2, limit: 5 });
+check("read GETs /files with path/offset/limit as QUERY parameters",
+  seen.method === "GET" && seen.url.pathname === "/v1/sandboxes/sbx_ws/files" &&
+  seen.url.searchParams.get("path") === "src/a.py" &&
+  seen.url.searchParams.get("offset") === "2" && seen.url.searchParams.get("limit") === "5",
+  seen.url.href);
+check("read sends no body", seen.body === undefined);
+
+await tools.write.execute("op6", { path: "src/b.py", content: "x" });
+check("write PUTs /files with path in the query and content in the body",
+  seen.method === "PUT" && seen.url.pathname === "/v1/sandboxes/sbx_ws/files" &&
+  seen.url.searchParams.get("path") === "src/b.py" && seen.body.content === "x",
+  seen.url.href);
+
+await tools.list.execute("op7", {});
+check("list defaults path to /",
+  seen.url.pathname.endsWith("/files/list") && seen.url.searchParams.get("path") === "/",
+  seen.url.href);
+
+await tools.grep.execute("op8", { pattern: "TODO", max: 10 });
+check("grep sends pattern and max",
+  seen.url.pathname.endsWith("/files/grep") &&
+  seen.url.searchParams.get("pattern") === "TODO" && seen.url.searchParams.get("max") === "10",
+  seen.url.href);
+
+// ── failure surfacing ───────────────────────────────────────────────────────
+globalThis.fetch = async () =>
+  new Response(JSON.stringify({ error: "forbidden: this API key is scoped to another sandbox", code: "sandbox_scope" }), { status: 403 });
+let threw = null;
+try { await tools.bash.execute("op9", { command: "x" }); } catch (e) { threw = e; }
+check("a 403 surfaces the platform's own code, not a generic failure",
+  threw && /403/.test(threw.message) && /sandbox_scope/.test(threw.message),
+  threw ? threw.message : "did not throw");
+check("a failed op is recorded in the ledger as error, not lost",
+  ops.some((o) => /UPDATE ops SET status/.test(o.q) && o.args[0] === "error"),
+  JSON.stringify(ops.slice(-1)));
+check("every op recorded its intent BEFORE the call",
+  ops.filter((o) => /INSERT OR IGNORE INTO ops/.test(o.q)).length === 9,
+  `${ops.filter((o) => /INSERT OR IGNORE INTO ops/.test(o.q)).length} begins for 9 calls`);
+
+console.log(failures ? `\n  ${failures} shape mismatch(es)` : "\n  every request matches the route contract");
+process.exit(failures ? 1 : 0);

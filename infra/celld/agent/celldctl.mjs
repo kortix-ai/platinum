@@ -60,6 +60,8 @@ function dockerEnv() {
     "-e", `AWS_REGION=${target.region}`,
     // The one that cost an afternoon. See agent.config.json cell._node.
     "-e", `CELLD_NODE=${CFG.cell.node}`,
+    // 80% of the container cap: shed before the cgroup kills us.
+    "-e", `CELLD_MAX_RSS_MB=${Math.floor((CFG.cell.memory_mb ?? 2048) * 0.8)}`,
     // Worker var overrides at the node: same names the worker reads, never
     // written to the bucket. Empty is fine — the worker falls back to scripted.
     //
@@ -214,6 +216,20 @@ function cmdUp() {
   sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
   const started = sh("docker", [
     "run", "-d", "--name", CONTAINER, "--platform", "linux/amd64",
+    // HARD MEMORY BOUND, because an unbounded cell node took the host down.
+    //
+    // celld holds cells resident until memory pressure (CELLD_IDLE_EVICT_S is
+    // disabled by default), so a benchmark that creates a few hundred sessions
+    // grows without limit. On a 16 GB laptop that pushed macOS into OOM and the
+    // kernel SIGKILLed the Docker VM — repeatedly, mid-suite, which then looked
+    // like a bug in whatever claim happened to be running.
+    //
+    // Two limits, deliberately: the container cap is the backstop, and
+    // CELLD_MAX_RSS_MB is set BELOW it so celld sheds cells itself rather than
+    // being OOM-killed. A shed cell is a cold start; a killed node is an
+    // incident.
+    "--memory", `${CFG.cell.memory_mb ?? 2048}m`,
+    "--memory-swap", `${CFG.cell.memory_mb ?? 2048}m`,
     "-p", `${target.host_ports.cell}:${CFG.cell.listen}`,
     ...dockerEnv(), "--add-host=host.docker.internal:host-gateway",
     target.image, "celld", ...celldArgs(),

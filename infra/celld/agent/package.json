@@ -8,7 +8,8 @@
     "spec": "node build-images.mjs",
     "e2e": "./test/e2e.sh",
     "bench": "./test/bench.sh",
-    "images": "node build-images.mjs"
+    "images": "node build-images.mjs",
+    "shapes": "node test/platinum-shapes.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

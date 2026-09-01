@@ -25,7 +25,19 @@
       "and you have to say it yourself."
     ],
     "listen": 8080,
-    "internal_listen": 8090
+    "internal_listen": 8090,
+    "memory_mb": 2048,
+    "_memory_mb": [
+      "HARD CAP on the celld container, and the reason is not tidiness.",
+      "celld keeps cells resident until memory pressure (CELLD_IDLE_EVICT_S is",
+      "disabled by default), so a few hundred sessions grow without limit. On a",
+      "16 GB laptop that OOM-killed the Docker VM mid-suite, repeatedly, which",
+      "then looked like a bug in whichever claim was running at the time.",
+      "",
+      "celldctl also sets CELLD_MAX_RSS_MB to 80% of this, so celld sheds cells",
+      "itself instead of being killed: a shed cell is a cold start, a killed node",
+      "is an incident."
+    ]
   },
   "workspace": {
     "spec": "pt-agent-daemon.spec.json",
