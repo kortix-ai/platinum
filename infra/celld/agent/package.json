@@ -10,7 +10,9 @@
     "bench": "./test/bench.sh",
     "images": "node build-images.mjs",
     "shapes": "node test/platinum-shapes.mjs",
-    "platinum": "./test/platinum.sh"
+    "platinum": "./test/platinum.sh",
+    "crash": "./test/crash.sh",
+    "compaction": "node test/compaction-logic.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

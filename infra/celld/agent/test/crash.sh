@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# A CRASH IN THE MIDDLE OF A TOOL CALL — what the op ledger is for.
+#
+# Claim 4 in e2e.sh proves a RETRY is not re-executed. That is the easy half: the
+# turn completed, the transcript is consistent, and the daemon's cache answers.
+# The hard half is a cell that dies WHILE a command is running:
+#
+#   • the command may have completed on the daemon, or may not have
+#   • the cell has no assistant message and no tool result for it
+#   • on resume, nothing in the TRANSCRIPT says the call ever happened
+#
+# The ops table is the answer, and the reason it is written BEFORE the fetch with
+# INSERT OR IGNORE rather than after: a row left at status='running' is the cell
+# telling its successor "this may have run". Losing that distinction is how a
+# resumed agent runs `rm -rf build && ...` a second time.
+#
+# Its own script, not another claim in e2e.sh, because it needs a kill and a
+# restart of a working celld node — and doing that one more time per suite run is
+# what kept killing the local Docker VM.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PT_AGENT_SCRIPTED=1
+
+CELL_PORT=${CELL_PORT:-18080}
+DAEMON_PORT=${DAEMON_PORT:-7070}
+TOKEN=${TOKEN:-dev-token}
+C=pt-cell-$(python3 -c "import json;print(json.load(open('agent.config.json'))['name'])")
+S=crash-$$
+OPID="crashop-$$"
+
+pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; exit 1; }
+cell()   { curl -s -m 90 "http://127.0.0.1:${CELL_PORT}$1" "${@:2}"; }
+daemon() { curl -s -m 20 "http://127.0.0.1:${DAEMON_PORT}$1" -H "authorization: Bearer ${TOKEN}" "${@:2}"; }
+pyjson() { python3 -c "import sys,json;d=json.loads(sys.stdin.read(),strict=False);$1"; }
+
+node celldctl.mjs up >/dev/null 2>&1
+
+echo "== a cell that dies mid-command =="
+# A command long enough to still be running when the node is killed, and one
+# whose completion is OBSERVABLE from outside the cell: it writes a file on the
+# daemon's filesystem after the sleep.
+MARK="/tmp/agent-cell-work/${S}/finished.txt"
+cell "/prompt?c=${S}" -X POST -H 'content-type: application/json' -d "{
+  \"text\":\"long\",
+  \"script\":[{\"tool\":\"bash\",\"id\":\"${OPID}\",\"args\":{\"command\":\"sleep 6; echo COMPLETED > finished.txt\"}},{\"text\":\"done\"}]
+}" >/dev/null 2>&1 &
+PROMPT_PID=$!
+
+# Wait until the op is actually in flight — recorded, not yet finished. Polling
+# the ledger rather than sleeping a guessed interval: the point of the claim is
+# the state DURING the call, so the test must observe it rather than assume it.
+INFLIGHT=""
+for _ in $(seq 1 60); do
+  INFLIGHT=$(cell "/ops?c=${S}" | pyjson "print(','.join(f\"{o['id']}:{o['status']}\" for o in d['ops']))" 2>/dev/null || echo "")
+  case "$INFLIGHT" in *"${OPID}:running"*) break ;; esac
+  sleep 0.25
+done
+case "$INFLIGHT" in
+  *"${OPID}:running"*) pass "intent is recorded BEFORE the call (op is 'running' mid-flight)" ;;
+  *) fail "never saw the op in flight; ledger was: '${INFLIGHT}'" ;;
+esac
+
+# Kill the node while the command is still on the daemon.
+docker kill "$C" >/dev/null
+kill $PROMPT_PID 2>/dev/null || true
+pass "node SIGKILLed while the command was still running"
+
+# Bring the SAME node identity back (celld routes a cell to its owner by node id).
+docker start "$C" >/dev/null
+for _ in $(seq 1 400); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health" 2>/dev/null)" = "200" ] && break
+  sleep 0.05
+done
+
+echo "== what the resumed cell knows =="
+AFTER=$(cell "/ops?c=${S}" | pyjson "print(','.join(f\"{o['id']}:{o['status']}\" for o in d['ops']))")
+case "$AFTER" in
+  *"${OPID}:running"*)
+    pass "the op survived the crash still marked 'running' — 'may have run', not 'never started'" ;;
+  *"${OPID}:done"*)
+    fail "the op reads 'done', but nothing wrote a result — the ledger is lying: ${AFTER}" ;;
+  *) fail "the op did not survive the crash: '${AFTER}'" ;;
+esac
+
+# The transcript, by contrast, has nothing to say about it: the assistant message
+# and tool result are written together at turn_end, which never came.
+TRANSCRIPT=$(cell "/history?c=${S}" | pyjson "print(','.join(m['role'] for m in d['messages']))")
+[ "$TRANSCRIPT" = "user" ] \
+  && pass "the transcript holds only the user message — the ledger is the ONLY record of the call" \
+  || fail "expected just the user message, got: ${TRANSCRIPT}"
+
+echo "== and the command is not run twice =="
+# Whether the sleep finished before the kill or not, a retry carrying the SAME
+# toolCallId must not execute it again.
+RUNS_BEFORE=$(daemon /_ops | pyjson "print(sum(o['runs'] for o in d['ops'] if o['id']=='${OPID}'))")
+cell "/prompt?c=${S}" -X POST -H 'content-type: application/json' -d "{
+  \"text\":\"retry\",
+  \"script\":[{\"tool\":\"bash\",\"id\":\"${OPID}\",\"args\":{\"command\":\"sleep 6; echo COMPLETED > finished.txt\"}},{\"text\":\"done\"}]
+}" >/dev/null
+RUNS_AFTER=$(daemon /_ops | pyjson "print(sum(o['runs'] for o in d['ops'] if o['id']=='${OPID}'))")
+[ "$RUNS_BEFORE" = "$RUNS_AFTER" ] \
+  && pass "the retry did not re-execute the command (runs stayed ${RUNS_AFTER})" \
+  || fail "the command ran again: ${RUNS_BEFORE} -> ${RUNS_AFTER}"
+
+FINAL=$(cell "/ops?c=${S}" | pyjson "print(','.join(f\"{o['id']}:{o['status']}\" for o in d['ops']))")
+case "$FINAL" in
+  *"${OPID}:done"*) pass "after the retry the op is resolved: ${FINAL}" ;;
+  *) fail "op never resolved: ${FINAL}" ;;
+esac
+
+echo
+echo "crash recovery holds."

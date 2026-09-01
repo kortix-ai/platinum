@@ -26,6 +26,19 @@ const ROOT = process.env.WORK_ROOT ?? "/tmp/agent-cell-work";
 
 /** opId -> result. See the note above about what this does NOT survive. */
 const seen = new Map();
+/**
+ * opId -> the promise of a call that is STILL RUNNING.
+ *
+ * Caching completed results is not enough, and the crash test proved it: a cell
+ * killed mid-command is restarted in seconds and retries with the same
+ * toolCallId while the FIRST command is still executing. `seen` has nothing
+ * yet, so the retry starts a second copy — measured, runs 1 -> 2.
+ *
+ * That is the exact hazard the op ledger exists to name: "may have run". The
+ * ledger lets the cell know; this makes the daemon do something about it, by
+ * making a concurrent retry await the original instead of racing it.
+ */
+const inflight = new Map();
 /** opId -> count, so a test can prove a retry did not re-execute. */
 const ran = new Map();
 
@@ -83,6 +96,11 @@ const readBody = (req) => new Promise((done, fail) => {
 
 export function createDaemon() {
   return createServer(async (req, res) => {
+    // Declared out here so the catch can clear the in-flight registration. An
+    // entry left behind makes every future retry of that id wait on a promise
+    // nobody will settle — a hang instead of an error, which is worse.
+    let currentOp = null;
+    let settle = null;
     try {
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return json(res, 401, { error: "unauthorized" });
       const url = new URL(req.url, "http://d");
@@ -101,10 +119,17 @@ export function createDaemon() {
 
       // THE IDEMPOTENCY GATE. Before any work, for every route.
       if (seen.has(opId)) return json(res, 200, { ...seen.get(opId), replayed: true });
+      // SINGLE FLIGHT. A retry that arrives while the original is still running
+      // waits for it rather than starting a second execution.
+      if (inflight.has(opId)) {
+        return json(res, 200, { ...(await inflight.get(opId)), replayed: true, joined: true });
+      }
 
       const cwd = workdirFor(sessionId);
       await mkdir(cwd, { recursive: true });
       let result;
+      currentOp = opId;
+      inflight.set(opId, new Promise((r) => { settle = r; }));
 
       if (url.pathname === "/exec") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
@@ -131,9 +156,18 @@ export function createDaemon() {
       }
 
       seen.set(opId, result);
+      inflight.delete(opId);
+      settle(result);
       return json(res, 200, result);
     } catch (e) {
-      return json(res, 500, { error: String(e?.message ?? e) });
+      const failure = { error: String(e?.message ?? e) };
+      if (currentOp) {
+        inflight.delete(currentOp);
+        // Settle the waiters with the failure rather than leaving them hanging.
+        // They get an error, which is a result they can act on.
+        if (settle) settle(failure);
+      }
+      return json(res, 500, failure);
     }
   });
 }
