@@ -23,6 +23,7 @@
     "fixture": "node test/build-and-model.mjs",
     "execenv": "node test/execenv-logic.mjs",
     "persist": "node test/daemon-persist.mjs",
+    "opid": "node test/opid-identity.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs"
   },
   "dependencies": {

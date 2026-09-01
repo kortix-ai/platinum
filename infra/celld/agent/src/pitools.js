@@ -34,6 +34,10 @@ function ledger(sql) {
     finish(id, status, out) {
       sql.exec("UPDATE ops SET status = ?, out = ?, ended_at = ? WHERE id = ?", status, out, Date.now(), id);
     },
+    /** A result that came from the daemon's ledger rather than a fresh run. */
+    replayed(id, was) {
+      sql.exec("UPDATE ops SET replayed = ? WHERE id = ?", was ? 1 : 0, id);
+    },
   };
 }
 
@@ -44,8 +48,18 @@ function detailOf(name, input) {
   return String(input?.path ?? JSON.stringify(input)).slice(0, 400);
 }
 
-/** Bind a harness tool to a session's ExecutionEnv and the cell's ledger. */
-function adapt(tool, ctx, log) {
+/**
+ * Bind a harness tool to the cell's ledger and to an ExecutionEnv BUILT FOR
+ * THIS CALL.
+ *
+ * The env is constructed per call, not per turn, because the daemon's op ids
+ * are derived from the tool call id. A shared env numbers its ops from a
+ * counter that restarts with the env, so the first command of every turn got
+ * the same id and the daemon answered the later ones from the earlier one's
+ * ledger entry. The fix is not a better counter; it is giving the env the one
+ * identifier that is already unique per call and stable across its retries.
+ */
+function adapt(tool, envFor, log) {
   return {
     name: tool.name,
     label: tool.label,
@@ -55,15 +69,21 @@ function adapt(tool, ctx, log) {
     executionMode: tool.executionMode,
     execute: async (toolCallId, input, signal, onUpdate) => {
       log.begin(toolCallId, tool.name, detailOf(tool.name, input));
+      // Did the daemon run this, or hand back what it kept? Recorded so a
+      // transcript can tell a replay from a re-execution afterwards.
+      let servedFromLedger = false;
+      const ctx = { env: envFor(toolCallId, (meta) => { if (meta.replayed) servedFromLedger = true; }) };
       try {
         const result = await tool.execute(toolCallId, input, signal, onUpdate, ctx);
         const text = (result?.content ?? []).filter((b) => b?.type === "text").map((b) => b.text).join("\n");
         log.finish(toolCallId, "done", text.slice(0, 4000));
-        return result;
+        log.replayed(toolCallId, servedFromLedger);
+        return servedFromLedger ? { ...result, details: { ...(result?.details ?? {}), replayed: true } } : result;
       } catch (e) {
         // 'error', never left at 'running': that state means "may have run",
         // and a clean failure is not that.
         log.finish(toolCallId, "error", String(e?.message ?? e));
+        log.replayed(toolCallId, servedFromLedger);
         throw e;
       }
     },
@@ -71,15 +91,16 @@ function adapt(tool, ctx, log) {
 }
 
 export function piTools(env, sessionId, sql) {
-  const execEnv = remoteExecutionEnv({
+  const envFor = (toolCallId, onOp) => remoteExecutionEnv({
     base: env.TOOL_DAEMON_URL,
     token: env.TOOL_DAEMON_TOKEN,
     sessionId,
     cwd: "/work",
+    opId: toolCallId,
+    onOp,
   });
-  const ctx = { env: execEnv };
   const log = ledger(sql);
-  return [createBashTool(), createReadTool(), createWriteTool(), createEditTool()].map((t) => adapt(t, ctx, log));
+  return [createBashTool(), createReadTool(), createWriteTool(), createEditTool()].map((t) => adapt(t, envFor, log));
 }
 
 /**
@@ -89,16 +110,19 @@ export function piTools(env, sessionId, sql) {
  * tool set does not include.
  */
 export function piToolsPlatinum(env, sessionId, sql, extras = []) {
+  // Platinum's API has no op ledger, so there is nothing to key and nothing to
+  // collide: one env serves every call. The idempotency question is open on
+  // this path rather than answered — noted here so the asymmetry with the
+  // daemon path is deliberate and visible.
   const execEnv = platinumExecutionEnv({
     apiUrl: env.PT_API_URL,
     key: env.PT_SANDBOX_KEY,
     sandboxId: env.PT_WORKSPACE_ID,
     cwd: env.PT_WORKSPACE_CWD || "/home/user",
   });
-  const ctx = { env: execEnv };
   const log = ledger(sql);
   return [
-    ...[createBashTool(), createReadTool(), createWriteTool(), createEditTool()].map((t) => adapt(t, ctx, log)),
+    ...[createBashTool(), createReadTool(), createWriteTool(), createEditTool()].map((t) => adapt(t, () => execEnv, log)),
     ...extras,
   ];
 }

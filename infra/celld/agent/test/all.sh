@@ -77,6 +77,7 @@ run_suite deploy     node test/deploy-contract.mjs
 run_suite fixture    node test/build-and-model.mjs
 run_suite execenv    node test/execenv-logic.mjs
 run_suite persist    node test/daemon-persist.mjs
+run_suite opid       node test/opid-identity.mjs
 run_suite envplat    node test/execenv-platinum.mjs
 run_suite e2e        ./test/e2e.sh
 run_suite streaming  ./test/streaming.sh

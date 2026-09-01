@@ -40,12 +40,29 @@ function rel(p, cwd) {
   return s.startsWith(cwd) ? s.slice(cwd.length).replace(/^\/+/, "") : s.replace(/^\/+/, "");
 }
 
-export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId }) {
-  // Every call carries an op id. The daemon caches by it, so a retry of a
-  // FILESYSTEM operation is as safe as a retry of a command — and pi's tools
-  // retry.
+export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId, onOp }) {
+  // EVERY CALL CARRIES AN OP ID, AND THE PREFIX MUST BE THE TOOL CALL.
+  //
+  // The daemon caches by op id, so a retry of a FILESYSTEM operation is as safe
+  // as a retry of a command — and pi's tools retry. That safety inverts into
+  // corruption if two different calls can produce the same id.
+  //
+  // They could. `opId` used to be optional and the prefix fell back to the
+  // SESSION id, while `seq` restarts at 0 for every env — and the worker builds
+  // a fresh env per turn. So the first command of turn 2 was "<session>-exec-0",
+  // exactly like the first command of turn 1, and the daemon answered it from
+  // the ledger: `echo BETA` returned `ALPHA`. Not a double execution. A
+  // fabricated result, with no way for the model to doubt it.
+  //
+  // The prefix is now required and is the tool call id, which is unique per
+  // call and identical across that call's retries — which is the whole property
+  // the ledger needs.
+  if (!opId) throw new Error("remoteExecutionEnv needs an opId prefix (the tool call id); a session-wide prefix collides across turns");
   let seq = 0;
-  const nextOp = (kind) => `${opId ?? sessionId}-${kind}-${seq++}`;
+  const nextOp = (kind) => `${opId}-${kind}-${seq++}`;
+
+  /** Raised when the daemon says an op's outcome is unknown. Never a silent empty result. */
+  const unknown = (message) => Object.assign(new Error(message), { unknownOutcome: true });
 
   async function call(path, payload) {
     const res = await fetch(`${base}${path}`, {
@@ -54,7 +71,16 @@ export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId
       body: JSON.stringify({ sessionId, ...payload }),
     });
     if (!res.ok) throw new Error(`${path} -> ${res.status} ${(await res.text()).slice(0, 200)}`);
-    return await res.json();
+    const j = await res.json();
+    // Tell the caller how this answer was obtained, so the transcript can say
+    // "served from the ledger" rather than leaving a replay and a re-execution
+    // indistinguishable after the fact.
+    if (onOp) { try { onOp({ opId: payload.opId, replayed: !!j.replayed, joined: !!j.joined, unknownOutcome: !!j.unknownOutcome }); } catch {} }
+    // An op that was in flight when a daemon died comes back 200 with no
+    // result. Returned as-is it reads as a command that printed nothing and
+    // succeeded. It is the one case the model MUST be told about.
+    if (j.unknownOutcome) throw unknown(j.error ?? "the outcome of this operation is unknown; it was not re-run");
+    return j;
   }
 
   const fs = async (op, payload) => {

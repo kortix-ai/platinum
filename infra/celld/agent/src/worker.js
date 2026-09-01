@@ -156,8 +156,13 @@ export class AgentCell {
       status     TEXT,
       out        TEXT,
       started_at INTEGER,
-      ended_at   INTEGER
+      ended_at   INTEGER,
+      replayed   INTEGER DEFAULT 0
     )`);
+    // Added after the ops table shipped, so existing cells need it too. A cell
+    // carries its SQLite across deployments; CREATE TABLE IF NOT EXISTS would
+    // leave an old cell without the column and every ledger write would fail.
+    try { this.sql.exec("ALTER TABLE ops ADD COLUMN replayed INTEGER DEFAULT 0"); } catch { /* already there */ }
     // WHAT THE SESSION ACTUALLY COST. Estimated tokens are a planning number;
     // this is the bill.
     //
