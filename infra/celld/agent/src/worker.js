@@ -44,7 +44,8 @@ globalThis.atob = (input) => {
 };
 
 import { Agent } from "@earendil-works/pi-agent-core";
-import { piTools, piToolsPlatinum } from "./pitools.js";
+import { executionEnvFor, piTools, piToolsPlatinum } from "./pitools.js";
+import { invokeSkill, loadWorkspaceSkills, withSkills } from "./skills.js";
 import { platinumTools } from "./tools.platinum.js";
 import { providerStream, resolveModel, scriptedStream, supportedProviders } from "./model.js";
 import { SUMMARY_PROMPT, compactionState, maybeCompact } from "./compaction.js";
@@ -269,7 +270,8 @@ export class AgentCell {
     this.broadcast({ type: "turn_started", turn: next.i, text: String(next.text).slice(0, 120) });
     try {
       const script = next.script ? JSON.parse(next.script) : undefined;
-      const agent = this.buildAgent(sessionId, script);
+      const { block } = await this.skills();
+      const agent = this.buildAgent(sessionId, script, withSkills(SYSTEM_PROMPT, block));
       this.saveMessage("user", { role: "user", content: [{ type: "text", text: next.text }] });
       await agent.prompt(next.text);
       const compacted = await this.compactIfNeeded(sessionId, streamFnOf(agent), agent.state.model, next.window || undefined);
@@ -324,7 +326,23 @@ export class AgentCell {
   // `script` overrides env.SCRIPT for one call. Only the scripted model reads it,
   // so it is a test affordance and not a way to steer a real model: with an API
   // key present the argument is ignored entirely.
-  buildAgent(sessionId, script) {
+  // THE WORKSPACE'S SKILLS, LOADED ONCE PER LIVE CELL.
+  //
+  // Loading walks the skills directory: 19 round trips for two skills. Per turn
+  // that is a few hundred milliseconds of latency buying nothing, because the
+  // workspace rarely changes underneath a session. Held in memory rather than
+  // SQLite deliberately — an evicted cell rebuilds it on wake, which is also
+  // how a skill added since the cell started gets picked up.
+  async skills({ reload = false } = {}) {
+    if (this.skillsCache && !reload) return this.skillsCache;
+    this.skillsCache = await loadWorkspaceSkills(
+      this.env,
+      (opId) => executionEnvFor(this.env, "skills", opId),
+    );
+    return this.skillsCache;
+  }
+
+  buildAgent(sessionId, script, systemPrompt = SYSTEM_PROMPT) {
     const configured = modelConfig(this.env);
     const streamFn = configured
       ? configured.streamFn
@@ -335,7 +353,7 @@ export class AgentCell {
       sessionId,
       getApiKey: configured?.getApiKey,
       initialState: {
-        systemPrompt: SYSTEM_PROMPT,
+        systemPrompt,
         model: configured?.model ?? SCRIPTED_MODEL,
         tools: toolsFor(this.env, sessionId, this.sql),
         messages: this.loadMessages(),
@@ -492,8 +510,39 @@ export class AgentCell {
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
+    // WHAT SKILLS THIS CELL CAN SEE, and why one is missing.
+    //
+    // A skill with broken frontmatter is skipped with a diagnostic, and without
+    // a way to read those the only symptom is a model that never uses a skill
+    // somebody swears they wrote. `?reload=1` re-reads the workspace, which
+    // matters because the agent can WRITE skills into it.
+    if (url.pathname === "/skills") {
+      const reload = url.searchParams.get("reload") === "1";
+      const { skills, diagnostics, dirs } = await this.skills({ reload });
+      return Response.json({
+        dirs,
+        skills: skills.map((sk) => ({ name: sk.name, description: sk.description, path: sk.filePath, bytes: sk.content.length })),
+        diagnostics,
+      });
+    }
+
     if (url.pathname === "/prompt" && req.method === "POST") {
-      const { text, script, contextWindow } = await req.json();
+      const body = await req.json();
+      const { script, contextWindow } = body;
+      let { text } = body;
+      // EXPLICIT INVOCATION: /prompt {skill, text}. pi formats the invocation
+      // itself, so a named skill enters the conversation the way pi's own
+      // harness enters it rather than as prose this cell invented.
+      if (body.skill) {
+        const { skills } = await this.skills();
+        const invocation = invokeSkill(skills, body.skill, text);
+        // 404 rather than sending the model a prompt about a skill that is not
+        // there: a typo'd skill name should fail loudly at the caller.
+        if (!invocation) {
+          return Response.json({ error: `no such skill: ${body.skill}`, available: skills.map((sk) => sk.name) }, { status: 404 });
+        }
+        text = invocation;
+      }
       // ASYNC BY REQUEST, because holding a connection open for a whole agent
       // turn is the wrong shape and celld 0.4.0 makes that concrete.
       //
@@ -527,7 +576,8 @@ export class AgentCell {
       // transcript) after the previous turn has finished writing it, or it
       // starts from a context that is already out of date.
       const result = this.tail.then(async () => {
-        const agent = this.buildAgent(sessionId, script);
+        const { block } = await this.skills();
+        const agent = this.buildAgent(sessionId, script, withSkills(SYSTEM_PROMPT, block));
         // The user message is persisted BEFORE the model runs. If the turn dies
         // mid-flight the prompt is still in the transcript, so a resume continues
         // rather than silently dropping what the user asked for.

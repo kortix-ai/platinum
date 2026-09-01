@@ -90,6 +90,32 @@ function adapt(tool, envFor, log) {
   };
 }
 
+/**
+ * The ExecutionEnv for this deployment, bound to an op prefix.
+ *
+ * Shared by the tools and by skill loading so that skills are read over exactly
+ * the backend the tools write through — a cell whose tools reach a sandbox must
+ * not be reading its skills from somewhere else.
+ */
+export function executionEnvFor(env, sessionId, opId, onOp) {
+  if (env.PT_API_URL && env.PT_SANDBOX_KEY && env.PT_WORKSPACE_ID) {
+    return platinumExecutionEnv({
+      apiUrl: env.PT_API_URL,
+      key: env.PT_SANDBOX_KEY,
+      sandboxId: env.PT_WORKSPACE_ID,
+      cwd: env.PT_WORKSPACE_CWD || "/home/user",
+    });
+  }
+  return remoteExecutionEnv({
+    base: env.TOOL_DAEMON_URL,
+    token: env.TOOL_DAEMON_TOKEN,
+    sessionId,
+    cwd: "/work",
+    opId,
+    onOp,
+  });
+}
+
 export function piTools(env, sessionId, sql) {
   const envFor = (toolCallId, onOp) => remoteExecutionEnv({
     base: env.TOOL_DAEMON_URL,

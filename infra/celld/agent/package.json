@@ -25,6 +25,7 @@
     "persist": "node test/daemon-persist.mjs",
     "opid": "node test/opid-identity.mjs",
     "cancel": "node test/cancel-logic.mjs",
+    "skills": "node test/skills-logic.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs"
   },
   "dependencies": {

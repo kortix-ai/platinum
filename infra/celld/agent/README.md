@@ -465,6 +465,32 @@ and kept the old value. Repointing `PT_WORKSPACE_ID` at another sandbox, or
 rotating `PT_SANDBOX_KEY`, silently did not apply. The container now carries a
 hash of its vars — hashed, because the label is readable by anyone on the host.
 
+## Skills, from the workspace
+
+pi ships the whole loader — it walks the directory, parses `SKILL.md`
+frontmatter, honours ignore files, reports diagnostics — and it takes an
+`ExecutionEnv`, which is the interface this cell already implements. So skills
+come from the workspace over whichever backend is configured, with no filesystem
+in the isolate and nothing re-implemented here.
+
+`GET /skills` lists what the cell can see, with the diagnostics. Without those,
+a skill with broken frontmatter is invisible: the only symptom is a model that
+never uses a skill somebody swears they wrote.
+
+**Only the name, description and path reach the system prompt** — never the
+content. The model reads a skill with its own read tool when a task matches it.
+Two skills cost about 670 characters of prompt however long the skills are.
+
+**Loading is cached per live cell**, because it costs 19 round trips for two
+skills and the workspace rarely changes under a session. `?reload=1` re-reads,
+and that path has a trap worth naming: loading LISTS and READS through the
+daemon, which caches every op by id. A fixed op prefix would replay the first
+load's reads forever — edit a `SKILL.md`, reload, get the old text back. The
+prefix is fresh per load precisely so a reload is a reload.
+
+`POST /prompt {skill, text}` invokes one by name, formatted by pi rather than by
+prose this cell invented. An unknown name is a 404 listing what does exist.
+
 ## Cancelling a turn
 
 pi's bash tool is handed an abort signal and honours it — for its own return
