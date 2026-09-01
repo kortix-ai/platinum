@@ -160,11 +160,22 @@ echo "== 7. concurrent prompts to one cell do not interleave =="
 # produced every user message first and every turn afterwards — not a
 # conversation, and each agent had already read a transcript missing the others.
 CS="${SESSION}-conc"
+# ASYNC, which is the shape a durable agent wants and the only shape celld
+# 0.4.0 accepts: it closes concurrent in-flight requests to one Durable Object
+# (measured: one 200, five "connection closed before message completed"), while
+# 0.3.0 held them. Queued turns are rows plus an alarm, so ordering survives an
+# eviction as well as a disconnect.
 for i in 1 2 3 4 5 6; do
-  cell "/prompt?c=${CS}" -X POST -H 'content-type: application/json' \
+  cell "/prompt?c=${CS}&async=1" -X POST -H 'content-type: application/json' \
     -d "{\"text\":\"p${i}\",\"script\":[{\"tool\":\"bash\",\"id\":\"z${i}\",\"args\":{\"command\":\"sleep 0.15; echo done${i}\"}},{\"text\":\"ok${i}\"}]}" >/dev/null &
 done
 wait
+# Drain the queue before judging the transcript.
+for _ in $(seq 1 120); do
+  LEFT=$(cell "/turns?c=${CS}" | pyjson "print(sum(1 for t in d['turns'] if t['status'] in ('pending','running')))")
+  [ "$LEFT" = "0" ] && break
+  sleep 0.5
+done
 PATTERN=$(cell "/history?c=${CS}" | pyjson "
 import re
 seq=[]

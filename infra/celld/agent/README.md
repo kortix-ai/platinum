@@ -201,7 +201,7 @@ So [`../RUNBOOK.md`](../RUNBOOK.md)'s "a redeploy does not reach a running cell"
 is true of the version we pin and **false of the next one**. Worth knowing before
 someone plans a rollout around it.
 
-**The blocker is concurrency.** Six concurrent prompts to ONE cell:
+**The blocker was concurrency, and it is now solved.** Six concurrent prompts to ONE cell:
 
 | | 0.3.0 | 0.4.0 |
 |---|---|---|
@@ -219,10 +219,32 @@ promise chain that orders turns, and answers 202 immediately — the transcript 
 in SQLite either way, so a client that disconnects loses nothing. On 0.3.0 that
 works: six concurrent async prompts, 24 messages, six clean turns.
 
-On 0.4.0 the async path is accepted but the queued work does not finish — the
-runtime stops it once the response is sent, and neither `waitUntil` nor a held
-request is the answer there. **That is the open question for an upgrade**, and it
-is a design question, not a flag.
+The first async attempt returned 202 and then did nothing on 0.4.0: the runtime
+stops work once the response is sent, and neither `waitUntil` nor a held request
+changes that. **The answer is an alarm.**
+
+Turns are now rows in a `turns` table plus `storage.setAlarm()`. The alarm
+handler is the only thing that runs a turn, so ordering is a `SELECT ... ORDER BY
+i LIMIT 1` rather than a closure someone has to keep alive — and it survives an
+eviction, a disconnect and a restart, none of which a promise chain does.
+
+**Both versions now pass all nine claims**, so the upgrade is unblocked.
+
+Two bugs on the way, both found by running it on both versions:
+
+* The claim guarded against two alarms taking the same turn, which is not the
+  failure. Six concurrent alarms each took a *different* pending turn and ran
+  them in parallel — the exact interleaving the queue exists to prevent. The
+  condition has to be global: `NOT EXISTS (... status='running')` inside the same
+  `UPDATE`, which is atomic against other JS because the isolate is
+  single-threaded and the call does not await.
+* That bug was invisible on 0.4.0, which serialises alarm invocations, and only
+  appeared on 0.3.0, which does not. Testing one version would have shipped it.
+
+A turn found `running` from a previous life is marked **interrupted, never
+re-run**. The op ledger protects a repeated tool call only because the id is
+stable; asking the model again mints NEW toolCallIds, so every command would
+execute a second time with no idempotency at all.
 
 ## What boots what
 

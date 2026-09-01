@@ -137,7 +137,103 @@ export class AgentCell {
       started_at INTEGER,
       ended_at   INTEGER
     )`);
+    // THE TURN QUEUE. Durable, because a promise chain is not.
+    //
+    // Prompts were ordered by an in-memory promise chain, which works only while
+    // the isolate lives and only while a caller holds the connection. Both
+    // assumptions broke: celld 0.4.0 closes concurrent requests to one cell, and
+    // an evicted isolate loses everything queued behind it.
+    //
+    // Rows plus an alarm survive both. The alarm handler is the only thing that
+    // runs a turn, so ordering is a SELECT ... ORDER BY i LIMIT 1 rather than a
+    // closure someone must keep alive.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS turns (
+      i          INTEGER PRIMARY KEY AUTOINCREMENT,
+      text       TEXT NOT NULL,
+      script     TEXT,
+      window     INTEGER,
+      status     TEXT NOT NULL,
+      error      TEXT,
+      created_at INTEGER NOT NULL,
+      started_at INTEGER,
+      ended_at   INTEGER
+    )`);
     this.ready = true;
+  }
+
+  // Runs queued turns, one at a time, and reschedules while work remains.
+  async alarm() {
+    this.init();
+    const sessionId = this.state.id?.toString?.() ?? "default";
+
+    // A turn left 'running' means the cell died mid-turn. DO NOT re-run it.
+    //
+    // The op ledger protects a REPEATED tool call, but only because the id is
+    // stable. Re-running a turn asks the model again, and the model mints NEW
+    // toolCallIds — so every command would execute a second time with no
+    // idempotency at all. Marking it interrupted keeps that decision with
+    // whoever can actually make it.
+    // Only turns from a PREVIOUS life: a turn claimed by a concurrent alarm in
+    // this one is legitimately running. started_at older than this handler's
+    // start is the discriminator.
+    const bootAt = Date.now();
+    this.sql.exec(
+      `UPDATE turns SET status='interrupted', error='the cell died while this turn was running', ended_at=?
+        WHERE status='running' AND (started_at IS NULL OR started_at < ?)`,
+      bootAt, bootAt - 300_000,
+    );
+
+    // CLAIM ATOMICALLY. Two alarm invocations can overlap — measured: on celld
+    // 0.3.0 six queued turns ran concurrently and produced the same interleaved
+    // transcript the promise chain was added to prevent (0.4.0 serialises them,
+    // so a SELECT-then-UPDATE looked correct there).
+    //
+    // A conditional UPDATE carrying a unique token is the claim: whoever's token
+    // lands owns the turn, and everyone else reads back nothing and leaves.
+    const token = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    // ONE TURN AT A TIME PER CELL, not one claimant per row.
+    //
+    // The first version guarded only against two alarms taking the SAME turn,
+    // which is not the failure: six concurrent alarms each took a DIFFERENT
+    // pending turn and ran them in parallel, producing exactly the interleaved
+    // transcript this queue exists to prevent (all six user messages, then all
+    // six turns).
+    //
+    // `NOT EXISTS (... status='running')` inside the same statement is the
+    // serialisation. A single SQLite UPDATE is atomic with respect to other JS
+    // here — the isolate is single-threaded and this call does not await — so
+    // the check and the claim cannot be split by a concurrent alarm.
+    this.sql.exec(
+      `UPDATE turns SET status='running', started_at=?, error=?
+        WHERE i = (SELECT MIN(i) FROM turns WHERE status='pending')
+          AND status='pending'
+          AND NOT EXISTS (SELECT 1 FROM turns WHERE status='running')`,
+      Date.now(), token,
+    );
+    const next = this.sql.exec("SELECT * FROM turns WHERE status='running' AND error=?", token).toArray()[0];
+    if (!next) return;   // another alarm claimed it
+    // `error` was borrowed as the claim slot; clear it so a real failure is not
+    // confused with a token.
+    this.sql.exec("UPDATE turns SET error=NULL WHERE i=?", next.i);
+    try {
+      const script = next.script ? JSON.parse(next.script) : undefined;
+      const agent = this.buildAgent(sessionId, script);
+      this.saveMessage("user", { role: "user", content: [{ type: "text", text: next.text }] });
+      await agent.prompt(next.text);
+      const compacted = await this.compactIfNeeded(sessionId, streamFnOf(agent), agent.state.model, next.window || undefined);
+      if (compacted) this.broadcast({ type: "compacted", ...compacted });
+      this.sql.exec("UPDATE turns SET status='done', ended_at=? WHERE i=?", Date.now(), next.i);
+    } catch (e) {
+      this.sql.exec("UPDATE turns SET status='error', error=?, ended_at=? WHERE i=?",
+        String(e?.message ?? e), Date.now(), next.i);
+    }
+
+    // Reschedule while anything is still pending. Immediate rather than delayed:
+    // the queue is the only ordering mechanism, so a gap is latency for no gain.
+    // Reschedule while anything is still pending. The alarm that finds another
+    // turn running will simply leave, so an extra wake costs nothing.
+    const more = this.sql.exec("SELECT COUNT(*) AS n FROM turns WHERE status='pending'").toArray()[0].n;
+    if (more > 0) await this.state.storage.setAlarm(Date.now() + 1);
   }
 
   loadMessages() {
@@ -283,6 +379,18 @@ export class AgentCell {
       // queues it behind the same promise chain that orders turns, and answers
       // immediately. The caller watches /history or the WebSocket.
       const wantsAsync = url.searchParams.get("async") === "1";
+      if (wantsAsync) {
+        // Persist, then wake. Nothing runs on this request's back: the work
+        // happens in the alarm, which the runtime is willing to run after the
+        // response and after an eviction.
+        this.sql.exec(
+          "INSERT INTO turns(text, script, window, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+          text, script ? JSON.stringify(script) : null, Number(contextWindow ?? 0), Date.now(),
+        );
+        const row = this.sql.exec("SELECT MAX(i) AS i FROM turns").toArray()[0];
+        await this.state.storage.setAlarm(Date.now() + 1);
+        return Response.json({ ok: true, accepted: true, turn: row.i }, { status: 202 });
+      }
       // Queued as ONE unit: the agent must be built (and therefore read the
       // transcript) after the previous turn has finished writing it, or it
       // starts from a context that is already out of date.
@@ -300,17 +408,7 @@ export class AgentCell {
       // The chain must survive a failed turn, or one error wedges the session
       // for good. Errors still reach the caller through `result`.
       this.tail = result.then(() => undefined, () => undefined);
-      if (wantsAsync) {
-        // waitUntil, or the runtime is entitled to stop the work the moment the
-        // response is sent — which is exactly what happened: six prompts
-        // accepted with 202 and one message in the transcript afterwards. A
-        // Durable Object only keeps running what it has been told to wait for.
-        this.state.waitUntil?.(result);
-        // Errors still reach the ledger and the transcript; nothing is silently
-        // dropped just because nobody is holding the connection.
-        result.catch(() => undefined);
-        return Response.json({ ok: true, accepted: true }, { status: 202 });
-      }
+
       return Response.json({ ok: true, messages: await result });
     }
 
@@ -374,6 +472,10 @@ export class AgentCell {
         cost,
         settings: st.settings,
       });
+    }
+
+    if (url.pathname === "/turns") {
+      return Response.json({ turns: [...this.sql.exec("SELECT * FROM turns ORDER BY i")] });
     }
 
     if (url.pathname === "/ops") {
