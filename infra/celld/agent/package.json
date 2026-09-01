@@ -17,7 +17,8 @@
     "test": "./test/all.sh",
     "safety": "node test/daemon-safety.mjs",
     "cell": "node --experimental-sqlite test/cell-logic.mjs",
-    "models": "node test/model-logic.mjs"
+    "models": "node test/model-logic.mjs",
+    "ctl": "node test/celldctl-logic.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

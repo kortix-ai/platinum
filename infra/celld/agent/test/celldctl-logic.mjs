@@ -1,0 +1,110 @@
+// THE SECRET HANDLING, tested — because it was wrong once and shipped.
+//
+// celldctl decides what reaches the bucket. `celld deploy` uploads
+// wrangler.json's vars into the deployment manifest, so anything left in that
+// file is stored, versioned, and readable by anything with bucket access. Three
+// manifests once held a complete ChatGPT OAuth JWT because of one line here.
+//
+// The fix was to send credentials as CELLD_VAR_* on the node instead. Nothing
+// stopped it coming back until this file existed.
+//
+// Pure logic: a JSON file in, a JSON file out. No Docker, no celld, no bucket.
+import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+const HERE = new URL(".", import.meta.url).pathname;
+const WRANGLER = `${HERE}../wrangler.json`;
+const AUTH = `${HERE}../auth.json`;
+const BACKUP = `${HERE}../wrangler.json.testbak`;
+const AUTH_BACKUP = `${HERE}../auth.json.testbak`;
+
+let bad = 0;
+const check = (name, cond, detail = "") => {
+  if (cond) console.log(`  ok    ${name}`);
+  else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
+};
+
+// Restore whatever was here, whatever happens — this test writes real files.
+copyFileSync(WRANGLER, BACKUP);
+const hadAuth = existsSync(AUTH);
+if (hadAuth) copyFileSync(AUTH, AUTH_BACKUP);
+const restore = () => {
+  copyFileSync(BACKUP, WRANGLER); unlinkSync(BACKUP);
+  if (hadAuth) { copyFileSync(AUTH_BACKUP, AUTH); unlinkSync(AUTH_BACKUP); }
+  else if (existsSync(AUTH)) unlinkSync(AUTH);
+};
+process.on("exit", restore);
+
+const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
+const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
+const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
+
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs } =
+  await import("../celldctl.mjs");
+
+// ── an API key from the environment ─────────────────────────────────────────
+process.env.MODEL_API_KEY = "sk-super-secret-value";
+delete process.env.PT_AGENT_SCRIPTED;
+if (existsSync(AUTH)) unlinkSync(AUTH);
+
+let summary = syncWorkerVars();
+check("the credential is used", /openai|anthropic|codex|google|groq/i.test(summary), summary);
+check("the summary says it did NOT go to the bucket", /CELLD_VAR/.test(summary), summary);
+
+let leaked = Object.entries(vars()).filter(([k, v]) => SECRETISH.test(k) && !ALLOWED.has(k) && v);
+check("no secret-shaped var with a value is written to wrangler.json",
+  leaked.length === 0, JSON.stringify(leaked));
+check("MODEL_API_KEY is absent from the deployment config",
+  !("MODEL_API_KEY" in vars()), JSON.stringify(Object.keys(vars())));
+check("TOOL_DAEMON_TOKEN is absent from the deployment config",
+  !("TOOL_DAEMON_TOKEN" in vars()), JSON.stringify(Object.keys(vars())));
+check("the non-secret vars ARE written, so the worker is configured",
+  typeof vars().MODEL_PROVIDER === "string" && typeof vars().TOOL_DAEMON_URL === "string",
+  JSON.stringify(vars()));
+
+// ── the credential still reaches the node ───────────────────────────────────
+const env = dockerEnv();
+const joined = env.join(" ");
+check("the credential rides CELLD_VAR_MODEL_API_KEY on the container",
+  joined.includes("CELLD_VAR_MODEL_API_KEY=sk-super-secret-value"), joined.slice(0, 120));
+check("the daemon token rides CELLD_VAR_TOOL_DAEMON_TOKEN too",
+  /CELLD_VAR_TOOL_DAEMON_TOKEN=/.test(joined));
+check("the node id is passed, since celld routes a cell by it",
+  /CELLD_NODE=/.test(joined));
+
+// ── a subscription login instead of a key ───────────────────────────────────
+delete process.env.MODEL_API_KEY;
+writeFileSync(AUTH, JSON.stringify({
+  "openai-codex": { type: "oauth", access: "oauth-access-token-value", refresh: "r", expires: Date.now() + 3_600_000 },
+}, null, 2));
+check("an oauth login is read from auth.json's `access` field",
+  oauthTokenFor("openai-codex") === "oauth-access-token-value", String(oauthTokenFor("openai-codex")));
+check("a provider with no login yields nothing",
+  oauthTokenFor("anthropic") === undefined, String(oauthTokenFor("anthropic")));
+
+summary = syncWorkerVars();
+check("a subscription login is used when there is no API key",
+  /CELLD_VAR/.test(summary) && !/scripted/.test(summary), summary);
+leaked = Object.entries(vars()).filter(([k, v]) => SECRETISH.test(k) && !ALLOWED.has(k) && v);
+check("the oauth token does not reach wrangler.json either", leaked.length === 0, JSON.stringify(leaked));
+
+// ── the test pin ────────────────────────────────────────────────────────────
+process.env.PT_AGENT_SCRIPTED = "1";
+summary = syncWorkerVars();
+check("PT_AGENT_SCRIPTED=1 forces the scripted model even with a login present",
+  /scripted/.test(summary), summary);
+check("and blanks the provider, so no real model can be reached",
+  vars().MODEL_PROVIDER === "", JSON.stringify(vars().MODEL_PROVIDER));
+check("the credential is empty under the pin",
+  dockerEnv().join(" ").includes("CELLD_VAR_MODEL_API_KEY="), "");
+check("a pinned run still cannot leak a secret",
+  Object.entries(vars()).filter(([k, v]) => SECRETISH.test(k) && !ALLOWED.has(k) && v).length === 0);
+delete process.env.PT_AGENT_SCRIPTED;
+
+// ── the celld invocation ────────────────────────────────────────────────────
+const args = celldArgs().join(" ");
+for (const flag of ["--bucket", "--endpoint", "--region", "--listen", "--internal-listen", "--advertise"]) {
+  check(`celld is invoked with ${flag}`, args.includes(flag), args.slice(0, 100));
+}
+
+console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");
+process.exit(bad ? 1 : 0);

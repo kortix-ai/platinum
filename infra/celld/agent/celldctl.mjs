@@ -380,5 +380,17 @@ function cmdStatus() {
   }
 }
 
-({ up: cmdUp, deploy: cmdDeploy, restart: cmdRestart, down: cmdDown, status: cmdStatus, purge: cmdPurge }[cmd]
-  ?? (() => die(`unknown command '${cmd}'`)))();
+// Only dispatch when RUN, so the pure parts can be imported and tested. The
+// secret handling lives here — syncWorkerVars decides what reaches the bucket —
+// and it was wrong once already: the credential went into wrangler.json and
+// `celld deploy` uploaded it. That is worth a test, and a test needs an import.
+//
+// `import.meta.main` is undefined in Node (it is a Bun/Deno thing), so compare
+// the module URL to argv[1] — the same mistake build-images.mjs made.
+const isMain = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
+if (isMain) {
+  ({ up: cmdUp, deploy: cmdDeploy, restart: cmdRestart, down: cmdDown, status: cmdStatus, purge: cmdPurge }[cmd]
+    ?? (() => die(`unknown command '${cmd}'`)))();
+}
+
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, CFG };
