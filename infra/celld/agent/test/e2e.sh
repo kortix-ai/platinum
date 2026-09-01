@@ -213,72 +213,7 @@ else
   fail "credential values in the bucket: $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')"
 fi
 
-echo "== 9. the PLATINUM tool backend: the platform's own API =="
-# The daemon was a parallel exec service next to one the platform already has.
-# These claims drive the real routes — /exec, /files, /files/list, /files/grep —
-# against test/platinum-stub.mjs, which implements the contracts as
-# apps/api/src/api/sandboxes.ts defines them (cmd as string OR argv, timeout_ms
-# not seconds, the command's own failure inside `result`, `..` rejected).
-lsof -ti tcp:7098 | xargs kill -9 2>/dev/null || true
-rm -rf /tmp/platinum-stub-work
-SANDBOX_ID=sbx_workspace SANDBOX_KEY=pt_live_stubkey PORT=7098 node test/platinum-stub.mjs >/tmp/stub.log 2>&1 &
-STUB_PID=$!
-for _ in $(seq 1 40); do grep -q 'platinum-stub' /tmp/stub.log 2>/dev/null && break; sleep 0.1; done
-
-export PT_API_URL=http://host.docker.internal:7098
-export PT_SANDBOX_KEY=pt_live_stubkey
-export PT_WORKSPACE_ID=sbx_workspace
-start_cell || fail "cell did not come up on the platinum backend"
-BACKEND=$(cell "/model?c=x" | pyjson "print(d['tools']['backend'])")
-[ "$BACKEND" = "platinum" ] || fail "backend is ${BACKEND}, not platinum"
-
-PS="${SESSION}-plat"
-cell "/prompt?c=${PS}" -X POST -H 'content-type: application/json' -d '{
- "text":"exercise","script":[
-  {"tool":"write","id":"pw1","args":{"path":"src/app.py","content":"import os\nSECRET_MARKER = 1\nprint(\"hi\")"}},
-  {"tool":"bash","id":"pb1","args":{"command":"python3 src/app.py"}},
-  {"tool":"read","id":"pr1","args":{"path":"src/app.py","offset":1,"limit":1}},
-  {"tool":"list","id":"pl1","args":{"path":"/"}},
-  {"tool":"grep","id":"pg1","args":{"pattern":"SECRET_MARKER"}},
-  {"text":"done"}]}' >/dev/null
-RES=$(cell "/history?c=${PS}" | pyjson "
-out=[]
-for m in d['messages']:
-    if m['role']=='toolResult':
-        c=m['message'].get('content') or [{}]
-        out.append((c[0].get('text') or '').strip().replace(chr(10),' '))
-print('|'.join(out))")
-case "$RES" in
-  "wrote src/app.py|hi  [exit 0]|SECRET_MARKER = 1|d src|/src/app.py:2: SECRET_MARKER = 1")
-    pass "write, bash, read, list and grep all ran through Platinum's API" ;;
-  *) fail "platinum backend returned: ${RES}" ;;
-esac
-
-echo "== 10. a sandbox-scoped key cannot reach another sandbox =="
-# sandboxScope.ts exists so an agent can be handed a credential that "cannot
-# touch the rest of the org". Point the cell at a different sandbox id and the
-# platform refuses — and the op ledger records the failure rather than losing it.
-export PT_WORKSPACE_ID=sbx_someone_else
-start_cell || fail "cell did not restart"
-CS2="${SESSION}-confine"
-cell "/prompt?c=${CS2}" -X POST -H 'content-type: application/json' \
-  -d '{"text":"try","script":[{"tool":"bash","id":"cf1","args":{"command":"echo SHOULD_NOT_RUN"}},{"text":"done"}]}' >/dev/null
-REFUSAL=$(cell "/history?c=${CS2}" | pyjson "
-out=''
-for m in d['messages']:
-    if m['role']=='toolResult':
-        c=m['message'].get('content') or [{}]
-        out=(c[0].get('text') or '')
-print(out[:120])")
-LEDGER=$(cell "/ops?c=${CS2}" | pyjson "print(','.join(o['status'] for o in d['ops']))")
-case "$REFUSAL" in
-  *403*sandbox_scope*) [ "$LEDGER" = "error" ] \
-      && pass "refused with the platform's own sandbox_scope, and the op is recorded failed" \
-      || fail "refused, but the ledger says '${LEDGER}' rather than error" ;;
-  *) fail "expected a scope refusal, got: ${REFUSAL}" ;;
-esac
-unset PT_API_URL PT_SANDBOX_KEY PT_WORKSPACE_ID
-kill "$STUB_PID" 2>/dev/null || true
-
 echo
-echo "all ten claims hold."
+echo "all eight claims hold."
+echo "(the Platinum tool backend is test/platinum.sh — run it separately)"
+
