@@ -21,7 +21,8 @@
     "ctl": "node test/celldctl-logic.mjs",
     "deploy-contract": "node test/deploy-contract.mjs",
     "fixture": "node test/build-and-model.mjs",
-    "execenv": "node test/execenv-logic.mjs"
+    "execenv": "node test/execenv-logic.mjs",
+    "persist": "node test/daemon-persist.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",

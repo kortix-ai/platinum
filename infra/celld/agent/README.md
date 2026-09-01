@@ -503,8 +503,14 @@ Two things came out of it that are worth keeping regardless:
 
 ## What this is not
 
-- **The daemon's ledger is in memory.** A daemon restart forgets it, so a retry
-  spanning that restart *will* re-run. Persisting it is a SQLite file.
+- **The daemon's ledger is on disk** (`.ledger.sqlite` in the work root).
+  Completed results replay across a daemon restart; an op that was *in flight*
+  when the daemon died is answered as an unknown outcome and never re-run — the
+  same rule the cell applies from its side. Testing this found a second bug: a
+  mistyped route returned 404 with a plain `return`, so the in-flight
+  registration and the `running` row leaked, and every later retry of that id
+  hung on a promise nobody owned. Routes are now validated before anything is
+  registered.
 - **The daemon is the security boundary** and belongs in a container. It is now
   tested like one (`npm run safety`, 15 claims, no Docker), and that testing
   found two real holes:

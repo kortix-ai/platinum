@@ -11,12 +11,21 @@
 // Without the cache that retry re-runs the command — `rm -rf build && ...` twice.
 // With it, the retry returns the first result and nothing runs again.
 //
-// The ledger is in memory here, which is honest for a prototype and wrong for
-// production: restarting the daemon forgets it, so a retry that spans a daemon
-// restart WILL re-run. Persisting it is a SQLite file and a day's work; the
-// shape of the fix does not change.
+// THE LEDGER IS ON DISK. It was in memory, and the header admitted what that
+// cost: a daemon restart forgot every op, so a retry spanning the restart
+// re-ran the command. A cell is restarted in seconds after a crash; a daemon
+// that forgets in the same window is the double execution the whole design
+// exists to prevent, reintroduced one layer down.
+//
+// SQLite in the work root. Completed results are replayed from it across
+// restarts. An op that was IN FLIGHT when the daemon died is a different
+// case: its promise cannot be persisted, and its outcome is unknown. Such a row
+// is answered with an explicit unknown-outcome response, never re-run — the
+// same rule the cell applies from its side.
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { appendFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, dirname, join, normalize, resolve } from "node:path";
 
@@ -24,8 +33,31 @@ const PORT = Number(process.env.PORT ?? 7070);
 const TOKEN = process.env.TOKEN ?? "dev-token";
 const ROOT = process.env.WORK_ROOT ?? "/tmp/agent-cell-work";
 
-/** opId -> result. See the note above about what this does NOT survive. */
-const seen = new Map();
+/** The durable op ledger: opId -> result JSON, plus a status for the in-flight case. */
+let ledgerDb = null;
+function ledger() {
+  if (ledgerDb) return ledgerDb;
+  mkdirSync(ROOT, { recursive: true });
+  ledgerDb = new DatabaseSync(join(ROOT, ".ledger.sqlite"));
+  ledgerDb.exec(`CREATE TABLE IF NOT EXISTS ops (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT, started_at INTEGER NOT NULL, ended_at INTEGER)`);
+  return ledgerDb;
+}
+
+// Anything still 'running' when a daemon STARTS was in flight when the last
+// one died. Its outcome is unknown and stays that way; mark it so a retry is
+// answered honestly instead of executed again. This runs in createDaemon(),
+// not in the lazy opener, because it belongs to a daemon's lifetime — a second
+// daemon in the same process (as the tests do) is a second life.
+function sweepInterrupted() {
+  ledger().prepare("UPDATE ops SET status='unknown', ended_at=? WHERE status='running'").run(Date.now());
+}
+const seen = {
+  get: (id) => { const r = ledger().prepare("SELECT status, result FROM ops WHERE id=?").get(id); return r ? { status: r.status, result: r.result ? JSON.parse(r.result) : null } : null; },
+  begin: (id) => ledger().prepare("INSERT OR IGNORE INTO ops(id, status, started_at) VALUES (?, 'running', ?)").run(id, Date.now()),
+  finish: (id, result) => ledger().prepare("UPDATE ops SET status='done', result=?, ended_at=? WHERE id=?").run(JSON.stringify(result), Date.now(), id),
+  abandon: (id) => ledger().prepare("DELETE FROM ops WHERE id=? AND status='running'").run(id),
+};
 /**
  * opId -> the promise of a call that is STILL RUNNING.
  *
@@ -183,6 +215,7 @@ async function fsOp(sessionId, body) {
 }
 
 export function createDaemon() {
+  sweepInterrupted();
   return createServer(async (req, res) => {
     // Declared out here so the catch can clear the in-flight registration. An
     // entry left behind makes every future retry of that id wait on a promise
@@ -206,7 +239,15 @@ export function createDaemon() {
       if (!opId) return json(res, 400, { error: "opId is required — it is what makes a retry safe" });
 
       // THE IDEMPOTENCY GATE. Before any work, for every route.
-      if (seen.has(opId)) return json(res, 200, { ...seen.get(opId), replayed: true });
+      const prior = seen.get(opId);
+      if (prior?.status === "done") return json(res, 200, { ...prior.result, replayed: true });
+      if (prior?.status === "unknown") {
+        // In flight when a previous daemon died. Do NOT run it again.
+        return json(res, 200, {
+          unknownOutcome: true,
+          error: "this op was in flight when the daemon last stopped; its outcome is unknown and it will not be re-run",
+        });
+      }
       // SINGLE FLIGHT. A retry that arrives while the original is still running
       // waits for it rather than starting a second execution.
       if (inflight.has(opId)) {
@@ -220,8 +261,20 @@ export function createDaemon() {
       // register. Measured: three retries, TWO executions.
       //
       // Nothing may await between the check above and this line.
+      // VALIDATE THE ROUTE BEFORE REGISTERING ANYTHING. The 404 below is a
+      // `return`, not a throw, so the catch that clears the in-flight entry
+      // never ran for it: the promise was never settled, the ledger row stayed
+      // 'running', and every later retry of that opId hung on a promise nobody
+      // owned — found as a HeadersTimeoutError on the retry after a mistyped
+      // route. Then the next daemon marked the row 'unknown' and the id was
+      // poisoned for good. Registration is a commitment; commit only to work
+      // that will actually be attempted.
+      if (!["/exec", "/read", "/write", "/fs"].includes(url.pathname)) {
+        return json(res, 404, { error: "no such route" });
+      }
       currentOp = opId;
       inflight.set(opId, new Promise((r) => { settle = r; }));
+      seen.begin(opId);
 
       const cwd = workdirFor(sessionId);
       await mkdir(cwd, { recursive: true });
@@ -240,7 +293,7 @@ export function createDaemon() {
             const buf = await readFile(await safePath(sessionId, body.path));
             result = { base64: buf.toString("base64"), bytes: buf.length };
           } catch (e) { result = { error: String(e.message ?? e), code: e.code }; }
-          seen.set(opId, result); inflight.delete(opId); settle(result);
+          seen.finish(opId, result); inflight.delete(opId); settle(result);
           return json(res, 200, result);
         }
         try {
@@ -269,7 +322,7 @@ export function createDaemon() {
         return json(res, 404, { error: "no such route" });
       }
 
-      seen.set(opId, result);
+      seen.finish(opId, result);
       inflight.delete(opId);
       settle(result);
       return json(res, 200, result);
@@ -277,6 +330,7 @@ export function createDaemon() {
       const failure = { error: String(e?.message ?? e) };
       if (currentOp) {
         inflight.delete(currentOp);
+        seen.abandon(currentOp);
         // Settle the waiters with the failure rather than leaving them hanging.
         // They get an error, which is a result they can act on.
         if (settle) settle(failure);

@@ -76,6 +76,7 @@ run_suite ctl        node test/celldctl-logic.mjs
 run_suite deploy     node test/deploy-contract.mjs
 run_suite fixture    node test/build-and-model.mjs
 run_suite execenv    node test/execenv-logic.mjs
+run_suite persist    node test/daemon-persist.mjs
 run_suite e2e        ./test/e2e.sh
 run_suite streaming  ./test/streaming.sh
 run_suite crash      ./test/crash.sh
