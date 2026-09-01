@@ -395,6 +395,23 @@ turn  9   25 messages   1519 tokens   <- compacted
 turn 12   25 messages   1522 tokens   <- bounded, not growing
 ```
 
+**`/context` reports the bill twice: estimated and actual.** The estimate prices
+the whole transcript at the full input rate — the worst case, and the planning
+number. The actual is what the provider says the session has already cost,
+because every assistant message carries `input`, `output`, `cacheRead` and
+`cacheWrite`, and those are recorded per turn.
+
+That distinction matters because **pi applies prompt caching itself**
+(`anthropic-messages` sets `cache_control`; the Agent forwards `sessionId` for
+cache-aware backends), and the catalogue prices a cache read at roughly a tenth
+of an input token — `claude-sonnet-5` is $2.00/Mtok in against $0.20 cached,
+`gpt-5.6-luna` $0.20 against $0.02. Pricing every turn at the full input rate
+overstated a long session and hid whether caching was working at all. `/context`
+now reports the cache hit rate and what caching has saved, in dollars.
+
+Prices need no credential: `MODEL_PROVIDER` + `MODEL_ID` are enough to ask "what
+would this cost on claude-sonnet-5", which is useful before a key exists.
+
 The window comes from pi's catalogue, so the threshold is per-model without a
 table of our own — 400k for `gpt-5.1`, 1M for `claude-sonnet-5`, 272k for
 `gpt-5.6-luna` — and `/context` reports the bill in dollars because the

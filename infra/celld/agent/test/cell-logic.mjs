@@ -244,5 +244,73 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   server.close();
 }
 
+// ── the bill, measured rather than estimated ────────────────────────────────
+// pi applies prompt caching itself and the catalogue prices a cache read at
+// roughly a tenth of an input token. /context used to price the whole
+// transcript at the full input rate every turn, which overstates a long session
+// and hides whether caching is working at all. These drive a model that reports
+// real usage — including cache reads — and check the arithmetic.
+{
+  const { scriptedStream } = await import("../src/scripted.js");
+  void scriptedStream; // the cell builds its own; this asserts the module loads
+
+  // A real model must be CONFIGURED for prices to exist — /context reads the
+  // catalogue record, which needs no network. With the scripted model there are
+  // no rates and the money fields are correctly absent, which is its own claim
+  // below.
+  // NO api key: a key would switch the scripted model off and send the turn to
+  // the real provider. A price needs only the catalogue, which is the point of
+  // pricedModel().
+  const PRICED = { ...ENV, MODEL_PROVIDER: "anthropic", MODEL_ID: "claude-sonnet-5" };
+  const h = makeCell(AgentCell, PRICED);
+  await h.fetch("/?c=s");
+
+  // Usage as a provider reports it: DRIVEN through real turns, not inserted.
+  // Inserting rows tests the arithmetic and nothing about whether the cell ever
+  // records anything — a version that recorded nothing passed that way.
+  const turn = (usage) => h.fetch("/prompt?c=s&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "t", script: [{ text: "reply", usage }] }),
+  });
+  await turn({ input: 1000, output: 500, cacheRead: 9000, cacheWrite: 200 });
+  await h.drain();
+  await turn({ input: 2000, output: 300 });
+  await h.drain();
+  check("usage is recorded from the assistant message, one row per turn",
+    h.rows("SELECT COUNT(*) AS n FROM usage")[0].n === 2,
+    JSON.stringify(h.rows("SELECT * FROM usage")));
+
+  const ctx = await (await h.fetch("/context?c=s")).json();
+  const a = ctx.actual;
+  check("actual usage is summed across turns",
+    a.input === 3000 && a.output === 800 && a.cacheRead === 9000 && a.cacheWrite === 200, JSON.stringify(a));
+  // 9000 cached of 12000 billed input-side.
+  check("the cache hit rate is cacheRead over billed input",
+    a.cacheHitRate === 0.75, String(a.cacheHitRate));
+  check("turns with no usage are not counted as turns", a.turnsWithUsage === 2, String(a.turnsWithUsage));
+  check("spend and cache savings are reported as numbers",
+    typeof a.spentUSD === "number" && typeof a.savedByCacheUSD === "number", JSON.stringify(a));
+  check("a cache read is priced BELOW an input token, so caching shows a saving",
+    a.savedByCacheUSD > 0, `saved=${a.savedByCacheUSD} spent=${a.spentUSD}`);
+  check("the estimate is still reported alongside the actual",
+    typeof ctx.cost?.perTurn === "number", JSON.stringify(ctx.cost));
+  check("the money is priced from the catalogue, not a table of ours",
+    ctx.cost.perMillionInputTokens === 2, String(ctx.cost.perMillionInputTokens));
+
+  // And with no model configured there are no prices to report — better than
+  // inventing them.
+  const scripted = makeCell(AgentCell, ENV);
+  await scripted.fetch("/?c=s");
+  await scripted.fetch("/prompt?c=s&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "t", script: [{ text: "reply", usage: { input: 10, output: 10 } }] }),
+  });
+  await scripted.drain();
+  const sctx = await (await scripted.fetch("/context?c=s")).json();
+  check("a scripted session reports usage but no invented prices",
+    sctx.actual.input === 10 && sctx.actual.spentUSD === undefined && sctx.cost === undefined,
+    JSON.stringify({ actual: sctx.actual, cost: sctx.cost }).slice(0, 120));
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);

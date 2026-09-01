@@ -30,6 +30,11 @@ function baseMessage(model) {
  *   { text: "..." }                              → a plain assistant reply
  *   { tool: "bash", args: { command: "..." } }   → one tool call
  *
+ * A turn may also carry `usage: {input, output, cacheRead, cacheWrite}`. Real
+ * providers report it on every assistant message and the cell records it as the
+ * session's actual bill; without it here, nothing could test that the recording
+ * happens at all — only that the arithmetic over hand-inserted rows is right.
+ *
  * Turns are consumed in order, one per model round trip. When the script runs
  * out it replies with a fixed closing line, so the loop always terminates rather
  * than spinning — a scripted model that never stops is an infinite bill in the
@@ -68,6 +73,7 @@ export function scriptedStream(turns) {
         stream.push({ type: "text_delta", contentIndex: 0, delta: text.text, partial: msg });
         stream.push({ type: "text_end", contentIndex: 0, content: text.text, partial: msg });
       }
+      if (turn.usage) msg.usage = { ...EMPTY_USAGE, ...turn.usage };
       stream.push({ type: "done", reason: msg.stopReason, message: msg });
       stream.end(msg);
     });

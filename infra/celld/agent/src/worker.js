@@ -85,6 +85,19 @@ function toolsFor(env, sessionId, sql) {
   return piToolsPlatinum(env, sessionId, sql, native);
 }
 
+// WHAT THE SESSION IS PRICED AT, which is not the same question as what it
+// RUNS. A price comes from the catalogue and needs no credential, so
+// MODEL_PROVIDER + MODEL_ID alone are enough to answer "what would this cost on
+// claude-sonnet-5" — useful before a key exists, and the only way a scripted
+// test can exercise the money path without turning the scripted model off.
+//
+// modelConfig() below still decides what actually runs, and it needs the key.
+function pricedModel(env) {
+  if (!env.MODEL_PROVIDER || !env.MODEL_ID) return null;
+  try { return resolveModel({ provider: env.MODEL_PROVIDER, modelId: env.MODEL_ID, baseUrl: env.MODEL_BASE_URL }); }
+  catch { return null; }
+}
+
 function modelConfig(env) {
   const provider = env.MODEL_PROVIDER;
   const apiKey = env.MODEL_API_KEY;
@@ -145,6 +158,30 @@ export class AgentCell {
       started_at INTEGER,
       ended_at   INTEGER
     )`);
+    // WHAT THE SESSION ACTUALLY COST. Estimated tokens are a planning number;
+    // this is the bill.
+    //
+    // Every assistant message carries the provider's own usage — input, output,
+    // and crucially cacheRead/cacheWrite. pi applies prompt caching itself
+    // (anthropic-messages sets cache_control; the Agent forwards sessionId for
+    // cache-aware backends), so a long session is already paying ~10x less for
+    // the repeated context than the input price suggests: claude-sonnet-5 is
+    // $2.00/Mtok in against $0.20 cached, gpt-5.6-luna $0.20 against $0.02.
+    //
+    // None of that was visible. /context priced the whole transcript at the
+    // full input rate every turn, which overstates the bill on any session long
+    // enough to matter — and hides whether caching is working at all.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS usage (
+      i           INTEGER PRIMARY KEY AUTOINCREMENT,
+      turn        INTEGER,
+      model       TEXT,
+      input       INTEGER NOT NULL DEFAULT 0,
+      output      INTEGER NOT NULL DEFAULT 0,
+      cache_read  INTEGER NOT NULL DEFAULT 0,
+      cache_write INTEGER NOT NULL DEFAULT 0,
+      at          INTEGER NOT NULL
+    )`);
+
     // THE TURN QUEUE. Durable, because a promise chain is not.
     //
     // Prompts were ordered by an in-memory promise chain, which works only while
@@ -223,6 +260,7 @@ export class AgentCell {
     // `error` was borrowed as the claim slot; clear it so a real failure is not
     // confused with a token.
     this.sql.exec("UPDATE turns SET error=NULL WHERE i=?", next.i);
+    this.currentTurn = next.i;
     this.broadcast({ type: "turn_started", turn: next.i, text: String(next.text).slice(0, 120) });
     try {
       const script = next.script ? JSON.parse(next.script) : undefined;
@@ -316,6 +354,17 @@ export class AgentCell {
       // result if the isolate died in between, and pi would resend it.
       if (event.type === "turn_end") {
         if (event.message) this.saveMessage("assistant", event.message);
+        // Recorded from the message the provider actually returned, not from an
+        // estimate. A turn with no usage (the scripted model) writes nothing
+        // rather than a row of zeros that would dilute the averages.
+        const u = event.message?.usage;
+        if (u && (u.input || u.output || u.cacheRead || u.cacheWrite)) {
+          this.sql.exec(
+            "INSERT INTO usage(turn, model, input, output, cache_read, cache_write, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            this.currentTurn ?? null, event.message.model ?? null,
+            u.input ?? 0, u.output ?? 0, u.cacheRead ?? 0, u.cacheWrite ?? 0, Date.now(),
+          );
+        }
         for (const r of event.toolResults ?? []) this.saveMessage("toolResult", r);
       }
       if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") {
@@ -523,7 +572,7 @@ export class AgentCell {
     // What the transcript costs right now, and whether pi would compact it.
     if (url.pathname === "/context") {
       const c = modelConfig(this.env);
-      const model = c?.model;
+      const model = c?.model ?? pricedModel(this.env);
       const st = compactionState(this.loadMessages(), this.contextWindowFor(model, url.searchParams.get("window")));
       // THE TRANSCRIPT IS THE BILL, so show it in money as well as tokens.
       // pi's catalogue carries cost per million input tokens per model, so this
@@ -532,7 +581,10 @@ export class AgentCell {
       // `perTurn` is the number that actually matters: context is re-sent on
       // EVERY turn, so a session's cost grows with the square of its length.
       // That is what compaction is for.
-      const perM = model?.cost?.input;
+      const rates = model?.cost;
+      const perM = rates?.input;
+      // ESTIMATED: what the next turn would cost at the full input rate, which
+      // is the worst case and the planning number.
       const cost = typeof perM === "number" && perM > 0
         ? {
             currency: "USD",
@@ -541,6 +593,30 @@ export class AgentCell {
             per100Turns: Number(((st.tokens / 1e6) * perM * 100).toFixed(2)),
           }
         : undefined;
+
+      // ACTUAL: what the provider says this session has already cost, priced at
+      // the catalogue's own rates, with cache reads at their (much lower) rate.
+      const u = this.sql.exec(
+        `SELECT COUNT(*) AS turns, COALESCE(SUM(input),0) AS input, COALESCE(SUM(output),0) AS output,
+                COALESCE(SUM(cache_read),0) AS cacheRead, COALESCE(SUM(cache_write),0) AS cacheWrite FROM usage`,
+      ).toArray()[0];
+      const spent = rates
+        ? Number((((u.input * (rates.input ?? 0)) + (u.output * (rates.output ?? 0)) +
+                   (u.cacheRead * (rates.cacheRead ?? 0)) + (u.cacheWrite * (rates.cacheWrite ?? 0))) / 1e6).toFixed(4))
+        : undefined;
+      // Without caching every cacheRead token would have been billed at the full
+      // input rate. The difference is what pi's prompt caching is worth here.
+      const savedByCache = rates && u.cacheRead
+        ? Number(((u.cacheRead * ((rates.input ?? 0) - (rates.cacheRead ?? 0))) / 1e6).toFixed(4))
+        : 0;
+      const billed = u.input + u.cacheRead;
+      const actual = {
+        turnsWithUsage: u.turns,
+        input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite,
+        cacheHitRate: billed ? Number((u.cacheRead / billed).toFixed(3)) : 0,
+        spentUSD: spent,
+        savedByCacheUSD: savedByCache,
+      };
       return Response.json({
         messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
         tokens: st.tokens,
@@ -548,6 +624,7 @@ export class AgentCell {
         model: model ? `${model.provider}/${model.id}` : "scripted",
         wouldCompact: st.should,
         cost,
+        actual,
         settings: st.settings,
       });
     }
