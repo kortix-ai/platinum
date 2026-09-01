@@ -209,19 +209,10 @@ dbTest('parallel same-name from-build requests adopt one building template idemp
     Array.from({ length: 6 }, () => fromBuild('parallel-same-name')),
   );
 
-  expect(
-    outcomes.filter(({ status }) => status !== 202),
-    `every request must adopt with 202 — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(0);
-  expect(
-    new Set(outcomes.map(({ body }) => body.id)),
-    `all requests must land on ONE template — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
+  expect(outcomes.every(({ status }) => status === 202)).toBe(true);
+  expect(new Set(outcomes.map(({ body }) => body.id))).toHaveLength(1);
   expect(outcomes.filter(({ body }) => body.existing === true)).toHaveLength(5);
-  expect(
-    outcomes.filter(({ body }) => body.existing === undefined),
-    `exactly one must be the creator — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
+  expect(outcomes.filter(({ body }) => body.existing === undefined)).toHaveLength(1);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });
@@ -258,22 +249,6 @@ dbTest('parallel requests across build endpoints share one organization template
   expect(await buildCommandCount(orgId)).toBe(1);
 });
 
-// A CONCURRENCY TEST THAT SAYS ONLY "Expected: true, Received: false" CANNOT BE
-// DEBUGGED. This one failed once in CI under load and passed on re-run, and the
-// message named neither the status that came back nor the body that explained
-// it — so the run was unfalsifiable after the fact and could not be told apart
-// from a real regression. Locally it survives eight serial runs and five
-// concurrent copies, which is exactly why the failing run's own evidence is the
-// only evidence there will ever be.
-function summarize(outcomes: Array<{ status: unknown; body?: any }>): string {
-  return JSON.stringify(outcomes.map(({ status, body }) => ({
-    status,
-    id: body?.id,
-    existing: body?.existing,
-    error: body?.error ?? body?.code,
-  })));
-}
-
 dbTest('parallel same-name requests across build endpoints adopt one template idempotently', async () => {
   const { orgId, cap } = await fixture();
   await seedToOneBelowCap(orgId, cap);
@@ -287,22 +262,10 @@ dbTest('parallel same-name requests across build endpoints adopt one template id
     ...Array.from({ length: 3 }, () => fromPatch('cross-same-name', 'quota-seed-0')),
   ]);
 
-  expect(
-    outcomes.filter(({ status }) => status !== 202),
-    `every request must adopt with 202 — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(0);
-  expect(
-    new Set(outcomes.map(({ body }) => body.id)),
-    `all requests must land on ONE template — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
-  expect(
-    outcomes.filter(({ body }) => body.existing === true),
-    `exactly 14 must report an adoption — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(14);
-  expect(
-    outcomes.filter(({ body }) => body.existing === undefined),
-    `exactly one must be the creator — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
+  expect(outcomes.every(({ status }) => status === 202)).toBe(true);
+  expect(new Set(outcomes.map(({ body }) => body.id))).toHaveLength(1);
+  expect(outcomes.filter(({ body }) => body.existing === true)).toHaveLength(14);
+  expect(outcomes.filter(({ body }) => body.existing === undefined)).toHaveLength(1);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });

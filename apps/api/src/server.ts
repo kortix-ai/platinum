@@ -2747,28 +2747,6 @@ const server = Bun.serve({
         if (authRole !== 'admin' && sbx.orgId !== authOrgId) {
           ws.close(1008, 'forbidden'); return;
         }
-        // CAPABILITY GATE, for the same short-circuit reason as the auth, host
-        // confinement and scope checks above: the upgrade is handled before
-        // app.fetch(), so the runtimeGate middleware in api/sandboxes.ts never
-        // sees it.
-        //
-        // Without this a runtime that declares `pty: false` still gets a root
-        // PTY. Measured on a dev cell: /exec, /files, /snapshots, /fork,
-        // /resize and /volumes all answered 501
-        // runtime_capability_unsupported, and this WebSocket handed over
-        //   root@aec-sandbox:/# echo PTYPROOF_$((6*7))
-        //   PTYPROOF_42
-        // A shell is the most powerful thing this API grants; a runtime that
-        // says it has no terminal must not be the exception that gives one.
-        //
-        // Fails OPEN on an unknown runtime, exactly as runtimeRefusal() does —
-        // a row written by a newer control plane must not lose its terminal.
-        const { runtimeCapabilities } = await import('./runtimes');
-        const caps = runtimeCapabilities(sbx.runtime ?? 'microvm');
-        if (caps && !caps.pty) {
-          ws.close(1008, `runtime '${sbx.runtime}' does not support an interactive terminal`);
-          return;
-        }
         // The CP can't reach the in-VM agent directly — it lives on AF_VSOCK
         // inside Cloud Hypervisor on a sandbox host. So we tunnel through the
         // host-agent's vsock-rpc proxy, using a custom HTTP Upgrade ("aec-pty")
