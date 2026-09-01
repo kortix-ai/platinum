@@ -37,6 +37,11 @@ import { Type } from "typebox";
 
 function ledger(sql) {
   return {
+    /** Was this exact call already attempted and left unfinished? */
+    priorAttempt(id) {
+      const row = sql.exec("SELECT status FROM ops WHERE id = ?", id).toArray()[0];
+      return row?.status === "running";
+    },
     begin(id, kind, detail) {
       sql.exec(
         "INSERT OR IGNORE INTO ops(id, kind, detail, status, started_at) VALUES (?, ?, ?, 'running', ?)",
@@ -97,6 +102,28 @@ export function platinumTools(env, _sessionId, sql) {
   const tool = (name, label, description, parameters, run) => ({
     name, label, description, parameters,
     execute: async (toolCallId, params) => {
+      // NOTHING ON THIS PATH CAN DEDUPLICATE, so the cell must not pretend.
+      //
+      // The daemon backend has an in-flight join and a result cache. Platinum's
+      // /exec has neither — it takes no idempotency key. The route's own comment
+      // records what that costs when something retries anyway: a TIMEOUT means
+      // "the command WAS delivered and may still be running, so re-dispatching
+      // executes the payload a SECOND time. Measured in prod 2026-07-31." The
+      // platform answers a timeout with 504 exec_timeout rather than retrying,
+      // for exactly that reason.
+      //
+      // A cell that died mid-call and resumed is the same situation from the
+      // other side: the op is still 'running' in its own ledger, the outcome is
+      // unknown, and the honest move is to say so rather than run it again.
+      // Silently repeating is how `rm -rf build && ...` happens twice.
+      if (log.priorAttempt(toolCallId)) {
+        const text =
+          `This exact tool call was already attempted and was interrupted before its result was recorded. ` +
+          `It may have completed. This backend has no idempotency key, so repeating it could run it a second time. ` +
+          `Check the workspace state first, then issue a NEW call if the work still needs doing.`;
+        log.finish(toolCallId, "unknown", text);
+        return { content: [{ type: "text", text }], details: { via: "platinum", unknownOutcome: true } };
+      }
       log.begin(toolCallId, name, JSON.stringify(params).slice(0, 400));
       try {
         const text = await run(params, toolCallId);

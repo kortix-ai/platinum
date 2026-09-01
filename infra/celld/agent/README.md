@@ -8,17 +8,21 @@ Everything below was measured on the pinned `celld 0.3.0` from
 [`../pt-celld.spec.json`](../pt-celld.spec.json), against a real S3 (MinIO), with
 a real `celld deploy`. `./test/e2e.sh` reruns all of it.
 
+Five suites, nineteen claims. Two need nothing but node.
+
+| suite | what it proves | needs |
+|---|---|---|
+| `npm run shapes` | every Platinum request matches the route's zod schema | nothing |
+| `npm run compaction` | the cut never orphans a tool result | nothing |
+| `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
+| `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
+| `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |
+
 ```
-== 1. the cell serves the agent bundle ==
-  PASS agent worker is live inside celld
-== 2. a prompt reaches a real shell ==
-  PASS the tool ran a real command (proof.txt = AGENT_RAN_42)
-== 3. the transcript is in the cell's SQLite, in pi's shape ==
-  PASS transcript is user,assistant,toolResult,assistant
-== 4. replaying a toolCallId does not re-execute ==
-  PASS retry served from the ledger (runs stayed 1, replayed=1)
 == 5. the session survives SIGKILL of the node ==
   PASS a new process read all 8 messages back from the bucket
+== 9. compaction bounds the transcript, which is the bill ==
+  PASS compacted: peak 2027 -> 1522 tokens, head is a summary, tail starts at a user turn
 ```
 
 ## The one thing that decided the architecture
@@ -244,6 +248,53 @@ From `celld --help`, the ones that matter for an agent fleet:
 `CELLD_IDLE_EVICT_S` being disabled by default explains the memory numbers
 above: nothing evicted during those runs, so 615 KB/cell is the resident cost,
 not an average over hibernation.
+
+## Compaction, and why it is the only optimisation that matters
+
+Every other cost here is three to four orders of magnitude below a model turn.
+What costs money is re-sending the conversation on **every** turn, so a session's
+spend grows with the square of its length. Measured in a live cell against a
+3000-token window:
+
+```
+turn  8   32 messages   2024 tokens
+turn  9   25 messages   1519 tokens   <- compacted
+turn 12   25 messages   1522 tokens   <- bounded, not growing
+```
+
+The window comes from pi's catalogue, so the threshold is per-model without a
+table of our own — 400k for `gpt-5.1`, 1M for `claude-sonnet-5`, 272k for
+`gpt-5.6-luna` — and `/context` reports the bill in dollars because the
+catalogue carries price per million input tokens too.
+
+Three silent bugs came out of testing it. `keepRecentTokens` defaults to 20000,
+so below a ~40k window the cut keeps everything and compaction is decided,
+attempted, and does nothing forever. `reserveTokens` defaults to 16384, so above
+the window `shouldCompact()` compares against a negative budget and says yes for
+an empty transcript. And a summary is its own **role**, not a text block —
+storing it as "assistant" produces a contentless assistant turn. `settingsFor()`
+now scales both to the window.
+
+## A crash in the middle of a command
+
+`npm run crash` kills the node while a command is running, brings the same node
+identity back, and asks what the resumed cell knows. Three things held first
+time: the op is `running` mid-flight, it survives the crash still `running` —
+"may have run", not "never started" — and the transcript holds only the user
+message, so the ledger is the *only* record.
+
+The fourth did not, and it was the point of the whole mechanism: **the retry
+re-executed the command, runs 1 → 2.** The daemon cached completed results only,
+and a cell restarts in seconds, so the retry arrived while the first command was
+still running. Fixed with single flight — an in-flight `opId` is registered
+before the work and a retry awaits it instead of racing it.
+
+The Platinum backend cannot be fixed that way: `/exec` takes no idempotency key.
+The route's own comment records the cost of retrying anyway ("executes the
+payload a SECOND time. Measured in prod 2026-07-31"), which is why it answers a
+timeout with 504 rather than re-dispatching. So the cell does the same from its
+side: an op still `running` in its ledger is reported to the model as an unknown
+outcome rather than repeated.
 
 ## What this is not
 

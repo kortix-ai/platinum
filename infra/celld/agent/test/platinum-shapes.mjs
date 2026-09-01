@@ -31,7 +31,27 @@ const check = (name, cond, detail = "") => {
 // A minimal stand-in for the cell's SQLite: the tools write their op ledger to
 // it, and a shape test should still exercise that path rather than stub it out.
 const ops = [];
-const sql = { exec: (q, ...args) => { ops.push({ q, args }); return { toArray: () => [] }; } };
+// A small real store rather than a sink: the tools now READ the ledger before
+// acting (an interrupted call must not be blindly repeated), so a mock that
+// always returns nothing would make that guard untestable.
+const opRows = new Map();
+const sql = {
+  exec: (q, ...args) => {
+    ops.push({ q, args });
+    if (/^SELECT status FROM ops/.test(q)) {
+      const row = opRows.get(args[0]);
+      return { toArray: () => (row ? [row] : []) };
+    }
+    if (/INSERT OR IGNORE INTO ops/.test(q) && !opRows.has(args[0])) {
+      opRows.set(args[0], { status: "running" });
+    }
+    if (/UPDATE ops SET status/.test(q)) {
+      const row = opRows.get(args[3]);
+      if (row) row.status = args[0];
+    }
+    return { toArray: () => [] };
+  },
+};
 
 const ENV = {
   PT_API_URL: "https://api-dev.platinum.dev/",   // trailing slash on purpose
@@ -123,6 +143,22 @@ check("a failed op is recorded in the ledger as error, not lost",
 check("every op recorded its intent BEFORE the call",
   ops.filter((o) => /INSERT OR IGNORE INTO ops/.test(o.q)).length === 9,
   `${ops.filter((o) => /INSERT OR IGNORE INTO ops/.test(o.q)).length} begins for 9 calls`);
+
+// ── an interrupted call is not blindly repeated ─────────────────────────────
+// Platinum's /exec takes no idempotency key, so nothing downstream can
+// deduplicate. A cell that died mid-call and resumed must say the outcome is
+// unknown rather than run the command again.
+opRows.set("interrupted", { status: "running" });
+let ran = false;
+globalThis.fetch = async () => { ran = true; return new Response(JSON.stringify({ result: { ok: true } }), { status: 200 }); };
+const out = await tools.bash.execute("interrupted", { command: "rm -rf build" });
+check("an interrupted op is NOT re-executed", ran === false, "the command was sent again");
+check("the model is told the outcome is unknown",
+  out.details?.unknownOutcome === true && /may have completed/.test(out.content[0].text),
+  JSON.stringify(out).slice(0, 120));
+check("a FRESH op still executes normally",
+  await (async () => { ran = false; await tools.bash.execute("fresh-op", { command: "true" }); return ran; })(),
+  "a new call was blocked, which would break every retry");
 
 console.log(failures ? `\n  ${failures} shape mismatch(es)` : "\n  every request matches the route contract");
 process.exit(failures ? 1 : 0);
