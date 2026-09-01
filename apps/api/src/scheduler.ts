@@ -8,7 +8,6 @@ import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
-import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -144,37 +143,6 @@ export const hostHealthGate = () => sql`
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
-
-// Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
-// runtimes.ts — both answer the same question, so the default lives in exactly
-// one place (DEFAULT_RUNNER_KINDS) and this reads it rather than restating it.
-//
-// INERT TODAY, and provably so: no host writes metadata.runnerKinds, so every
-// row takes the ELSE branch, which is `true` for microvm — every placement the
-// CP makes. It exists now because the safe order is to land the seam while it
-// changes nothing and can be reasoned about, not on the day a second backend
-// makes it load-bearing. Absent, non-array and empty all mean microVM, exactly
-// as hostRunnerKinds() decides it.
-//
-// jsonb_exists() rather than the `?` operator: `?` is a placeholder character
-// in several drivers, and this fragment travels through drizzle's parameter
-// binder. The function form has no such ambiguity.
-export const hostRunnerKindGate = (runtimeKey: string, metadata = sql`${hosts.metadata}`) => {
-  const kind = runnerKindForRuntime(runtimeKey);
-  // An unregistered runtime has no runner and belongs on no host. The create
-  // path already 400s it; this keeps the two answers identical rather than
-  // letting an unknown string fall through to "anywhere".
-  if (!kind) return sql`false`;
-  const defaultAllows = DEFAULT_RUNNER_KINDS.includes(kind);
-  return sql`(
-    CASE
-      WHEN jsonb_typeof(${metadata}->'runnerKinds') = 'array'
-       AND jsonb_array_length(${metadata}->'runnerKinds') > 0
-      THEN jsonb_exists(${metadata}->'runnerKinds', ${kind})
-      ELSE ${defaultAllows ? sql`true` : sql`false`}
-    END
-  )`;
-};
 
 // A successful exact materialization is visible before the next heartbeat
 // publishes templatePresence. Keep this bridge on the host row so the create
@@ -356,7 +324,7 @@ export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 // and Bun reports 'free_ram_mb is not defined'.)
 async function tryAllocateOnAnyHost(
   dbOrTx: DBOrTx,
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  req: { cpu: number; ramMb: number; diskGb: number },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -387,9 +355,6 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
-        -- Runner-kind gate: a host may only be offered work it can execute.
-        -- Inert while every host runs microVMs (see hostRunnerKindGate).
-        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
         AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
@@ -581,8 +546,6 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
-       -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
-       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
      RETURNING id
@@ -636,18 +599,6 @@ export async function schedule(
     // Any create-time RW attachment requires the exact v1 gateway/fingerprint
     // during atomic placement, not only during later command dispatch.
     requireSharedVolumeWriteGateway?: boolean;
-    // Execution backend to place for (src/runtimes.ts). Omitted = 'microvm',
-    // which is every sandbox today and every host's only runner, so the gate
-    // this feeds is inert until a second backend lands.
-    //
-    // NOT YET PASSED BY THE RELOCATION CALLERS — the failover, phantom-restore
-    // and auto-migrate paths in reconciler.ts / api/sandboxes.ts still default.
-    // That is unreachable while `cell` is 'planned' (create 501s, so no non-
-    // microvm row can exist), and it is fenced: runtimes.test.ts fails the
-    // moment a second runtime is flipped to 'available' with those call sites
-    // still defaulting, so the omission cannot outlive the thing that makes it
-    // wrong.
-    runtime?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -706,8 +657,6 @@ export async function scheduleOnHost(
     // Stateful moves keep the CID stored in stop-meta. Reject this named host
     // when another live row already owns it.
     requiredVsockCid?: number | null;
-    // See schedule().runtime. Omitted = 'microvm'.
-    runtime?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -736,12 +685,6 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
-       -- Same runner-kind gate as schedule(). A NAMED host is still a host that
-       -- has to be able to run the thing, and every caller here is NEW work
-       -- (seed baker, admin-pinned create, replica placement) with a fallback —
-       -- unlike reserveCapacity below, which backs /start and /resize of a box
-       -- already pinned here and has none.
-       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${req.requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}

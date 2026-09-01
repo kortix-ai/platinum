@@ -531,13 +531,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      // runtime/orgId: the TARGET host has never held this sandbox, so it has no
-      // storage identity for it and no marker to recover one from. Cell
-      // credentials are derived per HOST, so without these the guest arrives
-      // holding the SOURCE host's credential and the target's gateway answers
-      // 403 to every storage request. This is the cross-host path those fields
-      // exist for.
-      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId },
+      payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -562,11 +556,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (startedRunning && !opts.keepStopped) {
       try {
         await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
-        // The ROLLBACK start, back on the source. It needs them for the same
-        // reason: if the agent restarted between the stop and this, the identity
-        // is gone from memory and only these two fields bring it back.
-        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
-          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId } });
+        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

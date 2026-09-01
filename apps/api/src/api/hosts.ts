@@ -20,8 +20,6 @@ import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
 import { rateAllow } from '../rateLimit';
-import { peerGroupsForHost } from '../peerGroups';
-import { RUNNER_KINDS } from '../runtimes';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
@@ -506,16 +504,6 @@ const HeartbeatBody = z.object({
   // removes the metadata keys when this field is absent so an older/rolled
   // back agent cannot leave stale gateway activity looking current.
   sharedVolumeGatewayMetrics: SharedVolumeGatewayMetrics.optional(),
-  // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
-  // hostRunnerKindGate in the scheduler.
-  //
-  // VALIDATED, not merely typed. This array decides what work a host is offered,
-  // so an agent that shipped a garbage or empty value must not be able to write
-  // it: the enum refuses unknown kinds, and .min(1) refuses an empty array. Both
-  // fall back to the field being absent, which the gate reads as microVM — the
-  // same answer every host gives today. There is no path from a bad heartbeat to
-  // a host that stops receiving work.
-  runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
 });
 
 const CompleteBody = z.object({
@@ -1327,15 +1315,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
-      // Heartbeat-owned, and it must be able to go DOWN as well as up: a host
-      // that stops advertising a runner has to stop attracting that runtime's
-      // work. The merge below writes only what changed, so a stable value is a
-      // no-op every beat.
-      if (body.runnerKinds !== undefined) md.runnerKinds = body.runnerKinds;
       if (body.sharedVolumeGatewayMetrics !== undefined) {
         md.sharedVolumeGatewayMetrics = body.sharedVolumeGatewayMetrics;
         md.sharedVolumeGatewayMetricsAt = new Date().toISOString();
@@ -1484,32 +1467,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // object, so remove the last sample and timestamp atomically. Guarding on
     // the same heartbeat-owned capability column prevents an overlapping
     // fresh v1 heartbeat from being erased after it has re-advertised v1.
-    // ROLLBACK. An agent that predates advertisedRunnerKinds() omits the field
-    // entirely, and the metadata merge above only writes keys that are PRESENT —
-    // so a stale `["microvm","isolate"]` would survive the rollback, the
-    // scheduler would keep placing cells on a host that can no longer run one,
-    // and the old agent would ignore runtime/orgId, mint no credential and start
-    // no gateway. The cell boots with no storage configuration.
-    //
-    // My comment on the write path claimed the value "must be able to go DOWN as
-    // well as up". It could only go down while the agent still SENT a shorter
-    // list; it could not go away. This is the half that was missing, and it is
-    // the same shape as the sharedVolumeGatewayMetrics rollback below — which is
-    // where the pattern came from.
-    //
-    // A current agent sends this on every beat unconditionally, so absence means
-    // exactly one thing.
-    if (body.runnerKinds === undefined) {
-      await db.update(hosts).set({
-        metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'runnerKinds'`,
-      }).where(and(
-        eq(hosts.id, id),
-        // Without this, a legacy heartbeat writes the same no-op UPDATE every
-        // five seconds forever.
-        sql`${hosts.metadata} ? 'runnerKinds'`,
-      ));
-    }
-
     if (body.sharedVolumeGatewayMetrics === undefined) {
       await db.update(hosts).set({
         metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'sharedVolumeGatewayMetrics' - 'sharedVolumeGatewayMetricsAt'`,
@@ -2151,20 +2108,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
     }
 
-    // Peer groups: which sandboxes on THIS host the CP authorises to talk to
-    // each other on the guest bridge (infra/celld/PEERING.md). Fleet-wide read,
-    // cached 10s, and empty for every host that runs no cell sandboxes — which
-    // is every host today, so this adds nothing to the beat until it is used.
-    //
-    // Sent as a FIELD THAT IS ALWAYS PRESENT, unlike secretsEpochs next door.
-    // The asymmetry is deliberate: an absent epoch feed means "no opinion" and
-    // the host widens its reconcile, whereas an absent peer list must mean
-    // "authorise nothing". Always sending the array leaves the agent exactly one
-    // reading of the wire, and it is the fail-closed one.
-    const peerGroups = await peerGroupsForHost(id);
-
     return c.json({
-      ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".

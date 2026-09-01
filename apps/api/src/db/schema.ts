@@ -763,23 +763,6 @@ export const sandboxes = pgTable('sandboxes', {
   // its sandbox is destroyed — reusable once destroyed.
   // NULL names are unconstrained (many sandboxes can be nameless).
   orgNameUniq: uniqueIndex('sandboxes_org_name_uniq').on(t.orgId, t.name).where(sql`${t.deletedAt} is null and ${t.name} is not null`),
-  // The peer-group read (peerGroups.ts) runs FLEET-WIDE every 10s and had
-  // nothing to stand on. Measured on 200k sandboxes with 20k live and ZERO
-  // cells — every fleet today — it fell back to sandboxes_created_idx, walked
-  // all 20,000 live rows, filtered every one out and returned nothing:
-  // 2855 buffers / 8.419ms, against 1 buffer / 0.011ms once indexed. That is
-  // worse than the query sbx_template_id_idx above exists for, which was 54%
-  // of all DB time in prod.
-  // Partial on all three predicates, so it is EMPTY until a cell actually runs
-  // and costs nothing to maintain before then. host_id leads because the read
-  // buckets by host; org_id and id follow so the scan stays index-only.
-  // Created live via CREATE INDEX CONCURRENTLY (migrations/2026-08-29-cell-
-  // peer-group-index.sql), because `sandboxes` is a hot table and a plain
-  // CREATE INDEX in the transactional migrator blocks writers for the whole
-  // build. Declared here so fresh deploys stay in sync — the same split
-  // sbx_template_id_idx above uses.
-  cellPeersIdx: index('sbx_cell_peers_idx').on(t.hostId, t.orgId, t.id)
-    .where(sql`${t.deletedAt} is null and ${t.state} = 'running' and ${t.runtime} = 'cell'`),
 }));
 
 // Opt-in idempotency records for POST /v1/sandboxes. One row per

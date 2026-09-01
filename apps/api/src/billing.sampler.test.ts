@@ -2,8 +2,7 @@
 // seconds against the DATABASE clock; these tests lock the two helpers that do
 // the money math (computeSampleSecs / buildSampleRows) so the row shapes and the
 // per-org µ$ total can never drift apart from what the readers expect.
-import { RUNTIMES, BILLED_UNITS_IMPLEMENTED } from './runtimes';
-import { test, expect, describe } from 'bun:test';
+import { test, expect } from 'bun:test';
 import { computeSampleSecs, buildSampleRows, MAX_SAMPLE_SECS, type SampleCandidate } from './billing';
 
 const NOW = Date.UTC(2026, 6, 22, 12, 0, 0);
@@ -116,53 +115,4 @@ test('the per-org micros total equals the readers\' own cost formula', () => {
     a + (r.sizeClass === 'storage' ? r.quantity * r.unitPriceMicros / 3600 : r.quantity * r.unitPriceMicros), 0);
   expect(owed).toBe(readerCost);
   expect(owed).toBe(120 * 2 * 10 + Math.round(120 * 2048 / 1024) * 3 + (120 * 4 * 90) / 3600);
-});
-
-// A CELL MUST STAY BILLABLE, and this guards a failure mode with a precedent
-// in this very branch.
-//
-// The billing sampler selects sandboxes by STATE, with no runtime filter, so a
-// cell is billed for its allocated cpu/ram/storage exactly like a microVM —
-// which is what RUNTIMES.cell.resources.billed declares. Nothing special was
-// needed to make that true.
-//
-// The risk is someone making it false by accident. The automatic BACKUP sweep
-// in this same file's neighbourhood was correctly narrowed to runtimes that
-// declare `snapshot`, and narrowing a sweep by runtime is now an established
-// move in this codebase. Doing the same to billing would make every cell free,
-// silently, with no test failing and no error anywhere — revenue is not
-// something a type checker notices.
-describe('cells are billed like any other sandbox', () => {
-  test('the sampler query filters on state, never on runtime', () => {
-    const { readFileSync } = require('node:fs');
-    const { join } = require('node:path');
-    const src: string = readFileSync(join(import.meta.dir, 'billing.ts'), 'utf8');
-    const at = src.indexOf('FROM ${sandboxes} s');
-    expect(at, 'the billing sample query moved; this guard needs updating with it').toBeGreaterThan(0);
-    // The WHERE clause of the sample query, up to its ORDER BY.
-    const where = src.slice(at, src.indexOf('ORDER BY s.id', at));
-    expect(where).toContain('s.deleted_at IS NULL');
-    expect(where, 'a runtime filter here would make every cell free, silently').not.toContain('s.runtime');
-  });
-
-  test('the watermark backfill covers every runtime', () => {
-    const { readFileSync } = require('node:fs');
-    const { join } = require('node:path');
-    const src: string = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
-    const at = src.indexOf('INSERT INTO sandbox_billing_watermark');
-    expect(at).toBeGreaterThan(0);
-    const stmt = src.slice(at, at + 600);
-    // No watermark means the sampler's JOIN drops the sandbox and it is never
-    // charged for anything.
-    expect(stmt, 'a runtime filter here would leave cells with no watermark, hence unbilled').not.toContain('s.runtime');
-  });
-
-  test('the registry claims only units that are actually implemented', () => {
-    for (const unit of RUNTIMES.cell.resources.billed) {
-      expect(BILLED_UNITS_IMPLEMENTED).toContain(unit);
-    }
-    // 'requests' is celld-native metering and does NOT exist. The registry must
-    // not claim it, or an invoice promises a line nothing computes.
-    expect(RUNTIMES.cell.resources.billed).not.toContain('requests');
-  });
 });

@@ -902,26 +902,11 @@ func main() {
 	// self-disables whenever a bridge port is unaccounted for, so it can never
 	// blackhole a VM recovery could not reach. See l2iso.go.
 	ensureAntispoof()
-	// Cell storage credentials are in memory and die with the process, while the
-	// guests holding them do not. Without this, a restart leaves every running
-	// cell on the host 403ing every storage request forever — replication stops
-	// while the cell keeps serving reads and reporting healthy. AFTER
-	// recoverRunningVMs, because it reads the recovered vms map.
-	recoverCellS3Identities()
 	go func() {
 		defer guard("ensureAntispoof")
 		t := time.NewTicker(60 * time.Second)
 		for range t.C {
 			ensureAntispoof()
-			// Peer allowlist backstop (infra/celld/PEERING.md). Grants normally
-			// land within a beat, from the heartbeat below; revocations are
-			// immediate, in releaseTapBindings. This is what catches everything
-			// neither of those saw — a failed nft apply, an element written by a
-			// previous agent build, a group that changed while the CP was
-			// unreachable. Deliberately NOT inside ensureAntispoof: that
-			// function returns early whenever coverage is incomplete, and a
-			// disarmed anti-spoof chain must not also freeze the peer sets.
-			reconcilePeerSets()
 		}
 	}()
 	// 1.53. Org-secrets: prove the process is safe to hold plaintext in, publish
@@ -1589,12 +1574,6 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
-			// Which executors this host can run, for the CP's placement gate.
-			// Unconditional, same discipline as secretsV and casTrashV above: a
-			// field that is sometimes present would make "absent" ambiguous
-			// between "old agent" and "this beat omitted it", and the CP reads
-			// absent as "microVM", so the ambiguity would be silent.
-			body["runnerKinds"] = advertisedRunnerKinds()
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the
@@ -1844,14 +1823,6 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
-				// Sandbox groups the CP authorises to talk to each other on the
-				// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
-				// unlike SecretsEpochs two fields up where absent means "no
-				// opinion": this drives an ALLOWLIST, so the only safe reading of
-				// silence is "authorise nothing", and an old CP that never sends
-				// the field therefore keeps guest-to-guest traffic dropped —
-				// which is exactly today's behaviour.
-				PeerGroups []peerGroupWire `json:"peerGroups"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
@@ -1867,13 +1838,6 @@ func heartbeatLoop(ctx context.Context) {
 				}
 			}
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
-			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
-			// to re-form is the expensive failure mode here (PEERING.md), so the
-			// steady state must be zero nft transactions, not "cheap" ones —
-			// this runs every 5 s forever, on every host.
-			if setPeerGroups(resp.PeerGroups) {
-				reconcilePeerSets()
-			}
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
 			// so a single fieldless response can't blank a good keep-set.
@@ -2406,12 +2370,6 @@ func handle(ctx context.Context, c hostCommand) {
 			// with a locked-down policy never had a route out — not even for
 			// the duration of its own boot.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
-			// Execution backend, and the org whose storage prefix this sandbox
-			// belongs to. Both absent on a CP that predates them, which reads as
-			// "microvm" and no host-managed storage — today's behaviour for every
-			// row. See cell_s3_gateway.go.
-			Runtime string `json:"runtime,omitempty"`
-			OrgID   string `json:"orgId,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2440,34 +2398,9 @@ func handle(ctx context.Context, c hostCommand) {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
-		//
-		// A host-managed-storage runtime has its storage settings applied HERE,
-		// on top of whatever the caller sent, and the order is the point: the
-		// runner reads its configuration from the environment, so a caller-set
-		// AWS_* or CELLD_ENDPOINT is an instruction to ignore the gateway that
-		// scopes it to its org's prefix. The CP refuses those keys with a 400
-		// (src/cellStorage.ts) so the caller is told rather than surprised — but
-		// this agent must not DEPEND on that, because a CP too old to refuse is
-		// exactly the rollout window where it would matter.
-		env := p.EnvVars
-		if cellRuntimeManagesStorage(p.Runtime) {
-			managed, err := prepareCellStorage(p.SandboxID, p.OrgID)
-			if err != nil {
-				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
-				break
-			}
-			if env == nil {
-				env = map[string]string{}
-			} else {
-				env = cloneStringMap(env)
-			}
-			for k, v := range managed {
-				env[k] = v
-			}
-		}
-		if env != nil {
+		if p.EnvVars != nil {
 			envVarsMu.Lock()
-			pendingEnvVars[p.SandboxID] = env
+			pendingEnvVars[p.SandboxID] = p.EnvVars
 			envVarsMu.Unlock()
 		}
 		// Warm-pool snapshot builders set skipVirtiofs=true. CH snapshot/restore
@@ -2618,13 +2551,6 @@ func handle(ctx context.Context, c hostCommand) {
 				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
 			break
 		}
-		// Revoke this sandbox's storage credential before anything else, and
-		// unconditionally: it costs nothing when there is none, and a credential
-		// that outlives its sandbox is one waiting to be inherited by whatever
-		// reuses the guest address — the same hazard the peer allowlist has at
-		// L2 (see l2iso.go). Placed above the refusal-free part of the teardown
-		// so a later failure cannot leave it behind.
-		releaseCellS3Identity(p.SandboxID)
 		stopVM(p.SandboxID)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
@@ -3723,7 +3649,6 @@ func handle(ctx context.Context, c hostCommand) {
 				// auto-stop of a drifted deleted-but-'stopped' row) must not spam
 				// cmd_failed + 'not running on this host' host_events.
 				log.Printf("[host-agent] sandbox.stop %s: not running here — no-op (already stopped)", p.SandboxID)
-				releaseCellS3Identity(p.SandboxID)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
 			} else if errors.Is(err, errStopSuperseded) {
 				// A newer boot owns this id.  Finalize the stale command without a
@@ -3736,21 +3661,6 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
 			}
 		} else {
-			// A stop RELEASES THE GUEST ADDRESS back into the allocator (see
-			// pause_ipreclaim_test.go), so the identity's source binding now names
-			// an address allocIP can hand to a different sandbox in a different
-			// org. releaseCellS3Identity's own rule applies: "guest addresses are
-			// recycled, so anything keyed to one has to die with it." Without this
-			// a leaked credential keeps working — from whoever inherits the
-			// address, which is exactly the containment the binding exists for.
-			//
-			// AFTER the stop succeeds, not before, and this is the opposite call
-			// from zeroizeSandbox above. Zeroize fails closed early because a
-			// still-running box gets its lease back on the next reconcile tick.
-			// This has no such backstop: prepareCellStorage re-mints on
-			// sandbox.start and nowhere else, so releasing before a stop that then
-			// FAILED would leave a running cell with no storage identity at all.
-			releaseCellS3Identity(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
 		}
 
@@ -3758,13 +3668,6 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string    `json:"sandboxId"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
-			// Which backend, and whose storage prefix. Present for the same
-			// reason sandbox.create carries them, and load-bearing on exactly
-			// the path the comment below already names: a host that never held
-			// this sandbox has no identity for it and no marker to recover one
-			// from. Absent on an older CP, which reads as "not a cell".
-			Runtime string `json:"runtime,omitempty"`
-			OrgID   string `json:"orgId,omitempty"`
 			// The sandbox's stored policy, replayed by the control plane.
 			// teardownTAP deleted the nft chain when it stopped, so a start
 			// with no policy in the payload means a locked-down sandbox comes
@@ -3773,31 +3676,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		// Cell storage on the RESUME path, and it matters most when this host has
-		// never seen the sandbox before — the cross-host case the comment below
-		// already handles for the disk bytes but not for the credential.
-		//
-		// Credentials are derived per HOST, so the one baked into a stop-snap
-		// belongs to the host that took it. Resumed anywhere else it resolves to
-		// nothing and the gateway answers 403 to every storage request, for the
-		// life of the sandbox. Staging the managed env here means a cold-boot
-		// resume (which re-clones the overlay and rewrites /etc/pt-env) comes up
-		// with this host's credential instead.
-		//
-		// A MEMORY-snapshot resume cannot be helped this way — the process is
-		// already running with the old environment — so a cell that must move
-		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
-		// says so.
-		if cellRuntimeManagesStorage(p.Runtime) {
-			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID); err != nil {
-				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
-				break
-			} else {
-				envVarsMu.Lock()
-				pendingEnvVars[p.SandboxID] = managed
-				envVarsMu.Unlock()
-			}
-		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
 		// fetch the bytes from S3 first using the snap_refs the CP
@@ -4941,12 +4819,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
-	// Pin this sandbox's storage credential to the address it just got. Minted
-	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
-	// before cloud-hypervisor launches, so the unbound window never overlaps a
-	// running guest. A no-op for every sandbox that has no cell identity, which
-	// is all of them today.
-	bindCellS3IdentityIP(sandboxID, ip)
 	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
 	// launched. Doing it here rather than after the boot is the whole point: a
 	// policy installed once the guest is running has already lost, because the

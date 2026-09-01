@@ -686,15 +686,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
   'flags.promotions': { type: 'boolean', default: false, category: 'flags', description: 'Promo-code redemption (/v1/billing/promotions/redeem). OFF = redemption is closed (404) though admins may still create campaigns. A promo grants FIXED prepaid wallet credit, once per org, within the campaign window.' },
-  // The `cell` runtime (celld durable objects). OFF by default, and the default
-  // is the point: `cell` is status:'available' in the registry and every host
-  // with PT_S3_* advertises the `isolate` runner, so without this flag a deploy
-  // would make cells creatable the moment anyone built a template named
-  // pt-celld — a gate by accident rather than by design.
-  //
-  // It has never run on a real Platinum host. Turn this on deliberately, per
-  // environment, after it has.
-  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
@@ -1006,7 +997,6 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
-  CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
   SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',
