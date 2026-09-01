@@ -646,6 +646,59 @@ export class AgentCell {
       return Response.json({ sockets: held.length, tags: held.map((w) => this.state.getTags?.(w) ?? null) });
     }
 
+    // FORK A SESSION. Branch a conversation at a point and carry on separately.
+    //
+    // pi has a session TREE for this — entries with parent ids, lanes, branch
+    // bounds — behind an 18-method SessionStorage interface. Implementing that
+    // over SQLite to get one user-visible feature is the wrong trade here,
+    // because a cell already IS a session: its transcript is its storage, and a
+    // fork is another cell holding a prefix of it.
+    //
+    // A cell cannot write another cell's SQLite — that is the isolation the
+    // whole design rests on — so the parent READS its own messages and the child
+    // IMPORTS them over the Durable Object binding. One RPC, no shared state.
+    if (url.pathname === "/fork" && req.method === "POST") {
+      const { to, upTo } = await req.json();
+      if (!to || typeof to !== "string") return Response.json({ error: "to (a session id) is required" }, { status: 400 });
+      if (to === sessionId) return Response.json({ error: "a session cannot fork onto itself" }, { status: 400 });
+
+      const all = [...this.sql.exec("SELECT role, json FROM msgs ORDER BY i")];
+      // `upTo` counts MESSAGES, not turns, and is clamped rather than rejected:
+      // a caller asking for more than exists means "all of it".
+      const take = typeof upTo === "number" && upTo >= 0 ? Math.min(upTo, all.length) : all.length;
+      const slice = all.slice(0, take);
+
+      const child = this.env.AGENT.get(this.env.AGENT.idFromName(to));
+      const res = await child.fetch(new Request("http://cell/import", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ from: sessionId, messages: slice.map((r) => ({ role: r.role, message: JSON.parse(r.json) })) }),
+      }));
+      const body = await res.json();
+      if (!res.ok) return Response.json({ error: "the fork target refused the import", detail: body }, { status: res.status });
+      return Response.json({ ok: true, to, forked: slice.length, of: all.length });
+    }
+
+    // The other half of /fork. Refuses a session that already has a transcript:
+    // silently merging two conversations is worse than failing, and a fork onto
+    // a live session is a mistake rather than an intention.
+    if (url.pathname === "/import" && req.method === "POST") {
+      const { from, messages } = await req.json();
+      const existing = this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n;
+      if (existing > 0) {
+        return Response.json({ error: "this session already has a transcript", messages: existing }, { status: 409 });
+      }
+      for (const m of messages ?? []) this.saveMessage(m.role, m.message);
+      // The ops ledger is NOT copied. Those ids belong to calls the parent made;
+      // duplicating them would let the child claim a tool call it never issued,
+      // and the daemon would answer its retry from the parent's result.
+      this.sql.exec(
+        "INSERT INTO ops(id, kind, detail, status, started_at, ended_at) VALUES (?, 'fork', ?, 'done', ?, ?)",
+        `fork_${Date.now().toString(36)}`, `forked from ${from}`, Date.now(), Date.now(),
+      );
+      return Response.json({ ok: true, imported: (messages ?? []).length, from });
+    }
+
     if (url.pathname === "/reset") {
       this.sql.exec("DELETE FROM msgs");
       this.sql.exec("DELETE FROM ops");

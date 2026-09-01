@@ -446,6 +446,30 @@ timeout with 504 rather than re-dispatching. So the cell does the same from its
 side: an op still `running` in its ledger is reported to the model as an unknown
 outcome rather than repeated.
 
+## Forking a session
+
+`POST /fork {to, upTo?}` branches a conversation: the target session ends up
+with a prefix of this one's transcript and carries on independently. `upTo`
+counts messages and is clamped, so asking for more than exists means all of it.
+
+pi has a session **tree** for this — entries with parent ids, lanes, branch
+bounds — behind an 18-method `SessionStorage` interface. Implementing that over
+SQLite to get one user-visible feature is the wrong trade here, because **a cell
+already is a session**: its transcript is its storage, and a fork is another cell
+holding a prefix.
+
+A cell cannot write a sibling's SQLite — that isolation is the point — so the
+parent reads its own messages and the child imports them over the Durable Object
+binding. One RPC, no shared state.
+
+Two refusals matter more than the happy path. Importing onto a session that
+already has a transcript is a **409**: silently merging two conversations is
+worse than failing, and a fork onto a live session is a mistake rather than an
+intention. And the **op ledger is not copied** — those ids belong to calls the
+parent made, and a child claiming them would have the daemon answer its retry
+from the parent's result. The child gets one `fork` row saying where it came
+from.
+
 ## Watching a session
 
 Turns run in an alarm, so nothing is happening on the request that started them —

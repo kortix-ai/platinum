@@ -36,6 +36,27 @@ function makeSql(db) {
   };
 }
 
+/**
+ * A Durable Object namespace over a set of harness cells, so a cell can call a
+ * SIBLING — which /fork does. Each name gets its own cell with its own SQLite,
+ * because that isolation is the thing being relied on.
+ */
+export function makeNamespace(AgentCell, env = {}) {
+  const cells = new Map();
+  const ns = {
+    idFromName: (name) => ({ toString: () => name, name }),
+    get: (id) => {
+      const name = id.name ?? id.toString();
+      if (!cells.has(name)) cells.set(name, makeCell(AgentCell, { ...env, AGENT: ns }, { id: name }));
+      return { fetch: (req) => cells.get(name).cell.fetch(req) };
+    },
+  };
+  return {
+    ns,
+    cell: (name) => { ns.get(ns.idFromName(name)); return cells.get(name); },
+  };
+}
+
 export function makeCell(AgentCell, env = {}, opts = {}) {
   const db = new DatabaseSync(":memory:");
   let alarmAt = null;

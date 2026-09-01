@@ -7,7 +7,7 @@
 // and another to confirm.
 //
 // It is pure logic. Here it takes two seconds and no container.
-import { makeCell, installWorkerGlobals } from "./cell-harness.mjs";
+import { makeCell, makeNamespace, installWorkerGlobals } from "./cell-harness.mjs";
 
 installWorkerGlobals();
 const mod = await import("../dist/worker.js");
@@ -310,6 +310,72 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   check("a scripted session reports usage but no invented prices",
     sctx.actual.input === 10 && sctx.actual.spentUSD === undefined && sctx.cost === undefined,
     JSON.stringify({ actual: sctx.actual, cost: sctx.cost }).slice(0, 120));
+}
+
+// ── forking a session ───────────────────────────────────────────────────────
+// A cell IS a session, so a fork is another cell holding a prefix of this one's
+// transcript. A cell cannot write a sibling's SQLite — that isolation is the
+// point — so the parent reads and the child imports over the DO binding.
+{
+  const { ns, cell } = makeNamespace(AgentCell, ENV);
+  const parent = cell("mother");
+  const post = (c, path, body) => c.cell.fetch(new Request(`http://cell${path}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+
+  for (const i of [1, 2, 3]) {
+    await post(parent, "/prompt?c=mother&async=1", { text: `p${i}`, script: [{ text: `reply ${i}` }] });
+    await parent.drain();
+  }
+  const parentCount = parent.rows("SELECT COUNT(*) AS n FROM msgs")[0].n;
+  check("the parent has a transcript to fork", parentCount === 6, String(parentCount));
+
+  // Fork the whole thing.
+  const full = await (await post(parent, "/fork", { to: "child-full" })).json();
+  check("a full fork reports what it copied", full.ok && full.forked === parentCount, JSON.stringify(full));
+  const childFull = cell("child-full");
+  check("the child holds the same transcript",
+    childFull.rows("SELECT COUNT(*) AS n FROM msgs")[0].n === parentCount,
+    String(childFull.rows("SELECT COUNT(*) AS n FROM msgs")[0].n));
+  check("in the same order, with roles preserved",
+    childFull.rows("SELECT role FROM msgs ORDER BY i").map((r) => r.role).join(",") ===
+    parent.rows("SELECT role FROM msgs ORDER BY i").map((r) => r.role).join(","));
+
+  // Fork a PREFIX — branching at a point is the whole feature.
+  const part = await (await post(parent, "/fork", { to: "child-part", upTo: 2 })).json();
+  check("a prefix fork copies only that far", part.forked === 2 && part.of === parentCount, JSON.stringify(part));
+  const childPart = cell("child-part");
+  check("the branch child has exactly the prefix",
+    childPart.rows("SELECT COUNT(*) AS n FROM msgs")[0].n === 2);
+
+  // The branches are INDEPENDENT: a turn on one must not appear on the other.
+  await post(childPart, "/prompt?c=child-part&async=1", { text: "only here", script: [{ text: "branch reply" }] });
+  await childPart.drain();
+  check("a turn on the branch does not reach the parent",
+    parent.rows("SELECT COUNT(*) AS n FROM msgs")[0].n === parentCount,
+    String(parent.rows("SELECT COUNT(*) AS n FROM msgs")[0].n));
+  check("nor the other branch",
+    childFull.rows("SELECT COUNT(*) AS n FROM msgs")[0].n === parentCount);
+
+  // The op ledger is NOT copied: those ids belong to calls the parent made, and
+  // a child claiming them would have the daemon answer its retry from the
+  // parent's result.
+  const childOps = childFull.rows("SELECT id, kind FROM ops");
+  check("the child does not inherit the parent's op ids",
+    childOps.every((o) => o.kind === "fork"), JSON.stringify(childOps));
+  check("but it records where it came from",
+    childOps.some((o) => o.kind === "fork"), JSON.stringify(childOps));
+
+  // Refusals.
+  const onto = await post(parent, "/fork", { to: "child-full" });
+  check("forking onto a session that already has a transcript is refused",
+    onto.status === 400 || onto.status === 409 || (await onto.clone().json()).error !== undefined,
+    String(onto.status));
+  const self = await post(parent, "/fork", { to: "mother" });
+  check("a session cannot fork onto itself", self.status === 400, String(self.status));
+  const nowhere = await post(parent, "/fork", {});
+  check("a fork with no target is refused", nowhere.status === 400, String(nowhere.status));
+  void ns;
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
