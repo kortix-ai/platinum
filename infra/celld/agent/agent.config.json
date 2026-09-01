@@ -66,7 +66,23 @@
       "credentials": {
         "access_key": "celldev",
         "secret_key": "celldev123"
-      }
+      },
+      "_image": [
+        "Which celld the LOCAL target runs. Set to pt-celld:0.4.0 to test the newer",
+        "one; ../pt-celld.spec.json is what Platinum actually builds and still pins",
+        "0.3.0.",
+        "",
+        "The difference is not cosmetic. MEASURED, by flipping a marker in the worker",
+        "and polling a RUNNING node:",
+        "  0.3.0  60s, still the old bundle. `celld --help`: 'Nodes load a deployment",
+        "         at startup; restart them to serve this version.'",
+        "  0.4.0  adopted after ~20s, no restart. Its help: 'A running node polls the",
+        "         deployment pointer and adopts the new version in place; nothing",
+        "         restarts.'",
+        "",
+        "So RUNBOOK.md's 'a redeploy does not reach a running cell' is true of the",
+        "pinned version and false of the next one."
+      ]
     },
     "platinum": {
       "_comment": [

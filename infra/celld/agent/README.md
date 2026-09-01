@@ -182,6 +182,48 @@ the bucket.** Shipping new agent code is a bucket write. It does not reach a cel
 that is already running — nodes load a deployment at startup — which is why
 `deploy.sh` ends with a stop/start rather than a hope.
 
+## Should we take celld 0.4.0?
+
+Not yet, and the reason is measured rather than cautious. v0.4.0 (2026-08-28) is
+newer than the pinned v0.3.0 (2026-08-20) and adds real things: `celld dev` (a
+local node with no bucket and no Docker), `cell list`, `kv`, `queue`, and —
+the headline — **deployments adopted in place**.
+
+That last one is genuine. Flipping a marker in the worker and polling a RUNNING
+node:
+
+| | behaviour | its own `--help` |
+|---|---|---|
+| 0.3.0 | 60 s, still the old bundle | "Nodes load a deployment at startup; restart them to serve this version." |
+| 0.4.0 | **adopted after ~20 s, no restart** | "A running node polls the deployment pointer and adopts the new version in place; nothing restarts." |
+
+So [`../RUNBOOK.md`](../RUNBOOK.md)'s "a redeploy does not reach a running cell"
+is true of the version we pin and **false of the next one**. Worth knowing before
+someone plans a rollout around it.
+
+**The blocker is concurrency.** Six concurrent prompts to ONE cell:
+
+| | 0.3.0 | 0.4.0 |
+|---|---|---|
+| sequential to one cell | 200 | 200 |
+| concurrent to *different* cells | 200 | 200 |
+| concurrent to the *same* cell | **all 200** | **one 200, five closed** |
+
+0.4.0 logs `incomplete_message ... connection closed before message completed`.
+It will not hold several in-flight requests against one Durable Object.
+
+That found a weakness in this design rather than only in celld: **a prompt held
+an HTTP connection open for the whole agent turn**, and a turn is 2–30 s of model
+time. So `/prompt?async=1` now accepts the prompt, queues it behind the same
+promise chain that orders turns, and answers 202 immediately — the transcript is
+in SQLite either way, so a client that disconnects loses nothing. On 0.3.0 that
+works: six concurrent async prompts, 24 messages, six clean turns.
+
+On 0.4.0 the async path is accepted but the queued work does not finish — the
+runtime stops it once the response is sent, and neither `waitUntil` nor a held
+request is the answer there. **That is the open question for an upgrade**, and it
+is a design question, not a flag.
+
 ## What boots what
 
 celld's own `--help` is the authority; this is the chain, in order.

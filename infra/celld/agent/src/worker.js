@@ -266,6 +266,23 @@ export class AgentCell {
 
     if (url.pathname === "/prompt" && req.method === "POST") {
       const { text, script, contextWindow } = await req.json();
+      // ASYNC BY REQUEST, because holding a connection open for a whole agent
+      // turn is the wrong shape and celld 0.4.0 makes that concrete.
+      //
+      // Measured across versions, six concurrent prompts to ONE cell:
+      //   0.3.0  all six queue and answer 200
+      //   0.4.0  one answers 200, five are closed mid-request
+      //          ("incomplete_message ... connection closed before message
+      //          completed"). Sequential to one cell is fine; concurrent to
+      //          DIFFERENT cells is fine. It is concurrent requests to one
+      //          Durable Object that 0.4.0 will not hold.
+      //
+      // An agent turn is 2-30 s of model time, so a held connection was already
+      // fragile: a client that disconnects loses nothing that matters, since
+      // the transcript is in SQLite either way. `?async=1` accepts the prompt,
+      // queues it behind the same promise chain that orders turns, and answers
+      // immediately. The caller watches /history or the WebSocket.
+      const wantsAsync = url.searchParams.get("async") === "1";
       // Queued as ONE unit: the agent must be built (and therefore read the
       // transcript) after the previous turn has finished writing it, or it
       // starts from a context that is already out of date.
@@ -283,6 +300,17 @@ export class AgentCell {
       // The chain must survive a failed turn, or one error wedges the session
       // for good. Errors still reach the caller through `result`.
       this.tail = result.then(() => undefined, () => undefined);
+      if (wantsAsync) {
+        // waitUntil, or the runtime is entitled to stop the work the moment the
+        // response is sent — which is exactly what happened: six prompts
+        // accepted with 202 and one message in the transcript afterwards. A
+        // Durable Object only keeps running what it has been told to wait for.
+        this.state.waitUntil?.(result);
+        // Errors still reach the ledger and the transcript; nothing is silently
+        // dropped just because nobody is holding the connection.
+        result.catch(() => undefined);
+        return Response.json({ ok: true, accepted: true }, { status: 202 });
+      }
       return Response.json({ ok: true, messages: await result });
     }
 

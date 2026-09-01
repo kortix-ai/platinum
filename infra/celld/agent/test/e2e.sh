@@ -39,7 +39,8 @@ TOKEN=${TOKEN:-dev-token}
 NODE_ID=${NODE_ID:-agent-node-0}
 SESSION=e2e-$$
 
-pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+PASSED=0
+pass() { PASSED=$((PASSED+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; exit 1; }
 
 cleanup() {
@@ -178,8 +179,14 @@ print(','.join(seq))")
 EXPECTED="user,call,toolResult,assistant"
 OK=1
 IFS=',' read -ra P <<< "$PATTERN"
+# ${P[i+1]-} with a default, because `set -u` makes indexing past the end a
+# FATAL error, not an empty string. When the transcript was not a multiple of
+# four this aborted the whole suite mid-claim — and the suite still exited 0, so
+# claims 8 and 9 were silently skipped and the run looked clean. A test harness
+# that can skip tests without saying so is worse than one that fails.
+[ $(( ${#P[@]} % 4 )) -eq 0 ] || OK=0
 for ((i=0; i<${#P[@]}; i+=4)); do
-  GOT="${P[i]},${P[i+1]},${P[i+2]},${P[i+3]}"
+  GOT="${P[i]-},${P[i+1]-},${P[i+2]-},${P[i+3]-}"
   [ "$GOT" = "$EXPECTED" ] || OK=0
 done
 [ "${#P[@]}" = "24" ] && [ "$OK" = "1" ] \
@@ -244,7 +251,15 @@ TAIL1=$(cell "/history?c=${KS}" | pyjson "print(d['messages'][1]['role'] if len(
   && pass "compacted: peak ${PEAK} -> ${FINAL} tokens, head is a summary, tail starts at a user turn" \
   || fail "head=${HEAD} tail1=${TAIL1} peak=${PEAK} final=${FINAL}"
 
+# A count, not a closing sentence. The suite once aborted mid-claim and still
+# printed a clean-looking tail; this makes a short run impossible to miss.
+EXPECTED_PASSES=10
 echo
-echo "all nine claims hold."
+if [ "$PASSED" -eq "$EXPECTED_PASSES" ]; then
+  echo "all nine claims hold (${PASSED} assertions)."
+else
+  printf '  \033[31mINCOMPLETE\033[0m only %s of %s assertions ran\n' "$PASSED" "$EXPECTED_PASSES"
+  exit 1
+fi
 echo "(the Platinum tool backend is test/platinum.sh — run it separately)"
 
