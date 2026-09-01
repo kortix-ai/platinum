@@ -8,15 +8,20 @@ Everything below was measured on the pinned `celld 0.3.0` from
 [`../pt-celld.spec.json`](../pt-celld.spec.json), against a real S3 (MinIO), with
 a real `celld deploy`. `./test/e2e.sh` reruns all of it.
 
-Eight suites, 92 claims. **Four of them need nothing but node** — 62 claims,
-including the turn queue's concurrency, which is where the worst bug lived.
+Nine suites, 124 claims. **Five of them need nothing but node — 94 claims**,
+including the turn queue's concurrency, the daemon's security boundary and the
+provider layer. That split is deliberate: the Docker VM on this machine dies
+every four or five heavy suites, so anything that can be tested without a
+container has been moved to where it can run constantly. Three of the last four
+bugs were found on that side of the line.
 
 | suite | what it proves | needs |
 |---|---|---|
 | `npm run shapes` | every Platinum request matches the route's zod schema | nothing |
 | `npm run compaction` | the cut never orphans a tool result | nothing |
 | `npm run safety` | 15 claims: the daemon boundary — auth, path confinement, symlinks, session isolation, idempotency, single flight, truncation, timeouts | nothing |
-| `npm run cell` | 16 claims: routing, backend selection, the turn queue's claim, orphaned turns, transcript reload — the real `AgentCell` against a fake DO backed by real SQLite | nothing |
+| `npm run cell` | 25 claims: routing, backend selection, the turn queue's claim, orphaned turns, compaction, the op ledger, transcript reload — the real `AgentCell` against a fake DO backed by real SQLite | nothing |
+| `npm run models` | 23 claims: the provider layer's edges — bedrock refused with a reason, an unknown model id falling back rather than throwing, `base_url` winning, both provider sets | nothing |
 | `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
 | `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
 | `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |

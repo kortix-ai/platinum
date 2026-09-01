@@ -16,7 +16,8 @@
     "streaming": "./test/streaming.sh",
     "test": "./test/all.sh",
     "safety": "node test/daemon-safety.mjs",
-    "cell": "node --experimental-sqlite test/cell-logic.mjs"
+    "cell": "node --experimental-sqlite test/cell-logic.mjs",
+    "models": "node test/model-logic.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",
