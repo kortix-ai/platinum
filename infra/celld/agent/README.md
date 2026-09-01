@@ -106,6 +106,75 @@ free, and it exercises the entire machinery that is actually ours. Set
 speaks the API over plain `fetch`, because the Anthropic SDK pulls node builtins
 and would not bundle.
 
+## Measured cost
+
+One laptop, Docker + MinIO on loopback, `./test/bench.sh`. Read these as an
+order of magnitude and a ratio to each other, not as production numbers — a real
+deployment puts a network between the cell and its bucket, and between the cell
+and the daemon.
+
+| | |
+|---|---|
+| celld process start → serving | **907 ms** |
+| warm request to a live cell | **4 ms** |
+| first request to a never-seen cell (cold isolate) | **35 ms** |
+| daemon `/exec` called directly (baseline) | **7 ms** |
+| prompt: 1 bash call, cold cell, end to end | **112 ms** |
+| prompt: 5 sequential bash calls | **133 ms** |
+| read a 22 / 102 / 302-message transcript | **2 / 6 / 5 ms** |
+| SIGKILL → replacement node serving | **779 ms** |
+| first read of that cell after the kill | **151 ms** (302/302 messages recovered) |
+| worker bundle | **566 KB** |
+
+Two things fall out of that table.
+
+**A tool call is ~5 ms of platform, not 100.** Five sequential bash calls cost
+133 ms against 112 ms for one — about **5 ms per additional call**. The 112 ms is
+almost entirely cold isolate plus first daemon connection, both paid once. The
+per-call floor is the daemon hop (7 ms), and that is a loopback number that a
+real network will dominate.
+
+**Transcript restore is flat and free.** 302 messages read in ~5 ms, no worse
+than 22. Rebuilding `state.messages` from SQLite on *every* request costs
+nothing measurable, which is what makes "storage is truth" affordable rather
+than merely correct.
+
+And the number that matters most is not in the table: an LLM turn is 2–30 s.
+Every figure above is between three and four orders of magnitude smaller. Losing
+the entire node and recovering a 302-message session costs **~0.9 s** — less
+than one model round trip. The platform is not where the time goes, and it is
+not where the money goes either; the transcript is the bill.
+
+## How this is built and configured
+
+Platinum has no Dockerfile. A template image is a **spec JSON** applied by the
+platform's own builder, and this directory has both halves:
+
+| what | file | how it ships |
+|---|---|---|
+| the cell runtime | [`../pt-celld.spec.json`](../pt-celld.spec.json) | celld only — the agent is not in the image |
+| the workspace | `pt-agent-daemon.spec.json` | ordinary microVM template, `node:22-slim` + the daemon |
+| the agent itself | `wrangler.json` → `celld deploy` | a **bucket write**, not an image build |
+
+The workspace spec is **generated from the daemon source** (`npm run spec`),
+because `copy` carries file content inline as base64 and hand-pasted base64 rots
+the first time someone edits the source. Its ops (`apt`, `copy`, `env`), its name
+regex and its cpu/ram/disk bounds are checked against
+`POST /v1/templates/from-spec` in `apps/api/src/api/templates.ts`.
+
+`wrangler.json` is the agent's configuration file — celld reads it directly
+(bindings, `new_sqlite_classes`, string vars). `deploy.sh` does the three steps
+in order: build the workspace, create the cell, write the bundle.
+
+**`Dockerfile.celld` is not part of any of this.** Platinum's builder does not
+run on a laptop, so that file mirrors the celld install step purely so
+`./test/e2e.sh` can drive a real celld node without a control plane.
+
+The split is the useful part: **the image is the runtime, the agent is data in
+the bucket.** Shipping new agent code is a bucket write. It does not reach a cell
+that is already running — nodes load a deployment at startup — which is why
+`deploy.sh` ends with a stop/start rather than a hope.
+
 ## What this is not
 
 - **The daemon's ledger is in memory.** A daemon restart forgets it, so a retry

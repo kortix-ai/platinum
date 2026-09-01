@@ -4,12 +4,17 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "daemon": "node daemon/server.js"
+    "daemon": "node daemon/server.js",
+    "spec": "node build-spec.mjs",
+    "e2e": "./test/e2e.sh",
+    "bench": "./test/bench.sh"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",
     "@earendil-works/pi-ai": "0.84.4",
     "typebox": "1.3.7"
   },
-  "devDependencies": { "esbuild": "^0.25.0" }
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
 }

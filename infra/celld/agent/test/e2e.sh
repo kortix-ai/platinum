@@ -133,5 +133,35 @@ done
   && pass "a new process read all ${AFTER} messages back from the bucket" \
   || fail "transcript did not survive: ${BEFORE} before, '${AFTER}' after"
 
+echo "== 6. every tool works, not just bash =="
+# bash alone passing proves the transport, not the tool set. write creates a
+# NESTED path, read takes a slice (offset 1, limit 1) so a whole-file read would
+# fail it, and bash then observes what write actually wrote.
+TOOLS_SESSION="${SESSION}-tools"
+cell "/prompt?c=${TOOLS_SESSION}" -X POST -H 'content-type: application/json' -d '{
+ "text":"exercise every tool",
+ "script":[
+  {"tool":"write","id":"w1","args":{"path":"notes/hello.txt","content":"line-one\nline-two\nline-three"}},
+  {"tool":"read","id":"r1","args":{"path":"notes/hello.txt","offset":1,"limit":1}},
+  {"tool":"bash","id":"b1","args":{"command":"wc -l < notes/hello.txt"}},
+  {"text":"all three tools used"}
+ ]}' >/dev/null
+RESULTS=$(cell "/history?c=${TOOLS_SESSION}" | pyjson "
+import json
+out=[]
+for m in d['messages']:
+    if m['role']=='toolResult':
+        c=m['message'].get('content') or [{}]
+        out.append((c[0].get('text') or '').strip())
+print('|'.join(out))")
+case "$RESULTS" in
+  "wrote notes/hello.txt|line-two|2"*) pass "write, read (sliced) and bash all worked: ${RESULTS}" ;;
+  *) fail "tool results were: ${RESULTS}" ;;
+esac
+KINDS=$(cell "/ops?c=${TOOLS_SESSION}" | pyjson "print(','.join(sorted(o['kind'] for o in d['ops'])))")
+[ "$KINDS" = "bash,read,write" ] \
+  && pass "all three are in the op ledger (${KINDS})" \
+  || fail "op ledger holds: ${KINDS}"
+
 echo
-echo "all five claims hold."
+echo "all six claims hold."

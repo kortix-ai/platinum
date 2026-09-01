@@ -84,10 +84,13 @@ export class AgentCell {
   // A fresh Agent per request, seeded from storage. This looks wasteful and is
   // the point: it is the same path a COLD cell takes, so the resume path is
   // exercised by every single request instead of only after an eviction.
-  buildAgent(sessionId) {
+  // `script` overrides env.SCRIPT for one call. Only the scripted model reads it,
+  // so it is a test affordance and not a way to steer a real model: with an API
+  // key present the argument is ignored entirely.
+  buildAgent(sessionId, script) {
     const streamFn = this.env.ANTHROPIC_API_KEY
       ? anthropicStream(this.env.ANTHROPIC_API_KEY, this.env.MODEL_ID)
-      : scriptedStream(JSON.parse(this.env.SCRIPT ?? "[]"));
+      : scriptedStream(script ?? JSON.parse(this.env.SCRIPT ?? "[]"));
 
     const agent = new Agent({
       streamFn,
@@ -128,8 +131,8 @@ export class AgentCell {
     }
 
     if (url.pathname === "/prompt" && req.method === "POST") {
-      const { text } = await req.json();
-      const agent = this.buildAgent(sessionId);
+      const { text, script } = await req.json();
+      const agent = this.buildAgent(sessionId, script);
       // The user message is persisted BEFORE the model runs. If the turn dies
       // mid-flight the prompt is still in the transcript, so a resume continues
       // rather than silently dropping what the user asked for.
