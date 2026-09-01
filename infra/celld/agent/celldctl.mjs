@@ -15,7 +15,7 @@
 //
 // `--target platinum` is accepted and refused with the reason, rather than
 // pretending: see the note in cmdUp.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 
 const CFG = JSON.parse(readFileSync(new URL("./agent.config.json", import.meta.url), "utf8"));
@@ -79,6 +79,19 @@ function syncWorkerVars() {
   w.vars.MODEL_BASE_URL = m.base_url ?? "";
   // The key comes from the ENVIRONMENT, never the config file: a committed
   // wrangler.json with a live key in it is the oldest mistake there is.
+  // THE SUITE MUST NOT DEPEND ON A CREDENTIAL BEING ABSENT.
+  //
+  // Once a real ChatGPT login existed, e2e.sh started driving the real model:
+  // the scripted turns were ignored (correctly — a configured provider wins),
+  // the deterministic claims stopped holding, and a test run began costing
+  // money. A suite that silently changes what it tests when someone logs in is
+  // worse than a failing one.
+  if (process.env.PT_AGENT_SCRIPTED === "1") {
+    w.vars.MODEL_PROVIDER = "";
+    w.vars.MODEL_API_KEY = "";
+    writeFileSync(wpath, JSON.stringify(w, null, 2) + "\n");
+    return "scripted (forced by PT_AGENT_SCRIPTED=1)";
+  }
   const keyEnv = m.api_key_env ?? "MODEL_API_KEY";
   // A subscription provider (openai-codex, anthropic Pro/Max, github-copilot)
   // has no API key at all — `npx @earendil-works/pi-ai login <provider>` writes
@@ -99,7 +112,11 @@ function oauthTokenFor(provider) {
     const auth = JSON.parse(readFileSync(new URL("./auth.json", import.meta.url), "utf8"));
     const rec = auth?.[provider] ?? auth?.providers?.[provider];
     if (!rec) return undefined;
-    const tok = rec.access_token ?? rec.accessToken ?? rec.token ?? rec.apiKey ?? rec.api_key;
+    // `pi-ai login` writes {type:"oauth", access, refresh, expires, accountId}.
+    // `access` is the field it actually uses; the rest are accepted because this
+    // file's shape belongs to the CLI, not to us, and a rename should degrade to
+    // "no token" rather than to a confident wrong one.
+    const tok = rec.access ?? rec.access_token ?? rec.accessToken ?? rec.token ?? rec.apiKey ?? rec.api_key;
     if (!tok) return undefined;
     const expires = rec.expires ?? rec.expires_at ?? rec.expiresAt;
     if (expires && Number(expires) < Date.now()) {
@@ -125,8 +142,38 @@ function cmdDeploy() {
   console.log(`deployed ${CFG.name} version ${version}`);
 }
 
+// THE WORKSPACE IS HALF THE SYSTEM, so `up` starts it too.
+//
+// It did not, and the result was a cell whose every tool call failed with
+// `fetch: error sending request`. The model handled that better than the
+// tooling did — it retried with a heredoc, ran `pwd && ls` to diagnose, then
+// said the tool service was unavailable — but no amount of model quality fixes
+// a daemon nobody started. agent.config.json declares workspace.port; owning
+// it here is what makes that declaration true.
+function startDaemon() {
+  const port = CFG.workspace?.port ?? 7070;
+  const token = process.env.TOOL_DAEMON_TOKEN ?? "dev-token";
+  // Claim the port rather than assume it: a daemon left over from an earlier
+  // run answers /health with a DIFFERENT work root, so the suite would pass
+  // against a stale workspace.
+  sh("sh", ["-c", `lsof -ti tcp:${port} | xargs kill -9 2>/dev/null || true`], { quiet: true });
+  const child = spawn(process.execPath, [new URL("./daemon/server.js", import.meta.url).pathname], {
+    env: { ...process.env, PORT: String(port), TOKEN: token },
+    detached: true, stdio: "ignore",
+  });
+  child.unref();
+  for (let i = 0; i < 200; i++) {
+    const body = out("curl", ["-s", "-m", "1", "-H", `authorization: Bearer ${token}`, `http://127.0.0.1:${port}/health`]);
+    if (body.includes('"ok":true')) return port;
+    execFileSync("sleep", ["0.05"]);
+  }
+  die(`the tool daemon never answered on :${port}`);
+}
+
 function cmdUp() {
   requireLocal();
+  const port = startDaemon();
+  console.log(`workspace  daemon on :${port}`);
   cmdDeploy();
   sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
   const started = sh("docker", [
@@ -184,7 +231,12 @@ function waitServing() {
   die(`the node never served ${url}\n${out("docker", ["logs", "--tail", "20", CONTAINER])}`);
 }
 
-function cmdDown() { sh("docker", ["rm", "-f", CONTAINER], { quiet: true }); console.log("cell down"); }
+function cmdDown() {
+  sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
+  const port = CFG.workspace?.port ?? 7070;
+  sh("sh", ["-c", `lsof -ti tcp:${port} | xargs kill -9 2>/dev/null || true`], { quiet: true });
+  console.log("cell down, daemon stopped");
+}
 
 function cmdStatus() {
   const running = out("docker", ["ps", "--filter", `name=${CONTAINER}`, "--format", "{{.Status}}"]);
@@ -195,6 +247,12 @@ function cmdStatus() {
   if (running) {
     const health = out("curl", ["-s", "-m", "2", `http://127.0.0.1:${target.host_ports.cell}/health`]);
     console.log(`serving    ${health || "<no answer>"}`);
+  }
+  const port = CFG.workspace?.port ?? 7070;
+  const token = process.env.TOOL_DAEMON_TOKEN ?? "dev-token";
+  const d = out("curl", ["-s", "-m", "2", "-H", `authorization: Bearer ${token}`, `http://127.0.0.1:${port}/health`]);
+  console.log(`workspace  ${d.includes('"ok":true') ? `daemon up on :${port}` : `NOT RUNNING on :${port}`}`);
+  if (false) {
   }
 }
 

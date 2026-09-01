@@ -20,6 +20,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Pin the model to the scripted one for the whole run. Without this the suite
+# uses whatever agent.config.json points at, so the moment anyone logs in to a
+# real provider these claims stop being deterministic and start costing money.
+export PT_AGENT_SCRIPTED=1
+
 BUCKET=${BUCKET:-cells}
 PREFIX=${PREFIX:-orgs/demo}
 MINIO_PORT=${MINIO_PORT:-19000}
@@ -37,10 +42,7 @@ SESSION=e2e-$$
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; exit 1; }
 
-cleanup() {
-  docker rm -f pt-cell >/dev/null 2>&1 || true
-  [ -n "${DAEMON_PID:-}" ] && kill "$DAEMON_PID" 2>/dev/null || true
-}
+cleanup() { node celldctl.mjs down >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 cell()   { curl -s -m 60 "http://127.0.0.1:${CELL_PORT}$1" "${@:2}"; }
@@ -49,21 +51,14 @@ daemon() { curl -s -m 20 "http://127.0.0.1:${DAEMON_PORT}$1" -H "authorization: 
 # accepts and Python's strict parser does not. The data is fine.
 pyjson()  { python3 -c "import sys,json;d=json.loads(sys.stdin.read(),strict=False);$1"; }
 
-start_cell() {
-  docker rm -f pt-cell >/dev/null 2>&1 || true
-  docker run -d --name pt-cell --platform linux/amd64 -p "${CELL_PORT}:8080" \
-    -e AWS_ACCESS_KEY_ID=celldev -e AWS_SECRET_ACCESS_KEY=celldev123 -e AWS_REGION=us-east-1 \
-    -e "CELLD_NODE=${NODE_ID}" \
-    --add-host=host.docker.internal:host-gateway \
-    pt-celld:0.3.0 celld --bucket "s3://${BUCKET}/${PREFIX}" \
-      --endpoint "http://host.docker.internal:${MINIO_PORT}" --region us-east-1 \
-      --listen 0.0.0.0:8080 --internal-listen 0.0.0.0:8090 --advertise 127.0.0.1:8090 >/dev/null
-  for _ in $(seq 1 90); do
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health" 2>/dev/null)" = "200" ] && return 0
-    sleep 0.5
-  done
-  return 1
-}
+# The container name and every celld flag come from agent.config.json via
+# celldctl. This used to duplicate the docker line, which meant the suite ran a
+# DIFFERENT node from the one celldctl manages: both wanted port 18080, the
+# second lost, and the health check passed against the survivor. The suite then
+# tested a deployment it had not made. celldctl catches that now, but the real
+# fix is to stop having two launch paths.
+CONTAINER=pt-cell-$(python3 -c "import json;print(json.load(open('agent.config.json'))['name'])")
+start_cell() { node celldctl.mjs up >/dev/null 2>&1; }
 
 echo "== setup =="
 docker inspect pt-minio >/dev/null 2>&1 || {
@@ -75,23 +70,11 @@ docker inspect pt-minio >/dev/null 2>&1 || {
 docker start pt-minio >/dev/null 2>&1 || true
 docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
   "mc alias set m http://127.0.0.1:${MINIO_PORT} celldev celldev123 >/dev/null 2>&1 && mc mb -p m/${BUCKET} >/dev/null 2>&1 || true" >/dev/null 2>&1
-npm run --silent build >/dev/null
-docker run --rm --platform linux/amd64 -v "$PWD:/app" -w /app \
-  -e AWS_ACCESS_KEY_ID=celldev -e AWS_SECRET_ACCESS_KEY=celldev123 -e AWS_REGION=us-east-1 \
-  --add-host=host.docker.internal:host-gateway \
-  pt-celld:0.3.0 celld deploy . --bucket "s3://${BUCKET}/${PREFIX}" \
-    --endpoint "http://host.docker.internal:${MINIO_PORT}" --region us-east-1 >/dev/null
 
+
+# celldctl owns the daemon too (it claims the port first, so a leftover daemon
+# with a different work root cannot answer for it).
 rm -rf /tmp/agent-cell-work
-# Take the port before binding it. A daemon left over from an earlier run keeps
-# answering /health, so the new one crashes on EADDRINUSE and the suite tests a
-# STALE daemon with a different work root — which fails as "no shell side
-# effect" and sends you looking in entirely the wrong place.
-lsof -ti tcp:"$DAEMON_PORT" | xargs kill -9 2>/dev/null || true
-TOKEN="$TOKEN" PORT="$DAEMON_PORT" node daemon/server.js >/tmp/daemon.log 2>&1 &
-DAEMON_PID=$!
-for _ in $(seq 1 40); do daemon /health | grep -q '"ok":true' && break; sleep 0.25; done
-daemon /health | grep -q '"ok":true' || fail "the tool daemon never came up (see /tmp/daemon.log)"
 
 echo "== 1. the cell serves the agent bundle =="
 start_cell || fail "cell never became healthy"
@@ -121,7 +104,7 @@ REPLAYED=$(cell "/history?c=${SESSION}" | pyjson "print(sum(1 for m in d['messag
 
 echo "== 5. the session survives SIGKILL of the node =="
 BEFORE=$(cell "/history?c=${SESSION}" | pyjson "print(len(d['messages']))")
-docker kill pt-cell >/dev/null
+docker kill "$CONTAINER" >/dev/null
 start_cell || fail "the replacement node never became healthy"
 AFTER=""
 for _ in $(seq 1 40); do

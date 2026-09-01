@@ -18,6 +18,31 @@
 //
 //  3. Tools are HTTP calls carrying pi's own toolCallId as an idempotency key,
 //     so a crash mid-command and a resume elsewhere retries safely.
+// A STRICT atob IS WHY A CHATGPT SUBSCRIPTION DID NOT WORK IN A CELL.
+//
+// pi's Codex provider reads the ChatGPT account id out of the OAuth access
+// token: `JSON.parse(atob(jwt.split(".")[1]))`. JWT segments are base64URL and
+// carry NO PADDING. Node's atob tolerates that; the isolate's atob implements
+// the spec and throws `Invalid base64`, which surfaces four layers up as the
+// unhelpful `Failed to extract accountId from token`.
+//
+// Measured rather than guessed: the token reached the cell intact — 1680 chars,
+// 3 segments — and the same string that node decodes fine failed here. The
+// segment needed exactly 2 characters of padding.
+//
+// So pad it (and accept base64url's - and _ while we are here) before
+// delegating. This runs before any provider is loaded, and is a no-op for
+// input that was already valid.
+const nativeAtob = globalThis.atob;
+globalThis.atob = (input) => {
+  let s = String(input).replace(/-/g, "+").replace(/_/g, "/");
+  const rem = s.length % 4;
+  if (rem === 2) s += "==";
+  else if (rem === 3) s += "=";
+  else if (rem === 1) return nativeAtob(input); // genuinely malformed — let it throw natively
+  return nativeAtob(s);
+};
+
 import { Agent } from "@earendil-works/pi-agent-core";
 import { allRemoteTools } from "./tools.js";
 import { providerStream, resolveModel, scriptedStream, supportedProviders } from "./model.js";
@@ -176,8 +201,17 @@ export class AgentCell {
     // could be pointed at without a code change.
     if (url.pathname === "/model") {
       const c = modelConfig(this.env);
+      // Length and segment count only — never the credential itself. Enough to
+      // tell "the token did not arrive intact" from "the token is rejected",
+      // which are the two failures that look identical from the outside.
+      const key = this.env.MODEL_API_KEY ?? "";
+      let claimOk = null;
+      try {
+        claimOk = !!JSON.parse(atob(key.split(".")[1]))?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+      } catch (e) { claimOk = `decode failed: ${e.message}`; }
       return Response.json({
         active: c ? { provider: c.model.provider, id: c.model.id, api: c.model.api, baseUrl: c.model.baseUrl } : "scripted",
+        credential: { length: key.length, segments: key.split(".").length, accountIdClaim: claimOk },
         available: supportedProviders(),
       });
     }

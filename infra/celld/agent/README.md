@@ -128,11 +128,14 @@ and the daemon.
 
 Two things fall out of that table.
 
-**A tool call is ~5 ms of platform, not 100.** Five sequential bash calls cost
-133 ms against 112 ms for one — about **5 ms per additional call**. The 112 ms is
-almost entirely cold isolate plus first daemon connection, both paid once. The
-per-call floor is the daemon hop (7 ms), and that is a loopback number that a
-real network will dominate.
+**A tool call costs ~17 ms of platform.** Warm, one call through the whole cell
+is 28.8 ms against 5.9 ms for the same command spawned natively — the daemon hop
+adds 0.9 ms of that, the isolate and agent loop the other 22. Five sequential
+calls in one prompt cost 98 ms, so each additional call is ~17 ms.
+
+An earlier version of this file said ~5 ms, from comparing 112 ms and 133 ms.
+Both of those were COLD-cell measurements, where the cold cost dominated and
+hid the per-call figure. Warm numbers are the honest ones.
 
 **Transcript restore is flat and free.** 302 messages read in ~5 ms, no worse
 than 22. Rebuilding `state.messages` from SQLite on *every* request costs

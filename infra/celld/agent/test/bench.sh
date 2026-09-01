@@ -14,6 +14,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Pin the model to the scripted one for the whole run. Without this the suite
+# uses whatever agent.config.json points at, so the moment anyone logs in to a
+# real provider these claims stop being deterministic and start costing money.
+export PT_AGENT_SCRIPTED=1
+
 CELL_PORT=${CELL_PORT:-18080}
 DAEMON_PORT=${DAEMON_PORT:-7070}
 MINIO_PORT=${MINIO_PORT:-19000}
