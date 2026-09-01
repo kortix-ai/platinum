@@ -81,76 +81,26 @@ export function scriptedStream(turns) {
 }
 
 /**
- * A real model, over plain fetch — no SDK, because the Anthropic SDK pulls node
- * builtins and this has to bundle for a V8 isolate.
+ * A REAL MODEL. Which providers are compiled in is a BUILD CHOICE, not code:
+ * the bare specifier "agent-providers" is aliased by build.mjs to
+ * providers.slim.js (the default) or providers.all.js, from `model.providers`
+ * in agent.config.json.
  *
- * Non-streaming: it asks for the whole message, then replays it into the stream
- * as start → content → done. The agent loop cannot tell the difference, and a
- * cell that hibernates between turns gains nothing from token-by-token delivery
- * to a caller that is not watching.
+ * The first version of this file hand-rolled an Anthropic client over fetch, on
+ * the assumption that pi-ai's providers pull node builtins the way
+ * pi-coding-agent does. That assumption was wrong and worth checking: 10 of
+ * pi-ai's 11 streaming APIs bundle for a worker target with ZERO unresolved
+ * imports (only bedrock-converse-stream fails, on the AWS SDK), and so does the
+ * whole 40-provider catalogue.
+ *
+ * So no provider code lives here at all — pi's own records carry `streamSimple`.
  */
-export function anthropicStream(apiKey, modelId = "claude-sonnet-5") {
-  return async (model, context, _options) => {
-    const stream = createAssistantMessageEventStream();
-    const body = {
-      model: modelId,
-      max_tokens: 4096,
-      system: context.systemPrompt,
-      messages: context.messages,
-      tools: (context.tools ?? []).map((t) => ({
-        name: t.name,
-        description: t.description,
-        input_schema: t.parameters,
-      })),
-    };
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    const out = await res.json();
-    const msg = baseMessage(model);
-    msg.provider = "anthropic";
-    msg.model = modelId;
+// A BARE specifier, not a relative path: esbuild's `alias` only rewrites bare
+// names, and the whole point is that build.mjs swaps this for providers.slim.js
+// or providers.all.js. There is no package by this name — resolution is the
+// alias, so a build without it fails loudly instead of silently picking one.
+export { listProviders as supportedProviders } from "agent-providers";
+import { lookupModel, streamFor } from "agent-providers";
 
-    queueMicrotask(() => {
-      stream.push({ type: "start", partial: msg });
-      if (!res.ok) {
-        msg.stopReason = "error";
-        msg.errorMessage = JSON.stringify(out);
-        stream.push({ type: "error", reason: "error", message: msg });
-        stream.end(msg);
-        return;
-      }
-      let idx = 0;
-      for (const block of out.content ?? []) {
-        if (block.type === "text") {
-          const c = { type: "text", text: block.text };
-          msg.content.push(c);
-          stream.push({ type: "text_start", contentIndex: idx, partial: msg });
-          stream.push({ type: "text_end", contentIndex: idx, content: block.text, partial: msg });
-        } else if (block.type === "tool_use") {
-          const c = { type: "toolCall", id: block.id, name: block.name, arguments: block.input ?? {} };
-          msg.content.push(c);
-          stream.push({ type: "toolcall_start", contentIndex: idx, partial: msg });
-          stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: c, partial: msg });
-        }
-        idx++;
-      }
-      msg.usage = {
-        ...EMPTY_USAGE,
-        input: out.usage?.input_tokens ?? 0,
-        output: out.usage?.output_tokens ?? 0,
-      };
-      msg.stopReason = out.stop_reason === "tool_use" ? "toolUse" : "stop";
-      stream.push({ type: "done", reason: msg.stopReason, message: msg });
-      stream.end(msg);
-    });
-
-    return stream;
-  };
-}
+export const resolveModel = (cfg) => lookupModel(cfg);
+export const providerStream = (provider) => streamFor(provider);

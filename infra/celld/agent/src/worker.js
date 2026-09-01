@@ -20,7 +20,7 @@
 //     so a crash mid-command and a resume elsewhere retries safely.
 import { Agent } from "@earendil-works/pi-agent-core";
 import { allRemoteTools } from "./tools.js";
-import { anthropicStream, scriptedStream } from "./model.js";
+import { providerStream, resolveModel, scriptedStream, supportedProviders } from "./model.js";
 
 const SYSTEM_PROMPT =
   "You are a coding agent working in a remote workspace. " +
@@ -28,6 +28,23 @@ const SYSTEM_PROMPT =
   "Be concise.";
 
 const SCRIPTED_MODEL = { id: "scripted", api: "anthropic-messages", provider: "scripted", name: "scripted" };
+
+// WHICH MODEL, entirely from config. MODEL_PROVIDER is any id pi ships
+// (openai, anthropic, google, xai, groq, deepseek, mistral, openrouter,
+// cerebras, fireworks, together, moonshotai, github-copilot, google-vertex,
+// azure-openai-responses, ...); MODEL_BASE_URL redirects an OpenAI-compatible
+// one at a gateway or a test double. With no key it stays scripted, so the
+// tests neither need credentials nor spend money.
+function modelConfig(env) {
+  const provider = env.MODEL_PROVIDER;
+  const apiKey = env.MODEL_API_KEY;
+  if (!provider || !apiKey) return null;
+  return {
+    model: resolveModel({ provider, modelId: env.MODEL_ID, baseUrl: env.MODEL_BASE_URL }),
+    streamFn: providerStream(provider),
+    getApiKey: () => apiKey,
+  };
+}
 
 export class AgentCell {
   constructor(state, env) {
@@ -88,16 +105,18 @@ export class AgentCell {
   // so it is a test affordance and not a way to steer a real model: with an API
   // key present the argument is ignored entirely.
   buildAgent(sessionId, script) {
-    const streamFn = this.env.ANTHROPIC_API_KEY
-      ? anthropicStream(this.env.ANTHROPIC_API_KEY, this.env.MODEL_ID)
+    const configured = modelConfig(this.env);
+    const streamFn = configured
+      ? configured.streamFn
       : scriptedStream(script ?? JSON.parse(this.env.SCRIPT ?? "[]"));
 
     const agent = new Agent({
       streamFn,
       sessionId,
+      getApiKey: configured?.getApiKey,
       initialState: {
         systemPrompt: SYSTEM_PROMPT,
-        model: SCRIPTED_MODEL,
+        model: configured?.model ?? SCRIPTED_MODEL,
         tools: allRemoteTools(this.env, sessionId, this.sql),
         messages: this.loadMessages(),
       },
@@ -150,6 +169,16 @@ export class AgentCell {
         sessionId,
         messages: [...this.sql.exec("SELECT role, json, ts FROM msgs ORDER BY i")]
           .map((r) => ({ role: r.role, ts: r.ts, message: JSON.parse(r.json) })),
+      });
+    }
+
+    // Diagnostics: which model this cell would actually call, and everything it
+    // could be pointed at without a code change.
+    if (url.pathname === "/model") {
+      const c = modelConfig(this.env);
+      return Response.json({
+        active: c ? { provider: c.model.provider, id: c.model.id, api: c.model.api, baseUrl: c.model.baseUrl } : "scripted",
+        available: supportedProviders(),
       });
     }
 

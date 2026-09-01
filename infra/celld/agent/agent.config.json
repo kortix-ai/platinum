@@ -1,0 +1,101 @@
+{
+  "name": "pi-agent",
+  "_comment": [
+    "ONE CONFIG FOR THE WHOLE AGENT, in the same paradigm as a template spec.",
+    "",
+    "Before this, running a cell meant a docker line with nine flags, repeated in",
+    "e2e.sh, bench.sh and by hand \u2014 and every one of them was a place for the node",
+    "id, the bucket or the endpoint to drift apart. A cell is not a container and",
+    "should not be launched like one; this file is what celldctl.mjs reads, and it",
+    "is the only place any of it is written down.",
+    "",
+    "`target` picks where the same config runs:",
+    "  local     celld in docker against MinIO \u2014 what the tests use",
+    "  platinum  the real thing: templates from spec, sandboxes, the org's bucket"
+  ],
+  "cell": {
+    "spec": "../pt-celld.spec.json",
+    "_spec": "The IMAGE. celld and nothing else \u2014 the agent is not in it.",
+    "node": "agent-node-0",
+    "_node": [
+      "STABLE and unique per org fleet. celld routes a cell to its owner BY NODE",
+      "ID: a node that returns with a fresh identity is not the owner and every",
+      "request answers DurableObjectRoutingError until the old lease expires.",
+      "Under Platinum the host derives this from the sandbox id; run it by hand",
+      "and you have to say it yourself."
+    ],
+    "listen": 8080,
+    "internal_listen": 8090
+  },
+  "workspace": {
+    "spec": "pt-agent-daemon.spec.json",
+    "_spec": "Generated from daemon/server.js by `npm run spec`. Never edit it.",
+    "port": 7070
+  },
+  "worker": {
+    "config": "wrangler.json",
+    "_config": [
+      "The agent bundle's own configuration \u2014 bindings, new_sqlite_classes,",
+      "string vars. celld reads this file directly during `celld deploy`.",
+      "Shipping new agent code writes to the BUCKET; it does not rebuild an",
+      "image, and it does not reach a cell that is already running."
+    ]
+  },
+  "targets": {
+    "local": {
+      "image": "pt-celld:0.3.0",
+      "bucket": "s3://cells/orgs/demo",
+      "endpoint": "http://host.docker.internal:19000",
+      "region": "us-east-1",
+      "host_ports": {
+        "cell": 18080,
+        "minio": 19000
+      },
+      "credentials": {
+        "access_key": "celldev",
+        "secret_key": "celldev123"
+      }
+    },
+    "platinum": {
+      "_comment": "Every value here comes from the environment, because these are secrets and org identity, not settings.",
+      "api_url": "${PT_API_URL}",
+      "token": "${PT_TOKEN}",
+      "bucket": "${PT_BUCKET}",
+      "org_id": "${PT_ORG_ID}",
+      "endpoint": "${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}",
+      "region": "${S3_REGION:-fr-par}"
+    }
+  },
+  "model": {
+    "_comment": [
+      "WHICH PROVIDERS ARE COMPILED INTO THE BUNDLE. Measured, not guessed:",
+      "  slim  3 APIs      2051 KB   first cell ~116 ms",
+      "  all   39 providers 2819 KB   first cell ~127 ms   (default)",
+      "",
+      "768 KB and 11 ms apart, and that cost is per NODE, paid once: a second cold",
+      "cell is 34 ms either way. 36 extra providers for 11 ms is why `all` is the",
+      "default rather than a careful minimum.",
+      "",
+      "slim is not three vendors, it is three APIs: any OpenAI-compatible endpoint",
+      "(OpenRouter, Groq, DeepSeek, Together, Fireworks, Cerebras, xAI, Azure, a",
+      "local gateway) works under either set with provider 'openai' and base_url.",
+      "",
+      "With no api_key the cell runs the scripted model, so tests need no",
+      "credentials and cost nothing."
+    ],
+    "providers": "all",
+    "provider": "openai-codex",
+    "id": "gpt-5.6-luna",
+    "base_url": "",
+    "api_key_env": "MODEL_API_KEY",
+    "_auth": [
+      "openai-codex authenticates with a CHATGPT SUBSCRIPTION, not an API key:",
+      "its auth record is {oauth: {name: \"OpenAI (ChatGPT Plus/Pro)\", isSubscription: true}}.",
+      "",
+      "Log in once, in this directory:",
+      "  npx @earendil-works/pi-ai login openai-codex     (choose 2, device code)",
+      "That writes auth.json HERE (the CLI resolves it relative to the cwd).",
+      "celldctl reads it automatically; auth.json is gitignored."
+    ]
+  }
+}
