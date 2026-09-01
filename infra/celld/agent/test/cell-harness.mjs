@@ -1,0 +1,107 @@
+// A FAKE DURABLE OBJECT, BACKED BY REAL SQLITE.
+//
+// Most of what can go wrong in worker.js is logic, not celld: the turn queue's
+// claim, route dispatch, compaction wiring, backend selection. All of it needed
+// Docker, MinIO and a cell to exercise — and on this machine that is the thing
+// that keeps killing the VM, so the tests that could run constantly were the
+// ones that ran least.
+//
+// They do not need any of it. `state.storage.sql` is SQLite, `setAlarm` is a
+// timer, and the class under test is the one that ships: this imports
+// dist/worker.js, the actual bundle, so nothing is re-implemented or mocked
+// away. If the bundle is broken, this breaks.
+//
+// What it deliberately does NOT test: replication, eviction, hibernation,
+// deployment adoption. Those are celld's, and pretending otherwise is how a
+// fake becomes a lie.
+import { DatabaseSync } from "node:sqlite";
+
+/** celld hands the worker a `sql` with .exec(query, ...args) -> iterable + toArray(). */
+function makeSql(db) {
+  return {
+    exec(query, ...args) {
+      const trimmed = query.trim();
+      // Multi-statement CREATEs arrive as one string; SQLite's prepare takes one.
+      if (/^CREATE|^DELETE|^UPDATE|^INSERT|^DROP/i.test(trimmed) && !/RETURNING/i.test(trimmed)) {
+        if (args.length === 0) {
+          for (const stmt of trimmed.split(";").map((x) => x.trim()).filter(Boolean)) db.exec(stmt);
+          return { toArray: () => [], [Symbol.iterator]: function* () {} };
+        }
+        db.prepare(trimmed).run(...args);
+        return { toArray: () => [], [Symbol.iterator]: function* () {} };
+      }
+      const rows = db.prepare(trimmed).all(...args).map((r) => ({ ...r }));
+      return { toArray: () => rows, [Symbol.iterator]: function* () { yield* rows; } };
+    },
+  };
+}
+
+export function makeCell(AgentCell, env = {}, opts = {}) {
+  const db = new DatabaseSync(":memory:");
+  let alarmAt = null;
+  const alarmTimers = [];
+  const sockets = [];
+
+  const state = {
+    id: { toString: () => opts.id ?? "harness-cell" },
+    storage: {
+      sql: makeSql(db),
+      // ALARMS MAY OVERLAP, because on celld 0.3.0 they do.
+      //
+      // The first version of this harness cleared the pending timer on every
+      // setAlarm, so exactly one alarm was ever in flight — and a harness that
+      // cannot overlap cannot reproduce the bug that mattered: six concurrent
+      // alarms each claiming a DIFFERENT pending turn. Removing the global
+      // `NOT EXISTS (... running)` guard from the worker passed cleanly against
+      // it, which is a harness quietly certifying a broken claim.
+      //
+      // celld 0.4.0 serialises them; 0.3.0 does not. Modelling the version that
+      // does NOT is the useful choice: a queue correct under overlap is correct
+      // under serialisation, and never the other way round.
+      async setAlarm(at) {
+        alarmAt = at;
+        const t = setTimeout(() => { alarmAt = null; cell.alarm().catch(() => {}); }, Math.max(1, at - Date.now()));
+        alarmTimers.push(t);
+      },
+      async getAlarm() { return alarmAt; },
+    },
+    acceptWebSocket(ws) { sockets.push(ws); },
+    getWebSockets() { return sockets; },
+    setWebSocketAutoResponse() {},
+    getTags() { return []; },
+  };
+
+  const cell = new AgentCell(state, env);
+  return {
+    cell,
+    db,
+    sockets,
+    /** Drive a request the way celld would. */
+    fetch: (path, init) => cell.fetch(new Request(`http://cell${path}`, init)),
+    /** Wait for the queue to drain, so a test asserts on a settled cell. */
+    async drain(ms = 8000) {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        const left = db.prepare("SELECT COUNT(*) AS n FROM turns WHERE status IN ('pending','running')").get()?.n ?? 0;
+        if (left === 0) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    },
+    rows: (sql) => db.prepare(sql).all().map((r) => ({ ...r })),
+  };
+}
+
+/** The bundle needs a couple of globals celld provides and node does not. */
+export function installWorkerGlobals() {
+  if (typeof globalThis.WebSocketPair === "undefined") {
+    globalThis.WebSocketPair = function () {
+      const mk = () => ({ sent: [], send(m) { this.sent.push(m); }, close() {}, accept() {} });
+      const a = mk(), b = mk();
+      return { 0: a, 1: b };
+    };
+  }
+  if (typeof globalThis.WebSocketRequestResponsePair === "undefined") {
+    globalThis.WebSocketRequestResponsePair = function (req, res) { return { req, res }; };
+  }
+}

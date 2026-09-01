@@ -8,13 +8,15 @@ Everything below was measured on the pinned `celld 0.3.0` from
 [`../pt-celld.spec.json`](../pt-celld.spec.json), against a real S3 (MinIO), with
 a real `celld deploy`. `./test/e2e.sh` reruns all of it.
 
-Five suites, nineteen claims. Two need nothing but node.
+Eight suites, 92 claims. **Four of them need nothing but node** — 62 claims,
+including the turn queue's concurrency, which is where the worst bug lived.
 
 | suite | what it proves | needs |
 |---|---|---|
 | `npm run shapes` | every Platinum request matches the route's zod schema | nothing |
 | `npm run compaction` | the cut never orphans a tool result | nothing |
 | `npm run safety` | 15 claims: the daemon boundary — auth, path confinement, symlinks, session isolation, idempotency, single flight, truncation, timeouts | nothing |
+| `npm run cell` | 16 claims: routing, backend selection, the turn queue's claim, orphaned turns, transcript reload — the real `AgentCell` against a fake DO backed by real SQLite | nothing |
 | `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
 | `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
 | `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |
@@ -247,6 +249,36 @@ A turn found `running` from a previous life is marked **interrupted, never
 re-run**. The op ledger protects a repeated tool call only because the id is
 stable; asking the model again mints NEW toolCallIds, so every command would
 execute a second time with no idempotency at all.
+
+## Most of this does not need Docker, and it used to
+
+`test/cell-harness.mjs` is a fake Durable Object: `state.storage.sql` is real
+SQLite (`node:sqlite`), `setAlarm` is a timer, and the class under test is
+imported from **`dist/worker.js`** — the bundle that actually ships, so nothing
+is re-implemented or mocked away. If the bundle breaks, the test breaks.
+
+It exists because of one bug. Six concurrent alarms each claimed a *different*
+pending turn and ran them in parallel, producing the interleaved transcript the
+queue exists to prevent. That was invisible on celld 0.4.0, which serialises
+alarm invocations, appeared only on 0.3.0, and cost a full Docker run to find and
+another to confirm. It is pure logic, and it now fails in two seconds with no
+container.
+
+Two things about the harness are deliberate:
+
+* **Alarms overlap.** The first version cleared the pending timer on every
+  `setAlarm`, so only one alarm was ever in flight — and removing the worker's
+  global `NOT EXISTS (... running)` guard passed cleanly against it. A harness
+  that cannot overlap cannot catch the bug it was written for. It models 0.3.0,
+  which does not serialise: a queue correct under overlap is correct under
+  serialisation, never the other way round.
+* **The concurrency claim checks the transcript, not the aftermath.** Asserting
+  "no turn is left running" *after* the alarms settle proves nothing, because by
+  then they have all finished. The signature of the bug is two adjacent user
+  messages — an alarm claims, writes its user message, and only then awaits.
+
+What it does not test, and must not pretend to: replication, eviction,
+hibernation, deployment adoption. Those are celld's.
 
 ## What boots what
 

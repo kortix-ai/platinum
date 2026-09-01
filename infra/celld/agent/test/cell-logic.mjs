@@ -1,0 +1,153 @@
+// THE WORKER'S OWN LOGIC, against a fake Durable Object with real SQLite.
+//
+// The turn queue's claim is the reason this file exists. That bug — six
+// concurrent alarms each taking a DIFFERENT pending turn and running them in
+// parallel — was invisible on celld 0.4.0, which serialises alarm invocations,
+// and only appeared on 0.3.0, which does not. It cost a full Docker run to find
+// and another to confirm.
+//
+// It is pure logic. Here it takes two seconds and no container.
+import { makeCell, installWorkerGlobals } from "./cell-harness.mjs";
+
+installWorkerGlobals();
+const mod = await import("../dist/worker.js");
+const AgentCell = mod.AgentCell ?? mod.default?.AgentCell;
+if (!AgentCell) { console.log("  FAIL  dist/worker.js does not export AgentCell — run `npm run build`"); process.exit(1); }
+
+let bad = 0;
+const check = (name, cond, detail = "") => {
+  if (cond) console.log(`  ok    ${name}`);
+  else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
+};
+
+const SCRIPT = (id, out) => JSON.stringify([
+  { tool: "bash", id, args: { command: `echo ${out}` } },
+  { text: `ok ${out}` },
+]);
+
+// The daemon is not running here, so tool calls fail — which is fine and even
+// useful: the QUEUE's behaviour is what is under test, and a failing turn
+// exercises the error path that a happy one never would.
+const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_TOKEN: "t" };
+
+// ── routing ─────────────────────────────────────────────────────────────────
+{
+  const h = makeCell(AgentCell, ENV);
+  const root = await (await h.fetch("/?c=s")).json();
+  check("GET / reports the cell's counts", root.ok === true && root.messages === 0, JSON.stringify(root));
+  const ctx = await (await h.fetch("/context?c=s")).json();
+  check("/context reports tokens and the window",
+    ctx.tokens === 0 && ctx.contextWindow > 0 && ctx.wouldCompact === false, JSON.stringify(ctx));
+  const model = await (await h.fetch("/model?c=s")).json();
+  check("/model says scripted when no key is configured", model.active === "scripted", JSON.stringify(model.active));
+  check("/model reports the daemon backend when no PT_* vars are set",
+    model.tools.backend === "daemon", JSON.stringify(model.tools));
+  const ops = await (await h.fetch("/ops?c=s")).json();
+  check("/ops starts empty", Array.isArray(ops.ops) && ops.ops.length === 0);
+}
+
+// ── backend selection ───────────────────────────────────────────────────────
+{
+  const h = makeCell(AgentCell, { ...ENV, PT_API_URL: "http://x", PT_SANDBOX_KEY: "k", PT_WORKSPACE_ID: "sbx" });
+  const model = await (await h.fetch("/model?c=s")).json();
+  check("all three PT_* vars select the platinum backend",
+    model.tools.backend === "platinum" && model.tools.workspace === "sbx", JSON.stringify(model.tools));
+}
+{
+  // Two of three is a half-configured backend, which must NOT silently win.
+  const h = makeCell(AgentCell, { ...ENV, PT_API_URL: "http://x", PT_SANDBOX_KEY: "k" });
+  const model = await (await h.fetch("/model?c=s")).json();
+  check("a half-configured platinum backend falls back to the daemon",
+    model.tools.backend === "daemon", JSON.stringify(model.tools));
+}
+
+// ── THE TURN QUEUE ──────────────────────────────────────────────────────────
+{
+  const h = makeCell(AgentCell, ENV);
+  const accepted = await Promise.all([1, 2, 3, 4, 5, 6].map((i) =>
+    h.fetch("/prompt?c=s&async=1", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: `p${i}`, script: JSON.parse(SCRIPT(`q${i}`, i)) }),
+    })));
+  check("every concurrent prompt is accepted with 202",
+    accepted.every((r) => r.status === 202), accepted.map((r) => r.status).join(","));
+
+  const queued = h.rows("SELECT status FROM turns");
+  check("all six are queued durably as rows", queued.length === 6, `${queued.length} rows`);
+
+  await h.drain();
+  const done = h.rows("SELECT i, status FROM turns ORDER BY i");
+  check("every queued turn reaches a terminal state",
+    done.every((t) => t.status === "done" || t.status === "error"),
+    JSON.stringify(done));
+
+  // THE CLAIM. One user message per turn, in queue order, never interleaved.
+  const roles = h.rows("SELECT role FROM msgs ORDER BY i").map((r) => r.role);
+  const users = roles.filter((r) => r === "user").length;
+  check("exactly one user message per turn", users === 6, `${users} user messages in ${roles.length}`);
+  check("turns did not interleave (no two user messages adjacent)",
+    !roles.some((r, i) => r === "user" && roles[i + 1] === "user"),
+    roles.join(","));
+}
+
+// ── one turn at a time, checked directly ────────────────────────────────────
+{
+  const h = makeCell(AgentCell, ENV);
+  for (const i of [1, 2, 3]) {
+    await h.fetch("/prompt?c=s&async=1", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: `p${i}`, script: JSON.parse(SCRIPT(`r${i}`, i)) }),
+    });
+  }
+  // Fire several alarms by hand, the way overlapping invocations do on celld
+  // 0.3.0. Checking the state AFTER they settle proves nothing — by then they
+  // have all finished. The invariant that actually breaks is the TRANSCRIPT: an
+  // alarm claims, writes its user message, and only then awaits, so a second
+  // alarm that claims a different turn writes its user message immediately
+  // after the first. Two adjacent user messages is the signature.
+  await Promise.all([h.cell.alarm(), h.cell.alarm(), h.cell.alarm()]);
+  await h.drain();
+  const seq = h.rows("SELECT role FROM msgs ORDER BY i").map((r) => r.role);
+  check("concurrent alarms do not interleave two turns",
+    !seq.some((r, i) => r === "user" && seq[i + 1] === "user"),
+    seq.join(","));
+  const stuck = h.rows("SELECT status FROM turns WHERE status='running'");
+  check("no turn is left running once the alarms settle", stuck.length === 0, JSON.stringify(stuck));
+}
+
+// ── a turn from a previous life ─────────────────────────────────────────────
+{
+  const h = makeCell(AgentCell, ENV);
+  await h.fetch("/?c=s");   // create the tables
+  h.db.prepare(
+    "INSERT INTO turns(text, script, window, status, created_at, started_at) VALUES (?, NULL, 0, 'running', ?, ?)",
+  ).run("orphan", Date.now() - 600_000, Date.now() - 600_000);
+  await h.cell.alarm();
+  const orphan = h.rows("SELECT status, error FROM turns")[0];
+  check("a turn left running by a dead cell is marked interrupted, not re-run",
+    orphan.status === "interrupted" && /died/.test(orphan.error ?? ""),
+    JSON.stringify(orphan));
+}
+
+// ── the transcript survives a new instance ──────────────────────────────────
+{
+  const h = makeCell(AgentCell, ENV);
+  await h.fetch("/prompt?c=s&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "remember me", script: JSON.parse(SCRIPT("m1", "x")) }),
+  });
+  await h.drain();
+  const before = h.rows("SELECT COUNT(*) AS n FROM msgs")[0].n;
+  // A new instance over the SAME storage is what an eviction produces.
+  const second = new AgentCell(
+    { ...h.cell.state, storage: h.cell.state.storage, id: { toString: () => "harness-cell" } },
+    ENV,
+  );
+  const hist = await (await second.fetch(new Request("http://cell/history?c=s"))).json();
+  check("a fresh instance reads the transcript back from storage",
+    hist.messages.length === before && before > 0, `${hist.messages.length} vs ${before}`);
+}
+
+console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
+process.exit(bad ? 1 : 0);

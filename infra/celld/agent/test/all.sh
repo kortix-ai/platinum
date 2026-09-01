@@ -70,6 +70,7 @@ printf '\n  \033[1mpi in a cell — every suite\033[0m\n\n'
 run_suite shapes     node test/platinum-shapes.mjs
 run_suite compaction node test/compaction-logic.mjs
 run_suite safety     node test/daemon-safety.mjs
+run_suite cell       node --experimental-sqlite test/cell-logic.mjs
 run_suite e2e        ./test/e2e.sh
 run_suite streaming  ./test/streaming.sh
 run_suite crash      ./test/crash.sh
