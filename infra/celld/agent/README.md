@@ -17,7 +17,7 @@ Five suites, nineteen claims. Two need nothing but node.
 | `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
 | `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
 | `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |
-| `npm run streaming` | a turn streams tool-by-tool over a hibernatable socket | docker + minio |
+| `npm run streaming` | 12 claims: tool-by-tool streaming, cross-session isolation, multiple watchers, reconnects, ordering | docker + minio |
 
 ```
 == 5. the session survives SIGKILL of the node ==
@@ -383,6 +383,16 @@ eviction. celld confirms the accept in its own log ("accepted hibernatable
 WebSocket"), and `setWebSocketAutoResponse` answers keepalives in the runtime so
 a ping does not wake the isolate. A parked session woken every 30 s by a
 heartbeat is not parked.
+
+Twelve claims cover it, and the one that would matter most if it were wrong is
+**cross-session isolation**: a turn is driven on session A only, and a watcher on
+session B must see its own turn and nothing of A's. Also checked — both watchers
+on one session get the stream (not just the first), every watcher gets `hello` on
+connect including a late joiner, a reconnecting client is served, a client that
+drops mid-stream does not take the turn with it, and events arrive in order.
+
+Mutation-checked: broadcasting to only the first socket, dropping `hello`, and
+not broadcasting tool events each fail their own claim.
 
 Prompts do **not** go over the socket. They go through `POST /prompt`, which is
 durable, ordered and auditable; accepting work on the socket would be a second,

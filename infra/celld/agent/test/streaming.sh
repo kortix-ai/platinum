@@ -72,5 +72,82 @@ case "$OUT" in
   *) fail "no tool name in the stream" ;;
 esac
 
+echo "== the deeper questions: isolation, multiple watchers, reconnects =="
+A="${S}-a"; B="${S}-b"
+node test/wsdeep-probe.mjs "$CELL_PORT" "$A" "$B" 2 12000 > /tmp/deep.json 2>&1 &
+DEEP=$!
+sleep 2
+# Drive a turn on A ONLY. Anything B sees is a cross-session leak.
+curl -s -o /dev/null -X POST "http://127.0.0.1:${CELL_PORT}/prompt?c=${A}&async=1" \
+  -H 'content-type: application/json' \
+  -d '{"text":"only A","script":[{"tool":"bash","id":"da1","args":{"command":"echo ONLY_A"}},{"text":"done"}]}'
+sleep 3
+# And one on B, so B is not silent merely because nothing happened anywhere.
+curl -s -o /dev/null -X POST "http://127.0.0.1:${CELL_PORT}/prompt?c=${B}&async=1" \
+  -H 'content-type: application/json' \
+  -d '{"text":"only B","script":[{"tool":"bash","id":"db1","args":{"command":"echo ONLY_B"}},{"text":"done"}]}'
+wait $DEEP || true
+
+python3 - /tmp/deep.json <<'PYEOF' > /tmp/deep-verdict.txt
+import json, sys
+d = json.load(open(sys.argv[1]))
+w = {x["label"]: x for x in d["watchers"]}
+out = []
+
+def yes(name, cond, detail=""):
+    out.append(("PASS" if cond else "FAIL", name, detail))
+
+# A turn ran on each session, so every watcher should have seen ITS OWN.
+a_turns = [l for l in w["A0"]["events"] if l == "turn_done"]
+b_turns = [l for l in w["B0"]["events"] if l == "turn_done"]
+yes("each session's watcher saw its own turn complete",
+    len(a_turns) >= 1 and len(b_turns) >= 1, f"A={len(a_turns)} B={len(b_turns)}")
+
+# ISOLATION: exactly one turn each. A watcher seeing two turn_done saw the other
+# session's traffic, which is a tenant leak, not a cosmetic bug.
+yes("no cross-session leakage",
+    len(a_turns) == 1 and len(b_turns) == 1,
+    f"A saw {len(a_turns)} turn_done, B saw {len(b_turns)} (1 each is correct)")
+
+# Every watcher on a session must get the same stream, not just the first.
+yes("both watchers on one session received the turn",
+    w["A0"]["events"].count("turn_done") == w["A1"]["events"].count("turn_done") == 1,
+    f'A0={w["A0"]["events"].count("turn_done")} A1={w["A1"]["events"].count("turn_done")}')
+
+# hello on connect, always, including for a late joiner.
+yes("every watcher got hello on connect",
+    all(x["events"] and x["events"][0] == "hello" for x in d["watchers"] if x["opened"]),
+    str({x["label"]: (x["events"][:1] or ["<none>"]) for x in d["watchers"]}))
+
+# A reconnecting client is served like any other.
+yes("a reconnecting watcher is served",
+    "A-reconnect" in w and w["A-reconnect"]["events"] and w["A-reconnect"]["events"][0] == "hello",
+    str(w.get("A-reconnect", {}).get("events", [])[:3]))
+
+# A client that drops mid-stream must not take the turn with it.
+yes("a dropped watcher did not break the turn",
+    w["A0"]["events"].count("turn_done") == 1,
+    "A-flap closed early; A0 still completed")
+
+# The socket protocol answers status.
+yes("the socket answers a status request",
+    any("status" in x["events"] for x in d["watchers"]),
+    str([x["events"] for x in d["watchers"] if "status" in x["events"]][:1]))
+
+# Ordering within a session: started before done.
+order = [o for o in d["order"] if o.startswith("A0:")]
+yes("events arrive in order (turn_started before turn_done)",
+    "A0:turn_started" in order and "A0:turn_done" in order
+    and order.index("A0:turn_started") < order.index("A0:turn_done"),
+    ",".join(order[:6]))
+
+for status, name, detail in out:
+    print(f"{status}|{name}|{detail}")
+PYEOF
+
+while IFS='|' read -r status name detail; do
+  [ "$status" = "PASS" ] && pass "$name" || fail "$name — $detail"
+done < /tmp/deep-verdict.txt
+
 echo
 echo "streaming holds. Socket survival across an eviction is NOT tested here — see the header."
