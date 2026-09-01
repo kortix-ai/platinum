@@ -78,6 +78,24 @@ export class AgentCell {
     this.sql = state.storage.sql;
     this.sockets = new Set();
     this.ready = false;
+    // A SESSION IS SEQUENTIAL, AND THE INPUT GATE DOES NOT MAKE IT SO.
+    //
+    // The Durable Object input gate is released across an await on anything that
+    // is not storage (infra/celld/README.md), and a tool call is an await on
+    // HTTP. So concurrent prompts to ONE cell interleave. Measured, before this
+    // queue, with six concurrent prompts:
+    //
+    //   user:p2 user:p1 user:p3 user:p6 user:p5 user:p4
+    //   assi:call2 tool:done2 assi:ok2  assi:call3 ...
+    //
+    // Every user message landed before any assistant message — not a
+    // conversation, and worse, each buildAgent() had already read `messages`
+    // from SQLite, so all six ran on a context missing each other's turns.
+    //
+    // blockConcurrencyWhile is the wrong tool: it would hold the gate across a
+    // long HTTP call and stall reads too. A promise chain orders prompts
+    // without blocking /history, which is what a transcript actually needs.
+    this.tail = Promise.resolve();
   }
 
   // Called at the top of every request. An isolate may be brand new even when
@@ -176,17 +194,22 @@ export class AgentCell {
 
     if (url.pathname === "/prompt" && req.method === "POST") {
       const { text, script } = await req.json();
-      const agent = this.buildAgent(sessionId, script);
-      // The user message is persisted BEFORE the model runs. If the turn dies
-      // mid-flight the prompt is still in the transcript, so a resume continues
-      // rather than silently dropping what the user asked for.
-      const userMessage = { role: "user", content: [{ type: "text", text }] };
-      this.saveMessage("user", userMessage);
-      await agent.prompt(text);
-      return Response.json({
-        ok: true,
-        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+      // Queued as ONE unit: the agent must be built (and therefore read the
+      // transcript) after the previous turn has finished writing it, or it
+      // starts from a context that is already out of date.
+      const result = this.tail.then(async () => {
+        const agent = this.buildAgent(sessionId, script);
+        // The user message is persisted BEFORE the model runs. If the turn dies
+        // mid-flight the prompt is still in the transcript, so a resume continues
+        // rather than silently dropping what the user asked for.
+        this.saveMessage("user", { role: "user", content: [{ type: "text", text }] });
+        await agent.prompt(text);
+        return this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n;
       });
+      // The chain must survive a failed turn, or one error wedges the session
+      // for good. Errors still reach the caller through `result`.
+      this.tail = result.then(() => undefined, () => undefined);
+      return Response.json({ ok: true, messages: await result });
     }
 
     if (url.pathname === "/history") {

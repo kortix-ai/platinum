@@ -45,6 +45,13 @@ function celldArgs() {
   ];
 }
 
+/** The model credential, from the environment or a subscription login. */
+function modelCredential() {
+  const m = CFG.model ?? {};
+  if (process.env.PT_AGENT_SCRIPTED === "1") return "";
+  return process.env[m.api_key_env ?? "MODEL_API_KEY"] ?? oauthTokenFor(m.provider) ?? "";
+}
+
 function dockerEnv() {
   return [
     "-e", `AWS_ACCESS_KEY_ID=${target.credentials.access_key}`,
@@ -52,6 +59,9 @@ function dockerEnv() {
     "-e", `AWS_REGION=${target.region}`,
     // The one that cost an afternoon. See agent.config.json cell._node.
     "-e", `CELLD_NODE=${CFG.cell.node}`,
+    // Worker var override at the node: same name the worker reads, never
+    // written to the bucket. Empty is fine — the worker falls back to scripted.
+    "-e", `CELLD_VAR_MODEL_API_KEY=${modelCredential()}`,
   ];
 }
 
@@ -97,11 +107,22 @@ function syncWorkerVars() {
   // has no API key at all — `npx @earendil-works/pi-ai login <provider>` writes
   // an OAuth record to ./auth.json instead. Prefer that when it is present, so
   // a ChatGPT Plus/Pro login needs no key and no extra step.
-  w.vars.MODEL_API_KEY = process.env[keyEnv] ?? oauthTokenFor(m.provider) ?? "";
+  // THE CREDENTIAL NEVER GOES IN wrangler.json.
+  //
+  // `celld deploy` uploads that file's vars into the deployment manifest in the
+  // bucket. Measured: three manifests under deploy/ptagent/ contained the whole
+  // ChatGPT OAuth JWT. On Platinum that is the org's S3 prefix — a subscription
+  // token, versioned, readable by anything with bucket access, surviving every
+  // redeploy.
+  //
+  // celld supports CELLD_VAR_* env vars that override worker vars at the NODE,
+  // so the secret rides the process environment and never reaches storage.
+  // See modelCredential() and dockerEnv().
+  delete w.vars.MODEL_API_KEY;
   writeFileSync(wpath, JSON.stringify(w, null, 2) + "\n");
-  return w.vars.MODEL_API_KEY
-    ? `${w.vars.MODEL_PROVIDER}/${w.vars.MODEL_ID}${w.vars.MODEL_BASE_URL ? " @ " + w.vars.MODEL_BASE_URL : ""}`
-    : `scripted (no ${keyEnv} in the environment)`;
+  return modelCredential()
+    ? `${w.vars.MODEL_PROVIDER}/${w.vars.MODEL_ID}${w.vars.MODEL_BASE_URL ? " @ " + w.vars.MODEL_BASE_URL : ""} (credential via CELLD_VAR_*, not the bucket)`
+    : `scripted (no ${keyEnv} and no subscription login)`;
 }
 
 // Reads the token `pi-ai login` left behind. Deliberately tolerant: the file

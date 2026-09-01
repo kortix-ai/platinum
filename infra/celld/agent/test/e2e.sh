@@ -146,5 +146,39 @@ KINDS=$(cell "/ops?c=${TOOLS_SESSION}" | pyjson "print(','.join(sorted(o['kind']
   && pass "all three are in the op ledger (${KINDS})" \
   || fail "op ledger holds: ${KINDS}"
 
+echo "== 7. concurrent prompts to one cell do not interleave =="
+# A session is sequential, but the Durable Object input gate does NOT make it so:
+# it is released across an await on anything that is not storage, and a tool call
+# is an await on HTTP. Before the queue in worker.js, six concurrent prompts
+# produced every user message first and every turn afterwards — not a
+# conversation, and each agent had already read a transcript missing the others.
+CS="${SESSION}-conc"
+for i in 1 2 3 4 5 6; do
+  cell "/prompt?c=${CS}" -X POST -H 'content-type: application/json' \
+    -d "{\"text\":\"p${i}\",\"script\":[{\"tool\":\"bash\",\"id\":\"z${i}\",\"args\":{\"command\":\"sleep 0.15; echo done${i}\"}},{\"text\":\"ok${i}\"}]}" >/dev/null &
+done
+wait
+PATTERN=$(cell "/history?c=${CS}" | pyjson "
+import re
+seq=[]
+for m in d['messages']:
+    c=m['message'].get('content') or []
+    kind=m['role']
+    for b in c:
+        if b.get('type')=='toolCall': kind='call'
+    seq.append(kind)
+# Collapse to the repeating unit; six clean turns are user,assistant,toolResult,assistant x6
+print(','.join(seq))")
+EXPECTED="user,call,toolResult,assistant"
+OK=1
+IFS=',' read -ra P <<< "$PATTERN"
+for ((i=0; i<${#P[@]}; i+=4)); do
+  GOT="${P[i]},${P[i+1]},${P[i+2]},${P[i+3]}"
+  [ "$GOT" = "$EXPECTED" ] || OK=0
+done
+[ "${#P[@]}" = "24" ] && [ "$OK" = "1" ] \
+  && pass "six concurrent prompts produced six clean turns, none interleaved" \
+  || fail "interleaved transcript (${#P[@]} messages): ${PATTERN}"
+
 echo
-echo "all six claims hold."
+echo "all seven claims hold."

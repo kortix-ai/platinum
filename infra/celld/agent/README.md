@@ -178,6 +178,53 @@ the bucket.** Shipping new agent code is a bucket write. It does not reach a cel
 that is already running — nodes load a deployment at startup — which is why
 `deploy.sh` ends with a stop/start rather than a hope.
 
+## What boots what
+
+celld's own `--help` is the authority; this is the chain, in order.
+
+| stage | input | notes |
+|---|---|---|
+| 1. image | `../pt-celld.spec.json` | Platinum's builder. celld + `celld-boot`, nothing else |
+| 2. entrypoint | `../celld-boot.sh` | reads `CELLD_BUCKET`, `AWS_*`, `CELLD_NODES`, `CELLD_NODE_PREFIX`, `CELLD_CROSS_VM`, `CELLD_NOFILE`; supervises and exits if a node dies |
+| 3. node | celld flags / env | `--bucket`, `--endpoint`, `--region`, `--listen`, `--internal-listen`, `--advertise`, and **`CELLD_NODE`** |
+| 4. deployment | `s3://<bucket>/<prefix>/deploy/current.json` | written by `celld deploy`, **read at startup only** |
+| 5. bundle config | `wrangler.json` | main, DO bindings, `new_sqlite_classes`, string vars |
+| 6. secrets | **`CELLD_VAR_*` / `CELLD_VARS_FILE`** | override worker vars at the node — see below |
+| 7. all of it, locally | `agent.config.json` → `celldctl.mjs` | one file, one launch path |
+
+### The credential must not go through step 5
+
+`celld deploy` uploads `wrangler.json`'s vars into the deployment manifest **in
+the bucket**. celldctl used to put `MODEL_API_KEY` there, and it did exactly what
+that implies — three manifests under `deploy/ptagent/` contained a complete
+ChatGPT OAuth JWT. On Platinum that is the org's S3 prefix: a subscription token,
+versioned, readable by anything with bucket access, surviving every redeploy.
+
+celld already provides the answer, and it is step 6. The credential now rides
+`CELLD_VAR_MODEL_API_KEY` in the node's environment, which overrides the worker
+var of the same name without ever reaching storage. Verified after the change:
+the worker still sees a 1680-char token whose account-id claim decodes, a real
+`gpt-5.6-luna` turn still writes and reads files, and a scan of every JSON object
+under `deploy/` finds no credential.
+
+### Knobs worth knowing
+
+From `celld --help`, the ones that matter for an agent fleet:
+
+| variable | default | why it matters here |
+|---|---|---|
+| `CELLD_V8_HEAP_LIMIT_MB` | — | the per-isolate heap budget the whole design is planned around |
+| `CELLD_MAX_RSS_MB` | 80% of memory | the shed threshold; the capacity arithmetic assumes exactly this |
+| `CELLD_IDLE_EVICT_S` | **disabled** | cells stay resident until memory pressure unless you set it |
+| `CELLD_MAX_RESIDENT_CELLS` | — | hard cap, enforced at admission |
+| `CELLD_LOCAL_CACHE_MAX_BYTES` | 2 GiB | hibernated SQLite cache |
+| `CELLD_DURABILITY` | `fleet` | `fleet` acks at follower-fsync quorum; `bucket` waits for storage |
+| `CELLD_OUTPUT_GATE` | on | `0` removes the durability wait from writes |
+
+`CELLD_IDLE_EVICT_S` being disabled by default explains the memory numbers
+above: nothing evicted during those runs, so 615 KB/cell is the resident cost,
+not an average over hibernation.
+
 ## What this is not
 
 - **The daemon's ledger is in memory.** A daemon restart forgets it, so a retry
