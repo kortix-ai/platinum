@@ -38,13 +38,14 @@ function rel(p, cwd) {
 export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user" }) {
   const base = `${String(apiUrl).replace(/\/+$/, "")}/v1/sandboxes/${sandboxId}`;
 
-  async function api(method, path, { query, body, raw } = {}) {
+  async function api(method, path, { query, body, raw, signal } = {}) {
     const url = new URL(`${base}${path}`);
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
     const res = await fetch(url, {
       method,
       headers: { authorization: `Bearer ${key}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
     if (raw) return res;
     const text = await res.text();
@@ -56,8 +57,8 @@ export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user
   // relative path is joined onto cwd rather than left for the guest to guess.
   const abs = (p) => { const r = rel(p, cwd); return r.startsWith("/") ? r : `${cwd}/${r}`.replace(/\/+/g, "/"); };
 
-  async function sh(command, timeoutMs = 30_000) {
-    const r = await api("POST", "/exec", { body: { cmd: command, timeout_ms: Math.min(Math.max(timeoutMs, 100), 300_000) } });
+  async function sh(command, timeoutMs = 30_000, signal) {
+    const r = await api("POST", "/exec", { body: { cmd: command, timeout_ms: Math.min(Math.max(timeoutMs, 100), 300_000) }, signal });
     if (r.status !== 200) return { ok: false, status: r.status, error: r.json?.error ?? `exec ${r.status}`, code: r.json?.code };
     const res = r.json.result ?? {};
     return { ok: true, stdout: res.stdout ?? "", stderr: res.stderr ?? "", exitCode: res.exit_code ?? (res.ok ? 0 : -1) };
@@ -171,7 +172,11 @@ export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user
       // pi's bash tool ran `cat gen/out.txt` in the wrong directory, got exit
       // 1, and threw, while every filesystem tool beside it worked.
       const dir = options.cwd ? abs(options.cwd) : cwd;
-      const r = await sh(`cd ${q(dir)} && ${command}`, (options.timeout ?? 120) * 1000);
+      // pi calls it `abortSignal`. Passing it releases the caller when a turn is
+      // cancelled; unlike the daemon, Platinum's /exec has no cancel channel, so
+      // the command keeps running in the sandbox until its own timeout. That is
+      // the honest limit of this path, not something this layer can fix.
+      const r = await sh(`cd ${q(dir)} && ${command}`, (options.timeout ?? 120) * 1000, options.abortSignal);
       // THE OUTPUT GOES THROUGH THE CALLBACKS, not only the return value.
       //
       // pi's bash tool captures what a command printed from onStdout/onStderr —

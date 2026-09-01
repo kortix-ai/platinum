@@ -64,11 +64,15 @@ export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId
   /** Raised when the daemon says an op's outcome is unknown. Never a silent empty result. */
   const unknown = (message) => Object.assign(new Error(message), { unknownOutcome: true });
 
-  async function call(path, payload) {
+  async function call(path, payload, signal) {
     const res = await fetch(`${base}${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ sessionId, ...payload }),
+      // Dropping the connection is how the daemon learns to kill the command.
+      // pi names it `abortSignal` in ExecOptions, not `signal` — reading it as
+      // `signal` silently ignored every cancellation.
+      signal,
     });
     if (!res.ok) throw new Error(`${path} -> ${res.status} ${(await res.text()).slice(0, 200)}`);
     const j = await res.json();
@@ -196,12 +200,29 @@ export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId
     async cleanup() { /* the workspace outlives the cell; nothing local to release */ },
 
     async exec(command, options = {}) {
+      const execOp = nextOp("exec");
+      // CANCELLING IS SAID, NOT INFERRED.
+      //
+      // Aborting the fetch alone only releases this side; the command runs on.
+      // And a dropped socket is not a cancellation — the cell being SIGKILLed
+      // looks identical, and there the command SHOULD finish so the retry is
+      // answered from the ledger. So the abort sends an explicit /cancel, and
+      // a disconnect means nothing.
+      const signal = options.abortSignal;
+      const onAbort = () => {
+        fetch(`${base}/cancel`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ sessionId, opId: execOp }),
+        }).catch(() => { /* the command may have finished first; that is not a fault */ });
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
       try {
         const r = await call("/exec", {
-          opId: nextOp("exec"),
+          opId: execOp,
           command,
           timeout: options.timeout ?? 120,
-        });
+        }, signal);
         // pi's bash tool reads what a command printed from these callbacks, not
         // from the returned stdout. Without them it reports "(no output)" for a
         // command that printed and exited 0.
@@ -212,6 +233,8 @@ export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId
         return ok({ stdout: r.stdout ?? "", stderr: r.stderr ?? "", exitCode: r.exitCode ?? -1 });
       } catch (e) {
         return err(new ExecutionError("unknown", String(e?.message ?? e)));
+      } finally {
+        if (signal) signal.removeEventListener("abort", onAbort);
       }
     },
   };

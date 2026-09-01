@@ -112,11 +112,27 @@ async function safePath(sessionId, p) {
   return landed;
 }
 
-function runShell(cwd, command, timeoutSec) {
+// CANCELLING A TURN MUST STOP THE COMMAND.
+//
+// pi's bash tool is handed an abort signal and honours it — but only for its own
+// return value. Without the client's disconnect reaching this process, an
+// aborted `sleep 5` still slept 5 seconds, still ran to completion, and the
+// caller waited the whole time before being told it was cancelled. A user
+// stopping a runaway build got no relief and the cell stayed blocked.
+//
+// `onGone` is the client's connection closing. Killing the PROCESS GROUP, not
+// the child: `bash -lc "sleep 5"` may exec a subshell, and killing bash alone
+// leaves the grandchild holding the workspace.
+/** opId -> a function that kills that op's process group. Only while it runs. */
+const cancels = new Map();
+
+function runShell(cwd, command, timeoutSec, onGone) {
   return new Promise((done) => {
-    const child = spawn("bash", ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
-    let out = "", err = "", killed = false;
-    const timer = setTimeout(() => { killed = true; child.kill("SIGKILL"); }, timeoutSec * 1000);
+    const child = spawn("bash", ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let out = "", err = "", killed = false, cancelled = false;
+    const stop = () => { try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} } };
+    const timer = setTimeout(() => { killed = true; stop(); }, timeoutSec * 1000);
+    if (onGone) onGone(() => { cancelled = true; stop(); });
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { err += d; });
     child.on("close", (code) => {
@@ -126,8 +142,9 @@ function runShell(cwd, command, timeoutSec) {
         // what failed, and an untruncated log is a context-window bill.
         stdout: out.slice(-50_000),
         stderr: err.slice(-20_000),
-        exitCode: killed ? 124 : (code ?? -1),
+        exitCode: cancelled ? 130 : killed ? 124 : (code ?? -1),
         killed,
+        cancelled,
       });
     });
   });
@@ -238,6 +255,21 @@ export function createDaemon() {
       const { opId, sessionId } = body;
       if (!opId) return json(res, 400, { error: "opId is required — it is what makes a retry safe" });
 
+      // CANCEL: stop a command that is running right now.
+      //
+      // Deliberately its own route rather than "the connection dropped", which
+      // cannot distinguish a user cancelling from the cell being killed. It
+      // sits ABOVE the idempotency gate because it is not an op of its own —
+      // it acts on one already in flight, and passing it through the gate would
+      // have it register as an op and be replayed to the next caller.
+      if (url.pathname === "/cancel") {
+        const kill = cancels.get(opId);
+        if (kill) { kill(); return json(res, 200, { ok: true, cancelled: opId }); }
+        // Already finished, or never started. Not an error: a cancel racing a
+        // completion is the normal case, not a fault.
+        return json(res, 200, { ok: true, cancelled: null });
+      }
+
       // THE IDEMPOTENCY GATE. Before any work, for every route.
       const prior = seen.get(opId);
       if (prior?.status === "done") return json(res, 200, { ...prior.result, replayed: true });
@@ -282,7 +314,19 @@ export function createDaemon() {
 
       if (url.pathname === "/exec") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
-        result = await runShell(cwd, String(body.command ?? ""), Number(body.timeout ?? 120));
+        // The kill switch is registered under the op id, NOT hung off this
+        // connection closing.
+        //
+        // A dropped socket cannot tell "the user cancelled" from "the cell was
+        // SIGKILLed". Killing on disconnect got cancellation right and broke
+        // crash recovery: a cell that dies mid-command is exactly the case
+        // where the command should finish, so the retry carrying the same
+        // toolCallId is answered from the ledger instead of running again.
+        // Cancelling is deliberate, so it says so, on /cancel.
+        result = await runShell(cwd, String(body.command ?? ""), Number(body.timeout ?? 120), (kill) => {
+          cancels.set(opId, kill);
+        });
+        cancels.delete(opId);
       } else if (url.pathname === "/read") {
         ran.set(opId, (ran.get(opId) ?? 0) + 1);
         // pi's edit tool reads a file as BYTES before rewriting it, so that an

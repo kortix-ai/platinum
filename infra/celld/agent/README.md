@@ -465,6 +465,35 @@ and kept the old value. Repointing `PT_WORKSPACE_ID` at another sandbox, or
 rotating `PT_SANDBOX_KEY`, silently did not apply. The container now carries a
 hash of its vars — hashed, because the label is readable by anyone on the host.
 
+## Cancelling a turn
+
+pi's bash tool is handed an abort signal and honours it — for its own return
+value. That is not the same as stopping anything. An aborted `sleep 5` used to
+sleep the full five seconds, run to completion, and only then tell the caller it
+had been cancelled: a user stopping a runaway build got no relief, the cell
+stayed blocked, and the command went on touching the workspace after the agent
+had stopped listening.
+
+The wire is small and every piece of it was wrong at first:
+
+pi names it **`abortSignal`** in `ExecOptions`, not `signal`. Reading it as
+`signal` is a silent no-op.
+
+The daemon kills the **process group**, not the child. `bash -lc` may exec a
+subshell, and killing bash alone leaves a grandchild writing into the workspace.
+
+**A dropped connection is not a cancellation.** The obvious implementation kills
+the command when the socket closes. That passes every cancellation test and
+breaks crash recovery, which is the opposite case: a cell SIGKILLed mid-command
+is exactly when the command should FINISH, so the retry carrying the same
+toolCallId is answered from the ledger instead of running again. The two are
+indistinguishable at the socket, so cancelling says so on `/cancel` and a
+disconnect means nothing. Both directions are claims now.
+
+On the Platinum path the signal releases the caller, but `/exec` has no cancel
+channel, so the command runs on in the sandbox until its own timeout. That is
+the honest limit of that path.
+
 ## Forking a session
 
 `POST /fork {to, upTo?}` branches a conversation: the target session ends up
