@@ -19,7 +19,8 @@
     "cell": "node --experimental-sqlite test/cell-logic.mjs",
     "models": "node test/model-logic.mjs",
     "ctl": "node test/celldctl-logic.mjs",
-    "deploy-contract": "node test/deploy-contract.mjs"
+    "deploy-contract": "node test/deploy-contract.mjs",
+    "fixture": "node test/build-and-model.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",
