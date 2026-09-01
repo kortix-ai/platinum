@@ -215,6 +215,7 @@ export class AgentCell {
     // `error` was borrowed as the claim slot; clear it so a real failure is not
     // confused with a token.
     this.sql.exec("UPDATE turns SET error=NULL WHERE i=?", next.i);
+    this.broadcast({ type: "turn_started", turn: next.i, text: String(next.text).slice(0, 120) });
     try {
       const script = next.script ? JSON.parse(next.script) : undefined;
       const agent = this.buildAgent(sessionId, script);
@@ -223,9 +224,11 @@ export class AgentCell {
       const compacted = await this.compactIfNeeded(sessionId, streamFnOf(agent), agent.state.model, next.window || undefined);
       if (compacted) this.broadcast({ type: "compacted", ...compacted });
       this.sql.exec("UPDATE turns SET status='done', ended_at=? WHERE i=?", Date.now(), next.i);
+      this.broadcast({ type: "turn_done", turn: next.i });
     } catch (e) {
       this.sql.exec("UPDATE turns SET status='error', error=?, ended_at=? WHERE i=?",
         String(e?.message ?? e), Date.now(), next.i);
+      this.broadcast({ type: "turn_error", turn: next.i, error: String(e?.message ?? e) });
     }
 
     // Reschedule while anything is still pending. Immediate rather than delayed:
@@ -247,10 +250,20 @@ export class AgentCell {
     );
   }
 
+  // BROADCAST THROUGH THE RUNTIME, not a field.
+  //
+  // `this.sockets` was a Set on the instance, so it emptied on every eviction —
+  // and with turns now running in an alarm, the socket is the only way a client
+  // sees progress at all. state.getWebSockets() returns the sockets the RUNTIME
+  // is holding, including ones accepted by an isolate that no longer exists.
+  //
+  // That is also what makes the capacity arithmetic work: a hibernated socket
+  // costs the node a file descriptor, not a live isolate.
   broadcast(event) {
-    const payload = JSON.stringify(event);
-    for (const ws of this.sockets) {
-      try { ws.send(payload); } catch { this.sockets.delete(ws); }
+    const payload = JSON.stringify({ ...event, at: Date.now() });
+    const sockets = this.state.getWebSockets?.() ?? [...this.sockets];
+    for (const ws of sockets) {
+      try { ws.send(payload); } catch { /* closing; the runtime will drop it */ }
     }
   }
 
@@ -279,6 +292,16 @@ export class AgentCell {
     });
 
     agent.subscribe((event) => {
+      // Stream what a watcher actually needs: which tool is running, and what
+      // came back. Previously this sent only `{type}`, which tells a UI that
+      // something happened and nothing about what.
+      if (event.type === "tool_execution_start") {
+        this.broadcast({ type: "tool_start", tool: event.toolName ?? event.tool?.name, id: event.toolCallId });
+      }
+      if (event.type === "tool_execution_end") {
+        const text = (event.result?.content ?? []).find((b) => b?.type === "text")?.text;
+        this.broadcast({ type: "tool_end", id: event.toolCallId, output: typeof text === "string" ? text.slice(0, 400) : undefined });
+      }
       // turn_end carries the assistant message AND that turn's tool results
       // together, which is the only point where the transcript is consistent:
       // persisting the assistant message alone would leave a tool call with no
@@ -287,7 +310,9 @@ export class AgentCell {
         if (event.message) this.saveMessage("assistant", event.message);
         for (const r of event.toolResults ?? []) this.saveMessage("toolResult", r);
       }
-      this.broadcast({ type: event.type });
+      if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") {
+        this.broadcast({ type: event.type });
+      }
     });
 
     // The Agent does not expose its stream function, and compaction needs the
@@ -348,6 +373,29 @@ export class AgentCell {
     return result;
   }
 
+  // Hibernation handlers. Their existence is what lets the runtime evict the
+  // isolate while keeping the socket: it re-creates the object and calls these.
+  async webSocketMessage(ws, message) {
+    this.init();
+    // The protocol is deliberately tiny. A socket is for WATCHING a session;
+    // prompts go through POST /prompt, which is durable, ordered and auditable.
+    // Accepting work here would be a second, unqueued way in.
+    let msg = {};
+    try { msg = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message)); } catch { /* ignore */ }
+    if (msg.type === "status") {
+      ws.send(JSON.stringify({
+        type: "status",
+        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+        turns: [...this.sql.exec("SELECT i, status FROM turns ORDER BY i DESC LIMIT 5")],
+        at: Date.now(),
+      }));
+    }
+  }
+
+  async webSocketClose(ws, code, reason) {
+    try { ws.close(code, reason); } catch { /* already gone */ }
+  }
+
   async fetch(req) {
     this.init();
     const url = new URL(req.url);
@@ -355,8 +403,30 @@ export class AgentCell {
 
     if (req.headers.get("upgrade") === "websocket") {
       const pair = new WebSocketPair();
-      pair[1].accept();
-      this.sockets.add(pair[1]);
+      // acceptWebSocket, NOT accept(): the first hands the socket to the runtime
+      // so it survives the isolate being evicted, which is the whole reason a
+      // parked session costs a file descriptor instead of memory. accept() keeps
+      // it on this instance and loses it on eviction.
+      if (typeof this.state.acceptWebSocket === "function") {
+        this.state.acceptWebSocket(pair[1], [sessionId]);
+        // Answer keepalives in the runtime so a ping does not wake the isolate.
+        // A parked session that is woken every 30 s by a heartbeat is not parked.
+        this.state.setWebSocketAutoResponse?.(new WebSocketRequestResponsePair("ping", "pong"));
+      } else {
+        pair[1].accept();
+        this.sockets.add(pair[1]);
+      }
+      // Send the current state immediately: a client that connects mid-turn
+      // should not have to wait for the next event to know where things stand.
+      try {
+        pair[1].send(JSON.stringify({
+          type: "hello",
+          sessionId,
+          messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+          pending: this.sql.exec("SELECT COUNT(*) AS n FROM turns WHERE status IN ('pending','running')").toArray()[0].n,
+          at: Date.now(),
+        }));
+      } catch { /* client vanished between upgrade and first write */ }
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
@@ -480,6 +550,15 @@ export class AgentCell {
 
     if (url.pathname === "/ops") {
       return Response.json({ ops: [...this.sql.exec("SELECT * FROM ops ORDER BY started_at")] });
+    }
+
+    // How many sockets does THIS isolate believe it has? After an eviction the
+    // object is re-created, so this answers whether a hibernated socket is
+    // handed back to the new instance — the thing that decides if "parked
+    // sessions cost a file descriptor" is true.
+    if (url.pathname === "/sockets") {
+      const held = this.state.getWebSockets?.() ?? [];
+      return Response.json({ sockets: held.length, tags: held.map((w) => this.state.getTags?.(w) ?? null) });
     }
 
     if (url.pathname === "/reset") {

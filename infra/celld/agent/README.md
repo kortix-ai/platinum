@@ -17,6 +17,7 @@ Five suites, nineteen claims. Two need nothing but node.
 | `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
 | `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
 | `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |
+| `npm run streaming` | a turn streams tool-by-tool over a hibernatable socket | docker + minio |
 
 ```
 == 5. the session survives SIGKILL of the node ==
@@ -359,6 +360,42 @@ payload a SECOND time. Measured in prod 2026-07-31"), which is why it answers a
 timeout with 504 rather than re-dispatching. So the cell does the same from its
 side: an op still `running` in its ledger is reported to the model as an unknown
 outcome rather than repeated.
+
+## Watching a session
+
+Turns run in an alarm, so nothing is happening on the request that started them —
+the WebSocket is how a client sees progress. A turn streams:
+
+```
+hello                       (state on connect: messages, pending turns)
+turn_started turn=1
+tool_start   tool=bash
+tool_end     out="STREAMED\n\n[exit 0]"
+tool_start   tool=write
+tool_end     out="wrote a.txt"
+turn_done    turn=1
+```
+
+The socket is accepted through `state.acceptWebSocket()` rather than
+`accept()`, so it belongs to the runtime and not to the instance, and
+`state.getWebSockets()` is what broadcasts — an instance field emptied on every
+eviction. celld confirms the accept in its own log ("accepted hibernatable
+WebSocket"), and `setWebSocketAutoResponse` answers keepalives in the runtime so
+a ping does not wake the isolate. A parked session woken every 30 s by a
+heartbeat is not parked.
+
+Prompts do **not** go over the socket. They go through `POST /prompt`, which is
+durable, ordered and auditable; accepting work on the socket would be a second,
+unqueued way in.
+
+**One thing here is unverified, and it is the one the capacity argument needs.**
+I could not make celld evict a cell that holds an open socket — not with
+`CELLD_IDLE_EVICT_S=3` and twenty seconds of silence (which evicted nothing at
+all, even a cell with no socket), and not with `CELLD_MAX_RESIDENT_CELLS=1` plus
+traffic to a second cell. An earlier run of mine appeared to show a socket
+surviving an eviction and did not: the eviction lines in the log belonged to a
+different cell. So "a parked session costs a file descriptor, not an isolate"
+rests on using the right API, not on a measurement I have taken.
 
 ## What this is not
 

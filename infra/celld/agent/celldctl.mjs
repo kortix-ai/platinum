@@ -62,6 +62,14 @@ function dockerEnv() {
     "-e", `CELLD_NODE=${CFG.cell.node}`,
     // 80% of the container cap: shed before the cgroup kills us.
     "-e", `CELLD_MAX_RSS_MB=${Math.floor((CFG.cell.memory_mb ?? 2048) * 0.8)}`,
+    // Idle eviction is DISABLED by default in celld, so nothing ever hibernates
+    // unless asked. A test that wants to prove a socket survives eviction has to
+    // cause one.
+    ...(process.env.CELLD_IDLE_EVICT_S ? ["-e", `CELLD_IDLE_EVICT_S=${process.env.CELLD_IDLE_EVICT_S}`] : []),
+    // A hard resident cap is the only DETERMINISTIC way to force an eviction:
+    // idle eviction did nothing at CELLD_IDLE_EVICT_S=3 even for a cell with no
+    // socket, so a test that waits for one proves nothing.
+    ...(process.env.CELLD_MAX_RESIDENT_CELLS ? ["-e", `CELLD_MAX_RESIDENT_CELLS=${process.env.CELLD_MAX_RESIDENT_CELLS}`] : []),
     // Worker var overrides at the node: same names the worker reads, never
     // written to the bucket. Empty is fine — the worker falls back to scripted.
     //
