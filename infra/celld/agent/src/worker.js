@@ -47,6 +47,9 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { allRemoteTools } from "./tools.js";
 import { platinumTools } from "./tools.platinum.js";
 import { providerStream, resolveModel, scriptedStream, supportedProviders } from "./model.js";
+import { SUMMARY_PROMPT, compactionState, maybeCompact } from "./compaction.js";
+
+const streamFnOf = (agent) => agent.__streamFn;
 
 const SYSTEM_PROMPT =
   "You are a coding agent working in a remote workspace. " +
@@ -191,7 +194,62 @@ export class AgentCell {
       this.broadcast({ type: event.type });
     });
 
+    // The Agent does not expose its stream function, and compaction needs the
+    // same one so a summary is produced by the session's own model.
+    agent.__streamFn = streamFn;
     return agent;
+  }
+
+  // COMPACT AFTER A TURN, not before: the turn that just ran is the one whose
+  // cost we now know, and compacting first would summarise a conversation the
+  // user is still mid-way through.
+  //
+  // The summary is produced by the same streamFn the agent uses, so it works
+  // with the scripted model and costs nothing in tests.
+  // The context window comes from pi's model catalogue — 400k for gpt-5.1, 1M
+  // for claude-sonnet-5, 272k for gpt-5.6-luna — so the compaction threshold is
+  // per-model and correct without a table of our own. CONTEXT_WINDOW overrides
+  // it, which is how a test triggers compaction without generating 200k tokens.
+  contextWindowFor(model, perRequest) {
+    // Per-request first, so a test can reach compaction WITHOUT restarting the
+    // node. That matters beyond convenience: restarting a working celld
+    // container repeatedly is what kept killing the local Docker VM, and a
+    // claim that needs a restart to set one number is a claim that makes the
+    // suite less likely to finish.
+    const n = Number(perRequest ?? 0);
+    if (n > 0) return n;
+    const override = Number(this.env.CONTEXT_WINDOW ?? 0);
+    return override > 0 ? override : (model?.contextWindow ?? 200_000);
+  }
+
+  async compactIfNeeded(sessionId, streamFn, model, perRequestWindow) {
+    const messages = this.loadMessages();
+    const window = this.contextWindowFor(model, perRequestWindow);
+    const result = await maybeCompact({
+      messages,
+      contextWindow: window,
+      summarise: async (older) => {
+        const stream = await streamFn(model, {
+          systemPrompt: SUMMARY_PROMPT,
+          messages: older,
+          tools: [],
+        });
+        const final = await stream.result();
+        return (final.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("\n") || "(no summary)";
+      },
+    });
+    if (!result) return null;
+    // Replace the transcript in ONE transaction-shaped sequence. A crash between
+    // the delete and the insert would lose the conversation outright, so the new
+    // rows are written first and the old ones removed by id afterwards.
+    const keepFrom = this.sql.exec("SELECT COALESCE(MAX(i), 0) AS m FROM msgs").toArray()[0].m;
+    // Persist each message under ITS OWN role. A compaction summary is
+    // role "compactionSummary" — flattening it to "assistant" would store a
+    // message with no content blocks as an assistant turn, and the next load
+    // would hand the model something it cannot read.
+    for (const m of result.messages) this.saveMessage(m.role, m);
+    this.sql.exec("DELETE FROM msgs WHERE i <= ?", keepFrom);
+    return result;
   }
 
   async fetch(req) {
@@ -207,7 +265,7 @@ export class AgentCell {
     }
 
     if (url.pathname === "/prompt" && req.method === "POST") {
-      const { text, script } = await req.json();
+      const { text, script, contextWindow } = await req.json();
       // Queued as ONE unit: the agent must be built (and therefore read the
       // transcript) after the previous turn has finished writing it, or it
       // starts from a context that is already out of date.
@@ -218,6 +276,8 @@ export class AgentCell {
         // rather than silently dropping what the user asked for.
         this.saveMessage("user", { role: "user", content: [{ type: "text", text }] });
         await agent.prompt(text);
+        const compacted = await this.compactIfNeeded(sessionId, streamFnOf(agent), agent.state.model, contextWindow);
+        if (compacted) this.broadcast({ type: "compacted", ...compacted });
         return this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n;
       });
       // The chain must survive a failed turn, or one error wedges the session
@@ -253,6 +313,38 @@ export class AgentCell {
         active: c ? { provider: c.model.provider, id: c.model.id, api: c.model.api, baseUrl: c.model.baseUrl } : "scripted",
         credential: { length: key.length, segments: key.split(".").length, accountIdClaim: claimOk },
         available: supportedProviders(),
+      });
+    }
+
+    // What the transcript costs right now, and whether pi would compact it.
+    if (url.pathname === "/context") {
+      const c = modelConfig(this.env);
+      const model = c?.model;
+      const st = compactionState(this.loadMessages(), this.contextWindowFor(model, url.searchParams.get("window")));
+      // THE TRANSCRIPT IS THE BILL, so show it in money as well as tokens.
+      // pi's catalogue carries cost per million input tokens per model, so this
+      // needs no table of our own and stays right when a price changes.
+      //
+      // `perTurn` is the number that actually matters: context is re-sent on
+      // EVERY turn, so a session's cost grows with the square of its length.
+      // That is what compaction is for.
+      const perM = model?.cost?.input;
+      const cost = typeof perM === "number" && perM > 0
+        ? {
+            currency: "USD",
+            perMillionInputTokens: perM,
+            perTurn: Number(((st.tokens / 1e6) * perM).toFixed(4)),
+            per100Turns: Number(((st.tokens / 1e6) * perM * 100).toFixed(2)),
+          }
+        : undefined;
+      return Response.json({
+        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+        tokens: st.tokens,
+        contextWindow: st.contextWindow,
+        model: model ? `${model.provider}/${model.id}` : "scripted",
+        wouldCompact: st.should,
+        cost,
+        settings: st.settings,
       });
     }
 

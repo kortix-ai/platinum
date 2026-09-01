@@ -213,7 +213,38 @@ else
   fail "credential values in the bucket: $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')"
 fi
 
+echo "== 9. compaction bounds the transcript, which is the bill =="
+# Every other cost here is orders of magnitude below a model turn. What costs
+# money is re-sending the conversation EVERY turn, so a session's spend grows
+# with the square of its length. Compaction is the one optimisation that pays
+# for itself, and this asserts it actually fires and actually shrinks.
+#
+# CONTEXT_WINDOW makes it reachable without generating 200k tokens. The settings
+# scale to the window (see settingsFor) because the defaults reserve 16384 and
+# keep 20000 — numbers that are silently nonsense below ~40k.
+# No restart: the window rides the request. Restarting a working celld node
+# repeatedly is what kept killing the local Docker VM, so a claim that needs a
+# restart to set one number is a claim that stops the suite finishing.
+KS="${SESSION}-compact"
+PAD=$(python3 -c 'print("padding "*120)')
+PEAK=0
+for i in $(seq 1 12); do
+  cell "/prompt?c=${KS}" -X POST -H 'content-type: application/json' \
+    -d "{\"contextWindow\":3000,\"text\":\"turn ${i} ${PAD}\",\"script\":[{\"tool\":\"bash\",\"id\":\"k${i}\",\"args\":{\"command\":\"echo ${i}\"}},{\"text\":\"reply ${i}\"}]}" >/dev/null
+  T=$(cell "/context?c=${KS}&window=3000" | pyjson "print(d['tokens'])")
+  [ "$T" -gt "$PEAK" ] && PEAK=$T
+done
+FINAL=$(cell "/context?c=${KS}&window=3000" | pyjson "print(d['tokens'])")
+HEAD=$(cell "/history?c=${KS}" | pyjson "print(d['messages'][0]['role'] if d['messages'] else 'none')")
+TAIL1=$(cell "/history?c=${KS}" | pyjson "print(d['messages'][1]['role'] if len(d['messages'])>1 else 'none')")
+# Twelve turns of ~253 tokens each would be ~3000 unbounded; compaction must
+# hold it below the peak it reached, and the transcript must begin with a
+# summary whose tail starts at a turn boundary.
+[ "$HEAD" = "compactionSummary" ] && [ "$TAIL1" = "user" ] && [ "$FINAL" -lt "$PEAK" ] \
+  && pass "compacted: peak ${PEAK} -> ${FINAL} tokens, head is a summary, tail starts at a user turn" \
+  || fail "head=${HEAD} tail1=${TAIL1} peak=${PEAK} final=${FINAL}"
+
 echo
-echo "all eight claims hold."
+echo "all nine claims hold."
 echo "(the Platinum tool backend is test/platinum.sh — run it separately)"
 

@@ -77,6 +77,8 @@ function dockerEnv() {
     "-e", `CELLD_VAR_PT_API_URL=${process.env.PT_API_URL ?? ""}`,
     "-e", `CELLD_VAR_PT_SANDBOX_KEY=${process.env.PT_SANDBOX_KEY ?? ""}`,
     "-e", `CELLD_VAR_PT_WORKSPACE_ID=${process.env.PT_WORKSPACE_ID ?? ""}`,
+    // Lets a test trigger compaction without generating 200k tokens.
+    "-e", `CELLD_VAR_CONTEXT_WINDOW=${process.env.CONTEXT_WINDOW ?? ""}`,
   ];
 }
 
