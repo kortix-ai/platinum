@@ -42,7 +42,7 @@ start_node() {
 wait_serving() {
   for _ in $(seq 1 600); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health" 2>/dev/null)" = "200" ] && return 0
-    sleep 0.05
+    sleep 0.25
   done
   return 1
 }

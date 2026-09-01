@@ -18,6 +18,20 @@
 # (5) is the one that matters: it is "a session survives the death of the thing
 # running it", which is the entire reason to put an agent in a cell.
 set -euo pipefail
+
+# FREE A PORT WITHOUT KILLING THE MACHINE'S DOCKER.
+#
+# This was `lsof -ti tcp:7098 | xargs kill -9`, and it SIGKILLed OrbStack once
+# per sweep. `lsof -ti tcp:PORT` lists every process with a socket on that port,
+# INCLUDING THE FAR END: the cell runs inside the VM and dials
+# host.docker.internal:7098, so OrbStack proxies it and holds an ESTABLISHED
+# socket there, right next to our stub's LISTEN. `xargs kill -9` killed both.
+# Only listeners, and only something we would recognise as ours.
+free_port() {
+  for p in $(lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null); do
+    case "$(ps -o comm= -p "$p" 2>/dev/null)" in *node*) kill -9 "$p" 2>/dev/null || true ;; esac
+  done
+}
 cd "$(dirname "$0")/.."
 
 # Pin the model to the scripted one for the whole run. Without this the suite
@@ -46,7 +60,7 @@ fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; exit 1; }
 cleanup() {
   node celldctl.mjs down >/dev/null 2>&1 || true
   [ -n "${STUB_PID:-}" ] && kill "$STUB_PID" 2>/dev/null || true
-  lsof -ti tcp:7098 | xargs kill -9 2>/dev/null || true
+  free_port 7098
 }
 trap cleanup EXIT
 

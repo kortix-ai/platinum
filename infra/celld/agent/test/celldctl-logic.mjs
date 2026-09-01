@@ -38,7 +38,7 @@ const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
 const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
 
-const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint } =
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, freePort } =
   await import("../celldctl.mjs");
 
 // ── an API key from the environment ─────────────────────────────────────────
@@ -126,6 +126,38 @@ check("and an unchanged config keeps the same fingerprint, so `up` still skips",
 check("the fingerprint is a hash, never the secret values themselves",
   !configFingerprint().includes(modelCredential() || "\u0000") && /^[0-9a-f]{16}$/.test(configFingerprint()),
   configFingerprint());
+
+// ── FREEING A PORT MUST NOT KILL THE FAR END ────────────────────────────────
+// This was `lsof -ti tcp:PORT | xargs kill -9`, and it SIGKILLed OrbStack once
+// per test sweep. `lsof -ti tcp:PORT` lists every process holding a socket on
+// that port, INCLUDING THE PROCESS AT THE OTHER END OF A CONNECTION — and the
+// cell dials host.docker.internal, so OrbStack proxies it and sits there with
+// an ESTABLISHED socket next to our daemon's LISTEN.
+//
+// Reproduced exactly: a node process LISTENs, a non-node process connects. Only
+// the listener may die.
+{
+  const { spawn } = await import("node:child_process");
+  const PORT_UNDER_TEST = 7167;
+  const listener = spawn(process.execPath, ["-e",
+    `require('node:net').createServer(c=>c.on('data',()=>{})).listen(${PORT_UNDER_TEST},'127.0.0.1')`], { stdio: "ignore" });
+  await new Promise((r) => setTimeout(r, 600));
+  // The stand-in for OrbStack: not node, holding an ESTABLISHED socket.
+  const farEnd = spawn("python3", ["-c",
+    `import socket,time
+s=socket.create_connection(('127.0.0.1',${PORT_UNDER_TEST}))
+time.sleep(30)`], { stdio: "ignore" });
+  await new Promise((r) => setTimeout(r, 800));
+  const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  check("the far end is connected before the port is freed", running(farEnd.pid) && running(listener.pid));
+  freePort(PORT_UNDER_TEST);
+  await new Promise((r) => setTimeout(r, 500));
+  check("freeing a port kills the listener that squats it", !running(listener.pid));
+  check("AND LEAVES THE PROCESS AT THE OTHER END ALIVE — this line used to SIGKILL OrbStack",
+    running(farEnd.pid), "the far end was killed");
+  try { farEnd.kill("SIGKILL"); } catch {}
+  try { listener.kill("SIGKILL"); } catch {}
+}
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");
 process.exit(bad ? 1 : 0);

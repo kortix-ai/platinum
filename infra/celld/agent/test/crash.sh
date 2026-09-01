@@ -70,7 +70,7 @@ pass "node SIGKILLed while the command was still running"
 docker start "$C" >/dev/null
 for _ in $(seq 1 400); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health" 2>/dev/null)" = "200" ] && break
-  sleep 0.05
+  sleep 0.25
 done
 
 echo "== what the resumed cell knows =="

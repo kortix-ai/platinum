@@ -35,7 +35,7 @@ hdr() { printf '\n  \033[1m%s\033[0m\n' "$1"; }
 wait_serving() {
   for _ in $(seq 1 600); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health" 2>/dev/null)" = "200" ] && return 0
-    sleep 0.05
+    sleep 0.25
   done
   return 1
 }

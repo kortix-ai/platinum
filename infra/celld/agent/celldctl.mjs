@@ -241,18 +241,66 @@ function startDaemon() {
   // Claim the port rather than assume it: a daemon left over from an earlier
   // run answers /health with a DIFFERENT work root, so the suite would pass
   // against a stale workspace.
-  sh("sh", ["-c", `lsof -ti tcp:${port} | xargs kill -9 2>/dev/null || true`], { quiet: true });
+  freePort(port);
   const child = spawn(process.execPath, [new URL("./daemon/server.js", import.meta.url).pathname], {
     env: { ...process.env, PORT: String(port), TOKEN: token },
     detached: true, stdio: "ignore",
   });
   child.unref();
-  for (let i = 0; i < 200; i++) {
+  const daemonDeadline = Date.now() + 10_000;
+  for (let i = 0; ; i++) {
     const body = out("curl", ["-s", "-m", "1", "-H", `authorization: Bearer ${token}`, `http://127.0.0.1:${port}/health`]);
     if (body.includes('"ok":true')) return port;
-    execFileSync("sleep", ["0.05"]);
+    if (!pollUntil(daemonDeadline, i)) break;
   }
   die(`the tool daemon never answered on :${port}`);
+}
+
+// POLLING WAKES THE VM, AND macOS COUNTS THAT.
+//
+// These loops used to poll at a flat 20 Hz — curl into the VM every 50ms, on
+// every `up`, in every suite. macOS SIGKILLed OrbStack Helper for it:
+//
+//   caught waking the CPU 45001 times over ~101 seconds, averaging 442 wakes /
+//   second and violating a limit of 45000 wakes over 300 seconds
+//
+// That is the "docker VM died" this suite kept blaming on memory. The host had
+// gigabytes free; it was the wakeup limit, and the polling was ours.
+//
+// Backoff keeps the fast path fast — a warm node answers on the first or second
+// try — while a slow start settles to 2 Hz instead of 20. Deadline-based, so a
+// longer wait costs patience rather than wakes.
+function pollUntil(deadlineMs, attempt) {
+  if (Date.now() >= deadlineMs) return false;
+  execFileSync("sleep", [String(attempt < 6 ? 0.05 : attempt < 20 ? 0.25 : 0.5)]);
+  return true;
+}
+
+// FREE A PORT WITHOUT KILLING THE MACHINE'S DOCKER.
+//
+// This was `lsof -ti tcp:PORT | xargs kill -9`, and it SIGKILLed OrbStack once
+// per test sweep for weeks.
+//
+// `lsof -ti tcp:PORT` lists every process with a socket on that port — INCLUDING
+// THE ONE AT THE OTHER END. The cell runs inside the VM and dials
+// host.docker.internal:PORT, so OrbStack proxies the connection and holds an
+// ESTABLISHED socket there. It appears in that list next to our daemon, and
+// `xargs kill -9` does not distinguish:
+//
+//   pid 2757  OrbStack Helper   127.0.0.1:50937->127.0.0.1:7098 (ESTABLISHED)
+//   pid 5653  node              *:7098 (LISTEN)
+//
+// The crash that "kept happening under Docker" was this line. Two filters, both
+// necessary: only LISTEN sockets (the far end of a connection is never the
+// squatter), and only a process we would recognise as ours.
+function freePort(port) {
+  const pids = out("sh", ["-c", `lsof -nP -iTCP:${port} -sTCP:LISTEN -t 2>/dev/null || true`])
+    .split(/\s+/).filter(Boolean);
+  for (const pid of pids) {
+    const comm = out("ps", ["-o", "comm=", "-p", pid]);
+    if (!/node/i.test(comm)) continue;
+    sh("kill", ["-9", pid], { quiet: true });
+  }
 }
 
 function cmdUp() {
@@ -347,10 +395,11 @@ function requireRunning() {
 
 function waitServing() {
   const url = `http://127.0.0.1:${target.host_ports.cell}/health`;
-  for (let i = 0; i < 600; i++) {
+  const deadline = Date.now() + 30_000;
+  for (let i = 0; ; i++) {
     const code = out("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "2", url]);
     if (code === "200") return;
-    execFileSync("sleep", ["0.05"]);
+    if (!pollUntil(deadline, i)) break;
   }
   die(`the node never served ${url}\n${out("docker", ["logs", "--tail", "20", CONTAINER])}`);
 }
@@ -358,7 +407,7 @@ function waitServing() {
 function cmdDown() {
   sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
   const port = CFG.workspace?.port ?? 7070;
-  sh("sh", ["-c", `lsof -ti tcp:${port} | xargs kill -9 2>/dev/null || true`], { quiet: true });
+  freePort(port);
   console.log("cell down, daemon stopped");
 }
 
@@ -425,4 +474,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, configFingerprint, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, configFingerprint, freePort, CFG };

@@ -76,7 +76,7 @@ BOOT=$(for _ in 1 2 3; do python3 -c "
 import subprocess,time,sys
 t=time.time(); subprocess.run(['node','-e','0'],capture_output=True); print((time.time()-t)*1000)"; done | med)
 docker restart "$C" >/dev/null
-for _ in $(seq 1 600); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health")" = "200" ] && break; sleep 0.05; done
+for _ in $(seq 1 600); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CELL_PORT}/health")" = "200" ] && break; sleep 0.25; done
 COLDCELL=$(curl -s -o /dev/null -w '%{time_total}' "http://127.0.0.1:${CELL_PORT}/?c=${RUN}-cold1")
 COLDCELL2=$(curl -s -o /dev/null -w '%{time_total}' "http://127.0.0.1:${CELL_PORT}/?c=${RUN}-cold2")
 row "session startup" "${BOOT} ms" "$(python3 -c "print(f'{$COLDCELL2*1000:.1f}')") ms" "node boot vs cold isolate"

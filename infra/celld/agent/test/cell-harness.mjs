@@ -105,7 +105,7 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
       while (Date.now() < until) {
         const left = db.prepare("SELECT COUNT(*) AS n FROM turns WHERE status IN ('pending','running')").get()?.n ?? 0;
         if (left === 0) return true;
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 100));
       }
       return false;
     },

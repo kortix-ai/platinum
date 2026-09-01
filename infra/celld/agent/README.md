@@ -465,6 +465,34 @@ and kept the old value. Repointing `PT_WORKSPACE_ID` at another sandbox, or
 rotating `PT_SANDBOX_KEY`, silently did not apply. The container now carries a
 hash of its vars — hashed, because the label is readable by anyone on the host.
 
+## The Docker VM crash was this repo
+
+For weeks a sweep ended with "the docker VM died", and the theories were memory
+pressure, restart churn, and a macOS CPU-wakeup limit. All three were wrong.
+
+    lsof -ti tcp:7098 | xargs kill -9
+
+`lsof -ti tcp:PORT` lists every process holding a socket on that port —
+**including the process at the far end of a connection**. The cell runs inside
+the VM and dials `host.docker.internal:7098`, so OrbStack proxies it and holds an
+ESTABLISHED socket there, right beside our stub's LISTEN:
+
+    pid 2757  OrbStack Helper   127.0.0.1:50937->127.0.0.1:7098 (ESTABLISHED)
+    pid 5653  node              *:7098 (LISTEN)
+
+`xargs kill -9` killed both. Once per sweep, at the one suite that has the cell
+talk back to a host port. `reason: killed (SIGKILL)` in OrbStack's own kill log,
+with no wakeup violation and no OOM, because nothing was wrong with the VM.
+
+Five places did it — three in the suites and two in `celldctl`, which meant every
+`up`. They now kill only LISTEN sockets, and only a process recognisable as ours.
+A claim in `celldctl-logic` reproduces the shape — a node listener, a non-node
+process connected to it — and fails if the far end dies.
+
+What made this survive so long: the earlier hunts tested each suspect in
+isolation, and in isolation there is no cell dialling out, so there is no far end
+to kill. The bug needed the whole system running to appear at all.
+
 ## Skills, from the workspace
 
 pi ships the whole loader — it walks the directory, parses `SKILL.md`
