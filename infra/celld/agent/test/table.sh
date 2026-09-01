@@ -119,18 +119,22 @@ row "messages recovered" "${AFTER}/${BEFORE}" "$([ "$AFTER" = "$BEFORE" ] && ech
 [ "$AFTER" = "$BEFORE" ] || exit 1
 
 hdr "6. memory"
+# BOUNDED ON PURPOSE. This used to walk to 500 live cells, which on a 16 GB
+# laptop pushed the host into OOM and got the Docker VM SIGKILLed mid-run —
+# twice. The marginal cost is already flat by ~200, so the extra 300 bought
+# noise and a dead daemon. MEM_STEPS raises it on a machine that can take it.
 docker restart "$C" >/dev/null; wait_serving || exit 1
 B=$(mb "$(rss)")
 row "celld baseline, no cells" "${B} MB" ""
-for n in 100 500; do
+for n in ${MEM_STEPS:-50 200}; do
   for i in $(seq 1 $n); do curl -s -o /dev/null "http://127.0.0.1:${CELL_PORT}/?c=${RUN}-m$i" & done; wait
   R=$(mb "$(rss)"); eval "M$n=$R"
   row "resident with ${n} live cells" "${R} MB" "$(python3 -c "print(f'{($R-$B)/$n*1024:.0f} KB/cell')")"
 done
 python3 -c "
-b=$B; m100=$M100; m500=$M500
+b=$B; m50=$M50; m200=$M200
 marg=(m500-m100)/400
-print(f'  {\"marginal cost at scale\":<44} {marg*1024:>7.0f} KB   100->500 cells')
+print(f'  {\"marginal cost at scale\":<44} {marg*1024:>7.0f} KB   50->200 cells')
 print(f'  {\"extrapolated to a 16 GB node (80% cap)\":<44} {int(12.8*1024/marg):>7,} cells')"
 
 hdr "7. size"

@@ -87,11 +87,11 @@ LOCALHEAP=$(node test/local-pi.mjs "$(script_of 1)" | python3 -c 'import sys,jso
 B=$(docker stats --no-stream --format '{{.MemUsage}}' "$C" | awk '{print $1}' | python3 -c "
 import sys,re; m=re.match(r'([0-9.]+)([A-Za-z]+)', sys.stdin.read().strip()); v=float(m.group(1))
 print(v*1024 if m.group(2).lower().startswith('g') else v)")
-for i in $(seq 1 400); do curl -s -o /dev/null "http://127.0.0.1:${CELL_PORT}/?c=${RUN}-m$i" & done; wait
+for i in $(seq 1 ${MEM_CELLS:-200}); do curl -s -o /dev/null "http://127.0.0.1:${CELL_PORT}/?c=${RUN}-m$i" & done; wait
 A=$(docker stats --no-stream --format '{{.MemUsage}}' "$C" | awk '{print $1}' | python3 -c "
 import sys,re; m=re.match(r'([0-9.]+)([A-Za-z]+)', sys.stdin.read().strip()); v=float(m.group(1))
 print(v*1024 if m.group(2).lower().startswith('g') else v)")
-PERCELL=$(python3 -c "print(f'{($A-$B)/400*1024:.0f}')")
+PERCELL=$(python3 -c "print(f'{($A-$B)/${MEM_CELLS:-200}*1024:.0f}')")
 row "memory per session" "${LOCALRSS} MB" "${PERCELL} KB" "$(python3 -c "print(f'{$LOCALRSS*1024/$PERCELL:.0f}x smaller')")"
 row "  of which JS heap" "${LOCALHEAP} MB" "—" "one process per session natively"
 row "sessions per 16 GB node" "$(python3 -c "print(f'{int(12.8*1024/$LOCALRSS):,}')")" \

@@ -193,23 +193,19 @@ echo "== 8. no secret reaches the bucket =="
 # Secrets now ride CELLD_VAR_* at the node instead. This asserts the outcome
 # rather than the mechanism: scan every deployed object for anything that looks
 # like a credential.
-OBJS=$(docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
+# ONE container, not one per object. This used to `docker run mc` for the find
+# and then again for every object it found — 18 container starts in a suite run,
+# on a 16 GB laptop already holding celld, MinIO and a node process. The Docker
+# VM was SIGKILLed mid-suite twice before the cost of this loop was obvious.
+#
+# mc runs the whole walk itself and emits path\0body\0 pairs for the parser.
+if SCAN=$(docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
   "mc alias set m http://127.0.0.1:${MINIO_PORT} celldev celldev123 >/dev/null 2>&1
-   mc find m/${BUCKET}/${PREFIX}/deploy --name '*.json' 2>/dev/null" 2>/dev/null | tr -d '\r')
-# Feed path\0body\0 pairs to a real parser. Detection lives in
-# test/scan-secrets.py because doing it with shell quoting inside a heredoc is
-# how the first two versions of this check were wrong in opposite directions.
-# In the `if` CONDITION, not before it: scan-secrets.py exits non-zero on a
-# finding, and under `set -e` a plain assignment from it kills the suite before
-# this claim can report. That is how the first mutation check "passed" — claim 8
-# never ran at all.
-if SCAN=$(while read -r obj; do
-  [ -z "$obj" ] && continue
-  printf '%s\0' "$obj"
-  docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
-    "mc alias set m http://127.0.0.1:${MINIO_PORT} celldev celldev123 >/dev/null 2>&1; mc cat '$obj' 2>/dev/null" 2>/dev/null
-  printf '\0'
-done <<< "$OBJS" | python3 test/scan-secrets.py); then
+   for f in \$(mc find m/${BUCKET}/${PREFIX}/deploy --name '*.json' 2>/dev/null); do
+     printf '%s\\0' \"\$f\"
+     mc cat \"\$f\" 2>/dev/null
+     printf '\\0'
+   done" 2>/dev/null | python3 test/scan-secrets.py); then
   pass "no credential value in any deployed object ($(echo "$SCAN" | grep -o 'scanned=[0-9]*'))"
 else
   fail "credential values in the bucket: $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')"
