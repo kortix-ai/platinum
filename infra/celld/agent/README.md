@@ -8,7 +8,7 @@ Everything below was measured on the pinned `celld 0.3.0` from
 [`../pt-celld.spec.json`](../pt-celld.spec.json), against a real S3 (MinIO), with
 a real `celld deploy`. `./test/e2e.sh` reruns all of it.
 
-Ten suites, 147 claims. **Six of them need nothing but node — 117 claims**,
+Eleven suites, 162 claims. **Seven of them need nothing but node — 132 claims**,
 including the turn queue's concurrency, the daemon's security boundary and the
 provider layer. That split is deliberate: the Docker VM on this machine dies
 every four or five heavy suites, so anything that can be tested without a
@@ -23,6 +23,7 @@ bugs were found on that side of the line.
 | `npm run cell` | 25 claims: routing, backend selection, the turn queue's claim, orphaned turns, compaction, the op ledger, transcript reload — the real `AgentCell` against a fake DO backed by real SQLite | nothing |
 | `npm run models` | 23 claims: the provider layer's edges — bedrock refused with a reason, an unknown model id falling back rather than throwing, `base_url` winning, both provider sets | nothing |
 | `npm run ctl` | 23 claims: **no secret reaches `wrangler.json`** — with an API key, with a subscription login, and under the test pin | nothing |
+| `npm run deploy-contract` | 15 claims: what `deploy.sh` actually sends to Platinum, against a stub control plane | nothing |
 | `npm run e2e` | 9 claims: the cell serves, tools reach a real shell, the transcript is pi-shaped and durable across SIGKILL, retries do not re-execute, concurrent prompts do not interleave, no secret reaches the bucket, compaction bounds the transcript | docker + minio |
 | `npm run platinum` | the platform's own API drives all five tools, and a scoped key is refused elsewhere | docker + minio |
 | `npm run crash` | a cell killed MID-COMMAND resumes without running it twice | docker + minio |

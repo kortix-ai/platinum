@@ -73,6 +73,7 @@ run_suite safety     node test/daemon-safety.mjs
 run_suite cell       node --experimental-sqlite test/cell-logic.mjs
 run_suite models     node test/model-logic.mjs
 run_suite ctl        node test/celldctl-logic.mjs
+run_suite deploy     node test/deploy-contract.mjs
 run_suite e2e        ./test/e2e.sh
 run_suite streaming  ./test/streaming.sh
 run_suite crash      ./test/crash.sh

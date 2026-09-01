@@ -14,10 +14,15 @@
 # (RUNBOOK.md §redeploy) it does NOT reach a cell that is already running, which
 # is why step 3 comes with a restart, not a hope.
 #
-# STATUS: written against the documented APIs and NOT yet run end to end. celld
-# is not on any deployed environment right now — the cell runtime was reverted
-# off main — so this has no environment to run against. Every command below is
-# the one the docs specify; none of it is measured. Treat it accordingly.
+# STATUS: the CONTROL-PLANE CONTRACT is tested — test/deploy-contract.mjs runs
+# this script against a stub control plane and asserts what it sends: the spec it
+# builds, that the cell gets CELLD_VAR_* and NO storage credentials, that the org
+# is read back rather than assumed, and that the cell is restarted afterwards.
+#
+# What is still unmeasured, and cannot be here: that Platinum accepts the spec,
+# that the cell boots, that celld reaches the bucket through the host gateway.
+# Those need an environment with the cell runtime on it, and there is not one —
+# the runtime was reverted off main.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -45,6 +50,30 @@ FLEET_PREFIX=${PT_S3_PREFIX:-}
 TOOL_TOKEN=${TOOL_TOKEN:-$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 32)}
 
 api() { curl -sS -H "Authorization: Bearer ${PT_TOKEN}" -H 'content-type: application/json' "$@"; }
+
+# CHECK EVERYTHING BEFORE CREATING ANYTHING.
+#
+# This script used to reach step 4 — a template built, two sandboxes created —
+# and then die on `celld: command not found`, leaving both behind for someone to
+# find later. A precondition discovered halfway through a deploy is an orphaned
+# resource, not an error message.
+#
+# `celld deploy` needs the celld binary and esbuild; the celld README's install
+# line is the fix, and CELLD_BIN allows a container wrapper instead.
+CELLD_BIN=${CELLD_BIN:-celld}
+if ! command -v "$CELLD_BIN" >/dev/null 2>&1; then
+  cat >&2 <<EOM
+deploy.sh: '$CELLD_BIN' is not on PATH, and step 4 needs it to write the bundle.
+
+  Install it   : curl -fsSL https://celld.dev/install.sh | sh
+  Or wrap it   : CELLD_BIN=/path/to/celld ./deploy.sh
+  Or run it in a container, the way celldctl.mjs does for local testing.
+
+Nothing has been created — this is checked before the first API call on purpose.
+EOM
+  exit 1
+fi
+command -v esbuild >/dev/null 2>&1 || echo "deploy.sh: warning — esbuild is not on PATH; 'celld deploy' needs it for a Worker project" >&2
 
 echo "== 1. workspace template =="
 npm run --silent spec
@@ -110,7 +139,7 @@ ORG=$(api "${PT_API_URL}/v1/sandboxes/${CELL}" | python3 -c "import sys,json;pri
 [ -n "$ORG" ] || { echo "could not read the cell's org — refusing to guess a storage prefix"; exit 1; }
 DEPLOY_PREFIX="${FLEET_PREFIX:+${FLEET_PREFIX}/}orgs/${ORG}"
 echo "   deploying to ${PT_S3_BUCKET}/${DEPLOY_PREFIX} (org from the sandbox row)"
-celld deploy . --bucket "s3://${PT_S3_BUCKET}/${DEPLOY_PREFIX}" \
+"$CELLD_BIN" deploy . --bucket "s3://${PT_S3_BUCKET}/${DEPLOY_PREFIX}" \
   --endpoint "${S3_ENDPOINT}" --region "${S3_REGION}"
 
 echo "== 5. restart the cell so it loads the deployment =="
