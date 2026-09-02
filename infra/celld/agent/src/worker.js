@@ -57,6 +57,11 @@ const SYSTEM_PROMPT =
   "You have no local filesystem: use the bash, read and write tools, which run in the workspace. " +
   "Be concise.";
 
+// How much summarised transcript a cell keeps for audit. Past this the oldest
+// archived messages are dropped — the record is bounded, and says so, rather
+// than growing until the cell's storage becomes the problem.
+const ARCHIVE_MAX_BYTES = 8 * 1024 * 1024;
+
 const SCRIPTED_MODEL = { id: "scripted", api: "anthropic-messages", provider: "scripted", name: "scripted" };
 
 // WHICH MODEL, entirely from config. MODEL_PROVIDER is any id pi ships
@@ -154,6 +159,17 @@ export class AgentCell {
     // The op ledger. Deliberately NOT part of the transcript: it is the retry
     // record for tool calls, keyed by pi's toolCallId, and it has to survive
     // even when the turn that produced it never completed.
+    // WHERE THE ACTIVE CONTEXT STARTS.
+    //
+    // Compaction used to DELETE the messages it summarised. That conflates two
+    // different questions — what the model should be sent, and what actually
+    // happened — and answers both by destroying the second. After a long
+    // session /history showed a summary and a tail, and the record of what the
+    // agent did was gone.
+    //
+    // The transcript is now kept and the context is a WINDOW over it.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
+
     this.sql.exec(`CREATE TABLE IF NOT EXISTS ops (
       id         TEXT PRIMARY KEY,
       kind       TEXT,
@@ -308,8 +324,43 @@ export class AgentCell {
     if (more > 0) await this.state.storage.setAlarm(Date.now() + 1);
   }
 
+  /** The first message id that is part of the active context. */
+  contextFrom() {
+    const rows = [...this.sql.exec("SELECT v FROM meta WHERE k='context_from'")];
+    return rows.length ? Number(rows[0].v) : 0;
+  }
+
+  setContextFrom(i) {
+    this.sql.exec("INSERT OR REPLACE INTO meta(k, v) VALUES ('context_from', ?)", String(i));
+  }
+
+  // THE ARCHIVE IS BOUNDED, because a cell's SQLite is not free.
+  //
+  // Keeping every message forever trades one problem for another: a long-lived
+  // session would grow without limit in storage that is flushed to S3 on every
+  // change. The newest archived messages are the ones worth keeping, so the
+  // oldest are dropped once the archive passes its budget. Active-context
+  // messages are never touched.
+  pruneArchive(maxBytes = ARCHIVE_MAX_BYTES) {
+    const from = this.contextFrom();
+    if (from === 0) return 0;
+    const rows = [...this.sql.exec("SELECT i, LENGTH(json) AS n FROM msgs WHERE i < ? ORDER BY i DESC", from)];
+    let kept = 0, cutBelow = null;
+    for (const r of rows) {
+      kept += r.n;
+      if (kept > maxBytes) { cutBelow = r.i; break; }
+    }
+    if (cutBelow === null) return 0;
+    const dropped = this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i <= ?", cutBelow).toArray()[0].n;
+    this.sql.exec("DELETE FROM msgs WHERE i <= ?", cutBelow);
+    return dropped;
+  }
+
   loadMessages() {
-    return [...this.sql.exec("SELECT json FROM msgs ORDER BY i")].map((r) => JSON.parse(r.json));
+    // The WINDOW, not the archive. Everything before context_from has been
+    // summarised and stays on disk for /history and for audit.
+    return [...this.sql.exec("SELECT json FROM msgs WHERE i >= ? ORDER BY i", this.contextFrom())]
+      .map((r) => JSON.parse(r.json));
   }
 
   saveMessage(role, message) {
@@ -466,13 +517,17 @@ export class AgentCell {
     // Replace the transcript in ONE transaction-shaped sequence. A crash between
     // the delete and the insert would lose the conversation outright, so the new
     // rows are written first and the old ones removed by id afterwards.
-    const keepFrom = this.sql.exec("SELECT COALESCE(MAX(i), 0) AS m FROM msgs").toArray()[0].m;
+    const lastArchived = this.sql.exec("SELECT COALESCE(MAX(i), 0) AS m FROM msgs").toArray()[0].m;
     // Persist each message under ITS OWN role. A compaction summary is
     // role "compactionSummary" — flattening it to "assistant" would store a
     // message with no content blocks as an assistant turn, and the next load
     // would hand the model something it cannot read.
     for (const m of result.messages) this.saveMessage(m.role, m);
-    this.sql.exec("DELETE FROM msgs WHERE i <= ?", keepFrom);
+    // The summarised messages are ARCHIVED, not deleted: the context moves past
+    // them. A cell that threw them away could not answer "what did the agent
+    // do?" for anything older than the last compaction.
+    this.setContextFrom(lastArchived + 1);
+    this.pruneArchive();
     return result;
   }
 
@@ -488,7 +543,13 @@ export class AgentCell {
     if (msg.type === "status") {
       ws.send(JSON.stringify({
         type: "status",
-        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+        // The CONTEXT's message count, to match the token figure beside it.
+        // These disagreed once the archive stopped being deleted: `tokens`
+        // described the window and `messages` counted the whole table, so the
+        // one number on this endpoint that says "how big is the context" was
+        // the one that was wrong.
+        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i >= ?", this.contextFrom()).toArray()[0].n,
+        archived: this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i < ?", this.contextFrom()).toArray()[0].n,
         turns: [...this.sql.exec("SELECT i, status FROM turns ORDER BY i DESC LIMIT 5")],
         at: Date.now(),
       }));
@@ -525,7 +586,13 @@ export class AgentCell {
         pair[1].send(JSON.stringify({
           type: "hello",
           sessionId,
-          messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+          // The CONTEXT's message count, to match the token figure beside it.
+        // These disagreed once the archive stopped being deleted: `tokens`
+        // described the window and `messages` counted the whole table, so the
+        // one number on this endpoint that says "how big is the context" was
+        // the one that was wrong.
+        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i >= ?", this.contextFrom()).toArray()[0].n,
+        archived: this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i < ?", this.contextFrom()).toArray()[0].n,
           pending: this.sql.exec("SELECT COUNT(*) AS n FROM turns WHERE status IN ('pending','running')").toArray()[0].n,
           at: Date.now(),
         }));
@@ -643,9 +710,17 @@ export class AgentCell {
     }
 
     if (url.pathname === "/history") {
+      // The ACTIVE CONTEXT by default — what the model is actually working
+      // from. `?all=1` adds everything compaction has summarised, which is the
+      // record of what the agent did and is kept rather than deleted.
+      const all = url.searchParams.get("all") === "1";
+      const from = all ? 0 : this.contextFrom();
+      const archived = this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i < ?", this.contextFrom()).toArray()[0].n;
       return Response.json({
         sessionId,
-        messages: [...this.sql.exec("SELECT role, json, ts FROM msgs ORDER BY i")]
+        archived,
+        contextFrom: this.contextFrom(),
+        messages: [...this.sql.exec("SELECT role, json, ts FROM msgs WHERE i >= ? ORDER BY i", from)]
           .map((r) => ({ role: r.role, ts: r.ts, message: JSON.parse(r.json) })),
       });
     }
@@ -721,7 +796,13 @@ export class AgentCell {
         savedByCacheUSD: savedByCache,
       };
       return Response.json({
-        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs").toArray()[0].n,
+        // The CONTEXT's message count, to match the token figure beside it.
+        // These disagreed once the archive stopped being deleted: `tokens`
+        // described the window and `messages` counted the whole table, so the
+        // one number on this endpoint that says "how big is the context" was
+        // the one that was wrong.
+        messages: this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i >= ?", this.contextFrom()).toArray()[0].n,
+        archived: this.sql.exec("SELECT COUNT(*) AS n FROM msgs WHERE i < ?", this.contextFrom()).toArray()[0].n,
         tokens: st.tokens,
         contextWindow: st.contextWindow,
         model: model ? `${model.provider}/${model.id}` : "scripted",
@@ -765,7 +846,11 @@ export class AgentCell {
       if (!to || typeof to !== "string") return Response.json({ error: "to (a session id) is required" }, { status: 400 });
       if (to === sessionId) return Response.json({ error: "a session cannot fork onto itself" }, { status: 400 });
 
-      const all = [...this.sql.exec("SELECT role, json FROM msgs ORDER BY i")];
+      // The ACTIVE CONTEXT, not the archive. A fork is a branch of the
+      // conversation the model is in; handing the child a summarised archive it
+      // has no watermark for would put messages in its context that this cell
+      // had already decided were too old to send.
+      const all = [...this.sql.exec("SELECT role, json FROM msgs WHERE i >= ? ORDER BY i", this.contextFrom())];
       // `upTo` counts MESSAGES, not turns, and is clamped rather than rejected:
       // a caller asking for more than exists means "all of it".
       const take = typeof upTo === "number" && upTo >= 0 ? Math.min(upTo, all.length) : all.length;
@@ -805,6 +890,9 @@ export class AgentCell {
     if (url.pathname === "/reset") {
       this.sql.exec("DELETE FROM msgs");
       this.sql.exec("DELETE FROM ops");
+      // The context watermark has to go with them. Left behind, it points past
+      // every row in an empty table and the session loads nothing forever.
+      this.sql.exec("DELETE FROM meta WHERE k='context_from'");
       return Response.json({ ok: true });
     }
 

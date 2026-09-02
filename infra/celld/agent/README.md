@@ -493,6 +493,26 @@ What made this survive so long: the earlier hunts tested each suspect in
 isolation, and in isolation there is no cell dialling out, so there is no far end
 to kill. The bug needed the whole system running to appear at all.
 
+## Compaction must not destroy the record
+
+Compaction answers "what should the model be sent?" It was answering "what
+happened?" at the same time, by **deleting** the messages it summarised. After a
+long session `/history` showed a summary and a tail, and what the agent actually
+did — every tool result it had reported — was gone.
+
+The transcript is kept now and the context is a **window** over it, marked by
+`meta.context_from`. `loadMessages` reads the window; `/history` serves it by
+default and `?all=1` adds the archive.
+
+Two things this made visible. `/context` counted the whole table while its token
+figure described the window, so the one number on that endpoint that says "how
+big is the context" was the wrong one. And `/reset` cleared the rows but not the
+watermark, which then pointed past every row in an empty table — the session
+would have loaded nothing, forever.
+
+The archive is **bounded** at 8 MB, oldest first, because a cell's SQLite
+flushes to S3 on every change. It never touches the active context.
+
 ## Parity between the two backends
 
 The daemon and Platinum are meant to be interchangeable. They were not.

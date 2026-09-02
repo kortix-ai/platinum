@@ -164,9 +164,17 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   }
   await h.drain(20000);
 
-  const roles = h.rows("SELECT role FROM msgs ORDER BY i").map((r) => r.role);
-  check("compaction fired and left a summary at the head",
-    roles[0] === "compactionSummary", roles.slice(0, 4).join(","));
+  // THE ACTIVE WINDOW, not the whole table. Compaction no longer deletes what
+  // it summarised — the archive stays for /history and for audit — so the head
+  // of `msgs` is still the first thing that was ever said. The head of the
+  // CONTEXT is the summary, and that is what this claims.
+  const from = h.rows("SELECT COALESCE((SELECT v FROM meta WHERE k='context_from'), '0') AS v")[0].v;
+  const roles = h.rows(`SELECT role FROM msgs WHERE i >= ${Number(from)} ORDER BY i`).map((r) => r.role);
+  check("compaction fired and left a summary at the head of the context",
+    roles[0] === "compactionSummary", `from=${from} ${roles.slice(0, 4).join(",")}`);
+  check("and the messages it summarised are still on disk",
+    h.rows("SELECT COUNT(*) AS n FROM msgs")[0].n > roles.length,
+    `${h.rows("SELECT COUNT(*) AS n FROM msgs")[0].n} rows vs ${roles.length} in context`);
   check("the summary keeps its own role rather than becoming an assistant turn",
     h.rows("SELECT COUNT(*) AS n FROM msgs WHERE role='compactionSummary'")[0].n >= 1);
   check("the retained tail begins at a user message",
@@ -180,7 +188,12 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
     roles.length < 40 && summaries <= 3, `${roles.length} messages, ${summaries} summaries`);
 
   const ctx = await (await h.fetch("/context?c=s&window=3000")).json();
-  check("/context reports the compacted size", ctx.messages === roles.length, JSON.stringify(ctx).slice(0, 90));
+  check("/context reports the compacted size", ctx.messages === roles.length, JSON.stringify(ctx).slice(0, 110));
+  // The count and the token figure on this endpoint must describe the SAME
+  // thing. They did not once the archive stopped being deleted.
+  check("/context counts the context, and reports the archive separately",
+    ctx.archived === h.rows("SELECT COUNT(*) AS n FROM msgs")[0].n - roles.length,
+    JSON.stringify({ archived: ctx.archived, total: h.rows("SELECT COUNT(*) AS n FROM msgs")[0].n, ctx: roles.length }));
 }
 
 // ── the queue and ledger are observable ─────────────────────────────────────
