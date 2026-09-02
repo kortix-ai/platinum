@@ -303,6 +303,30 @@ test('FAIL SAFE — the handover runs OUTSIDE this process\'s cgroup', () => {
   expect(SRC).toContain('--collect');
 });
 
+test('FAIL LOUD — the launch reports the SWAP\'s result, not systemd-run\'s', () => {
+  // Without --wait, systemd-run exits 0 as soon as the transient unit has been
+  // ENQUEUED. launchHandover then returned true for every accepted launch,
+  // including the ones whose swap failed a second later, so
+  // cp.memory.handover_failed could not fire. Prod 2026-09-02: three handovers
+  // announced, three swaps refused by cp-swap.sh's sweep gate in 0 s, no
+  // failure event, no restart — the alert asserted a drain that never happened.
+  expect(SRC, 'systemd-run lost --wait: a failed handover will report success again')
+    .toMatch(/'--wait'/);
+  // --pipe would bind cp-swap.sh's stdio to a process the swap is about to stop,
+  // risking SIGPIPE mid-bookkeeping. The journal carries the detail.
+  expect(SRC).not.toContain("'--pipe'");
+});
+
+test('FAIL SAFE — the self-heal is exempt from the cas-sweep swap interlock', () => {
+  // cp-swap.sh refuses to swap while a CAS sweep holds its lease, which is the
+  // right trade for a DEPLOY and exactly wrong for the self-heal: the sweep is
+  // usually the reason memory is high, so the interlock refused precisely the
+  // swap that was needed. casGC yielding first is the primary fix; this is the
+  // backstop for when it does not.
+  expect(HANDOVER_SH, 'cp-handover.sh no longer overrides the sweep interlock')
+    .toMatch(/PT_ALLOW_SWEEP_INTERRUPT=1/);
+});
+
 test('FAIL SAFE — the peer is health-gated BEFORE the incumbent is touched', () => {
   // The abort path. cp-swap.sh starts the incoming colour, polls its PRIVATE
   // port, and on failure stops the INCOMING colour and exits non-zero — the

@@ -127,9 +127,9 @@ const CGROUP_ROOT = '/sys/fs/cgroup';
  * below a contested "normal" is a scheduled restart loop (16c00a26), and one
  * pinned at 0.93 arms with under two minutes left.
  */
-const WARN_FRACTION = 0.85;
+export const WARN_FRACTION = 0.85;
 /** By here it is going to be killed unless something changes. */
-const CRITICAL_FRACTION = 0.93;
+export const CRITICAL_FRACTION = 0.93;
 
 export type MemoryLevel = 'ok' | 'warn' | 'critical';
 
@@ -448,13 +448,17 @@ export function startMemoryWatch(): void {
           // through to the cgroup backstop.
           capabilityLost(
             'cp.memory.handover_failed',
-            `the control plane could not LAUNCH its self-heal handover (systemd-run failed — see the ` +
-              `[selfheal] line above for the exact error). Nothing was changed: this instance is still ` +
-              `serving and no peer was started, so there is no outage. But the memory pressure is ` +
-              `UNRELIEVED and the cgroup OOM kill at MemoryMax is now the only thing left below it, ` +
-              `which drops in-flight requests instead of draining them. Check that ` +
-              `/opt/platinum/infra/cp-handover.sh exists and is executable and that systemd-run is on ` +
-              `PATH for this unit.`,
+            `the control plane's self-heal handover FAILED — see the [selfheal] line above and ` +
+              `\`journalctl -u platinum-cp-handover\` for the exact error. Either systemd-run could not ` +
+              `start the transient unit, or the unit ran and cp-swap.sh refused or failed its health ` +
+              `gate. Either way cp-swap.sh leaves the incumbent serving, so there is no outage — but ` +
+              `the memory pressure is UNRELIEVED and the cgroup OOM kill at MemoryMax is now the only ` +
+              `thing left below it, which drops in-flight requests instead of draining them. ` +
+              `THIS EVENT IS THE POINT: before 2026-09-02 systemd-run was invoked without --wait, so a ` +
+              `launch that was merely ACCEPTED reported success and this alert could not fire. Three ` +
+              `handovers were announced that morning, all three swaps were refused in 0 s, and nothing ` +
+              `said so. Check that /opt/platinum/infra/cp-handover.sh exists and is executable, that ` +
+              `systemd-run is on PATH for this unit, and that the peer colour can pass /health.`,
             { usedBytes: m.usedBytes, limitBytes: m.limitBytes, triggerBytes: d.triggerBytes,
               handoverCountLast24h: state.attempts.length },
           );

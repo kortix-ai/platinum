@@ -356,8 +356,26 @@ export async function saveState(state: HandoverState, path = STATE_PATH): Promis
  * handover; --collect reaps the unit afterwards so a previous failure does not
  * block the next attempt.
  *
- * Returns false if the launch itself failed, in which case nothing has been
- * touched and this instance keeps serving.
+ * --wait IS THE DIFFERENCE BETWEEN A RESULT AND A RUMOUR. Without it systemd-run
+ * exits 0 as soon as the transient unit has been ENQUEUED, so this returned true
+ * for every launch that was accepted — including the ones whose swap then failed
+ * a second later. Prod 2026-09-02: three handovers announced, three swaps refused
+ * by cp-swap.sh's sweep gate in 0 s, zero cp.memory.handover_failed events, zero
+ * restarts. The alert an operator received asserted "this instance then drains
+ * and exits" while the instance carried on climbing. With --wait the exit status
+ * is the SERVICE's, so a refused swap is reported as the failure it is.
+ *
+ * Deliberately not --pipe. It would bind cp-swap.sh's stdio to this process's
+ * pipes, which close when the swap stops us — the script's post-stop bookkeeping
+ * could then die on SIGPIPE mid-write. The journal already has the detail; this
+ * only needs the verdict.
+ *
+ * On the SUCCESS path this call never returns: the swap stops this process while
+ * we are awaiting `p.exited`. That is intended, and it is why every bound in
+ * decideHandover is persisted before the launch rather than after it.
+ *
+ * Returns false if the handover failed, in which case cp-swap.sh has left the
+ * previous colour serving and this instance keeps running.
  */
 export async function launchHandover(reason: string): Promise<boolean> {
   try {
@@ -366,6 +384,7 @@ export async function launchHandover(reason: string): Promise<boolean> {
         'systemd-run',
         '--unit=platinum-cp-handover',
         '--collect',
+        '--wait',
         '--description=Platinum CP self-heal blue-green handover',
         '/opt/platinum/infra/cp-handover.sh',
         reason,
