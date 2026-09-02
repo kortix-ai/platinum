@@ -1,0 +1,191 @@
+// THE SAME IDEMPOTENCY GUARANTEE ON BOTH BACKENDS.
+//
+// The daemon has an op ledger, and it is what makes a retried tool call safe
+// there. The Platinum path had nothing: /exec and /files are plain calls, so a
+// turn replayed after a crash re-ran whatever the tool call did — the exact
+// failure the design exists to prevent, on the path that is the product.
+//
+// These claims are written once and run against BOTH backends, because parity
+// is the property being tested. A guarantee that holds only where it was
+// convenient to implement is not a guarantee.
+import { spawn } from "node:child_process";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { piTools, piToolsPlatinum } from "../src/pitools.js";
+
+const HERE = new URL(".", import.meta.url).pathname;
+process.env.TOKEN = "parity-token";
+process.env.WORK_ROOT = "/tmp/parity-daemon";
+const DPORT = 7161, PPORT = 7162;
+const PROOT = "/tmp/parity-platinum";
+await rm(process.env.WORK_ROOT, { recursive: true, force: true });
+await rm(PROOT, { recursive: true, force: true });
+await mkdir(`${process.env.WORK_ROOT}/sess`, { recursive: true });
+await mkdir(`${PROOT}/w`, { recursive: true });
+
+const { createDaemon } = await import("../daemon/server.js");
+const daemon = createDaemon();
+await new Promise((r) => daemon.listen(DPORT, "127.0.0.1", r));
+const stub = spawn(process.execPath, [`${HERE}platinum-stub.mjs`], {
+  env: { ...process.env, PORT: String(PPORT), SANDBOX_KEY: "pt_parity", SANDBOX_ID: "sbx_parity", WORK_ROOT: PROOT },
+  stdio: "ignore",
+});
+await new Promise((r) => setTimeout(r, 500));
+
+let bad = 0, claims = 0;
+const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+
+/** A cell's ops table, the real one, so the claims run against real SQL. */
+function freshLedger() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE ops (id TEXT PRIMARY KEY, kind TEXT, detail TEXT, status TEXT, out TEXT,
+           started_at INTEGER, ended_at INTEGER, replayed INTEGER DEFAULT 0, result TEXT)`);
+  return {
+    db,
+    sql: {
+      exec: (q, ...a) => {
+        const st = db.prepare(q);
+        return /^SELECT/i.test(q) ? st.all(...a) : (st.run(...a), []);
+      },
+    },
+  };
+}
+
+const BACKENDS = [
+  {
+    name: "daemon",
+    env: { TOOL_DAEMON_URL: `http://127.0.0.1:${DPORT}`, TOOL_DAEMON_TOKEN: "parity-token" },
+    tools: (env, sql) => piTools(env, "sess", sql),
+    marker: `${process.env.WORK_ROOT}/sess/counted.txt`,
+  },
+  {
+    name: "platinum",
+    env: { PT_API_URL: `http://127.0.0.1:${PPORT}`, PT_SANDBOX_KEY: "pt_parity", PT_WORKSPACE_ID: "sbx_parity", PT_WORKSPACE_CWD: `${PROOT}/w` },
+    tools: (env, sql) => piToolsPlatinum(env, "sess", sql),
+    marker: `${PROOT}/w/counted.txt`,
+  },
+];
+
+const runs = async (marker) => (await readFile(marker, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+
+for (const b of BACKENDS) {
+  console.log(`\n  ── ${b.name} ──`);
+  const { sql, db } = freshLedger();
+  const bash = () => b.tools(b.env, sql).find((t) => t.name === "bash");
+  const call = async (id, command) => {
+    // The WHOLE result: details.replayed is the part that says where the
+    // answer came from, and it is not in content[0].text.
+    try { const r = await bash().execute(id, { command }, undefined, undefined, undefined);
+          return { text: r.content?.[0]?.text ?? "", result: r }; }
+    catch (e) { return { threw: String(e?.message ?? e) }; }
+  };
+  const CMD = "echo x >> counted.txt; echo RAN";
+
+  // ── a retry is answered, not re-run ───────────────────────────────────────
+  const first = await call("c_once", CMD);
+  check(`${b.name}: the call runs and returns its output`, /RAN/.test(first.text ?? ""), JSON.stringify(first).slice(0, 120));
+  check(`${b.name}: it executed once`, (await runs(b.marker)) === 1, `${await runs(b.marker)} executions`);
+  const again = await call("c_once", CMD);
+  check(`${b.name}: A RETRY IS ANSWERED FROM THE LEDGER`, /RAN/.test(again.text ?? ""), JSON.stringify(again).slice(0, 120));
+  check(`${b.name}: AND IT DID NOT RUN AGAIN`, (await runs(b.marker)) === 1, `${await runs(b.marker)} executions`);
+  check(`${b.name}: the replay is marked as one`, again.result?.details?.replayed === true, JSON.stringify(again.result?.details ?? null));
+
+  // ── a different call is not confused with it ──────────────────────────────
+  const other = await call("c_other", "echo OTHER");
+  check(`${b.name}: a different call gets its own output`, /OTHER/.test(other.text ?? "") && !/RAN/.test(other.text ?? ""),
+    JSON.stringify(other).slice(0, 120));
+
+  // ── in flight when the cell died: MAY have run ────────────────────────────
+  //
+  // The shared property is "never a second execution". HOW it is honoured
+  // differs, and it should: the daemon keeps its own ledger, so the cell asks
+  // it rather than guessing. Platinum has nothing to ask, so the cell refuses.
+  // Treating both the same would either re-run on Platinum or permanently
+  // refuse work the daemon could resolve.
+  db.prepare("INSERT INTO ops(id, kind, status, started_at) VALUES ('c_inflight', 'bash', 'running', ?)").run(Date.now());
+  const before = await runs(b.marker);
+  if (b.name === "platinum") {
+    const unknown = await call("c_inflight", CMD);
+    check(`${b.name}: an op in flight when the session stopped is reported unknown`,
+      /unknown/i.test(unknown.threw ?? ""), JSON.stringify(unknown).slice(0, 140));
+    check(`${b.name}: and it is NOT re-run, because nothing here can know`,
+      (await runs(b.marker)) === before, `${await runs(b.marker)} vs ${before}`);
+  } else {
+    // The daemon never saw this op, so the command never reached it and running
+    // it is both safe and correct.
+    const resolved = await call("c_inflight", CMD);
+    check(`${b.name}: an op the daemon never saw is resolved by asking it`,
+      /RAN/.test(resolved.text ?? ""), JSON.stringify(resolved).slice(0, 140));
+    // The daemon's own "in flight when I died" path is proved where it can be
+    // set up honestly — daemon-persist.mjs restarts the daemon, which is what
+    // makes a planted row visible; this daemon has its ledger in memory and
+    // would not see one. What belongs HERE is the rule that sends the question
+    // down at all, asserted below on both envs.
+  }
+
+  // ── a failure is REPLAYED, not re-run ─────────────────────────────────────
+  // A failed call is still a completed call. The cell cannot tell "exited
+  // non-zero" from "ran, and the reply was lost", and re-running the second
+  // repeats its side effects. This is exactly where the backends diverged
+  // before the ledger moved into the cell.
+  const failMarker = await runs(b.marker);
+  await call("c_fail", `echo x >> counted.txt; exit 9`);
+  const ranOnce = await runs(b.marker);
+  const retryFail = await call("c_fail", `echo x >> counted.txt; exit 9`);
+  check(`${b.name}: a retried failure returns the same failure`, /exit|code 9/i.test(retryFail.threw ?? ""),
+    JSON.stringify(retryFail).slice(0, 120));
+  check(`${b.name}: and the failing command is NOT run a second time`, (await runs(b.marker)) === ranOnce,
+    `${await runs(b.marker)} vs ${ranOnce} (started at ${failMarker})`);
+
+  // ── two concurrent identical calls execute once ───────────────────────────
+  const n0 = await runs(b.marker);
+  await Promise.all([call("c_race", CMD), call("c_race", CMD), call("c_race", CMD)]);
+  check(`${b.name}: three concurrent retries execute the command once`, (await runs(b.marker)) === n0 + 1,
+    `${(await runs(b.marker)) - n0} executions`);
+  db.close();
+}
+
+// ── the rule that decides who answers "did it run?" ─────────────────────────
+// The cell re-dispatches an in-flight call only to a backend that keeps its own
+// ledger. Get this wrong in one direction and Platinum runs side effects twice;
+// wrong in the other and the daemon path refuses work it could have resolved.
+{
+  const { executionEnvFor } = await import("../src/pitools.js");
+  const d = executionEnvFor(BACKENDS[0].env, "sess", "probe");
+  const p = executionEnvFor(BACKENDS[1].env, "sess", "probe");
+  check("the daemon backend advertises its own ledger", d.idempotent === true, String(d.idempotent));
+  check("the Platinum backend advertises that it has none", p.idempotent === false, String(p.idempotent));
+}
+
+// ── the same tools, on both ─────────────────────────────────────────────────
+// The model's abilities must not depend on which backend a deployment happens
+// to use. This was four tools on the daemon and six on Platinum.
+{
+  const names = (b) => b.tools(b.env, freshLedger().sql).map((t) => t.name).sort().join(",");
+  const [d, p] = BACKENDS.map(names);
+  check("both backends expose exactly the same tool set", d === p, `daemon=[${d}] platinum=[${p}]`);
+  check("and it is pi's four plus list and grep", d === "bash,edit,grep,list,read,write", d);
+}
+
+// ── list and grep behave the same on both ───────────────────────────────────
+for (const b of BACKENDS) {
+  const { sql } = freshLedger();
+  const tools = b.tools(b.env, sql);
+  const run = async (name, id, args) => {
+    try { const r = await tools.find((t) => t.name === name).execute(id, args, undefined, undefined, undefined);
+          return r.content?.[0]?.text ?? ""; }
+    catch (e) { return `THREW ${String(e?.message ?? e)}`; }
+  };
+  await run("write", `w_${b.name}`, { path: "pkg/mod.py", content: "import os\nTOKEN_MARKER = 2\n" });
+  const listed = await run("list", `l_${b.name}`, { path: "pkg" });
+  check(`${b.name}: list shows the file with a kind prefix`, /- mod\.py/.test(listed), JSON.stringify(listed).slice(0, 120));
+  const hit = await run("grep", `g_${b.name}`, { pattern: "TOKEN_MARKER" });
+  check(`${b.name}: grep finds the match with a path and line number`, /mod\.py:2:/.test(hit), JSON.stringify(hit).slice(0, 140));
+  const none = await run("grep", `g2_${b.name}`, { pattern: "NOTHING_MATCHES_THIS" });
+  check(`${b.name}: no matches is an answer, not an error`, none === "(no matches)", JSON.stringify(none).slice(0, 120));
+}
+
+daemon.close();
+stub.kill();
+console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  both backends carry the same guarantee: ${claims} claims`);
+process.exit(bad ? 1 : 0);

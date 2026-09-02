@@ -99,6 +99,14 @@ export function remoteExecutionEnv({ base, token, sessionId, cwd = "/work", opId
   return {
     cwd,
 
+    // THIS BACKEND KEEPS ITS OWN OP LEDGER.
+    //
+    // It is what lets the cell re-dispatch a call it recorded as 'running': the
+    // daemon knows whether that op actually ran and answers from its own
+    // record. A backend without this must never be re-dispatched, because
+    // "may have run" is the most that can be known there.
+    idempotent: true,
+
     async absolutePath(path) {
       const p = rel(path, cwd);
       return ok(p.startsWith("/") ? p : `${cwd}/${p}`.replace(/\/+/g, "/"));

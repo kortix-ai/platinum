@@ -80,10 +80,14 @@ function toolsFor(env, sessionId, sql) {
   // retired: it maintained three tools worse than pi does and had no edit at
   // all, so every change to a file cost a whole-file rewrite.
   if (!wantsPlatinum) return piTools(env, sessionId, sql);
-  // Platinum: pi's bash/read/write/edit over the sandbox API, plus the two
-  // tools Platinum serves natively that pi's core set lacks.
-  const native = platinumTools(env, sessionId, sql).filter((t) => t.name === "list" || t.name === "grep");
-  return piToolsPlatinum(env, sessionId, sql, native);
+  // Platinum: the same six tools, over the sandbox API.
+  //
+  // list and grep used to come from tools.platinum.js here, against Platinum's
+  // native routes — which is why the Platinum path had six tools and the daemon
+  // path four. They are now written once against the ExecutionEnv and served by
+  // both, so the model's abilities do not depend on which backend a deployment
+  // happens to use.
+  return piToolsPlatinum(env, sessionId, sql);
 }
 
 // WHAT THE SESSION IS PRICED AT, which is not the same question as what it
@@ -158,8 +162,13 @@ export class AgentCell {
       out        TEXT,
       started_at INTEGER,
       ended_at   INTEGER,
-      replayed   INTEGER DEFAULT 0
+      replayed   INTEGER DEFAULT 0,
+      result     TEXT
     )`);
+    // The tool result itself, kept so a retry can be ANSWERED rather than
+    // re-run. `out` is the first 4000 characters for a human reading /ops;
+    // `result` is what goes back to the model.
+    try { this.sql.exec("ALTER TABLE ops ADD COLUMN result TEXT"); } catch { /* already there */ }
     // Added after the ops table shipped, so existing cells need it too. A cell
     // carries its SQLite across deployments; CREATE TABLE IF NOT EXISTS would
     // leave an old cell without the column and every ledger write would fail.

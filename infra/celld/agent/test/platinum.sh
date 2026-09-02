@@ -104,7 +104,7 @@ case "$(part 3)" in *"SECRET_MARKER = 1"*) pass "read returned the addressed lin
   *) fail "read: $(part 3)" ;; esac
 case "$(part 4)" in *"src"*) pass "list saw the directory" ;;
   *) fail "list: $(part 4)" ;; esac
-case "$(part 5)" in *"app.py:2: SECRET_MARKER"*) pass "grep found the match with a line number" ;;
+case "$(part 5)" in *"app.py:2:SECRET_MARKER"*) pass "grep found the match with a line number" ;;
   *) fail "grep: $(part 5)" ;; esac
 
 echo "== 2. a sandbox-scoped key cannot reach another sandbox =="

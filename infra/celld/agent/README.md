@@ -493,6 +493,41 @@ What made this survive so long: the earlier hunts tested each suspect in
 isolation, and in isolation there is no cell dialling out, so there is no far end
 to kill. The bug needed the whole system running to appear at all.
 
+## Parity between the two backends
+
+The daemon and Platinum are meant to be interchangeable. They were not.
+
+**The op ledger has moved into the cell.** The daemon kept one, and it is what
+made a retried tool call safe there; Platinum's `/exec` and `/files` are plain
+calls, so a turn replayed after a crash re-ran whatever the call did — the
+failure the whole design exists to prevent, on the path that is the product. The
+ledger now lives in the cell's SQLite and covers both. The daemon keeps its own
+underneath: it protects the individual filesystem ops *within* a tool call and
+survives the cell entirely, which a ledger inside the cell cannot.
+
+**A failed call is still a completed call.** It is replayed rather than re-run.
+The cell cannot tell "the command exited non-zero" from "the command ran and the
+reply was lost", and the second re-runs side effects. A model that genuinely
+retries emits a new tool call id, so the only caller arriving with the same id
+is crash recovery.
+
+**Who answers "did it run?" depends on what is underneath.** A call recorded as
+`running` is re-dispatched only to a backend that advertises its own ledger. Get
+that wrong in one direction and Platinum runs side effects twice; wrong in the
+other and the daemon path refuses work it could have resolved.
+
+**One tool set.** It was four tools on the daemon and six on Platinum, because
+`list` and `grep` came from Platinum's native routes. They are now written once
+against the `ExecutionEnv` and served by both, so what the model can do does not
+depend on which backend a deployment happens to use. `grep` runs through the
+shell even on Platinum, where a native route exists — paid deliberately, because
+two implementations that format results differently is worse than one that is
+occasionally slower.
+
+**What cannot be equal**: Platinum has no cancel channel, so an aborted command
+runs to its own timeout there. That is the platform's limit, recorded rather
+than hidden.
+
 ## Skills, from the workspace
 
 pi ships the whole loader — it walks the directory, parses `SKILL.md`

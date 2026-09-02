@@ -26,6 +26,7 @@
     "opid": "node test/opid-identity.mjs",
     "cancel": "node test/cancel-logic.mjs",
     "skills": "node test/skills-logic.mjs",
+    "parity": "node test/ledger-parity.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs"
   },
   "dependencies": {

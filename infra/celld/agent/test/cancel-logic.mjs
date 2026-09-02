@@ -27,8 +27,12 @@ const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); 
 
 const ops = new Map();
 const sql = { exec: (q, ...a) => {
+  // The ledger reads its own prior state before every call, so this double
+  // has to answer a SELECT, not only record writes.
+  if (/^SELECT/i.test(q)) { const r = ops.get(a[0]); return r ? [r] : []; }
+
   if (/^INSERT OR IGNORE INTO ops/.test(q)) { if (!ops.has(a[0])) ops.set(a[0], { id: a[0], status: "running" }); }
-  else if (/^UPDATE ops SET status/.test(q)) { const r = ops.get(a[3]); if (r) { r.status = a[0]; r.out = a[1]; } }
+  else if (/^UPDATE ops SET status/.test(q)) { const r = ops.get(a[a.length - 1]); if (r) { r.status = a[0]; r.out = a[1]; r.result = a[2]; } }
 } };
 const E = { TOOL_DAEMON_URL: `http://127.0.0.1:${PORT}`, TOOL_DAEMON_TOKEN: "cancel-token" };
 const bash = () => piTools(E, "sess", sql).find((t) => t.name === "bash");

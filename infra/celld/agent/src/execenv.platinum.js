@@ -71,6 +71,11 @@ export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user
   return {
     cwd,
 
+    // Platinum's /exec takes no idempotency key, so nothing underneath this can
+    // tell a delivered command from an undelivered one. A call the cell
+    // recorded as 'running' must NOT be re-dispatched here.
+    idempotent: false,
+
     async absolutePath(path) { return ok(abs(path)); },
     async joinPath(parts) { return ok(parts.filter(Boolean).join("/").replace(/\/+/g, "/")); },
 

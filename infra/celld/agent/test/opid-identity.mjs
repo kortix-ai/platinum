@@ -32,9 +32,13 @@ const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); 
 // The cell's ops table, as pitools writes it.
 const rows = new Map();
 const sql = { exec: (q, ...a) => {
+  // The ledger reads its own prior state before every call, so this double
+  // has to answer a SELECT, not only record writes.
+  if (/^SELECT/i.test(q)) { const r = rows.get(a[0]); return r ? [r] : []; }
+
   if (/^INSERT OR IGNORE INTO ops/.test(q)) { if (!rows.has(a[0])) rows.set(a[0], { id: a[0], kind: a[1], detail: a[2], status: "running" }); }
-  else if (/^UPDATE ops SET status/.test(q)) { const r = rows.get(a[3]); if (r) { r.status = a[0]; r.out = a[1]; } }
-  else if (/^UPDATE ops SET replayed/.test(q)) { const r = rows.get(a[1]); if (r) r.replayed = !!a[0]; }
+  else if (/^UPDATE ops SET status/.test(q)) { const r = rows.get(a[a.length - 1]); if (r) { r.status = a[0]; r.out = a[1]; r.result = a[2]; } }
+  else if (/^UPDATE ops SET replayed/.test(q)) { const r = rows.get(a[a.length - 1]); if (r) r.replayed = !!a[0]; }
 } };
 
 // The URL is mutable so a revived daemon can listen on a fresh port. Reusing
