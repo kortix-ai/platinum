@@ -126,26 +126,43 @@ describe('readManifestText', () => {
 const LIMIT = 6 * 1024 ** 3; // MemoryMax on pt-cp, measured
 
 describe('sweepMemoryAbort', () => {
-  test('a MEASURED healthy sweep never trips it', () => {
-    // Phase 2 replayed at full scale peaks at 1.60 GiB, of which ~1 GiB is the
-    // live Set the sweep cannot do without. Add the CP's own 0.26-0.99 GB and a
-    // good night reaches ~2.6 GiB. A ceiling that fires there would stand the
-    // sweep down on healthy runs — the miscalibration memoryWatch.ts warns
-    // about, in the file that would suffer from it.
+  test('a healthy sweep never trips it', () => {
+    // ── THESE NUMBERS WERE RE-DERIVED ON 2026-09-02; THE OLD ONES ARE BELOW ──
+    //
+    // This test used to assert that 2.60 and 4.49 GiB were both fine, on the
+    // measurement that phase 2 peaks at 1.60 GiB (of which ~1 GiB was the live
+    // Set) plus the CP's own 0.26-0.99 GB. Both halves have since moved:
+    //
+    //   - ShaPrefixSet replaced `new Set<string>()` at 8 bytes per SHA, so the
+    //     live set is ~134 MB at 13.2 M chunks, not ~1.8 GB. Phase 2 is now the
+    //     CHEAP phase.
+    //   - What actually dominates is phase 4 — a capped orphan list plus the
+    //     batch collection now keep it near ~0.5 GB rather than the ~1.7 GB it
+    //     reached on 2026-09-01.
+    //
+    // And the ceiling itself had to come down regardless of the footprint: at
+    // 0.75 it sat ABOVE selfHeal's handover line, so the sweep never yielded and
+    // the handover fired instead — into a cp-swap.sh that refuses to swap while
+    // a sweep is running. The ordering is pinned in memoryLimitOrdering.test.ts;
+    // this test pins the band the sweep is expected to live in.
+    expect(sweepMemoryAbort({ usedBytes: 1.00 * 1024 ** 3, limitBytes: LIMIT })).toBeNull();
     expect(sweepMemoryAbort({ usedBytes: 1.60 * 1024 ** 3, limitBytes: LIMIT })).toBeNull();
-    expect(sweepMemoryAbort({ usedBytes: 2.60 * 1024 ** 3, limitBytes: LIMIT })).toBeNull();
-    expect(sweepMemoryAbort({ usedBytes: 4.49 * 1024 ** 3, limitBytes: LIMIT })).toBeNull();
+    expect(sweepMemoryAbort({ usedBytes: 2.40 * 1024 ** 3, limitBytes: LIMIT })).toBeNull();
   });
 
-  test('stops the sweep with headroom left below the kill', () => {
-    const stop = sweepMemoryAbort({ usedBytes: 4.6 * 1024 ** 3, limitBytes: LIMIT });
+  test('stands the sweep down BEFORE the control plane hands over', () => {
+    // 2.52 GiB is 0.42 of the limit; the handover is 0.50 = 3.00 GiB. The gap is
+    // the whole point: the sweep must have dropped its lease before selfHeal
+    // tries to swap colours, because cp-swap.sh refuses that swap while a sweep
+    // holds it. Prod 2026-09-02 had the two the other way round and deadlocked.
+    const stop = sweepMemoryAbort({ usedBytes: 2.6 * 1024 ** 3, limitBytes: LIMIT });
     expect(stop).toContain('memory guard:');
-    expect(stop).toContain('4.60');
+    expect(stop).toContain('2.60');
     // Exactly ON the ceiling stops too: `<` is the only comparison that makes
-    // "crossed 75%" true at the moment it says so.
-    expect(sweepMemoryAbort({ usedBytes: LIMIT * 0.75, limitBytes: LIMIT })).toContain('memory guard:');
-    // And it fires while the CP is still alive, not at the cgroup limit.
-    expect(4.5 * 1024 ** 3).toBeLessThan(LIMIT);
+    // "crossed 42%" true at the moment it says so.
+    expect(sweepMemoryAbort({ usedBytes: LIMIT * 0.42, limitBytes: LIMIT })).toContain('memory guard:');
+    // And it fires with the whole rest of the ladder still ahead of it.
+    expect(LIMIT * 0.42).toBeLessThan(LIMIT * 0.50);
   });
 
   test('an unmeasurable box sweeps rather than refusing to sweep', () => {
@@ -191,6 +208,35 @@ describe('memAbortPolicy', () => {
     expect(memAbortPolicy(1, { ran: false, reason: 'live set empty (0 manifests) — refusing to sweep' }))
       .toEqual({ streak: 1, alert: false });
     expect(memAbortPolicy(0, { ran: false, reason: undefined })).toEqual({ streak: 0, alert: false });
+  });
+
+  test('a PARTIAL memory stand-down counts, even though the run did work', () => {
+    // The trap this missed for as long as phase 4 had no memory check at all.
+    // Phase 4 can stop on memory having already moved thousands of objects: that
+    // run reports ran=true with no `reason`, because it did real work. Reading
+    // `ran` first therefore laundered a nightly stand-down into a clean bill of
+    // health, the streak never reached two, and "the sweep can no longer finish"
+    // could never be said out loud.
+    const PARTIAL = {
+      ran: true,
+      stoppedBy: 'memory guard: rss 2.60 GiB crossed 42% of the 6.00 GiB cgroup limit',
+    };
+    expect(memAbortPolicy(0, PARTIAL)).toEqual({ streak: 1, alert: false });
+    expect(memAbortPolicy(1, PARTIAL)).toEqual({ streak: 2, alert: true });
+  });
+
+  test('a run that finished cleanly still clears the streak', () => {
+    // The other half: `stoppedBy` is undefined on a complete run, so nothing
+    // about the change above keeps a healthy sweep looking sick.
+    expect(memAbortPolicy(3, { ran: true, stoppedBy: undefined })).toEqual({ streak: 0, alert: false });
+  });
+
+  test('a partial stop for a NON-memory reason neither counts nor clears', () => {
+    // Same discipline as the ran=false path: a duration or lease stop says
+    // nothing about memory and must not move the memory streak in either
+    // direction, or an alternating fleet never reaches two.
+    expect(memAbortPolicy(1, { ran: true, stoppedBy: 'maximum safe sweep duration exceeded: 720m >= 720m' }))
+      .toEqual({ streak: 1, alert: false });
   });
 
   test('a lease abort on a hot streak does not page as a memory abort', () => {

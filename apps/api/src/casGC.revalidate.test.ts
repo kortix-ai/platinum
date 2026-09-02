@@ -27,7 +27,7 @@ import {
   SAFETY_WINDOW_MS, DEDUP_REFRESH_MAX_AGE_MS, MAX_SWEEP_DURATION_MS,
   SWEEP_DURATION_ABORT, sweepDurationAbort,
   newSweepLeaseGuard, SWEEP_LEASE_ABORT,
-  mergeQuarantineStop, quarantineStopKind,
+  mergeQuarantineStop, quarantineStopKind, sweepMemoryAbort,
 } from './casGC';
 
 const SHA = (n: number) => n.toString(16).padStart(64, '0');
@@ -357,5 +357,17 @@ describe('final source-delete fence reporting', () => {
     const stoppedBy = await finalBatchStop(`${SWEEP_LEASE_ABORT}: test`);
     expect(stoppedBy).toStartWith(SWEEP_LEASE_ABORT);
     expect(quarantineStopKind(stoppedBy)).toBe('lease');
+  });
+
+  test('a memory stand-down is its own kind, not a gate closure', () => {
+    // They need different responses and therefore different alert fingerprints:
+    // a gate stop waits for a host roll somebody can finish this afternoon, a
+    // memory stop means this process is about to be replaced. Folding memory
+    // into 'gate' also hid it from memAbortPolicy, so a sweep standing down on
+    // memory every night never counted toward the streak that says GC stopped.
+    const stop = sweepMemoryAbort({ usedBytes: 3 * 1024 ** 3, limitBytes: 6 * 1024 ** 3 });
+    expect(stop).toBeTruthy();
+    expect(quarantineStopKind(stop!)).toBe('memory');
+    expect(quarantineStopKind('some host cannot read the quarantine namespace')).toBe('gate');
   });
 });

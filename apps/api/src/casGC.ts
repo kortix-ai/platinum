@@ -106,6 +106,30 @@ const DELETE_CONCURRENCY = 24;
 // A quarantine costs four requests where a delete cost one, so it gets its own,
 // lower bound against the same per-bucket throttle.
 const QUARANTINE_CONCURRENCY = 8;
+/**
+ * How many orphans one run will CARRY, not how many it may move.
+ *
+ * Phase 3 used to append every orphan it saw and phase 4 then moved as many as
+ * the clock allowed. Those two numbers stopped being close: prod 2026-09-01
+ * classified 3,864,211 orphans and moved 509,358 of them — the other 3.35 M
+ * were held in memory for 10.4 h purely to be discarded at the deadline. At
+ * ~79 chars per key plus the two side arrays that is ~0.85 GB of the sweep's
+ * footprint bought for nothing, and it was most of what pushed rss over the
+ * handover line.
+ *
+ * Throughput is a hard number, not a guess: 8 workers x 5 sequential S3
+ * requests per move at ~118 ms each is ~13.6 moves/s, so a 12 h run can move
+ * ~590 k. The cap is set at 3x that, so it cannot bind before the deadline does
+ * even if throughput improves several-fold, and it is a pure memory bound
+ * rather than a policy change.
+ *
+ * SEMANTICS ARE UNCHANGED. An orphan not carried is an orphan not moved, which
+ * is exactly what the existing deadline stop already produces — and it is still
+ * an orphan tomorrow, so the next run picks it up. LIST returns keys in SHA
+ * order, so a capped run always works the low keyspace first and makes
+ * monotone progress rather than re-treading a random subset.
+ */
+const MAX_ORPHANS_PER_RUN = 1_500_000;
 // Daily — the leak is slow; there is nothing to gain from running it hotter,
 // and a destructive global sweep should be infrequent + observable.
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -236,24 +260,56 @@ const QUARANTINE_BATCH = 500;
 // MemoryMax is 6 GiB today (measured on pt-cp), and a threshold in bytes
 // silently stops meaning anything the moment that changes.
 //
-// 0.75 is calibrated against a MEASURED healthy sweep, which is the only way
-// this number is worth anything — memoryWatch.ts has the scar tissue from
-// calibrating twice off a working set nobody had actually measured.
+// ── 2026-09-02: 0.75 WAS ABOVE THE HANDOVER LINE, AND THAT IS THE BUG ───────
 //
-// Phase 2 replayed at full scale with the streaming read (5,390 manifests, a
-// live Set of 4.42 M distinct SHAs, Bun 1.3.14) peaks at 1.60 GiB rss, and
-// nearly all of it is the Set — heapUsed tracks it at 0.94-1.46 GiB. That part
-// is real, bounded and irreducible: it is what phase 3 classifies against.
-// On top of that the CP carries its own 0.26-0.99 GB, so a HEALTHY sweep can
-// legitimately reach ~2.6 GiB.
+// The reasoning this replaces was sound about the sweep and wrong about the
+// system. It read: phase 2 at full scale peaks at 1.60 GiB (a live Set of
+// 4.42 M SHAs), the CP carries its own 0.26-0.99 GB, so a healthy sweep can
+// legitimately reach ~2.6 GiB; half the limit (3.0 GiB) would stand it down on
+// good nights; 0.75 = 4.5 GiB is ~1.7x the healthy peak with 1.5 GiB of
+// headroom left. Every number there was measured. The conclusion still put the
+// sweep's own limit ABOVE selfHeal's 0.50 handover line, and left cp-swap.sh's
+// sweep gate to keep the handover off its back.
 //
-// So half the limit (3.0 GiB) would sit ~15% above normal operation and stand
-// the sweep down on good nights. 0.75 — 4.5 GiB — is ~1.7x the measured healthy
-// peak, and still leaves 1.5 GiB of headroom below the 6 GiB the kernel kills
-// at. For scale, the growth this replaces ran at ~4.6 MB/s, so even an
-// unbounded regression takes minutes to cross that last 1.5 GiB and the check
-// below runs every ~23 s.
-const SWEEP_MEM_ABORT_FRACTION = 0.75;
+// That is two limits for one resource with the strict one unable to act — the
+// exact shape ShaPrefixSet's docblock below diagnoses for 2026-08-15, kept
+// alive because the repair was applied to the sweep's footprint instead of to
+// the ordering. It deadlocked in production on 2026-09-02: rss crossed 3.0 GiB
+// during phase 4, memoryWatch launched a handover three times (07:52, 11:59,
+// 12:28), and cp-swap.sh refused all three in 0 s because a cas-gc sweep was
+// running — the same sweep that was causing the pressure. Nothing was relieved,
+// nothing restarted, and each refusal spent one of the six daily handover
+// attempts, so six bad samples would have disarmed the self-heal outright.
+//
+// THE ORDERING IS NOW THE INVARIANT, not the individual number. Whoever is
+// closest to the resource yields first, and every limit below it is a backstop
+// for the one above having failed:
+//
+//   sweep stand-down (here)  0.42  2.52 GiB   releases the lease, logs, retries
+//   handover (selfHeal)      0.50  3.00 GiB   drains to the peer colour
+//   WARN (memoryWatch)       0.85  5.11 GiB   pages
+//   CRITICAL (memoryWatch)   0.93  5.58 GiB   pages louder
+//   MemoryMax (cgroup)       1.00  6.00 GiB   kernel kill, no drain
+//
+// A test imports both modules and fails if that chain ever stops being
+// monotonic, because a comment asserting it is what we had before.
+//
+// 0.42 is affordable now for a reason, not by hope. The 1.60 GiB phase-2
+// measurement above was taken when the live set was `new Set<string>()`;
+// ShaPrefixSet made it 8 bytes per SHA, so 13.2 M live chunks cost ~134 MB
+// rather than ~1.8 GB. What actually dominated the 2026-09 sweeps was phase 4:
+// a 3.86 M-entry orphan list (~0.85 GB of key strings and side arrays) carried
+// for 10.4 h, riding on top of ~0.8 GB of the sweep's own uncollected garbage.
+// Both are addressed directly — the orphan list is capped to what a run can
+// actually move, and each batch collects before it measures — which is what
+// brings the sweep under the handover line instead of legislating it there.
+//
+// IF THIS PROVES TOO TIGHT, the fix is not to raise it back above 0.50. It is
+// to make phase 4 hold less (fuse phases 3 and 4, or store raw SHA bytes
+// instead of key strings) or to move the sweep out of this process entirely.
+// A sweep that cannot fit beneath the line that protects the control plane does
+// not belong inside the control plane.
+export const SWEEP_MEM_ABORT_FRACTION = 0.42;
 
 // The abort reason's stable prefix. reportAbort dispatches on it, so it is a
 // contract between the two, not a message.
@@ -301,10 +357,24 @@ export function sweepMemoryAbort(m: { usedBytes: number; limitBytes: number } | 
  * memory stand-down never reaches two and never reports that GC has stopped.
  */
 export function memAbortPolicy(
-  prev: number, res: { ran: boolean; reason?: string },
+  prev: number, res: { ran: boolean; reason?: string; stoppedBy?: string },
 ): { streak: number; alert: boolean } {
-  const isMem = !!res.reason?.startsWith(MEM_ABORT);
-  const streak = res.ran ? 0 : isMem ? prev + 1 : prev;
+  // `stoppedBy`, not just `reason`, and memory is checked BEFORE `ran`.
+  //
+  // Phase 4 can stand down on memory having already moved objects. That run
+  // reports ran=true with no `reason` — it did real work — so reading `ran`
+  // first laundered a nightly memory stand-down into a clean bill of health and
+  // the streak never reached two. The sweep would have stood down on memory
+  // every night for ever without once saying that GC had stopped keeping up,
+  // which is the single thing this counter exists to say.
+  const why = res.reason ?? res.stoppedBy;
+  const isMem = !!why?.startsWith(MEM_ABORT);
+  // Only a run that reached the end with nothing stopping it clears the streak.
+  // `ran` alone is not that: phase 4 sets ran=true when it moved objects and
+  // then stopped, so a duration stop on top of a memory-limited night would
+  // have reported all-clear.
+  const finished = res.ran && !res.stoppedBy;
+  const streak = isMem ? prev + 1 : finished ? 0 : prev;
   return { streak, alert: isMem && streak >= 2 };
 }
 
@@ -957,6 +1027,10 @@ export type CasGcResult = {
   bytesOrphan: number;
   bytesFreed: number;
   otherBuckets: string[]; // snap buckets != configured bucket, left unswept
+  // Why a run that DID work stopped before finishing. `reason` is the ran=false
+  // channel; this is its ran=true twin, so a partial stand-down is legible to
+  // memAbortPolicy instead of being indistinguishable from a clean finish.
+  stoppedBy?: string;
   ms: number;
 };
 
@@ -1237,11 +1311,14 @@ export function mergeQuarantineStop(
   return finalDeleteStop ?? stoppedBy;
 }
 
-export type QuarantineStopKind = 'duration' | 'lease' | 'gate' | undefined;
+export type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
 export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
   if (!stop) return undefined;
   if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';
   if (stop.startsWith(SWEEP_LEASE_ABORT)) return 'lease';
+  // Distinct from 'gate' because the response differs: a gate stop waits for a
+  // host roll, a memory stop means this process is about to be taken from us.
+  if (stop.startsWith(MEM_ABORT)) return 'memory';
   return 'gate';
 }
 
@@ -1384,6 +1461,17 @@ async function runCasChunkGcInner(
         orphanSizes.push(typeof obj.size === 'number' ? obj.size : 0);
         orphanMtimes.push(lm);
         bytesOrphan += typeof obj.size === 'number' ? obj.size : 0;
+        if (orphanKeys.length >= MAX_ORPHANS_PER_RUN) break;
+      }
+      // Carrying more than this run can move costs memory and buys nothing —
+      // see MAX_ORPHANS_PER_RUN. Stopping the LIST here also ends phase 3
+      // early, which returns its remaining minutes to the phase that actually
+      // reclaims. `scanned` reports how far the classification really got, so
+      // the summary line never implies a full pass it did not make.
+      if (orphanKeys.length >= MAX_ORPHANS_PER_RUN) {
+        console.log(`[cas-gc-s3] orphan cap reached: ${orphanKeys.length} carried after ${scanned} listed`
+          + ' — the rest stay orphans and are picked up by the next run');
+        break;
       }
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
     } while (token);
@@ -1491,6 +1579,28 @@ async function runCasChunkGcInner(
         // every awaited copy/stat and immediately before the source DELETE.
         const leaseStop = leaseGuard?.stopReason();
         if (leaseStop) return { ok: false, reason: leaseStop };
+        // ── THE PHASE THAT HAD NO MEMORY GUARD ────────────────────────────
+        //
+        // Phases 2 and 3 both check sweepMemoryAbort; phase 4 did not, and
+        // phase 4 is ~85% of a 12 h run. So the sweep's own stand-down was
+        // unreachable for almost the entire time the sweep was the heaviest
+        // thing in the process, and the only limit still acting was selfHeal's
+        // handover — which cp-swap.sh then refused, because a sweep was
+        // running. Prod 2026-09-02, three times in one morning.
+        //
+        // Collect BEFORE measuring. The reading that matters is live data, and
+        // between batches this process is sitting on the JSON.parse garbage of
+        // a revalidation pass plus a batch of S3 responses — prod's [mem] lines
+        // show 0.7-0.9 GB of it accumulating and falling away on a ~30 min
+        // cycle. Standing the sweep down over garbage would give up the night's
+        // reclaim for nothing. ~100-300 ms against a batch that takes ~40 s.
+        //
+        // (The note at readManifestText that Bun.gc(true) "did not help" was
+        // about native retention the collector genuinely cannot see. This is
+        // ordinary JSC garbage, which is precisely what it does collect.)
+        Bun.gc(true);
+        const memStop = sweepMemoryAbort(await readOwnMemory());
+        if (memStop) return { ok: false, reason: memStop };
         return fleetCanReadQuarantine();
       },
       revalidate,
@@ -1533,6 +1643,7 @@ async function runCasChunkGcInner(
     bytesOrphan,
     bytesFreed,
     otherBuckets: [...otherBuckets],
+    stoppedBy: gateStop,
     ms: Date.now() - t0,
   };
   console.log(
@@ -1552,6 +1663,18 @@ async function runCasChunkGcInner(
         `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${orphanKeys.length} moved): `
         + `${gateStop}. A run beyond this deadline outlives the LastModified refresh safety budget; investigate `
         + 'bucket LIST latency or backlog before increasing any limit.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else if (quarantineStopKind(gateStop) === 'memory') {
+      capabilityLost('cas.gc.memory.partial',
+        `the S3 chunk sweep stood down on memory part way through the quarantine phase (${freed} of `
+        + `${orphanKeys.length} moved): ${gateStop}. Everything it had already moved is durable and the `
+        + 'remaining orphans are still orphans, so the next run resumes the backlog — nothing is lost. '
+        + 'This is the sweep yielding to the control plane ON PURPOSE, at a line deliberately set below '
+        + "selfHeal's handover so the sweep gets out of the way BEFORE the CP tries to replace itself "
+        + '(a handover cannot proceed while a sweep holds the lease, which is how 2026-09-02 deadlocked). '
+        + 'One of these is the mechanism working. Repeated nights means the sweep no longer fits under '
+        + 'the line and the backlog will grow — check the orphan/deleted ratio on the swept: line and the '
+        + '[mem] trough between sweeps, which is the number that has been ratcheting.',
         { reason: gateStop, moved: freed, planned: orphanKeys.length });
     } else if (quarantineStopKind(gateStop) === 'lease') {
       capabilityLost('cas.gc.lease',
@@ -1656,7 +1779,7 @@ function reportAbort(reason: string | undefined): void {
   // the sweep stood down and why. But a SINGLE stand-down is the contingency
   // doing its job and recovering by itself, so it does not page.
   if (why.startsWith(MEM_ABORT)) {
-    console.warn(`[cas-gc-s3] SWEEP STOOD DOWN ON MEMORY (${memAbort.streak} in a row, nothing deleted): ${why}`);
+    console.warn(`[cas-gc-s3] SWEEP STOOD DOWN ON MEMORY (${memAbort.streak} in a row): ${why}`);
     if (!memAbort.alert) return;
     capabilityLost('cas.gc.memory',
       `the S3 chunk sweep has aborted on memory pressure ${memAbort.streak} runs in a row and is `
