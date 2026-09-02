@@ -593,6 +593,17 @@ would have loaded nothing, forever.
 The archive is **bounded** at 8 MB, oldest first, because a cell's SQLite
 flushes to S3 on every change. It never touches the active context.
 
+All of it is claimed **across a cell rebuild**, not only within one instance.
+Every other claim in that suite reads from the same instance that wrote it, and
+would hold even if none of this were in SQLite. The sharp end is the watermark:
+`context_from` lives in the `meta` table, and as instance state a rebuilt cell
+would reload the **whole archive** into context — silently unbounding both the
+context and the bill while `/history` still looked correct.
+
+Honest note on what that added. The old suite did catch that mutation, but
+incidentally and with one claim — `/reset` noticed a stale watermark. The new
+ones catch it directly with three, and name the consequence.
+
 ## Parity between the two backends
 
 The daemon and Platinum are meant to be interchangeable. They were not.

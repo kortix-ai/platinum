@@ -77,6 +77,42 @@ const after = await get("/history?c=s");
 check("a later turn continues from the window, not from the whole archive",
   after.messages.length <= beforeCount + 4, `${after.messages.length} vs ${beforeCount}`);
 
+// ── ALL OF IT MUST SURVIVE THE CELL BEING REBUILT ───────────────────────────
+// Every claim above reads from the SAME INSTANCE that wrote it, which is the
+// hollow-claim pattern: it holds even if none of this were in SQLite at all. An
+// idle cell is evicted and rebuilt constantly, so "the record survives" is only
+// meaningful across that.
+//
+// The watermark is the sharp end. context_from lives in the `meta` table, and if
+// it were instance state a rebuilt cell would load the WHOLE ARCHIVE into
+// context — silently unbounding both the context and the bill, while /history
+// still looked perfectly correct.
+{
+  const beforeCtx = await get("/context?c=s&window=3000");
+  const beforeAll = await get("/history?c=s&all=1");
+  const again = cell.rebuild();
+  const g2 = async (p) => await (await again.fetch(p)).json();
+
+  const afterAll = await g2("/history?c=s&all=1");
+  check("the archive is still on disk after a rebuild",
+    afterAll.messages.length === beforeAll.messages.length,
+    `${afterAll.messages.length} vs ${beforeAll.messages.length}`);
+
+  const afterActive = await g2("/history?c=s");
+  check("and the window is still the window, not the whole archive",
+    afterActive.messages.length < afterAll.messages.length,
+    `${afterActive.messages.length} active of ${afterAll.messages.length}`);
+  check("THE WATERMARK SURVIVED — a rebuilt cell does not reload the archive into context",
+    afterActive.contextFrom === beforeAll.contextFrom && afterActive.contextFrom > 0,
+    `${afterActive.contextFrom} vs ${beforeAll.contextFrom}`);
+
+  const afterCtx = await g2("/context?c=s&window=3000");
+  check("so the loaded context costs the same after a rebuild as before it",
+    afterCtx.tokens === beforeCtx.tokens, `${afterCtx.tokens} vs ${beforeCtx.tokens}`);
+  check("and the rebuilt cell reports the same archived count",
+    afterActive.archived === beforeAll.archived, `${afterActive.archived} vs ${beforeAll.archived}`);
+}
+
 // ── the archive is bounded ──────────────────────────────────────────────────
 // Kept forever it would grow without limit in storage that flushes to S3 on
 // every change. Newest archived messages are the ones worth keeping.
