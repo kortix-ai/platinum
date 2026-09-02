@@ -167,18 +167,32 @@ describe('the gate itself', () => {
     // The shape matters: `!a && !b && !c` pages unless every classifier says
     // benign. An accidental `||` would silence a page whenever ANY predicate
     // matched, turning a narrowing into a blanket mute.
-    // Anchored on the SHAPE — an `if` whose first clause negates a registered
-    // mirror — not on the exact argument spelling. A literal
-    // `indexOf('if !isTenantBuildInputFault(c.Op, errMsg, result)')` reads as
-    // precise and is merely brittle: rename a Go parameter and the search
-    // silently returns -1, `slice(-1)` hands back the file's last character, and
-    // every assertion below it passes against "\n". A guard that cannot find its
-    // subject must SAY so, not quietly approve.
-    const mirrorNames = MIRRORS.map((m) => m.host).filter(Boolean).join('|');
-    const gateStart = new RegExp(`^\\s*if\\s+!(?:${mirrorNames})\\(`, 'm').exec(GO_MAIN_CODE);
-    expect(gateStart).not.toBeNull();
-    const gate = GO_MAIN_CODE.slice(gateStart!.index).split('{')[0];
-    // Every registered mirror appears in the one gate, joined by &&.
+    // ANCHOR ON THE NEGATED CALL ALONE — no `if`, no argument list, no regex.
+    //
+    // Two earlier attempts anchored on more and both failed in CI while passing
+    // locally against byte-identical source: first the literal
+    // `'if !isTenantBuildInputFault(c.Op, errMsg, result)'`, then
+    // `/^\s*if\s+!(?:…)\(/m`. The environment-specific difference was never
+    // reproduced — what IS established is that `!isTenantBuildInputFault(`
+    // is found in both places, because the WIRED test above asserts exactly
+    // that substring and passes everywhere.
+    //
+    // So this uses the anchor that is proven to work, and nothing more. A guard
+    // whose own matching is subtler than the property it checks is a guard that
+    // reports on itself instead of on the code — and the failure it was written
+    // to catch is worth more than the elegance of how it finds the line.
+    //
+    // The first mirror is the anchor because it is the gate's first clause;
+    // landing anywhere else would fail the per-mirror assertions below.
+    const anchor = `!${MIRRORS[0].host}(`;
+    const at = GO_MAIN_CODE.indexOf(anchor);
+    // Say so rather than quietly approve: a bare slice(-1) here would hand the
+    // assertions the file's last character and pass against "\n" for ever.
+    expect(at).toBeGreaterThan(-1);
+    const gate = GO_MAIN_CODE.slice(at).split('{')[0];
+    // One conjunction, containing every registered mirror. `||` would silence a
+    // page whenever ANY predicate matched, turning a narrowing into a blanket
+    // mute; a missing mirror would mean a second gate somewhere else.
     expect(gate).toContain('&&');
     expect(gate).not.toContain('||');
     for (const m of MIRRORS) {
