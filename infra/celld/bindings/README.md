@@ -27,6 +27,43 @@ hard part of the Cloudflare platform, and celld has them at full fidelity —
 which means the missing bindings are not blocked on celld. KV and Queues are
 both *storage with an access pattern*, and a Durable Object is exactly that.
 
+## The point: your wrangler.jsonc, unchanged
+
+```
+node build.mjs ./my-worker            # writes ./my-worker/.platinum-build
+celld deploy ./my-worker/.platinum-build --bucket s3://…
+```
+
+The config a developer already deploys to Cloudflare deploys here — the same
+file, comments and trailing commas included. The build reads it, translates the
+keys celld refuses, generates an entry module that installs the bindings the
+config declared, and writes a **self-contained** directory. A build that reached
+back out with `../../..` would stop resolving the moment it was copied into a
+container, and fail at bundle time with a path nobody recognises.
+
+What the translation does:
+
+| in the config | what happens |
+|---|---|
+| `kv_namespaces` | one named Durable Object per namespace, plus a manifest entry |
+| `queues` | a Durable Object per queue, **plus a service binding back to the Worker** |
+| `r2_buckets` | the platform's S3 credentials; the Worker never sees a key |
+| everything else | passed through untouched |
+| `routes`, `ai`, `vectorize`, … | removed **and warned about** |
+
+The queue's service binding is the one nobody would guess: delivery runs in the
+Durable Object and the consumer is the Worker's `queue()` handler, a different
+isolate. Without that binding a send succeeds, the alarm fires, and the batch
+goes nowhere — the queue looks healthy and consumes nothing.
+
+A silent drop is the worst outcome available here, so anything that cannot be
+carried across is a warning: otherwise the Worker deploys and then fails at the
+first use of a binding nobody said was missing.
+
+`test/e2e-wrangler.sh` proves the whole promise against a real node — a stock
+Cloudflare project with KV, R2 and Queues, built, bundled by celld itself,
+deployed, and every binding exercised in a real V8 isolate against real S3.
+
 ## KV
 
 `kvNamespace(DO_BINDING, "name")` returns a `KVNamespace` with Cloudflare's API:
@@ -54,6 +91,17 @@ Two differences from Cloudflare, both in the caller's favour and both worth
 knowing: this is **strongly consistent** where Cloudflare's KV is eventually
 consistent, and it has **no edge cache** — reads are correct rather than
 fast-everywhere.
+
+## Cache
+
+`caches` is undefined in celld. The runtime installs it, and the interesting
+part is the **refusals** — Cloudflare's `cache.put` throws for things that must
+not be cached, and a version that quietly accepts them serves one user's
+`Set-Cookie` to another. Non-GET, `206`, `Vary: *` and `Set-Cookie` are all
+refused, the last one unless the response says
+`Cache-Control: private=Set-Cookie`. A miss is `undefined`, not `null`. An
+expired entry is a miss and is evicted on the way past; `s-maxage` wins over
+`max-age` for a shared cache, which this is.
 
 ## Queues
 

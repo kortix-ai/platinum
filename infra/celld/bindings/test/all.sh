@@ -11,7 +11,7 @@ run() {
   local name="$1"; shift
   local log="/tmp/binding-${name}.log"
   if "$@" >"$log" 2>&1; then
-    RESULTS+=("  ${name}  $(grep -cE '^  ok' "$log") ok")
+    RESULTS+=("  ${name}  $(grep -cE '^  ok|PASS' "$log") ok")
   else
     RESULTS+=("  ${name}  FAILED: $(grep -E 'FAIL' "$log" | head -1 | sed 's/^ *//')")
     FAILED=$((FAILED + 1))
@@ -21,8 +21,10 @@ run() {
 echo
 echo "  Platinum Workers bindings"
 echo
-run kv    node test/kv-logic.mjs
-run queue node test/queue-logic.mjs
+run wrangler node test/wrangler-logic.mjs
+run kv       node test/kv-logic.mjs
+run queue    node test/queue-logic.mjs
+run cache    node test/cache-logic.mjs
 
 # R2 runs against the fleet's own MinIO. Skipped rather than failed when it is
 # not up: a suite that cannot reach its dependency has not found a bug.
@@ -33,6 +35,14 @@ if [ -n "$SECRET" ] && curl -s -o /dev/null -m 2 "${S3_ENDPOINT:-http://127.0.0.
   AWS_SECRET_ACCESS_KEY="$SECRET" run r2 node test/r2-logic.mjs
 else
   RESULTS+=("  r2  SKIPPED (no S3 at ${S3_ENDPOINT:-http://127.0.0.1:19000})")
+fi
+
+# The end-to-end claim: a stock Cloudflare project, deployed to a real node.
+# Skipped rather than failed when there is no celld to deploy to.
+if docker ps --filter name=pt-cell --format '{{.Names}}' 2>/dev/null | grep -q .; then
+  run e2e ./test/e2e-wrangler.sh
+else
+  RESULTS+=("  e2e  SKIPPED (no celld node running)")
 fi
 
 printf '%s\n' "${RESULTS[@]}"

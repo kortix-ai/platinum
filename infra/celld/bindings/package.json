@@ -7,6 +7,10 @@
     "test": "./test/all.sh",
     "kv": "node test/kv-logic.mjs",
     "queue": "node test/queue-logic.mjs",
-    "r2": "node test/r2-logic.mjs"
+    "r2": "node test/r2-logic.mjs",
+    "cache": "node test/cache-logic.mjs",
+    "wrangler": "node test/wrangler-logic.mjs",
+    "e2e": "./test/e2e-wrangler.sh",
+    "build": "node build.mjs"
   }
 }

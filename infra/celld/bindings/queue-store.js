@@ -36,6 +36,13 @@ export class QueueStore {
     this.ready = true;
   }
 
+  /** The Worker itself, reached through the service binding the build generates. */
+  self() {
+    const s = this.env.__PT_SELF ?? this.env.SELF;
+    if (!s) throw new Error("queue delivery needs a service binding to the Worker (__PT_SELF)");
+    return s;
+  }
+
   cfg(key, fallback) {
     const rows = [...this.sql.exec("SELECT v FROM qmeta WHERE k = ?", key)];
     return rows.length ? JSON.parse(rows[0].v) : fallback;
@@ -130,7 +137,7 @@ export class QueueStore {
 
     let outcome;
     try {
-      const res = await this.env.SELF.fetch("http://queue/__queue", {
+      const res = await this.self().fetch("http://queue/__queue", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(batch),
       });
       outcome = res.ok ? await res.json() : { threw: `consumer returned ${res.status}` };

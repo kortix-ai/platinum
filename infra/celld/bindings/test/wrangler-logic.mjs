@@ -1,0 +1,92 @@
+// THE TRANSLATION IS THE PROMISE.
+//
+// "The wrangler.jsonc you deploy to Cloudflare deploys here unchanged" is only
+// true if the translation is total: every key celld refuses is handled, every
+// key it accepts survives, and anything that cannot be carried across is said
+// out loud rather than dropped. A silent drop is the worst outcome — the Worker
+// deploys and then fails at the first use of a binding nobody said was missing.
+import { MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
+
+let bad = 0, claims = 0;
+const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const threw = (fn) => { try { fn(); return null; } catch (e) { return String(e?.message ?? e); } };
+
+const base = { name: "app", main: "src/index.js", compatibility_date: "2025-01-01" };
+
+// ── the keys celld refuses are removed, and their meaning is kept ───────────
+const kv = translate({ ...base, kv_namespaces: [{ binding: "SESSIONS", id: "ns-1" }] });
+check("kv_namespaces is removed from the config celld sees", !("kv_namespaces" in kv.config));
+check("and preserved in the manifest under its binding name",
+  kv.manifest.kv[0].binding === "SESSIONS" && kv.manifest.kv[0].namespace === "ns-1", JSON.stringify(kv.manifest.kv));
+check("a KV namespace adds the store Durable Object",
+  kv.config.durable_objects.bindings.some((b) => b.name === STORE_BINDING), JSON.stringify(kv.config.durable_objects));
+check("and a migration for it, which celld requires to create the class",
+  kv.config.migrations.some((m) => (m.new_sqlite_classes ?? []).includes("PlatinumStore")), JSON.stringify(kv.config.migrations));
+
+// Two bindings on the SAME namespace id must see the same keys, as they do on
+// Cloudflare — the id is the namespace, the binding is just a name for it.
+const shared = translate({ ...base, kv_namespaces: [{ binding: "A", id: "same" }, { binding: "B", id: "same" }] });
+check("two bindings pointing at one namespace id resolve to one store",
+  shared.manifest.kv[0].namespace === shared.manifest.kv[1].namespace, JSON.stringify(shared.manifest.kv));
+
+const r2 = translate({ ...base, r2_buckets: [{ binding: "MEDIA", bucket_name: "assets" }] });
+check("r2_buckets is removed and preserved", !("r2_buckets" in r2.config) && r2.manifest.r2[0].bucket === "assets");
+check("R2 alone does NOT add a Durable Object — it has no state of its own here",
+  !(r2.config.durable_objects?.bindings ?? []).some((b) => b.name === STORE_BINDING), JSON.stringify(r2.config.durable_objects ?? null));
+
+const q = translate({ ...base, queues: {
+  producers: [{ binding: "ORDERS", queue: "orders" }],
+  consumers: [{ queue: "orders", max_batch_size: 5, max_retries: 7 }],
+} });
+check("queues is removed and preserved", !("queues" in q.config) && q.manifest.queues.producers[0].binding === "ORDERS");
+check("consumer settings are carried across, renamed to the runtime's spelling",
+  q.manifest.queues.consumers[0].maxBatchSize === 5 && q.manifest.queues.consumers[0].maxRetries === 7,
+  JSON.stringify(q.manifest.queues.consumers));
+check("A QUEUE ADDS A SERVICE BINDING BACK TO THE WORKER — without it delivery goes nowhere",
+  q.config.services.some((s) => s.binding === SELF_BINDING && s.service === "app"), JSON.stringify(q.config.services));
+check("consumer defaults match Cloudflare's when unspecified",
+  translate({ ...base, queues: { consumers: [{ queue: "q" }] } }).manifest.queues.consumers[0].maxBatchSize === 10);
+
+// ── everything else survives untouched ──────────────────────────────────────
+const full = translate({
+  ...base,
+  vars: { API_URL: "https://example.com" },
+  durable_objects: { bindings: [{ name: "COUNTER", class_name: "Counter" }] },
+  migrations: [{ tag: "v1", new_sqlite_classes: ["Counter"] }],
+  d1_databases: [{ binding: "DB", database_name: "app", database_id: "x" }],
+  services: [{ binding: "AUTH", service: "auth-worker" }],
+  compatibility_flags: ["nodejs_compat"],
+  kv_namespaces: [{ binding: "KV", id: "k" }],
+  queues: { producers: [{ binding: "Q", queue: "q" }] },
+});
+check("the user's own vars survive", full.config.vars.API_URL === "https://example.com");
+check("the user's own Durable Objects survive alongside the store",
+  full.config.durable_objects.bindings.some((b) => b.class_name === "Counter") &&
+  full.config.durable_objects.bindings.some((b) => b.name === STORE_BINDING),
+  JSON.stringify(full.config.durable_objects.bindings));
+check("the user's own migration tag is kept, not replaced",
+  full.config.migrations.some((m) => m.tag === "v1"), JSON.stringify(full.config.migrations));
+check("D1 passes through — celld supports it natively", full.config.d1_databases[0].binding === "DB");
+check("the user's own service bindings survive next to the generated one",
+  full.config.services.some((s) => s.binding === "AUTH") && full.config.services.some((s) => s.binding === SELF_BINDING),
+  JSON.stringify(full.config.services));
+check("compatibility_flags pass through", full.config.compatibility_flags[0] === "nodejs_compat");
+check("the manifest travels as one var", typeof full.config.vars[MANIFEST_VAR] === "string");
+
+// ── what cannot be carried is SAID, not dropped ─────────────────────────────
+const unsupported = translate({ ...base, routes: ["example.com/*"], ai: { binding: "AI" }, vectorize: [{ binding: "V" }] });
+check("an unsupported key is removed from the config", !("routes" in unsupported.config) && !("ai" in unsupported.config));
+check("AND WARNED ABOUT — a silent drop deploys a Worker that fails at first use",
+  unsupported.warnings.length === 3 && unsupported.warnings.every((w) => /not supported/.test(w)),
+  JSON.stringify(unsupported.warnings));
+check("a clean config produces no warnings", translate(base).warnings.length === 0, JSON.stringify(translate(base).warnings));
+check("$schema is dropped silently — it is a hint to editors, not a binding",
+  !("$schema" in translate({ ...base, $schema: "node_modules/wrangler/config-schema.json" }).config));
+
+// ── malformed input fails loudly at build time ──────────────────────────────
+check("a KV entry with no binding is rejected", /binding/.test(threw(() => translate({ ...base, kv_namespaces: [{ id: "x" }] })) ?? ""));
+check("an R2 entry with no bucket_name is rejected", /bucket_name/.test(threw(() => translate({ ...base, r2_buckets: [{ binding: "B" }] })) ?? ""));
+check("a producer with no queue is rejected", /queue/.test(threw(() => translate({ ...base, queues: { producers: [{ binding: "Q" }] } })) ?? ""));
+
+console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the translation is total: ${claims} claims`);
+process.exit(bad ? 1 : 0);

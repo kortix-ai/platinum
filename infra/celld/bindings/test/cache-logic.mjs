@@ -1,0 +1,80 @@
+// THE CACHE API'S REFUSALS ARE THE PRODUCT.
+//
+// `caches` is undefined in celld (measured with a probe Worker). Providing it is
+// easy; providing it correctly means refusing what Cloudflare refuses, because
+// a cache that quietly accepts a response carrying Set-Cookie will serve one
+// user's session to another. Every throw below is a documented Cloudflare
+// behaviour.
+import { makeCaches } from "../cache.js";
+import { CacheStore } from "../cache-store.js";
+import { makeNamespace } from "./do-harness.mjs";
+
+let bad = 0, claims = 0;
+const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const threw = async (fn) => { try { await fn(); return null; } catch (e) { return String(e?.message ?? e); } };
+
+const ns = makeNamespace(CacheStore);
+const caches = makeCaches(ns);
+const cache = caches.default;
+const req = (u) => new Request(u);
+
+// ── the round trip ──────────────────────────────────────────────────────────
+check("a miss is UNDEFINED, not null", (await cache.match(req("https://x/none"))) === undefined);
+await cache.put(req("https://x/a"), new Response("body a", { headers: { "cache-control": "max-age=300" } }));
+const hit = await cache.match(req("https://x/a"));
+check("a stored response comes back", (await hit.text()) === "body a");
+check("with its headers", hit.headers.get("cache-control") === "max-age=300");
+check("and an Age header, which Cloudflare adds on the way out",
+  hit.headers.get("age") !== null && Number(hit.headers.get("age")) >= 0, hit.headers.get("age"));
+check("status and statusText survive", hit.status === 200);
+
+// ── the refusals ────────────────────────────────────────────────────────────
+check("caching a non-GET request is refused",
+  /non-GET/.test(await threw(() => cache.put(new Request("https://x/p", { method: "POST" }), new Response("x"))) ?? ""));
+check("a 206 Partial Content is refused",
+  /206|range/i.test(await threw(() => cache.put(req("https://x/r"), new Response("x", { status: 206 }))) ?? ""));
+check("Vary: * is refused",
+  /Vary/.test(await threw(() => cache.put(req("https://x/v"), new Response("x", { headers: { vary: "*" } }))) ?? ""));
+check("A RESPONSE CARRYING Set-Cookie IS REFUSED — this one leaks sessions between users",
+  /Set-Cookie/i.test(await threw(() => cache.put(req("https://x/c"), new Response("x", { headers: { "set-cookie": "s=1" } }))) ?? ""));
+check("unless the response says Cache-Control: private=Set-Cookie, as Cloudflare allows",
+  (await threw(() => cache.put(req("https://x/ok"), new Response("x", {
+    headers: { "set-cookie": "s=1", "cache-control": "private=Set-Cookie, max-age=60" },
+  })))) === null);
+
+// ── freshness ───────────────────────────────────────────────────────────────
+// An expired entry is a MISS. Serving it and letting the caller notice would
+// make every consumer responsible for freshness, which is this layer's job.
+await cache.put(req("https://x/short"), new Response("stale soon", { headers: { "cache-control": "max-age=0" } }));
+check("an entry whose max-age has elapsed is a miss", (await cache.match(req("https://x/short"))) === undefined);
+await cache.put(req("https://x/smax"), new Response("shared", { headers: { "cache-control": "max-age=0, s-maxage=300" } }));
+check("s-maxage wins over max-age for a shared cache", (await cache.match(req("https://x/smax"))) !== undefined);
+await cache.put(req("https://x/exp"), new Response("gone", { headers: { expires: new Date(Date.now() - 1000).toUTCString() } }));
+check("an Expires date in the past is a miss", (await cache.match(req("https://x/exp"))) === undefined);
+await cache.put(req("https://x/forever"), new Response("no expiry"));
+check("a response with no freshness information is kept", (await cache.match(req("https://x/forever"))) !== undefined);
+
+// ── keys, methods and delete ────────────────────────────────────────────────
+check("the query string is part of the key",
+  (await cache.match(req("https://x/a?v=2"))) === undefined && (await cache.match(req("https://x/a"))) !== undefined);
+check("matching a non-GET request returns undefined without ignoreMethod",
+  (await cache.match(new Request("https://x/a", { method: "POST" }))) === undefined);
+check("and returns the entry with ignoreMethod",
+  (await cache.match(new Request("https://x/a", { method: "POST" }), { ignoreMethod: true })) !== undefined);
+check("delete reports true when something was removed", (await cache.delete(req("https://x/a"))) === true);
+check("and false when there was nothing", (await cache.delete(req("https://x/a"))) === false);
+check("a string URL works wherever a Request does",
+  (await threw(() => cache.put("https://x/str", new Response("s")))) === null &&
+  (await cache.match("https://x/str")) !== undefined);
+
+// ── named caches ────────────────────────────────────────────────────────────
+const other = await caches.open("images");
+await other.put(req("https://x/shared"), new Response("in images"));
+check("a named cache does not see the default cache's entries",
+  (await cache.match(req("https://x/shared"))) === undefined && (await other.match(req("https://x/shared"))) !== undefined);
+check('caches.open("default") is refused, because the default cache is caches.default',
+  /reserved/.test(await threw(() => caches.open("default")) ?? ""));
+check("an empty cache name is refused", /non-empty/.test(await threw(() => caches.open("")) ?? ""));
+
+console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the cache refuses what Cloudflare refuses: ${claims} claims`);
+process.exit(bad ? 1 : 0);
