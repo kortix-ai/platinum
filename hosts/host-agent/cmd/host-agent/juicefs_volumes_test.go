@@ -177,12 +177,22 @@ func TestJuiceFSExactCompletionCanResolveManualReceipt(t *testing.T) {
 
 func TestJuiceFSPersistedRecoveryFenceRequiresQuotaAckAndROAck(t *testing.T) {
 	oldQuotaRoot, oldRootRoot := juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot
+	oldGitRoot, oldIncidentRoot := juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot
 	juicefsRootMountState.Lock()
 	oldGeneration, oldIncident, oldRecovering, oldFenced, oldUnhealthy := juicefsRootMountState.generation, juicefsRootMountState.incidentID, juicefsRootMountState.recovering, juicefsRootMountState.fenced, juicefsRootMountState.unhealthySuccessive
 	juicefsRootMountState.Unlock()
 	juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot = t.TempDir(), t.TempDir()
+	// The fence is the OR of four recovery predicates. Leaving the git and
+	// incident roots on their real absolute paths made the result depend on the
+	// machine: on a host that has a root-owned /var/lib/platinum the ReadDir
+	// fails with EACCES, which is not IsNotExist, so "unreadable state is also a
+	// fence" correctly kept the fence up and this assertion failed. It passed on
+	// CI only because a runner has no /var/lib/platinum at all. Point every root
+	// at a temp dir so the test states the property instead of the environment.
+	juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = t.TempDir(), t.TempDir()
 	t.Cleanup(func() {
 		juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot = oldQuotaRoot, oldRootRoot
+		juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = oldGitRoot, oldIncidentRoot
 		juicefsRootMountState.Lock()
 		juicefsRootMountState.generation, juicefsRootMountState.incidentID, juicefsRootMountState.recovering, juicefsRootMountState.fenced, juicefsRootMountState.unhealthySuccessive = oldGeneration, oldIncident, oldRecovering, oldFenced, oldUnhealthy
 		juicefsRootMountState.Unlock()
