@@ -52,7 +52,8 @@ export async function build(projectDir, outDir) {
   // artifact, anywhere — and it fails at bundle time with a path nobody
   // recognises. Copied in, `celld deploy <dir>` works from any machine.
   const LIB = ["runtime.js", "platinum-store.js", "kv.js", "kv-store.js", "queue.js",
-               "queue-store.js", "cache.js", "cache-store.js", "r2.js", "sigv4.js", "wrangler.js"];
+               "queue-store.js", "cache.js", "cache-store.js", "r2.js", "sigv4.js", "wrangler.js",
+               "html-rewriter.js", "html-tokenizer.js", "html-selector.js"];
   await mkdir(join(out, "lib"), { recursive: true });
   for (const f of LIB) await writeFile(join(out, "lib", f), await readFile(join(HERE, f), "utf8"));
 

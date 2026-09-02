@@ -21,6 +21,7 @@ Measured against a probe Worker deployed to a real node, not taken from docs:
 | Globals | `WebSocketPair`, `crypto.subtle`, `TransformStream`, `scheduler`, `navigator` |
 
 Absent: **KV**, **R2**, **Queues**, `caches`, `HTMLRewriter`, and route config.
+Everything on that list except route config is provided here.
 
 The two lists are the whole design brief. Durable Objects with SQLite are the
 hard part of the Cloudflare platform, and celld has them at full fidelity —
@@ -171,3 +172,30 @@ hashes the payload, and a stream cannot be hashed without consuming it.
 Streaming uploads need chunked signing, which is a different protocol —
 pretending to stream while buffering underneath would be the dishonest version.
 Multipart upload is not implemented.
+
+## HTMLRewriter
+
+`typeof HTMLRewriter === "undefined"` in celld. This provides it as a global —
+no binding, no storage, no import in user code — with the streaming behaviour
+that is the whole reason the API exists: a tokenizer that holds a partial tag
+across chunk boundaries, so a 50 MB page is rewritten in constant memory.
+
+Selectors are the subset Cloudflare documents: `*`, tag, `#id`, `.class`,
+`[attr]` with all six operators, descendant and `>`. Sibling combinators are
+**refused where they are written** rather than silently matching nothing.
+
+The behaviours that break ported code, each its own claim:
+
+- **content is escaped unless you pass `{html: true}`.** Backwards, that is an
+  XSS hole
+- `remove()` takes the children; `removeAndKeepContent()` takes only the tags
+- every matching handler runs, in registration order — not just the first
+- inside `<script>` and `<style>`, `<` is not markup
+- an element nothing touched is re-emitted from its **source**, so a document
+  with no matching handler comes through byte-identical
+
+That last one hid a real bug. A claim that only checked `if (a<b)` survived a
+`<script>` passed even with `<script>` removed from the raw-text set, because
+the untouched element round-tripped from source either way. The claim now puts a
+`<p>` inside a JS string and asserts no handler matches it — which fails when
+the mutation is applied, where the earlier version did not.

@@ -9,6 +9,7 @@
 // receives batches the way it does on Cloudflare, without knowing that a
 // Durable Object is calling it back through a service binding.
 import { makeCaches } from "./cache.js";
+import { HTMLRewriter } from "./html-rewriter.js";
 import { kvNamespace } from "./kv.js";
 import { queueProducer } from "./queue.js";
 import { handleQueueDelivery } from "./queue.js";
@@ -97,6 +98,12 @@ export function withPlatinumBindings(worker) {
       // of being 1:1 rather than merely equivalent.
       if (bound.caches && !globalThis.caches) {
         try { Object.defineProperty(globalThis, "caches", { value: bound.caches, configurable: true }); } catch { /* frozen realm */ }
+      }
+      // HTMLRewriter is a global on Cloudflare too, and undefined in celld.
+      // Installed unconditionally: it needs no binding and no storage, so a
+      // Worker that only rewrites HTML should not have to declare anything.
+      if (!globalThis.HTMLRewriter) {
+        try { Object.defineProperty(globalThis, "HTMLRewriter", { value: HTMLRewriter, configurable: true }); } catch { /* frozen realm */ }
       }
       if (worker.queue) {
         const delivered = await handleQueueDelivery(request, (batch) => worker.queue(batch, bound, ctx), bound, ctx);

@@ -113,6 +113,12 @@ C2=$(curl -s -m 10 -D- -o/dev/null "http://127.0.0.1:${NODE_PORT}/cached?v=${V}"
   && pass "caches.default missed then hit — a global that is undefined in celld" \
   || fail "cache went ${C1:-none} then ${C2:-none}"
 
+echo "== 8. HTMLRewriter, which celld does not have either =="
+R=$(get /rewrite)
+echo "$R" | grep -q "<h1>New</h1>" && echo "$R" | grep -q 'rel="noopener"' \
+  && pass "a global HTMLRewriter rewrote the page in a real isolate" \
+  || fail "/rewrite returned: ${R}"
+
 echo
 [ "$FAIL" -eq 0 ] \
   && echo "  a stock Cloudflare Worker runs on Platinum: ${PASS} claims" \

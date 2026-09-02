@@ -1,0 +1,152 @@
+// IS THIS HTMLRewriter, OR SOMETHING THAT REWRITES HTML?
+//
+// celld has no HTMLRewriter at all (measured: typeof === "undefined"). The
+// behaviours below are the ones that break real ported code, and several of
+// them are security-relevant rather than cosmetic:
+//
+//   content without {html:true} must be ESCAPED — backwards, it is an XSS hole
+//   remove() takes the children; removeAndKeepContent takes only the tags
+//   every matching handler runs, in registration order
+//   inside <script>, `<` is not markup
+import { HTMLRewriter } from "../html-rewriter.js";
+
+let bad = 0, claims = 0;
+const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+
+const res = (html) => new Response(html, { headers: { "content-type": "text/html" } });
+const run = async (rw, html) => await rw.transform(res(html)).text();
+
+// ── it is a pass-through until something matches ────────────────────────────
+const untouched = "<!DOCTYPE html><html><body><p class=x>hi</p></body></html>";
+check("a document with no handlers comes through unchanged",
+  (await run(new HTMLRewriter(), untouched)) === untouched, await run(new HTMLRewriter(), untouched));
+
+// ── attributes ──────────────────────────────────────────────────────────────
+let out = await run(new HTMLRewriter().on("a", { element(el) { el.setAttribute("rel", "noopener"); } }),
+  `<a href="/x">link</a>`);
+check("setAttribute adds an attribute and keeps the existing ones",
+  out === `<a href="/x" rel="noopener">link</a>`, out);
+out = await run(new HTMLRewriter().on("img", { element(el) { el.removeAttribute("onerror"); } }),
+  `<img src="a.png" onerror="alert(1)">`);
+check("removeAttribute drops it", out === `<img src="a.png">`, out);
+out = await run(new HTMLRewriter().on("input", { element(el) {
+  el.setAttribute("data-has", String(el.hasAttribute("disabled")));
+  el.setAttribute("data-val", JSON.stringify(el.getAttribute("disabled")));
+} }), `<input disabled>`);
+check("a bare attribute reads as the empty string, not null — as a browser reports it",
+  out.includes('data-has="true"') && out.includes('data-val="&quot;&quot;"'), out);
+out = await run(new HTMLRewriter().on("*", { element(el) { el.setAttribute("n", [...el.attributes].length.toString()); } }),
+  `<p a="1" b="2"></p>`);
+check("attributes is iterable as [name, value] pairs", out.includes('n="2"'), out);
+out = await run(new HTMLRewriter().on("b", { element(el) { el.tagName = "strong"; } }), `<b>x</b>`);
+check("setting tagName rewrites the start AND end tag", out === `<strong>x</strong>`, out);
+
+// ── the escaping rule, which is a security boundary ─────────────────────────
+out = await run(new HTMLRewriter().on("p", { element(el) { el.setInnerContent("<script>alert(1)</script>"); } }), `<p>old</p>`);
+check("CONTENT IS ESCAPED BY DEFAULT — the other way round is an XSS hole",
+  out === `<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>`, out);
+out = await run(new HTMLRewriter().on("p", { element(el) { el.setInnerContent("<em>new</em>", { html: true }); } }), `<p>old</p>`);
+check("and emitted raw with {html:true}", out === `<p><em>new</em></p>`, out);
+
+// ── insertion ───────────────────────────────────────────────────────────────
+out = await run(new HTMLRewriter().on("p", { element(el) {
+  el.before("[B]"); el.after("[A]"); el.prepend("[P]"); el.append("[Ap]");
+} }), `<p>mid</p>`);
+check("before/prepend/append/after land in the right four places",
+  out === `[B]<p>[P]mid[Ap]</p>[A]`, out);
+out = await run(new HTMLRewriter().on("div", { element(el) { el.replace("<b>gone</b>", { html: true }); } }),
+  `<div><span>inner</span></div>`);
+check("replace swaps the element AND its children", out === `<b>gone</b>`, out);
+
+// ── remove vs removeAndKeepContent ──────────────────────────────────────────
+out = await run(new HTMLRewriter().on("div", { element(el) { el.remove(); } }), `a<div><b>x</b></div>z`);
+check("remove() takes the children with it", out === "az", out);
+out = await run(new HTMLRewriter().on("div", { element(el) { el.removeAndKeepContent(); } }), `a<div><b>x</b></div>z`);
+check("removeAndKeepContent() takes only the tags", out === "a<b>x</b>z", out);
+out = await run(new HTMLRewriter().on("p", { element(el) { el.remove(); check("removed reports true after remove()", el.removed === true); } }), `<p>x</p>`);
+
+// ── text handlers ───────────────────────────────────────────────────────────
+const seen = [];
+out = await run(new HTMLRewriter().on("p", { text(t) { seen.push([t.text, t.lastInTextNode]); t.replace(t.text.toUpperCase()); } }),
+  `<p>hello</p>`);
+check("a text handler sees the text and can replace it", out === `<p>HELLO</p>`, out);
+check("and is told where the text node ends", seen[0][1] === true, JSON.stringify(seen));
+out = await run(new HTMLRewriter().on("p", { text(t) { t.remove(); } }), `<p>gone</p>`);
+check("text.remove() empties the element without removing it", out === `<p></p>`, out);
+
+// ── comments ────────────────────────────────────────────────────────────────
+out = await run(new HTMLRewriter().on("div", { comments(c) { c.text = "kept"; } }), `<div><!-- secret --></div>`);
+check("a comment's text can be rewritten", out === `<div><!--kept--></div>`, out);
+out = await run(new HTMLRewriter().on("div", { comments(c) { c.remove(); } }), `<div><!--x-->y</div>`);
+check("and a comment can be removed", out === `<div>y</div>`, out);
+
+// ── selectors ───────────────────────────────────────────────────────────────
+const tag = (sel, html) => run(new HTMLRewriter().on(sel, { element(el) { el.setAttribute("hit", "1"); } }), html);
+check("#id matches", (await tag("#a", `<p id="a"></p><p id="b"></p>`)) === `<p id="a" hit="1"></p><p id="b"></p>`);
+check(".class matches, including one class among several",
+  (await tag(".x", `<p class="a x b"></p>`)).includes('hit="1"'));
+check("[attr] matches on presence", (await tag("[data-k]", `<p data-k=""></p>`)).includes('hit="1"'));
+check("[attr=v] matches on value", (await tag(`[type="text"]`, `<input type="text"><input type="tel">`)).split("hit").length === 2);
+check("[attr^=v] matches a prefix", (await tag(`a[href^="/in"]`, `<a href="/internal"></a><a href="/x"></a>`)).split("hit").length === 2);
+check("[attr*=v] matches a substring", (await tag(`a[href*="mid"]`, `<a href="/a-mid-b"></a>`)).includes("hit"));
+check("a descendant selector matches at any depth",
+  (await tag("div p", `<div><section><p></p></section></div><p></p>`)).split("hit").length === 2);
+check("a child selector matches only the direct child",
+  (await tag("div > p", `<div><p></p></div><div><section><p></p></section></div>`)).split("hit").length === 2);
+check("* matches every element", (await tag("*", `<a></a><b></b>`)).split("hit").length === 3);
+let threw = null;
+try { new HTMLRewriter().on("p + span", {}); } catch (e) { threw = String(e.message); }
+check("an unsupported selector is REFUSED where it is written, not silently ignored",
+  /unsupported selector/.test(threw ?? ""), String(threw));
+
+// ── every matching handler runs, in order ───────────────────────────────────
+const order = [];
+out = await run(new HTMLRewriter()
+  .on("p", { element() { order.push(1); } })
+  .on("p", { element(el) { order.push(2); el.setAttribute("z", "1"); } }), `<p></p>`);
+check("EVERY matching handler runs, in registration order — not just the first",
+  order.join(",") === "1,2" && out.includes('z="1"'), `${order.join(",")} ${out}`);
+
+// ── raw text elements ───────────────────────────────────────────────────────
+// A tag INSIDE a script string must not match a selector. Asserting only that
+// `if (a<b)` survives is too weak: an untouched element is re-emitted from its
+// source, so even a mis-tokenized script round-trips byte-identically and the
+// claim passes while the bug is live. Verified by mutation — this version fails
+// when <script> is dropped from the raw-text set, the earlier one did not.
+const script = `<script>var s = "<p>fake</p>"; if (a<b) { x(); }</script><p>real</p>`;
+out = await run(new HTMLRewriter().on("p", { element(el) { el.setAttribute("k", "1"); } }), script);
+check("INSIDE <script>, `<` IS NOT MARKUP — a <p> in a JS string is not an element",
+  out === `<script>var s = "<p>fake</p>"; if (a<b) { x(); }</script><p k="1">real</p>`, out);
+out = await run(new HTMLRewriter().on("style", { element(el) { el.setAttribute("s", "1"); } }),
+  `<style>a > b { color: red }</style>`);
+check("and the same inside <style>", out === `<style s="1">a > b { color: red }</style>`, out);
+
+// ── void elements ───────────────────────────────────────────────────────────
+out = await run(new HTMLRewriter().on("br", { element(el) { el.after("!"); } }), `a<br>b`);
+check("a void element needs no end tag and after() still lands", out === "a<br>!b", out);
+out = await run(new HTMLRewriter().on("p", { element(el) { el.onEndTag((end) => end.before("[end]")); } }), `<p>x</p>`);
+check("onEndTag fires at the matching close tag", out === `<p>x[end]</p>`, out);
+
+// ── document handlers ───────────────────────────────────────────────────────
+let doctype = null;
+out = await run(new HTMLRewriter().onDocument({ doctype(d) { doctype = d.name; }, end(end) { end.append("<!--fin-->", { html: true }); } }),
+  `<!DOCTYPE html><p>x</p>`);
+check("onDocument sees the doctype", doctype === "html", String(doctype));
+check("and end.append writes at the very end of the document", out.endsWith("<!--fin-->"), out);
+
+// ── streaming, which is the entire reason this exists ───────────────────────
+// A tag split across chunk boundaries must not be torn in half.
+const chunks = [`<p cla`, `ss="x">he`, `llo</p`, `>`];
+const stream = new ReadableStream({ start(c) { for (const s of chunks) c.enqueue(new TextEncoder().encode(s)); c.close(); } });
+out = await new HTMLRewriter().on("p.x", { element(el) { el.setAttribute("ok", "1"); } })
+  .transform(new Response(stream)).text();
+check("A TAG SPLIT ACROSS CHUNKS IS REASSEMBLED, and still matches its selector",
+  out === `<p class="x" ok="1">hello</p>`, out);
+
+// ── the response itself ─────────────────────────────────────────────────────
+const original = new Response("<p>x</p>", { status: 201, headers: { "x-k": "v", "content-type": "text/html" } });
+const transformed = new HTMLRewriter().transform(original);
+check("status and headers are preserved", transformed.status === 201 && transformed.headers.get("x-k") === "v");
+
+console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  HTMLRewriter, streaming and 1:1: ${claims} claims`);
+process.exit(bad ? 1 : 0);

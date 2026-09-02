@@ -43,6 +43,16 @@ export default {
       return new Response(await fresh.text(), { headers: { "x-cache": "MISS" } });
     }
 
+    if (url.pathname === "/rewrite") {
+      // HTMLRewriter, used exactly as it is on Cloudflare — a global, no import.
+      const page = new Response('<html><body><h1>Old</h1><a href="/x">go</a></body></html>',
+        { headers: { "content-type": "text/html" } });
+      return new HTMLRewriter()
+        .on("h1", { element(el) { el.setInnerContent("New"); } })
+        .on("a", { element(el) { el.setAttribute("rel", "noopener"); } })
+        .transform(page);
+    }
+
     return Response.json({ ok: true, shop: env.SHOP_NAME });
   },
 
