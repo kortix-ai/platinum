@@ -2394,6 +2394,18 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     const [op] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
     if (!op || op.state !== 'uncertain' || op.commandId !== row.command_id) return;
     let attachmentEpoch: number | null = null;
+    // A checkpoint writer barrier never detaches: dispatch requires an
+    // `attached` attachment and both stages leave it attached. Restricting the
+    // replay to pending/detaching therefore skipped every retryable quiesce or
+    // resume child, so its checkpoint parent stayed `pending` with no manual
+    // flag and nothing ever re-drove it. The exact fence is unchanged --
+    // `operationCommandId === row.command_id` and the attach epoch below still
+    // pin this one command -- so accepting `attached` for exactly these two
+    // stages widens nothing beyond the child that was already stranded.
+    const checkpointStage = (op.expected as { checkpointStage?: unknown } | null)?.checkpointStage;
+    const checkpointBarrier = op.kind === 'quiesce' && (checkpointStage === 'quiesce' || checkpointStage === 'resume');
+    const replayableStates: Array<'pending' | 'detaching' | 'attached'> = checkpointBarrier
+      ? ['pending', 'detaching', 'attached'] : ['pending', 'detaching'];
     if (row.attachment_id) {
       attachmentEpoch = Number((op.expected as { attachEpoch?: unknown } | null)?.attachEpoch);
       if (!Number.isSafeInteger(attachmentEpoch) || attachmentEpoch <= 0) return;
@@ -2411,7 +2423,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
         || attachment.operationCommandId !== row.command_id
         || attachment.attachEpoch !== attachmentEpoch
         || attachment.detachedAt
-        || !['pending', 'detaching'].includes(attachment.state)) return;
+        || !(replayableStates as string[]).includes(attachment.state)) return;
     }
     // Never reissue create/attach/detach/delete/clone after a lost response.
     // The host persists a per-operation receipt/tombstone; status is the only
@@ -2429,7 +2441,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
           eq(volumeAttachments.hostId, row.host_id!),
           eq(volumeAttachments.operationCommandId, row.command_id),
           eq(volumeAttachments.attachEpoch, attachmentEpoch!),
-          isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, ['pending', 'detaching']),
+          isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, replayableStates),
         ));
     }
     wakeHost(row.host_id!);
