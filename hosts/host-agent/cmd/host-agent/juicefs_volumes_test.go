@@ -1007,6 +1007,13 @@ func TestJuiceFSCompletionErrorsNeverReflectCoordinatesOrSecrets(t *testing.T) {
 	if !strings.Contains(completion, "errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)") {
 		t.Fatal("JuiceFS command completion does not sanitize failures before CP/log capture")
 	}
+	// Redaction is the CP boundary, not an excuse to discard the cause. A
+	// failing attach/detach/quiesce reported only "JuiceFS command failed" to
+	// the control plane AND to the host journal, so there was nowhere left to
+	// learn why. The raw error must still reach the root-only agent log.
+	if !strings.Contains(completion, "failed on this host: %v") {
+		t.Fatal("JuiceFS command failures are redacted without keeping the cause in the root-only host journal")
+	}
 }
 
 func TestJuiceFSAttachmentScopeQueryFailureIsNotAbsenceProof(t *testing.T) {

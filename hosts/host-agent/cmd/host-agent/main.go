@@ -5024,6 +5024,13 @@ commandCompletion:
 	// metadata URL, endpoint, bucket, or credential-like material; none is a
 	// valid control-plane error surface for any JuiceFS command.
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && errMsg != "" {
+		// The redacted string is all the control plane may see, but it is also
+		// all anybody saw anywhere: a failing attach/detach/quiesce reported
+		// only "JuiceFS command failed", with no way to learn the real cause
+		// on the host either. Keep the raw error in the root-only agent
+		// journal, which already carries mount paths and command lines, so an
+		// operator has one place to look before the CP boundary erases it.
+		log.Printf("[juicefs] %s failed on this host: %v", c.Op, juicefsOperationErr)
 		errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
 	}
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" && !juicefsReplayed && errMsg == "" {
