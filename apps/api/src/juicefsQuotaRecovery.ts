@@ -344,22 +344,22 @@ async function hostMayFenceFilesystemRecovery(hostId: string): Promise<boolean> 
   return !!enrolled;
 }
 
-/** Start the filesystem-wide fence from the mandatory host incident, before
- * inspecting either bounded child manifest. A false completeness bit means
- * the only safe interpretation is "repair all canonical quota roots". */
-export async function recordJuicefsFilesystemRecoveryIncident(
-  hostId: string,
-  incident: JuicefsFilesystemRecoveryIncident,
-): Promise<void> {
-  if (!validFilesystemIncident(incident)) return;
-  // A recovery epoch is a fence on a filesystem. Before one exists there is
-  // nothing it can protect, and its only effect is to fence the bootstrap that
-  // would create it — an absorbing state no operator or host can leave, since
-  // `bootstrap` is not (and must not be) allowed to run during recovery. This
-  // is reachable: an agent that has never observed a root client used to report
-  // an incident on a host where the filesystem had never been formatted.
-  // Check the bootstrap row's STATE, not readyJuicefsConfigFingerprint(): a
-  // rotated bootstrap fingerprint must not make genuine incidents refusable.
+/** Every caller of `ensureFilesystemRecoveryEpoch` must pass this first. That
+ * function inserts an epoch when none exists and escalates a live one to
+ * `manual_required` on an incident/host mismatch, and any non-completed epoch
+ * fences JuiceFS admissions for EVERY organization. So one heartbeat carrying
+ * a syntactically valid signal is a filesystem-wide write lock, and it must be
+ * reachable only from a host that belongs to this filesystem.
+ *
+ * A recovery epoch is also a fence ON a filesystem. Before one exists there is
+ * nothing it can protect, and its only effect is to fence the bootstrap that
+ * would create it — an absorbing state no operator or host can leave, since
+ * `bootstrap` is not (and must not be) allowed to run during recovery. This is
+ * reachable: an agent that has never observed a root client used to report an
+ * incident on a host where the filesystem had never been formatted.
+ * Check the bootstrap row's STATE, not readyJuicefsConfigFingerprint(): a
+ * rotated bootstrap fingerprint must not make genuine incidents refusable. */
+async function assertHostMayOpenFilesystemRecoveryEpoch(hostId: string): Promise<void> {
   const [bootstrapped] = await db.select({ namespace: juicefsFilesystemBootstraps.namespace })
     .from(juicefsFilesystemBootstraps).where(and(
       eq(juicefsFilesystemBootstraps.namespace, 'development'),
@@ -369,6 +369,17 @@ export async function recordJuicefsFilesystemRecoveryIncident(
   if (!(await hostMayFenceFilesystemRecovery(hostId))) {
     throw new Error('host is not a member of the Development JuiceFS filesystem');
   }
+}
+
+/** Start the filesystem-wide fence from the mandatory host incident, before
+ * inspecting either bounded child manifest. A false completeness bit means
+ * the only safe interpretation is "repair all canonical quota roots". */
+export async function recordJuicefsFilesystemRecoveryIncident(
+  hostId: string,
+  incident: JuicefsFilesystemRecoveryIncident,
+): Promise<void> {
+  if (!validFilesystemIncident(incident)) return;
+  await assertHostMayOpenFilesystemRecoveryEpoch(hostId);
   await db.transaction(async (tx) => {
     // Global singleton first, then every organization advisory, then resource
     // rows. Every signal/dispatcher follows this same total order.
@@ -568,6 +579,9 @@ export async function advanceJuicefsFilesystemRecoveryRootFencing(): Promise<num
  * incident wins the volume lock; a conflicting later incident cannot replace
  * it and instead escalates the existing barrier to manual recovery. */
 export async function recordJuicefsQuotaRecoverySignals(hostId: string, signals: JuicefsQuotaRecoverySignal[]): Promise<void> {
+  // A child signal opens or escalates the same filesystem-wide epoch as the
+  // root incident does, so it carries the same membership requirement.
+  await assertHostMayOpenFilesystemRecoveryEpoch(hostId);
   for (const signal of signals) {
     if (!validSignal(signal)) continue;
     await db.transaction(async (tx) => {
@@ -680,6 +694,9 @@ export async function recordJuicefsQuotaRecoverySignals(hostId: string, signals:
 }
 
 export async function recordJuicefsRootRecoverySignals(hostId: string, signals: JuicefsRootRecoverySignal[]): Promise<void> {
+  // A child signal opens or escalates the same filesystem-wide epoch as the
+  // root incident does, so it carries the same membership requirement.
+  await assertHostMayOpenFilesystemRecoveryEpoch(hostId);
   for (const signal of signals) {
     if (!validRootSignal(signal)) continue;
     await db.transaction(async (tx) => {
@@ -745,6 +762,9 @@ export async function recordJuicefsGitQuotaRecoverySignals(
   const valid = signals.filter(validGitSignal);
   const first = valid[0];
   if (!first) return;
+  // A child signal opens or escalates the same filesystem-wide epoch as the
+  // root incident does, so it carries the same membership requirement.
+  await assertHostMayOpenFilesystemRecoveryEpoch(hostId);
   await db.transaction(async (tx) => {
     // Lock all reported organizations in a deterministic order before their
     // project rows. The incomplete-manifest fallback below adds every org, so

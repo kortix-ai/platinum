@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
-import { recordJuicefsFilesystemRecoveryIncident } from './juicefsQuotaRecovery';
+import {
+  recordJuicefsFilesystemRecoveryIncident,
+  recordJuicefsGitQuotaRecoverySignals,
+  recordJuicefsQuotaRecoverySignals,
+  recordJuicefsRootRecoverySignals,
+} from './juicefsQuotaRecovery';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { makeHost } from './test/factories';
 
@@ -133,3 +138,68 @@ dbTest('one host cannot escalate the epoch to manual_required by cycling inciden
   const [escalated] = await pg!`SELECT state FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
   expect(escalated?.state).toBe('manual_required');
 });
+
+// The three child-signal recorders reach the same `ensureFilesystemRecoveryEpoch`
+// as the incident above: it inserts an epoch when none exists and escalates a
+// live one to manual_required on an incident/host mismatch, and any
+// non-completed epoch fences JuiceFS admissions for EVERY organization. So one
+// heartbeat carrying a syntactically valid child signal was a filesystem-wide
+// write lock available to any registered host credential — reachable even
+// before the filesystem was bootstrapped, which is exactly the property the
+// incident recorder's own comment claims the intake holds.
+const quotaSignal = (id: string) => [{
+  volumeId: 'vol_child_signal', organizationId: 'org_child_signal', volumeGeneration: '1',
+  quotaBytes: 1073741824, inodeQuota: 1000, incidentId: id,
+  agentGeneration: '3', previousRootGeneration: '1', rootGeneration: '2', state: 'required' as const,
+}];
+const rootSignal = (id: string) => [{
+  incidentId: id, previousRootGeneration: '1', rootGeneration: '2', agentGeneration: '3',
+  attachmentId: 'att_child_signal', volumeId: 'vol_child_signal', organizationId: 'org_child_signal',
+  volumeGeneration: '1', attachEpoch: 1, state: 'transport_required' as const,
+}];
+const gitSignal = (id: string) => [{
+  projectId: 'prj_child_signal', organizationId: 'org_child_signal',
+  projectQuotaBytes: 1073741824, projectInodeQuota: 1000, namespaceFingerprint: digest(9),
+  incidentId: id, agentGeneration: '3', previousRootGeneration: '1', rootGeneration: '2',
+  state: 'required' as const,
+}];
+
+const childRecorders: Array<[string, (hostId: string, incidentId: string) => Promise<void>]> = [
+  ['quota recovery', (host, id) => recordJuicefsQuotaRecoverySignals(host, quotaSignal(id))],
+  ['root transport recovery', (host, id) => recordJuicefsRootRecoverySignals(host, rootSignal(id))],
+  ['Git quota recovery', (host, id) => recordJuicefsGitQuotaRecoverySignals(host, gitSignal(id), true)],
+];
+
+for (const [label, record] of childRecorders) {
+  dbTest(`a ${label} signal from a host outside the JuiceFS fleet fences nothing`, async () => {
+    await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    await expect(record(strangerHostId, uniq('stranger'))).rejects.toThrow(/not a member/);
+    const epochs = await pg!`SELECT incident_id FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    expect(epochs.length).toBe(0);
+  });
+
+  dbTest(`a ${label} signal from a stranger cannot escalate a member's live epoch`, async () => {
+    await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    const owned = uniq('owned');
+    await recordJuicefsFilesystemRecoveryIncident(memberHostId, incident(owned));
+    await expect(record(strangerHostId, uniq('hijack'))).rejects.toThrow(/not a member/);
+    const [epoch] = await pg!`SELECT incident_id, source_host_id, state
+                                FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    expect(epoch?.incident_id).toBe(owned);
+    expect(epoch?.source_host_id).toBe(memberHostId);
+    expect(epoch?.state).toBe('quiescing');
+  });
+
+  dbTest(`a ${label} signal cannot fence a filesystem that has never been bootstrapped`, async () => {
+    await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    await pg!`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
+    try {
+      await expect(record(memberHostId, uniq('unbootstrapped')))
+        .rejects.toThrow(/no bootstrapped Development JuiceFS filesystem/);
+      const epochs = await pg!`SELECT incident_id FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+      expect(epochs.length).toBe(0);
+    } finally {
+      await seedReadyBootstrap();
+    }
+  });
+}
