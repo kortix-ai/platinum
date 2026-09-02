@@ -52,6 +52,25 @@ export type RunnerKind = typeof RUNNER_KINDS[number];
 // Isolation boundary — the security/placement story per runtime.
 export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
 
+// WHERE THE TENANT BOUNDARY ACTUALLY SITS, which is not the same question as
+// what the isolation technology is.
+//
+//   'workload' — each workload carries its own boundary. A microVM is its own
+//                kernel and address space, so two orgs' sandboxes may sit on
+//                one host with nothing shared but the hypervisor.
+//
+//   'runner'   — the boundary is the RUNNER INSTANCE, not the workload. Cells
+//                are V8 isolates inside ONE celld process: an escape reads the
+//                neighbouring cell's SQLite. celld's own documentation says it
+//                is "not safe for hostile multi-tenant use", so every cell on
+//                one runner must belong to one org.
+//
+// This was already the intent — it is written in prose on the `cell` entry
+// below — but prose is not enforceable. Declared here, the scheduler can refuse
+// a placement instead of relying on whoever writes the next backend having read
+// the comment.
+export type TenantBoundary = 'workload' | 'runner';
+
 // How a runtime meters resources. microVM = real vCPU + MiB RAM + GiB disk. A
 // WASM/isolate backend may meter CPU-ms + memory pages + per-request instead,
 // and pack many instances per host. The scheduler's capacity model and
@@ -94,6 +113,8 @@ export interface RuntimeDef {
   description: string;
   runnerKind: RunnerKind;
   isolation: IsolationModel;
+  // Where the tenant boundary sits. 'runner' means one org per runner instance.
+  tenantBoundary: TenantBoundary;
   resources: ResourceModel;
   capabilities: RuntimeCapabilities;
 }
@@ -114,6 +135,9 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     description: 'Full Linux microVM (firecracker-class). The default and only implemented runtime.',
     runnerKind: 'microvm',
     isolation: 'kvm-microvm',
+    // Each sandbox IS a VM, so the boundary travels with the workload and two
+    // orgs may share a host.
+    tenantBoundary: 'workload',
     resources: { cpuUnit: 'vcpu', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
     capabilities: {
       exec: true, pty: true, files: true, snapshot: true, pauseResume: true,
@@ -132,6 +156,9 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     description: 'WASM sandbox — registered type, backend not yet implemented (create returns 501).',
     runnerKind: 'wasm',
     isolation: 'wasm-sandbox',
+    // A WASM sandbox is its own boundary, so this is 'workload' — but it is a
+    // PLANNED entry and this value is the intended contract, not a measured one.
+    tenantBoundary: 'workload',
     // Also billed as the row is metered. The entry claimed 'requests' for the
     // same aspirational reason the cell entry did; both are corrected to what
     // the platform charges rather than what it should.
@@ -172,6 +199,10 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — registered type, backend not yet implemented (create returns 501).',
     runnerKind: 'isolate',
     isolation: 'v8-isolate',
+    // ONE ORG PER RUNNER. Cells are isolates inside one celld process; an
+    // escape reads the neighbour's SQLite. This is the field that makes the
+    // paragraph above enforceable.
+    tenantBoundary: 'runner',
     // Billed EXACTLY like a microVM today, because billing.ts is runtime-blind
     // and meters the sandbox row. This said ['cpu','ram','requests'] — wrong
     // twice: nothing counts a request, and storage IS charged. Per-request is
@@ -221,6 +252,38 @@ export function hostRunnerKinds(host: { metadata?: unknown } | null | undefined)
 // or excluded by what it declares, not by remembering to edit a second place.
 export const BACKUP_ELIGIBLE_RUNTIMES: ReadonlyArray<string> =
   Object.values(RUNTIMES).filter(r => r.capabilities.snapshot).map(r => r.key);
+
+// ── tenancy ─────────────────────────────────────────────────────────────────
+
+/** Must every workload on one runner instance belong to the same org? */
+export const runnerIsExclusive = (runtimeKey: string): boolean =>
+  RUNTIMES[runtimeKey]?.tenantBoundary === 'runner';
+
+/**
+ * May this runner take this workload?
+ *
+ * `runnerOrgId` is the org whose workloads the runner instance already holds,
+ * or null for an empty one. For a 'workload'-boundary runtime the answer is
+ * always yes — a microVM carries its own boundary. For a 'runner'-boundary
+ * runtime it is yes only when the runner is empty or already this org's.
+ *
+ * A PURE FUNCTION, deliberately, so the rule can be tested exhaustively without
+ * a database and so the scheduler's SQL and this agree by construction rather
+ * than by review. The failure it prevents is not a performance problem: it is
+ * one org's Worker sharing a V8 heap with another's.
+ */
+export function runnerAdmits(
+  runtimeKey: string,
+  runnerOrgId: string | null | undefined,
+  workloadOrgId: string,
+): boolean {
+  if (!knownRuntime(runtimeKey)) return false;
+  if (!runnerIsExclusive(runtimeKey)) return true;
+  // An unknown occupant is NOT treated as empty. A runner whose tenant the
+  // control plane cannot name is one it cannot prove is safe to share.
+  if (runnerOrgId === null || runnerOrgId === undefined) return true;
+  return runnerOrgId === workloadOrgId;
+}
 
 // Can this host execute this runtime? The scheduler should consult this when
 // placing a non-microVM sandbox. Today it is true for microVM on every host and

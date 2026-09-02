@@ -6,7 +6,8 @@ import { test, expect, describe } from 'bun:test';
 import {
   RUNTIMES, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS,
   knownRuntime, runtimeAvailable, runnerKindForRuntime, runtimeCapabilities,
-  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED, BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
+  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED, BACKUP_ELIGIBLE_RUNTIMES,
+  runnerIsExclusive, runnerAdmits } from './runtimes';
 import { BACKENDS } from './backends';
 
 test('default runtime is microvm, available, and flagged default', () => {
@@ -222,4 +223,43 @@ describe('BACKUP_ELIGIBLE_RUNTIMES', () => {
   test('is never empty — an empty IN list would silently stop ALL backups', () => {
     expect(BACKUP_ELIGIBLE_RUNTIMES.length).toBeGreaterThan(0);
   });
+});
+
+// ── tenancy: where the boundary sits ────────────────────────────────────────
+// The `cell` entry has always SAID that every cell on one runner must belong to
+// one org — in prose, on the entry. Prose is not enforceable, and the failure
+// it describes is not a performance problem: it is one org's Worker sharing a
+// V8 heap with another's. These lock the declared version.
+
+test('every runtime declares where its tenant boundary sits', () => {
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    expect(['workload', 'runner'], `${key}.tenantBoundary`).toContain(def.tenantBoundary);
+  }
+});
+
+test('a microVM carries its own boundary, so a host may mix orgs', () => {
+  expect(RUNTIMES.microvm.tenantBoundary).toBe('workload');
+  expect(runnerIsExclusive('microvm')).toBe(false);
+  expect(runnerAdmits('microvm', 'org_a', 'org_b')).toBe(true);
+});
+
+test('A CELL RUNNER IS EXCLUSIVE — isolates are not a tenant boundary', () => {
+  expect(RUNTIMES.cell.tenantBoundary).toBe('runner');
+  expect(runnerIsExclusive('cell')).toBe(true);
+  expect(runnerAdmits('cell', 'org_a', 'org_b')).toBe(false);
+  expect(runnerAdmits('cell', 'org_a', 'org_a')).toBe(true);
+});
+
+test('an empty runner admits anyone; an unknown runtime admits no one', () => {
+  expect(runnerAdmits('cell', null, 'org_a')).toBe(true);
+  expect(runnerAdmits('cell', undefined, 'org_a')).toBe(true);
+  expect(runnerAdmits('nope', null, 'org_a')).toBe(false);
+});
+
+test('the isolation model and the boundary agree: v8-isolate implies an exclusive runner', () => {
+  for (const def of Object.values(RUNTIMES)) {
+    if (def.isolation === 'v8-isolate') {
+      expect(def.tenantBoundary, `${def.key} runs isolates and must not share a runner`).toBe('runner');
+    }
+  }
 });
