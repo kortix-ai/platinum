@@ -27,9 +27,22 @@ const incident = (id: string) => ({
 });
 const uniq = (kind: string) => `jffr_${kind}_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 
+/** A recovery epoch fences a filesystem, so one may exist only once a
+ * filesystem does. Every incident case below therefore needs a `ready`
+ * bootstrap row; the one test that removes it asserts the refusal. */
+const seedReadyBootstrap = async () => {
+  await pg!`INSERT INTO juicefs_filesystem_bootstraps
+              (namespace, bootstrap_config_fingerprint, config_fingerprint, storage_identity_hash,
+               filesystem_name, filesystem_uuid, state)
+            VALUES ('development', ${'a'.repeat(64)}, ${'b'.repeat(64)}, ${'c'.repeat(64)},
+                    'platinum-dev', '550e8400-e29b-41d4-a716-446655440000', 'ready')
+            ON CONFLICT (namespace) DO UPDATE SET state = 'ready'`;
+};
+
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
+  await seedReadyBootstrap();
   strangerHostId = await makeHost(pg, { state: 'ready' });
   memberHostId = await makeHost(pg, { state: 'ready' });
   // A durable enrollment row is what survives the capability retraction a
@@ -42,6 +55,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+  await pg`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
   await pg`DELETE FROM juicefs_host_enrollments WHERE host_id IN (${strangerHostId}, ${memberHostId})`;
   await pg`DELETE FROM hosts WHERE id IN (${strangerHostId}, ${memberHostId})`;
   await pg.end();
@@ -56,6 +70,39 @@ dbTest('an incident from a host outside the JuiceFS fleet fences nothing', async
   await expect(recordJuicefsFilesystemRecoveryIncident(strangerHostId, incident(id))).rejects.toThrow(/not a member/);
   const epochs = await pg!`SELECT incident_id FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
   expect(epochs.length).toBe(0);
+});
+
+// A recovery epoch is a fence ON a filesystem. Before one is bootstrapped there
+// is nothing for it to protect, and its only effect is to fence the bootstrap
+// that would create it — an absorbing state, since `bootstrap` is deliberately
+// not allowed to run during recovery. A host agent that had never observed a
+// root client used to report an incident with a previous generation fabricated
+// from its own start time, which is exactly how that state was reached live.
+dbTest('an incident cannot fence a filesystem that has never been bootstrapped', async () => {
+  await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+  await pg!`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
+  try {
+    await expect(recordJuicefsFilesystemRecoveryIncident(memberHostId, incident(uniq('unbootstrapped'))))
+      .rejects.toThrow(/no bootstrapped Development JuiceFS filesystem/);
+    const epochs = await pg!`SELECT incident_id FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    expect(epochs.length).toBe(0);
+  } finally {
+    await seedReadyBootstrap();
+  }
+});
+
+// The companion: the refusal above is keyed on the bootstrap row's STATE, not
+// on a fingerprint comparison, so a rotated bootstrap fingerprint can never
+// make a genuine incident refusable.
+dbTest('an incident on a bootstrapped filesystem still opens the epoch', async () => {
+  await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+  await seedReadyBootstrap();
+  await pg!`UPDATE juicefs_filesystem_bootstraps SET bootstrap_config_fingerprint = ${'d'.repeat(64)} WHERE namespace = 'development'`;
+  const id = uniq('bootstrapped');
+  await recordJuicefsFilesystemRecoveryIncident(memberHostId, incident(id));
+  const [epoch] = await pg!`SELECT incident_id, state FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+  expect(epoch?.incident_id).toBe(id);
+  expect(epoch?.state).toBe('quiescing');
 });
 
 dbTest('an enrolled host still opens the epoch after its capability is retracted', async () => {

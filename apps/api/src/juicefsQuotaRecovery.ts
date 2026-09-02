@@ -12,7 +12,7 @@
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
-import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs, juicefsGitProjects, juicefsHostEnrollments, juicefsVolumeOperations, volumeAttachments, volumes } from './db/schema';
+import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsGitProjects, juicefsHostEnrollments, juicefsVolumeOperations, volumeAttachments, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { getOrCreateJuicefsOperation, juicefsHostStageOperationId } from './juicefsVolumeOperations';
@@ -352,6 +352,20 @@ export async function recordJuicefsFilesystemRecoveryIncident(
   incident: JuicefsFilesystemRecoveryIncident,
 ): Promise<void> {
   if (!validFilesystemIncident(incident)) return;
+  // A recovery epoch is a fence on a filesystem. Before one exists there is
+  // nothing it can protect, and its only effect is to fence the bootstrap that
+  // would create it — an absorbing state no operator or host can leave, since
+  // `bootstrap` is not (and must not be) allowed to run during recovery. This
+  // is reachable: an agent that has never observed a root client used to report
+  // an incident on a host where the filesystem had never been formatted.
+  // Check the bootstrap row's STATE, not readyJuicefsConfigFingerprint(): a
+  // rotated bootstrap fingerprint must not make genuine incidents refusable.
+  const [bootstrapped] = await db.select({ namespace: juicefsFilesystemBootstraps.namespace })
+    .from(juicefsFilesystemBootstraps).where(and(
+      eq(juicefsFilesystemBootstraps.namespace, 'development'),
+      eq(juicefsFilesystemBootstraps.state, 'ready'),
+    )).limit(1);
+  if (!bootstrapped) throw new Error('no bootstrapped Development JuiceFS filesystem exists to recover');
   if (!(await hostMayFenceFilesystemRecovery(hostId))) {
     throw new Error('host is not a member of the Development JuiceFS filesystem');
   }
