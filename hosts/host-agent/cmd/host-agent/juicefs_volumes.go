@@ -6720,11 +6720,29 @@ func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID string) {
 // exact persisted transport identity before rebuilding it; replay never guesses
 // whether an old vhost-user device is still attached.
 func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
-	c, configErr := juicefsConfigFromEnv()
-	if configErr != nil {
-		return errors.New("JuiceFS attachment recovery carrier is unavailable")
-	}
-	currentRootGeneration, generationErr := juicefsMountGenerationProbe(c)
+	// NOTHING TO RECOVER COMES FIRST, AND THE CARRIER CHECK COMES SECOND.
+	//
+	// This runs after EVERY sandbox.start (main.go), and juicefsConfigFromEnv
+	// refuses on any host where PT_JUICEFS_ENVIRONMENT != "development" — which
+	// is every host that has not opted into JuiceFS. Asking for the carrier
+	// before asking whether there is any work therefore failed every start on
+	// every non-JuiceFS host, for sandboxes with no volumes of any kind:
+	//
+	//   [failed_start] JuiceFS volume recovery: JuiceFS attachment recovery
+	//   carrier is unavailable
+	//
+	// Measured on the dev fleet 2026-09-02 16:26-16:31: a freshly created
+	// sandbox with zero attachments ran, stopped, and then could not start
+	// again — plain stop→start, no archive, no volume. The caller
+	// stopVMKeepDisk()s and publishes failed-start, so the box is left down and
+	// the control plane raises a production Error for it.
+	//
+	// The ordering below is the whole fix. An unavailable carrier is a real
+	// failure ONLY when there is persisted attachment state that needs it; with
+	// nothing to replay there is nothing the carrier could have been asked for,
+	// and reporting one is how a feature nobody enabled took down everyone's
+	// resume path. The `os.IsNotExist → nil` arm already said as much; it simply
+	// sat behind the gate that made it unreachable.
 	entries, err := os.ReadDir(juicefsAttachmentRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -6732,6 +6750,23 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		}
 		return err
 	}
+	// The directory can also exist and be EMPTY — the agent creates it on
+	// startup — so an absent root is not the only "no work" shape.
+	hasState := false
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			hasState = true
+			break
+		}
+	}
+	if !hasState {
+		return nil
+	}
+	c, configErr := juicefsConfigFromEnv()
+	if configErr != nil {
+		return errors.New("JuiceFS attachment recovery carrier is unavailable")
+	}
+	currentRootGeneration, generationErr := juicefsMountGenerationProbe(c)
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
