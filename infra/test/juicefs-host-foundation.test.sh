@@ -273,3 +273,9 @@ if grep -Fq '/var/lib/platinum/juicefs/dev/' "$apparmor_root/local/fusermount3";
 fi
 rm -rf -- "$apparmor_root"
 rm -f -- "$parser_log"
+
+# The bootstrap launcher must keep the script's own diagnosis. cmd.Run() with a
+# nil Stdout/Stderr discards both, which turned every careful refusal in
+# juicefs-bootstrap.sh into a bare "JuiceFS command failed" with nothing to act
+# on -- and that is the only channel the operator has for a format that refuses.
+grep -q 'cmd.Stdout, cmd.Stderr = &scriptOutput, &scriptOutput' "$repo/hosts/host-agent/cmd/host-agent/juicefs_volumes.go"

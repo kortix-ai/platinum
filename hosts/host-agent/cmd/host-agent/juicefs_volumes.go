@@ -4513,8 +4513,24 @@ func bootstrapJuiceFS(operationID, leaseID, expectedFingerprint string) (map[str
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	cmd := exec.CommandContext(ctx, "/opt/platinum/infra/scripts/juicefs-bootstrap.sh")
 	cmd.Env = juicefsBootstrapScriptEnv()
+	// Keep the script's own diagnosis. cmd.Run() with a nil Stdout/Stderr sends
+	// both to /dev/null, so every refusal the script is careful to explain --
+	// wrong bucket, prefix that is not the filesystem name, CA digest mismatch,
+	// not the designated owner -- reached the operator as a bare "JuiceFS
+	// command failed" with nothing to act on. The script already redacts
+	// credentials through juicefs-safe-log.sh; bound the text so a runaway
+	// stream cannot become the log.
+	var scriptOutput bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &scriptOutput, &scriptOutput
 	if err := cmd.Run(); err != nil {
 		cancel()
+		if detail := strings.TrimSpace(scriptOutput.String()); detail != "" {
+			const maxDetail = 2048
+			if len(detail) > maxDetail {
+				detail = detail[len(detail)-maxDetail:]
+			}
+			err = fmt.Errorf("%w: %s", err, detail)
+		}
 		// Formatting may have completed before the launcher lost its response.
 		// The lease-bound command state plus bootstrap.json are the status
 		// reconstruction authority; never terminalize that edge as failed.
