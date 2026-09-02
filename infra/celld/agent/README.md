@@ -493,6 +493,44 @@ What made this survive so long: the earlier hunts tested each suspect in
 isolation, and in isolation there is no cell dialling out, so there is no far end
 to kill. The bug needed the whole system running to appear at all.
 
+## What eviction actually does, measured
+
+This was claimed and retracted once: an earlier run reported "HIBERNATION HELD"
+while the eviction lines in the log belonged to a **different cell**. It is
+measured per cell now.
+
+**celld 0.3.0 logs no eviction line at all.** A grep for `evict|shed|...` returns
+matches only because `publi`**`shed`** contains "shed" — which is exactly how the
+first attempt fooled itself. What celld *does* emit is an **epoch per cell**: a
+fresh isolate is `epoch=N fresh=true`, and one rebuilt from object storage comes
+back `epoch=N+1 fresh=false`. That pair is the proof, and the suite refuses to
+judge anything until it has seen it.
+
+With that, three things are now known rather than assumed:
+
+**`CELLD_MAX_RESIDENT_CELLS` works.** Touch a cell, touch ten others, touch it
+again: `epoch=1 fresh=true` → `epoch=2 fresh=false`. Earlier notes said idle
+eviction did nothing at `CELLD_IDLE_EVICT_S=3`; that was the *idle* knob, and
+the resident cap is a different one that does evict.
+
+**A socket does not survive eviction, and does not close either.**
+`getWebSockets()` goes 1 → 0 while the client's socket stays open. That is worse
+than a close: nothing tells the client to reconnect.
+
+**But the client can still reach the cell.** An inbound message on that same
+socket IS delivered to the rebuilt cell and answered — the socket is
+half-connected, not orphaned: the client can talk, the server cannot push.
+
+Re-adopting the socket on its first message looked like the fix and **is not**.
+Measured: the ping is answered, but the instance serving the next request
+reports `readopted: 0` — celld hands an inbound message to a *transient*
+instance whose in-memory state does not persist. There is no way for a rebuilt
+cell to push to a socket opened before it.
+
+**The mitigation is reconnecting**, and that is a claim: a fresh socket receives
+events from the rebuilt cell. A client must treat silence as a dead connection
+rather than trusting an open one.
+
 ## Compaction must not destroy the record
 
 Compaction answers "what should the model be sent?" It was answering "what

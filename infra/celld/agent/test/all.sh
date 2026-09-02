@@ -49,6 +49,12 @@ run_suite() {
   ensure_docker || { RESULTS+=("$name  SKIPPED (docker unavailable)"); FAILED=$((FAILED+1)); return; }
 
   if "$@" >"$log" 2>&1; then
+    # A suite that skipped is not a suite that passed. Zero claims reported as
+    # "0 ok" reads like a green run of nothing.
+    if grep -q 'SKIP:' "$log"; then
+      RESULTS+=("$name  SKIPPED ($(grep -m1 'SKIP:' "$log" | sed 's/.*SKIP: //'))")
+      return
+    fi
     RESULTS+=("$name  $(grep -cE 'PASS|^  ok' "$log") ok")
     return
   fi
@@ -87,6 +93,11 @@ run_suite e2e        ./test/e2e.sh
 run_suite streaming  ./test/streaming.sh
 run_suite crash      ./test/crash.sh
 run_suite platinum   ./test/platinum.sh
+
+# Eviction needs a node started with CELLD_MAX_RESIDENT_CELLS=1, which the other
+# suites do not want. It skips cleanly when that is not the case rather than
+# restarting the node underneath them.
+run_suite eviction   ./test/eviction.sh
 
 for r in "${RESULTS[@]}"; do
   case "$r" in

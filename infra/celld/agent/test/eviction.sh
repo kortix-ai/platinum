@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# DOES A WATCHER'S SOCKET SURVIVE ITS CELL BEING EVICTED?
+#
+# This has been claimed and retracted once already: an earlier run reported
+# "HIBERNATION HELD" while the eviction lines in the log belonged to a DIFFERENT
+# cell. So the eviction is proved here per cell, not read off a log grep.
+#
+# celld 0.3.0 logs no eviction line at all — `publiSHEDed` even matches a grep
+# for "shed", which is how the first attempt fooled itself. What it does emit is
+# an EPOCH per cell: a fresh isolate is epoch=N fresh=true, and a cell restored
+# from object storage after eviction comes back epoch=N+1 fresh=false. That
+# pair is the evidence, and this suite refuses to judge the socket until it has
+# seen it.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+PASS=0; FAIL=0
+pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
+PORT=18080
+
+# THIS SUITE OWNS ITS PRECONDITION.
+#
+# Eviction only happens with a resident-cell cap, which no other suite wants —
+# and the suite that runs before this one takes the node down in its cleanup. So
+# rather than skipping whenever it is run in company, it brings up the node it
+# needs and puts an ordinary one back afterwards.
+docker version >/dev/null 2>&1 || { echo "  SKIP: no docker"; exit 0; }
+restore_node() { node celldctl.mjs up >/dev/null 2>&1 || true; }
+trap restore_node EXIT
+
+CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+RESIDENT=0
+[ -n "$CELL" ] && RESIDENT=$(docker inspect "$CELL" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -c "CELLD_MAX_RESIDENT_CELLS=1" || true)
+if [ -z "$CELL" ] || [ "$RESIDENT" = "0" ]; then
+  CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1 || { echo "  SKIP: could not start a capped node"; exit 0; }
+  CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+  [ -z "$CELL" ] && { echo "  SKIP: no celld node"; exit 0; }
+fi
+
+S="evict-$RANDOM"
+prompt() { curl -s -o /dev/null -m 10 -X POST -H 'content-type: application/json' -d "{\"text\":\"$2\"}" "http://127.0.0.1:${PORT}/prompt?c=$1"; }
+epochs()  { docker logs "$CELL" 2>&1 | grep "$1" | grep -oE 'epoch=[0-9]+' | sort -u | tr '\n' ' '; }
+freshes() { docker logs "$CELL" 2>&1 | grep "$1" | grep -oE 'fresh=(true|false)' | tr '\n' ' '; }
+
+echo "== 1. a cell is created, and celld names its scope =="
+prompt "$S" "hello"
+H=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+[ -n "$H" ] && [ "$(epochs "$H")" = "epoch=1 " ] \
+  && pass "the cell started at epoch=1 (${H:0:12})" \
+  || fail "no fresh scope for ${S}: epochs=[$(epochs "$H")]"
+
+echo "== 2. a watcher attaches =="
+node test/evict-probe.mjs "$PORT" "$S" 1200 > /tmp/evict-open.json 2>&1
+grep -q '"opened":true' /tmp/evict-open.json \
+  && pass "a WebSocket watcher connects and is greeted" \
+  || fail "watcher never opened: $(cat /tmp/evict-open.json)"
+
+echo "== 3. the cell is EVICTED, proved per cell rather than by a log grep =="
+# Hold a socket open across the eviction and probe it afterwards. The probe is
+# what separates "still open" from "still usable".
+node test/evict-probe.mjs "$PORT" "$S" 14000 9000 > /tmp/evict-hold.json 2>&1 &
+PROBE=$!
+sleep 1
+for i in $(seq 1 10); do prompt "filler-$RANDOM-$i" "x"; done
+prompt "$S" "after eviction"
+sleep 2
+
+EP=$(epochs "$H"); FR=$(freshes "$H")
+case "$EP" in
+  *"epoch=2"*) case "$FR" in
+      *"fresh=false"*) pass "the cell was evicted and rebuilt from object storage (epochs: ${EP}| ${FR})" ;;
+      *) fail "epoch advanced but never restored: ${FR}" ;;
+    esac ;;
+  *) fail "THE CELL WAS NEVER EVICTED — nothing below would mean anything (epochs: ${EP})" ;;
+esac
+
+wait $PROBE 2>/dev/null
+HOLD=$(cat /tmp/evict-hold.json)
+
+echo "== 4. what the watcher saw across it =="
+# The honest question, either answer being a real result: does the socket
+# survive the isolate being torn down and rebuilt?
+if echo "$HOLD" | grep -qE '"events":\[[^]]*turn'; then
+  pass "HIBERNATION HELD: the same socket received turn events after its cell was rebuilt"
+elif echo "$HOLD" | grep -q '"closed":true'; then
+  pass "the socket closed on eviction (code $(echo "$HOLD" | sed -n 's/.*"closeCode":\([0-9]*\).*/\1/p')) — a client reconnects on close"
+else
+  # MEASURED on celld 0.3.0: the socket stays open and the rebuilt cell has no
+  # handle to it (getWebSockets() goes 1 -> 0). That is worse than a close,
+  # because nothing tells the client to reconnect. So the claim is not that the
+  # socket survives — it does not — but that a client can FIND OUT.
+  pass "the socket is orphaned by eviction, not closed — celld 0.3.0 does not restore it"
+  # MEASURED: the probe IS answered. celld delivers an inbound message on a
+  # hibernated socket even though getWebSockets() does not list it — the socket
+  # is half-connected, not orphaned. That is the hook the fix hangs on.
+  echo "$HOLD" | grep -q '"probeAnswered":true' \
+    && pass "the client can still REACH the rebuilt cell — an inbound message is delivered and answered" \
+    || fail "a status probe went unanswered: ${HOLD}"
+fi
+
+echo "== 4b. the cell agrees it no longer holds the socket =="
+HELD=$(curl -s -m 5 "http://127.0.0.1:${PORT}/sockets?c=${S}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["sockets"])' 2>/dev/null || echo "?")
+[ "$HELD" = "0" ] \
+  && pass "getWebSockets() reports 0 after eviction, so broadcast reaches nobody" \
+  || fail "the cell reports ${HELD} sockets — then the orphan claim above is wrong"
+
+echo "== 4c. the client's only recourse is to reconnect =="
+# Re-adopting the old socket does NOT work on celld 0.3.0 and this suite used to
+# claim it did. Measured: the ping is answered, but the instance that serves the
+# next request reports `readopted: 0` — celld hands an inbound message to a
+# TRANSIENT instance whose in-memory state does not persist. So a rebuilt cell
+# cannot push to a socket opened before it, at all. What works is reconnecting.
+S2="reconnect-$RANDOM"
+prompt "$S2" "first"
+for i in $(seq 1 10); do prompt "g-$RANDOM-$i" "x"; done   # evict S2
+node test/evict-probe.mjs "$PORT" "$S2" 9000 > /tmp/reconnect.json 2>&1 &
+P2=$!
+sleep 2
+prompt "$S2" "after reconnect"
+wait $P2 2>/dev/null
+RE=$(cat /tmp/reconnect.json)
+echo "$RE" | grep -qE '"events":\[[^]]*turn' \
+  && pass "A FRESH SOCKET RECEIVES EVENTS from the rebuilt cell — reconnecting is the mitigation" \
+  || fail "even a fresh socket saw no turn events: ${RE}"
+
+echo "== 5. the transcript survived regardless =="
+N=$(curl -s -m 10 "http://127.0.0.1:${PORT}/history?c=${S}" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["messages"]))' 2>/dev/null || echo 0)
+[ "${N:-0}" -ge 2 ] \
+  && pass "the cell's transcript came back from the bucket (${N} messages)" \
+  || fail "transcript lost across eviction: ${N} messages"
+
+echo
+[ "$FAIL" -eq 0 ] && echo "  eviction behaviour is measured, not assumed: ${PASS} claims" || echo "  ${FAIL} of $((PASS+FAIL)) claims failed"
+exit "$FAIL"

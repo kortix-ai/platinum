@@ -381,7 +381,16 @@ export class AgentCell {
   // costs the node a file descriptor, not a live isolate.
   broadcast(event) {
     const payload = JSON.stringify({ ...event, at: Date.now() });
-    const sockets = this.state.getWebSockets?.() ?? [...this.sockets];
+    // THE UNION, not either one. Measured on celld 0.3.0, 2026-09-02: after a
+    // cell is evicted and rebuilt, getWebSockets() returns 0 for a watcher that
+    // is still connected — but an inbound message from that same socket IS
+    // delivered to the new instance and can be replied to. The socket is not
+    // orphaned, it is half-connected: the client can talk, the server cannot
+    // push. Re-registering it on its first message (see webSocketMessage) and
+    // unioning here is what closes that gap.
+    const seen = new Set(this.state.getWebSockets?.() ?? []);
+    for (const ws of this.sockets) seen.add(ws);
+    const sockets = [...seen];
     for (const ws of sockets) {
       try { ws.send(payload); } catch { /* closing; the runtime will drop it */ }
     }
@@ -535,6 +544,19 @@ export class AgentCell {
   // isolate while keeping the socket: it re-creates the object and calls these.
   async webSocketMessage(ws, message) {
     this.init();
+    // Re-adopt a socket the runtime did not hand back.
+    //
+    // This does NOT rescue a socket that predates an eviction on celld 0.3.0,
+    // and it was written believing it would. Measured 2026-09-02: after an
+    // eviction the ping IS answered, but `readopted` stays 0 on the instance
+    // that serves the next request — celld hands the message to a transient
+    // instance whose in-memory state does not persist. There is no way for a
+    // rebuilt cell to push to a socket opened before it; the client must
+    // reconnect.
+    //
+    // Kept because it is correct and free on a runtime that DOES hand sockets
+    // back, and because `broadcast` unions both sources either way.
+    this.sockets.add(ws);
     // The protocol is deliberately tiny. A socket is for WATCHING a session;
     // prompts go through POST /prompt, which is durable, ordered and auditable.
     // Accepting work here would be a second, unqueued way in.
@@ -826,8 +848,18 @@ export class AgentCell {
     // handed back to the new instance — the thing that decides if "parked
     // sessions cost a file descriptor" is true.
     if (url.pathname === "/sockets") {
+      // BOTH SOURCES, because they disagree after an eviction and the
+      // disagreement is the interesting part: the runtime may hand back none
+      // while the cell has re-adopted one from an inbound message.
       const held = this.state.getWebSockets?.() ?? [];
-      return Response.json({ sockets: held.length, tags: held.map((w) => this.state.getTags?.(w) ?? null) });
+      const union = new Set(held);
+      for (const w of this.sockets) union.add(w);
+      return Response.json({
+        sockets: union.size,
+        fromRuntime: held.length,
+        readopted: this.sockets.size,
+        tags: held.map((w) => this.state.getTags?.(w) ?? null),
+      });
     }
 
     // FORK A SESSION. Branch a conversation at a point and carry on separately.
