@@ -87,3 +87,31 @@ atomic `rename(2)`, which is proven to work across hosts, or exclusive `O_EXCL`
 creation — or serialise the work outside the sandboxes. This is the same class
 of caveat as uncoordinated overlapping writes to one byte range, which are not
 merged; the difference is that locking *looks* like it works.
+
+## A checkpoint whose quiesce returns `retryable` never finishes
+
+Measured on two hosts, 2026-09-02, with writers live on both.
+
+`POST /v1/volumes/:id/snapshots` dispatched `volume.juicefs_checkpoint_quiesce`
+to the first host holding an RW attachment. The host completed it with
+`status: retryable` (`juicefs_completion_receipt_uncertain`), which
+`apps/api/src/api/hosts.ts:2572` records with a `finishedAt` — terminal for the
+*command*. Nothing re-drives it: exactly one attempt was made, and fifteen
+minutes later the *operation* was still `pending`, `manual_required: false`.
+
+```
+host_commands   volume.juicefs_checkpoint_quiesce  attempts=1  status=retryable
+operation       kind=checkpoint                    state=pending  manual_required=false
+```
+
+So an uncertain quiesce leaves the checkpoint hung with no terminal state and no
+operator signal — it is neither failed, nor uncertain, nor manual_required, and
+the remaining RW attachments are never quiesced.
+
+It does fail **safe**: the volume stays fully readable and writable throughout
+on every attachment, writers are unaffected, and no fence is raised. The cost is
+a checkpoint that silently never happens.
+
+Until a retry driver exists (or `retryable` escalates to `manual_required` after
+a bounded number of attempts), treat checkpoint completion as something to poll
+and alert on rather than assume.
