@@ -155,6 +155,43 @@ else
   echo "  SKIP: could not start a node with CELLD_IDLE_EVICT_S"
 fi
 
+echo "== 4e. the METER survives a real eviction, not just a harness one =="
+# meter-logic.mjs claims "a rebuilt cell keeps the count" using the harness's
+# rebuild(), which hands the SAME in-memory database to a new instance — it
+# preserves state by construction and proves nothing about durability.
+#
+# A real eviction is a different mechanism: celld destroys the isolate, LTX has
+# replicated the SQLite to object storage, and the rebuilt cell reads it back.
+# The risk that only exists here is a write that is evicted before it is
+# replicated. /meter is an unbilled path, so reading it cannot perturb what it
+# reports.
+node celldctl.mjs down >/dev/null 2>&1
+if CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1; then
+  CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+  MS="meter-$RANDOM"
+  for _ in $(seq 1 5); do curl -s -o /dev/null -m 10 "http://127.0.0.1:${PORT}/history?c=${MS}" >/dev/null 2>&1; done
+  MH=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+  BEFORE=$(curl -s -m 10 "http://127.0.0.1:${PORT}/meter?c=${MS}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["meters"].get("requests",0))' 2>/dev/null || echo 0)
+  for i in $(seq 1 10); do prompt "m-$RANDOM-$i" "x"; done          # evict it
+  # The read comes FIRST. celld logs nothing at eviction time — the fresh=false
+  # line only appears when the cell is next touched, so checking the log before
+  # touching it reports fresh=true and looks like no eviction happened.
+  AFTER=$(curl -s -m 10 "http://127.0.0.1:${PORT}/meter?c=${MS}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["meters"].get("requests",0))' 2>/dev/null || echo 0)
+  EV=$(docker logs "$CELL" 2>&1 | grep "$MH" | grep -oE 'fresh=(true|false)' | tr '\n' ' ')
+  case "$EV" in
+    *"fresh=false"*) pass "the metered cell really was evicted (${EV})" ;;
+    *) fail "the cell was never evicted, so the meter claim below proves nothing: ${EV}" ;;
+  esac
+  [ "${BEFORE:-0}" -ge 5 ] \
+    && pass "the meter counted the requests before eviction (${BEFORE})" \
+    || fail "the meter did not count: ${BEFORE}"
+  [ "${AFTER:-0}" -ge "${BEFORE:-0}" ] \
+    && pass "THE COUNT SURVIVED THE ROUND TRIP THROUGH OBJECT STORAGE (${BEFORE} -> ${AFTER})" \
+    || fail "the meter LOST counts across a real eviction: ${BEFORE} -> ${AFTER}"
+else
+  echo "  SKIP: could not start a capped node"
+fi
+
 echo "== 5. the transcript survived regardless =="
 N=$(curl -s -m 10 "http://127.0.0.1:${PORT}/history?c=${S}" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["messages"]))' 2>/dev/null || echo 0)
 [ "${N:-0}" -ge 2 ] \

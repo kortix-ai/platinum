@@ -54,10 +54,17 @@ check("a prompt is one billable request no matter how many tools it runs",
   (await meter()) === beforeTurn + 1, `${await meter()} vs ${beforeTurn}`);
 
 // ── the meter survives the cell being rebuilt ───────────────────────────────
-// THE ONE THAT MATTERS. An idle cell is evicted and rebuilt constantly — that
-// is how celld runs, not an edge case. A counter held in the instance would
-// reset every time, and the customer would be billed for a fraction of what
-// they used, silently.
+// An idle cell is evicted and rebuilt constantly — that is how celld runs, not
+// an edge case. A counter held in the instance would reset every time and the
+// customer would be billed for a fraction of what they used, silently.
+//
+// BUT NOTE WHAT THIS DOES AND DOES NOT PROVE. rebuild() hands the SAME
+// in-memory database to a new instance, so it catches a counter held on the
+// instance and nothing else — it preserves storage by construction. A real
+// eviction goes through LTX to object storage and back, and a write evicted
+// before it replicated would be lost here invisibly. That is proved in
+// test/eviction.sh (section 4e) against a real celld node, where the same
+// mutation fails 5 -> 0.
 const beforeEvict = await meter();
 const rebuilt = cell.rebuild();
 const rebuiltMeter = (await (await rebuilt.fetch("/meter")).json()).meters.requests ?? 0;
