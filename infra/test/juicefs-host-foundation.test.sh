@@ -108,7 +108,21 @@ grep -q 'juicefs umount' "$repo/infra/scripts/juicefs-umount.sh"
 ! grep -q 'umount --force\|umount -f\|umount -l' "$repo/infra/scripts/juicefs-umount.sh"
 grep -q 'TimeoutStopSec=45s' "$repo/infra/systemd/platinum-juicefs-mount.service"
 grep -q 'SendSIGKILL=no' "$repo/infra/systemd/platinum-juicefs-mount.service"
-grep -q 'ProtectProc=invisible' "$repo/infra/systemd/platinum-juicefs-mount.service"
+# The mount unit PUBLISHES a host-wide FUSE mount, so it must run in the host
+# mount namespace. systemd gives a unit a private namespace, propagated
+# MS_SLAVE, as soon as ANY of these is set — the mount then succeeds and is
+# invisible to PID 1, virtiofsd and every sandbox while the unit reports
+# active. This guard previously REQUIRED ProtectProc=invisible, i.e. it
+# demanded the exact directive that made the feature inert.
+for directive in PrivateTmp ProtectSystem ProtectHome ProtectProc ReadWritePaths; do
+  if grep -Eq "^[[:space:]]*${directive}=" "$repo/infra/systemd/platinum-juicefs-mount.service"; then
+    echo "platinum-juicefs-mount.service sets ${directive}=, which puts the publisher in a private mount namespace" >&2
+    exit 1
+  fi
+done
+# The units that do NOT publish a mount keep their full sandboxing.
+grep -Eq '^[[:space:]]*ProtectSystem=' "$repo/infra/systemd/platinum-juicefs-bootstrap.service"
+grep -Eq '^[[:space:]]*ProtectSystem=' "$repo/infra/systemd/platinum-juicefs-health.service"
 grep -q 'juicefs-health' "$repo/infra/systemd/platinum-juicefs-health.timer"
 grep -q 'rotate 7' "$repo/infra/systemd/platinum-juicefs.logrotate"
 grep -q 'copytruncate' "$repo/infra/systemd/platinum-juicefs.logrotate"
