@@ -81,7 +81,7 @@ func TestJuiceFSRestartConsolidatesASupersededQuotaFenceOntoTheOpenIncident(t *t
 	fence := juicefsQuotaRecoveryState{
 		VolumeID: "vol_01M1GG9WE7JJ6N71Q1TRRRXGM1", OrganizationID: "org_seed_dev_team",
 		NamespaceFingerprint: "55d123edf314eadaf94b2e644e3894159e6e93607ab396d80b6fcee8a7871ba5",
-		VolumeGeneration: "1", QuotaBytes: 5368709120, InodeQuota: 100000,
+		VolumeGeneration:     "1", QuotaBytes: 5368709120, InodeQuota: 100000,
 		QuotaRepairIncidentID: superseded, AgentGeneration: "gen-2", State: "required", UpdatedAt: time.Now().UTC(),
 	}
 	if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(fence.VolumeID), fence); err != nil {
@@ -112,7 +112,7 @@ func TestJuiceFSConsolidationNeverTouchesADispatchedFence(t *testing.T) {
 	inflight := juicefsQuotaRecoveryState{
 		VolumeID: "vol_inflight", OrganizationID: "org_seed_dev_team",
 		NamespaceFingerprint: "55d123edf314eadaf94b2e644e3894159e6e93607ab396d80b6fcee8a7871ba5",
-		VolumeGeneration: "1", QuotaBytes: 1073741824, InodeQuota: 10,
+		VolumeGeneration:     "1", QuotaBytes: 1073741824, InodeQuota: 10,
 		QuotaRepairIncidentID: "aaaaaaaa3a91036326afad3d384b3a9380bb559d4761529ddd69b71b3dd0ece5",
 		OperationID:           "jfop_inflight-repair", AgentGeneration: "gen-1", State: "required", UpdatedAt: time.Now().UTC(),
 	}
