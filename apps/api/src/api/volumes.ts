@@ -740,9 +740,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : and(scope, sqlExpr`deleted_at IS NULL`)!;
     const rows = await db.select({
       ...getTableColumns(volumes),
+      // Qualify the outer column. `${volumes.id}` renders as a bare "id",
+      // which inside this subquery binds to volume_attachments' own id — so the
+      // predicate became a.volume_id = a.id, matched nothing, and every volume
+      // reported attachment_count 0 while genuinely attached. Silent, because a
+      // correlated subquery that resolves to the wrong table is still valid SQL.
       activeAttachmentCount: sqlExpr<number>`(
         SELECT count(*)::int FROM ${volumeAttachments} a
-         WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
+         WHERE a.volume_id = ${volumes}.id AND a.detached_at IS NULL
       )`,
     }).from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
     // A Shared Volume grant is per owning organization. This is
@@ -765,9 +770,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch (error) { return c.json({ error: String((error as Error).message) }, 400); }
     const [row] = await db.select({
       ...getTableColumns(volumes),
+      // Qualify the outer column. `${volumes.id}` renders as a bare "id",
+      // which inside this subquery binds to volume_attachments' own id — so the
+      // predicate became a.volume_id = a.id, matched nothing, and every volume
+      // reported attachment_count 0 while genuinely attached. Silent, because a
+      // correlated subquery that resolves to the wrong table is still valid SQL.
       activeAttachmentCount: sqlExpr<number>`(
         SELECT count(*)::int FROM ${volumeAttachments} a
-         WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
+         WHERE a.volume_id = ${volumes}.id AND a.detached_at IS NULL
       )`,
     }).from(volumes).where(and(
       sqlExpr`LOWER(${volumes.name}) = LOWER(${name})`,
