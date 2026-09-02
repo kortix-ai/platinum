@@ -812,7 +812,19 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/:id', async (c) => {
     const auth = c.get('auth');
-    const [v] = await db.select().from(volumes).where(and(
+    // Carry the same active-attachment count the list and by-name routes carry.
+    // A bare select() left this route serving attachment_count 0 with an empty
+    // attachments array while the other two reported the real number, so a
+    // client that read one volume saw it as unattached and a client that listed
+    // saw it attached. Same correlated-subquery shape, and the outer column is
+    // qualified for the same reason it is there.
+    const [v] = await db.select({
+      ...getTableColumns(volumes),
+      activeAttachmentCount: sqlExpr<number>`(
+        SELECT count(*)::int FROM ${volumeAttachments} a
+         WHERE a.volume_id = ${volumes}.id AND a.detached_at IS NULL
+      )`,
+    }).from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
