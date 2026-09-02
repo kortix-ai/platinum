@@ -551,6 +551,7 @@ async function tryAllocateOnAnyHost(
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
      RETURNING id
   `);
   return (result as any[])[0];
