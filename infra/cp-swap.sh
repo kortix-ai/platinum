@@ -56,9 +56,22 @@ echo "▶ cp-swap: ${cur:-<none>} -> $next  (want=${want:-<none>}, health=:$hp)"
 #
 # The swap stops the old colour. Every leader-held job in it dies with it. Most
 # of them are loops that simply resume in the new colour on the next tick; the
-# CAS sweep is not. It is a single 5-9 hour pass over ~6.2M S3 objects that
-# CANNOT resume — killing it discards all of its work and defers the fleet's
-# only disk reclaim to the next daily run.
+# CAS sweep is not. It is a single multi-hour pass over millions of S3 objects
+# that CANNOT resume — killing it discards its live set and its classification
+# and defers the fleet's disk reclaim to the next daily run.
+#
+# BE PRECISE ABOUT WHAT IS LOST, because this refusal is costly and an inflated
+# claim buys it more deference than it has earned. Quarantine moves are durable
+# and idempotent: a trash copy that has already landed is reused by the next run
+# rather than redone. So an interrupted sweep loses phases 2 and 3 (~1.6 h at
+# 2026-09 fleet size) plus the remaining hours of that day's quarantine — real,
+# but not "the whole pass", which is what this said before.
+#
+# THE SELF-HEAL HANDOVER DELIBERATELY OVERRIDES THIS (cp-handover.sh sets
+# PT_ALLOW_SWEEP_INTERRUPT=1). A deploy can wait for a sweep; a control plane
+# walking toward its cgroup limit cannot, and the sweep is usually the reason it
+# is walking there. Refusing that swap is how 2026-09-02 deadlocked: three
+# handovers, three refusals in 0 s, no relief.
 #
 # It has been destroyed this way TWICE by its own operator:
 #

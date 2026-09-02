@@ -20,6 +20,29 @@
 # outgoing one is touched. If it fails the gate, cp-swap.sh stops the INCOMING
 # colour and returns non-zero, leaving the current instance serving. There is no
 # ordering in which this script leaves zero instances up.
+#
+# ── WHY THIS PATH OVERRIDES THE cas-gc SWEEP INTERLOCK ──────────────────────
+#
+# cp-swap.sh refuses to swap while a CAS sweep holds its lease, so that a DEPLOY
+# does not throw away hours of reclaim. That trade is right for a deploy and
+# exactly wrong here, because the sweep is the single heaviest thing in the
+# process and is therefore the usual REASON the handover was called for. Prod
+# 2026-09-02: rss crossed the 3.0 GB line three times during a sweep, all three
+# handovers were refused in 0 s by the sweep gate, and the pressure went
+# unrelieved with the cgroup kill as the only remaining backstop.
+#
+# So this wrapper takes the interlock's documented deliberate choice
+# (PT_ALLOW_SWEEP_INTERRUPT=1) rather than being refused by it. What is given up
+# is bounded and much smaller than the comment in cp-swap.sh used to claim:
+# quarantine moves are individually durable and idempotent — a trash copy that
+# has landed is reused by the next run — so an interrupted sweep loses its
+# classification phases, not "the whole pass".
+#
+# This is the SECOND line of defence, not the first. casGC stands the sweep down
+# on memory at a fraction deliberately BELOW selfHeal's handover line, so in the
+# ordinary case the sweep has already released its lease and gone quiet before
+# anything here runs. Reaching this override means that yielding did not happen,
+# and losing a night's reclaim beats an undrained OOM kill.
 set -euo pipefail
 
 REASON="${1:-unspecified}"
@@ -33,7 +56,7 @@ if [ ! -x "$SWAP" ]; then
   exit 1
 fi
 
-if "$SWAP"; then
+if PT_ALLOW_SWEEP_INTERRUPT=1 "$SWAP"; then
   echo "✓ cp-handover: handover complete in $(( $(date +%s) - start ))s — ${REASON}"
 else
   rc=$?
