@@ -12,6 +12,14 @@ set -euo pipefail
 repo=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd "$repo"
 
+# The mode lives in the index, so this can only run inside a work tree. A
+# copied tree (rsync to a host, a tarball) has no index and must skip rather
+# than fail; asserting nothing is honest, asserting a pass would not be.
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  printf 'juicefs-script-modes: skip (not a git work tree)\n'
+  exit 0
+fi
+
 fail=0
 # Anything named as an ExecStart/ExecStop in a unit, plus every script the
 # deploy invokes directly rather than through `bash`.
