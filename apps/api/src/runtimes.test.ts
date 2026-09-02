@@ -7,7 +7,8 @@ import {
   RUNTIMES, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS,
   knownRuntime, runtimeAvailable, runnerKindForRuntime, runtimeCapabilities,
   hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED, BACKUP_ELIGIBLE_RUNTIMES,
-  runnerIsExclusive, runnerAdmits } from './runtimes';
+  runnerIsExclusive, runnerAdmits,
+  stopByTermination, stopRequiresSnapshot, SCALE_TO_ZERO_RUNTIMES } from './runtimes';
 import { BACKENDS } from './backends';
 
 test('default runtime is microvm, available, and flagged default', () => {
@@ -261,5 +262,59 @@ test('the isolation model and the boundary agree: v8-isolate implies an exclusiv
     if (def.isolation === 'v8-isolate') {
       expect(def.tenantBoundary, `${def.key} runs isolates and must not share a runner`).toBe('runner');
     }
+  }
+});
+
+// ── stopping, and scaling to zero ───────────────────────────────────────────
+// The asymmetry here is the point. Treating 'snapshot' as 'replicated'
+// terminates a VM whose customer data was only in its memory. Treating
+// 'replicated' as 'snapshot' is merely wasteful. So the guard is written as two
+// positive predicates rather than one and its negation — `!stopByTermination`
+// is ALSO true for an unknown runtime, and unknown must not mean "snapshot it".
+
+test('every runtime declares where its durable state lives', () => {
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    expect(['snapshot', 'replicated', 'ephemeral'], `${key}.statePersistence`).toContain(def.statePersistence);
+  }
+});
+
+test('A MICROVM IS NEVER TERMINATED TO STOP IT — its state is in memory', () => {
+  expect(RUNTIMES.microvm.statePersistence).toBe('snapshot');
+  expect(stopByTermination('microvm')).toBe(false);
+  expect(stopRequiresSnapshot('microvm')).toBe(true);
+});
+
+test('a cell may be terminated, because LTX already replicated it', () => {
+  expect(RUNTIMES.cell.statePersistence).toBe('replicated');
+  expect(stopByTermination('cell')).toBe(true);
+  expect(stopRequiresSnapshot('cell')).toBe(false);
+});
+
+test('an unknown runtime is neither terminable NOR snapshottable — a bug destroys nothing', () => {
+  expect(stopByTermination('nope')).toBe(false);
+  expect(stopRequiresSnapshot('nope')).toBe(false);
+});
+
+test('scale-to-zero is derived from the registry, and today only the cell qualifies', () => {
+  expect(SCALE_TO_ZERO_RUNTIMES).toEqual(['cell']);
+  for (const key of SCALE_TO_ZERO_RUNTIMES) {
+    expect(RUNTIMES[key].statePersistence, `${key} must replicate to be scaled to zero`).toBe('replicated');
+  }
+});
+
+test('a runtime that snapshots must declare a persistent disk to snapshot', () => {
+  for (const def of Object.values(RUNTIMES)) {
+    if (def.statePersistence === 'snapshot') {
+      expect(def.resources.hasPersistentDisk, `${def.key} snapshots but claims no disk`).toBe(true);
+    }
+  }
+});
+
+test('the backup sweep and scale-to-zero are mutually exclusive by construction', () => {
+  // A replicated runtime is excluded from the hourly rootfs backup for exactly
+  // the reason it can be terminated: the bucket already holds its state. If a
+  // runtime were ever in both lists, one of the two is wrong about durability.
+  for (const key of SCALE_TO_ZERO_RUNTIMES) {
+    expect(BACKUP_ELIGIBLE_RUNTIMES, `${key} cannot both need image backups and be safe to terminate`).not.toContain(key);
   }
 });

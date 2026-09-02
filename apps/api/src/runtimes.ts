@@ -71,6 +71,31 @@ export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oc
 // the comment.
 export type TenantBoundary = 'workload' | 'runner';
 
+// WHERE A WORKLOAD'S DURABLE STATE LIVES WHEN IT IS NOT RUNNING, which decides
+// what stopping costs and whether scaling to zero is safe at all.
+//
+//   'snapshot'   the state is IN the workload — guest RAM and a writable
+//                rootfs. Stopping must capture it: pauseAndSave writes a memory
+//                image and uploads it. Terminating instead LOSES DATA.
+//
+//   'replicated' the state is continuously mirrored to object storage while the
+//                workload runs. A cell's SQLite is streamed to the bucket by
+//                LTX, so stopping is `kill` and starting rebuilds from the
+//                bucket. Nothing to capture, nothing to upload.
+//
+//   'ephemeral'  there is no durable state to keep.
+//
+// The distinction is not academic and it is not symmetric. Treating 'snapshot'
+// as 'replicated' terminates a VM whose customer data was only in its memory.
+// Treating 'replicated' as 'snapshot' is merely wasteful: it writes a memory
+// image of a process whose state the bucket already holds, hourly, per sandbox.
+//
+// Measured for the cell runtime on 2026-09-02: a celld node was SIGKILLed with
+// no snapshot of any kind, a replacement started against the same bucket, and
+// the first request rebuilt the cell from object storage in 104 ms with its
+// state intact.
+export type StatePersistence = 'snapshot' | 'replicated' | 'ephemeral';
+
 // How a runtime meters resources. microVM = real vCPU + MiB RAM + GiB disk. A
 // WASM/isolate backend may meter CPU-ms + memory pages + per-request instead,
 // and pack many instances per host. The scheduler's capacity model and
@@ -115,6 +140,8 @@ export interface RuntimeDef {
   isolation: IsolationModel;
   // Where the tenant boundary sits. 'runner' means one org per runner instance.
   tenantBoundary: TenantBoundary;
+  // Where durable state lives when the workload is not running.
+  statePersistence: StatePersistence;
   resources: ResourceModel;
   capabilities: RuntimeCapabilities;
 }
@@ -138,6 +165,9 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     // Each sandbox IS a VM, so the boundary travels with the workload and two
     // orgs may share a host.
     tenantBoundary: 'workload',
+    // Guest RAM and a writable rootfs. Stopping means pauseAndSave; terminating
+    // to save money would destroy whatever was only in memory.
+    statePersistence: 'snapshot',
     resources: { cpuUnit: 'vcpu', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
     capabilities: {
       exec: true, pty: true, files: true, snapshot: true, pauseResume: true,
@@ -159,6 +189,7 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     // A WASM sandbox is its own boundary, so this is 'workload' — but it is a
     // PLANNED entry and this value is the intended contract, not a measured one.
     tenantBoundary: 'workload',
+    statePersistence: 'ephemeral',
     // Also billed as the row is metered. The entry claimed 'requests' for the
     // same aspirational reason the cell entry did; both are corrected to what
     // the platform charges rather than what it should.
@@ -203,6 +234,10 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     // escape reads the neighbour's SQLite. This is the field that makes the
     // paragraph above enforceable.
     tenantBoundary: 'runner',
+    // LTX streams the cell's SQLite to the bucket as it runs, so a stopped cell
+    // needs no snapshot and a started one rebuilds from object storage. This is
+    // what makes scale-to-zero cheap for this runtime and only this one.
+    statePersistence: 'replicated',
     // Billed EXACTLY like a microVM today, because billing.ts is runtime-blind
     // and meters the sandbox row. This said ['cpu','ram','requests'] — wrong
     // twice: nothing counts a request, and storage IS charged. Per-request is
@@ -252,6 +287,41 @@ export function hostRunnerKinds(host: { metadata?: unknown } | null | undefined)
 // or excluded by what it declares, not by remembering to edit a second place.
 export const BACKUP_ELIGIBLE_RUNTIMES: ReadonlyArray<string> =
   Object.values(RUNTIMES).filter(r => r.capabilities.snapshot).map(r => r.key);
+
+// ── stopping, and scaling to zero ───────────────────────────────────────────
+
+/**
+ * May a workload of this runtime be stopped by TERMINATING it?
+ *
+ * True only when its state is replicated out while it runs. This is the guard
+ * on the cheap path: scale-to-zero for a cell is `kill the node`, and applying
+ * that reasoning to a microVM would delete a customer's memory and rootfs.
+ *
+ * A runtime the registry does not know is never terminable — an unregistered
+ * key is a bug, and the safe reading of a bug is "do not destroy anything".
+ */
+export const stopByTermination = (runtimeKey: string): boolean =>
+  RUNTIMES[runtimeKey]?.statePersistence === 'replicated';
+
+/**
+ * Must stopping capture the workload's state first?
+ *
+ * The complement of the above for everything the registry knows, and the reason
+ * both exist rather than one: `!stopByTermination(k)` is also true for an
+ * UNKNOWN runtime, and "unknown" must not silently mean "snapshot it".
+ */
+export const stopRequiresSnapshot = (runtimeKey: string): boolean =>
+  RUNTIMES[runtimeKey]?.statePersistence === 'snapshot';
+
+/**
+ * Runtimes whose idle workloads may be scaled to zero by termination.
+ *
+ * Derived from the registry rather than listed, for the same reason
+ * BACKUP_ELIGIBLE_RUNTIMES is: a new runtime is included or excluded by what it
+ * declares, not by whether someone remembered to edit a second place.
+ */
+export const SCALE_TO_ZERO_RUNTIMES: ReadonlyArray<string> =
+  Object.values(RUNTIMES).filter(r => r.statePersistence === 'replicated').map(r => r.key);
 
 // ── tenancy ─────────────────────────────────────────────────────────────────
 
