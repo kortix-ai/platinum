@@ -115,3 +115,52 @@ a checkpoint that silently never happens.
 Until a retry driver exists (or `retryable` escalates to `manual_required` after
 a bounded number of attempts), treat checkpoint completion as something to poll
 and alert on rather than assume.
+
+## A held attachment replay leaves the guest writing to its own disk
+
+Measured on two hosts, 2026-09-02. This is the most serious behaviour found.
+
+Restarting `platinum-host-agent` on a host carrying a live RW attachment:
+
+```
+agent   JuiceFS attachment replay held for sandbox sbx_...:
+        JuiceFS desired attachment device cleanup is uncertain
+host    virtiofsd count 1 — only the other volume's export was restarted
+CP      volume_attachments: state=attached, detached_at=NULL   (unchanged)
+guest   df -T /mnt/shared  ->  /dev/root
+```
+
+The agent's refusal is correct: it will not re-establish an export whose device
+cleanup it cannot prove. The damage is what happens around that refusal.
+
+Inside the guest the virtio-fs mount simply disappears, and `/mnt/shared`
+reverts to being an ordinary directory on the sandbox's **own root disk**.
+Writes keep succeeding. They are no longer on the shared volume, no longer
+visible to any other sandbox, and are lost when the sandbox is discarded. The
+file written before the restart is still intact in the host-side export
+directory and still visible to peers on the other host — only this guest has
+silently diverged.
+
+Reproduction, end to end:
+
+```
+before  A writes durable.bin, md5 cf0dfc6e…   B sees the same md5
+restart both host agents
+after   A: md5sum /mnt/shared/durable.bin -> No such file or directory
+        B: md5sum /mnt/shared/durable.bin -> cf0dfc6e…   (unchanged)
+        A: writes post.txt -> succeeds
+        B: cat /mnt/shared/post.txt -> No such file or directory
+```
+
+Two independent gaps:
+
+1. **The control plane is never told.** The attachment stays `attached` with a
+   null `detached_at`, so nothing reports degraded, nothing re-drives the
+   replay, and a scheduler still treats the host as carrying that attachment.
+2. **The guest keeps a writable path at the same location.** A mountpoint whose
+   backing export is gone should fail closed — the directory should not remain
+   writable local storage under the volume's name.
+
+Until both are addressed, treat a host-agent restart on a host with live
+JuiceFS attachments as requiring an explicit re-attach, and do not assume a
+successful write to a mount path means the data reached the volume.
