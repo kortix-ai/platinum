@@ -865,6 +865,14 @@ the old suite still printed *"every request matches the route contract"*. The
 agent would have broken in production against the route it was written to match,
 with every claim green.
 
+The same applies one layer deeper. `platinum-stub.mjs` imitates the platform's
+routes by hand, and every claim in `execenv-platinum.mjs` runs against the stub —
+so a rename on the platform side (`is_dir` → `isDir`, `mtime` → `modified_at`)
+leaves all of them green while `fileInfo()` reports every directory as a file
+and every mtime as 1970. `invmAgent.ts` declares those shapes as types on its
+`rpcJSON` calls, so they are parsed and claimed too, including that **the stub
+answers with the platform's own field names** rather than names of its own.
+
 The schema is parsed out of `apps/api` now and the claims are made against that.
 The parse is deliberately strict — **if the shape it expects is not found, the
 claims fail rather than skip**. A contract test that quietly stops testing when

@@ -10,7 +10,38 @@
 import { createEditTool, createReadTool, createWriteTool, createBashTool } from "@earendil-works/pi-agent-core";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { platinumExecutionEnv } from "../src/execenv.platinum.js";
+
+// ── THE RESPONSE SHAPE, READ FROM apps/api RATHER THAN COPIED ───────────────
+//
+// The stub imitates apps/api's routes by hand, and every claim in this file
+// runs against the stub. So a rename on the platform side — is_dir becoming
+// isDir, mtime becoming modified_at — leaves all of them green while
+// fileInfo() silently reports every directory as a file and every mtime as
+// 1970. The env maps those exact names; nothing else would notice.
+//
+// invmAgent.ts declares the shapes as TypeScript types on the rpcJSON calls,
+// which is a fact in the repo. Parsed here, strictly: if the declaration is not
+// found, the claims FAIL rather than skip.
+const INVM_SRC = new URL("../../../../apps/api/src/invmAgent.ts", import.meta.url).pathname;
+
+function guestFileShapes() {
+  let src;
+  try { src = readFileSync(INVM_SRC, "utf8"); }
+  catch (e) { return { error: `cannot read ${INVM_SRC}: ${e.message}` }; }
+  // The open paren matters. Without it `statFile` also matches `statFileV2`,
+  // so renaming the function still found a declaration and the parse-failure
+  // claim could not fail — verified by mutation.
+  const stat = /export async function statFile\([\s\S]*?rpcJSON<\{([^}]*)\}>/.exec(src);
+  const list = /export async function listDir\([\s\S]*?entries\?: Array<\{([^}]*)\}>/.exec(src);
+  if (!stat) return { error: "statFile's rpcJSON response type not found — it was renamed or restructured" };
+  if (!list) return { error: "listDir's entries type not found — it was renamed or restructured" };
+  const fields = (block) => [...block.matchAll(/(\w+)\??\s*:/g)].map((m) => m[1]);
+  return { stat: fields(stat[1]), entry: fields(list[1]) };
+}
+
+const GUEST = guestFileShapes();
 
 const HERE = new URL(".", import.meta.url).pathname;
 const ROOT = "/tmp/platinum-env-work";
@@ -84,6 +115,29 @@ const other = platinumExecutionEnv({ apiUrl: `http://127.0.0.1:${PORT}`, key: "p
 r = await other.readTextFile("src/main.py");
 check("a key scoped to another sandbox is refused, as a FileError not a throw",
   !r.ok && r.error.code === "permission_denied", JSON.stringify(r).slice(0, 100));
+
+// ── the claims coupled to apps/api's own declarations ──────────────────────
+check("apps/api's guest file-op response types are readable and still parse",
+  !GUEST.error, GUEST.error ?? "");
+
+if (!GUEST.error) {
+  // These four names are what execenv.platinum.js reads. A rename on the
+  // platform side turns every directory into a file, silently.
+  for (const f of ["ok", "size", "is_dir", "mtime"]) {
+    check(`statFile still returns \`${f}\`, which the env maps`, GUEST.stat.includes(f), JSON.stringify(GUEST.stat));
+  }
+  for (const f of ["name", "is_dir"]) {
+    check(`a listDir entry still has \`${f}\``, GUEST.entry.includes(f), JSON.stringify(GUEST.entry));
+  }
+  // And the stub must answer with the same field names it is imitating,
+  // otherwise every claim above it is testing a fiction.
+  const raw = await fetch(`http://127.0.0.1:${PORT}/v1/sandboxes/sbx_env/files/stat?path=${encodeURIComponent(`${ROOT}/w/src/main.py`)}`,
+    { headers: { authorization: "Bearer pt_live_envkey" } });
+  const body = await raw.json();
+  const missing = GUEST.stat.filter((f) => f !== "error" && !Object.prototype.hasOwnProperty.call(body, f));
+  check("THE STUB ANSWERS WITH THE PLATFORM'S OWN FIELD NAMES, not names of its own",
+    missing.length === 0, `missing from the stub: ${JSON.stringify(missing)} — stub sent ${JSON.stringify(Object.keys(body))}`);
+}
 
 stub.kill();
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  pi's own tools run over Platinum's API");
