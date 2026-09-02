@@ -58,3 +58,32 @@ typed 5xx error; CLI and MCP surface the same error. Callers may retry the
 same read endpoint with their own bounded policy. Public clients never accept
 or return a repository path,
 remote URL, gitdir, credential, or storage coordinate.
+
+## Advisory locks do not cross the guest boundary
+
+Measured on two hosts, 2026-09-02.
+
+`flock` and `fcntl` coordinate correctly **between hosts** when taken directly on
+the JuiceFS mount: one host holds the lock and the other blocks until it is
+released (`flock -w 3` exits 1). Run the same test from inside two sandboxes on
+those same two hosts and both acquire the lock immediately.
+
+```
+host level   allen-metal holds -> jang blocked        exit=1   correct
+guest level  sandbox A holds   -> sandbox B acquires  exit=0   unprotected
+```
+
+The holder's grip was evidenced, not assumed: it writes a flag file from inside
+the critical section, and that flag is present when the peer succeeds.
+
+So the gap is not JuiceFS. The virtio-fs export does not carry guest lock
+operations through to the backing filesystem, and each sandbox gets its own
+`virtiofsd`, so their lock state is unrelated. Two sandboxes that both take an
+advisory lock on the same file will both believe they hold it.
+
+**Consequence for callers.** Do not rely on advisory locks for mutual exclusion
+between sandboxes. Coordinate through something that is genuinely shared —
+atomic `rename(2)`, which is proven to work across hosts, or exclusive `O_EXCL`
+creation — or serialise the work outside the sandboxes. This is the same class
+of caveat as uncoordinated overlapping writes to one byte range, which are not
+merged; the difference is that locking *looks* like it works.

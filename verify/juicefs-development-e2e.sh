@@ -643,11 +643,30 @@ require_sha "$sha_a"; require_sha "$sha_b"
 [[ "$(guest_exec "$sandbox_b" 'sha256sum /mnt/juicefs-rw-b/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'cross-host close/reopen checksum mismatch B<-A'
 guest_exec "$sandbox_a" 'set -eu; printf rename > /mnt/juicefs-rw-a/rename.staging; mv -f /mnt/juicefs-rw-a/rename.staging /mnt/juicefs-rw-a/rename.final; test ! -e /mnt/juicefs-rw-a/rename.staging; test -s /mnt/juicefs-rw-a/rename.final' >/dev/null
 
-# Cross-host flock and fcntl are bounded; the first fixture deliberately holds
-# each lock while the other waits and validates the previous write.
-guest_exec "$sandbox_a" 'set -eu; : > /mnt/juicefs-rw-a/flock.counter; (flock /mnt/juicefs-rw-a/flock.lock sh -c "sleep 2; printf 1 > /mnt/juicefs-rw-a/flock.counter") >/dev/null 2>&1 &' >/dev/null
-sleep 1
-guest_exec "$sandbox_b" 'set -eu; flock /mnt/juicefs-rw-b/flock.lock sh -c "test -f /mnt/juicefs-rw-b/flock.counter; printf 2 > /mnt/juicefs-rw-b/flock.counter"; test "$(cat /mnt/juicefs-rw-b/flock.counter)" = 2' >/dev/null
+# Cross-host advisory locking. This asserts MUTUAL EXCLUSION, not merely that
+# the second writer eventually wrote.
+#
+# The previous form could not fail, twice over. It backgrounded the holder with
+# `&` inside guest_exec, and exec reaps background processes, so the holder was
+# killed before the peer ever tried; and its only assertion was that the peer
+# had written its own value, which is true whether or not the lock was honoured.
+#
+# Measured 2026-09-02 on two hosts: with a holder that genuinely survives
+# (setsid, and a flag file written from INSIDE the critical section as evidence
+# of the hold), the peer on the other host acquires the same lock immediately.
+# Locking is correct at the JuiceFS layer -- the identical test run directly on
+# the two host mounts blocks the peer as it should -- so the gap is that the
+# virtio-fs export does not carry guest locks through to the backing file
+# system. Applications inside a sandbox that rely on flock/fcntl for mutual
+# exclusion across sandboxes are therefore unprotected.
+guest_exec "$sandbox_a" 'set -eu; rm -f /mnt/juicefs-rw-a/flock.held
+setsid sh -c "flock -x /mnt/juicefs-rw-a/flock.lock -c \"touch /mnt/juicefs-rw-a/flock.held; sleep 20\"" </dev/null >/dev/null 2>&1 &
+sleep 2; test -e /mnt/juicefs-rw-a/flock.held' >/dev/null \
+  || die 'flock fixture never took the lock, so the exclusion assertion below would be vacuous'
+guest_exec "$sandbox_b" 'set -eu
+if flock -w 3 -x /mnt/juicefs-rw-b/flock.lock -c true; then echo acquired; else echo blocked; fi' \
+  | grep -qx blocked \
+  || die 'cross-host flock did not exclude: the peer acquired a lock the other host still holds (guest locks are not carried across the virtio-fs export)'
 guest_exec "$sandbox_a" 'set -eu; python3 - <<"PY"
 import fcntl, time
 with open("/mnt/juicefs-rw-a/fcntl.counter", "w+") as f:
