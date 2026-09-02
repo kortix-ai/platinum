@@ -167,11 +167,23 @@ describe('the gate itself', () => {
     // The shape matters: `!a && !b && !c` pages unless every classifier says
     // benign. An accidental `||` would silence a page whenever ANY predicate
     // matched, turning a narrowing into a blanket mute.
-    const gate = GO_MAIN_CODE.slice(
-      GO_MAIN_CODE.indexOf('if !isTenantBuildInputFault(c.Op, errMsg, result)'),
-    ).split('{')[0];
+    // Anchored on the SHAPE — an `if` whose first clause negates a registered
+    // mirror — not on the exact argument spelling. A literal
+    // `indexOf('if !isTenantBuildInputFault(c.Op, errMsg, result)')` reads as
+    // precise and is merely brittle: rename a Go parameter and the search
+    // silently returns -1, `slice(-1)` hands back the file's last character, and
+    // every assertion below it passes against "\n". A guard that cannot find its
+    // subject must SAY so, not quietly approve.
+    const mirrorNames = MIRRORS.map((m) => m.host).filter(Boolean).join('|');
+    const gateStart = new RegExp(`^\\s*if\\s+!(?:${mirrorNames})\\(`, 'm').exec(GO_MAIN_CODE);
+    expect(gateStart).not.toBeNull();
+    const gate = GO_MAIN_CODE.slice(gateStart!.index).split('{')[0];
+    // Every registered mirror appears in the one gate, joined by &&.
     expect(gate).toContain('&&');
     expect(gate).not.toContain('||');
+    for (const m of MIRRORS) {
+      if (m.host) expect(gate).toContain(`!${m.host}(`);
+    }
   });
 
   test('captureErr is reached only through that gate', () => {
