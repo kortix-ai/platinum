@@ -42,6 +42,7 @@ fi
 # Skipped rather than failed when there is no celld to deploy to.
 if docker ps --filter name=pt-cell --format '{{.Names}}' 2>/dev/null | grep -q .; then
   run e2e ./test/e2e-wrangler.sh
+  run durability ./test/e2e-durability.sh
 else
   RESULTS+=("  e2e  SKIPPED (no celld node running)")
 fi

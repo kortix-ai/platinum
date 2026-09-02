@@ -43,6 +43,36 @@ export default {
       return new Response(await fresh.text(), { headers: { "x-cache": "MISS" } });
     }
 
+    if (url.pathname === "/session-read") {
+      // READ ONLY. /session writes and reads in one request, so its value is
+      // always fresh and a durability test against it passes even when the
+      // store keeps nothing. Separating the write from the read is what makes
+      // "it survived the eviction" mean anything.
+      const { value, metadata } = await env.SESSIONS.getWithMetadata("u1", "json");
+      return Response.json({ value, metadata });
+    }
+
+    if (url.pathname === "/twostores") {
+      // ONE request, TWO Durable Objects: a KV namespace and a queue. This is
+      // ordinary Worker code — read a session, enqueue work for it — and it is
+      // what a resident-cell cap below 2 cannot serve.
+      const session = await env.SESSIONS.get("u1", "json");
+      await env.ORDERS.send({ order: 99 });
+      return Response.json({ ok: true, session });
+    }
+
+    if (url.pathname === "/evict") {
+      // Touch N distinct named caches. Each is its own Durable Object, so on a
+      // node with a resident-cell cap this pushes every other store out of
+      // memory — which is how a test forces an eviction it can then measure.
+      const n = Number(url.searchParams.get("n") ?? 20);
+      for (let i = 0; i < n; i++) {
+        const c = await caches.open(`evict-${url.searchParams.get("tag") ?? "x"}-${i}`);
+        await c.put(new Request(`https://e/${i}`), new Response("x"));
+      }
+      return Response.json({ touched: n });
+    }
+
     if (url.pathname === "/rewrite") {
       // HTMLRewriter, used exactly as it is on Cloudflare — a global, no import.
       const page = new Response('<html><body><h1>Old</h1><a href="/x">go</a></body></html>',

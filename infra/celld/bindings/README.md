@@ -199,3 +199,33 @@ That last one hid a real bug. A claim that only checked `if (a<b)` survived a
 the untouched element round-tripped from source either way. The claim now puts a
 `<p>` inside a JS string and asserts no handler matches it — which fails when
 the mutation is applied, where the earlier version did not.
+
+## Do the bindings survive eviction?
+
+`e2e-wrangler.sh` writes and reads back immediately, so every binding claim in
+it would hold even if the store lost everything the moment it left memory. And
+an idle store leaving memory is not an edge case — on celld 0.3.0 that is the
+normal way an idle cell exists.
+
+`test/e2e-durability.sh` runs the same fixture on a node with a resident-cell
+cap, forces the stores out of memory, and checks what came back. **KV keeps its
+values and their metadata, a queued message is still delivered after its store
+is evicted, and the cache answers hit-or-miss without erroring.**
+
+Two things this cost, both worth recording:
+
+**The first version of the KV claim was hollow.** It read `/session`, which
+writes *and* reads in one request — so the value is always fresh and the claim
+passed with KV held in memory instead of SQLite. It only became a claim once the
+write and the read were separate requests with the eviction between them. The
+mutation is what exposed it; nothing about the code looked wrong.
+
+**A claim about `CapacityExhausted` was written and then removed.** At cap=1 a
+two-store request failed once, which looked like a rule: "the cap must exceed
+the stores one request touches". It does not reproduce — celld evicts one store
+to make room for the next, so a request that touches them in sequence succeeds.
+Kept as prose, not as a coin-toss claim.
+
+Measured while getting there: delivery after an eviction lands in about **5
+seconds**, and it does not need traffic to wake it — tested with total silence
+for 20 s and with a request every 2 s, both delivered.
