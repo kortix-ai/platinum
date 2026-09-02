@@ -389,8 +389,8 @@ select.input {
   font-size: 20px; line-height: 1; color: #71717a;
 }
 .drawer-x:hover { color: #e4e4e7; }
-.pt-light .drawer-x { color: #71717a; }
-.pt-light .drawer-x:hover { color: #18181b; }
+.pt-light .drawer-x, html.pt-boot-light .drawer-x { color: #71717a; }
+.pt-light .drawer-x:hover, html.pt-boot-light .drawer-x:hover { color: #18181b; }
 /* Tab strip that scrolls sideways once the labels overrun a phone width. */
 .tabs-scroll { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior-x: contain; }
 .tabs-scroll::-webkit-scrollbar { display: none; }
@@ -506,7 +506,15 @@ html.dense-ui { zoom: 1.15; font-size: 14px; }
  * they stay dark. Literals the ramp can't reach (bg-black, arbitrary bg-[#…],
  * inline/recharts hexes) are handled in the component files / per-class below.
  * ════════════════════════════════════════════════════════════════════════ */
-.pt-light {
+/* The SPA's .pt-light is an INNER div, but Modal and the ⋯ menu render through
+ * createPortal(document.body) — outside it. The ramp therefore never reached
+ * them and every portaled surface stayed dark on white. html.pt-boot-light is
+ * an ancestor of the portal target, is route-scoped, tracks the live theme and
+ * is dropped on the (dark-only) sign-in gate, so it is the correct second hook.
+ * Custom properties inherit, so this fixes every utility-class colour in any
+ * portal, present and future. */
+.pt-light,
+html.pt-boot-light {
   color-scheme: light;
   min-height: 100vh;
   background: #ffffff;
@@ -549,7 +557,13 @@ html.dense-ui { zoom: 1.15; font-size: 14px; }
   --color-cyan-950:#ecfeff; --color-cyan-900:#cffafe; --color-cyan-800:#a5f3fc; --color-cyan-700:#67e8f9; --color-cyan-600:#0e7490; --color-cyan-500:#06b6d4; --color-cyan-400:#0e7490; --color-cyan-300:#155e75; --color-cyan-200:#155e75; --color-cyan-100:#164e63; --color-cyan-50:#164e63;
   --color-orange-950:#fff7ed; --color-orange-900:#ffedd5; --color-orange-800:#fed7aa; --color-orange-700:#fdba74; --color-orange-600:#c2410c; --color-orange-500:#f97316; --color-orange-400:#c2410c; --color-orange-300:#9a3412; --color-orange-200:#9a3412; --color-orange-100:#7c2d12; --color-orange-50:#7c2d12;
   --color-yellow-950:#fefce8; --color-yellow-900:#fef9c3; --color-yellow-800:#fef08a; --color-yellow-700:#fde047; --color-yellow-600:#854d0e; --color-yellow-500:#eab308; --color-yellow-400:#854d0e; --color-yellow-300:#854d0e; --color-yellow-200:#713f12; --color-yellow-100:#713f12; --color-yellow-50:#713f12;
-  --color-violet-400:#7c3aed; --color-violet-300:#6d28d9;
+  /* violet is the JuiceFS/brand accent. It had only 400+300 remapped, which is
+   * the exact partial-remap trap called out above: 950/900/800/700/600/500/200
+   * kept their dark defaults, so `bg-violet-950/25` rendered as a lavender wash
+   * with near-white `text-violet-200` on top — the selected volume-type card and
+   * its advisory panel were unreadable on white. Full 11-step flip, same shape as
+   * the ramps above; 400/300 keep their existing (already AA) values. */
+  --color-violet-950:#f5f3ff; --color-violet-900:#ede9fe; --color-violet-800:#ddd6fe; --color-violet-700:#c4b5fd; --color-violet-600:#6d28d9; --color-violet-500:#8b5cf6; --color-violet-400:#7c3aed; --color-violet-300:#6d28d9; --color-violet-200:#5b21b6; --color-violet-100:#4c1d95; --color-violet-50:#4c1d95;
 }
 /* Kill the dark-body sliver on overscroll / html.dense-ui zoom. */
 body:has(.pt-light) { background: #ffffff; }
@@ -603,9 +617,9 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .icon-btn.danger:hover:not(:disabled) { color: #b91c1c; background: rgba(220,38,38,0.08); }
 
 /* modal shell — light surface, flat (no drop shadow anywhere in the chrome) */
-.pt-light .modal-shell { background: #ffffff; border-color: #e4e4e7; }
-.pt-light .modal-head { border-color: #ececef; }
-.pt-light .modal-foot { border-color: #ececef; }
+.pt-light .modal-shell, html.pt-boot-light .modal-shell { background: #ffffff; border-color: #e4e4e7; }
+.pt-light .modal-head, html.pt-boot-light .modal-head { border-color: #ececef; }
+.pt-light .modal-foot, html.pt-boot-light .modal-foot { border-color: #ececef; }
 .pt-light .search-wrap svg { color: #64646b; }
 
 /* ── buttons — NEUTRAL black primary (purple is a rare accent, not chrome) ─── */
