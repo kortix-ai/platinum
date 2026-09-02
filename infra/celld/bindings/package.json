@@ -4,8 +4,9 @@
   "type": "module",
   "description": "Cloudflare Worker bindings celld does not ship, built on the Durable Object primitive it does",
   "scripts": {
-    "test": "node test/kv-logic.mjs && node test/queue-logic.mjs",
+    "test": "./test/all.sh",
     "kv": "node test/kv-logic.mjs",
-    "queue": "node test/queue-logic.mjs"
+    "queue": "node test/queue-logic.mjs",
+    "r2": "node test/r2-logic.mjs"
   }
 }

@@ -1,0 +1,146 @@
+// R2, AGAINST A REAL S3.
+//
+// Not a mock. These claims run against the MinIO the celld fleet already uses,
+// which means the SigV4 signing is exercised for real: a canonical request that
+// is wrong by one character is a 403 with no explanation, and no amount of
+// unit-testing the shim's shape would catch it.
+//
+// The R2 API is not the S3 API, and the differences are the point:
+//   a missing object is NULL, not a thrown 404
+//   get() has a body, head() does not, and both carry the same metadata
+//   `uploaded` is a Date, `etag` is unquoted and `httpEtag` is quoted
+//   list() reports `truncated` and `delimitedPrefixes`, not S3's spelling
+import { r2Bucket } from "../r2.js";
+
+const ENDPOINT = process.env.S3_ENDPOINT ?? "http://127.0.0.1:19000";
+const BUCKET = process.env.R2_TEST_BUCKET ?? "r2test";
+const KEY = process.env.AWS_ACCESS_KEY_ID ?? "celldev";
+const SECRET = process.env.AWS_SECRET_ACCESS_KEY;
+
+let bad = 0, claims = 0;
+const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+
+const R2 = r2Bucket({ endpoint: ENDPOINT, bucket: BUCKET, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
+
+// A clean prefix per run, so a failed run cannot poison the next one.
+const P = `run-${Date.now().toString(36)}/`;
+
+// ── the null contract ───────────────────────────────────────────────────────
+// The single most important difference from S3. Every caller writes
+// `const o = await bucket.get(k); if (!o) ...` and a throwing get breaks them.
+// Caught, not awaited bare: a get that THROWS on a missing key ends the process
+// without printing a failure, so the regression this claim exists to catch
+// would look like a crash instead of a failing claim. Verified by mutation —
+// removing the 404 branch fails HERE rather than aborting the run.
+const quiet = async (fn) => { try { return await fn(); } catch (e) { return { threw: String(e?.message ?? e) }; } };
+check("get on a missing key is NULL, not a thrown 404",
+  (await quiet(() => R2.get(`${P}absent`))) === null, JSON.stringify(await quiet(() => R2.get(`${P}absent`))));
+check("head on a missing key is NULL too",
+  (await quiet(() => R2.head(`${P}absent`))) === null, JSON.stringify(await quiet(() => R2.head(`${P}absent`))));
+
+// ── put / get round trip ────────────────────────────────────────────────────
+const put = await R2.put(`${P}hello.txt`, "hello r2");
+check("put returns an R2Object with the key and size", put.key === `${P}hello.txt` && put.size === 8, JSON.stringify({ k: put.key, s: put.size }));
+const got = await R2.get(`${P}hello.txt`);
+check("get returns the bytes as text", (await got.text()) === "hello r2");
+check("and as an ArrayBuffer of the same length", (await (await R2.get(`${P}hello.txt`)).arrayBuffer()).byteLength === 8);
+check("and as a stream", typeof got.body?.getReader === "function");
+await R2.put(`${P}doc.json`, JSON.stringify({ ok: true, n: 5 }));
+check("json() parses", (await (await R2.get(`${P}doc.json`)).json()).n === 5);
+
+// ── the metadata shapes ─────────────────────────────────────────────────────
+const head = await R2.head(`${P}hello.txt`);
+check("head returns an object with NO body", head !== null && head.body === undefined, JSON.stringify(Object.keys(head)));
+check("uploaded is a Date", head.uploaded instanceof Date, typeof head.uploaded);
+check("etag is UNQUOTED and httpEtag is QUOTED — both exist because both get used",
+  !head.etag.startsWith('"') && head.httpEtag === `"${head.etag}"`, `${head.etag} / ${head.httpEtag}`);
+check("size is a number", typeof head.size === "number" && head.size === 8, String(head.size));
+
+// ── custom and http metadata ────────────────────────────────────────────────
+await R2.put(`${P}meta.txt`, "with metadata", {
+  httpMetadata: { contentType: "text/plain; charset=utf-8", cacheControl: "max-age=60" },
+  customMetadata: { owner: "platinum", tier: "gold" },
+});
+const withMeta = await R2.head(`${P}meta.txt`);
+check("httpMetadata comes back as R2's field names", withMeta.httpMetadata.contentType?.startsWith("text/plain"),
+  JSON.stringify(withMeta.httpMetadata));
+check("cacheControl survives the round trip", withMeta.httpMetadata.cacheControl === "max-age=60", JSON.stringify(withMeta.httpMetadata));
+check("customMetadata rides as x-amz-meta-* and comes back keyed plainly",
+  withMeta.customMetadata.owner === "platinum" && withMeta.customMetadata.tier === "gold", JSON.stringify(withMeta.customMetadata));
+const hdrs = new Headers();
+withMeta.writeHttpMetadata(hdrs);
+check("writeHttpMetadata writes real HTTP headers", hdrs.get("content-type")?.startsWith("text/plain") && hdrs.get("cache-control") === "max-age=60",
+  JSON.stringify([...hdrs]));
+
+// ── binary ──────────────────────────────────────────────────────────────────
+const raw = new Uint8Array([0, 1, 127, 128, 255]);
+await R2.put(`${P}bin`, raw);
+const gotBin = new Uint8Array(await (await R2.get(`${P}bin`)).arrayBuffer());
+check("binary round-trips byte for byte", gotBin.length === 5 && gotBin[4] === 255 && gotBin[0] === 0, JSON.stringify([...gotBin]));
+await R2.put(`${P}streamed`, new ReadableStream({ start(c) { c.enqueue(new Uint8Array([9, 8, 7])); c.close(); } }));
+check("put accepts a ReadableStream", [...new Uint8Array(await (await R2.get(`${P}streamed`)).arrayBuffer())].join(",") === "9,8,7");
+
+// ── ranged reads ────────────────────────────────────────────────────────────
+await R2.put(`${P}long.txt`, "0123456789");
+check("a range read returns just that range",
+  (await (await R2.get(`${P}long.txt`, { range: { offset: 2, length: 3 } })).text()) === "234");
+check("a suffix range returns the last N bytes",
+  (await (await R2.get(`${P}long.txt`, { range: { suffix: 3 } })).text()) === "789");
+
+// ── conditional reads ───────────────────────────────────────────────────────
+const cond = await R2.head(`${P}long.txt`);
+const same = await R2.get(`${P}long.txt`, { onlyIf: { etagDoesNotMatch: cond.etag } });
+check("a failed precondition yields an object with NO body rather than a throw",
+  same !== null && same.body === undefined, JSON.stringify(same === null ? null : Object.keys(same)));
+const matched = await R2.get(`${P}long.txt`, { onlyIf: { etagMatches: cond.etag } });
+check("a satisfied precondition yields the body", (await matched.text()) === "0123456789");
+
+// ── keys that exercise the signature ────────────────────────────────────────
+// A canonical request encodes the path segment by segment and leaves the
+// slashes alone. Get that wrong and S3 answers 403 with no explanation — which
+// no amount of testing the shim's SHAPE would catch, only a real request with a
+// key that needs encoding.
+await R2.put(`${P}with space/and+plus.txt`, "encoded");
+check("a key with a space and a plus signs correctly and round-trips",
+  (await (await R2.get(`${P}with space/and+plus.txt`)).text()) === "encoded");
+await R2.put(`${P}unicode/\u00e9\u2014\u65e5.txt`, "utf8 key");
+check("a key with non-ASCII characters signs correctly",
+  (await (await R2.get(`${P}unicode/\u00e9\u2014\u65e5.txt`)).text()) === "utf8 key");
+
+// ── list, with R2's spelling ────────────────────────────────────────────────
+for (let i = 0; i < 5; i++) await R2.put(`${P}page/${String(i).padStart(2, "0")}`, `v${i}`);
+const listed = await R2.list({ prefix: `${P}page/` });
+check("list returns the objects under a prefix", listed.objects.length === 5, String(listed.objects.length));
+check("in lexicographic order",
+  listed.objects.map((o) => o.key.slice(-2)).join(",") === "00,01,02,03,04",
+  listed.objects.map((o) => o.key).join(","));
+check("each object carries size and a Date", listed.objects[0].size === 2 && listed.objects[0].uploaded instanceof Date);
+check("list reports `truncated`, R2's name — not S3's IsTruncated",
+  "truncated" in listed && listed.truncated === false, JSON.stringify(Object.keys(listed)));
+check("and OMITS the cursor when the listing is complete", !("cursor" in listed), JSON.stringify(Object.keys(listed)));
+const page1 = await R2.list({ prefix: `${P}page/`, limit: 2 });
+check("a limited list is truncated and carries a cursor",
+  page1.truncated === true && typeof page1.cursor === "string", JSON.stringify({ t: page1.truncated, c: !!page1.cursor }));
+const page2 = await R2.list({ prefix: `${P}page/`, limit: 2, cursor: page1.cursor });
+check("the cursor continues where the previous page stopped",
+  page2.objects[0].key.endsWith("02"), page2.objects.map((o) => o.key).join(","));
+const delimited = await R2.list({ prefix: P, delimiter: "/" });
+check("a delimiter yields delimitedPrefixes, R2's name for CommonPrefixes",
+  delimited.delimitedPrefixes.includes(`${P}page/`), JSON.stringify(delimited.delimitedPrefixes));
+
+// ── delete ──────────────────────────────────────────────────────────────────
+await R2.delete(`${P}hello.txt`);
+check("delete removes the object", (await R2.head(`${P}hello.txt`)) === null);
+let deleteThrew = null;
+try { await R2.delete(`${P}never-existed`); } catch (e) { deleteThrew = String(e?.message ?? e); }
+check("deleting something that is not there is not an error", deleteThrew === null, String(deleteThrew));
+await R2.delete([`${P}doc.json`, `${P}bin`]);
+check("delete takes an array of keys",
+  (await R2.head(`${P}doc.json`)) === null && (await R2.head(`${P}bin`)) === null);
+
+// Clean up the rest of the run's prefix.
+const left = await R2.list({ prefix: P });
+if (left.objects.length) await R2.delete(left.objects.map((o) => o.key));
+
+console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  R2 over real S3: ${claims} claims`);
+process.exit(bad ? 1 : 0);

@@ -89,3 +89,37 @@ as dead** rather than dropped, so "where did my message go" has an answer.
 One honest gap: Cloudflare's default `contentType` is `"v8"`, meaning structured
 clone. There is no structured-clone wire format available here, so `"v8"` is
 served by JSON. `"text"` and `"bytes"` are exact.
+
+## R2
+
+`r2Bucket({endpoint, bucket, accessKeyId, secretAccessKey, region})` returns an
+`R2Bucket` with `head`, `get`, `put`, `delete` and `list`. R2 is object storage,
+and object storage on Platinum is S3 — the same bucket celld writes its cells
+to — so this is a real S3 client written for a Worker: **SigV4 with
+`crypto.subtle`**, no SDK, no Node built-ins.
+
+The R2 API is not the S3 API, and the differences are the job:
+
+- **a missing object is `null`, not a thrown 404.** Every caller writes
+  `const o = await bucket.get(k); if (!o) …`, and a throwing `get` breaks all of
+  them
+- `get()` returns a body, `head()` does not, and both carry the same metadata
+- `uploaded` is a `Date`; `etag` is **unquoted** and `httpEtag` is **quoted** —
+  both exist because both get used, and mixing them up breaks `If-None-Match`
+- `list()` reports `truncated` and `delimitedPrefixes`, not S3's `IsTruncated`
+  and `CommonPrefixes`, and omits the cursor when the listing is complete
+- a failed `onlyIf` precondition returns an object with no body rather than
+  throwing a 412
+
+The suite runs against the **real MinIO** the celld fleet already uses, which is
+the only way the signing is actually tested: a canonical request that is wrong
+by one character is a 403 with no explanation. Two claims use keys with a space,
+a plus and non-ASCII characters for exactly that reason — the path is encoded
+segment by segment with the slashes left alone, and mutating that to encode the
+whole path at once fails them.
+
+One honest limit: `put()` **buffers** a stream rather than streaming it. SigV4
+hashes the payload, and a stream cannot be hashed without consuming it.
+Streaming uploads need chunked signing, which is a different protocol —
+pretending to stream while buffering underneath would be the dishonest version.
+Multipart upload is not implemented.
