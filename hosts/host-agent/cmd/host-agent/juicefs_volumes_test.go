@@ -1585,3 +1585,142 @@ func TestJuiceFSAttachmentGuardsAreReapedAndStillSerialize(t *testing.T) {
 		t.Fatal("the attachment guard survived its last release")
 	}
 }
+
+// juicefsRunGuestScript executes a generated guest script the way the guest
+// would, against a fake mount table and with mount/umount/sync stubbed so the
+// real classification and control flow are exercised rather than asserted on
+// by substring. It returns stdout, the stubbed calls, and the exit code.
+func juicefsRunGuestScript(t *testing.T, script, procMounts string) (string, []string, int) {
+	t.Helper()
+	if _, err := exec.LookPath("awk"); err != nil {
+		t.Skip("awk is unavailable")
+	}
+	dir := t.TempDir()
+	mounts := filepath.Join(dir, "mounts")
+	if err := os.WriteFile(mounts, []byte(procMounts), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(dir, "calls")
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"mount", "umount", "sync"} {
+		stub := "#!/bin/sh\nprintf '%s %s\\n' " + name + " \"$*\" >> " + calls + "\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The guest runs as root against a real mount path; the test does not, so
+	// the directory creation is satisfied rather than recorded.
+	if err := os.WriteFile(filepath.Join(bin, "mkdir"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", strings.ReplaceAll(script, "/proc/mounts", mounts))
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
+	out, err := cmd.Output()
+	code := 0
+	if err != nil {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatal(err)
+		}
+		code = exitErr.ExitCode()
+	}
+	recorded, readErr := os.ReadFile(calls)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatal(readErr)
+	}
+	return string(out), strings.Split(strings.TrimSpace(string(recorded)), "\n"), code
+}
+
+// A held JuiceFS path must never fall back to the sandbox's own root disk: an
+// unmount there has to leave an unwritable barrier behind, and a later attach
+// has to take exactly that barrier down before it mounts virtio-fs.
+func TestJuiceFSGuestUnmountLeavesAnUnwritableBarrierAndAttachRemovesIt(t *testing.T) {
+	const path = "/mnt/shared"
+	live := "ptsv-abcd " + path + " virtiofs rw,relatime 0 0\n/dev/vda / ext4 rw 0 0\n"
+	held := juicefsHeldPlaceholderSource + " " + path + " tmpfs ro,nosuid,nodev,noexec,size=4k 0 0\n/dev/vda / ext4 rw 0 0\n"
+	bare := "/dev/vda / ext4 rw 0 0\n"
+
+	// 1. A live virtio-fs mount is unmounted and immediately covered by the
+	//    read-only placeholder, in that order and in the same guest command.
+	var scripts []string
+	execFn := func(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
+		if sandboxID != "sbx_held" || len(cmd) != 3 || cmd[0] != "sh" || cmd[1] != "-c" || timeout != 15*time.Second {
+			t.Fatalf("unexpected guest exec: sandbox=%q cmd=%v timeout=%s", sandboxID, cmd, timeout)
+		}
+		scripts = append(scripts, cmd[2])
+		stdout, _, code := juicefsRunGuestScript(t, cmd[2], live)
+		return map[string]any{"exit_code": code, "stdout": stdout}, nil
+	}
+	unmounted, err := juicefsUnmountGuestIfMountedWith(execFn, "sbx_held", path)
+	if err != nil || !unmounted {
+		t.Fatalf("guest unmount was not confirmed: unmounted=%v err=%v", unmounted, err)
+	}
+	if len(scripts) != 1 {
+		t.Fatalf("expected exactly one guest command, got %d", len(scripts))
+	}
+	_, calls, code := juicefsRunGuestScript(t, scripts[0], live)
+	if code != 0 || len(calls) != 3 {
+		t.Fatalf("unmount script did not run cleanly: exit=%d calls=%v", code, calls)
+	}
+	if calls[0] != "sync " || calls[1] != "umount "+path {
+		t.Fatalf("the guest mount was not flushed and unmounted first: %v", calls)
+	}
+	for _, required := range []string{"-t tmpfs", "ro,", "nosuid", "nodev", "noexec", "mode=0555", juicefsHeldPlaceholderSource, path} {
+		if !strings.Contains(calls[2], required) {
+			t.Fatalf("the barrier left over the unmounted path is not an unwritable placeholder (%q missing): %v", required, calls[2])
+		}
+	}
+
+	// 2. The placeholder is the proof the guest mount is gone, so a second
+	//    unmount is a no-op and the detach absence proof can still complete.
+	stdout, calls, code := juicefsRunGuestScript(t, scripts[0], held)
+	if code != 0 || stdout != "absent" || len(calls) != 1 || calls[0] != "" {
+		t.Fatalf("replaying the unmount over its own barrier was not a no-op: exit=%d stdout=%q calls=%v", code, stdout, calls)
+	}
+	presentExec := func(mountTable string) func(string, []string, time.Duration) (any, error) {
+		return func(_ string, cmd []string, _ time.Duration) (any, error) {
+			out, _, exit := juicefsRunGuestScript(t, cmd[2], mountTable)
+			return map[string]any{"exit_code": exit, "stdout": out}, nil
+		}
+	}
+	for table, want := range map[string]bool{live: true, held: false, bare: false} {
+		got, err := juicefsGuestMountPresentWith(presentExec(table), "sbx_held", path)
+		if err != nil || got != want {
+			t.Fatalf("guest mount presence for %q was %v (want %v): %v", table, got, want, err)
+		}
+	}
+	// A guest that stacks its own pt-held tmpfs over a live transport must not
+	// be able to hide it from the detach absence proof.
+	if got, err := juicefsGuestMountPresentWith(presentExec(live+held), "sbx_held", path); err != nil || !got {
+		t.Fatalf("a stacked placeholder masked a live virtio-fs transport: present=%v err=%v", got, err)
+	}
+
+	// 3. The attach path removes the placeholder before mounting virtio-fs, and
+	//    touches nothing else that may sit at the target.
+	var mountScript string
+	mountExec := func(_ string, cmd []string, _ time.Duration) (any, error) {
+		mountScript = cmd[2]
+		return map[string]any{"exit_code": 0}, nil
+	}
+	if err := mountSharedVolumeInGuestWith(mountExec, func(time.Duration) {}, "sbx_held", path, "ptsv-abcd", "rw", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, calls, code = juicefsRunGuestScript(t, mountScript, held)
+	if code != 0 || len(calls) != 2 || calls[0] != "umount "+path || !strings.Contains(calls[1], "-t virtiofs") {
+		t.Fatalf("attach did not remove the barrier before mounting virtio-fs: exit=%d calls=%v", code, calls)
+	}
+	foreign := "tmpfs " + path + " tmpfs rw 0 0\n"
+	_, calls, code = juicefsRunGuestScript(t, mountScript, foreign)
+	if code != 0 || len(calls) != 1 || !strings.Contains(calls[0], "-t virtiofs") {
+		t.Fatalf("attach unmounted a mount that is not the agent's own barrier: exit=%d calls=%v", code, calls)
+	}
+
+	// 4. A placeholder is not a managed-volume collision, so a held path stays
+	//    re-attachable.
+	if collision := managedGuestVolumeMountPaths(held); len(collision) != 0 {
+		t.Fatalf("the placeholder is treated as a foreign managed mount: %v", collision)
+	}
+}

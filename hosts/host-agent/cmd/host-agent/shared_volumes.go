@@ -3630,7 +3630,15 @@ func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (
 		mountCommand = "mount -t virtiofs -o ro " + shellQuote(tag) + " " + shellQuote(mountPath)
 	}
 	needle := " " + mountPath + " virtiofs "
-	script := "mkdir -p -- " + shellQuote(mountPath) + " && (grep -F -- " + shellQuote(needle) + " /proc/mounts >/dev/null || " + mountCommand + ")"
+	// A previously held path still carries the agent's read-only tmpfs barrier.
+	// Remove exactly that placeholder first: mounting virtio-fs over it would
+	// succeed but leave the barrier stacked underneath, so a later unmount would
+	// silently reveal an unwritable path instead of a clean detach. Only the
+	// exact pt-held/tmpfs pair is unmounted; anything else the guest put there
+	// is left alone and the mount is allowed to fail loudly.
+	dropPlaceholder := "if awk -v p=" + shellQuote(mountPath) + " '$2 == p { src = $1; fs = $3 } END { exit (src == \"" + juicefsHeldPlaceholderSource + "\" && fs == \"tmpfs\") ? 0 : 1 }' /proc/mounts; " +
+		"then umount " + shellQuote(mountPath) + " || exit 89; fi; "
+	script := "mkdir -p -- " + shellQuote(mountPath) + " && if grep -F -- " + shellQuote(needle) + " /proc/mounts >/dev/null; then :; else " + dropPlaceholder + mountCommand + "; fi"
 	var last map[string]any
 	for attempt := 0; attempt < attempts; attempt++ {
 		r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)

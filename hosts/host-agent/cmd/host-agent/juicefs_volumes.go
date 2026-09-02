@@ -5619,13 +5619,56 @@ func juicefsMountStillLive(m *juicefsVolumeMount) (string, bool) {
 	return api, live
 }
 
+// juicefsHeldPlaceholderSource is the mount source of the read-only tmpfs the
+// agent leaves behind after it unmounts a guest JuiceFS path. It is matched
+// exactly, so nothing else the guest or another subsystem mounts is treated as
+// agent-owned.
+const juicefsHeldPlaceholderSource = "pt-held"
+
+// juicefsHeldPlaceholderMountCommand mounts the unwritable barrier that must
+// cover a JuiceFS mount path the moment its virtio-fs filesystem goes away.
+// Without it the path falls back to the directory underneath, which lives on
+// the sandbox's own root disk: guest writes then succeed, go nowhere a peer or
+// a later attach can ever see, and are lost with the sandbox. A read-only
+// tmpfs turns exactly that silent data loss into EROFS at the first write.
+func juicefsHeldPlaceholderMountCommand(mountPath string) string {
+	return "mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=0555 " + juicefsHeldPlaceholderSource + " " + shellQuote(mountPath)
+}
+
+// juicefsGuestMountStateScript classifies the topmost mount at mountPath as
+// "present" (something is mounted there), "held" (only the agent's own
+// read-only placeholder) or "absent". A virtio-fs entry anywhere in the stack
+// is reported as present even when the guest has covered it, so a guest can
+// never hide a live transport behind its own tmpfs.
+func juicefsGuestMountStateScript(mountPath string) string {
+	return "state=$(awk -v p=" + shellQuote(mountPath) + " '$2 == p { any = 1; src = $1; fs = $3; if ($3 == \"virtiofs\") vfs = 1 } " +
+		"END { if (vfs) print \"present\"; else if (any && src == \"" + juicefsHeldPlaceholderSource + "\" && fs == \"tmpfs\") print \"held\"; " +
+		"else if (any) print \"present\"; else print \"absent\" }' /proc/mounts) || exit 83; "
+}
+
 // juicefsUnmountGuestIfMounted treats only a readable mount table with no
 // matching mount as absence. A command/IO failure is never converted into
 // "already detached", which is what keeps a stale RW guest transport from
 // being overwritten by replay.
+//
+// A successful unmount is always followed by the read-only placeholder. The
+// unmount and the barrier are one step on purpose: any caller that reaches
+// "the guest no longer holds this mount" must also be able to rely on "and the
+// path cannot absorb writes onto the rootfs", including the replay paths that
+// stop after this call because a later cleanup stage stayed uncertain.
 func juicefsUnmountGuestIfMounted(sandboxID, mountPath string) (bool, error) {
-	script := "test -r /proc/mounts || exit 82; if grep -F -- " + shellQuote(" "+mountPath+" ") + " /proc/mounts >/dev/null; then printf present; sync; umount " + shellQuote(mountPath) + "; else printf absent; fi"
-	r, err := guestExec(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
+	return juicefsUnmountGuestIfMountedWith(guestExec, sandboxID, mountPath)
+}
+
+func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (bool, error) {
+	script := "test -r /proc/mounts || exit 82; " + juicefsGuestMountStateScript(mountPath) +
+		"case \"$state\" in " +
+		"absent) printf absent ;; " +
+		"held) printf absent ;; " +
+		"present) sync; umount " + shellQuote(mountPath) + " || exit 84; " + juicefsHeldPlaceholderMountCommand(mountPath) + " || exit 85; printf present ;; " +
+		"*) exit 86 ;; " +
+		"esac"
+	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
 	rm, ok := r.(map[string]any)
 	if err != nil || !ok || exitCodeOf(rm) != 0 {
 		return false, errors.New("guest mount absence/unmount was not confirmed")
@@ -5718,9 +5761,20 @@ func juicefsRemoveAttachmentBase(base, export string) error {
 	return nil
 }
 
+// juicefsGuestMountPresent answers "is the attachment's guest filesystem still
+// there". The agent's own read-only placeholder is the proof that it is not,
+// so it must read as absence: otherwise a held path would both fail every
+// checkpoint readback and permanently block the detach absence proof. A
+// virtio-fs entry at the path is still present even if something is stacked
+// over it, so the placeholder can never mask a live transport.
 func juicefsGuestMountPresent(sandboxID, mountPath string) (bool, error) {
-	script := "test -r /proc/mounts || exit 82; if grep -F -- " + shellQuote(" "+mountPath+" ") + " /proc/mounts >/dev/null; then printf present; else printf absent; fi"
-	r, err := guestExec(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
+	return juicefsGuestMountPresentWith(guestExec, sandboxID, mountPath)
+}
+
+func juicefsGuestMountPresentWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (bool, error) {
+	script := "test -r /proc/mounts || exit 82; " + juicefsGuestMountStateScript(mountPath) +
+		"case \"$state\" in present) printf present ;; held|absent) printf absent ;; *) exit 86 ;; esac"
+	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
 	rm, ok := r.(map[string]any)
 	if err != nil || !ok || exitCodeOf(rm) != 0 {
 		return false, errors.New("guest mount absence is not readable")
@@ -6119,19 +6173,31 @@ func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
 // A fresh guest after a normal sandbox stop has neither mount nor device; that
 // is safe. A readable guest with a leftover vhost-user device is also safe to
 // detach, but an unreadable CH inventory always fences recovery instead.
+// The three failure modes below are deliberately reported as three distinct
+// log lines. They have different operator responses -- an unreachable CH API,
+// a rejected remove-device, and a device CH still advertises after a
+// successful removal -- and collapsing them into the single caller-visible
+// "device cleanup is uncertain" left the actual cause undiagnosable.
 func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	present, err := juicefsCHDevicePresent(api, attachmentID)
 	if err != nil {
+		log.Printf("[host-agent] JuiceFS device cleanup for %s: pre-removal inventory unreadable: %v", attachmentID, err)
 		return errors.New("JuiceFS Cloud Hypervisor device inventory is unavailable")
 	}
 	if !present {
 		return nil
 	}
 	if err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
+		log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
 		return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
 	}
 	present, err = juicefsCHDevicePresent(api, attachmentID)
-	if err != nil || present {
+	if err != nil {
+		log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
+		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+	}
+	if present {
+		log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
 		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
 	}
 	return nil
