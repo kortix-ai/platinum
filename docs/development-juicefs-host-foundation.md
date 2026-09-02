@@ -44,7 +44,17 @@ carrier fingerprint, IAM policy, local rig and live verifier. A Development
 format whose metadata records a bucket-path suffix is refused; migrate it only
 with mounts stopped and an explicit backup/readback plan.
 
-`host-install.sh` and existing-host `deploy-hosts.sh` both use the pinned
+JuiceFS is applied only in `shared_volume_mode=configure`. The host roll
+carries an optional-capability contract with three modes: `preserve` (the
+default, and what every `push` to `main` runs) touches no JuiceFS credential,
+unit or mount; `configure` renders and installs the carrier and converges the
+client prerequisites; `disable` retracts the credential after the control-plane
+feature flag is off, and refuses while any attachment receipt, scoped
+`virtiofsd` or bind export survives. An ordinary binary roll therefore never
+decrypts a JuiceFS profile, never requires `DOTENV_PRIVATE_KEY`, and cannot
+change host JuiceFS state.
+
+`host-install.sh` and a `configure` `deploy-hosts.sh` roll both use the pinned
 JuiceFS CE 1.4.1 installer with the official immutable release archive and
 committed per-architecture SHA-256. They install
 `platinum-juicefs-bootstrap.service` and
@@ -139,11 +149,14 @@ capped at `2^53-1`, active attachments at `100000`, and no paths, IDs,
 filenames, URLs, or credentials appear in the shape. The control plane clears
 absent or partial telemetry rather than retaining a stale healthy status.
 
-Fresh installation and an existing-host Development upgrade both run the same
-idempotent `configure-fusermount-apparmor.sh` helper before enabling the mount
-unit. It reloads Ubuntu's supported `fusermount3` local include for only the
-canonical `/var/lib/platinum/juicefs/dev` root; non-Development rolls do not
-write, enable, disable, or remove any JuiceFS/AppArmor surface.
+Fresh installation and an existing-host Development `configure` roll both run
+the same idempotent `configure-fusermount-apparmor.sh` helper before enabling
+the mount unit, and both run it before either agent binary is replaced, so a
+first-enable failure leaves the running process and its on-disk executable on
+the previous known-good version. It reloads Ubuntu's supported `fusermount3`
+local include for only the canonical `/var/lib/platinum/juicefs/dev` root;
+non-Development rolls, and every `preserve` roll, do not write, enable, disable,
+or remove any JuiceFS/AppArmor surface.
 
 Each attach resolves `/orgs/<org-id>/volumes/<volume-id>/live` and rejects a
 symlinked or escaping subpath. It bind-mounts just that directory into a

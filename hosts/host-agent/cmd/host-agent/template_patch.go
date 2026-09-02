@@ -244,15 +244,42 @@ func assertStagedFileSize(path string) (int64, error) {
 // write load yields only the counter lines (4/4 runs), while a scribbled inode
 // yields "Deleted inode N has zero dtime", "Entry 'x' in /d has deleted/unused
 // inode N", and bitmap differences ALONGSIDE those counters, and still exits 1.
+// `-E no_optimize_extents` IS PART OF THE GATE, not a performance knob, and
+// every caller gets it — see the comment on benignFsckFix's extent-tree
+// alternative for the prod evidence. e2fsck's pass 1E offers to REBALANCE an
+// extent tree that is structurally valid ("Inode N extent tree (at level 1)
+// could be shorter.  Optimize? yes"); with -fy it answers yes, exits 1, and the
+// line lands in a classifier that treats anything it does not recognise as
+// structural damage. The optimization is offered only on sound extents, so it
+// carries zero damage signal for ANY caller, and suppressing it at the source
+// fixes all three call paths at once:
+//
+//   - the backup gate, which refused 475 commands / 1425 attempts on one
+//     sandbox in 9.4h (prod node-1, 2026-08-29/30);
+//   - the RESTORE gate, which has the identical false positive today and would
+//     page 'restore-fsck-repaired' on a perfectly good restored image that
+//     happens to carry this line;
+//   - template.patch, where fsck is a post-debugfs repair step that loses
+//     nothing at all by skipping an optional optimization.
+//
+// It does not weaken the gate. Genuinely damaged extent trees surface as
+// DIFFERENT lines — "invalid extent", dangling directory entries, bitmap
+// damage — and those stay structural and keep paging.
+//
+// VERSION FLOOR: -E no_optimize_extents needs e2fsprogs >= 1.43. An older
+// e2fsck exits 16 (usage), which fsckExt4Command turns into a hard failure for
+// every backup AND every restore on that host. The live fleet runs e2fsck
+// 1.47.0, so this is safe today; it is the one thing to check before this
+// binary is ever deployed onto an older base image.
 func fsckExt4(ext4Path string) (fsckOutcome, error) {
-	return fsckExt4Command(ext4Path, "e2fsck", "-fy", ext4Path)
+	return fsckExt4Command(ext4Path, "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
 }
 
 // fsckExt4Idle gives recurring backup validation the lowest CPU and I/O
 // priority. Restore uses fsckExt4 directly because a user is waiting; a backup
 // is hourly maintenance and must yield to foreground VM work.
 func fsckExt4Idle(ext4Path string) (fsckOutcome, error) {
-	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", ext4Path)
+	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
 }
 
 func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, error) {
@@ -325,6 +352,22 @@ func repairBackupRootfsWith(ext4Path string, run func(string) (fsckOutcome, erro
 // query (scripts/alert-cron.ts). Reworded, all three regress at once — so
 // don't.
 const unfrozenCaptureRefusalPrefix = "backup rootfs integrity gate (unfrozen capture, retrying): "
+
+// frozenCaptureRefusalPrefix marks the OPPOSITE verdict: the filesystem was
+// quiesced across the clone and e2fsck still found corrections a live capture
+// cannot explain, so the corrections are real damage and the refusal pages.
+//
+// Extracted from the format site in the sandbox.backup handler byte-for-byte —
+// the wire text is unchanged, which is what lets the page-dedupe in
+// capture_page_dedupe.go recognise this class without inventing a new one.
+//
+// Unlike its unfrozen sibling this prefix has NO reader outside this binary,
+// verified rather than assumed: buildRetry.ts matches only the unfrozen prefix,
+// and alert-cron.ts excludes on a recorded event kind, not on the message text.
+// The documented three-reader wire contract belongs to the UNFROZEN prefix
+// above; this one is host-local, and the constant exists so it stays that way
+// by construction instead of by two string literals happening to agree.
+const frozenCaptureRefusalPrefix = "backup rootfs integrity gate (FROZEN capture — this is real): "
 
 // isSelfHealingCaptureRefusal reports whether this failed command is an
 // integrity-gate refusal of an UNFROZEN capture — a torn instant of a moving
@@ -400,6 +443,35 @@ var benignFsckFix = regexp.MustCompile(`^(` +
 	// transaction looks like; anything on a bitmap line that is NOT a clean
 	// signed entry stays structural.
 	`|(Block|Inode) bitmap differences:(\s+[+-](\d+|\(\d+--\d+\)))+$` +
+	// NOT A CORRECTION AT ALL — an OPTIMIZATION. e2fsck's pass 1E offers to
+	// rebalance an extent tree that is already structurally valid, so the line
+	// says the tree could be represented in fewer blocks, not that anything is
+	// wrong with it. PROD node-1 2026-08-29/30, sandbox
+	// sbx_01M12R2XWZNZSJHTTF09Y279D1: 475 failed backup commands / 1425
+	// attempts in 9.4h and 1428 Better Stack pages — 100% of that host's alert
+	// volume for the window — every single one carrying the same line:
+	//
+	//   Inode 1247352 extent tree (at level 1) could be shorter.  Optimize? yes
+	//
+	// And it could NEVER self-heal, which is what separates it from every other
+	// entry here. e2fsck runs against a throwaway reflink clone, so the
+	// optimization is discarded with the clone; the live rootfs is untouched and
+	// reproduces the identical line on the next backup, and the one after that,
+	// for ever. The retry that rescues an unfrozen torn capture has nothing to
+	// re-roll.
+	//
+	// -E no_optimize_extents (see fsckExt4) now stops the line being emitted at
+	// all, which is the primary fix. This alternative stays anyway: it documents
+	// the class with the prod line as its evidence, and it keeps the gate
+	// correct if the flag is ever dropped in a refactor or the tool stops
+	// honouring it. With the flag on, this never matches. Without it, the first
+	// pass optimizes the throwaway clone, Structural comes back empty, and
+	// repairBackupRootfsWith's second pass verifies clean.
+	//
+	// Prefix match is enough: benignFsckFix is `^(`-anchored and the `-y`
+	// answer echo ("  Optimize? yes") trails on the same line. Both wordings in
+	// the class are covered — 1.47 emits "shorter", older builds "narrower".
+	`|Inode \d+ extent tree \(at level \d+\) could be (shorter|narrower)\.` +
 	`)`)
 
 // fsckNoiseLine matches e2fsck's own scaffolding — banners, pass headers, the

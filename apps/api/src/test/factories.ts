@@ -78,6 +78,15 @@ export async function makeHost(
 // present it lands in payload.templateId (the column has no FK — host_commands
 // .payload is opaque jsonb). Supports both maxAttempts (#190 retry-fencing) and
 // finishedAt (#192 stall-detector timing).
+//
+// `attempts` is settable because the pair (attempts, max_attempts) is now a
+// LOAD-BEARING FACT, not bookkeeping: claimDueBackups (reconciler.ts) reads
+// `attempts >= max_attempts` to tell a chain that ran out of retries from one
+// the retry machinery declined to retry at all — the auto-stop race finalizes on
+// attempt 1 of 3 and must NOT back a sandbox off its backups. A fixture that
+// cannot express "attempt 1 of 3" cannot test either side of that, and the
+// column's default of 0 makes the silent direction the wrong one: a backoff test
+// written without it asserts against a row no production path ever produces.
 export async function makeHostCommand(
   pg: PG,
   rel: { hostId: string; templateId?: string | null; sandboxId?: string | null },
@@ -87,16 +96,19 @@ export async function makeHostCommand(
     status?: string;
     createdAt?: Date;
     finishedAt?: Date | null;
+    attempts?: number;
     maxAttempts?: number;
+    errorMessage?: string | null;
   } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('cmd_test');
   const payload = rel.templateId ? { templateId: rel.templateId } : {};
   await pg`INSERT INTO host_commands
-           (id, host_id, sandbox_id, op, payload, status, created_at, finished_at, max_attempts)
+           (id, host_id, sandbox_id, op, payload, status, created_at, finished_at, attempts, max_attempts, error_message)
            VALUES (${id}, ${rel.hostId}, ${rel.sandboxId ?? null}, ${opts.op ?? 'template.build_from_image'},
                    ${pg.json(payload)}, ${opts.status ?? 'pending'},
-                   ${opts.createdAt ?? new Date()}, ${opts.finishedAt ?? null}, ${opts.maxAttempts ?? 1})`;
+                   ${opts.createdAt ?? new Date()}, ${opts.finishedAt ?? null},
+                   ${opts.attempts ?? 0}, ${opts.maxAttempts ?? 1}, ${opts.errorMessage ?? null})`;
   return id;
 }
 
