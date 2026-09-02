@@ -1,0 +1,168 @@
+// A QUEUE THAT LOSES MESSAGES IS WORSE THAN NO QUEUE.
+//
+// The Cloudflare semantics that matter are not send and receive. They are what
+// happens when the consumer misbehaves:
+//
+//   a consumer that RETURNS normally implicitly acks everything it did not
+//   explicitly retry — so a handler that forgets to ack does not loop forever
+//
+//   a consumer that THROWS retries everything it did not explicitly ack — so a
+//   crash is not silent data loss
+//
+// Backwards, either one is a data-loss bug that only appears under failure,
+// which is the condition nobody tests by hand. Both directions are claimed here.
+import { handleQueueDelivery, queueProducer } from "../queue.js";
+import { QueueStore } from "../queue-store.js";
+import { makeNamespace } from "./do-harness.mjs";
+
+let bad = 0, claims = 0;
+const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const threw = async (fn) => { try { await fn(); return null; } catch (e) { return String(e?.message ?? e); } };
+
+// The consumer under test is swapped per scenario; SELF routes deliveries to it
+// exactly as a service binding would.
+let consumer = async () => {};
+let seen = [];
+const env = {};
+const self = {
+  fetch: async (url, init) =>
+    (await handleQueueDelivery(new Request(url, init), (batch, e, c) => consumer(batch, e, c), env, {}))
+    ?? new Response("not found", { status: 404 }),
+};
+// The store reaches its consumer through env.SELF, so the namespace is built
+// with the Worker in that slot.
+const nsWithSelf = makeNamespace(QueueStore, { SELF: self });
+const Q = queueProducer(nsWithSelf, "jobs", { maxBatchSize: 10, maxRetries: 3 });
+const store = () => nsWithSelf.get(nsWithSelf.idFromName("queue:jobs"));
+const peek = async () => await (await store().fetch("http://queue/peek", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+const deliver = async (now = Date.now()) =>
+  await (await store().fetch("http://queue/deliver", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ now }) })).json();
+
+// ── the round trip, and the batch's shape ───────────────────────────────────
+consumer = async (batch) => { seen.push(batch); };
+await Q.send({ job: "resize", id: 1 });
+check("a send returns before delivery — the message is queued, not called",
+  seen.length === 0 && (await peek()).depth === 1);
+await deliver();
+check("the message is delivered to the queue() handler", seen.length === 1, JSON.stringify(seen.length));
+const b = seen[0];
+check("the batch carries the queue name", b.queue === "jobs", b.queue);
+check("the body round-trips as a structured value, not a string",
+  b.messages[0].body.job === "resize" && b.messages[0].body.id === 1, JSON.stringify(b.messages[0].body));
+check("ATTEMPTS STARTS AT 1 on first delivery, not 0", b.messages[0].attempts === 1, String(b.messages[0].attempts));
+check("timestamp is a Date, not a string", b.messages[0].timestamp instanceof Date, typeof b.messages[0].timestamp);
+check("each message has an id", typeof b.messages[0].id === "string" && b.messages[0].id.length > 0);
+check("a handler that returned normally leaves the queue empty", (await peek()).depth === 0);
+
+// ── the two failure rules ───────────────────────────────────────────────────
+seen = [];
+consumer = async () => { throw new Error("consumer exploded"); };
+await Q.send({ job: "boom" });
+await deliver();
+check("A CONSUMER THAT THROWS DOES NOT LOSE THE MESSAGE", (await peek()).depth === 1, JSON.stringify(await peek()));
+check("and the retry counts as an attempt", (await peek()).messages[0].attempts === 1);
+
+consumer = async (batch) => { batch.messages[0].ack(); throw new Error("exploded after acking"); };
+await deliver();
+check("a message explicitly acked before a throw is NOT retried", (await peek()).depth === 0, JSON.stringify(await peek()));
+
+// The other direction: returning normally without acking must not loop.
+seen = [];
+consumer = async () => { /* touches nothing */ };
+await Q.send({ job: "implicit" });
+await deliver();
+check("a handler that returns without acking implicitly acks — no infinite loop",
+  (await peek()).depth === 0, JSON.stringify(await peek()));
+
+// ── explicit retry, with a delay ────────────────────────────────────────────
+let attemptsSeen = [];
+consumer = async (batch) => { attemptsSeen.push(batch.messages[0].attempts); batch.messages[0].retry({ delaySeconds: 30 }); };
+await Q.send({ job: "retry-me" });
+const t0 = Date.now();
+await deliver(t0);
+check("an explicitly retried message stays queued", (await peek()).depth === 1);
+const afterRetry = await peek();
+check("and becomes invisible for the delay it asked for",
+  afterRetry.messages[0].visible_at >= t0 + 30_000, `visible_at ${afterRetry.messages[0].visible_at - t0}ms out`);
+await deliver(t0 + 1000);
+check("so a delivery before the delay elapses does not see it", attemptsSeen.length === 1, JSON.stringify(attemptsSeen));
+await deliver(t0 + 31_000);
+check("and one after it does", attemptsSeen.length === 2, JSON.stringify(attemptsSeen));
+check("with attempts incremented", attemptsSeen[1] === 2, JSON.stringify(attemptsSeen));
+
+// ── max retries, then dead-lettered rather than dropped ─────────────────────
+consumer = async (batch) => { batch.retryAll(); };
+let now = Date.now() + 1e6;
+for (let i = 0; i < 4; i++) { await deliver(now); now += 1000; }
+const dl = await peek();
+check("a message that exhausts its retries leaves the queue", dl.depth === 0, JSON.stringify(dl.messages));
+check("AND IS RECORDED AS DEAD, not silently dropped — 'where did it go' has an answer",
+  dl.dead.length >= 1 && dl.dead[0].attempts >= 3, JSON.stringify(dl.dead));
+
+// ── batching, ordering and ackAll ───────────────────────────────────────────
+seen = [];
+consumer = async (batch) => { seen.push(batch.messages.map((m) => m.body.n)); batch.ackAll(); };
+await Q.sendBatch(Array.from({ length: 12 }, (_, n) => ({ body: { n } })));
+await deliver();
+check("a batch is capped at maxBatchSize", seen[0].length === 10, String(seen[0].length));
+check("messages arrive in the order they were sent", seen[0].join(",") === "0,1,2,3,4,5,6,7,8,9", seen[0].join(","));
+await deliver();
+check("the remainder arrives in the next batch", seen[1].join(",") === "10,11", (seen[1] ?? []).join(","));
+check("ackAll clears the queue", (await peek()).depth === 0);
+
+// ── retryAll after a partial ack ────────────────────────────────────────────
+seen = [];
+consumer = async (batch) => { batch.messages[0].ack(); batch.retryAll(); };
+await Q.sendBatch([{ body: { n: 1 } }, { body: { n: 2 } }]);
+await deliver();
+check("retryAll overrides an earlier ack — the last call wins, as in Cloudflare",
+  (await peek()).depth === 2, JSON.stringify(await peek()));
+consumer = async (batch) => { batch.ackAll(); };
+await deliver(Date.now() + 1);
+
+// ── delays on send ──────────────────────────────────────────────────────────
+seen = [];
+consumer = async (batch) => { seen.push(batch.messages.map((m) => m.body.n)); batch.ackAll(); };
+const t1 = Date.now();
+await Q.send({ n: "later" }, { delaySeconds: 60 });
+await deliver(t1);
+check("a delayed message is not delivered early", seen.length === 0, JSON.stringify(seen));
+await deliver(t1 + 61_000);
+check("and is delivered once its delay elapses", seen.length === 1, JSON.stringify(seen));
+
+// ── content types ───────────────────────────────────────────────────────────
+seen = [];
+consumer = async (batch) => { seen.push(batch.messages[0]); batch.ackAll(); };
+await Q.send("plain words", { contentType: "text" });
+await deliver();
+check('contentType "text" round-trips a string', seen[0].body === "plain words", JSON.stringify(seen[0].body));
+await Q.send(new Uint8Array([1, 2, 250]).buffer, { contentType: "bytes" });
+await deliver(Date.now() + 1);
+check('contentType "bytes" round-trips an ArrayBuffer',
+  seen[1].body instanceof ArrayBuffer && new Uint8Array(seen[1].body)[2] === 250, String(seen[1].body?.constructor?.name));
+
+// ── the limits Cloudflare enforces ──────────────────────────────────────────
+// The limit is reported in BYTES, as Cloudflare reports it — 131072, not "128 KB".
+check("a message over 128 KB is rejected",
+  /exceeds limit of 131072 bytes/.test(await threw(() => Q.send({ pad: "x".repeat(200_000) })) ?? ""));
+check("a batch over 100 messages is rejected",
+  /100/.test(await threw(() => Q.sendBatch(Array.from({ length: 101 }, () => ({ body: {} })))) ?? ""));
+check("a delay beyond 12 hours is rejected",
+  /12 hours/.test(await threw(() => Q.send({}, { delaySeconds: 43_201 })) ?? ""));
+check("a negative delay is rejected", /Invalid delaySeconds/.test(await threw(() => Q.send({}, { delaySeconds: -1 })) ?? ""));
+check('an unknown contentType is rejected', /Unsupported contentType/.test(await threw(() => Q.send({}, { contentType: "yaml" })) ?? ""));
+
+// ── the alarm is what makes it durable ──────────────────────────────────────
+// Delivery is alarm-driven, not request-driven: a send commits a row and arms a
+// wake-up. If it were request-driven, a node dying between send and deliver
+// would lose the message.
+consumer = async (batch) => { seen.push("via-alarm"); batch.ackAll(); };
+seen = [];
+await Q.send({ job: "alarmed" });
+check("sending arms an alarm", store().alarmAt !== null, String(store().alarmAt));
+await nsWithSelf.settle();
+check("and the alarm alone delivers the message", seen.includes("via-alarm"), JSON.stringify(seen));
+check("leaving the queue empty", (await peek()).depth === 0);
+
+console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the queue behaves like Cloudflare's: ${claims} claims`);
+process.exit(bad ? 1 : 0);
