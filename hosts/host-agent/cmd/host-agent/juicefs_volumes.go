@@ -3881,7 +3881,14 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		if err != nil || juicefsReady(c, r.NamespaceFingerprint) != nil || !juicefsGitRuntimeHealthy(c) {
 			return nil, errors.New("Git reconstruction cannot verify capability")
 		}
-		bare, err := juicefsGitOpenBare(context.Background(), c, r.ProjectID, r.OrganizationID)
+		// Every git process here runs against the shared JuiceFS FUSE mount, and
+		// WaitDelay never fires without a deadline. An unbounded reconstruction
+		// therefore parks the whole volume.juicefs_status command behind a
+		// wedged mount for ever, which is precisely what the status command
+		// exists to escape.
+		bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
+		defer cancelBare()
+		bare, err := juicefsGitOpenBare(bareCtx, c, r.ProjectID, r.OrganizationID)
 		if err != nil {
 			return nil, err
 		}
@@ -3893,7 +3900,9 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		if r.CommandOp == "volume.juicefs_git_merge" {
 			expectedRef = "refs/heads/" + r.TargetBranch
 		}
-		commit, tree, found, err := juicefsGitFindOperationCommit(context.Background(), bare, kind, stableID, r.OperationID, expectedRef)
+		findCtx, cancelFind := juicefsGitBoundedContext(juicefsGitReadBound)
+		defer cancelFind()
+		commit, tree, found, err := juicefsGitFindOperationCommit(findCtx, bare, kind, stableID, r.OperationID, expectedRef)
 		if err != nil || !found {
 			return nil, errors.New("Git reconstruction operation marker is unavailable")
 		}
