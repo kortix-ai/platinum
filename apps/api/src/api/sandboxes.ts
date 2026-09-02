@@ -5169,7 +5169,56 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped' }, 503);
       }
     }
-    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
+    // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
+    // `deleted_at IS NULL`, but everything between there and here can WAIT:
+    // sandbox.unarchive inline for up to UNARCHIVE_INLINE_WAIT_MS (45 s), and
+    // sandbox.fetch_snap for the same again. A DELETE that lands inside that
+    // window sets state='stopping' + deleted_at and enqueues sandbox.delete —
+    // and an unconditional UPDATE here overwrites that tombstone, so the start
+    // is queued BEHIND the delete against a sandbox that is being destroyed.
+    //
+    // Both of today's production error pages are this, and they are the only
+    // two in 14 days (prod, 2026-09-02):
+    //
+    //   05:09:32 unarchive → 05:09:41 DELETE → 05:10:07 unarchive done,
+    //   start enqueued 267 ms later → host ran the delete first →
+    //     [failed_start] read stop-meta: open …/stop-snap/stop-meta.json: ENOENT
+    //   06:57:47 unarchive → 06:58:02 DELETE → 06:58:23 unarchive done,
+    //   start enqueued 282 ms later →
+    //     [cmd_failed] guest IP 10.42.2.26 is already reserved on this host
+    //
+    // Which of the two errors comes out is a coin-toss on what the delete had
+    // torn down by the time the start ran — the jaildir or only the address.
+    // Neither is a defect worth a page: the sandbox is gone because its owner
+    // asked for it to be gone. The defect is that we queued the start at all.
+    //
+    // Conditional on the claim states as well as the tombstone: this route owns
+    // the row only while its own claim stands, and a stuck-'starting' reap or a
+    // concurrent lifecycle transition means someone else owns it now. Same
+    // shape as the migrate hand-off in /resume, which has always done this.
+    //
+    // BOTH claim states, because the atomic claim above lands the row on
+    // 'unarchiving' for an archived box and 'starting' for every other one, and
+    // sandbox.unarchive completes with a result and NO sandboxStateUpdate — so
+    // nothing moves an unarchived row to 'starting' before this line. Matching
+    // only 'starting' would refuse every archived start, which is precisely the
+    // path that races a delete.
+    const stillOurs = await db.execute(sqlExpr`
+      UPDATE ${sandboxes}
+         SET state = 'starting', lifecycle_claimed_at = NOW()
+       WHERE id = ${id} AND state IN ('starting', 'unarchiving') AND deleted_at IS NULL
+       RETURNING id`);
+    if (!(stillOurs as any[]).length) {
+      // Give back whatever this request booked — schedule() for a cross-host
+      // move, reserveCapacity() for an in-place start — exactly as the enqueue
+      // failure below does. The row itself is NOT touched: the delete owns it
+      // now, and writing 'stopped' over its tombstone would resurrect a sandbox
+      // the user destroyed.
+      await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
+      invalidateSbx(id);
+      console.warn(`[start] ${id}: claim lost during unarchive/fetch wait (deleted or re-claimed) — not enqueueing start`);
+      return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     invalidateSbx(id);
     // Carry snap_refs (CAS chunk manifests) so the host can fetch the rootfs +
     // memory snapshot from S3 when the local stop-snap dir is missing (host
@@ -6410,7 +6459,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'sandbox host is not configured for this Shared Volume namespace', code: 'shared_volume_host_incompatible', state: 'stopped' }, 503);
       }
     }
-    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
+    // Same tombstone re-check as /start, for the same reason: this route also
+    // waits inline on sandbox.unarchive (UNARCHIVE_INLINE_WAIT_MS), and a
+    // DELETE landing inside that window must not have its tombstone overwritten
+    // by an unconditional 'starting'. See the long note at the /start claim.
+    //
+    // Nothing to unbook here: on this path the box stays on its source host and
+    // no capacity was reserved by this request — the only bookings /resume makes
+    // are schedule()'s for a cross-host move, and that branch returns above.
+    //
+    // 'unarchiving' is accepted for the same reason as in /start: the claim above
+    // lands an archived box there and the unarchive completion never moves it.
+    const stillOurs = await db.execute(sqlExpr`
+      UPDATE ${sandboxes}
+         SET state = 'starting', lifecycle_claimed_at = NOW()
+       WHERE id = ${id} AND state IN ('starting', 'unarchiving') AND deleted_at IS NULL
+       RETURNING id`);
+    if (!(stillOurs as any[]).length) {
+      invalidateSbx(id);
+      console.warn(`[resume] ${id}: claim lost during unarchive wait (deleted or re-claimed) — not enqueueing start`);
+      return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     invalidateSbx(id);
     // Carry snap_refs into the start command. Lets the host-agent
     // fetch the rootfs + memory snapshot from S3 if the local

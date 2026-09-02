@@ -4470,12 +4470,19 @@ func handle(ctx context.Context, c hostCommand) {
 		// signature still pages immediately, and every suppressed occurrence is still
 		// written to the journal.
 		//
+		// AND the guest-address refusal, on the same mirror argument as the tenant
+		// build fault: the CP files it warn (start_replace_needed) and re-places the
+		// box on a host where the address is free, so a page here can only tell
+		// on-call about work the next start already does. See
+		// isGuestIPConflictRefusal.
+		//
 		// Evaluated LAST, and only via &&'s short-circuit, so the window is opened
 		// only for a refusal that would genuinely have paged: recording a page that
 		// another predicate then silenced would start a 6h silence nobody was told
 		// about.
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
-			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) {
+			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
+			!isGuestIPConflictRefusal(errMsg) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {

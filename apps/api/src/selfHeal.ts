@@ -392,6 +392,28 @@ export async function launchHandover(reason: string): Promise<boolean> {
  * answer different questions: the pressure alert says "memory is high", this
  * says "the CP just replaced itself". The FREQUENCY of this one is the health
  * metric for the leak — handoverCountLast24h is the number that must be watched.
+ *
+ * WHICH IS WHY IT DOES NOT PAGE UNTIL THE FREQUENCY SAYS SOMETHING.
+ *
+ * A handover is the self-heal WORKING: the peer is health-gated, binds :3000
+ * alongside this instance via SO_REUSEPORT, and this one drains — no request is
+ * dropped and there is no window with zero listeners. Waking someone for a
+ * mitigation that succeeded asks them to watch a number they cannot act on one
+ * sample at a time, and it does it at the mitigation's own cadence.
+ *
+ * Measured, prod 2026-09-02 (/var/lib/platinum/cp-handover.json): six handovers
+ * — 09:52, 14:00, 14:29, 14:59, 15:28, 16:01 — six production Error pages, all
+ * of them a self-heal that worked, and the last four inside 90 minutes. The
+ * budget was then EXHAUSTED (MAX_PER_DAY = 6), which is decideHandover's
+ * "the leak has outrun this mitigation and must be escalated, not masked
+ * further" — and that state reached a console.log and nothing else. The channel
+ * was loud for every non-event and silent for the only event.
+ *
+ * So: 'warning' while the budget still covers us, 'error' on the handover that
+ * consumes the LAST slot. That page is the honest one — it says the next climb
+ * will not be mitigated and the cgroup OOM kill is what is left underneath —
+ * and it fires exactly once per rolling window rather than once per handover.
+ * announceBudgetExhausted below covers the climbs after it.
  */
 export function announceHandover(args: {
   usedBytes: number;
@@ -423,6 +445,62 @@ export function announceHandover(args: {
       fractionOfLimit: limitBytes ? +(usedBytes / limitBytes).toFixed(3) : 0,
       uptimeSec: Math.round(uptimeMs / 1000),
       handoverCountLast24h: countLast24h,
+      budgetExhausted: countLast24h >= MAX_PER_DAY,
     },
+    // The handover that spends the last slot is the one worth waking someone
+    // for: from here the leak is uncovered until the window rolls forward.
+    countLast24h >= MAX_PER_DAY ? 'error' : 'warning',
+  );
+}
+
+/**
+ * The self-heal has given up: over the handover line, but the 24h budget is
+ * spent, so nothing will be done about it.
+ *
+ * This is the state decideHandover describes as "must be escalated, not masked
+ * further", and until now it existed only as a console.log inside memoryWatch's
+ * "over the line but not handing over" branch — so the six pages on 2026-09-02
+ * covered every handover that WORKED and stopped precisely when the mitigation
+ * stopped working. cp.memory.pressure does not cover the gap either: it fires on
+ * level TRANSITIONS, so a CP that is already at its top band and staying there
+ * announces nothing.
+ *
+ * Deliberately its own fingerprint rather than a field on the handover alert:
+ * "the CP replaced itself" and "the CP can no longer replace itself" are
+ * different pages with different actions, and grouping them would let the
+ * frequent one bury the rare one.
+ *
+ * The caller rate-limits it (BUDGET_ALERT_INTERVAL_MS) — the condition is
+ * re-evaluated every 30 s sample and would otherwise page at that cadence for as
+ * long as the CP stays over the line, which is the exact storm this whole change
+ * is undoing.
+ */
+export function announceBudgetExhausted(args: {
+  usedBytes: number;
+  limitBytes: number;
+  triggerBytes: number;
+  reason: string;
+  countLast24h: number;
+}): void {
+  const { usedBytes, limitBytes, triggerBytes, reason, countLast24h } = args;
+  capabilityLost(
+    'cp.memory.selfheal_exhausted',
+    `the control plane is over its handover line and the self-heal will NOT act: ${reason}. ` +
+      `Memory is at ${(usedBytes / GB).toFixed(2)} GB against a ${(limitBytes / GB).toFixed(2)} GB cgroup ` +
+      `limit, past the ${(triggerBytes / GB).toFixed(2)} GB line, and ${countLast24h} handovers have ` +
+      `already been spent of the ${MAX_PER_DAY} allowed per rolling 24h. WHAT THIS MEANS: the graceful ` +
+      `blue-green handover is no longer available, so the next time this instance reaches MemoryMax the ` +
+      `cgroup OOM killer takes it (OOMPolicy=kill) and Restart=always brings it back in ~2 s with ` +
+      `in-flight requests DROPPED rather than drained. Nothing is down right now — this is the warning ` +
+      `before that, and it is the escalation the budget cap exists to force. The budget frees a slot as ` +
+      `the oldest attempt ages out of the 24h window, so the CP may self-heal again on its own; that is ` +
+      `a reprieve, not a fix. TRIAGE: start from the [mem] lines (rss vs heapUsed vs inFlight) and the ` +
+      `cp.memory.pressure alert's notes — a flat heapUsed under a climbing rss means NATIVE growth, and ` +
+      `no JS-side queue bounding will touch it.`,
+    { usedBytes, limitBytes, triggerBytes,
+      rssGb: +(usedBytes / GB).toFixed(2),
+      triggerGb: +(triggerBytes / GB).toFixed(2),
+      handoverCountLast24h: countLast24h,
+      maxPerDay: MAX_PER_DAY },
   );
 }
