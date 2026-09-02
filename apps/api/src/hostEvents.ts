@@ -199,13 +199,31 @@ const lastCapture = new Map<string, { at: number; suppressed: number }>();
 // something, and the CP's only lever (freeTempSpaceInvm, reconciler §disk) is a
 // /tmp sweep that cannot reclaim the tenant's own data.
 //
-// MEASURED, prod 2026-09-02: 71 vm_disk_pressure events over five days, ALL of
-// them one sandbox (sbx_01M12R2XWZ…) sitting between 86% and 100%. In the same
-// five days the self-heal ran five times and freed 140 KB in total, two of those
-// runs freeing nothing at all. The reconciler emits per sandbox once an hour
-// (dedupeWithinMinutes = 60) and the 5-minute per-kind window does not touch
-// that cadence, so it paged roughly hourly, for days, with the same sentence.
-// Better Stack's own "10th occurrence of Error" rollup is the tell.
+// MEASURED, prod, the 7 days to 2026-09-02 — and the first cut of this comment
+// got the number wrong, so here it is split the way severity actually splits it:
+//
+//   69 events  86-94%  severity warn   → never paged (shouldCapture drops warn)
+//    1 event   95%     severity error  → paged, 2026-08-29
+//    1 event   100%    severity error  → paged, 2026-09-02
+//
+// All 71 are the same sandbox, sbx_01M12R2XWZ…, and in that window the in-guest
+// self-heal ran five times and freed 140 KB in total, twice freeing nothing —
+// the disk is full of the tenant's own data and freeTempSpaceInvm only sweeps
+// /tmp. So the box really is stuck, but "71 pages" was wrong: only the ≥95%
+// band pages at all, and it did so twice here.
+//
+// THE FIX IS STILL RIGHT, FOR THE CASE THIS WINDOW HAPPENED NOT TO CONTAIN. The
+// reconciler emits per sandbox once an hour (dedupeWithinMinutes = 60) and the
+// 5-minute per-kind capture window never binds at that cadence — so a box that
+// SITS at 96% pages every hour for as long as it sits there, ~168 times a week,
+// each page carrying the sentence before it. This box spent most of the window
+// at 91%, in the warn band, which is why the count is 2 rather than 168. Better
+// Stack's "10th occurrence of Error" rollup is from the issue's whole lifetime,
+// which is longer than the 7-day host_events retention this was measured over.
+//
+// Worth stating plainly because it bounds the benefit: against the 7 days above
+// this change suppresses NOTHING — 95% and 100% are different bands and both
+// still page. It earns its place on the sustained-critical case, not on this one.
 //
 // So the ROW keeps its hourly cadence — the timeline must stay complete, which
 // is the whole lesson of the sandbox_id dedupe fix above — and only the PAGE is

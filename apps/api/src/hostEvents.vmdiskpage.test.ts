@@ -1,20 +1,31 @@
 // A per-KIND page window is right for a storm and wrong for a SIEGE.
 //
-// PROD, five days to 2026-09-02:
+// PROD, the 7 days to 2026-09-02 — split by severity, because severity is what
+// decides whether anything pages at all:
 //
-//   SELECT sandbox_id, count(*), min(usedPct), max(usedPct)
-//     FROM host_events WHERE kind='vm_disk_pressure' …
-//   → sbx_01M12R2XWZNZSJHTTF09Y279D1 | 71 | 86 | 100      (one row. one box.)
+//   69 events  86-94%  warn   → never paged (shouldCapture drops warn)
+//    1 event   95%     error  → paged, 2026-08-29
+//    1 event   100%    error  → paged, 2026-09-02
 //
-// Seventy-one events, all one sandbox, sitting between 86% and 100% for five
-// days. In the same window the self-heal ran five times and freed 140 KB in
-// total, two of those runs freeing nothing at all — because the disk is full of
-// the TENANT's own data and freeTempSpaceInvm only sweeps /tmp.
+// All 71 are one sandbox, sbx_01M12R2XWZNZSJHTTF09Y279D1, and in that window the
+// in-guest self-heal ran five times and freed 140 KB in total, twice freeing
+// nothing — the disk is full of the TENANT's own data and freeTempSpaceInvm only
+// sweeps /tmp. The first version of this comment said "71 pages"; that was wrong
+// and is corrected here, because a test that misstates its own evidence teaches
+// the next reader to distrust the rest of it.
 //
-// The reconciler emits per sandbox once an hour (dedupeWithinMinutes = 60) and
-// the 5-minute per-kind capture window never binds at that cadence, so it paged
-// roughly hourly, for days, with the same sentence. Better Stack's own rollup
-// said it out loud: "10th occurrence of Error in production".
+// WHAT ACTUALLY JUSTIFIES THE CHANGE is the case this particular window does not
+// contain. The reconciler emits per sandbox once an hour (dedupeWithinMinutes =
+// 60) and the 5-minute per-kind capture window never binds at that cadence, so a
+// box that SITS at 96% pages hourly for as long as it sits there — ~168 times a
+// week, every page carrying the sentence before it. This box spent most of the
+// window at 91%, in the warn band, which is why the count is 2 and not 168.
+// Better Stack's "10th occurrence of Error" rollup spans the issue's lifetime,
+// which is longer than the 7-day host_events retention measured here.
+//
+// So against the 7 days above this change suppresses NOTHING: 95% and 100% are
+// different bands and both still page. That is the honest bound on it, and the
+// band test below is what makes it true rather than a happy accident.
 //
 // The condition is real and stays an error — a guest at 100% is about to fail at
 // everything it does. What changes is only WHO HEARS IT and HOW OFTEN, which is
@@ -118,6 +129,54 @@ describe('every other kind is untouched', () => {
     // always been silent. Nothing here changes that.
     expect(shouldCapture('vm_disk_pressure', 'warn', 1000, SIEGE, 'high').send).toBe(false);
     expect(shouldCapture('host_recovered', 'info', 1000).send).toBe(false);
+  });
+});
+
+describe('replaying the real 7 days, to pin the honest bound', () => {
+  beforeEach(() => _resetCaptureWindows());
+
+  test('the 69 warn events page zero times, before and after this change', () => {
+    // 86-94% is the warn band and shouldCapture drops warn outright. None of
+    // these ever reached anyone, which is most of why "71 pages" was wrong.
+    let paged = 0;
+    const t0 = Date.parse('2026-08-26T00:00:00Z');
+    for (let h = 0; h < 69; h++) {
+      if (shouldCapture('vm_disk_pressure', 'warn', t0 + h * HOUR, SIEGE, 'high').send) paged++;
+    }
+    expect(paged).toBe(0);
+  });
+
+  test('the two real error events BOTH still page — different bands, days apart', () => {
+    // 2026-08-29 at 95% (critical) and 2026-09-02 at 100% (full). A change that
+    // silenced the second would be hiding the box getting WORSE, which is the
+    // one thing in this stream an operator can act on.
+    _resetCaptureWindows();
+    const aug29 = Date.parse('2026-08-29T18:45:45Z');
+    const sep02 = Date.parse('2026-09-02T13:15:25Z');
+    expect(shouldCapture('vm_disk_pressure', 'error', aug29, SIEGE, 'critical').send).toBe(true);
+    expect(shouldCapture('vm_disk_pressure', 'error', sep02, SIEGE, 'full').send).toBe(true);
+  });
+
+  test('and they would page even inside one 24h window', () => {
+    // The two real events are four days apart, so the window alone would have
+    // let both through and this would prove nothing about the BAND key. Compress
+    // them into one hour: the escalation must still be heard.
+    _resetCaptureWindows();
+    const t = 1_000_000;
+    expect(shouldCapture('vm_disk_pressure', 'error', t, SIEGE, 'critical').send).toBe(true);
+    expect(shouldCapture('vm_disk_pressure', 'error', t + HOUR, SIEGE, 'full').send).toBe(true);
+  });
+
+  test('the case it DOES suppress: a box parked in one band for a week', () => {
+    // 168 hourly pages at a steady 96% become 7 — one per rolling day. This is
+    // the whole justification, and it is not in the 7 days measured above.
+    _resetCaptureWindows();
+    const t0 = 2_000_000;
+    let paged = 0;
+    for (let h = 0; h < 168; h++) {
+      if (shouldCapture('vm_disk_pressure', 'error', t0 + h * HOUR, SIEGE, 'critical').send) paged++;
+    }
+    expect(paged).toBe(7);
   });
 });
 
