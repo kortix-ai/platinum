@@ -995,11 +995,154 @@ var juicefsRootMountState = struct {
 	unhealthySuccessive int
 }{fenced: true}
 
+// juicefsAdoptableRecoveryIncident returns the incident already recorded in
+// durable recovery state, or "" when none is open. Ordering is lexicographic so
+// a host that is already carrying more than one unresolved incident converges
+// on the same choice every restart instead of alternating between them.
+func juicefsAdoptableRecoveryIncident() string {
+	adopt := func(candidate string) string {
+		if len(candidate) != 64 {
+			return ""
+		}
+		for _, r := range candidate {
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+				return ""
+			}
+		}
+		return candidate
+	}
+	best := ""
+	consider := func(candidate string) {
+		if candidate = adopt(candidate); candidate != "" && (best == "" || candidate < best) {
+			best = candidate
+		}
+	}
+	scan := func(root string, incidentOf func(string) (string, string, bool)) {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			incident, state, ok := incidentOf(strings.TrimSuffix(entry.Name(), ".json"))
+			if ok && state != "acknowledged" {
+				consider(incident)
+			}
+		}
+	}
+	scan(juicefsRootRecoveryIncidentStateRoot, func(id string) (string, string, bool) {
+		var state juicefsRootRecoveryIncidentState
+		if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(id), &state); err != nil {
+			return "", "", false
+		}
+		return state.IncidentID, state.State, true
+	})
+	// A root incident record is keyed *by* its identifier, so consolidation
+	// cannot re-stamp it the way it re-stamps the quota fences. Whenever one is
+	// open it is therefore the canonical choice: adopting anything else would
+	// leave the filesystem-level record permanently disagreeing with the rest.
+	if best != "" {
+		return best
+	}
+	scan(juicefsQuotaRecoveryStateRoot, func(id string) (string, string, bool) {
+		state, err := juicefsReadQuotaRecoveryState(id)
+		if err != nil {
+			return "", "", false
+		}
+		return state.QuotaRepairIncidentID, state.State, true
+	})
+	scan(juicefsRootRecoveryStateRoot, func(id string) (string, string, bool) {
+		var state juicefsRootRecoveryState
+		if err := readJuiceFSJSON(juicefsRootRecoveryStatePath(id), &state); err != nil {
+			return "", "", false
+		}
+		return state.IncidentID, state.State, true
+	})
+	scan(juicefsGitQuotaRecoveryStateRoot, func(id string) (string, string, bool) {
+		state, err := juicefsReadGitQuotaRecoveryState(id)
+		if err != nil {
+			return "", "", false
+		}
+		return state.QuotaRepairIncidentID, state.State, true
+	})
+	return best
+}
+
+// juicefsConsolidateRecoveryIncidents re-stamps still-open, not-yet-dispatched
+// recovery records that carry a superseded incident onto the adopted one. A
+// host that restarted more than once before this fix already has records under
+// two identifiers for the same unresolved loss; without consolidation the two
+// alternate forever and the control plane's single recovery epoch can never
+// drain either of them. Records that already carry a dispatched operation are
+// never touched: their identifier is half of an in-flight receipt.
+func juicefsConsolidateRecoveryIncidents(adopted string) {
+	if adopted == "" {
+		return
+	}
+	restamped := 0
+	if entries, err := os.ReadDir(juicefsQuotaRecoveryStateRoot); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(entry.Name(), ".json")
+			state, err := juicefsReadQuotaRecoveryState(id)
+			if err != nil || state.State != "required" || state.OperationID != "" ||
+				state.QuotaRepairIncidentID == "" || state.QuotaRepairIncidentID == adopted {
+				continue
+			}
+			state.QuotaRepairIncidentID, state.UpdatedAt = adopted, time.Now().UTC()
+			if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(id), state); err != nil {
+				log.Printf("[juicefs] could not consolidate the RW quota-recovery fence for %s onto the adopted incident: %v", id, err)
+				continue
+			}
+			restamped++
+		}
+	}
+	if entries, err := os.ReadDir(juicefsGitQuotaRecoveryStateRoot); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(entry.Name(), ".json")
+			state, err := juicefsReadGitQuotaRecoveryState(id)
+			if err != nil || state.State != "required" || state.OperationID != "" ||
+				state.QuotaRepairIncidentID == "" || state.QuotaRepairIncidentID == adopted {
+				continue
+			}
+			state.QuotaRepairIncidentID, state.UpdatedAt = adopted, time.Now().UTC()
+			if err := writeJuiceFSJSON(juicefsGitQuotaRecoveryStatePath(id), state); err != nil {
+				log.Printf("[juicefs] could not consolidate the Git quota-recovery fence for %s onto the adopted incident: %v", id, err)
+				continue
+			}
+			restamped++
+		}
+	}
+	if restamped > 0 {
+		log.Printf("[juicefs] consolidated %d superseded recovery record(s) onto the open incident", restamped)
+	}
+}
+
 func juicefsRecoveryIncidentForRoot(previousRootGeneration string) string {
 	juicefsRootMountState.Lock()
 	defer juicefsRootMountState.Unlock()
 	if juicefsRootMountState.incidentID == "" {
-		juicefsRootMountState.incidentID = juicefsOpaqueRecoveryIncident(previousRootGeneration)
+		// Durable recovery records outlive the agent process, but the opaque
+		// incident is salted with the wall clock, so every restart used to mint
+		// a *second* identifier for the one unresolved root-mount loss already
+		// on disk. Both were then reported, and the control plane's single
+		// Development recovery epoch admits exactly one incident: the second
+		// restart escalated the whole namespace to manual_required, which has
+		// no operator exit and fences every organization permanently. Adopt the
+		// incident already on disk; mint only when no recovery is open.
+		if adopted := juicefsAdoptableRecoveryIncident(); adopted != "" {
+			juicefsRootMountState.incidentID = adopted
+			juicefsConsolidateRecoveryIncidents(adopted)
+		} else {
+			juicefsRootMountState.incidentID = juicefsOpaqueRecoveryIncident(previousRootGeneration)
+		}
 	}
 	return juicefsRootMountState.incidentID
 }

@@ -190,6 +190,39 @@ for (const [label, record] of childRecorders) {
     expect(epoch?.state).toBe('quiescing');
   });
 
+  // The live rig proved this one. An agent restart re-derives its durable
+  // fences under a freshly minted incident id, so the host reports the root
+  // incident its previous process opened *and* a child signal carrying the new
+  // one. The root recorder dropped the second id under its cooldown, but the
+  // child recorders reached the singleton epoch unguarded and escalated it to
+  // manual_required -- which fences every organization, refuses new volumes
+  // with juicefs_filesystem_recovery_active, and has no operator exit. Two
+  // restarts were enough to brick the whole Development namespace.
+  dbTest(`a ${label} signal from the same host cannot escalate its own live epoch`, async () => {
+    await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    const opened = uniq('opened');
+    await recordJuicefsFilesystemRecoveryIncident(memberHostId, incident(opened));
+    // The identifier a restarted agent process mints for the same open loss.
+    await record(memberHostId, uniq('restart'));
+    const [epoch] = await pg!`SELECT incident_id, source_host_id, state
+                                FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    expect(epoch?.incident_id).toBe(opened);
+    expect(epoch?.source_host_id).toBe(memberHostId);
+    expect(epoch?.state).toBe('quiescing');
+  });
+
+  // The cooldown is an anti-flap window, not an amnesty: a second incident that
+  // is still being reported after it expires is a real operator matter.
+  dbTest(`a ${label} signal still escalates a stale live epoch`, async () => {
+    await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    await recordJuicefsFilesystemRecoveryIncident(memberHostId, incident(uniq('stale')));
+    await pg!`UPDATE juicefs_filesystem_recovery_epochs SET started_at = now() - interval '2 hours'
+                WHERE namespace = 'development'`;
+    await record(memberHostId, uniq('persistent'));
+    const [epoch] = await pg!`SELECT state FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    expect(epoch?.state).toBe('manual_required');
+  });
+
   dbTest(`a ${label} signal cannot fence a filesystem that has never been bootstrapped`, async () => {
     await pg!`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
     await pg!`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;

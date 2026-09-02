@@ -359,6 +359,28 @@ async function hostMayFenceFilesystemRecovery(hostId: string): Promise<boolean> 
  * incident on a host where the filesystem had never been formatted.
  * Check the bootstrap row's STATE, not readyJuicefsConfigFingerprint(): a
  * rotated bootstrap fingerprint must not make genuine incidents refusable. */
+/** A second, different incident id escalates the singleton epoch to
+ * `manual_required`, which needs an operator before any JuiceFS write can
+ * resume anywhere. That is correct for two hosts losing their roots, but one
+ * agent must not reach it by cycling ids: while this host's own epoch is still
+ * young and live, a different id from the same host is dropped rather than
+ * escalated. A genuinely persistent second incident still escalates once the
+ * cooldown has passed.
+ *
+ * The root-incident recorder held this guard inline, but the three child
+ * recorders reached `ensureFilesystemRecoveryEpoch` without it. An agent
+ * restart re-derives its durable fences under a freshly minted incident, so a
+ * single restart made a child signal escalate the epoch its own root incident
+ * had just opened -- fencing every organization with no operator exit. Every
+ * intake path takes the same guard. */
+async function supersededByLiveEpochCooldown(tx: any, hostId: string, incidentId: string): Promise<boolean> {
+  const [live] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+  return !!live && live.sourceHostId === hostId && live.incidentId !== incidentId
+    && ['quiescing', 'repairing', 'reattaching'].includes(live.state)
+    && Date.now() - live.startedAt.getTime() < FILESYSTEM_RECOVERY_INCIDENT_COOLDOWN_MS;
+}
+
 async function assertHostMayOpenFilesystemRecoveryEpoch(hostId: string): Promise<void> {
   const [bootstrapped] = await db.select({ namespace: juicefsFilesystemBootstraps.namespace })
     .from(juicefsFilesystemBootstraps).where(and(
@@ -391,13 +413,7 @@ export async function recordJuicefsFilesystemRecoveryIncident(
     // this host's own epoch is still young and live, a different id from the
     // same host is dropped rather than escalated. A genuinely persistent
     // second incident still escalates once the cooldown has passed.
-    const [live] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
-    if (live && live.sourceHostId === hostId && live.incidentId !== incident.incidentId
-      && ['quiescing', 'repairing', 'reattaching'].includes(live.state)
-      && Date.now() - live.startedAt.getTime() < FILESYSTEM_RECOVERY_INCIDENT_COOLDOWN_MS) {
-      return;
-    }
+    if (await supersededByLiveEpochCooldown(tx, hostId, incident.incidentId)) return;
     const epochResult = await ensureFilesystemRecoveryEpoch(tx, { incidentId: incident.incidentId, sourceHostId: hostId });
     let epoch = epochResult.epoch;
     if (epoch.incidentId !== incident.incidentId || epoch.sourceHostId !== hostId || epoch.state === 'manual_required') return;
@@ -588,6 +604,7 @@ export async function recordJuicefsQuotaRecoverySignals(hostId: string, signals:
       // The global epoch is the first lock in every recovery path. Taking an
       // org advisory first here would deadlock a concurrent Git/project signal
       // which has to inspect the singleton before its sorted org set.
+      if (await supersededByLiveEpochCooldown(tx, hostId, signal.incidentId)) return;
       const epochResult = await ensureFilesystemRecoveryEpoch(tx, { incidentId: signal.incidentId, sourceHostId: hostId });
       const epoch = epochResult.epoch;
       // The root envelope is the durable admission fence. Do not mint a
@@ -700,6 +717,7 @@ export async function recordJuicefsRootRecoverySignals(hostId: string, signals: 
   for (const signal of signals) {
     if (!validRootSignal(signal)) continue;
     await db.transaction(async (tx) => {
+      if (await supersededByLiveEpochCooldown(tx, hostId, signal.incidentId)) return;
       const epochResult = await ensureFilesystemRecoveryEpoch(tx, { incidentId: signal.incidentId, sourceHostId: hostId });
       if (epochResult.epoch.incidentId !== signal.incidentId || epochResult.epoch.sourceHostId !== hostId || epochResult.epoch.state === 'manual_required'
         || !epochResult.epoch.rootsFencedAt) return;
@@ -769,6 +787,7 @@ export async function recordJuicefsGitQuotaRecoverySignals(
     // Lock all reported organizations in a deterministic order before their
     // project rows. The incomplete-manifest fallback below adds every org, so
     // take a global epoch lock first and never reverse project/org ordering.
+    if (await supersededByLiveEpochCooldown(tx, hostId, first.incidentId)) return;
     const epochResult = await ensureFilesystemRecoveryEpoch(tx, { incidentId: first.incidentId, sourceHostId: hostId });
     const epoch = epochResult.epoch;
     if (epoch.incidentId !== first.incidentId || epoch.sourceHostId !== hostId || epoch.state === 'manual_required' || !epoch.rootsFencedAt) return;
