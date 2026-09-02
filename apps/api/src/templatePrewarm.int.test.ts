@@ -30,6 +30,31 @@ const HOST = 'host_prewarm_test';
 const DIR = 'org_prewarmtest__tpl-alpha';
 const ROOTFS = `/var/platinum/data/templates/${DIR}/rootfs.ext4`;
 
+// Verbatim shape of the ENQUEUE-TIME recheck in templatePrewarm.ts.
+//
+// Different predicate from hostLacksRootfs above, and it is the one that broke.
+// The scan below decides WHICH (host, template) pairs are missing; this one
+// re-asks the same question inside the enqueue transaction, under the advisory
+// lock, so the on-demand endpoint and the recurring pass cannot both insert.
+//
+// It is written with `@> jsonb_build_array(jsonb_build_object(...))` rather than
+// the scan's `jsonb_array_elements` expansion, and that is what made it fragile:
+// jsonb_build_object is VARIADIC "any", so it gives parse analysis no coercion
+// target and an untyped parameter never resolves. Sent that way it does not
+// return a wrong answer -- it refuses, with 42P18, on every single row.
+const hostAlreadyHasRootfs = (p: any, dir: string) => p`
+  SELECT (
+    COALESCE(
+      h.metadata->'templatePresence'->'templates',
+      '[]'::jsonb
+    ) @> jsonb_build_array(jsonb_build_object(
+      'name', ${dir}::text,
+      'hasRootfs', true
+    ))
+  ) AS skip
+    FROM hosts h
+   WHERE h.id = ${HOST}`;
+
 // Verbatim shape of the presence check in templatePrewarm.ts.
 const hostLacksRootfs = (p: any, dir: string) => p`
   SELECT h.id
@@ -113,6 +138,39 @@ describe('does this host already have the rootfs?', () => {
   dbTest('a malformed rootfs_path yields NULL and is skipped, not warmed blindly', async () => {
     const [r] = await pg!`SELECT (regexp_match('/no/templates/here', '/templates/([^/]+)/'))[1] AS dir`;
     expect(r.dir).toBeNull();
+  });
+
+  dbTest('THE 2026-08-21 REGRESSION: the recheck must PARSE, not just be correct', async () => {
+    // This assertion is about the statement being accepted at all. An untyped
+    // ${dir} here raises 42P18 "could not determine data type of parameter $1"
+    // before a single row is read, and prewarmTemplates() catches that per row
+    // and console.warn()s it -- so the pass reports nothing, warms nothing, and
+    // looks idle rather than broken. It ran that way in prod for 12 days.
+    //
+    // Executing it at all is the point; the skip value is checked below.
+    await setHost(presence([]));
+    const rows = await hostAlreadyHasRootfs(pg!, DIR);
+    expect(rows.length).toBe(1);
+  });
+
+  dbTest('the recheck agrees with the scan: absent → warm, present → skip', async () => {
+    // Same question as hostLacksRootfs, asked the other way round. If these two
+    // ever disagree the pass enqueues work the recheck then refuses, forever.
+    await setHost(presence([]));
+    expect((await hostAlreadyHasRootfs(pg!, DIR))[0].skip).toBe(false);
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+
+    await setHost(presence([{ name: DIR, hasRootfs: true }]));
+    expect((await hostAlreadyHasRootfs(pg!, DIR))[0].skip).toBe(true);
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
+
+    // Known but unassembled is the 11s case: not a skip.
+    await setHost(presence([{ name: DIR, hasRootfs: false }]));
+    expect((await hostAlreadyHasRootfs(pg!, DIR))[0].skip).toBe(false);
+
+    // A different template present must not satisfy this one.
+    await setHost(presence([{ name: 'org_other__tpl-beta', hasRootfs: true }]));
+    expect((await hostAlreadyHasRootfs(pg!, DIR))[0].skip).toBe(false);
   });
 
   dbTest('missing/!array templatePresence is treated as "has nothing"', async () => {
@@ -259,4 +317,16 @@ test('the main WHERE anti-joins against the presence SET, not against the jsonb'
     .toMatch(/NOT EXISTS\s*\(\s*SELECT 1 FROM presence p WHERE p\.host_id = rh\.id AND p\.dir = hot\.dir\s*\)/);
   expect(src, "the main query reaches into a host's metadata jsonb again — that is the quadratic path")
     .not.toMatch(/CROSS JOIN hot[\s\S]{0,900}metadata->'templatePresence'/);
+});
+
+test('the enqueue-time recheck still casts its bind parameter', () => {
+  // Runs without a database on purpose: the failure this guards is a PARSE
+  // error, so it reproduces anywhere the statement is sent, and the cheapest
+  // place to catch its removal is the source. jsonb_build_object is
+  // VARIADIC "any" and offers no coercion target, so dropping the ::text puts
+  // prewarming back to 42P18 on every row -- silently, because the per-row
+  // catch downgrades it to a console.warn.
+  const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8');
+  expect(src, "jsonb_build_object's 'name' parameter lost its ::text cast — prewarm will 42P18 on every row")
+    .toMatch(/jsonb_build_object\(\s*(?:--[^\n]*\n\s*)*'name',\s*\$\{r\.dir\}::text/);
 });

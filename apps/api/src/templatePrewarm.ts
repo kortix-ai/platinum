@@ -479,7 +479,18 @@ export async function prewarmTemplates(): Promise<void> {
               h.metadata->'templatePresence'->'templates',
               '[]'::jsonb
             ) @> jsonb_build_array(jsonb_build_object(
-              'name', ${r.dir},
+              -- ::text is load-bearing, not tidiness. jsonb_build_object is
+              -- VARIADIC "any", which accepts everything and therefore offers
+              -- the planner no coercion target, so an untyped bind parameter
+              -- stays "unknown" through parse analysis and Postgres refuses the
+              -- statement with 42P18 "could not determine data type of
+              -- parameter $1". postgres.js sends every JS string as OID 0, so
+              -- this fires on EVERY row -- and the per-row catch below turns it
+              -- into a console.warn. PROD: the cast was missing from 2026-08-21
+              -- to 2026-09-02, and prewarming was dead the whole time -- 119,071
+              -- consecutive failures, zero successes, every first create on a
+              -- new template generation back to paying the full ~11 s assembly.
+              'name', ${r.dir}::text,
               'hasRootfs', true
             ))
             OR ${recentTemplateMaterialization(r.template_id, sql`h.metadata`)}
