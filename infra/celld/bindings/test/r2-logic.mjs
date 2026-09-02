@@ -80,6 +80,14 @@ check("binary round-trips byte for byte", gotBin.length === 5 && gotBin[4] === 2
 await R2.put(`${P}streamed`, new ReadableStream({ start(c) { c.enqueue(new Uint8Array([9, 8, 7])); c.close(); } }));
 check("put accepts a ReadableStream", [...new Uint8Array(await (await R2.get(`${P}streamed`)).arrayBuffer())].join(",") === "9,8,7");
 
+// Found by mutate-guards: removing this throw broke no claim, so an object or a
+// number passed as a body was being stored as whatever TextEncoder made of it.
+{
+  const bad = await quiet(() => R2.put(`${P}bad`, { a: 1 }));
+  check("put() refuses a value that is not a string, buffer, blob or stream",
+    /must be a string, ArrayBuffer/.test(bad?.threw ?? ""), JSON.stringify(bad).slice(0, 140));
+}
+
 // ── ranged reads ────────────────────────────────────────────────────────────
 await R2.put(`${P}long.txt`, "0123456789");
 check("a range read returns just that range",

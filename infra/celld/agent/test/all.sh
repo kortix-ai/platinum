@@ -68,7 +68,12 @@ run_suite() {
       return
     fi
   fi
-  RESULTS+=("$name  FAILED: $(grep -E 'FAIL' "$log" | sed 's/\x1b\[[0-9;]*m//g' | head -1 | sed 's/^ *//')")
+  # KEEP THE EVIDENCE. /tmp/suite-<name>.log is overwritten by the next run, so
+  # a suite that fails once in five runs is undiagnosable by the time anyone
+  # looks. This copy is timestamped and survives.
+  local kept="/tmp/celld-failures/${name}-$(date +%Y%m%d-%H%M%S).log"
+  mkdir -p /tmp/celld-failures && cp "$log" "$kept" 2>/dev/null
+  RESULTS+=("$name  FAILED: $(grep -E 'FAIL' "$log" | sed 's/\x1b\[[0-9;]*m//g' | head -1 | sed 's/^ *//')  [kept: ${kept}]")
   FAILED=$((FAILED + 1))
 }
 

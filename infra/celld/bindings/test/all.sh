@@ -13,7 +13,11 @@ run() {
   if "$@" >"$log" 2>&1; then
     RESULTS+=("  ${name}  $(grep -cE '^  ok|PASS' "$log") ok")
   else
-    RESULTS+=("  ${name}  FAILED: $(grep -E 'FAIL' "$log" | head -1 | sed 's/^ *//')")
+    # Timestamped copy, because $log is overwritten by the next run and a rare
+    # failure is undiagnosable by the time anyone reads the summary.
+    kept="/tmp/celld-failures/binding-${name}-$(date +%Y%m%d-%H%M%S).log"
+    mkdir -p /tmp/celld-failures && cp "$log" "$kept" 2>/dev/null
+    RESULTS+=("  ${name}  FAILED: $(grep -E 'FAIL' "$log" | head -1 | sed 's/^ *//')  [kept: ${kept}]")
     FAILED=$((FAILED + 1))
   fi
 }

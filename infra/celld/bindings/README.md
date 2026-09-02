@@ -229,3 +229,29 @@ Kept as prose, not as a coin-toss claim.
 Measured while getting there: delivery after an eviction lands in about **5
 seconds**, and it does not need traffic to wake it — tested with total silence
 for 20 s and with a request every 2 s, both delivered.
+
+## Which guards cannot fail?
+
+`npm run guards` removes every single-line `throw` in this package, one at a
+time, and runs the suites. A guard whose removal breaks nothing is either
+**untested** or **unreachable**, and both are worth knowing.
+
+It was written because the same mistake had been found by hand three times: a
+KV durability claim that wrote and read in one request, a parser matching
+`statFile` that therefore also matched `statFileV2`, a result-size branch no
+tool could reach. Each time the suites stayed green.
+
+Its first run found three survivors, all invalid-value-type refusals Cloudflare
+makes and nothing here checked — `KV.put({})`, a `"bytes"` message with a
+non-buffer body, `R2.put({})`. Each silently stored something like
+`[object Object]`. All three have claims now.
+
+Two honest limits, printed by the tool rather than left implicit:
+
+- **33 multi-line throws are skipped.** Deleting one line of a multi-line
+  statement breaks the parse, and a mutation that fails to compile proves
+  nothing — the suites would "fail" for the wrong reason.
+- **`r2.js` and `sigv4.js` are marked UNAUDITED when no S3 is reachable**,
+  because their suite cannot run. A suite that is not run cannot fail, so every
+  guard it covers would be reported as a survivor. A tool that hunts guards
+  which cannot fail must not have that defect itself.

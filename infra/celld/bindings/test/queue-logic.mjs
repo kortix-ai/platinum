@@ -150,6 +150,13 @@ check("a batch over 100 messages is rejected",
 check("a delay beyond 12 hours is rejected",
   /12 hours/.test(await threw(() => Q.send({}, { delaySeconds: 43_201 })) ?? ""));
 check("a negative delay is rejected", /Invalid delaySeconds/.test(await threw(() => Q.send({}, { delaySeconds: -1 })) ?? ""));
+// Found by mutate-guards: removing this throw broke nothing, so a body that is
+// not a buffer was being base64'd via btoa of whatever String() produced.
+check('contentType "bytes" with a non-buffer body is rejected',
+  /must be an ArrayBuffer or view/.test(await threw(() => Q.send("not a buffer", { contentType: "bytes" })) ?? ""),
+  String(await threw(() => Q.send("not a buffer", { contentType: "bytes" }))));
+check('contentType "text" with a non-string body is rejected',
+  /must be a string/.test(await threw(() => Q.send({ a: 1 }, { contentType: "text" })) ?? ""));
 check('an unknown contentType is rejected', /Unsupported contentType/.test(await threw(() => Q.send({}, { contentType: "yaml" })) ?? ""));
 
 // ── the alarm is what makes it durable ──────────────────────────────────────

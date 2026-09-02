@@ -47,6 +47,15 @@ check("a typed array round-trips byte for byte", back.length === 5 && back[3] ==
 await KV.put("streamed", new ReadableStream({ start(c) { c.enqueue(new Uint8Array([7, 8, 9])); c.close(); } }));
 check("put accepts a ReadableStream", [...new Uint8Array(await KV.get("streamed", "arrayBuffer"))].join(",") === "7,8,9");
 
+// A value KV cannot store is refused with a TypeError, as Cloudflare refuses it.
+// Found by test/mutate-guards.mjs: removing this throw broke no claim, which
+// means a caller passing a number or an object silently stored "[object Object]".
+check("put() refuses a value that is not a string, buffer or stream",
+  /must be a string, ArrayBuffer/.test(await threw(() => KV.put("bad", { a: 1 })) ?? ""),
+  String(await threw(() => KV.put("bad", { a: 1 }))));
+check("and refuses a number, which is the easiest one to pass by accident",
+  /must be a string, ArrayBuffer/.test(await threw(() => KV.put("bad", 42)) ?? ""));
+
 // ── metadata ────────────────────────────────────────────────────────────────
 await KV.put("withmeta", "v", { metadata: { owner: "platinum", n: 3 } });
 const wm = await KV.getWithMetadata("withmeta");
