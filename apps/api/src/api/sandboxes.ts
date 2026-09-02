@@ -6208,6 +6208,29 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       volumeAttachmentManifest: sourceManifest,
     }).onConflictDoNothing();
 
+    // THE SOURCE MUST STILL EXIST. The transaction above verified
+    // `!locked.deletedAt` and then this route WAITED up to 180 s for the
+    // snapshot — a window four times the one that produced the two failed_start
+    // pages on 2026-09-02, and the sandbox.clone below names `sourceSandboxId:
+    // id` and reads that box's jaildir on the host.
+    //
+    // A DELETE inside the wait tears the jaildir down, and the clone then fails
+    // the way #604's own test file records it:
+    //
+    //   host-command sandbox.restore_clone failed: open …: no such file
+    //
+    // The host already defends itself — sandbox.delete defers while another
+    // command is executing on that sandbox — but the CP should not admit the
+    // collision in the first place, and the deferral does not help a delete that
+    // has ALREADY completed during the wait. Checked before reserveCapacity so
+    // the refusal books nothing it would have to give back.
+    const [stillThere] = await db.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state })
+      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (!stillThere || stillThere.deletedAt) {
+      console.warn(`[fork] ${id}: source deleted during the snapshot wait — not cloning from it`);
+      return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
+
     // 2. clone into a new sandbox (same shape, same host for now)
     const newId = `sbx_${ulid()}`;
     // Reserve capacity fail-closed before placing the fork. Snapshot above is

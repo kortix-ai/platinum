@@ -269,3 +269,100 @@ describe('the ordinary path is untouched', () => {
     expect((await row(id)).state).toBe('starting');
   });
 });
+
+// ── /fork: the same class, on a wait FOUR TIMES longer ──────────────────────
+//
+// Found by auditing every inline wait in this file after the /start fix, not by
+// another production page — which is the point of doing the audit.
+//
+// /fork locks the source, verifies `!locked.deletedAt`, enqueues
+// sandbox.snapshot, and then waits up to 180 s for it. It then clones with
+// `sourceSandboxId: id`, which sends the host to the SOURCE's jaildir. A DELETE
+// inside that window tears the jaildir down, and the clone fails the way #604's
+// own test file records it:
+//
+//   host-command sandbox.restore_clone failed: open …: no such file
+//
+// The host defends itself — sandbox.delete defers while another command is
+// executing on that sandbox — but that does not help a delete which COMPLETED
+// during the wait, and the CP should not admit the collision either way.
+
+/** A RUNNING sandbox, which is what /fork requires of its source. */
+async function running(hostId: string): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'running' });
+  sbxIds.push(id);
+  await pg!`
+    UPDATE sandboxes SET state = 'running', internal_ip = '10.42.9.9',
+      vsock_cid = ${900_000 + sbxIds.length}, cpu = 1, ram_mb = 512, disk_gb = 2,
+      region = 'test-dc'
+    WHERE id = ${id}`;
+  return id;
+}
+
+/** Delete the source the moment the host picks up its fork snapshot. */
+function deleteWhenSnapshotAppears(id: string) {
+  let stop = false;
+  const loop = (async () => {
+    while (!stop) {
+      const [cmd] = await pg!`SELECT id FROM host_commands
+                               WHERE sandbox_id = ${id} AND op = 'sandbox.snapshot'
+                                 AND status IN ('pending', 'in_progress') LIMIT 1`;
+      if (cmd) {
+        await del(id);
+        // The host completes the snapshot it was already taking — it knows
+        // nothing about the delete queued behind it.
+        // No manifestHash on purpose: /fork signs the source manifest when one
+        // is present, and snapshotSig.init() is a server-boot concern this
+        // route-level suite does not stand up. Omitting it takes the
+        // 'unsigned-v1' branch, which is a real production path (snapshots
+        // predating the signing wire) and reaches the same clone decision.
+        await pg!`UPDATE host_commands
+                     SET status = 'done', finished_at = now(),
+                         result = '{"sizeBytes":1024,"path":"local://x"}'::jsonb
+                   WHERE id = ${cmd.id}`;
+        return;
+      }
+      await Bun.sleep(5);
+    }
+  })();
+  return async () => { stop = true; await loop; };
+}
+
+const fork = (id: string) => app.request(`/v1/sandboxes/${id}/fork`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+});
+
+describe('POST /:id/fork — a delete during the 180 s snapshot wait', () => {
+  dbTest('does not clone from a source that was deleted mid-wait', async () => {
+    const h = await host();
+    const id = await running(h);
+    const settle = deleteWhenSnapshotAppears(id);
+
+    const res = await fork(id);
+    await settle();
+
+    // No sandbox.clone naming this source. Without the guard the CP queues one
+    // at a jaildir the delete has already removed.
+    const clones = await pg!`SELECT id FROM host_commands
+                              WHERE op = 'sandbox.clone'
+                                AND payload->>'sourceSandboxId' = ${id}`;
+    expect(clones.length).toBe(0);
+    expect(res.status).toBe(404);
+  });
+
+  dbTest('books no capacity for the fork it refused', async () => {
+    const h = await host();
+    const id = await running(h);
+    // The source is 'running' but makeSandbox does not book host capacity, so
+    // this measures the FORK's own reservation and asserts it was given back.
+    const before = await alloc(h);
+    const settle = deleteWhenSnapshotAppears(id);
+    await fork(id);
+    await settle();
+
+    const after = await alloc(h);
+    expect(after.cpu).toBe(before.cpu);
+    expect(after.ram).toBe(before.ram);
+    expect(after.disk).toBe(before.disk);
+  });
+});
