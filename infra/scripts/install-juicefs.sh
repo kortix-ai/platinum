@@ -49,7 +49,12 @@ esac
 if [ -x /usr/local/bin/juicefs ]; then
   installed_checksum=$(sha256sum /usr/local/bin/juicefs | awk '{print $1}')
   if [ "$installed_checksum" = "$binary_checksum" ]; then
-    /usr/local/bin/juicefs version 2>/dev/null | grep -Fq "JuiceFS version $version" || { echo 'JuiceFS verified binary reported an unexpected version' >&2; exit 1; }
+    # Same case-insensitive, boundary-anchored match as the post-install check
+    # below. The `-F "JuiceFS version"` form rejected the genuine pinned
+    # artifact — which prints `juicefs version 1.4.1+2026-07-30.0b90c7d` — so
+    # this fast path failed on exactly the hosts it exists to make fast: every
+    # host that already had the correct, checksum-verified binary.
+    /usr/local/bin/juicefs version 2>/dev/null | grep -Eqi "^juicefs version ${version//./\\.}([^0-9]|$)" || { echo 'JuiceFS verified binary reported an unexpected version' >&2; exit 1; }
     exit 0
   fi
 fi

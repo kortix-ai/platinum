@@ -9,6 +9,17 @@ grep -Eq 'install -m 0755 .*juicefs-with-meta-password\.sh .*/opt/platinum/infra
 ! grep -q '> /etc/platinum/juicefs.env' "$repo/infra/scripts/host-install.sh"
 grep -q 'version=1.4.1' "$repo/infra/scripts/install-juicefs.sh"
 grep -q 'installer is Development-only' "$repo/infra/scripts/install-juicefs.sh"
+# BOTH version checks must tolerate the real binary's output. The CE artifact
+# prints `juicefs version 1.4.1+...` in lowercase with a build suffix; a -F
+# match on "JuiceFS version" rejected it. The post-install check was fixed and
+# the fast path -- taken by every host that already has the right binary -- was
+# not, so a configure roll failed on exactly the hosts that needed no download.
+if grep -q 'grep -Fq "JuiceFS version' "$repo/infra/scripts/install-juicefs.sh"; then
+  echo 'install-juicefs.sh still case-matches "JuiceFS version"; the real binary prints it lowercase' >&2
+  exit 1
+fi
+[ "$(grep -c 'grep -Eqi "\^juicefs version' "$repo/infra/scripts/install-juicefs.sh")" = 2 ] || {
+  echo 'expected both version checks to use the case-insensitive anchored form' >&2; exit 1; }
 grep -q '01ee09a21a9351a465e09906f113845e1c6a19bea70f530e5e2b2125b2dd3b82' "$repo/infra/scripts/install-juicefs.sh"
 ! grep -q 'juicefs format --force' "$repo/infra/scripts/juicefs-bootstrap.sh"
 grep -q 'flock -w 45' "$repo/infra/scripts/juicefs-bootstrap.sh"
