@@ -1353,22 +1353,42 @@ func juicefsRestoreQuotaRecoveryFenceFromDisk() {
 	juicefsRootMountState.Unlock()
 }
 
-// juicefsFencePersistedAttachmentsAtStartup closes the pre-heartbeat window
-// after an agent restart. Attachment records outlive the agent and pin the
-// FUSE mount generation that backed their export. If the current root client
-// differs (or the record is legacy/unreadable), do not establish a fresh
-// baseline and advertise capability: first persist the RW repair fence and
-// leave transport reconciliation to the exact sandbox recovery path.
-func juicefsFencePersistedAttachmentsAtStartup() {
-	c, err := juicefsConfigFromEnv()
-	if err != nil || os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" {
+var errJuiceFSVolumesDisabled = errors.New("JuiceFS host volumes are not enabled")
+
+// juicefsSupervisorCarrier resolves the host carrier for the two entry points
+// that acquire a root-mount baseline. It is a package var only as a narrow test
+// seam: a real carrier demands the exact production mount root and a root-owned
+// metadata CA file, so no unit test can otherwise drive the supervisor at all.
+// Production never replaces it.
+var juicefsSupervisorCarrier = func() (juicefsConfig, error) {
+	if os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" {
+		return juicefsConfig{}, errJuiceFSVolumesDisabled
+	}
+	return juicefsConfigFromEnv()
+}
+
+// juicefsEstablishRootMountBaseline is the single place a process acquires its
+// root-mount baseline: once at agent start, and again on the supervisor's first
+// observation if the agent started before the mount was up.
+//
+// It closes the pre-heartbeat window after an agent restart. Attachment records
+// outlive the agent and pin the FUSE mount generation that backed their export.
+// If the current root client differs (or the record is legacy/unreadable), do
+// not establish a fresh baseline and advertise capability: first persist the RW
+// repair fence and leave transport reconciliation to the exact sandbox recovery
+// path.
+func juicefsEstablishRootMountBaseline() {
+	c, err := juicefsSupervisorCarrier()
+	if err != nil {
 		return
 	}
 	generation, err := juicefsMountGenerationProbe(c)
 	if err != nil {
-		juicefsRootMountState.Lock()
-		juicefsRootMountState.fenced = true
-		juicefsRootMountState.Unlock()
+		// An absent mount is not a durable fence: this process has observed no
+		// root client, so it has admitted nothing over one. The bit would be
+		// overwritten by juicefsRestoreQuotaRecoveryFenceFromDisk at the top of
+		// the next supervisor tick anyway, and capability stays withheld by the
+		// runtime-health gate until a mount is positively healthy.
 		return
 	}
 	states, inventoryErr := juicefsPersistedAttachmentStates()
@@ -1436,7 +1456,7 @@ func juicefsFencePersistedAttachmentsAtStartup() {
 
 func juicefsInitializeRootRecoveryFence() {
 	juicefsRestoreQuotaRecoveryFenceFromDisk()
-	juicefsFencePersistedAttachmentsAtStartup()
+	juicefsEstablishRootMountBaseline()
 }
 
 // juicefsMaybeUnfenceAfterQuotaRepair is called only after an exact strict
@@ -2185,11 +2205,12 @@ func juicefsRecoverRootMount(c juicefsConfig) (string, error) {
 	previousRootGeneration := juicefsRootMountState.generation
 	juicefsRootMountState.Unlock()
 	if juicefsPublicRootGeneration(previousRootGeneration) == "0" {
-		// The supervisor normally establishes a generation before admitting
-		// exports. If an early health failure races that baseline, retain a
-		// nonempty opaque numeric generation so CP can still create a durable
-		// filesystem recovery epoch instead of seeing no incident at all.
-		previousRootGeneration = juicefsAgentRecoveryGeneration
+		// Recovery is only meaningful against an observed baseline; the supervisor
+		// never calls this without one. Fail closed so no future caller can mint an
+		// incident whose previous generation is fabricated from the agent's start
+		// time — such a record is unprovable and unacknowledgeable, and it fences
+		// every volume in every org.
+		return "", errors.New("JuiceFS root recovery requires an observed root generation")
 	}
 	incidentID := juicefsRecoveryIncidentForRoot(previousRootGeneration)
 	attachmentManifestComplete := juicefsMarkPersistedRWAttachmentsForIncident(incidentID, previousRootGeneration)
@@ -2276,13 +2297,13 @@ func juicefsRecoverRootMount(c juicefsConfig) (string, error) {
 // uncertain detach/flush leaves the host fenced (v0/null) for an operator or
 // clean agent restart; it never reuses old bind mounts over a new FUSE client.
 func juicefsObserveRootMountGeneration() {
-	c, err := juicefsConfigFromEnv()
-	if err != nil || os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" {
+	c, err := juicefsSupervisorCarrier()
+	if err != nil {
 		// A rejected carrier is the single most common reason a host silently
 		// never advertises JuiceFS, and it used to produce no output at all —
 		// not in the agent, not in the units, not in the control plane. The
 		// error text names only configuration keys, never their values.
-		if err != nil && os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") == "1" {
+		if !errors.Is(err, errJuiceFSVolumesDisabled) {
 			juicefsLogFenceReason("the host carrier was rejected: " + err.Error())
 		}
 		return
@@ -2318,10 +2339,24 @@ func juicefsObserveRootMountGeneration() {
 		juicefsMaybeUnfenceAfterQuotaRepair(c)
 		return
 	}
-	if juicefsRootMountState.generation == "" && generationErr == nil {
-		juicefsRootMountState.generation = generation
-		juicefsRootMountState.unhealthySuccessive = 0
+	if juicefsRootMountState.generation == "" {
 		juicefsRootMountState.Unlock()
+		// No baseline: this process has not yet observed a root client, so it has
+		// admitted nothing over one and there is no generation to lose. An absent
+		// mount here means "not up yet" (fresh host, unit ordering, a filesystem
+		// that is not bootstrapped) — not a loss. Treating it as a loss opened a
+		// root-recovery incident whose previous generation was fabricated from the
+		// agent's own start time; that record could never be acknowledged and
+		// fenced the fleet-wide filesystem before it existed. Waiting is
+		// fail-closed: capability stays v0 via juicefsRuntimeHealthyUnfenced until
+		// a mount is positively healthy.
+		//
+		// The first observed generation is not adopted blindly either. Persisted
+		// attachment and git-writer records from a prior process may pin an older
+		// client, and that IS a loss: reconcile exactly as agent start does.
+		if generationErr == nil {
+			juicefsEstablishRootMountBaseline()
+		}
 		return
 	}
 	needsRecovery := generationErr != nil || generation != juicefsRootMountState.generation
