@@ -1,0 +1,10 @@
+{
+  "name": "@platinum/celld-bindings",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker bindings celld does not ship, built on the Durable Object primitive it does",
+  "scripts": {
+    "test": "node test/kv-logic.mjs",
+    "kv": "node test/kv-logic.mjs"
+  }
+}
