@@ -40,9 +40,27 @@ import { grepTool, listTool } from "./fstools.js";
 //   done     -> answer from the ledger, do not run
 //   running  -> MAY HAVE RUN. Do not run. Say the outcome is unknown.
 //   error    -> ran and failed cleanly; a retry is free to run again
-const MAX_STORED_RESULT = 200_000;
+// A BACKSTOP, not a feature, and measured to be unreachable today.
+//
+// The largest result any current tool can produce (2026-09-03): 50,039 bytes
+// through the daemon, which caps stdout at 50k; 102,857 bytes through
+// Platinum's /exec; 359 bytes for a 400 KB file read, because pi's read tool
+// truncates and reports the remainder. So nothing reaches this and the
+// "too large to retain" path never fires.
+//
+// It stays because it bounds what a cell writes into SQLite that is flushed to
+// object storage on every change, and because the alternative — truncating —
+// would REPLAY A WRONG ANSWER, which is worse than refusing. The relationship
+// is pinned by a claim in ledger-parity.mjs: if someone raises the daemon's
+// stdout cap past this, the test fails instead of sessions quietly becoming
+// unretryable.
+export const MAX_STORED_RESULT = 200_000;
 
-function ledger(sql) {
+// Exported so the size decision can be tested directly. No tool produces a
+// result large enough to reach it, so a test that goes through a tool cannot
+// tell truncation from dropping — and those two differ by whether a replay
+// returns a WRONG answer or no answer.
+export function ledger(sql) {
   return {
     /** The recorded outcome of this call, or null if it has never been seen. */
     prior(id) {

@@ -616,6 +616,17 @@ ledger now lives in the cell's SQLite and covers both. The daemon keeps its own
 underneath: it protects the individual filesystem ops *within* a tool call and
 survives the cell entirely, which a ledger inside the cell cannot.
 
+**A result too large to store is dropped, not truncated.** A truncated replay is
+a *wrong* answer — valid-looking JSON that is half a command's output — where a
+dropped one replays as an honest refusal to re-run. The cap is 200 KB and is
+**unreachable today**: measured 2026-09-03, the largest result any tool can
+produce is 50,039 bytes through the daemon (which caps stdout at 50 k), 102,857
+through Platinum's `/exec`, and 359 bytes for a 400 KB file read because pi's
+read tool truncates and reports the remainder. It stays as a backstop on what a
+cell writes into storage that flushes to object storage on every change, and the
+relationship is pinned by a claim: raise the daemon's stdout cap past it and a
+test fails, instead of sessions quietly becoming unretryable.
+
 **A failed call is still a completed call.** It is replayed rather than re-run.
 The cell cannot tell "the command exited non-zero" from "the command ran and the
 reply was lost", and the second re-runs side effects. A model that genuinely

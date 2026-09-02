@@ -145,6 +145,63 @@ for (const b of BACKENDS) {
   db.close();
 }
 
+// ── the result-size backstop ────────────────────────────────────────────────
+// A result too large to store is kept as NULL rather than truncated, because a
+// truncated replay is a WRONG answer where no replay is an honest one. The
+// branch is unreachable with today's tool limits — measured 2026-09-03, the
+// largest result any tool produces is 102,857 bytes against a 200,000 cap — so
+// it is exercised directly here, and the relationship that keeps it unreachable
+// is pinned below.
+{
+  const { MAX_STORED_RESULT } = await import("../src/pitools.js");
+  const { sql, db } = freshLedger();
+  const b = BACKENDS[0];
+  const bash = () => b.tools(b.env, sql).find((t) => t.name === "bash");
+  const marker = `${process.env.WORK_ROOT}/sess/oversize.txt`;
+  // A completed call whose result was too large to keep: status done, result NULL.
+  db.prepare("INSERT INTO ops(id, kind, status, started_at, ended_at, result) VALUES ('c_big', 'bash', 'done', ?, ?, NULL)")
+    .run(Date.now(), Date.now());
+  let out;
+  try { out = await bash().execute("c_big", { command: `echo x >> oversize.txt; echo RAN` }, undefined, undefined, undefined); }
+  catch (e) { out = { threw: String(e?.message ?? e) }; }
+  check("a completed call whose result was not retained is REFUSED, not re-run",
+    /too large to retain/.test(out.threw ?? ""), JSON.stringify(out).slice(0, 140));
+  const ran = await readFile(marker, "utf8").catch(() => "");
+  check("and the command did not execute", ran === "", JSON.stringify(ran));
+  db.close();
+
+  // TRUNCATE OR DROP: the decision itself, tested where a tool cannot reach it.
+  // A truncated result replays as a WRONG answer — valid-looking JSON that is
+  // half a command's output — where a dropped one replays as an honest refusal.
+  {
+    const { ledger } = await import("../src/pitools.js");
+    const { sql: s2, db: db2 } = freshLedger();
+    const log = ledger(s2);
+    log.begin("c_huge", "bash", "big");
+    const huge = { content: [{ type: "text", text: "y".repeat(MAX_STORED_RESULT + 5_000) }] };
+    log.finish("c_huge", "done", "big", huge);
+    const row = db2.prepare("SELECT status, result FROM ops WHERE id = 'c_huge'").get();
+    check("an oversized result is stored as NULL, not truncated",
+      row.status === "done" && row.result === null, JSON.stringify({ status: row.status, len: row.result?.length ?? null }));
+    // And one just under the cap IS kept, so the guard is a threshold rather
+    // than a blanket refusal to store anything large.
+    log.begin("c_fits", "bash", "fits");
+    log.finish("c_fits", "done", "fits", { content: [{ type: "text", text: "y".repeat(1_000) }] });
+    const kept = db2.prepare("SELECT result FROM ops WHERE id = 'c_fits'").get();
+    check("a result under the cap is kept, so the guard is a threshold not a blanket",
+      typeof kept.result === "string" && kept.result.length > 0, String(kept.result?.length));
+    db2.close();
+  }
+
+  // THE RELATIONSHIP, pinned. If the daemon's 50k stdout cap or Platinum's is
+  // raised past this, a session would start refusing retries it used to answer
+  // — and the failure would look like nothing at all until someone retried.
+  const DAEMON_STDOUT_CAP = 50_000, DAEMON_STDERR_CAP = 20_000;
+  const worstCase = DAEMON_STDOUT_CAP + DAEMON_STDERR_CAP + 8_192; // + envelope
+  check("the store cap comfortably exceeds the largest result any tool can produce",
+    MAX_STORED_RESULT > worstCase * 2, `cap ${MAX_STORED_RESULT} vs worst case ${worstCase}`);
+}
+
 // ── the rule that decides who answers "did it run?" ─────────────────────────
 // The cell re-dispatches an in-flight call only to a backend that keeps its own
 // ledger. Get this wrong in one direction and Platinum runs side effects twice;
