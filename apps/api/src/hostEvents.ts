@@ -188,16 +188,73 @@ export async function insertEvent(e: HostEventInput): Promise<string | undefined
 const CAPTURE_WINDOW_MS = Math.max(0, Number(process.env.PT_EVENT_CAPTURE_WINDOW_MS ?? 5 * 60_000));
 const lastCapture = new Map<string, { at: number; suppressed: number }>();
 
+// ── The one kind whose page is keyed PER SANDBOX, on a long window ─────────
+//
+// A per-KIND window is right for a storm and wrong for a SIEGE.
+//
+// vm_disk_pressure reports a guest that has filled its own rootfs. It is a real
+// signal and it stays an error — 100% used is a sandbox about to fail at
+// everything it does, and the operator should hear it. But it is a HELD
+// condition, not an event: the guest stays full until someone inside it deletes
+// something, and the CP's only lever (freeTempSpaceInvm, reconciler §disk) is a
+// /tmp sweep that cannot reclaim the tenant's own data.
+//
+// MEASURED, prod 2026-09-02: 71 vm_disk_pressure events over five days, ALL of
+// them one sandbox (sbx_01M12R2XWZ…) sitting between 86% and 100%. In the same
+// five days the self-heal ran five times and freed 140 KB in total, two of those
+// runs freeing nothing at all. The reconciler emits per sandbox once an hour
+// (dedupeWithinMinutes = 60) and the 5-minute per-kind window does not touch
+// that cadence, so it paged roughly hourly, for days, with the same sentence.
+// Better Stack's own "10th occurrence of Error" rollup is the tell.
+//
+// So the ROW keeps its hourly cadence — the timeline must stay complete, which
+// is the whole lesson of the sandbox_id dedupe fix above — and only the PAGE is
+// narrowed. Same trade the host-agent makes for the frozen-capture refusal
+// (capture_page_dedupe.go): keep the record, narrow the page, and key it so
+// that a DIFFERENT box going critical still pages immediately rather than
+// hiding inside the first box's open window.
+//
+// A new band on the same box also pages: 86% and 99% are different facts, and
+// the second is the one that says this is not stabilising.
+const PER_SANDBOX_PAGE_WINDOW_MS: Record<string, number> = {
+  vm_disk_pressure: Math.max(0, Number(process.env.PT_VM_DISK_PAGE_WINDOW_MS ?? 24 * 3_600_000)),
+};
+
+// The band a %-used lands in, so a box crossing from 'critical' into 'full'
+// re-pages. Bucketed rather than exact: a guest that oscillates 97/98/99 is one
+// fact, and keying on the raw integer would page three times for it.
+function pressureBand(context: Record<string, unknown> | undefined): string {
+  const pct = Number((context as any)?.usedPct);
+  if (!Number.isFinite(pct)) return 'unknown';
+  return pct >= 99 ? 'full' : pct >= 95 ? 'critical' : 'high';
+}
+
 // Exported for tests: the decision is pure, the transport is not.
-export function shouldCapture(kind: string, severity: string, now: number): { send: boolean; suppressed: number } {
+//
+// `sandboxId` and `band` are optional and ignored for every kind that is not in
+// PER_SANDBOX_PAGE_WINDOW_MS, so the storm-collapse behaviour every other kind
+// depends on is unchanged — including its "suppressed since last" count, which
+// is the number that says how often a storm is really happening.
+export function shouldCapture(
+  kind: string,
+  severity: string,
+  now: number,
+  sandboxId?: string | null,
+  band?: string,
+): { send: boolean; suppressed: number } {
   if (severity !== 'error') return { send: false, suppressed: 0 };
-  const seen = lastCapture.get(kind);
-  if (seen && now - seen.at < CAPTURE_WINDOW_MS) {
+  const perSandboxWindow = PER_SANDBOX_PAGE_WINDOW_MS[kind];
+  const key = perSandboxWindow === undefined
+    ? kind
+    : `${kind} ${sandboxId ?? ''} ${band ?? ''}`;
+  const window = perSandboxWindow ?? CAPTURE_WINDOW_MS;
+  const seen = lastCapture.get(key);
+  if (seen && now - seen.at < window) {
     seen.suppressed++;
     return { send: false, suppressed: seen.suppressed };
   }
   const suppressed = seen?.suppressed ?? 0;
-  lastCapture.set(kind, { at: now, suppressed: 0 });
+  lastCapture.set(key, { at: now, suppressed: 0 });
   return { send: true, suppressed };
 }
 
@@ -205,7 +262,9 @@ export function _resetCaptureWindows(): void { lastCapture.clear(); }
 
 function captureHostEvent(e: HostEventInput, eventId: string | undefined): void {
   try {
-    const { send, suppressed } = shouldCapture(e.kind, e.severity, Date.now());
+    const { send, suppressed } = shouldCapture(
+      e.kind, e.severity, Date.now(), e.sandboxId, pressureBand(e.context),
+    );
     if (!send) return;
     // The message is the fingerprint: Better Stack groups by it, so leading
     // with the kind keeps ONE issue per failure class, not one per sandbox.
