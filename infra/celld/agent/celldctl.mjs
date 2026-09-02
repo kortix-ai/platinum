@@ -67,9 +67,18 @@ function dockerEnv() {
     // unless asked. A test that wants to prove a socket survives eviction has to
     // cause one.
     ...(process.env.CELLD_IDLE_EVICT_S ? ["-e", `CELLD_IDLE_EVICT_S=${process.env.CELLD_IDLE_EVICT_S}`] : []),
-    // A hard resident cap is the only DETERMINISTIC way to force an eviction:
-    // idle eviction did nothing at CELLD_IDLE_EVICT_S=3 even for a cell with no
-    // socket, so a test that waits for one proves nothing.
+    // A hard resident cap forces an eviction without waiting on a clock.
+    //
+    // This used to say idle eviction "did nothing at CELLD_IDLE_EVICT_S=3".
+    // That was WRONG, and wrong in a specific way worth recording: it was
+    // concluded by looking for an eviction line in celld's log, and celld never
+    // writes one. Measured 2026-09-02 with the epoch/fresh pair instead, an
+    // idle cell goes epoch=1 fresh=true -> epoch=2 fresh=false after the
+    // threshold, while a cell kept warm on the SAME node does not. Both arms
+    // are claims in test/eviction.sh.
+    //
+    // The cap is still what the socket claims use, because it evicts on demand
+    // rather than after a wait.
     ...(process.env.CELLD_MAX_RESIDENT_CELLS ? ["-e", `CELLD_MAX_RESIDENT_CELLS=${process.env.CELLD_MAX_RESIDENT_CELLS}`] : []),
     // Worker var overrides at the node: same names the worker reads, never
     // written to the bucket. Empty is fine — the worker falls back to scripted.

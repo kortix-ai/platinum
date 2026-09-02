@@ -508,10 +508,17 @@ judge anything until it has seen it.
 
 With that, three things are now known rather than assumed:
 
-**`CELLD_MAX_RESIDENT_CELLS` works.** Touch a cell, touch ten others, touch it
-again: `epoch=1 fresh=true` → `epoch=2 fresh=false`. Earlier notes said idle
-eviction did nothing at `CELLD_IDLE_EVICT_S=3`; that was the *idle* knob, and
-the resident cap is a different one that does evict.
+**Both eviction knobs work.** `CELLD_MAX_RESIDENT_CELLS`: touch a cell, touch
+ten others, touch it again — `epoch=1 fresh=true` → `epoch=2 fresh=false`. And
+`CELLD_IDLE_EVICT_S`, which this repo previously recorded as doing nothing:
+measured against a control cell kept warm on the **same node with the same
+config**, an idle cell is evicted after the threshold and the warm one is not.
+The old note was reached by looking for a log line celld never writes.
+
+That second one matters beyond the test: **cell-level scale-to-zero already
+exists in celld.** An idle cell is dropped from memory and rehydrated on demand
+in ~23 ms warm-node, ~104 ms cold-node. The residency oversell is real, not
+aspirational.
 
 **A socket does not survive eviction, and does not close either.**
 `getWebSockets()` goes 1 → 0 while the client's socket stays open. That is worse

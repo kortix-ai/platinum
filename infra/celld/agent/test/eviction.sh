@@ -124,6 +124,37 @@ echo "$RE" | grep -qE '"events":\[[^]]*turn' \
   && pass "A FRESH SOCKET RECEIVES EVENTS from the rebuilt cell — reconnecting is the mitigation" \
   || fail "even a fresh socket saw no turn events: ${RE}"
 
+echo "== 4d. IDLE eviction, with the control inside the same node =="
+# celldctl carried a note saying idle eviction "did nothing at
+# CELLD_IDLE_EVICT_S=3". It was written by looking for an eviction log line that
+# celld never writes. With the epoch/fresh pair it is measurable, and it evicts.
+#
+# The control is a second cell on the SAME node with the SAME config, kept warm
+# by being touched. That isolates idleness as the variable — a control on a
+# differently-configured node would not.
+node celldctl.mjs down >/dev/null 2>&1
+if CELLD_IDLE_EVICT_S=3 node celldctl.mjs up >/dev/null 2>&1; then
+  CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+  IDLE="idle-$RANDOM"; WARM="warm-$RANDOM"
+  prompt "$IDLE" "x"; IH=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+  prompt "$WARM" "x"; WH=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+  # 12 seconds against a 3-second threshold, with the warm cell touched each second.
+  for _ in $(seq 1 12); do curl -s -o /dev/null -m 5 "http://127.0.0.1:${PORT}/history?c=${WARM}" >/dev/null 2>&1; sleep 1; done
+  curl -s -o /dev/null -m 10 "http://127.0.0.1:${PORT}/history?c=${IDLE}" >/dev/null 2>&1
+  IE=$(docker logs "$CELL" 2>&1 | grep "$IH" | grep -oE 'fresh=(true|false)' | tr '\n' ' ')
+  WE=$(docker logs "$CELL" 2>&1 | grep "$WH" | grep -oE 'fresh=(true|false)' | tr '\n' ' ')
+  case "$IE" in
+    *"fresh=false"*) pass "CELLD_IDLE_EVICT_S EVICTS an idle cell (${IE}) — the old note that it does nothing was wrong" ;;
+    *) fail "the idle cell was never evicted: ${IE}" ;;
+  esac
+  case "$WE" in
+    *"fresh=false"*) fail "the CONTROL was evicted too, so idleness is not what caused it: ${WE}" ;;
+    *) pass "and a cell kept warm on the same node is NOT evicted (${WE}) — idleness is the variable" ;;
+  esac
+else
+  echo "  SKIP: could not start a node with CELLD_IDLE_EVICT_S"
+fi
+
 echo "== 5. the transcript survived regardless =="
 N=$(curl -s -m 10 "http://127.0.0.1:${PORT}/history?c=${S}" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["messages"]))' 2>/dev/null || echo 0)
 [ "${N:-0}" -ge 2 ] \
