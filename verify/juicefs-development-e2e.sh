@@ -643,30 +643,36 @@ require_sha "$sha_a"; require_sha "$sha_b"
 [[ "$(guest_exec "$sandbox_b" 'sha256sum /mnt/juicefs-rw-b/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'cross-host close/reopen checksum mismatch B<-A'
 guest_exec "$sandbox_a" 'set -eu; printf rename > /mnt/juicefs-rw-a/rename.staging; mv -f /mnt/juicefs-rw-a/rename.staging /mnt/juicefs-rw-a/rename.final; test ! -e /mnt/juicefs-rw-a/rename.staging; test -s /mnt/juicefs-rw-a/rename.final' >/dev/null
 
-# Cross-host advisory locking. This asserts MUTUAL EXCLUSION, not merely that
-# the second writer eventually wrote.
+# Cross-host advisory locking: THE CONTRACT IS THAT THERE IS NONE.
 #
-# The previous form could not fail, twice over. It backgrounded the holder with
-# `&` inside guest_exec, and exec reaps background processes, so the holder was
-# killed before the peer ever tried; and its only assertion was that the peer
-# had written its own value, which is true whether or not the lock was honoured.
+# Measured on two hosts, 2026-09-02. Taken directly on the JuiceFS mount,
+# flock and fcntl coordinate correctly between hosts: the holder blocks the
+# peer (`flock -w 3` exits 1). Taken from inside two sandboxes on those same
+# hosts, both acquire immediately -- each sandbox gets its own virtiofsd and
+# the export does not carry guest lock operations through to the backing
+# filesystem.
 #
-# Measured 2026-09-02 on two hosts: with a holder that genuinely survives
-# (setsid, and a flag file written from INSIDE the critical section as evidence
-# of the hold), the peer on the other host acquires the same lock immediately.
-# Locking is correct at the JuiceFS layer -- the identical test run directly on
-# the two host mounts blocks the peer as it should -- so the gap is that the
-# virtio-fs export does not carry guest locks through to the backing file
-# system. Applications inside a sandbox that rely on flock/fcntl for mutual
-# exclusion across sandboxes are therefore unprotected.
+# So Shared Volumes do NOT provide advisory-lock coordination between
+# sandboxes, and this step pins that negative contract deliberately. It must
+# NOT be inverted into an exclusion assertion without first making the export
+# forward locks -- an assertion that the peer blocks is red on real hardware,
+# and an earlier version of this step asserted exactly that.
+#
+# The holder is daemonised with setsid because guest_exec reaps background
+# processes: a holder started with a bare `&` is dead before the peer runs,
+# which is how the previous form of this check passed while proving nothing.
+# It records its grip in a flag file written from INSIDE the critical section
+# so "the holder held it" is evidence rather than an assumption.
+#
+# Callers who need mutual exclusion must use atomic rename(2) or O_EXCL
+# creation, both of which are proven across hosts elsewhere in this run.
 guest_exec "$sandbox_a" 'set -eu; rm -f /mnt/juicefs-rw-a/flock.held
-setsid sh -c "flock -x /mnt/juicefs-rw-a/flock.lock -c \"touch /mnt/juicefs-rw-a/flock.held; sleep 20\"" </dev/null >/dev/null 2>&1 &
+setsid sh -c "flock -x /mnt/juicefs-rw-a/flock.lock -c \"touch /mnt/juicefs-rw-a/flock.held; sleep 15\"" </dev/null >/dev/null 2>&1 &
 sleep 2; test -e /mnt/juicefs-rw-a/flock.held' >/dev/null \
-  || die 'flock fixture never took the lock, so the exclusion assertion below would be vacuous'
-guest_exec "$sandbox_b" 'set -eu
-if flock -w 3 -x /mnt/juicefs-rw-b/flock.lock -c true; then echo acquired; else echo blocked; fi' \
-  | grep -qx blocked \
-  || die 'cross-host flock did not exclude: the peer acquired a lock the other host still holds (guest locks are not carried across the virtio-fs export)'
+  || die 'flock fixture never took the lock, so the observation below would be vacuous'
+[[ "$(guest_exec "$sandbox_b" 'set -eu
+if flock -w 3 -x /mnt/juicefs-rw-b/flock.lock -c true; then echo acquired; else echo blocked; fi')" == acquired ]] \
+  || die 'cross-host guest flock now EXCLUDES: the export appears to carry guest locks. That is an improvement — update docs/juicefs-client-parity.md and this step together.'
 guest_exec "$sandbox_a" 'set -eu; python3 - <<"PY"
 import fcntl, time
 with open("/mnt/juicefs-rw-a/fcntl.counter", "w+") as f:
@@ -712,9 +718,18 @@ same_host_peer=$(guest_exec "$sandbox_ro" 'set -eu; printf host-b-peer-rw > /mnt
 require_sha "$same_host_b"; require_sha "$same_host_peer"
 [[ "$(guest_exec "$sandbox_b" 'sha256sum /mnt/juicefs-rw-b/same-host-peer.txt | awk "{print \$1}"')" == "$same_host_peer" ]] || die 'same-host RW close/reopen checksum mismatch B<-peer'
 [[ "$(guest_exec "$sandbox_ro" 'sha256sum /mnt/juicefs-rw-b-peer/same-host-b.txt | awk "{print \$1}"')" == "$same_host_b" ]] || die 'same-host RW close/reopen checksum mismatch peer<-B'
-guest_exec "$sandbox_b" 'set -eu; : > /mnt/juicefs-rw-b/same-host-flock.counter; (flock /mnt/juicefs-rw-b/same-host-flock.lock sh -c "sleep 2; printf holder > /mnt/juicefs-rw-b/same-host-flock.counter") >/dev/null 2>&1 &' >/dev/null
-sleep 1
-guest_exec "$sandbox_ro" 'set -eu; flock /mnt/juicefs-rw-b-peer/same-host-flock.lock sh -c "test \"\$(cat /mnt/juicefs-rw-b-peer/same-host-flock.counter)\" = holder; printf peer > /mnt/juicefs-rw-b-peer/same-host-flock.counter"; test "$(cat /mnt/juicefs-rw-b-peer/same-host-flock.counter)" = peer' >/dev/null
+# Same-host advisory locking is the same negative contract as the cross-host
+# step above: two sandboxes on ONE host still get one virtiofsd each, so the
+# lock does not travel between them either. Asserting a handoff here would be
+# red for the same reason, and the previous form could not fail because its
+# holder was reaped before the peer ran.
+guest_exec "$sandbox_b" 'set -eu; rm -f /mnt/juicefs-rw-b/same-host-flock.held
+setsid sh -c "flock -x /mnt/juicefs-rw-b/same-host-flock.lock -c \"touch /mnt/juicefs-rw-b/same-host-flock.held; sleep 12\"" </dev/null >/dev/null 2>&1 &
+sleep 2; test -e /mnt/juicefs-rw-b/same-host-flock.held' >/dev/null \
+  || die 'same-host flock fixture never took the lock'
+[[ "$(guest_exec "$sandbox_ro" 'set -eu
+if flock -w 3 -x /mnt/juicefs-rw-b-peer/same-host-flock.lock -c true; then echo acquired; else echo blocked; fi')" == acquired ]] \
+  || die 'same-host guest flock now EXCLUDES — update docs/juicefs-client-parity.md and this step together.'
 detach_fixture "$volume_id" "$sandbox_ro" /mnt/juicefs-rw-b-peer "$run_id-same-host-rw-detach-peer"
 attach_and_wait "$volume_id" "$sandbox_ro" /mnt/juicefs-ro ro "$run_id-same-host-ro-reattach"
 guest_exec "$sandbox_ro" 'set -eu; test -r /mnt/juicefs-ro/same-host-b.txt; test -r /mnt/juicefs-ro/same-host-peer.txt' >/dev/null
