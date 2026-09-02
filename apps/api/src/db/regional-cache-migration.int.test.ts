@@ -97,6 +97,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsGitProjectDeleteKind: boolean;
       juicefsIdentityBindingFences: number;
       juicefsStorageIdentityAuditColumns: number;
+      juicefsRecoveryEpochWithoutBootstrap: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -223,7 +224,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and (table_name, column_name) in (
               ('hosts', 'juicefs_storage_identity_hash'),
               ('juicefs_filesystem_bootstraps', 'storage_identity_hash')
-            )) as "juicefsStorageIdentityAuditColumns"`;
+            )) as "juicefsStorageIdentityAuditColumns",
+        -- Canonical 0067: a recovery epoch is a fence ON a filesystem, so one
+        -- must not survive the chain for a namespace with no ready bootstrap.
+        -- Such a row fences the very bootstrap that would create the filesystem
+        -- and is unrecoverable from any surface that exists today.
+        (select count(*)::int from juicefs_filesystem_recovery_epochs e
+          where e.state = 'manual_required'
+            and not exists (select 1 from juicefs_filesystem_bootstraps b
+                             where b.namespace = e.namespace
+                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -256,6 +266,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsGitProjectDeleteKind: true,
       juicefsIdentityBindingFences: 7,
       juicefsStorageIdentityAuditColumns: 2,
+      juicefsRecoveryEpochWithoutBootstrap: 0,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -286,7 +297,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787983200000);
+  expect(finalMigration.folderMillis).toBe(1788069600000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
