@@ -20,7 +20,41 @@
 //   • /files takes `path` as a QUERY parameter, not a body field.
 //
 // Run: node test/platinum-shapes.mjs
+import { readFileSync } from "node:fs";
 import { platinumTools } from "../src/tools.platinum.js";
+
+// ── THE CONTRACT, READ FROM THE OTHER SIDE OF IT ────────────────────────────
+//
+// Everything below used to assert against the numbers in the comment above —
+// a hand-written COPY of apps/api's schema. That copy cannot notice the
+// original changing. Rename timeout_ms, move the ceiling, drop the floor, and
+// all eighteen claims stay green while the agent breaks in production against
+// the route it was supposed to match.
+//
+// So the schema is parsed out of apps/api/src/api/sandboxes.ts and the claims
+// are made against THAT. The parse is deliberately strict: if the shape it
+// expects is not found, every derived claim FAILS rather than skipping. A
+// contract test that quietly stops testing when it cannot find the contract is
+// the failure it exists to prevent.
+const API_SRC = new URL("../../../../apps/api/src/api/sandboxes.ts", import.meta.url).pathname;
+
+function execSchemaFromSource() {
+  let src;
+  try { src = readFileSync(API_SRC, "utf8"); }
+  catch (e) { return { error: `cannot read ${API_SRC}: ${e.message}` }; }
+  const block = /const ExecBody = z\.object\(\{([\s\S]*?)\n\}\);/.exec(src);
+  if (!block) return { error: "ExecBody schema not found — it was renamed or restructured" };
+  const body = block[1];
+  const t = /timeout_ms:\s*z\.number\(\)\.int\(\)\.min\((\d+)\)\.max\((\d+)\)\.default\((\d+)\)/.exec(body);
+  if (!t) return { error: "timeout_ms is no longer `int().min(N).max(N).default(N)`" };
+  return {
+    fields: [...body.matchAll(/^\s{2}(\w+):/gm)].map((m) => m[1]),
+    min: Number(t[1]), max: Number(t[2]), default: Number(t[3]),
+    cmdUnion: /cmd:\s*z\.union\(\[z\.string\(\)/.test(body),
+  };
+}
+
+const SCHEMA = execSchemaFromSource();
 
 let failures = 0;
 const check = (name, cond, detail = "") => {
@@ -90,8 +124,11 @@ check("bearer token is sent, base URL slash normalised",
   seen.url.href);
 
 await tools.bash.execute("op2", { command: "x", timeout: 99999 });
-check("timeout is clamped to the route's 300000 ceiling",
-  seen.body.timeout_ms === 300_000,
+// Derived from the schema, not restated. A hardcoded 300000 here passed while
+// the route's real ceiling had been changed to 120000 — verified by mutating
+// apps/api and watching this suite stay green.
+check(`timeout is clamped to the route's ${SCHEMA.error ? "?" : SCHEMA.max} ceiling`,
+  !SCHEMA.error && seen.body.timeout_ms === SCHEMA.max,
   `timeout_ms=${seen.body.timeout_ms} would be a 400 from zod, not a clamp`);
 
 await tools.bash.execute("op3", { command: "x", timeout: 0 });
@@ -159,6 +196,36 @@ check("the model is told the outcome is unknown",
 check("a FRESH op still executes normally",
   await (async () => { ran = false; await tools.bash.execute("fresh-op", { command: "true" }); return ran; })(),
   "a new call was blocked, which would break every retry");
+
+// ── the claims that are coupled to apps/api ────────────────────────────────
+check("apps/api's ExecBody schema is readable and still has the shape this parses",
+  !SCHEMA.error, SCHEMA.error ?? "");
+
+if (!SCHEMA.error) {
+  check("the route still takes `cmd` and `timeout_ms`, and nothing else",
+    SCHEMA.fields.length === 2 && SCHEMA.fields.includes("cmd") && SCHEMA.fields.includes("timeout_ms"),
+    JSON.stringify(SCHEMA.fields));
+  check("`cmd` is still a string-or-array union, which is why the tools may send a string",
+    SCHEMA.cmdUnion === true, String(SCHEMA.cmdUnion));
+  // The numbers the tools clamp to must be the route's own, not a copy of them.
+  const { platinumExecutionEnv } = await import("../src/execenv.platinum.js");
+  let sent = null;
+  globalThis.fetch = async (url, init) => {
+    sent = { url: String(url), body: init?.body ? JSON.parse(init.body) : null };
+    return new Response(JSON.stringify({ result: { ok: true, stdout: "", stderr: "", exit_code: 0 } }),
+      { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const env = platinumExecutionEnv({ apiUrl: "http://x", key: "k", sandboxId: "s", cwd: "/w" });
+  await env.exec("true", { timeout: 999_999 });
+  check("a timeout above the route's ceiling is clamped TO THE ROUTE'S CEILING, not to a copy of it",
+    sent?.body?.timeout_ms === SCHEMA.max, `sent ${sent?.body?.timeout_ms}, schema max ${SCHEMA.max}`);
+  await env.exec("true", { timeout: 0 });
+  check("and a timeout below the route's floor is raised TO THE ROUTE'S FLOOR",
+    sent?.body?.timeout_ms === SCHEMA.min, `sent ${sent?.body?.timeout_ms}, schema min ${SCHEMA.min}`);
+  check("the field is named as the route names it",
+    sent?.body && Object.prototype.hasOwnProperty.call(sent.body, "timeout_ms"),
+    JSON.stringify(Object.keys(sent?.body ?? {})));
+}
 
 console.log(failures ? `\n  ${failures} shape mismatch(es)` : "\n  every request matches the route contract");
 process.exit(failures ? 1 : 0);

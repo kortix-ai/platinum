@@ -851,3 +851,22 @@ Two things came out of it that are worth keeping regardless:
   streaming is unnecessary while the cell hibernates between turns.
 - **No compaction.** That transcript table is also the LLM bill — it is the
   first thing to build next, not the bundling or the sharding.
+
+## A contract test that reads the other side of the contract
+
+`platinum-shapes.mjs` pins what the tools send against what
+`apps/api/src/api/sandboxes.ts` accepts — `timeout_ms` in milliseconds, a
+100–300000 range, `path` as a query parameter. It used to assert those numbers
+as **literals**, which is a copy of the contract and cannot notice the original
+changing.
+
+Verified, not assumed: with the route's ceiling changed to 120000 in `apps/api`,
+the old suite still printed *"every request matches the route contract"*. The
+agent would have broken in production against the route it was written to match,
+with every claim green.
+
+The schema is parsed out of `apps/api` now and the claims are made against that.
+The parse is deliberately strict — **if the shape it expects is not found, the
+claims fail rather than skip**. A contract test that quietly stops testing when
+it cannot find the contract is the exact failure it exists to prevent, and
+renaming `timeout_ms` triggers it.
