@@ -493,6 +493,41 @@ What made this survive so long: the earlier hunts tested each suspect in
 isolation, and in isolation there is no cell dialling out, so there is no far end
 to kill. The bug needed the whole system running to appear at all.
 
+## Counting what a cell owes
+
+`BILLED_UNITS_IMPLEMENTED` in the control plane refuses to let any runtime claim
+`'requests'`, because nothing counted them. A cell is the one runtime for which
+per-request is the only honest unit: it hibernates to nothing, so billing it for
+RAM it is not holding charges a customer for something they are not using.
+
+`GET /meter` returns cumulative counters. The design decisions are all about the
+ways a meter goes wrong:
+
+**It lives in the cell's SQLite, not in the instance.** An idle cell is evicted
+and rebuilt constantly — that is how celld runs, not an edge case — and a
+counter in the instance resets every time. The customer would be billed for a
+fraction of what they used, silently. The harness gained `rebuild()` (same
+storage, new instance) so this is testable at all; without it every claim about
+instance state passed trivially.
+
+**Observability does not bill.** `/health`, `/meter` and `/sockets` are
+excluded, by an explicit list rather than a name convention, so adding an
+endpoint is a decision about billing rather than an accident of its path. A
+monitor polling `/health` must not move a customer's invoice, and reading the
+meter must not change it.
+
+**Reading does not reset.** A meter that zeroed on read would lose everything
+between a reader crashing and its next call, and two readers would each see half
+the truth. The control plane takes differences between readings.
+
+**`/reset` does not clear it.** `/reset` is a conversation operation, and the
+party being billed must not be able to erase the bill by calling it.
+
+What this does **not** do: report to the control plane. `BILLED_UNITS_IMPLEMENTED`
+is unchanged and still excludes `'requests'`, because the heartbeat does not
+carry this and the CP does not meter it. The counting exists; the billing does
+not, and the registry should keep saying so until it does.
+
 ## What eviction actually does, measured
 
 This was claimed and retracted once: an earlier run reported "HIBERNATION HELD"

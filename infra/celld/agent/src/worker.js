@@ -62,6 +62,10 @@ const SYSTEM_PROMPT =
 // than growing until the cell's storage becomes the problem.
 const ARCHIVE_MAX_BYTES = 8 * 1024 * 1024;
 
+// Paths that do not bill. Observability and liveness: a monitor polling these
+// must not move a customer's invoice.
+const UNBILLED_PATHS = new Set(["/health", "/meter", "/sockets"]);
+
 const SCRIPTED_MODEL = { id: "scripted", api: "anthropic-messages", provider: "scripted", name: "scripted" };
 
 // WHICH MODEL, entirely from config. MODEL_PROVIDER is any id pi ships
@@ -169,6 +173,23 @@ export class AgentCell {
     //
     // The transcript is now kept and the context is a WINDOW over it.
     this.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
+
+    // WHAT THIS CELL OWES, counted where it happens.
+    //
+    // BILLED_UNITS_IMPLEMENTED in the control plane deliberately excludes
+    // 'requests' because nothing counted them — and a cell is the one runtime
+    // for which per-request is the only honest unit: it hibernates to nothing,
+    // so charging it for RAM it is not holding bills a customer for storage
+    // they already pay for separately.
+    //
+    // In the CELL's own SQLite rather than in memory, because the whole point
+    // is that a cell is evicted and rebuilt constantly. A counter in the
+    // instance would reset on every eviction, and eviction is not a rare event
+    // — it is the normal way an idle cell exists.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS meter (
+      k     TEXT PRIMARY KEY,
+      n     INTEGER NOT NULL DEFAULT 0
+    )`);
 
     this.sql.exec(`CREATE TABLE IF NOT EXISTS ops (
       id         TEXT PRIMARY KEY,
@@ -582,9 +603,25 @@ export class AgentCell {
     try { ws.close(code, reason); } catch { /* already gone */ }
   }
 
+  /** Bump a meter. One statement, so a concurrent request cannot lose a count. */
+  meter(key, by = 1) {
+    this.sql.exec(
+      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",
+      key, by, by,
+    );
+  }
+
   async fetch(req) {
     this.init();
     const url = new URL(req.url);
+
+    // NOT EVERY REQUEST IS BILLABLE, and getting this wrong is not a rounding
+    // error. /meter and /health are what a monitor polls; counting them would
+    // let an operator's dashboard invent a customer's bill, and the customer
+    // could not see why. Excluded by an explicit list rather than by a prefix
+    // convention, so adding an endpoint is a decision about billing rather than
+    // an accident of its name.
+    if (!UNBILLED_PATHS.has(url.pathname)) this.meter("requests");
     const sessionId = url.searchParams.get("c") ?? this.state.id?.toString?.() ?? "default";
 
     if (req.headers.get("upgrade") === "websocket") {
@@ -847,6 +884,21 @@ export class AgentCell {
     // object is re-created, so this answers whether a hibernated socket is
     // handed back to the new instance — the thing that decides if "parked
     // sessions cost a file descriptor" is true.
+    // WHAT THIS CELL HAS DONE, for the control plane to meter.
+    //
+    // Cumulative and monotonic, never reset by reading: a meter that zeroed on
+    // read would lose everything between the reader crashing and its next call,
+    // and would make two readers each see half the truth. The CP takes
+    // differences between readings instead.
+    if (url.pathname === "/meter") {
+      const rows = [...this.sql.exec("SELECT k, n FROM meter ORDER BY k")];
+      return Response.json({
+        sessionId,
+        meters: Object.fromEntries(rows.map((r) => [r.k, r.n])),
+        at: Date.now(),
+      });
+    }
+
     if (url.pathname === "/sockets") {
       // BOTH SOURCES, because they disagree after an eviction and the
       // disagreement is the interesting part: the runtime may hand back none
@@ -925,6 +977,9 @@ export class AgentCell {
       // The context watermark has to go with them. Left behind, it points past
       // every row in an empty table and the session loads nothing forever.
       this.sql.exec("DELETE FROM meta WHERE k='context_from'");
+      // THE METER IS NOT CLEARED. /reset is a conversation operation, and the
+      // party being billed must not be able to erase the bill by calling it.
+      // Work already done stays counted.
       return Response.json({ ok: true });
     }
 

@@ -58,7 +58,12 @@ export function makeNamespace(AgentCell, env = {}) {
 }
 
 export function makeCell(AgentCell, env = {}, opts = {}) {
-  const db = new DatabaseSync(":memory:");
+  // `opts.db` REBUILDS A CELL ON EXISTING STORAGE, which is what an eviction is:
+  // celld destroys the isolate and constructs a new instance against the same
+  // SQLite. Without this the harness could only ever test a fresh cell, so
+  // anything held in instance state passed — including a meter that reset on
+  // every eviction, which is the normal way an idle cell exists.
+  const db = opts.db ?? new DatabaseSync(":memory:");
   let alarmAt = null;
   const alarmTimers = [];
   const sockets = [];
@@ -96,6 +101,8 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
   return {
     cell,
     db,
+    /** The same storage, a new instance — an eviction, as celld performs one. */
+    rebuild: () => makeCell(AgentCell, env, { ...opts, db }),
     sockets,
     /** Drive a request the way celld would. */
     fetch: (path, init) => cell.fetch(new Request(`http://cell${path}`, init)),

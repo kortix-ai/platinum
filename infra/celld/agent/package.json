@@ -28,6 +28,7 @@
     "skills": "node test/skills-logic.mjs",
     "parity": "node test/ledger-parity.mjs",
     "archive": "node test/archive-logic.mjs",
+    "meter": "node test/meter-logic.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs"
   },
   "dependencies": {

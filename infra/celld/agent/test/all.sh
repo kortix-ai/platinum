@@ -88,6 +88,7 @@ run_suite cancel     node test/cancel-logic.mjs
 run_suite skills     node test/skills-logic.mjs
 run_suite parity     node test/ledger-parity.mjs
 run_suite archive    node test/archive-logic.mjs
+run_suite meter      node test/meter-logic.mjs
 run_suite envplat    node test/execenv-platinum.mjs
 run_suite e2e        ./test/e2e.sh
 run_suite streaming  ./test/streaming.sh
