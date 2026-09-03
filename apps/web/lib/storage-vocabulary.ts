@@ -13,7 +13,10 @@
 /** The only two kinds the product exposes. */
 export type VolumeKind = 'shared' | 'local';
 
-type VolumeLike = { type?: unknown } | null | undefined;
+// Rows arrive straight from the API with every column the route returns, so the
+// shape stays open: only `type` is read here, and naming it alone would make a
+// caller passing a whole volume fail the excess-property check.
+type VolumeLike = { type?: unknown; [key: string]: unknown } | null | undefined;
 
 /**
  * The badge label. Driven by `type`, never by `driver`: every Shared Volume
