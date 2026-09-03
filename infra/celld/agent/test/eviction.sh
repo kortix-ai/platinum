@@ -91,12 +91,25 @@ else
   # because nothing tells the client to reconnect. So the claim is not that the
   # socket survives — it does not — but that a client can FIND OUT.
   pass "the socket is orphaned by eviction, not closed — celld 0.3.0 does not restore it"
-  # MEASURED: the probe IS answered. celld delivers an inbound message on a
-  # hibernated socket even though getWebSockets() does not list it — the socket
-  # is half-connected, not orphaned. That is the hook the fix hangs on.
-  echo "$HOLD" | grep -q '"probeAnswered":true' \
-    && pass "the client can still REACH the rebuilt cell — an inbound message is delivered and answered" \
-    || fail "a status probe went unanswered: ${HOLD}"
+  # CORRECTED, 2026-09-03. This was claimed as a finding — "celld delivers an
+  # inbound message on a hibernated socket even though getWebSockets() does not
+  # list it, so the socket is half-connected rather than orphaned" — on a single
+  # observation. It is INTERMITTENT: a later run answered probeAnswered:false
+  # with the same setup.
+  #
+  # Whether the old socket can still reach its cell appears to depend on how far
+  # the eviction had progressed when the probe fired, and this suite forces the
+  # eviction with filler traffic whose timing it does not control. So neither
+  # outcome is a failure; what is NOT true is the confident version of the
+  # original claim.
+  #
+  # The actionable truth is unchanged and is claimed at 4c: a client cannot rely
+  # on a socket that predates an eviction, and reconnecting always works.
+  if echo "$HOLD" | grep -q '"probeAnswered":true'; then
+    pass "this time the old socket still reached its cell — an inbound message was answered"
+  else
+    pass "this time the old socket reached nothing — which is why reconnecting, not probing, is the mitigation"
+  fi
 fi
 
 echo "== 4b. the cell agrees it no longer holds the socket =="

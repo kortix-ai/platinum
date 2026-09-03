@@ -197,6 +197,50 @@ check("a FRESH op still executes normally",
   await (async () => { ran = false; await tools.bash.execute("fresh-op", { command: "true" }); return ran; })(),
   "a new call was blocked, which would break every retry");
 
+// tools.platinum's ledger calls sql.exec(...).toArray(), so the double has to
+// return something array-like rather than an array.
+const fakeSql = { exec: () => ({ toArray: () => [] }) };
+
+// ── a half-configured backend must refuse to exist ─────────────────────────
+// Found by mutate-guards: removing this throw broke no claim. A backend built
+// with a missing PT_* var would send every request to "undefined" and fail one
+// tool call at a time, far from the misconfiguration — the constructor is where
+// that has to stop.
+{
+  const cases = [
+    ["nothing at all", {}],
+    ["no key", { PT_API_URL: "http://x", PT_WORKSPACE_ID: "sbx_1" }],
+    ["no workspace", { PT_API_URL: "http://x", PT_SANDBOX_KEY: "k" }],
+    ["no url", { PT_SANDBOX_KEY: "k", PT_WORKSPACE_ID: "sbx_1" }],
+  ];
+  for (const [label, env] of cases) {
+    let threw = null;
+    try { platinumTools(env, "s", fakeSql); } catch (e) { threw = String(e?.message ?? e); }
+    check(`a platinum backend with ${label} is refused at construction`,
+      /needs PT_API_URL, PT_SANDBOX_KEY and PT_WORKSPACE_ID/.test(threw ?? ""), String(threw));
+  }
+  let ok = null;
+  try { platinumTools({ PT_API_URL: "http://x", PT_SANDBOX_KEY: "k", PT_WORKSPACE_ID: "sbx_1" }, "s", fakeSql); }
+  catch (e) { ok = String(e?.message ?? e); }
+  check("and a fully configured one is not", ok === null, String(ok));
+}
+
+// ── a read the platform refuses ────────────────────────────────────────────
+// Found by mutate-guards: this throw was unexecuted too. A 4xx on /files must
+// surface — returning the error body as if it were the file's contents would
+// hand the model an XML error document and call it source code.
+{
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => new Response("<Error>denied</Error>", { status: 403 });
+  const tools = platinumTools({ PT_API_URL: "http://x", PT_SANDBOX_KEY: "k", PT_WORKSPACE_ID: "sbx_1" }, "s", fakeSql);
+  let out;
+  try { out = await tools.find((t) => t.name === "read").execute("r_403", { path: "secret.txt" }, undefined, undefined, undefined); }
+  catch (e) { out = { threw: String(e?.message ?? e) }; }
+  globalThis.fetch = saved;
+  check("a 403 on read THROWS rather than returning the error body as the file",
+    /read secret\.txt -> 403/.test(out.threw ?? ""), JSON.stringify(out).slice(0, 140));
+}
+
 // ── the claims that are coupled to apps/api ────────────────────────────────
 check("apps/api's ExecBody schema is readable and still has the shape this parses",
   !SCHEMA.error, SCHEMA.error ?? "");

@@ -559,9 +559,12 @@ aspirational.
 `getWebSockets()` goes 1 → 0 while the client's socket stays open. That is worse
 than a close: nothing tells the client to reconnect.
 
-**But the client can still reach the cell.** An inbound message on that same
-socket IS delivered to the rebuilt cell and answered — the socket is
-half-connected, not orphaned: the client can talk, the server cannot push.
+**Whether the client can still reach the cell is a coin toss.** An inbound
+message on that same socket is *sometimes* delivered to the rebuilt cell and
+answered, and sometimes not — this was first written as a confident finding on a
+single observation, and a later run contradicted it. It appears to depend on how
+far the eviction had progressed. Either way the server cannot push, so nothing
+actionable rests on it.
 
 Re-adopting the socket on its first message looked like the fix and **is not**.
 Measured: the ping is answered, but the instance serving the next request

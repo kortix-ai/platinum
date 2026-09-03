@@ -77,5 +77,21 @@ check("slim honours base_url, so any OpenAI-compatible endpoint works",
   slimOk.baseUrl === "http://gw/v1" && slimOk.api === "openai-completions", JSON.stringify(slimOk).slice(0, 80));
 check("slim's set name is reported", slim.SET_NAME === "slim" && all.SET_NAME === "all");
 
+// ── a provider the slim bundle does not carry ──────────────────────────────
+// Found by mutate-guards: removing this throw broke no claim. The slim bundle
+// exists to keep the worker small, and asking it for a provider it does not
+// carry must say so by name — returning an undefined stream would surface much
+// later, and somewhere else, as "the model produced nothing".
+{
+  const slim = await import("../src/providers.slim.js");
+  let threw = null;
+  try { slim.streamFor("a-provider-that-is-not-bundled"); } catch (e) { threw = String(e?.message ?? e); }
+  check("the slim bundle refuses a provider it does not carry, naming it",
+    /not in the slim set/.test(threw ?? "") && /a-provider-that-is-not-bundled/.test(threw ?? ""),
+    String(threw));
+  check("and it still serves one it does carry",
+    typeof slim.streamFor(slim.listProviders()[0]) === "function", slim.listProviders().join(","));
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the provider layer holds");
 process.exit(bad ? 1 : 0);

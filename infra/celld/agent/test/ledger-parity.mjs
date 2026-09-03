@@ -202,6 +202,47 @@ for (const b of BACKENDS) {
     MAX_STORED_RESULT > worstCase * 2, `cap ${MAX_STORED_RESULT} vs worst case ${worstCase}`);
 }
 
+// ── list and grep when the workspace says no ────────────────────────────────
+// Found by mutate-guards: removing either throw in fstools.js broke no claim.
+// Both failure paths were unexecuted, and the tempting wrong behaviour is to
+// return an empty result — a `list` that reports "(empty)" for a directory it
+// could not read tells the model the opposite of the truth.
+{
+  const { sql } = freshLedger();
+  for (const b of BACKENDS) {
+    const tools = b.tools(b.env, sql);
+    const call = async (name, id, args) => {
+      try { const r = await tools.find((t) => t.name === name).execute(id, args, undefined, undefined, undefined);
+            return { text: r.content?.[0]?.text ?? "" }; }
+      catch (e) { return { threw: String(e?.message ?? e) }; }
+    };
+    const listed = await call("list", `l_fail_${b.name}`, { path: "no/such/directory/anywhere" });
+    check(`${b.name}: listing a directory that does not exist FAILS, it does not report empty`,
+      /list/.test(listed.threw ?? "") && !/\(empty\)/.test(listed.text ?? ""),
+      JSON.stringify(listed).slice(0, 140));
+  }
+}
+
+// ── grep when the workspace is unreachable ─────────────────────────────────
+// The sibling of the list claim above, and it needed a different setup: grep
+// runs through exec, and a non-zero exit is an ANSWER there (no matches), not a
+// failure. Its throw only fires when the transport itself fails — so the
+// backend is pointed at a port nothing is listening on.
+//
+// The wrong behaviour this pins is "(no matches)": a grep that cannot reach the
+// workspace reporting no matches tells the model the file it is looking for
+// does not exist.
+{
+  const { sql } = freshLedger();
+  const dead = piTools({ TOOL_DAEMON_URL: "http://127.0.0.1:7199", TOOL_DAEMON_TOKEN: "x" }, "sess", sql);
+  let out;
+  try { out = await dead.find((t) => t.name === "grep").execute("g_dead", { pattern: "anything" }, undefined, undefined, undefined); }
+  catch (e) { out = { threw: String(e?.message ?? e) }; }
+  check("grep against an unreachable workspace FAILS rather than reporting no matches",
+    /grep:/.test(out.threw ?? "") && !/no matches/.test(JSON.stringify(out)),
+    JSON.stringify(out).slice(0, 140));
+}
+
 // ── the rule that decides who answers "did it run?" ─────────────────────────
 // The cell re-dispatches an in-flight call only to a backend that keeps its own
 // ledger. Get this wrong in one direction and Platinum runs side effects twice;

@@ -97,6 +97,26 @@ check("pi's bash tool receives the command's OUTPUT, not '(no output)'",
 const bfail = await createBashTool().execute("op-bash-2", { command: "echo to-stderr >&2; exit 0" }, undefined, undefined, ctx);
 check("stderr reaches the tool too", JSON.stringify(bfail).includes("to-stderr"), JSON.stringify(bfail).slice(0, 120));
 
+// ── a daemon that answers with an ERROR ─────────────────────────────────────
+// Found by mutate-guards: removing the `!res.ok` throw in execenv.js broke no
+// claim. Every test so far has had a healthy daemon, so a 500 — a daemon out of
+// disk, a proxy in the way — went down a path nothing had ever executed.
+{
+  const { createServer } = await import("node:http");
+  const broken = createServer((_q, s) => { s.writeHead(500, { "content-type": "text/plain" }); s.end("daemon exploded"); });
+  await new Promise((r) => broken.listen(PORT + 40, "127.0.0.1", r));
+  const sick = remoteExecutionEnv({ base: `http://127.0.0.1:${PORT + 40}`, token: "env-token", sessionId: "s", cwd: "/work", opId: "call_sick" });
+
+  const readRes = await sick.readTextFile("anything");
+  check("a 5xx from the daemon is a FileError, not a silent empty read",
+    !readRes.ok && /500/.test(String(readRes.error?.message ?? readRes.error)),
+    JSON.stringify(readRes).slice(0, 140));
+  const execRes = await sick.exec("echo hi");
+  check("and a 5xx on exec is an ExecutionError, not a command that printed nothing",
+    !execRes.ok, JSON.stringify(execRes).slice(0, 140));
+  await new Promise((r) => broken.close(r));
+}
+
 // ── the prefix is not optional ──────────────────────────────────────────────
 // A session-wide prefix collides across turns: seq restarts with each env, so
 // the first op of every turn shares an id and the daemon answers the later ones
