@@ -98,6 +98,31 @@ check("pi's bash tool receives the command's OUTPUT, not '(no output)'",
 const bfail = await createBashTool().execute("op-bash-2", { command: "echo to-stderr >&2; exit 0" }, undefined, undefined, ctx);
 check("stderr reaches the tool too", JSON.stringify(bfail).includes("to-stderr"), JSON.stringify(bfail).slice(0, 120));
 
+// ── the read paths that had no failure claim, on this side too ──────────────
+// The Platinum env had exactly this gap and it is closed there; the daemon env
+// has the same three functions with the same unclaimed checks. Parity is the
+// whole point of having two backends — a guarantee that holds on one and not
+// the other is not a guarantee.
+//
+// The danger is not that these throw. It is that without the check they return
+// a PLAUSIBLE EMPTY VALUE: an empty line array, zero bytes, an undefined
+// FileInfo. Nothing downstream can tell that from a real answer, and pi's edit
+// tool writes back what it believes it read.
+{
+  const lines = await env.readTextLines("src/app.py", { maxLines: 2 });
+  check("readTextLines returns the file's lines", lines.ok && Array.isArray(lines.value) && lines.value.length > 0,
+    JSON.stringify(lines).slice(0, 110));
+  const missingLines = await env.readTextLines("src/nowhere.py");
+  check("and a missing file is a FileError, not an empty list",
+    !missingLines.ok && missingLines.error?.code, JSON.stringify(missingLines).slice(0, 120));
+  const missingBin = await env.readBinaryFile("src/nowhere.py");
+  check("readBinaryFile fails rather than returning zero bytes",
+    !missingBin.ok && missingBin.error?.code, JSON.stringify(missingBin).slice(0, 120));
+  const missingInfo = await env.fileInfo("src/nowhere.py");
+  check("fileInfo on a missing path is a FileError — pi's edit tool gates on `kind`",
+    !missingInfo.ok && missingInfo.error?.code, JSON.stringify(missingInfo).slice(0, 120));
+}
+
 // ── a daemon that answers with an ERROR ─────────────────────────────────────
 // Found by mutate-guards: removing the `!res.ok` throw in execenv.js broke no
 // claim. Every test so far has had a healthy daemon, so a 500 — a daemon out of
