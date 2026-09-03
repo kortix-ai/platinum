@@ -7570,11 +7570,21 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
       // an attach against a cross-host formatter: retain the successful create
       // response and let the user retry this one logical attach after the
       // operation rail reports completion.
-      if (driver === 'juicefs' && r?.operation_id && !createdVolume) {
+      // Only a PENDING ATTACH has to wait for provisioning. A create with no
+      // targets is already finished here, and parking it in the partial-error
+      // state told the user their volume was "Created, but not attached" and
+      // asked them to retry an attach they never requested.
+      if (driver === 'juicefs' && r?.operation_id && !createdVolume && pendingTargets.length > 0) {
         setCreatedVolume(r);
         setPartialError(`JuiceFS is provisioning ${r.name || r.id}. Wait for the operation rail to report completion, then retry the attach. The new volume is durable and appears in the table.`);
         onPartial?.();
         toast.success('JuiceFS volume creation queued; attach after provisioning completes');
+        return;
+      }
+      if (driver === 'juicefs' && r?.operation_id && !createdVolume && pendingTargets.length === 0) {
+        setCreatedVolume(null); setPartialError('');
+        toast.success(`Shared Volume ${r.name || r.id} created`);
+        onDone();
         return;
       }
       if (driver === 'juicefs' && createdVolume?.operation_id) {
