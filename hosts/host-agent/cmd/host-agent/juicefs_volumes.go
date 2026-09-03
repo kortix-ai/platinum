@@ -5870,6 +5870,17 @@ func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duratio
 	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
 	rm, ok := r.(map[string]any)
 	if err != nil || !ok || exitCodeOf(rm) != 0 {
+		// Every failure here used to collapse into one sentence, so a resume
+		// that could never succeed was indistinguishable from a transient
+		// timeout. The exit code says which branch failed: 82 unreadable
+		// /proc/mounts, 83 mount-table scan, 84 umount, 85 placeholder mount,
+		// 86 unknown state. Root-only journal, no tenant data in it.
+		code := -1
+		if ok {
+			code = exitCodeOf(rm)
+		}
+		log.Printf("[juicefs] guest unmount of %s in %s not confirmed: exit=%d err=%v stderr=%q",
+			mountPath, sandboxID, code, err, strings.TrimSpace(asString(rm["stderr"])))
 		return false, errors.New("guest mount absence/unmount was not confirmed")
 	}
 	switch strings.TrimSpace(asString(rm["stdout"])) {
