@@ -34,14 +34,23 @@ export const ALL_SUITES = [
 /** cell-logic needs node's SQLite; the rest run plain. */
 export const nodeArgsFor = (suite) => (suite === "cell-logic.mjs" ? ["--experimental-sqlite"] : []);
 
-/**
- * Files reached by being RUN, not imported, with the suites that run them.
- * Hand-written, and therefore verified by a canary before it is believed.
- */
-const DECLARED = {
-  "daemon/server.js": ["daemon-safety.mjs", "daemon-persist.mjs"],
-  "celldctl.mjs": ["celldctl-logic.mjs", "deploy-contract.mjs", "build-and-model.mjs"],
-};
+// THERE IS NO HAND-WRITTEN MAP HERE, and there was, and it was wrong twice in
+// the same commit that added it.
+//
+// It declared daemon/server.js -> [daemon-safety, daemon-persist], because no
+// import reached it. Three other suites reach it perfectly well with
+// `await import("../daemon/server.js")`; the scan only matched `from "..."`.
+// Sixteen of that file's branches were reported as untested by suites that were
+// simply never run.
+//
+// It declared celldctl.mjs -> [celldctl-logic, deploy-contract, build-and-model]
+// on the strength of "deploy-contract spawns things". MEASURED, by breaking
+// celldctl.mjs and running all eighteen suites: exactly one notices, and it is
+// celldctl-logic. The other two were invented.
+//
+// Third time a typed map has been wrong in this repo. So derivation is the only
+// source, `import(...)` included, and a file it cannot place falls back to
+// running everything — slow, and never a lie.
 
 /** Does `suite` reach `sourceFile` through relative imports, at any depth? */
 function reaches(suite, sourceFile) {
@@ -53,7 +62,13 @@ function reaches(suite, sourceFile) {
     try { text = readFileSync(file, "utf8"); } catch { return false; }
     // The bundle contains every source, so importing it reaches all of them.
     if (/["']\.\.\/dist\/worker\.js["']/.test(text) && sourceFile.startsWith(`${HERE}src/`)) return true;
-    for (const m of text.matchAll(/from\s+["'](\.[^"']+)["']/g)) {
+    // STATIC AND DYNAMIC. Matching only `from "..."` missed
+    // `await import("../daemon/server.js")`, which is how three suites reach the
+    // tool daemon — so derivation found nothing, a hand-written fallback with
+    // two suites in it was used instead, and sixteen of that file's branches
+    // were reported as untested when the suites that test them were simply not
+    // run. The same shape of wrong answer this map exists to prevent.
+    for (const m of text.matchAll(/(?:from\s*|\bimport\s*\(\s*)["'](\.[^"']+)["']/g)) {
       const target = new URL(m[1], `file://${file}`).pathname;
       if (target === sourceFile) return true;
       if (walk(target)) return true;
@@ -63,19 +78,11 @@ function reaches(suite, sourceFile) {
   return walk(`${HERE}test/${suite}`);
 }
 
-/** The suites that exercise `sourceFile`: derived, then declared, then all. */
+/** The suites that exercise `sourceFile`, or all of them when none can be placed. */
 export function suitesFor(sourceFile) {
   const derived = ALL_SUITES.filter((s) => reaches(s, sourceFile));
-  if (derived.length) return derived;
-  const rel = sourceFile.startsWith(HERE) ? sourceFile.slice(HERE.length) : sourceFile;
-  return DECLARED[rel] ?? ALL_SUITES;
+  return derived.length ? derived : ALL_SUITES;
 }
-
-/** True when the mapping for this file was declared rather than derived. */
-export const wasDeclared = (sourceFile) => {
-  const rel = sourceFile.startsWith(HERE) ? sourceFile.slice(HERE.length) : sourceFile;
-  return !ALL_SUITES.some((s) => reaches(s, sourceFile)) && rel in DECLARED;
-};
 
 /**
  * A mutation so total that the chosen suites MUST notice it.

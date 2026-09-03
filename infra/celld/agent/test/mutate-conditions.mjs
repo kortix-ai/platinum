@@ -31,12 +31,32 @@ const HERE = new URL("..", import.meta.url).pathname;
 // cell — 878 lines between them, both with suites, neither ever audited,
 // because TARGETS was a readdir of one directory.
 import { readdirSync } from "node:fs";
-import { ALL_SUITES, canary, nodeArgsFor, suitesFor, wasDeclared } from "./suite-map.mjs";
-const TARGETS = [
+import { ALL_SUITES, canary, nodeArgsFor, suitesFor } from "./suite-map.mjs";
+const ALL_TARGETS = [
   ...readdirSync(`${HERE}src`).filter((f) => f.endsWith(".js")).map((f) => `${HERE}src/${f}`),
   `${HERE}daemon/server.js`,
   `${HERE}celldctl.mjs`,
 ];
+
+// A FULL RUN IS AN HOUR AND A HALF, so it can be pointed at one file.
+//
+// Every mutation rebuilds the bundle and runs up to nine suites; 280 of them is
+// not something to sit through when the question is "what does the file I just
+// added to the target list say?". Arguments are matched as substrings of the
+// path, and one that matches nothing is an error rather than a silent full run
+// — a typo that quietly audited everything would waste the same ninety minutes
+// it was meant to save.
+const argv = process.argv.slice(2);
+const TARGETS = argv.length
+  ? argv.map((a) => {
+      const hits = ALL_TARGETS.filter((t) => t.includes(a));
+      if (hits.length === 0) {
+        console.error(`no target matches ${JSON.stringify(a)}\n  known: ${ALL_TARGETS.map((t) => t.slice(HERE.length)).join(", ")}`);
+        process.exit(2);
+      }
+      return hits;
+    }).flat()
+  : ALL_TARGETS;
 
 /** Every `if (` at the start of a statement, with the span of its condition. */
 function conditionSpans(src) {
@@ -124,7 +144,7 @@ for (const TARGET of TARGETS) {
  const verified = await canaryFails(TARGET, original, suites);
  inFlight = null;
  if (!verified) {
-   unverified.push({ file: TARGET.slice(HERE.length), suites, declared: wasDeclared(TARGET) });
+   unverified.push({ file: TARGET.slice(HERE.length), suites });
    process.stdout.write("?");
    continue;
  }
@@ -152,7 +172,7 @@ console.log(`\n\n  ${mutated} conditions disabled, ${unbuildable} unbuildable, $
 if (unverified.length) {
   console.log("  NOT AUDITED — a module that throws on load did not fail these suites, so the");
   console.log("  mapping is wrong and any survivor from this file would be noise:\n");
-  for (const u of unverified) console.log(`    ${u.file}  (${u.declared ? "declared" : "derived"}: ${u.suites.join(", ") || "none"})`);
+  for (const u of unverified) console.log(`    ${u.file}  (suites: ${u.suites.join(", ") || "none"})`);
   console.log("");
 }
 if (survivors.length === 0) console.log("  every conditional guard in the agent sources is required by a claim.");

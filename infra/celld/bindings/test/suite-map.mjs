@@ -37,7 +37,13 @@ function reaches(suite, sourceFile) {
     seen.add(file);
     let text;
     try { text = readFileSync(file, "utf8"); } catch { return false; }
-    for (const m of text.matchAll(/from\s+["'](\.[^"']+)["']/g)) {
+    // STATIC AND DYNAMIC. Matching only `from "..."` missed
+    // `await import("../daemon/server.js")`, which is how three suites reach the
+    // tool daemon — so derivation found nothing, a hand-written fallback with
+    // two suites in it was used instead, and sixteen of that file's branches
+    // were reported as untested when the suites that test them were simply not
+    // run. The same shape of wrong answer this map exists to prevent.
+    for (const m of text.matchAll(/(?:from\s*|\bimport\s*\(\s*)["'](\.[^"']+)["']/g)) {
       const target = new URL(m[1], `file://${file}`).pathname;
       if (target === sourceFile) return true;
       if (walk(target)) return true;

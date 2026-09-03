@@ -117,6 +117,87 @@ const timed = await call("/exec", { opId: "to1", sessionId: "s", command: "sleep
 check("a command past its timeout is killed", timed.body.killed === true && timed.body.exitCode === 124,
   JSON.stringify(timed.body).slice(0, 90));
 
+// ── a body the daemon will not swallow ──────────────────────────────────────
+// The request body is accumulated into a string. Without a cap, one caller can
+// make this process allocate until it dies, and the caller is a cell running
+// model-authored commands. The cap had never been exercised: 8 MB is more than
+// any real edit and less than a memory problem, which is exactly why nothing
+// tested it.
+{
+  const raw = async (body, ms = 15_000) => {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/write`, {
+        method: "POST", signal: ctl.signal,
+        headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+        body,
+      });
+      return { status: res.status };
+    } catch (e) { return { status: "refused", err: String(e?.name ?? e) }; }
+    finally { clearTimeout(t); }
+  };
+  const under = await raw(JSON.stringify({ sessionId: "cap", opId: "cap-ok", path: "big.txt", content: "x".repeat(1_000_000) }));
+  check("a 1 MB body is accepted", under.status === 200, JSON.stringify(under));
+  const over = await raw(JSON.stringify({ sessionId: "cap", opId: "cap-no", path: "huge.txt", content: "x".repeat(9_000_000) }));
+  check("a 9 MB body is refused rather than buffered", over.status !== 200, JSON.stringify(over));
+  const after = await call("/exec", { sessionId: "cap", opId: "cap-alive", command: "echo alive", timeout: 10 });
+  check("and the daemon is still serving afterwards — refusing is not crashing",
+    after.body.stdout?.trim() === "alive", JSON.stringify(after.body).slice(0, 90));
+}
+
+// ── a throw must not poison the op id ───────────────────────────────────────
+// An op registers itself in the in-flight map BEFORE it runs, so a retry joins
+// rather than double-executing. If the failure path forgets to clear that entry,
+// the promise is never settled and every later retry of the id waits on it
+// forever — a HANG rather than an error, which is strictly worse: an error is a
+// result the agent can act on. The header of the request handler says so; the
+// branch that makes it true had never been run.
+{
+  // A session name too long to mkdir throws AFTER registration, which is the
+  // only interesting place to throw.
+  const wedge = { sessionId: "s".repeat(400), opId: "wedge-1", command: "echo x", timeout: 10 };
+  const first = await call("/exec", wedge);
+  check("an op that throws after registering answers with the error",
+    first.status === 500 && /ENAMETOOLONG|too long/.test(first.body.error ?? ""), JSON.stringify(first).slice(0, 110));
+  const t0 = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 6000);
+  let retry;
+  try {
+    const res = await fetch(`http://127.0.0.1:${PORT}/exec`, {
+      method: "POST", signal: ctl.signal,
+      headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      body: JSON.stringify(wedge),
+    });
+    retry = { status: res.status, body: await res.json().catch(() => ({})) };
+  } catch (e) { retry = { status: "HUNG", err: String(e?.name ?? e) }; }
+  finally { clearTimeout(timer); }
+  check("and RETRYING that id answers instead of hanging on a promise nobody settled",
+    retry.status !== "HUNG", `${JSON.stringify(retry).slice(0, 90)} after ${Date.now() - t0}ms`);
+
+  // The sharper case: a second request that JOINED the first while it was still
+  // running. It is awaiting the in-flight promise, so clearing the map is not
+  // enough — somebody has to settle it, or that caller waits forever for a
+  // result that already failed. Fired concurrently, because the join only
+  // happens in the window between registration and the throw.
+  const both = await Promise.all([0, 1].map(async (n) => {
+    const c = new AbortController();
+    const timer2 = setTimeout(() => c.abort(), 6000);
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/exec`, {
+        method: "POST", signal: c.signal,
+        headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+        body: JSON.stringify({ ...wedge, opId: "wedge-join" }),
+      });
+      return { n, status: res.status, joined: (await res.json().catch(() => ({}))).joined ?? false };
+    } catch (e) { return { n, status: "HUNG", err: String(e?.name ?? e) }; }
+    finally { clearTimeout(timer2); }
+  }));
+  check("a caller that JOINED a failing op is settled with the failure, not left waiting",
+    both.every((r) => r.status !== "HUNG"), JSON.stringify(both));
+}
+
 server.close();
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the daemon boundary holds");
 process.exit(bad ? 1 : 0);

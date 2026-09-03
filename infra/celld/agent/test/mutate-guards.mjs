@@ -21,7 +21,7 @@ import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { commentMask } from "../../tools/js-mask.mjs";
-import { canary, nodeArgsFor, suitesFor, wasDeclared } from "./suite-map.mjs";
+import { canary, nodeArgsFor, suitesFor } from "./suite-map.mjs";
 
 const run = promisify(execFile);
 const HERE = new URL("..", import.meta.url).pathname;
@@ -105,7 +105,7 @@ for (const TARGET of TARGETS) {
   const verified = await canaryFails(TARGET, original, suites);
   inFlight = null;
   if (!verified) {
-    unverified.push({ file: TARGET.slice(HERE.length), suites, declared: wasDeclared(TARGET) });
+    unverified.push({ file: TARGET.slice(HERE.length), suites });
     process.stdout.write("?");
     continue;
   }
@@ -132,7 +132,7 @@ await build();
 console.log(`\n\n  ${mutated} guards mutated, ${survivors.length} survived\n`);
 if (unverified.length) {
   console.log("  NOT AUDITED — a module that throws on load did not fail these suites:\n");
-  for (const u of unverified) console.log(`    ${u.file}  (${u.declared ? "declared" : "derived"}: ${u.suites.join(", ") || "none"})`);
+  for (const u of unverified) console.log(`    ${u.file}  (suites: ${u.suites.join(", ") || "none"})`);
   console.log("");
 }
 if (survivors.length === 0) console.log("  every throw in the agent is covered by a claim.");
