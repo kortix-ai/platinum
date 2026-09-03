@@ -15,6 +15,7 @@
     "conditions": "node test/mutate-conditions.mjs",
     "e2e": "./test/e2e-wrangler.sh",
     "durability": "./test/e2e-durability.sh",
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "runtime": "node test/runtime-logic.mjs"
   }
 }

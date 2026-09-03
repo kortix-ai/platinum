@@ -24,10 +24,9 @@ const HERE = new URL("..", import.meta.url).pathname;
 // survivor — a tool that hunts guards which cannot fail must not have that
 // defect itself. When S3 is absent the r2.js guards are declared UNAUDITED
 // rather than surviving.
-const CORE = ["wrangler-logic.mjs", "kv-logic.mjs", "queue-logic.mjs", "cache-logic.mjs", "html-logic.mjs"];
-const haveS3 = Boolean(process.env.AWS_SECRET_ACCESS_KEY);
-const SUITES = haveS3 ? [...CORE, "r2-logic.mjs"] : CORE;
-const UNAUDITED = haveS3 ? [] : ["r2.js", "sigv4.js"];
+// The mapping lives in suite-map.mjs, shared with mutate-conditions, which had
+// this defect rather than this comment.
+import { UNAUDITED, suitesFor } from "./suite-map.mjs";
 
 // Single-line throws only. A multi-line one cannot be removed by deleting a
 // line without breaking the parse, and a mutation that fails to compile proves
@@ -64,7 +63,7 @@ function throwSpans(src) {
 
 const sources = readdirSync(HERE).filter((f) => f.endsWith(".js") && !UNAUDITED.includes(f));
 
-async function suitesPass() {
+async function suitesPass(SUITES) {
   for (const s of SUITES) {
     try { await run(process.execPath, [`test/${s}`], { cwd: HERE, timeout: 120_000 }); }
     catch { return false; }   // a suite failed: the guard is covered
@@ -78,11 +77,12 @@ let mutated = 0;
 for (const file of sources) {
   const path = `${HERE}${file}`;
   const original = readFileSync(path, "utf8");
+  const suites = suitesFor(path);
   for (const [from, to] of throwSpans(original)) {
     const mutant = `${original.slice(0, from)}/* guard removed by mutate-guards */;${original.slice(to)}`;
     writeFileSync(path, mutant);
     mutated++;
-    const survived = await suitesPass();
+    const survived = await suitesPass(suites);
     writeFileSync(path, original);
     if (survived) {
       const line = original.slice(0, from).split("\n").length;

@@ -24,8 +24,14 @@ const HERE = new URL("..", import.meta.url).pathname;
 // Every source in the package, not one file: the bindings are small enough to
 // audit whole, and the stores are where the conditionals live.
 import { readdirSync } from "node:fs";
-const SUITES = ["wrangler-logic.mjs", "kv-logic.mjs", "queue-logic.mjs", "cache-logic.mjs", "html-logic.mjs"];
-const TARGETS = readdirSync(HERE).filter((f) => f.endsWith(".js")).map((f) => `${HERE}${f}`);
+import { UNAUDITED, suitesFor } from "./suite-map.mjs";
+// The suite list used to be typed out here, and left out r2-logic — so all
+// forty-odd conditions in r2.js were reported as survivors when nothing that
+// covers them had been run. Derived from imports now, per file, which also
+// means mutating html-selector.js runs html-logic and nothing else.
+const TARGETS = readdirSync(HERE)
+  .filter((f) => f.endsWith(".js") && !UNAUDITED.includes(f))
+  .map((f) => `${HERE}${f}`);
 
 /** Every `if (` at the start of a statement, with the span of its condition. */
 function conditionSpans(src) {
@@ -47,7 +53,7 @@ function conditionSpans(src) {
   return spans;
 }
 
-async function suitesPass() {
+async function suitesPass(SUITES) {
   for (const s of SUITES) {
     try { await run(process.execPath, [`test/${s}`], { cwd: HERE, timeout: 180_000 }); }
     catch { return false; }
@@ -60,13 +66,14 @@ let mutated = 0, unbuildable = 0;
 
 for (const TARGET of TARGETS) {
  const original = readFileSync(TARGET, "utf8");
+ const suites = suitesFor(TARGET);
  for (const [from, to] of conditionSpans(original)) {
   const cond = original.slice(from, to).replace(/\s+/g, " ").trim();
   // `if (false)` on a condition that is already constant proves nothing.
   if (cond === "false" || cond === "true") continue;
   writeFileSync(TARGET, `${original.slice(0, from)}false${original.slice(to)}`);
   mutated++;
-  const survived = await suitesPass();
+  const survived = await suitesPass(suites);
   writeFileSync(TARGET, original);
   if (survived) {
     const line = original.slice(0, from).split("\n").length;

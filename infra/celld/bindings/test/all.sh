@@ -30,6 +30,7 @@ run kv       node test/kv-logic.mjs
 run queue    node test/queue-logic.mjs
 run cache    node test/cache-logic.mjs
 run html     node test/html-logic.mjs
+run runtime  node test/runtime-logic.mjs
 
 # R2 runs against the fleet's own MinIO. Skipped rather than failed when it is
 # not up: a suite that cannot reach its dependency has not found a bug.
