@@ -881,3 +881,28 @@ The parse is deliberately strict — **if the shape it expects is not found, the
 claims fail rather than skip**. A contract test that quietly stops testing when
 it cannot find the contract is the exact failure it exists to prevent, and
 renaming `timeout_ms` triggers it.
+
+## Which guards cannot fail?
+
+Two auditors, because guards come in two shapes.
+
+`npm run guards` removes each `throw` in turn and runs the suites. A guard whose
+removal breaks nothing is untested or unreachable. Its first honest run — whole
+statements, nothing excluded — found **6 of 14** untested: a 5xx from the daemon
+that no test had ever produced, a failing `list` whose tempting answer is
+`(empty)`, a half-configured Platinum backend that would have sent every request
+to `undefined`.
+
+`npm run conditions` does the same for `if` conditions, which is most of what
+this code actually decides. `worker.js` has **zero** throws across 1002 lines, so
+the first auditor said nothing whatsoever about it. The second found the base64
+padding shim — a fix for a real celld bug — with no claim behind it at all.
+
+Neither number is a score to drive to zero. Many survivors are branches whose
+absence is invisible by design. The list is for reading: what matters is telling
+a defensive bounds check apart from a documented behaviour nobody ever ran.
+
+Both auditors state what they did **not** cover rather than leaving it implied —
+a suite that is not run cannot fail, so every guard it covers would otherwise be
+reported as a survivor. The first version of the bindings auditor had exactly
+that defect, which is the thing these exist to find.

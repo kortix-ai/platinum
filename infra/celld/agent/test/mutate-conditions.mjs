@@ -21,8 +21,41 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const HERE = new URL("..", import.meta.url).pathname;
-const TARGET = `${HERE}src/worker.js`;
-const SUITES = ["cell-logic.mjs", "archive-logic.mjs", "meter-logic.mjs", "skills-logic.mjs", "cancel-logic.mjs"];
+// EVERY SOURCE, not only the worker. worker.js was audited first because it had
+// zero throws and so was invisible to mutate-guards; the other eleven files
+// carry 61 more conditions that had never been audited either.
+import { readdirSync } from "node:fs";
+const TARGETS = readdirSync(`${HERE}src`).filter((f) => f.endsWith(".js")).map((f) => `${HERE}src/${f}`);
+// WHICH SUITES ACTUALLY EXERCISE WHICH SOURCE.
+//
+// Running all thirteen for every mutation took over an hour for 111 conditions
+// — cancel-logic alone has twelve seconds of deliberate sleeps — and it blocked
+// everything else on this machine while it ran. Most of that work was wasted:
+// mutating execenv.platinum.js cannot change what compaction-logic does.
+//
+// A file not listed here runs EVERYTHING, which is the safe default: a wrong
+// mapping would silently under-test and report a false survivor, and that is
+// the exact defect these auditors exist to find.
+const BY_FILE = {
+  // Reached through the bundle, so anything importing dist/worker.js.
+  "worker.js":          ["cell-logic.mjs", "archive-logic.mjs", "meter-logic.mjs", "skills-logic.mjs", "atob-shim.mjs"],
+  "execenv.js":         ["execenv-logic.mjs", "ledger-parity.mjs", "opid-identity.mjs"],
+  "execenv.platinum.js":["execenv-platinum.mjs", "ledger-parity.mjs"],
+  "pitools.js":         ["ledger-parity.mjs", "opid-identity.mjs"],
+  "fstools.js":         ["ledger-parity.mjs"],
+  "compaction.js":      ["compaction-logic.mjs", "archive-logic.mjs"],
+  "model.js":           ["model-logic.mjs"],
+  "providers.all.js":   ["model-logic.mjs"],
+  "providers.slim.js":  ["model-logic.mjs"],
+  "skills.js":          ["skills-logic.mjs"],
+  "tools.platinum.js":  ["platinum-shapes.mjs"],
+  "scripted.js":        ["cell-logic.mjs"],
+};
+const ALL_SUITES = [
+  "cell-logic.mjs", "archive-logic.mjs", "meter-logic.mjs", "skills-logic.mjs", "cancel-logic.mjs",
+  "execenv-logic.mjs", "execenv-platinum.mjs", "ledger-parity.mjs", "opid-identity.mjs",
+  "compaction-logic.mjs", "model-logic.mjs", "platinum-shapes.mjs", "atob-shim.mjs",
+];
 
 /** Every `if (` at the start of a statement, with the span of its condition. */
 function conditionSpans(src) {
@@ -49,40 +82,55 @@ async function build() {
   catch { return false; }
 }
 
-async function suitesPass() {
-  for (const s of SUITES) {
+async function suitesPass(suites) {
+  for (const s of suites) {
     try { await run(process.execPath, [`test/${s}`], { cwd: HERE, timeout: 180_000 }); }
     catch { return false; }
   }
   return true;
 }
 
-const original = readFileSync(TARGET, "utf8");
-const spans = conditionSpans(original);
+// RESTORE ON A SIGNAL, NOT ONLY ON THE NORMAL PATH.
+//
+// This auditor was killed mid-mutation and left src/pitools.js modified in the
+// working tree — the exact hazard tools/mutate.mjs was written to prevent, in
+// the one place that did not use it. A long-running mutator WILL be interrupted:
+// it is slow by nature and it holds the machine's test ports while it runs.
+let inFlight = null;   // { file, original }
+const putBack = () => { if (inFlight) { try { writeFileSync(inFlight.file, inFlight.original); } catch { /* best effort */ } inFlight = null; } };
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { putBack(); process.exit(130); });
+process.on("exit", putBack);
+
 const survivors = [];
 let mutated = 0, unbuildable = 0;
 
-for (const [from, to] of spans) {
+for (const TARGET of TARGETS) {
+ const original = readFileSync(TARGET, "utf8");
+ const suites = BY_FILE[TARGET.split("/").pop()] ?? ALL_SUITES;
+ for (const [from, to] of conditionSpans(original)) {
   const cond = original.slice(from, to).replace(/\s+/g, " ").trim();
   // `if (false)` on a condition that is already constant proves nothing.
   if (cond === "false" || cond === "true") continue;
+  inFlight = { file: TARGET, original };
   writeFileSync(TARGET, `${original.slice(0, from)}false${original.slice(to)}`);
-  if (!(await build())) { writeFileSync(TARGET, original); unbuildable++; process.stdout.write("x"); continue; }
+  if (!(await build())) { writeFileSync(TARGET, original); inFlight = null; unbuildable++; process.stdout.write("x"); continue; }
   mutated++;
-  const survived = await suitesPass();
+  const survived = await suitesPass(suites);
   writeFileSync(TARGET, original);
+  inFlight = null;
   if (survived) {
     const line = original.slice(0, from).split("\n").length;
-    survivors.push({ line, cond: cond.slice(0, 88) });
+    survivors.push({ file: TARGET.split("/").pop(), line, cond: cond.slice(0, 88) });
   }
   process.stdout.write(survived ? "!" : ".");
+ }
 }
 await build();
 
 console.log(`\n\n  ${mutated} conditions disabled, ${unbuildable} unbuildable, ${survivors.length} survived\n`);
-if (survivors.length === 0) console.log("  every conditional guard in worker.js is required by a claim.");
+if (survivors.length === 0) console.log("  every conditional guard in the agent sources is required by a claim.");
 else {
   console.log("  SURVIVORS — disabling these breaks no claim. Read, do not just count:\n");
-  for (const s of survivors) console.log(`    src/worker.js:${s.line}\n      if (${s.cond})`);
+  for (const s of survivors) console.log(`    src/${s.file}:${s.line}\n      if (${s.cond})`);
 }
 process.exit(0);
