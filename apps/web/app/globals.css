@@ -632,8 +632,8 @@ body:has(.pt-light) { background: #ffffff; }
   border-radius: 3px;
 }
 .vol-card-on {
-  background: linear-gradient(180deg, rgba(139,115,255,.20), rgba(139,115,255,.10));
-  box-shadow: 0 0 0 1px rgba(139,115,255,.25), inset 0 0 28px rgba(139,115,255,.10);
+  background: linear-gradient(180deg, rgba(139,115,255,.11), rgba(139,115,255,.05));
+  box-shadow: 0 0 0 1px rgba(139,115,255,.16), inset 0 0 18px rgba(139,115,255,.05);
 }
 /* Light mode: the same wash over white needs far less alpha to read, and the
  * idle voxel ramp has to darken or the figure vanishes on a white card. */
@@ -644,8 +644,8 @@ body:has(.pt-light) { background: #ffffff; }
   --vx-a-top-d:#9d86ee; --vx-a-left-d:#6b4dd6; --vx-a-right-d:#4c31ad;
 }
 .pt-light .vol-card-on, html.pt-boot-light .vol-card-on {
-  background: linear-gradient(180deg, rgba(109,40,217,.10), rgba(109,40,217,.04));
-  box-shadow: 0 0 0 1px rgba(109,40,217,.20), inset 0 0 28px rgba(109,40,217,.05);
+  background: linear-gradient(180deg, rgba(109,40,217,.055), rgba(109,40,217,.02));
+  box-shadow: 0 0 0 1px rgba(109,40,217,.13), inset 0 0 18px rgba(109,40,217,.028);
 }
 
 /* modal shell — light surface, flat (no drop shadow anywhere in the chrome) */

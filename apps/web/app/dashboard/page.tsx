@@ -932,7 +932,7 @@ const Ico = {
 // Local's "Great for databases" — a shared-volume fsync is ~215 ms.
 const VOLUME_TYPES = [
   {
-    driver: 'local', label: 'Local Volume', many: false, availKey: null,
+    driver: 'local', label: 'Local Volume', many: false, availKey: 'local',
     chips: ['Host-pinned', 'Low latency', 'Great for databases'],
     subtitle: 'Fastest disk, tied to one sandbox on one host.',
     enabled: () => true,
@@ -7661,7 +7661,7 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availabil
               h('div', { className: 'flex flex-wrap gap-1' }, v.chips.map(c => h('span', {
                 key: c,
                 className: 'text-[8.5px] leading-none whitespace-nowrap px-1.5 py-1 border '
-                  + (on && ready ? 'border-violet-500/45 bg-violet-500/20 text-violet-200' : 'border-zinc-800 bg-zinc-900/60 text-zinc-400'),
+                  + (on && ready ? 'border-violet-500/30 bg-violet-500/12 text-violet-200' : 'border-zinc-800 bg-zinc-900/60 text-zinc-400'),
               }, c)))),
           );
         })),
