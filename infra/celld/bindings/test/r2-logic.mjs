@@ -11,6 +11,7 @@
 //   `uploaded` is a Date, `etag` is unquoted and `httpEtag` is quoted
 //   list() reports `truncated` and `delimitedPrefixes`, not S3's spelling
 import { r2Bucket } from "../r2.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const ENDPOINT = process.env.S3_ENDPOINT ?? "http://127.0.0.1:19000";
 const BUCKET = process.env.R2_TEST_BUCKET ?? "r2test";
@@ -18,7 +19,7 @@ const KEY = process.env.AWS_ACCESS_KEY_ID ?? "celldev";
 const SECRET = process.env.AWS_SECRET_ACCESS_KEY;
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 const R2 = r2Bucket({ endpoint: ENDPOINT, bucket: BUCKET, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
 

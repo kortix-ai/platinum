@@ -10,6 +10,7 @@
 // Driven through the SHIPPED BUNDLE (dist/worker.js) over a real daemon.
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { installWorkerGlobals, makeCell } from "./cell-harness.mjs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 process.env.TOKEN = "skills-token";
 process.env.WORK_ROOT = "/tmp/skills-cell-work";
@@ -33,7 +34,7 @@ const server = createDaemon();
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 installWorkerGlobals();
 const { AgentCell } = await import("../dist/worker.js");

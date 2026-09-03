@@ -11,13 +11,14 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { scriptedStream } from "../src/scripted.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 
 const drain = async (stream) => {
   const events = [];

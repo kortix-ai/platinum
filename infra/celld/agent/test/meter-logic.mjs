@@ -12,9 +12,10 @@
 //   the billed party being able to erase the bill
 // Each of those is a claim.
 import { installWorkerGlobals, makeCell } from "./cell-harness.mjs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 installWorkerGlobals();
 const { AgentCell } = await import("../dist/worker.js");

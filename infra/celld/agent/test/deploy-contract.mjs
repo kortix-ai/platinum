@@ -15,16 +15,17 @@
 // environment with the cell runtime on it, and saying so is the point.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, copyFileSync } from "node:fs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
 const LOG = "/tmp/deploy-contract-calls.json";
 const PORT = 7094;
 
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 
 const wrangler = `${HERE}../wrangler.json`;
 const backup = `${HERE}../wrangler.json.deploybak`;

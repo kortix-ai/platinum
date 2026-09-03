@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { piTools, piToolsPlatinum } from "../src/pitools.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
 process.env.TOKEN = "parity-token";
@@ -33,7 +34,7 @@ const stub = spawn(process.execPath, [`${HERE}platinum-stub.mjs`], {
 await new Promise((r) => setTimeout(r, 500));
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 /** A cell's ops table, the real one, so the claims run against real SQL. */
 function freshLedger() {

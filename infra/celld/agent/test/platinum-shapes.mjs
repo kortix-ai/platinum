@@ -22,6 +22,7 @@
 // Run: node test/platinum-shapes.mjs
 import { readFileSync } from "node:fs";
 import { platinumTools } from "../src/tools.platinum.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 // ── THE CONTRACT, READ FROM THE OTHER SIDE OF IT ────────────────────────────
 //
@@ -57,10 +58,10 @@ function execSchemaFromSource() {
 const SCHEMA = execSchemaFromSource();
 
 let failures = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) { console.log(`  ok    ${name}`); }
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); failures++; }
-};
+});
 
 // A minimal stand-in for the cell's SQLite: the tools write their op ledger to
 // it, and a shape test should still exercise that path rather than stub it out.

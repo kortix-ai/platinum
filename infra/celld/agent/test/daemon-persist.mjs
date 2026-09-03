@@ -14,6 +14,7 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 process.env.TOKEN = "persist-token";
 process.env.WORK_ROOT = "/tmp/daemon-persist-work";
@@ -23,7 +24,7 @@ await rm(ROOT, { recursive: true, force: true });
 await mkdir(join(ROOT, "s"), { recursive: true });
 
 let bad = 0;
-const check = (n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 // Life 2 listens on its own port. The ledger is keyed on the work root, not the
 // port, so this is still the same test — and it sidesteps fetch's keep-alive pool

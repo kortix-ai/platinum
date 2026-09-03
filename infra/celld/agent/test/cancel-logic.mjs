@@ -12,6 +12,7 @@
 // drops, and the daemon kills the process group.
 import { mkdir, rm, stat } from "node:fs/promises";
 import { piTools } from "../src/pitools.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 process.env.TOKEN = "cancel-token";
 process.env.WORK_ROOT = "/tmp/cancel-work";
@@ -23,7 +24,7 @@ const server = createDaemon();
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 const ops = new Map();
 const sql = { exec: (q, ...a) => {

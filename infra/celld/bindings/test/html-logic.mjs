@@ -9,9 +9,10 @@
 //   every matching handler runs, in registration order
 //   inside <script>, `<` is not markup
 import { HTMLRewriter } from "../html-rewriter.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 const res = (html) => new Response(html, { headers: { "content-type": "text/html" } });
 const run = async (rw, html) => await rw.transform(res(html)).text();

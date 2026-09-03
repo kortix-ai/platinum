@@ -8,6 +8,7 @@
 //
 // It is pure logic. Here it takes two seconds and no container.
 import { makeCell, makeNamespace, installWorkerGlobals } from "./cell-harness.mjs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 installWorkerGlobals();
 const mod = await import("../dist/worker.js");
@@ -15,10 +16,10 @@ const AgentCell = mod.AgentCell ?? mod.default?.AgentCell;
 if (!AgentCell) { console.log("  FAIL  dist/worker.js does not export AgentCell — run `npm run build`"); process.exit(1); }
 
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 
 const SCRIPT = (id, out) => JSON.stringify([
   { tool: "bash", id, args: { command: `echo ${out}` } },

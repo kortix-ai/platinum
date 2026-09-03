@@ -15,12 +15,13 @@
 // value.
 import * as all from "../src/providers.all.js";
 import * as slim from "../src/providers.slim.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 const threw = (fn) => { try { fn(); return null; } catch (e) { return e.message; } };
 
 // ── the full catalogue ──────────────────────────────────────────────────────

@@ -6,9 +6,10 @@
 // out loud rather than dropped. A silent drop is the worst outcome — the Worker
 // deploys and then fails at the first use of a binding nobody said was missing.
 import { MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 const threw = (fn) => { try { fn(); return null; } catch (e) { return String(e?.message ?? e); } };
 
 const base = { name: "app", main: "src/index.js", compatibility_date: "2025-01-01" };

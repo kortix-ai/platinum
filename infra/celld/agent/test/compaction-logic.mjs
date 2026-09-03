@@ -1,4 +1,5 @@
-// COMPACTION LOGIC, with nothing running.
+
+import { watchClaims } from "../../tools/crash-reporter.mjs";// COMPACTION LOGIC, with nothing running.
 //
 // The cut is the part that can corrupt a transcript rather than merely fail:
 // cutting mid-turn leaves a toolResult whose toolCall is inside the summary, and
@@ -13,10 +14,10 @@ import {
 } from "../src/compaction.js";
 
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 
 const user = (t) => ({ role: "user", content: [{ type: "text", text: t }] });
 const asst = (t) => ({ role: "assistant", content: [{ type: "text", text: t }], usage: { input: 0, output: 0 } });

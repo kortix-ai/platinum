@@ -10,6 +10,7 @@
 //
 // Pure logic: a JSON file in, a JSON file out. No Docker, no celld, no bucket.
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
 const WRANGLER = `${HERE}../wrangler.json`;
@@ -18,10 +19,10 @@ const BACKUP = `${HERE}../wrangler.json.testbak`;
 const AUTH_BACKUP = `${HERE}../auth.json.testbak`;
 
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 
 // Restore whatever was here, whatever happens — this test writes real files.
 copyFileSync(WRANGLER, BACKUP);

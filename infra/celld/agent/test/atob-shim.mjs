@@ -1,4 +1,5 @@
-// THE BASE64 PADDING SHIM, AGAINST A STRICT atob.
+
+import { watchClaims } from "../../tools/crash-reporter.mjs";// THE BASE64 PADDING SHIM, AGAINST A STRICT atob.
 //
 // Found by test/mutate-conditions.mjs: disabling any of the shim's three
 // branches broke no claim. It exists because of a real bug — celld's atob is
@@ -23,7 +24,7 @@ const strict = (input) => {
 globalThis.atob = strict;
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 const dec = (b) => { try { return globalThis.atob(b); } catch (e) { return `THREW ${e.message}`; } };
 
 // Before the bundle: the strict implementation refuses what celld refused.

@@ -7,6 +7,7 @@
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-agent-core";
 import { remoteExecutionEnv } from "../src/execenv.js";
 import { rm, mkdir, readFile } from "node:fs/promises";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 process.env.TOKEN = "env-token";
 process.env.WORK_ROOT = "/tmp/execenv-work";
@@ -18,7 +19,7 @@ const server = createDaemon();
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 let bad = 0;
-const check = (n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 // The opId prefix is the tool call id in the worker; here it only has to be
 // present, because a missing one is refused — the last claim in this file.

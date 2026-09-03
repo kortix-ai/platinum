@@ -10,6 +10,7 @@
 // bucket — this is HTTP and a filesystem, and both are here.
 import { mkdir, rm, symlink, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 process.env.TOKEN = "test-token";
 process.env.WORK_ROOT = "/tmp/daemon-safety-work";
@@ -23,10 +24,10 @@ const server = createDaemon();
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 let bad = 0;
-const check = (name, cond, detail = "") => {
+const check = watchClaims((name, cond, detail = "") => {
   if (cond) console.log(`  ok    ${name}`);
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
-};
+});
 
 const call = async (path, body, token = "test-token") => {
   const res = await fetch(`http://127.0.0.1:${PORT}${path}`, {

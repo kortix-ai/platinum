@@ -9,9 +9,10 @@
 // are about the seam: the model must see only the window, /history must be able
 // to show everything, and the archive must not grow without bound.
 import { installWorkerGlobals, makeCell } from "./cell-harness.mjs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 installWorkerGlobals();
 const { AgentCell } = await import("../dist/worker.js");

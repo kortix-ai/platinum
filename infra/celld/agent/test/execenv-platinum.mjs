@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { platinumExecutionEnv } from "../src/execenv.platinum.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 // ── THE RESPONSE SHAPE, READ FROM apps/api RATHER THAN COPIED ───────────────
 //
@@ -80,7 +81,7 @@ const stub = spawn(process.execPath, [`${HERE}platinum-stub.mjs`], {
 await new Promise((r) => setTimeout(r, 500));
 
 let bad = 0;
-const check = (n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 const onDisk = (p) => readFile(`${ROOT}/w/${p}`, "utf8");
 
 const env = platinumExecutionEnv({ apiUrl: `http://127.0.0.1:${PORT}`, key: "pt_live_envkey", sandboxId: "sbx_env", cwd: `${ROOT}/w` });

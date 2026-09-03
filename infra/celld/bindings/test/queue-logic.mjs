@@ -14,9 +14,10 @@
 import { handleQueueDelivery, queueProducer } from "../queue.js";
 import { QueueStore } from "../queue-store.js";
 import { makeNamespace } from "./do-harness.mjs";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 const threw = async (fn) => { try { await fn(); return null; } catch (e) { return String(e?.message ?? e); } };
 
 // The consumer under test is swapped per scenario; SELF routes deliveries to it

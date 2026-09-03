@@ -16,6 +16,7 @@
 import { createBashTool } from "@earendil-works/pi-agent-core";
 import { mkdir, rm } from "node:fs/promises";
 import { piTools } from "../src/pitools.js";
+import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 process.env.TOKEN = "opid-token";
 process.env.WORK_ROOT = "/tmp/opid-work";
@@ -27,7 +28,7 @@ const server = createDaemon();
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 let bad = 0, claims = 0;
-const check = (n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } };
+const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
 
 // The cell's ops table, as pitools writes it.
 const rows = new Map();
