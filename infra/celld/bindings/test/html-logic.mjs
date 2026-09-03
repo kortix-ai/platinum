@@ -378,6 +378,25 @@ check("a selector it DOES support still registers", rejects("div.card > a[href^=
   check("a stray = or / inside a tag is skipped rather than becoming an attribute",
     JSON.stringify(await attrsOf(`<p / = class="x">y</p>`)) === JSON.stringify(["class=x"]),
     JSON.stringify(await attrsOf(`<p / = class="x">y</p>`)));
+  // Text with a bare `>` and no `<` at all. The scan for markup has to notice
+  // there is no `<` BEFORE looking for a `>`, or `1 > 0 && x` becomes a start
+  // tag named `1` and the text is gone.
+  // Checked through onDocument rather than through the output: a start tag is
+  // re-emitted from its RAW source, so a document read wrongly still comes back
+  // byte-identical. What changes is the token stream — "if 1 >" becomes an open
+  // element named `if`, left on the stack, matching selectors and swallowing the
+  // text node. The bytes hide it; the handler does not.
+  const gtSeen = [];
+  const gt = await new HTMLRewriter().onDocument({ text(t) { gtSeen.push(t.text); } })
+    .transform(new Response(`if 1 > 0 then x`)).text();
+  check("a bare > in top-level text is text, not the end of a tag that never started",
+    gt === `if 1 > 0 then x` && gtSeen.join("") === `if 1 > 0 then x`,
+    `${JSON.stringify(gt)} / handler saw ${JSON.stringify(gtSeen)}`);
+  let inside = null;
+  await new HTMLRewriter().on("p", { text(t) { inside = (inside ?? "") + t.text; } })
+    .transform(new Response(`<p>a > b</p>`)).text();
+  check("and inside an element a handler sees it as part of the text node",
+    inside === "a > b", JSON.stringify(inside));
   const stray = await new HTMLRewriter().transform(new Response(`<p>a</p></div>b`)).text();
   check("a close tag with nothing open is passed through, the way a browser ignores it",
     stray === `<p>a</p></div>b`, JSON.stringify(stray));

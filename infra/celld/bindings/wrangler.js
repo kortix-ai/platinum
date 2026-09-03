@@ -64,6 +64,9 @@ export function translate(input, options = {}) {
 
   const config = {};
   for (const [k, v] of Object.entries(src)) {
+    // AUDIT-EQUIVALENT: an unrecognised key falls to the same `config[k] = v`
+    // at the end of this chain, so removing this branch changes nothing WHILE
+    // the key sets stay disjoint — which wrangler-logic claims directly.
     if (PASSTHROUGH.has(k)) config[k] = v;
     else if (TRANSLATED.has(k)) continue;
     else if (UNSUPPORTED.has(k)) warnings.push(`${k}: not supported on Platinum Workers; the binding will be absent at runtime`);

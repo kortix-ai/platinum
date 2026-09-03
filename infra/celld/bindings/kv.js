@@ -59,8 +59,13 @@ async function toStored(value) {
   throw new TypeError("KV put() value must be a string, ArrayBuffer, ArrayBufferView or ReadableStream");
 }
 
+// Called only with a row that exists: all four call sites read
+// `rows[k] ? fromStored(...) : null`, because "the key is missing" is a
+// different answer from "the value decoded to null" and the Map has to carry
+// both. It used to open with `if (!row) return null` as well, which no path
+// could reach — a guard that cannot fire is not a guard, it is a second place
+// for the missing-key answer to live and drift.
 function fromStored(row, type) {
-  if (!row) return null;
   const bytes = row.binary ? b64.to(row.value) : null;
   switch (type) {
     case "text": return row.binary ? dec.decode(bytes) : row.value;

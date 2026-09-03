@@ -18,6 +18,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
+import { commentMask } from "../../tools/js-mask.mjs";
 
 const run = promisify(execFile);
 const HERE = new URL("..", import.meta.url).pathname;
@@ -36,6 +37,10 @@ const TARGETS = readdirSync(HERE)
 /** Every `if (` at the start of a statement, with the span of its condition. */
 function conditionSpans(src) {
   const spans = [];
+  // Prose is not a guard. r2.js's header comment contains `; if (!o) ...` as an
+  // example, and rewriting a sentence to `if (false)` changes nothing — which
+  // the auditor then reported as an untested conditional.
+  const comment = commentMask(src);
   const re = /(^|[\s;{}])if\s*\(/g;
   let m;
   while ((m = re.exec(src))) {
@@ -48,7 +53,10 @@ function conditionSpans(src) {
       if (c === "(") depth++;
       else if (c === ")") { depth--; if (depth === 0) break; }
     }
-    if (i < src.length) { spans.push([open + 1, i]); re.lastIndex = i; }
+    if (i < src.length) {
+      if (!comment[m.index]) spans.push([open + 1, i]);
+      re.lastIndex = i;
+    }
   }
   return spans;
 }
@@ -62,6 +70,7 @@ async function suitesPass(SUITES) {
 }
 
 const survivors = [];
+const explained = [];
 let mutated = 0, unbuildable = 0;
 
 for (const TARGET of TARGETS) {
@@ -77,16 +86,33 @@ for (const TARGET of TARGETS) {
   writeFileSync(TARGET, original);
   if (survived) {
     const line = original.slice(0, from).split("\n").length;
-    survivors.push({ file: TARGET.split("/").pop(), line, cond: cond.slice(0, 88) });
+    // A branch can be UNREACHABLE-BUT-CORRECT: `if (!raw) return null` in front
+    // of a parser that already answers empty for undefined. Disabling it changes
+    // nothing and no claim can be written for it, so it would sit in this list
+    // forever and every reader would re-derive the same conclusion.
+    //
+    // Marking it costs a written reason, which is the point. An AUDIT-EQUIVALENT
+    // note in the four lines above the condition moves it out of the findings
+    // and into a section that prints WHY — and a marker with no reason after it
+    // does not count, so the marker cannot be used to silence something.
+    const before = original.slice(0, from).split("\n").slice(-5).join("\n");
+    const m = /AUDIT-EQUIVALENT:\s*(\S.*)/.exec(before);
+    const entry = { file: TARGET.split("/").pop(), line, cond: cond.slice(0, 88) };
+    if (m) explained.push({ ...entry, why: m[1].trim() });
+    else survivors.push(entry);
   }
   process.stdout.write(survived ? "!" : ".");
  }
 }
 
 console.log(`\n\n  ${mutated} conditions disabled, ${unbuildable} unbuildable, ${survivors.length} survived\n`);
-if (survivors.length === 0) console.log("  every conditional guard in the bindings is required by a claim.");
+if (survivors.length === 0) console.log("  every conditional guard in the bindings is required by a claim, or explained below.");
 else {
   console.log("  SURVIVORS — disabling these breaks no claim. Read, do not just count:\n");
   for (const s of survivors) console.log(`    ${s.file}:${s.line}\n      if (${s.cond})`);
+}
+if (explained.length) {
+  console.log(`\n  EQUIVALENT BY CONSTRUCTION (${explained.length}) — no claim can fail on these, and here is why:\n`);
+  for (const e of explained) console.log(`    ${e.file}:${e.line}  if (${e.cond})\n      ${e.why}`);
 }
 process.exit(0);

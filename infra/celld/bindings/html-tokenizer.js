@@ -24,6 +24,10 @@ function parseAttributes(src) {
   let i = 0;
   while (i < src.length) {
     while (i < src.length && /\s/.test(src[i])) i++;
+    // AUDIT-EQUIVALENT: trailing whitespace exits through the empty-name guard
+    // below anyway (name is "", i++ walks past the end, the outer while stops).
+    // Kept because reading "stop at the end of the source" here is clearer than
+    // discovering it three lines later.
     if (i >= src.length) break;
     const nameStart = i;
     while (i < src.length && !/[\s=/>]/.test(src[i])) i++;

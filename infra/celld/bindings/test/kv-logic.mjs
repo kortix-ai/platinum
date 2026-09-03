@@ -299,5 +299,21 @@ check("TWO NAMESPACES DO NOT SEE EACH OTHER'S KEYS",
     Object.values(errs).every((e) => e.includes("KV /") && e.includes("500")), JSON.stringify(errs));
 }
 
+// A bulk get asks for keys that may not all be there, and Cloudflare answers
+// with a Map holding null for the missing ones rather than omitting them — code
+// doing `m.get(k) ?? fallback` needs the entry to exist.
+{
+  await KV.put("bulk-present", "here");
+  const m = await KV.get(["bulk-present", "bulk-absent"]);
+  check("a bulk get returns a Map with an entry for every key asked for",
+    m instanceof Map && m.size === 2 && m.has("bulk-absent"), `${m?.constructor?.name} size=${m?.size}`);
+  check("and the missing one is NULL, not undefined and not omitted",
+    m.get("bulk-absent") === null && m.get("bulk-present") === "here",
+    JSON.stringify([m.get("bulk-absent"), m.get("bulk-present")]));
+  const mj = await KV.get(["bulk-absent"], "json");
+  check("a missing key is null whatever type was asked for — JSON.parse never sees it",
+    mj.get("bulk-absent") === null, JSON.stringify(mj.get("bulk-absent")));
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  KV is Cloudflare's KV: ${claims} claims`);
 process.exit(bad ? 1 : 0);

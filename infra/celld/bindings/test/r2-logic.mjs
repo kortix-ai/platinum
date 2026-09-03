@@ -368,12 +368,19 @@ if (left.objects.length) await R2.delete(left.objects.map((o) => o.key));
 // object this writes stops being readable to any other S3 client. The pack is
 // for what a header cannot carry, not for everything.
 {
-  await R2.put(`${P}plainmeta`, "v", { customMetadata: { owner: "platinum", note: "café" } });
+  await R2.put(`${P}plainmeta`, "v", {
+    customMetadata: { owner: "platinum", note: "café" },
+    httpMetadata: { contentType: "text/plain" },
+  });
   const url = `${ENDPOINT}/${BUCKET}/${P}plainmeta`;
   const signed = await signRequest({ method: "HEAD", url, headers: {}, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1", service: "s3" });
   const wire = await fetch(url, { method: "HEAD", headers: signed });
   check("a header-safe custom metadata entry is a plain x-amz-meta-* on the wire",
     wire.headers.get("x-amz-meta-owner") === "platinum", JSON.stringify(wire.headers.get("x-amz-meta-owner")));
+  check("an httpMetadata value that is already header-safe is sent as itself and NOT packed",
+    wire.headers.get("content-type") === "text/plain"
+      && !(wire.headers.get("x-amz-meta-platinum-meta-v1") ?? "").includes("h%3A"),
+    JSON.stringify([wire.headers.get("content-type"), wire.headers.get("x-amz-meta-platinum-meta-v1")]));
   check("and only the awkward one is packed",
     wire.headers.get("x-amz-meta-note") === null && wire.headers.get("x-amz-meta-platinum-meta-v1")?.includes("caf") === true,
     JSON.stringify([wire.headers.get("x-amz-meta-note"), wire.headers.get("x-amz-meta-platinum-meta-v1")]));

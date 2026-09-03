@@ -16,6 +16,7 @@
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
+import { commentMask } from "../../tools/js-mask.mjs";
 
 const run = promisify(execFile);
 const HERE = new URL("..", import.meta.url).pathname;
@@ -44,6 +45,8 @@ import { UNAUDITED, suitesFor } from "./suite-map.mjs";
 // end the statement early.
 function throwSpans(src) {
   const spans = [];
+  // A `throw` written inside a comment is prose, not a guard — see js-mask.mjs.
+  const comment = commentMask(src);
   const re = /\bthrow new\b/g;
   let m;
   while ((m = re.exec(src))) {
@@ -56,7 +59,10 @@ function throwSpans(src) {
       else if (c === ")" || c === "]" || c === "}") depth--;
       else if (c === ";" && depth === 0) break;
     }
-    if (i < src.length) { spans.push([m.index, i + 1]); re.lastIndex = i; }
+    if (i < src.length) {
+      if (!comment[m.index]) spans.push([m.index, i + 1]);
+      re.lastIndex = i;
+    }
   }
   return spans;
 }

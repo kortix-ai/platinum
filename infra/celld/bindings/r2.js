@@ -85,6 +85,10 @@ const asciiFold = (s) => s
 
 function unpackMeta(headers) {
   const raw = headers.get(`x-amz-meta-${PACK_KEY}`);
+  // AUDIT-EQUIVALENT: new URLSearchParams(null) is empty, so parsing on would
+  // produce the same empty result. Explicit because "no pack header means a
+  // foreign object, leave it alone" is the contract, not an accident of what
+  // URLSearchParams does with null.
   if (!raw) return null;
   const http = {}, custom = {};
   for (const [k, v] of new URLSearchParams(raw)) {

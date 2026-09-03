@@ -88,8 +88,6 @@ function matchesSimple(el, c) {
  * for `>`, any ancestor for a descendant combinator.
  */
 export function matches(parts, stack) {
-  if (stack.length === 0) return false;
-
   // WALKED WITH BACKTRACKING, because a greedy walk gets descendants wrong.
   //
   // This used to scan right to left and, for a descendant combinator, take the
@@ -122,6 +120,8 @@ export function matches(parts, stack) {
     }
     prev = next;
   }
-  // The last part must match the CANDIDATE, which is the element on top.
+  // The last part must match the CANDIDATE, which is the element on top. An
+  // empty stack falls out of this on its own — prev is empty, prev[-1] is
+  // undefined — so there is no separate guard for it to go stale.
   return prev[stack.length - 1] === true;
 }

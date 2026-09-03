@@ -236,6 +236,19 @@ check("alarm() on an object with no impl yet does not throw",
     creates === tables && creates > 0, `${creates} CREATE statements for ${tables} distinct tables`);
   check("and the requests themselves still all landed",
     (await (await post("/kv/get", { keys: ["k0", "k4"] })).json()).values.k4?.value === "v");
+
+  // The other two stores keep their own copy of the guard, so each needs its
+  // own claim — one covering all three would leave two of them free to regress.
+  for (const [kind, path, body] of [["queue", "/queue/peek", {}], ["cache", "/cache/match", { key: "https://x/none" }]]) {
+    counted.length = 0;
+    const o = ns2.get(ns2.idFromName(`${kind}:counted`));
+    for (let i = 0; i < 5; i++) {
+      await o.fetch(`http://s${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    }
+    const c = counted.filter((q) => /CREATE TABLE/i.test(q));
+    check(`the ${kind} store sets its tables up once across five requests too`,
+      c.length === new Set(c).size && c.length > 0, `${c.length} CREATE statements, ${new Set(c).size} distinct`);
+  }
 }
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the manifest really becomes bindings: ${claims} claims`);

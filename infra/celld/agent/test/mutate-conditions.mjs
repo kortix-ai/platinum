@@ -18,6 +18,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
+import { commentMask } from "../../tools/js-mask.mjs";
 
 const run = promisify(execFile);
 const HERE = new URL("..", import.meta.url).pathname;
@@ -71,6 +72,10 @@ const ALL_SUITES = [
 /** Every `if (` at the start of a statement, with the span of its condition. */
 function conditionSpans(src) {
   const spans = [];
+  // A conditional written inside a comment is prose, not a guard. Not a live
+  // problem in this package today — measured, zero matches — but worker.js is
+  // more comment than code and the bindings auditor already reported one.
+  const comment = commentMask(src);
   const re = /(^|[\s;{}])if\s*\(/g;
   let m;
   while ((m = re.exec(src))) {
@@ -83,7 +88,10 @@ function conditionSpans(src) {
       if (c === "(") depth++;
       else if (c === ")") { depth--; if (depth === 0) break; }
     }
-    if (i < src.length) { spans.push([open + 1, i]); re.lastIndex = i; }
+    if (i < src.length) {
+      if (!comment[m.index]) spans.push([open + 1, i]);
+      re.lastIndex = i;
+    }
   }
   return spans;
 }

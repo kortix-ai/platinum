@@ -218,5 +218,53 @@ check("leaving the queue empty", (await peek()).depth === 0);
     left.messages.length === 1 && left.messages[0].attempts === 1, JSON.stringify(left.messages));
 }
 
+// An empty queue arms NOTHING. MIN(visible_at) over no rows is a row holding
+// null, not an absent row — so the check has to be on the value, and a store
+// that armed on it would wake at the epoch and keep waking.
+{
+  // setAlarm CALLS are counted, not the resulting alarmAt: arming with the null
+  // that MIN() over no rows returns leaves alarmAt null too, so the state cannot
+  // tell "never armed" from "armed at nothing". A real Durable Object treats
+  // setAlarm(null) as clearing, and a store that called it on every empty poll
+  // would keep clearing an alarm another message had just set.
+  const armed = [];
+  class Watched extends QueueStore {
+    constructor(state, env) {
+      super({ ...state, storage: { ...state.storage, setAlarm: async (at) => { armed.push(at); return state.storage.setAlarm(at); } } }, env);
+    }
+  }
+  const idle = makeNamespace(Watched, { SELF: self });
+  const obj = idle.get(idle.idFromName("queue:idle"));
+  const post = (path, b = {}) => obj.fetch(`http://queue${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+  const send = (id, delaySeconds) => post("/send", { messages: [{ id, body: "m", contentType: "text", delaySeconds }], config: { name: "idle" } });
+
+  await send("a", 60);
+  check("sending arms for when that message becomes due",
+    armed.length === 1 && armed[0] > Date.now() + 50_000, JSON.stringify(armed));
+
+  // A LATER message must not push the alarm out. The queue wakes for the
+  // EARLIEST due message, so re-arming on every send would let one enqueued at
+  // +2h delay one that is due in a second.
+  await send("b", 120);
+  check("a message due later does not re-arm, so it cannot delay the one already waiting",
+    armed.length === 1, JSON.stringify(armed));
+  await send("c", 5);
+  check("while an EARLIER one does re-arm, forward to its own due time",
+    armed.length === 2 && armed[1] < armed[0], JSON.stringify(armed));
+
+  // And the empty case, which is reached after the last message is acked:
+  // MIN(visible_at) over no rows is a row holding NULL, not an absent row. A
+  // store that armed on it would call setAlarm(null) — which a real Durable
+  // Object reads as "clear the alarm", so the next message's wake-up would be
+  // thrown away by the cleanup of the previous one.
+  consumer = async () => {};                       // acks everything by returning
+  armed.length = 0;
+  await post("/deliver", { now: Date.now() + 600_000 });
+  check("draining the queue empty leaves setAlarm uncalled, rather than called with null",
+    armed.length === 0, JSON.stringify(armed));
+  check("and the queue really is empty, so that was the empty path",
+    (await (await post("/peek")).json()).messages.length === 0);
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the queue behaves like Cloudflare's: ${claims} claims`);
 process.exit(bad ? 1 : 0);
