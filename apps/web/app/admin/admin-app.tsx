@@ -6,9 +6,11 @@
 // dashboard: CDN ESM imports → npm; tagged-template htm preserved; createRoot
 // boot dropped because Next.js mounts the default-exported component.
 //
-// xterm.js used to be loaded via <script> tags so window.Terminal / FitAddon
-// were globals — we re-publish them from the npm imports below so the existing
-// `new window.Terminal(...)` references in TerminalModal keep working.
+// xterm is NOT imported here any more. TerminalModal renders the shared
+// components/sandbox-terminal.tsx, which loads xterm from the CDN in an effect
+// — the same way the dashboard and /tabs always did. That removed this file's
+// npm xterm imports and the window.Terminal / window.FitAddon re-publish they
+// needed, and with them a whole class of shadowing bug (#804).
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
@@ -24,9 +26,7 @@ import {
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
   Mail, Send, Copy, Plus, RotateCcw, CreditCard,
 } from 'lucide-react';
-import { Terminal } from 'xterm';
-import { FitAddon } from 'xterm-addon-fit';
-import 'xterm/css/xterm.css';
+import { SandboxTerminal } from '@/components/sandbox-terminal';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
 import {
@@ -43,12 +43,11 @@ import {
 import { patchOrgOverride } from './org-override-client';
 import { resolvedTierBoolean, resolvedTierNumber } from './volume-tier-defaults';
 
-// Re-publish xterm as globals so the original `new window.Terminal({...})` and
-// `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
-if (typeof window !== 'undefined') {
-  (window as any).Terminal = Terminal;
-  (window as any).FitAddon = { FitAddon };
-}
+// The xterm global re-publish that used to live here is GONE with the terminal
+// it served. TerminalModal now renders components/sandbox-terminal.tsx, which
+// loads xterm from the CDN itself (the same way the dashboard and /tabs already
+// did) and needs no addon — so this file no longer imports xterm at all, and
+// nothing here can shadow a global again.
 
 const html = htm.bind(React.createElement as any) as any;
 
@@ -2716,66 +2715,29 @@ const BillingView = ({ token }) => {
 };
 
 // ── TERMINAL modal ───────────────────────────────────────────────────────
+// The admin terminal is the SHARED component now — see
+// components/sandbox-terminal.tsx for what this file's own copy got wrong.
+//
+// It had three live production defects that the dashboard's implementation had
+// already fixed and this one had never picked up:
+//
+//   1. it loaded the xterm FIT ADDON and fitted the grid to the modal (~128
+//      cols) while the in-VM agent pins every PTY at 80x24, so bash's own
+//      wrapping and cursor-up arithmetic disagreed with the renderer and later
+//      prompts painted over earlier output. The dashboard found that during a
+//      SECURITY CHECK — a swallowed line reads as a pass — and deleted the fit
+//      addon for it;
+//   2. it built the WebSocket from location.host, which on www.platinum.dev is
+//      the Vercel frontend whose /v1 rewrite is HTTP-only and drops the upgrade,
+//      so it could not connect in production at all;
+//   3. `new FitAddon.FitAddon()` threw (#804), which is what finally surfaced
+//      the whole thing.
+//
+// This modal now owns only its chrome. Everything about the PTY lives in one
+// place, so the next fix lands on both surfaces at once.
 const TerminalModal = ({ sandbox, token, onClose }) => {
   const [status, setStatus] = useState('connecting…');
-  const containerRef = useRef(null);
-  useEffect(() => {
-    const term = new Terminal({
-      cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
-      theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
-    });
-    // The IMPORTED class, not `FitAddon.FitAddon`.
-    //
-    // This read `new FitAddon.FitAddon()`, which is correct only against the
-    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
-    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
-    // Here the identifier resolves to the module-scope `import { FitAddon }`
-    // instead, which IS the class, so `.FitAddon` is undefined and this threw
-    //
-    //   TypeError: FitAddon.FitAddon is not a constructor
-    //
-    // inside useEffect, on every attempt to open a compute unit's terminal from
-    // the admin panel. An effect that throws is not caught by rendering: React
-    // unmounts the tree, and /admin has no error boundary, so the whole page
-    // went to "This page couldn't load" rather than the modal failing.
-    //
-    // The window shim on line ~50 stays — dashboard/page.tsx and
-    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
-    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
-    // file simply has the real import in scope and should use it.
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(containerRef.current);
-    fit.fit();
-    const onResize = () => { try { fit.fit(); } catch {} };
-    window.addEventListener('resize', onResize);
-
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
-    const ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
-    let firstFrame = true;
-    ws.onopen = () => { setStatus(`connected · ${sandbox.internalIp}`); term.focus(); };
-    ws.onmessage = (e) => {
-      let buf = typeof e.data === 'string' ? new TextEncoder().encode(e.data) : new Uint8Array(e.data);
-      if (firstFrame && buf.length >= 4) {
-        const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0);
-        if (len > 0 && len < 256 && buf.length >= 4 + len) buf = buf.subarray(4 + len);
-        firstFrame = false;
-      }
-      if (buf.length) term.write(buf);
-    };
-    ws.onclose = (e) => setStatus(`closed · code ${e.code}${e.reason ? ` · ${e.reason}` : ''}`);
-    ws.onerror = () => setStatus('error');
-    const dispose = term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
-
-    return () => {
-      window.removeEventListener('resize', onResize);
-      try { dispose.dispose(); } catch {}
-      try { ws.close(); } catch {}
-      try { term.dispose(); } catch {}
-    };
-  }, [sandbox.id, token]);
+  const theme = React.useContext(ChartThemeCtx);
 
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -2802,7 +2764,10 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
         <!-- min-h-0 + overflow-hidden so a short viewport takes rows off the
              terminal rather than pushing the footer (and its close hint) off
              the bottom of the shell. -->
-        <div class="bg-black p-2 min-h-0 overflow-hidden"><div ref=${containerRef} class="admin-term w-full"></div></div>
+        <div class="bg-black p-2 min-h-0 overflow-hidden flex-1">
+          <${SandboxTerminal} sandboxId=${sandbox.id} token=${token} theme=${theme}
+            onStatus=${setStatus} className="admin-term w-full h-full" />
+        </div>
         <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 shrink-0">
           <span>type to interact · <kbd class="px-1 bg-zinc-900 border border-zinc-800">esc</kbd> to close</span>
           <span>${sandbox.cpu}c · ${(sandbox.ramMb/1024).toFixed(1)} gb</span>
