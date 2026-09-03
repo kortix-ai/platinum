@@ -306,6 +306,42 @@ class Volume(BaseModel):
     deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
 
 
+class Local(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class Shared(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class Juicefs(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class VolumeAvailability(BaseModel):
+    """
+    Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    local: Local
+    shared: Shared
+    juicefs: Juicefs
+
+
 class Driver3(Enum):
     local = 'local'
     object_fuse = 'object_fuse'
