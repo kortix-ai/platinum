@@ -289,6 +289,17 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'type', 'size_gb', 'state'],
   },
+  VolumeAvailability: {
+    type: 'object',
+    description: 'Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.',
+    properties: {
+      local: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+      shared: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+      juicefs: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+    },
+    required: ['local', 'shared', 'juicefs'],
+    additionalProperties: false,
+  },
   VolumeCreateResponse: {
     type: 'object',
     description: 'Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.',
@@ -891,6 +902,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '202': { oneOf: [ref('JuicefsVolumeCreateResponse'), ref('JuicefsVolumeOperation')] },
   },
   'GET /v1/volumes': { '200': { type: 'array', items: ref('Volume') } },
+  'GET /v1/volumes/availability': { '200': ref('VolumeAvailability') },
   'GET /v1/volumes/by-name': { '200': ref('Volume') },
   'GET /v1/volumes/{id}': { '200': ref('Volume') },
   'PATCH /v1/volumes/{id}': { '200': ref('VolumeRenameResponse') },

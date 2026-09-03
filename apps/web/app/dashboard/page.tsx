@@ -7106,7 +7106,9 @@ function safeGitWorkspaceText(value) {
 
 function Volumes({ api, me, authedAt }) {
   const [rows, setRows] = useState(null);
+  const [availability, setAvailability] = useState(null);
   const [err, setErr] = useState('');
+  const [sharedNotice, setSharedNotice] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [attachFor, setAttachFor] = useState(null);
   const [detailsFor, setDetailsFor] = useState(null);
@@ -7117,6 +7119,7 @@ function Volumes({ api, me, authedAt }) {
   const sharedEnabled = !!me?.features?.sharedVolumesEnabled;
   const juicefsEnabled = !!me?.features?.juicefsVolumesEnabled;
   const juicefsGitEnabled = !!me?.features?.juicefsGitWorkspacesEnabled;
+  const driverAvailable = useCallback((driver) => driver === 'local' || availability?.[driver === 'object_fuse' ? 'shared' : 'juicefs']?.available === true, [availability]);
   const visibleRows = rows == null ? null : rows.filter(v => {
     const driver = volumeDriver(v);
     return driver === 'juicefs' ? juicefsEnabled : driver !== 'object_fuse' || sharedEnabled;
@@ -7125,9 +7128,19 @@ function Volumes({ api, me, authedAt }) {
     // Include only active Shared tombstones, never all historical deletes:
     // completed/Local tombstones must not crowd live rows out of the API's
     // bounded result window.
-    try { const r = await api.get('/v1/volumes?include_deleting=true'); setRows(r); setErr(''); }
+    try {
+      const [r, a] = await Promise.all([
+        api.get('/v1/volumes?include_deleting=true'),
+        api.get('/v1/volumes/availability', { quiet: true }).catch(() => ({
+          local: { enabled: true, available: true },
+          shared: { enabled: sharedEnabled, available: false },
+          juicefs: { enabled: juicefsEnabled, available: false },
+        })),
+      ]);
+      setRows(r); setAvailability(a); setErr('');
+    }
     catch (e) { setErr(String(e?.message || e)); }
-  }, [api]);
+  }, [api, sharedEnabled, juicefsEnabled]);
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
   usePolling(refresh, 5000, [refresh]);
   const observeOperation = useCallback((operationId) => {
@@ -7191,7 +7204,11 @@ function Volumes({ api, me, authedAt }) {
       settled.add(operationId); sawTerminal = true;
       settleJuicefsIntent(juicefsScope, operationId, state, manualRequired);
       if (state === 'succeeded') toast.success('JuiceFS operation completed');
-      else if (manualRequired) toast.error(`JuiceFS operation requires manual recovery${op?.manual_resolution ? ` (${op.manual_resolution})` : ''}`);
+      else if (manualRequired) {
+        const message = 'Shared storage needs attention. Your data is preserved, and Local Volumes are unaffected.';
+        setSharedNotice(message);
+        toast.error(message);
+      }
       else toast.error(`JuiceFS operation ${state}`);
     }
     if (settled.size) setOperationIds((current) => current.filter((id) => !settled.has(id)));
@@ -7253,6 +7270,14 @@ function Volumes({ api, me, authedAt }) {
         className: 'btn-primary text-[12px]',
       }, '+ New volume'),
     ),
+    sharedNotice && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-100 text-[12px] px-3 py-2.5 mb-4', role: 'status' },
+      h('div', { className: 'font-medium' }, 'Shared storage needs attention'),
+      h('div', { className: 'text-amber-200/75 mt-1' }, 'Your data is preserved. Local Volumes are unaffected while our team checks the attachment.')),
+    availability && ((sharedEnabled && !availability.shared?.available) || (juicefsEnabled && !availability.juicefs?.available)) && h('div', {
+      className: 'frame border-zinc-800 bg-zinc-950/60 text-zinc-300 text-[12px] px-3 py-2.5 mb-4', role: 'status',
+    },
+      h('div', { className: 'font-medium text-zinc-200' }, 'Shared storage is temporarily unavailable'),
+      h('div', { className: 'text-zinc-500 mt-1' }, 'Existing data stays visible. Local Volumes remain available.')),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -7300,7 +7325,10 @@ function Volumes({ api, me, authedAt }) {
                   : driver === 'object_fuse' ? 'portable · S3' : ((v.hostId ?? v.host_id ?? '—').slice(0, 22))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
-                !deletionStarted && (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
+                !deletionStarted && (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', {
+                  onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1', disabled: !driverAvailable(driver),
+                  title: driverAvailable(driver) ? undefined : 'Shared storage is temporarily unavailable',
+                }, 'attach'),
                 !deletionStarted && (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
                 !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, juicefs ? 'checkpoints' : 'details'),
                 !deletionStarted && h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
@@ -7316,10 +7344,10 @@ function Volumes({ api, me, authedAt }) {
         ),
       ),
     ),
-    attachFor && h(VolumeAttachModal, { api, volume: attachFor, juicefsScope, onClose: () => setAttachFor(null), onOperation: observeOperation, onDone: () => { setAttachFor(null); refresh(); } }),
-    detailsFor && h(SharedVolumeDetails, { api, volume: detailsFor, juicefsScope, gitEnabled: juicefsGitEnabled, onClose: () => setDetailsFor(null), onOperation: observeOperation, onChanged: refresh }),
+    attachFor && h(VolumeAttachModal, { api, volume: attachFor, juicefsScope, mutationsAvailable: driverAvailable(volumeDriver(attachFor)), onClose: () => setAttachFor(null), onOperation: observeOperation, onDone: () => { setAttachFor(null); refresh(); } }),
+    detailsFor && h(SharedVolumeDetails, { api, volume: detailsFor, juicefsScope, gitEnabled: juicefsGitEnabled, mutationsAvailable: driverAvailable(volumeDriver(detailsFor)), onClose: () => setDetailsFor(null), onOperation: observeOperation, onChanged: refresh }),
     createOpen && h(VolumeCreateModal, {
-      api, sbxs, sharedEnabled, juicefsEnabled, juicefsScope, onOperation: observeOperation,
+      api, sbxs, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation: observeOperation,
       onClose: () => setCreateOpen(false),
       onPartial: refresh,
       onDone:  () => { setCreateOpen(false); refresh(); loadSbxs(); },
@@ -7331,7 +7359,7 @@ function Volumes({ api, me, authedAt }) {
 // The previous inline form created the volume on some random host and
 // then attach would dead-end if your sandboxes were elsewhere. This flow
 // asks for the sandbox upfront so the volume lands where it's needed.
-function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, juicefsScope, onOperation, onClose, onPartial, onDone }) {
+function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation, onClose, onPartial, onDone }) {
   const [sbxId, setSbxId] = useState(sbxs[0]?.id ?? '');
   const [size, setSize] = useState(1);
   const [name, setName] = useState('');
@@ -7344,7 +7372,9 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, juicefsSc
   const [busy, setBusy] = useState(false);
   const [createdVolume, setCreatedVolume] = useState(null);
   const [partialError, setPartialError] = useState('');
+  const selectedDriverAvailable = driver === 'local' || availability?.[driver === 'object_fuse' ? 'shared' : 'juicefs']?.available === true;
   const submit = async () => {
+    if (!selectedDriverAvailable) { toast.error('Shared storage is temporarily unavailable. Local Volumes are still available.'); return; }
     if (!name.trim()) { toast.error('volume name is required'); return; }
     setBusy(true);
     try {
@@ -7414,11 +7444,13 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, juicefsSc
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: busy },
+      h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !selectedDriverAvailable },
         busy ? (sbxId ? (createdVolume ? 'retrying attach…' : 'creating + attaching…') : 'creating…') : (sbxId ? (createdVolume ? 'Retry attach' : 'Create + attach') : 'Create')),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
+      !selectedDriverAvailable && driver !== 'local' && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-400', role: 'status' },
+        'Shared storage became unavailable. Choose Local Volume to continue.'),
       partialError && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-200 text-[12px] px-3 py-3 leading-relaxed' },
         h('div', { className: 'font-medium text-amber-100 mb-1' }, 'Created, but not attached'),
         h('div', null, partialError),
@@ -7440,23 +7472,25 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, juicefsSc
           h('div', { className: 'text-zinc-100 text-[13px] mt-3' }, 'Local Volume'),
           h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Fast, host-pinned storage for databases and single-sandbox workloads.')),
         sharedEnabled && h('button', {
-          type: 'button', onClick: () => setDriver('object_fuse'), 'aria-pressed': driver === 'object_fuse',
+          type: 'button', onClick: () => setDriver('object_fuse'), 'aria-pressed': driver === 'object_fuse', disabled: availability?.shared?.available !== true,
           className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 ' +
-            (driver === 'object_fuse' ? 'border-sky-500 bg-sky-950/30' : 'border-zinc-800 hover:border-sky-800 hover:bg-sky-950/10'),
+            (availability?.shared?.available !== true ? 'border-zinc-900 bg-zinc-950/40 opacity-45 cursor-not-allowed ' : '') +
+            (driver === 'object_fuse' ? 'border-sky-500 bg-sky-950/30' : availability?.shared?.available === true ? 'border-zinc-800 hover:border-sky-800 hover:bg-sky-950/10' : ''),
         },
           h('div', { className: 'flex items-start justify-between gap-3' },
             h('span', { className: driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-500 group-hover:text-sky-300' }, h(VolumePeopleIcon, { shared: true })),
-            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-600') }, 'many sandboxes')),
+            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-600') }, availability?.shared?.available === true ? 'many sandboxes' : availability == null ? 'checking…' : 'temporarily unavailable')),
           h('div', { className: driver === 'object_fuse' ? 'text-sky-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'Shared Volume'),
           h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Portable storage that multiple sandboxes can mount across hosts.')),
       ),
       juicefsEnabled && h('button', {
-        type: 'button', onClick: () => setDriver('juicefs'), 'aria-pressed': driver === 'juicefs',
+        type: 'button', onClick: () => setDriver('juicefs'), 'aria-pressed': driver === 'juicefs', disabled: availability?.juicefs?.available !== true,
         className: 'group text-left border min-h-[112px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 ' +
-          (driver === 'juicefs' ? 'border-violet-600 bg-violet-950/25' : 'border-zinc-800 hover:border-violet-800 hover:bg-violet-950/10'),
+          (availability?.juicefs?.available !== true ? 'border-zinc-900 bg-zinc-950/40 opacity-45 cursor-not-allowed ' : '') +
+          (driver === 'juicefs' ? 'border-violet-600 bg-violet-950/25' : availability?.juicefs?.available === true ? 'border-zinc-800 hover:border-violet-800 hover:bg-violet-950/10' : ''),
       }, h('div', { className: 'flex items-start justify-between gap-3' },
         h('span', { className: driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-500 group-hover:text-violet-300' }, h(VolumePeopleIcon, { shared: true })),
-        h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-600') }, 'development')),
+        h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-600') }, availability?.juicefs?.available === true ? 'development' : availability == null ? 'checking…' : 'temporarily unavailable')),
         h('div', { className: driver === 'juicefs' ? 'text-violet-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'JuiceFS Shared Volume'),
         h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Distributed POSIX mounts, multi-writer locking, hard bytes and inode quotas.')),
       driver === 'object_fuse' && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 text-sky-200 text-[11px] px-3 py-2 leading-relaxed' },
@@ -7500,7 +7534,7 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, juicefsSc
 // Pick a sandbox + mount path for hot-attach. Filters the sandbox list to
 // those on the same host as the volume since cross-host attach isn't a
 // thing in v1 (backing file is host-local).
-function VolumeAttachModal({ api, volume, juicefsScope, onClose, onOperation, onDone }) {
+function VolumeAttachModal({ api, volume, juicefsScope, mutationsAvailable = true, onClose, onOperation, onDone }) {
   const [sandboxes, setSandboxes] = useState(null);
   const [target, setTarget] = useState('');
   const [mount, setMount] = useState('/mnt/data');
@@ -7522,7 +7556,7 @@ function VolumeAttachModal({ api, volume, juicefsScope, onClose, onOperation, on
     }).catch(() => setSandboxes([]));
   }, [api, volume.id, shared, volHost]);
   const submit = async () => {
-    if (!target) return;
+    if (!target || !mutationsAvailable) return;
     setBusy(true);
     const intent = `volume-attach:${volume.id}:${target}:${mount}:${shared ? subpath : '-'}:${shared ? mode : '-'}`;
     try { const path = `/v1/volumes/${volume.id}/attach`; const body = { sandbox_id: target, mount_path: mount, ...(shared ? { subpath, mode } : {}) }; const result = await api.post(path, body, driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }) : undefined);
@@ -7533,6 +7567,8 @@ function VolumeAttachModal({ api, volume, juicefsScope, onClose, onOperation, on
   };
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
   return h(Drawer, { title: `Attach ${volume.name || volume.id}`, onClose, width: '480px' },
+    !mutationsAvailable && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 mb-4 text-[11px] text-zinc-400', role: 'status' },
+      'Shared storage is temporarily unavailable. Local Volumes remain available.'),
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
       shared ? (driver === 'juicefs' ? 'JuiceFS mounts only onto hosts with a fresh matching filesystem fingerprint. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no S3 credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
@@ -7559,7 +7595,7 @@ function VolumeAttachModal({ api, volume, juicefsScope, onClose, onOperation, on
         ),
         h('div', { className: 'flex justify-end gap-2' },
           h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
-          h('button', { onClick: submit, disabled: busy || !target || (!shared && sameHostCount === 0), className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
+          h('button', { onClick: submit, disabled: busy || !target || !mutationsAvailable || (!shared && sameHostCount === 0), className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
         ),
       ),
   );
@@ -7792,7 +7828,7 @@ function JuicefsGitWorkspacePanel({ api, volume, juicefsScope, onOperation, onCh
   );
 }
 
-function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, onClose, onOperation, onChanged }) {
+function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsAvailable = true, onClose, onOperation, onChanged }) {
   const [attachments, setAttachments] = useState(null);
   const [snapshots, setSnapshots] = useState(null);
   const [compatibleHosts, setCompatibleHosts] = useState(null);
@@ -7863,6 +7899,8 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, onClose, o
     ),
     juicefs && h('div', { className: 'frame px-3 py-2 mb-4 text-[11px] text-zinc-400' },
       `compatible hosts: ${compatibleHosts == null ? 'checking…' : compatibleHosts.compatible === false ? 'none — namespace unavailable' : (compatibleHosts.hosts || []).map(h => h.id).join(', ') || 'none'}`),
+    juicefs && !mutationsAvailable && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 mb-4 text-[11px] text-zinc-400', role: 'status' },
+      'Shared storage is temporarily unavailable. New attachments and checkpoints are paused; detach remains available for cleanup.'),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
     attachments == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading attachments…')
       : attachments.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] py-5 text-center' }, 'no active attachments')
@@ -7880,7 +7918,7 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, onClose, o
     juicefs && h('div', { className: 'mt-5' },
       h('div', { className: 'flex items-center gap-2 mb-2' },
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'checkpoints'),
-        h('button', { onClick: checkpoint, className: 'btn-secondary text-[11px] ml-auto', disabled: attachments == null }, 'create checkpoint')),
+        h('button', { onClick: checkpoint, className: 'btn-secondary text-[11px] ml-auto', disabled: attachments == null || !mutationsAvailable, title: mutationsAvailable ? undefined : 'Shared storage is temporarily unavailable' }, 'create checkpoint')),
       snapshots == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading checkpoints…')
         : snapshots.length === 0 ? h('div', { className: 'frame px-3 py-4 text-[12px] text-zinc-500 text-center' }, 'no checkpoints')
         : h('div', { className: 'frame overflow-x-auto' }, h('table', { className: 'w-full data-table text-[12px]' },
@@ -7890,7 +7928,7 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, onClose, o
             h('td', { className: 'tabular-nums text-zinc-400' }, `${fmtBytes(s.logical_bytes ?? s.logicalBytes ?? 0)} · ${Number(s.inode_count ?? s.inodeCount ?? 0).toLocaleString()} i`),
             h('td', { className: 'text-zinc-500' }, fmtDate(s.created_at ?? s.createdAt)),
             h('td', { className: 'text-right whitespace-nowrap' }, s.state === 'ready' && h(React.Fragment, null,
-              h('button', { className: 'btn-ghost text-[11px] mr-1', onClick: () => forkRestore(s) }, 'fork restore'),
+              h('button', { className: 'btn-ghost text-[11px] mr-1', onClick: () => forkRestore(s), disabled: !mutationsAvailable, title: mutationsAvailable ? undefined : 'Shared storage is temporarily unavailable' }, 'fork restore'),
               h('button', { className: 'btn-ghost text-[11px] text-red-400', onClick: () => deleteCheckpoint(s) }, 'delete'))),
           ))),
         )),
@@ -7898,7 +7936,7 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, onClose, o
     // This is deliberately conditional mounting, not a disabled component:
     // no Git listing/status request is made until a fresh compatible host
     // advertises the exact Git wire capability for this filesystem.
-    juicefs && gitEnabled && compatibleHosts?.git_available === true
+    juicefs && mutationsAvailable && gitEnabled && compatibleHosts?.git_available === true
       && h(JuicefsGitWorkspacePanel, { api, volume, juicefsScope, onOperation, onChanged }),
   );
 }

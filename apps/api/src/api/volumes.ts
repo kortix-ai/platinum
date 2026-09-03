@@ -316,6 +316,42 @@ const CreateBody = z.object({
 
 export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
+  // Tenant-safe product availability. Feature grants answer whether an
+  // organization may use a storage product; this endpoint separately answers
+  // whether the backing service can accept a new operation right now. Keep the
+  // projection boolean-only: host ids, fingerprints and dependency details
+  // belong in the operator JuiceFS surface.
+  .get('/availability', async (c) => {
+    const auth = c.get('auth');
+    const isAdmin = auth.role === 'admin';
+    const localEnabled = localVolumesEnabled(auth.orgId, isAdmin);
+    const sharedEnabled = sharedVolumesEnabled(auth.orgId, isAdmin);
+    const juicefsEnabled = juicefsVolumesEnabled(auth.orgId, isAdmin);
+    const sharedAvailable = sharedEnabled && Boolean(configuredSharedVolumeFingerprint());
+    let juicefsAvailable = false;
+
+    if (juicefsEnabled) {
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (namespaceFingerprint) {
+        const [host] = await db.select({
+          juicefsVolumeV: hosts.juicefsVolumeV,
+          juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+        }).from(hosts).where(and(
+          eq(hosts.state, 'ready'),
+          sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+          juicefsHostSqlGate(namespaceFingerprint),
+        )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+        juicefsAvailable = hostSupportsJuicefs(host, namespaceFingerprint);
+      }
+    }
+
+    return c.json({
+      local: { enabled: localEnabled, available: localEnabled },
+      shared: { enabled: sharedEnabled, available: sharedAvailable },
+      juicefs: { enabled: juicefsEnabled, available: juicefsAvailable },
+    });
+  })
+
   .post('/', async (c) => {
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
