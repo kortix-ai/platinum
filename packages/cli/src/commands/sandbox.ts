@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -331,7 +331,8 @@ const unexpose = defineCommand({
   meta: { name: 'unexpose', description: 'Remove a port exposure (kills every token minted for it).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
-    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${args.port}`);
+    const port = portSegment(args.port);
+    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${port}`);
     note(ctx, paint.green('✓') + ` unexposed port ${args.port} on ${args.id}`);
   }),
 });
@@ -367,12 +368,14 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, id, path] = d;
+      const [, rawId, path] = d;
+      const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
       await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
-      const [, id, path] = s!;
+      const [, rawId, path] = s!;
+      const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
       try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}

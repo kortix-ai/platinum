@@ -52,6 +52,83 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.mark.parametrize("resource_id", [
+    ".", "..", "../volumes/vol_victim", "%2e%2e", "%252e%252e",
+    "a/b", "a\\b", "a?b", "a#b", "a\n", "a\0", "", "a" * 129,
+])
+def test_sync_resource_ids_reject_before_http(resource_id):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={})
+
+    with make_client(handler) as dn:
+        with pytest.raises(ValidationError, match="1-128 characters") as error:
+            dn.sandboxes.delete(resource_id)
+        assert error.value.code == "invalid_resource_id"
+    assert calls == []
+
+
+def test_dot_only_secret_id_rejects_before_http():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={})
+
+    with make_client(handler) as dn:
+        with pytest.raises(ValidationError):
+            dn.secrets.get("..")
+    assert calls == []
+
+
+def test_sync_unexpose_rejects_non_numeric_port_before_http():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={})
+
+    with make_client(handler) as dn:
+        with pytest.raises(ValidationError) as error:
+            Sandbox(dn, "sbx_1").unexpose("..")  # type: ignore[arg-type]
+        assert error.value.code == "invalid_port"
+    assert calls == []
+
+
+def test_resource_ids_preserve_valid_routes_and_low_level_escape_hatch():
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    with make_client(handler) as dn:
+        dn.sandboxes.delete("sbx_valid-1")
+        dn.request("GET", "/v1/volumes/by-name", query={"name": "x"})
+    assert paths == ["/v1/sandboxes/sbx_valid-1", "/v1/volumes/by-name"]
+
+
+def test_async_resource_id_rejects_before_http():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={})
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            with pytest.raises(ValidationError):
+                await dn.volumes.git.delete_project("../volumes/vol_victim")
+            with pytest.raises(ValidationError) as error:
+                await AsyncSandbox(dn, "sbx_1").unexpose("..")  # type: ignore[arg-type]
+            assert error.value.code == "invalid_port"
+
+    run(scenario())
+    assert calls == []
+
+
 # ── constructor ────────────────────────────────────────────────────────────
 
 def test_token_env_fallback(monkeypatch):

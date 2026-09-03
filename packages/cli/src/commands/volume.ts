@@ -1,5 +1,5 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note } from '../util';
+import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 
 type BunStreamingIO = {
@@ -293,7 +293,7 @@ const gitWorkspaceCreate = defineCommand({
   meta: { name: 'create', description: 'Create a Git workspace export. Guests receive project files, not .git or a remote.' },
   args: { ...GLOBAL_ARGS, volume: { type: 'positional', required: true }, project: { type: 'string', required: true }, sandbox: { type: 'string', required: true }, branch: { type: 'string' }, 'base-commit': { type: 'string' }, 'mount-path': { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('POST', `/v1/volumes/${args.volume}/git/workspaces`, { body: { project_id: args.project, sandbox_id: args.sandbox, ...(args.branch ? { branch: args.branch } : {}), ...(args['base-commit'] ? { base_commit: args['base-commit'] } : {}), ...(args['mount-path'] ? { mount_path: args['mount-path'] } : {}) }, headers: lifecycleHeaders(args['idempotency-key'], true) });
+    const result = await ctx.client.request('POST', `/v1/volumes/${resourceIdSegment(args.volume, 'volume id')}/git/workspaces`, { body: { project_id: args.project, sandbox_id: args.sandbox, ...(args.branch ? { branch: args.branch } : {}), ...(args['base-commit'] ? { base_commit: args['base-commit'] } : {}), ...(args['mount-path'] ? { mount_path: args['mount-path'] } : {}) }, headers: lifecycleHeaders(args['idempotency-key'], true) });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });

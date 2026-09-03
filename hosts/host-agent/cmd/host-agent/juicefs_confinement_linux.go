@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -305,6 +306,17 @@ func juicefsConfinedRelativeAbsent(c juicefsConfig, parts []string) (bool, error
 	return false, nil
 }
 
+// juicefsPathBeneathRoot is the belt to openat2's braces: the descriptor was
+// already opened with RESOLVE_BENEATH, so this only rejects a resolved path
+// that somehow escaped the configured mount root before it reaches the client.
+func juicefsPathBeneathRoot(c juicefsConfig, path string) bool {
+	root := strings.TrimRight(c.MountRoot, "/")
+	if root == "" || path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	return path == root || strings.HasPrefix(path, root+"/")
+}
+
 // juicefsRmrSkipTrashRelative keeps the exact derived directory descriptor
 // pinned throughout the client invocation. `/proc/<agent>/fd/N` resolves to
 // that pinned object, so a guest cannot swap an intermediate component between
@@ -321,7 +333,26 @@ func juicefsRmrSkipTrashRelative(c juicefsConfig, parts []string) error {
 	defer export.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	target := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), export.fd)
+	// `juicefs rmr` locates its filesystem by walking UP from the argument
+	// looking for the mount's `.control` file. Handed `/proc/<pid>/fd/N` it
+	// walks into `/proc/<pid>/fd`, finds no `.control`, prints
+	//
+	//   <ERROR>: Open control file for "/proc/<pid>/fd": ... .control: no such file
+	//
+	// and then EXITS 0 having deleted nothing. Every JuiceFS volume delete
+	// therefore reported success, removed no data, and failed its own absence
+	// readback below — the volume stayed on disk while the control plane
+	// recorded it deleted. Verified on the rig: the same rmr against the
+	// resolved path removes the tree instantly.
+	//
+	// The descriptor stays open across the call, so it still pins the exact
+	// directory we validated; we hand the client the path that descriptor
+	// resolves to, which is the form every other juicefs invocation here uses.
+	// The absence readback is the proof that the right thing was removed.
+	target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", export.fd))
+	if err != nil || !juicefsPathBeneathRoot(c, target) {
+		return errors.New("JuiceFS cleanup target could not be resolved")
+	}
 	if _, err := juicefsCommand(ctx, c, "rmr", "--skip-trash", target); err != nil {
 		return juicefsPostEffectUncertain("skip-trash cleanup", err)
 	}
