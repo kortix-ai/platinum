@@ -3551,6 +3551,11 @@ export interface operations {
                     inode_quota?: number;
                     /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
                     mount_path?: string;
+                    /**
+                     * @description Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.
+                     * @enum {string}
+                     */
+                    mount_path_policy?: "volume_id";
                     /** @description Local Volume only: pick this sandbox host and attach when it is running. */
                     sandbox_id?: string;
                     /** @description Local Volume only: pin the backing disk to this host. */
