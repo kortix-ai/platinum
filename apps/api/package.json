@@ -17,7 +17,7 @@
     "env:set": "bash ../../infra/env.sh set",
     "env:get": "bash ../../infra/env.sh get",
     "db:migrate": "bun src/db/migrate.ts",
-    "db:gen": "drizzle-kit generate",
+    "db:gen": "bash scripts/db-gen.sh",
     "db:push": "drizzle-kit push",
     "test:isolated": "bash scripts/test-isolated.sh"
   },
