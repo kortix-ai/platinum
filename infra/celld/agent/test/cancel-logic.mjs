@@ -84,6 +84,45 @@ check("a command with no abort signal still runs normally", /STILL_FINE/.test(fi
 const slow = await run("call_slow", "sleep 1; echo SLOW_OK");
 check("and a slow one is not cancelled by its own duration", /SLOW_OK/.test(slow.text ?? ""), JSON.stringify(slow).slice(0, 100));
 
+// ── ONE SIGNAL, MANY CALLS: the listener must not outlive its call ──────────
+// pi hands the SAME AbortSignal to every tool call in a turn. Each exec adds an
+// abort listener that sends /cancel for ITS op, and the finally removes it.
+// Without that removal they accumulate for the whole turn, and an abort at the
+// end fires a cancel for every op that already completed.
+//
+// THE FIRST VERSION OF THIS CLAIM WAS HOLLOW and the mutation said so: with
+// `{ once: true }` the listener goes after firing, and the daemon answers a
+// cancel for a finished op with `cancelled: null` — so nothing downstream
+// changes and the claim passed with the cleanup removed.
+//
+// What IS observable is the cancels themselves. A counting server stands in for
+// the daemon, so the leak is measured directly rather than through its
+// (tolerated) consequences.
+{
+  const { createServer } = await import("node:http");
+  const { remoteExecutionEnv } = await import("../src/execenv.js");
+  let cancels = 0;
+  const counter = createServer((q, res) => {
+    if (q.url === "/cancel") cancels++;
+    let body = ""; q.on("data", (c) => { body += c; });
+    q.on("end", () => { res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ stdout: "ok", stderr: "", exitCode: 0 })); });
+  });
+  await new Promise((r) => counter.listen(PORT + 60, "127.0.0.1", r));
+
+  const shared = new AbortController();
+  for (let i = 0; i < 5; i++) {
+    const env = remoteExecutionEnv({ base: `http://127.0.0.1:${PORT + 60}`, token: "t", sessionId: "s", cwd: "/w", opId: `shared_${i}` });
+    await env.exec("echo ok", { abortSignal: shared.signal });
+  }
+  check("five completed calls send no cancels of their own", cancels === 0, `${cancels} cancels`);
+  shared.abort();
+  await sleep(300);
+  check("ABORTING A SPENT SIGNAL CANCELS NOTHING — the listeners were removed with their calls",
+    cancels === 0, `${cancels} cancels fired for calls that had already finished`);
+  await new Promise((r) => counter.close(r));
+}
+
 // ── A DROPPED CONNECTION IS NOT A CANCELLATION ──────────────────────────────
 // The first version of this killed the command whenever the socket closed. That
 // passed every claim above and broke crash recovery, which is the opposite

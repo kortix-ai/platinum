@@ -26,31 +26,42 @@ const HERE = new URL("..", import.meta.url).pathname;
 // carry 61 more conditions that had never been audited either.
 import { readdirSync } from "node:fs";
 const TARGETS = readdirSync(`${HERE}src`).filter((f) => f.endsWith(".js")).map((f) => `${HERE}src/${f}`);
-// WHICH SUITES ACTUALLY EXERCISE WHICH SOURCE.
+// WHICH SUITES ACTUALLY EXERCISE WHICH SOURCE — DERIVED, NOT DECLARED.
 //
-// Running all thirteen for every mutation took over an hour for 111 conditions
-// — cancel-logic alone has twelve seconds of deliberate sleeps — and it blocked
-// everything else on this machine while it ran. Most of that work was wasted:
-// mutating execenv.platinum.js cannot change what compaction-logic does.
+// This was a hand-written map, and it was wrong within one run: execenv.js was
+// mapped to three suites and the abort-signal branches are exercised only by
+// cancel-logic, which was not among them. Both were reported as survivors —
+// false ones, produced by the optimisation itself. A suite that is not run
+// cannot fail, and that is the whole defect these auditors exist to find.
 //
-// A file not listed here runs EVERYTHING, which is the safe default: a wrong
-// mapping would silently under-test and report a false survivor, and that is
-// the exact defect these auditors exist to find.
-const BY_FILE = {
-  // Reached through the bundle, so anything importing dist/worker.js.
-  "worker.js":          ["cell-logic.mjs", "archive-logic.mjs", "meter-logic.mjs", "skills-logic.mjs", "atob-shim.mjs"],
-  "execenv.js":         ["execenv-logic.mjs", "ledger-parity.mjs", "opid-identity.mjs"],
-  "execenv.platinum.js":["execenv-platinum.mjs", "ledger-parity.mjs"],
-  "pitools.js":         ["ledger-parity.mjs", "opid-identity.mjs"],
-  "fstools.js":         ["ledger-parity.mjs"],
-  "compaction.js":      ["compaction-logic.mjs", "archive-logic.mjs"],
-  "model.js":           ["model-logic.mjs"],
-  "providers.all.js":   ["model-logic.mjs"],
-  "providers.slim.js":  ["model-logic.mjs"],
-  "skills.js":          ["skills-logic.mjs"],
-  "tools.platinum.js":  ["platinum-shapes.mjs"],
-  "scripted.js":        ["cell-logic.mjs"],
-};
+// So the mapping is computed from the imports instead. A suite reaches a source
+// if it imports it, directly or through another module; importing
+// dist/worker.js reaches EVERY src file, because that is what the bundle
+// contains. A source nothing imports runs every suite, which is slow and
+// correct rather than fast and wrong.
+function suitesFor(sourceFile) {
+  const reaches = (suite) => {
+    const seen = new Set();
+    const walk = (file) => {
+      if (seen.has(file)) return false;
+      seen.add(file);
+      let text;
+      try { text = readFileSync(file, "utf8"); } catch { return false; }
+      // The bundle contains every source, so importing it reaches all of them.
+      if (/["']\.\.\/dist\/worker\.js["']/.test(text) && sourceFile.startsWith(`${HERE}src/`)) return true;
+      for (const m of text.matchAll(/from\s+["'](\.[^"']+)["']/g)) {
+        const target = new URL(m[1], `file://${file}`).pathname;
+        if (target === sourceFile) return true;
+        if (walk(target)) return true;
+      }
+      return false;
+    };
+    return walk(`${HERE}test/${suite}`);
+  };
+  const hits = ALL_SUITES.filter(reaches);
+  return hits.length ? hits : ALL_SUITES;
+}
+
 const ALL_SUITES = [
   "cell-logic.mjs", "archive-logic.mjs", "meter-logic.mjs", "skills-logic.mjs", "cancel-logic.mjs",
   "execenv-logic.mjs", "execenv-platinum.mjs", "ledger-parity.mjs", "opid-identity.mjs",
@@ -106,7 +117,7 @@ let mutated = 0, unbuildable = 0;
 
 for (const TARGET of TARGETS) {
  const original = readFileSync(TARGET, "utf8");
- const suites = BY_FILE[TARGET.split("/").pop()] ?? ALL_SUITES;
+ const suites = suitesFor(TARGET);
  for (const [from, to] of conditionSpans(original)) {
   const cond = original.slice(from, to).replace(/\s+/g, " ").trim();
   // `if (false)` on a condition that is already constant proves nothing.
