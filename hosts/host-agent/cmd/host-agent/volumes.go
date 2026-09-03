@@ -109,6 +109,212 @@ func validateGuestMountPath(p string) error {
 	return nil
 }
 
+// --- guest convenience symlink (PT-814) ---------------------------------
+//
+// Volumes mount at their immutable id (/mnt/vol_...), which is stable but
+// opaque. attachVolume additionally best-effort-links a human-readable path
+// beside it, e.g. /mnt/project-data -> /mnt/vol_01M1.... This link is PURE
+// convenience: nothing here may ever fail, delay, or retry an attach/detach
+// on its account. Every failure is logged and swallowed.
+//
+// Renaming a volume does not repair its symlink; the link only refreshes on
+// the next attach. That is intentional (see issue #814) — repair logic is
+// out of scope.
+
+const guestMountRoot = "/mnt/"
+
+// maxVolumeNameSlugLen keeps the full "/mnt/<slug>" path within the same
+// component-length budget mount_path is already held to elsewhere (255,
+// matching ext4/most guest filesystems' NAME_MAX for a single component).
+const maxVolumeNameSlugLen = 255 - len(guestMountRoot)
+
+// volumeNameSlug derives a single, filesystem-safe path component from a
+// user-supplied volume name. Unicode letters, marks and numbers survive
+// (lowercased); every other run of characters — punctuation, symbols,
+// emoji, whitespace, path separators, shell metacharacters — collapses to a
+// single "-". Leading/trailing "-" are trimmed and the result is capped to
+// maxVolumeNameSlugLen bytes without splitting a multi-byte rune.
+//
+// Returns "" when nothing survives (e.g. an emoji-only or punctuation-only
+// name). Callers MUST skip the symlink entirely in that case rather than
+// inventing a fallback name — an invented name is worse than no symlink.
+func volumeNameSlug(name string) string {
+	normalized := norm.NFC.String(strings.TrimSpace(name))
+	if normalized == "" {
+		return ""
+	}
+	var b strings.Builder
+	pendingDash := false
+	wroteAny := false
+	for _, r := range normalized {
+		if unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) {
+			if pendingDash && wroteAny {
+				b.WriteByte('-')
+			}
+			pendingDash = false
+			b.WriteRune(unicode.ToLower(r))
+			wroteAny = true
+			continue
+		}
+		if wroteAny {
+			pendingDash = true
+		}
+	}
+	slug := b.String()
+	if slug == "" {
+		return ""
+	}
+	if len(slug) > maxVolumeNameSlugLen {
+		slug = truncateUTF8(slug, maxVolumeNameSlugLen)
+		slug = strings.TrimRight(slug, "-")
+	}
+	return slug
+}
+
+// truncateUTF8 cuts s to at most maxBytes bytes without splitting a rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	var b strings.Builder
+	total := 0
+	for _, r := range s {
+		rl := utf8.RuneLen(r)
+		if rl < 0 || total+rl > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+		total += rl
+	}
+	return b.String()
+}
+
+// guestVolumeSymlinkPath resolves a slug to the full guest symlink path and
+// re-asserts the one shape guarantee the rest of this feature depends on:
+// exactly "/mnt/<slug>", a single path component, never "." or "..", never
+// containing "/". volumeNameSlug's charset already makes a violation
+// impossible, but attach must never propagate a symlink bug into a mount
+// failure, so this is checked again defensively and any violation is
+// treated as a bug in the slug, not a path to hand to the guest.
+func guestVolumeSymlinkPath(slug string) (string, error) {
+	if slug == "" || slug == "." || slug == ".." || strings.ContainsRune(slug, '/') || strings.ContainsRune(slug, 0) {
+		return "", fmt.Errorf("volume name slug %q is not a safe single path component", slug)
+	}
+	p := guestMountRoot + slug
+	if filepath.Dir(p) != strings.TrimSuffix(guestMountRoot, "/") || filepath.Base(p) != slug {
+		return "", fmt.Errorf("volume name slug %q does not resolve to a direct child of %s", slug, guestMountRoot)
+	}
+	return p, nil
+}
+
+// guestVolumeSymlinkCreateScript builds the guest shell script that creates
+// the convenience symlink. The slug is deliberately NOT interpolated into
+// this script text — it is read from $1, a positional argument to `sh -c`
+// (see createGuestVolumeNameSymlink), so that whatever a volume is named,
+// nothing it contains can be parsed as shell syntax. mountPath is host-
+// controlled and already passed through validateGuestMountPath before this
+// is ever called, but is still shell-quoted here defensively.
+//
+// "Never clobber": the symlink is created only when nothing at all exists
+// at the target path — no regular file, directory, mount, or (dangling or
+// live) symlink. `-e` catches everything with a resolvable target; `-L`
+// additionally catches a dangling symlink, which `-e` alone would miss.
+func guestVolumeSymlinkCreateScript(mountPath string) string {
+	return fmt.Sprintf(`slug=$1
+link="/mnt/$slug"
+if [ -e "$link" ] || [ -L "$link" ]; then
+  echo "skip: $link already exists"
+  exit 0
+fi
+ln -s %s "$link"
+`, shellQuote(mountPath))
+}
+
+// guestVolumeSymlinkCleanupScript builds the guest shell script that removes
+// a convenience symlink on detach. It does not need (and is not given) the
+// volume's name or slug: it scans /mnt's immediate entries for a symlink
+// whose target is EXACTLY the mount path being detached, and removes only
+// that. A rename between attach and detach, or a symlink some other name
+// slugged to, is still found and cleaned up this way; anything that is not
+// a symlink, or a symlink pointing elsewhere, is left untouched.
+func guestVolumeSymlinkCleanupScript(mountPath string) string {
+	return fmt.Sprintf(`for f in /mnt/*; do
+  [ -L "$f" ] || continue
+  t=$(readlink -- "$f" 2>/dev/null) || continue
+  if [ "$t" = %s ]; then
+    rm -f -- "$f"
+  fi
+done
+true
+`, shellQuote(mountPath))
+}
+
+// shouldRemoveGuestVolumeSymlink is the pure decision guestVolumeSymlinkCleanupScript
+// implements in-guest: remove an entry only when it IS a symlink AND its
+// target is exactly the mount path being detached. Anything else (a real
+// file/dir, or a symlink to a different target) must be left alone.
+func shouldRemoveGuestVolumeSymlink(isSymlink bool, target, mountPath string) bool {
+	return isSymlink && target == mountPath
+}
+
+// createGuestVolumeNameSymlink is best-effort and MUST NEVER fail an attach:
+// every error here is logged and swallowed, never returned. volumeName may
+// be empty (e.g. a caller that hasn't been updated to send it yet) — that
+// is treated the same as an unslugabble name: no symlink, no log noise
+// beyond the one skip line.
+func createGuestVolumeNameSymlink(sandboxID, volumeName, mountPath string) {
+	slug := volumeNameSlug(volumeName)
+	if slug == "" {
+		log.Printf("[host-agent] volume symlink skipped for %s: name %q yields no usable slug", sandboxID, volumeName)
+		return
+	}
+	linkPath, err := guestVolumeSymlinkPath(slug)
+	if err != nil {
+		log.Printf("[host-agent] volume symlink skipped for %s: %v", sandboxID, err)
+		return
+	}
+	if linkPath == mountPath {
+		// The slug happens to equal the real mount's basename already —
+		// nothing useful to add.
+		return
+	}
+	script := guestVolumeSymlinkCreateScript(mountPath)
+	res, err := guestExec(sandboxID, []string{"sh", "-c", script, "sh", slug}, 5*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] volume symlink %s -> %s skipped (guestExec: %v)", linkPath, mountPath, err)
+		return
+	}
+	rm, ok := res.(map[string]any)
+	if !ok {
+		return
+	}
+	if ec := exitCodeOf(rm); ec != 0 {
+		log.Printf("[host-agent] volume symlink %s -> %s not created (exit=%d): %s", linkPath, mountPath, ec, strings.TrimSpace(asString(rm["stderr"])))
+		return
+	}
+	if out := strings.TrimSpace(asString(rm["stdout"])); out != "" {
+		log.Printf("[host-agent] volume symlink %s: %s", linkPath, out)
+	} else {
+		log.Printf("[host-agent] volume symlink created: %s -> %s", linkPath, mountPath)
+	}
+}
+
+// removeGuestVolumeNameSymlink is best-effort and MUST NEVER fail a detach:
+// every error here is logged and swallowed, never returned.
+func removeGuestVolumeNameSymlink(sandboxID, mountPath string) {
+	script := guestVolumeSymlinkCleanupScript(mountPath)
+	res, err := guestExec(sandboxID, []string{"sh", "-c", script}, 5*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] volume symlink cleanup for %s skipped (guestExec: %v)", mountPath, err)
+		return
+	}
+	if rm, ok := res.(map[string]any); ok {
+		if ec := exitCodeOf(rm); ec != 0 {
+			log.Printf("[host-agent] volume symlink cleanup for %s exited %d: %s", mountPath, ec, strings.TrimSpace(asString(rm["stderr"])))
+		}
+	}
+}
+
 func createVolume(volumeID string, sizeGb int) (string, error) {
 	unlock := lockLocalVolumeOperation(volumeID)
 	defer unlock()
@@ -154,7 +360,7 @@ func listGuestVdaLetters(sandboxID string) (map[string]bool, error) {
 // mounts it inside the guest. The CH virtio-blk hot-add doesn't tell us
 // which /dev/vd? the new device gets, so we diff the listing before/after.
 // Returns the assigned guest device path (e.g. /dev/vdb).
-func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, error) {
+func attachVolume(sandboxID, volumeID, volumeName, backingPath, mountPath string) (string, error) {
 	unlock := lockLocalVolumeOperation(volumeID)
 	defer unlock()
 	unlockNamespace := lockGuestVolumeMountNamespace(sandboxID)
@@ -279,6 +485,11 @@ MAJ=${DEVPAIR%%:*}; MIN=${DEVPAIR##*:}
 		return "", fmt.Errorf("guest mount failed (exit=%d): stdout=%q stderr=%q", ec, asString(rm["stdout"]), asString(rm["stderr"]))
 	}
 	log.Printf("[host-agent] volume %s attached to %s as %s -> %s", volumeID, sandboxID, newDev, mountPath)
+
+	// Best-effort convenience symlink (PT-814). Never allowed to fail this
+	// attach — createGuestVolumeNameSymlink logs and swallows every error.
+	createGuestVolumeNameSymlink(sandboxID, volumeName, mountPath)
+
 	return newDev, nil
 }
 
@@ -347,6 +558,13 @@ true
 			log.Printf("[host-agent] guest umount stderr: %s", strings.TrimSpace(se))
 		}
 	}
+
+	// 1b. Best-effort convenience-symlink cleanup (PT-814). Never allowed to
+	// fail this detach. Runs even if the umount above reported an error —
+	// the guest is still reachable (this same connection just spoke to it),
+	// and a dangling symlink left behind on a failed detach is worse than a
+	// missing one on a successful one.
+	removeGuestVolumeNameSymlink(sandboxID, mountPath)
 
 	// 2. ch-remote remove-device by id (the id we set on add-disk).
 	chId := "vol_" + volumeID

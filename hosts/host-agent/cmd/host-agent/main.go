@@ -4440,11 +4440,12 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID   string `json:"sandboxId"`
 			VolumeID    string `json:"volumeId"`
+			VolumeName  string `json:"volumeName"`
 			BackingPath string `json:"backingPath"`
 			MountPath   string `json:"mountPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		dev, err := attachVolume(p.SandboxID, p.VolumeID, p.BackingPath, p.MountPath)
+		dev, err := attachVolume(p.SandboxID, p.VolumeID, p.VolumeName, p.BackingPath, p.MountPath)
 		if err != nil {
 			errMsg = err.Error()
 		} else {
