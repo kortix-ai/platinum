@@ -25,6 +25,7 @@ import { platinumExecutionEnv } from "../src/execenv.platinum.js";
 // which is a fact in the repo. Parsed here, strictly: if the declaration is not
 // found, the claims FAIL rather than skip.
 const INVM_SRC = new URL("../../../../apps/api/src/invmAgent.ts", import.meta.url).pathname;
+const SANDBOXES_SRC = new URL("../../../../apps/api/src/api/sandboxes.ts", import.meta.url).pathname;
 
 function guestFileShapes() {
   let src;
@@ -42,6 +43,29 @@ function guestFileShapes() {
 }
 
 const GUEST = guestFileShapes();
+
+// ── THE PATH RULES, COUNTED FROM apps/api ───────────────────────────────────
+//
+// sanitiseGuestPath is what stands between a `path=` query parameter and the
+// guest filesystem, and platinum-stub.mjs reimplements it. The stub enforces
+// the two rules that exist today — no NUL, no `..` segment — but nothing here
+// would notice apps/api ADDING a third. The env would then send paths the real
+// route refuses, and the first sign of it would be a tool failing in
+// production.
+//
+// So the rules are counted from the source. A new one fails this and says to go
+// and implement it, rather than being discovered later.
+function guestPathRules() {
+  let src;
+  try { src = readFileSync(SANDBOXES_SRC, "utf8"); }
+  catch (e) { return { error: `cannot read ${SANDBOXES_SRC}: ${e.message}` }; }
+  const fn = /function sanitiseGuestPath\([\s\S]*?\n\}/.exec(src);
+  if (!fn) return { error: "sanitiseGuestPath not found — it was renamed or restructured" };
+  const throws = [...fn[0].matchAll(/throw new Error\(['"]([^'"]+)['"]\)/g)].map((m) => m[1]);
+  return { throws };
+}
+
+const RULES = guestPathRules();
 
 const HERE = new URL(".", import.meta.url).pathname;
 const ROOT = "/tmp/platinum-env-work";
@@ -115,6 +139,28 @@ const other = platinumExecutionEnv({ apiUrl: `http://127.0.0.1:${PORT}`, key: "p
 r = await other.readTextFile("src/main.py");
 check("a key scoped to another sandbox is refused, as a FileError not a throw",
   !r.ok && r.error.code === "permission_denied", JSON.stringify(r).slice(0, 100));
+
+// ── the path rules the stub must keep up with ──────────────────────────────
+check("apps/api's sanitiseGuestPath is readable and still parses", !RULES.error, RULES.error ?? "");
+if (!RULES.error) {
+  // Two rules today. The count is the tripwire: a third means the stub — and
+  // very likely execenv.platinum.js — has to learn it.
+  check("apps/api enforces exactly the two path rules this stub implements",
+    RULES.throws.length === 2, JSON.stringify(RULES.throws));
+  check("and they are still the NUL and .. rules, not two different ones",
+    RULES.throws.some((t) => /NUL/i.test(t)) && RULES.throws.some((t) => /\.\./.test(t)),
+    JSON.stringify(RULES.throws));
+
+  // The stub must actually enforce them, not merely be believed to.
+  const refuse = async (path) => {
+    const r = await fetch(`http://127.0.0.1:${PORT}/v1/sandboxes/sbx_env/files/stat?path=${encodeURIComponent(path)}`,
+      { headers: { authorization: "Bearer pt_live_envkey" } });
+    return r.status;
+  };
+  check("the stub refuses a `..` segment with a 400, as the route does",
+    (await refuse("../../etc/passwd")) === 400, String(await refuse("../../etc/passwd")));
+  check("and refuses a NUL byte", (await refuse("ok\u0000bad")) === 400, String(await refuse("ok\u0000bad")));
+}
 
 // ── the claims coupled to apps/api's own declarations ──────────────────────
 check("apps/api's guest file-op response types are readable and still parse",
