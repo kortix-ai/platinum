@@ -555,11 +555,21 @@ exists in celld.** An idle cell is dropped from memory and rehydrated on demand
 in ~23 ms warm-node, ~104 ms cold-node. The residency oversell is real, not
 aspirational.
 
-**A socket does not survive eviction, and does not close either.**
-`getWebSockets()` goes 1 → 0 while the client's socket stays open. That is worse
-than a close: nothing tells the client to reconnect.
+**Socket survival across an eviction is NONDETERMINISTIC.** Some runs the
+watcher receives turn events from the rebuilt cell and `getWebSockets()` still
+reports it — hibernation held. Others the socket stays open, `getWebSockets()`
+reports 0, and nothing reaches it: worse than a close, because nothing tells the
+client to reconnect.
 
-**Whether the client can still reach the cell is a coin toss.** An inbound
+This was stated as a definite result twice, in both directions, and both times
+it was a generalisation from a single observation of a system that does not
+behave the same way twice. The suite no longer asserts an outcome. It asserts
+CONSISTENCY: if the watcher got events the cell must still hold the socket, and
+if it got nothing the cell must not. A cell broadcasting to a socket it does not
+hold — or holding one it cannot reach — is a real bug in a way that neither
+outcome alone is.
+
+**Whether the client can still reach the cell is also a coin toss.** An inbound
 message on that same socket is *sometimes* delivered to the rebuilt cell and
 answered, and sometimes not — this was first written as a confident finding on a
 single observation, and a later run contradicted it. It appears to depend on how

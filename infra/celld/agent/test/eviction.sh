@@ -112,11 +112,31 @@ else
   fi
 fi
 
-echo "== 4b. the cell agrees it no longer holds the socket =="
+echo "== 4b. whatever happened, the cell and the watcher must AGREE =="
+# CORRECTED TWICE, and the second time is the lesson. This first asserted the
+# socket is orphaned (getWebSockets -> 0); a later run answered 1 and the
+# watcher received turn events — HIBERNATION HELD. Socket survival across an
+# eviction on celld 0.3.0 is NONDETERMINISTIC, and both earlier versions of this
+# claim were generalisations from a single observation of a system that does not
+# behave the same way twice.
+#
+# So the outcome is not asserted. What must hold either way is CONSISTENCY: if
+# the watcher received events the cell must still hold the socket, and if it
+# received nothing the cell must not. A cell that broadcasts to a socket it does
+# not hold, or holds one it cannot reach, is a real bug in a way that neither
+# outcome on its own is.
 HELD=$(curl -s -m 5 "http://127.0.0.1:${PORT}/sockets?c=${S}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["sockets"])' 2>/dev/null || echo "?")
-[ "$HELD" = "0" ] \
-  && pass "getWebSockets() reports 0 after eviction, so broadcast reaches nobody" \
-  || fail "the cell reports ${HELD} sockets — then the orphan claim above is wrong"
+GOT_EVENTS=no
+echo "$HOLD" | grep -qE '"events":\[[^]]*turn' && GOT_EVENTS=yes
+if [ "$GOT_EVENTS" = "yes" ]; then
+  [ "${HELD:-0}" -ge 1 ] \
+    && pass "the watcher got events and the cell still holds its socket (${HELD}) — hibernation held this run" \
+    || fail "the watcher received events but the cell reports ${HELD} sockets — it broadcast to something it does not hold"
+else
+  [ "${HELD}" = "0" ] \
+    && pass "the watcher got nothing and the cell holds no socket (0) — orphaned this run, consistently" \
+    || fail "the cell holds ${HELD} sockets but the watcher received nothing — it holds one it cannot reach"
+fi
 
 echo "== 4c. the client's only recourse is to reconnect =="
 # Re-adopting the old socket does NOT work on celld 0.3.0 and this suite used to
