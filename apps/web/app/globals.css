@@ -616,6 +616,38 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .icon-btn.danger { color: #dc2626; }
 .pt-light .icon-btn.danger:hover:not(:disabled) { color: #b91c1c; background: rgba(220,38,38,0.08); }
 
+/* ── volume type cards ─────────────────────────────────────────────────────
+ * The selected card gets an accent wash plus an inset glow, and the voxel
+ * figure swaps to the accent ramp. Both are declared as custom properties so
+ * the same markup carries the dark and light palettes — the design is authored
+ * dark, and a literal hex here would be invisible on white (see the portal /
+ * violet notes above for the two ways that has already bitten).
+ * `--vx-*` are the voxel face colours: -top/-left/-right per figure, with the
+ * `-d` suffix for the darker body ramp under the lighter head. */
+.vol-card {
+  --vx-i-top:#d7dae3;   --vx-i-left:#8a90a0;   --vx-i-right:#5c6272;
+  --vx-i-top-d:#b3b9c6; --vx-i-left-d:#6c7383; --vx-i-right-d:#464c5a;
+  --vx-a-top:#e9e3ff;   --vx-a-left:#a794ea;   --vx-a-right:#7a63d8;
+  --vx-a-top-d:#c6b9f6; --vx-a-left-d:#8570dd; --vx-a-right-d:#5e48c4;
+  border-radius: 3px;
+}
+.vol-card-on {
+  background: linear-gradient(180deg, rgba(139,115,255,.20), rgba(139,115,255,.10));
+  box-shadow: 0 0 0 1px rgba(139,115,255,.25), inset 0 0 28px rgba(139,115,255,.10);
+}
+/* Light mode: the same wash over white needs far less alpha to read, and the
+ * idle voxel ramp has to darken or the figure vanishes on a white card. */
+.pt-light .vol-card, html.pt-boot-light .vol-card {
+  --vx-i-top:#c2c6d1;   --vx-i-left:#8d94a4;   --vx-i-right:#666d7d;
+  --vx-i-top-d:#a8aebc; --vx-i-left-d:#767d8d; --vx-i-right-d:#525968;
+  --vx-a-top:#b9a7f5;   --vx-a-left:#7c5fe0;   --vx-a-right:#5b3fc4;
+  --vx-a-top-d:#9d86ee; --vx-a-left-d:#6b4dd6; --vx-a-right-d:#4c31ad;
+}
+.pt-light .vol-card-on, html.pt-boot-light .vol-card-on {
+  background: linear-gradient(180deg, rgba(109,40,217,.10), rgba(109,40,217,.04));
+  box-shadow: 0 0 0 1px rgba(109,40,217,.20), inset 0 0 28px rgba(109,40,217,.05);
+}
+
 /* modal shell — light surface, flat (no drop shadow anywhere in the chrome) */
 .pt-light .modal-shell, html.pt-boot-light .modal-shell { background: #ffffff; border-color: #e4e4e7; }
 .pt-light .modal-head, html.pt-boot-light .modal-head { border-color: #ececef; }

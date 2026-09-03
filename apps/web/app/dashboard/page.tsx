@@ -237,10 +237,10 @@ const SearchIcon = () => h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 
   h('circle', { cx: 11, cy: 11, r: 7 }),
   h('path', { d: 'm21 21-4.3-4.3' }),
 );
-function SearchInput({ value, onChange, placeholder, className = '' }) {
+function SearchInput({ value, onChange, placeholder, className = '', onKeyDown }) {
   return h('div', { className: `search-wrap ${className}` },
     h(SearchIcon),
-    h('input', { value, onChange: e => onChange(e.target.value), placeholder, className: 'input' }),
+    h('input', { value, onChange: e => onChange(e.target.value), placeholder, className: 'input', onKeyDown }),
   );
 }
 function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
@@ -924,21 +924,92 @@ const Ico = {
 // above. Keep the same Platinum/Lucide line language, but let the number of
 // people explain the storage relationship before the user reads the copy:
 // one sandbox for Local, multiple sandboxes for Shared.
-const VolumePeopleIcon = ({ shared = false }) => h('svg', {
-  viewBox: '0 0 48 48', fill: 'none', stroke: 'currentColor',
-  strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
-  width: 42, height: 42, 'aria-hidden': 'true',
-}, shared
-  ? [
-      h('circle', { key: 'lh', cx: 16, cy: 15, r: 5 }),
-      h('circle', { key: 'rh', cx: 32, cy: 15, r: 5 }),
-      h('path', { key: 'lb', d: 'M5 39v-2c0-6.1 4.9-11 11-11s11 4.9 11 11v2' }),
-      h('path', { key: 'rb', d: 'M21 30.2A10.9 10.9 0 0 1 32 26c6.1 0 11 4.9 11 11v2' }),
-    ]
-  : [
-      h('circle', { key: 'h', cx: 24, cy: 15, r: 6 }),
-      h('path', { key: 'b', d: 'M11 39v-2c0-7.2 5.8-13 13-13s13 5.8 13 13v2' }),
-    ]);
+// ── volume-type catalogue ──────────────────────────────────────────
+// One row per selectable driver. Chips are capability claims, so they have to
+// stay true: "multi-writer locking" was removed because guest flock/fcntl is
+// not forwarded across the virtio-fs boundary, so two sandboxes can hold the
+// same "exclusive" lock. "Not for databases" is the honest counterpart to
+// Local's "Great for databases" — a shared-volume fsync is ~215 ms.
+const VOLUME_TYPES = [
+  {
+    driver: 'local', label: 'Local Volume', many: false, availKey: null,
+    chips: ['Host-pinned', 'Low latency', 'Great for databases'],
+    subtitle: 'Fastest disk, tied to one sandbox on one host.',
+    enabled: () => true,
+  },
+  {
+    driver: 'object_fuse', label: 'Portable Volume', many: true, availKey: 'shared',
+    chips: ['Across hosts', 'Portable', 'Last-writer-wins'],
+    subtitle: 'Portable object storage many sandboxes can mount.',
+    enabled: (shared) => shared,
+  },
+  {
+    driver: 'juicefs', label: 'Shared Volume', many: true, availKey: 'juicefs',
+    chips: ['Across hosts', 'Hard quotas', 'Not for databases'],
+    subtitle: 'Same files in many sandboxes, on any host.',
+    enabled: (_shared, juicefs) => juicefs,
+  },
+];
+
+// ── volume-type icon ───────────────────────────────────────────────
+// Isometric voxel figures, ported from the "Volume Type Picker" Claude Design
+// project. One figure = one sandbox, two = many. Each voxel is drawn as three
+// polygons (top / left / right) painted back-to-front by depth, so the solid
+// reads without any lighting model.
+//
+// The palette is passed in rather than read from currentColor: a selected card
+// needs the accent ramp and an idle one the neutral ramp, and both must flip
+// with the theme, so the caller resolves them from CSS custom properties.
+const VOXEL_COS30 = Math.cos(Math.PI / 6);
+
+function voxelFaces(voxels, palette) {
+  const project = (x, y, z) => [(x - y) * VOXEL_COS30, (x + y) * 0.5 - z];
+  const faces = [];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const push = (pts, fill) => {
+    for (const p of pts) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+    faces.push([pts.map(p => p.join(',')).join(' '), fill]);
+  };
+  // Painter's order: farther voxels (smaller x+y+z) first.
+  for (const [x, y, z] of voxels.slice().sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2]))) {
+    const c = palette[z] || palette.body;
+    push([project(x, y, z + 1), project(x + 1, y, z + 1), project(x + 1, y + 1, z + 1), project(x, y + 1, z + 1)], c[0]);
+    push([project(x, y + 1, z + 1), project(x + 1, y + 1, z + 1), project(x + 1, y + 1, z), project(x, y + 1, z)], c[1]);
+    push([project(x + 1, y, z + 1), project(x + 1, y + 1, z + 1), project(x + 1, y + 1, z), project(x + 1, y, z)], c[2]);
+  }
+  return { faces, minX, minY, maxX, maxY };
+}
+
+// 2x2 footprint, 2 tall, with a single head cube on top.
+function voxelPerson(ox, oy) {
+  const v = [];
+  for (let z = 0; z < 2; z++) for (let x = 0; x < 2; x++) for (let y = 0; y < 2; y++) v.push([ox + x, oy + y, z]);
+  v.push([ox, oy, 2]);
+  return v;
+}
+
+const VolumePeopleIcon = ({ shared = false, active = false, size = 52 }) => {
+  const light = active
+    ? ['var(--vx-a-top)', 'var(--vx-a-left)', 'var(--vx-a-right)']
+    : ['var(--vx-i-top)', 'var(--vx-i-left)', 'var(--vx-i-right)'];
+  const dark = active
+    ? ['var(--vx-a-top-d)', 'var(--vx-a-left-d)', 'var(--vx-a-right-d)']
+    : ['var(--vx-i-top-d)', 'var(--vx-i-left-d)', 'var(--vx-i-right-d)'];
+  const voxels = shared ? [...voxelPerson(0, 2), ...voxelPerson(2, 0)] : voxelPerson(0, 0);
+  // z 0-1 are the body, z 2 is the head: the head takes the lighter ramp.
+  const { faces, minX, minY, maxX, maxY } = voxelFaces(voxels, { 0: dark, 1: dark, 2: light, body: dark });
+  const w = maxX - minX, hgt = maxY - minY, side = Math.max(w, hgt);
+  const viewBox = [minX - (side - w) / 2 - 0.15, minY - (side - hgt) / 2 - 0.15, side + 0.3, side + 0.3].join(' ');
+  return h('svg', {
+    viewBox, width: size, height: size, 'aria-hidden': 'true',
+    shapeRendering: 'crispEdges', style: { display: 'block', overflow: 'visible' },
+  }, faces.map((f, i) => h('polygon', { key: i, points: f[0], fill: f[1] })));
+};
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -4685,17 +4756,20 @@ function usageBucketLabel(iso, bucket) {
 // segment. Sharp-edged to match the dashboard chrome.
 // `full` stretches the control to 100% width with equal-width segments — use it
 // inside narrow containers (drawers) so options never clip off the edge.
-function Segmented({ options, value, onChange, ariaLabel, full, tall }) {
+function Segmented({ options, value, onChange, ariaLabel, full, tall, disabled }) {
   // `tall` = match the standard control height (--ctl-h) so the toggle lines up
   // with inputs/buttons on the same row; default stays the compact height.
-  return h('div', { className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+  return h('div', {
+    className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden' + (disabled ? ' opacity-40 pointer-events-none' : ''),
+    role: 'tablist', 'aria-label': ariaLabel,
+  },
     // type='button' is load-bearing, not decoration. A <button> inside a <form>
     // defaults to type='submit', and this control is used inside forms (the
     // port-expose row is one), so picking a segment submitted the form: the
     // Public/Private toggle fired expose() and painted "port must be 1..65535"
     // over an untouched field. Nothing about choosing a segment is a submit.
     options.map((o, i) => h('button', {
-      key: o.key, type: 'button', onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
+      key: o.key, type: 'button', disabled, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: (full ? 'flex-1 text-center ' : '') + 'px-3 text-[12px] whitespace-nowrap transition-colors flex items-center justify-center ' +
         (tall ? 'h-[var(--ctl-h)] ' : 'py-1 leading-5 ') +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
@@ -7360,31 +7434,88 @@ function Volumes({ api, me, authedAt }) {
 // then attach would dead-end if your sandboxes were elsewhere. This flow
 // asks for the sandbox upfront so the volume lands where it's needed.
 function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation, onClose, onPartial, onDone }) {
-  const [sbxId, setSbxId] = useState(sbxs[0]?.id ?? '');
+  // `targets` replaces the old single `sbxId`/`mode` pair — every driver can
+  // now attach to more than one sandbox in one go (local is UI-capped to one
+  // below, since the backing file really is host-local).
+  const [targets, setTargets] = useState([]); // { id, name, hostId, region, mode, status, error, code }
+  const [query, setQuery] = useState('');
   const [size, setSize] = useState(1);
   const [name, setName] = useState('');
   const [driver, setDriver] = useState('local');
   const type = driver === 'local' ? 'local' : 'shared';
   const [mount, setMount] = useState('/mnt/data');
   const [subpath, setSubpath] = useState('');
-  const [mode, setMode] = useState('rw');
   const [inodeQuota, setInodeQuota] = useState(100000);
   const [busy, setBusy] = useState(false);
   const [createdVolume, setCreatedVolume] = useState(null);
   const [partialError, setPartialError] = useState('');
   const selectedDriverAvailable = driver === 'local' || availability?.[driver === 'object_fuse' ? 'shared' : 'juicefs']?.available === true;
+
+  const setTargetStatus = (id, patch) => setTargets(prev => prev.map(t => t.id === id ? { ...t, ...patch } : t));
+  const removeTarget = (id) => setTargets(prev => prev.filter(t => t.id !== id));
+  const setTargetMode = (id, m) => setTargets(prev => prev.map(t => {
+    if (t.id === id) return { ...t, mode: m };
+    // object_fuse only ever has one live writer server-side — flip any other
+    // rw row to ro the moment a second one is picked, instead of letting the
+    // UI collect a state the create call is guaranteed to reject.
+    if (driver === 'object_fuse' && m === 'rw' && t.mode === 'rw') return { ...t, mode: 'ro' };
+    return t;
+  }));
+  const addTarget = (s) => setTargets(prev => {
+    if (prev.some(t => t.id === s.id)) return prev;
+    const rwSoFar = prev.filter(t => t.mode === 'rw').length;
+    // local: forced rw (badge only, no control). object_fuse: rw for the
+    // first row, ro after. juicefs: rw always — multi-writer is enabled here.
+    const mode = driver === 'object_fuse' ? (rwSoFar === 0 ? 'rw' : 'ro') : 'rw';
+    const row = { id: s.id, name: s.name || '', hostId: s.hostId ?? s.host_id ?? null, region: s.region || '', mode, status: 'idle', error: '', code: null };
+    // A Local Volume attaches to exactly one sandbox — picking a new one
+    // swaps it rather than appending, since the row cap is enforced here,
+    // not by disabling the search.
+    return driver === 'local' ? [row] : [...prev, row];
+  });
+
+  const pendingTargets = targets.filter(t => t.status !== 'attached' && t.status !== 'queued');
+  const rwCount = targets.filter(t => t.mode === 'rw').length;
+  // Switching FROM a shared driver TO local with rows already picked must not
+  // silently drop them — the user picked those sandboxes on purpose. Instead
+  // the footer disables until they trim the list back down to one.
+  const tooManyForLocal = driver === 'local' && targets.length > 1;
+  const tooManyRwForPortable = driver === 'object_fuse' && rwCount > 1;
+  const canSubmit = !busy && selectedDriverAvailable && !!name.trim() && !tooManyForLocal && !tooManyRwForPortable;
+
+  const q = query.trim().toLowerCase();
+  const searchResults = q ? sbxs.filter(s => !targets.some(t => t.id === s.id) && (
+    (s.id || '').toLowerCase().includes(q) ||
+    (s.name || '').toLowerCase().includes(q) ||
+    (s.templateName || s.template_name || '').toLowerCase().includes(q) ||
+    (s.region || '').toLowerCase().includes(q)
+  )).slice(0, 8) : [];
+  const onSearchKeyDown = (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    if (searchResults[0]) { addTarget(searchResults[0]); setQuery(''); }
+  };
+
+  const RETRY_RO_CODES = ['juicefs_rw_mount_disabled', 'shared_volume_rw_mount_disabled', 'shared_volume_rw_attachment_limit', 'juicefs_rw_attachment_limit'];
+
   const submit = async () => {
     if (!selectedDriverAvailable) { toast.error('Shared storage is temporarily unavailable. Local Volumes are still available.'); return; }
     if (!name.trim()) { toast.error('volume name is required'); return; }
+    if (tooManyForLocal) { toast.error('a Local Volume can attach to only one sandbox — remove the extra rows'); return; }
+    if (tooManyRwForPortable) { toast.error('only one sandbox may mount a Shared Volume read/write — change the others to read-only'); return; }
     setBusy(true);
     try {
-      const createIntent = `volume-create:${driver}:${name.trim()}:${Number(size)}:${Number(inodeQuota)}:${sbxId || '-'}:${mount}:${subpath}:${mode}`;
+      const localTarget = driver === 'local' ? targets[0] : null;
+      // The create intent stays driver/name/size/inodes only — it must not
+      // embed per-sandbox fields, since the shared drivers can now carry any
+      // number of targets and the intent string has a 512-char cap.
+      const createIntent = `volume-create:${driver}:${name.trim()}:${Number(size)}:${Number(inodeQuota)}`;
       const createPath = '/v1/volumes';
       const createBody = {
         name: name.trim(), type, driver, size_gb: Number(size),
         ...(driver === 'juicefs' ? { inode_quota: Number(inodeQuota) } : {}),
         ...(type === 'local' ? { mount_path: mount } : {}),
-        ...(sbxId && type === 'local' ? { sandbox_id: sbxId } : {}),
+        ...(localTarget ? { sandbox_id: localTarget.id } : {}),
       };
       const r = createdVolume ?? await api.post(createPath, createBody,
         driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, createIntent, { method: 'POST', path: createPath, body: createBody }) : undefined);
@@ -7410,42 +7541,78 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availabil
           return;
         }
       }
-      if (sbxId && type === 'shared') {
+      if (type === 'local') {
+        // Local attach rides along on the CREATE call (sandbox_id in the
+        // body above) — no separate attach request on this path. The create
+        // response can 207 with an auto_attach envelope when the create
+        // itself succeeded but the host-side attach did not.
+        if (localTarget) {
+          const auto = r.auto_attach;
+          if (auto?.ok === false) {
+            setTargetStatus(localTarget.id, { status: 'failed', error: auto.detail || 'attach failed', code: auto.code || null });
+            setCreatedVolume(r);
+            setPartialError(`Volume ${r.name || r.id} was created, but attaching it to ${localTarget.id} failed: ${auto.detail || 'attach failed'}. The volume is visible in the table; fix the sandbox and retry, or close this drawer and attach it later.`);
+            onPartial?.();
+            toast.error('volume created; attach failed — retry or attach it from the table');
+            return;
+          }
+          setTargetStatus(localTarget.id, { status: 'attached' });
+          toast.success(`Local Volume created · attached at ${mount}`);
+        } else if (r.warning) toast.success(`volume created (${r.warning})`);
+        else toast.success('Local Volume created');
+        setCreatedVolume(null); setPartialError('');
+        onDone();
+        return;
+      }
+      // Shared drivers: attach every pending row one at a time. Sequential,
+      // not Promise.all — concurrent attaches against the same volume would
+      // race each other's idempotency-key bookkeeping, and a rejected row
+      // must not abort the rows behind it.
+      let failedCount = 0;
+      for (const t of pendingTargets) {
+        setTargetStatus(t.id, { status: 'attaching', error: '', code: null });
+        const attachIntent = `volume-attach:${r.id}:${t.id}:${mount}:${subpath}:${t.mode}`;
+        const attachPath = `/v1/volumes/${r.id}/attach`;
+        const attachBody = { sandbox_id: t.id, mount_path: mount, subpath, mode: t.mode };
         try {
-          const attachIntent = `volume-attach:${r.id}:${sbxId}:${mount}:${subpath}:${mode}`;
-          const attachPath = `/v1/volumes/${r.id}/attach`;
-          const attachBody = { sandbox_id: sbxId, mount_path: mount, subpath, mode };
           const attached = await api.post(attachPath, attachBody,
-            driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, attachIntent, { method: 'POST', path: attachPath, body: attachBody }) : undefined);
+            driver === 'juicefs'
+              ? juicefsRequestOpts(juicefsScope, attachIntent, { method: 'POST', path: attachPath, body: attachBody }, true)
+              : { quiet: true });
           const attachOperationId = driver === 'juicefs' ? trackJuicefsIntent(juicefsScope, attachIntent, attached) : null;
           if (attachOperationId) onOperation?.(attachOperationId);
-          toast.success(createdVolume
-            ? (attached?.state === 'pending' ? `attach queued for ${mount}` : `attached at ${mount}`)
-            : (attached?.state === 'pending' ? `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created · attach queued for ${mount}` : `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created · attached at ${mount}`));
+          setTargetStatus(t.id, { status: attached?.state === 'pending' ? 'queued' : 'attached' });
         } catch (e) {
-          const message = String(e?.message || e || 'attach failed');
-          setCreatedVolume(r);
-          setPartialError(`Volume ${r.name || r.id} was created, but attaching it to ${sbxId} failed: ${message}. The volume is visible in the table; fix the sandbox or mount path and retry, or close this drawer and attach it later.`);
-          onPartial?.();
-          toast.error('volume created; attach failed — retry or attach it from the table');
-          return;
+          failedCount++;
+          setTargetStatus(t.id, { status: 'failed', error: String(e?.message || e || 'attach failed'), code: e?.body?.code || null });
         }
-      } else if (r.state === 'attached') toast.success(`Local Volume created · attached at ${mount}`);
-      else if (r.warning) toast.success(`volume created (${r.warning})`);
-      else toast.success(`${driver === 'juicefs' ? 'JuiceFS' : type === 'shared' ? 'Shared' : 'Local'} Volume created`);
+      }
+      if (failedCount > 0) {
+        setCreatedVolume(r);
+        setPartialError(`${failedCount} of ${pendingTargets.length} attachment${pendingTargets.length === 1 ? '' : 's'} failed. The volume is durable and visible in the table; fix the sandbox or mode and retry, or close this drawer and attach later.`);
+        onPartial?.();
+        toast.error('volume created; some attachments failed — retry or attach from the table');
+        return;
+      }
+      toast.success(pendingTargets.length
+        ? `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created · attached to ${pendingTargets.length} sandbox${pendingTargets.length === 1 ? '' : 'es'}`
+        : `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created`);
       setCreatedVolume(null); setPartialError('');
       onDone();
     } catch (e) { toast.error(String(e?.message || e || 'volume creation failed')); }
     finally { setBusy(false); }
   };
+  const footerLabel = busy
+    ? (targets.length ? (createdVolume ? 'retrying attach…' : 'creating + attaching…') : 'creating…')
+    : (targets.length === 0 ? 'Create'
+        : createdVolume ? `Retry attach (${pendingTargets.length})`
+        : `Create + attach (${targets.length})`);
   return h(Drawer, {
     title: 'New volume',
-    subtitle: driver === 'juicefs' ? 'Development distributed POSIX storage with hard directory quotas.' : type === 'shared' ? 'Portable object storage for files and collaborative agents.' : 'Fast host-local storage for one sandbox at a time.',
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !selectedDriverAvailable },
-        busy ? (sbxId ? (createdVolume ? 'retrying attach…' : 'creating + attaching…') : 'creating…') : (sbxId ? (createdVolume ? 'Retry attach' : 'Create + attach') : 'Create')),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !canSubmit }, footerLabel),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
@@ -7458,56 +7625,103 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availabil
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Name'),
         h('input', { value: name, onChange: e => setName(e.target.value), className: 'input', placeholder: 'project-data', maxLength: 128, autoFocus: true }),
-        h('span', { className: 'text-[11px] text-zinc-600' }, 'Required. Unique within this organization.'),
       ),
-      h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-2', role: 'group', 'aria-label': 'Volume type' },
-        h('button', {
-          type: 'button', onClick: () => setDriver('local'), 'aria-pressed': driver === 'local',
-          className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 ' +
-            (driver === 'local' ? 'border-zinc-400 bg-zinc-900' : 'border-zinc-800 hover:border-zinc-600 hover:bg-zinc-950/60'),
-        },
-          h('div', { className: 'flex items-start justify-between gap-3' },
-            h('span', { className: driver === 'local' ? 'text-zinc-100' : 'text-zinc-500 group-hover:text-zinc-300' }, h(VolumePeopleIcon)),
-            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'local' ? 'text-zinc-300' : 'text-zinc-600') }, 'one sandbox')),
-          h('div', { className: 'text-zinc-100 text-[13px] mt-3' }, 'Local Volume'),
-          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Fast, host-pinned storage for databases and single-sandbox workloads.')),
-        sharedEnabled && h('button', {
-          type: 'button', onClick: () => setDriver('object_fuse'), 'aria-pressed': driver === 'object_fuse', disabled: availability?.shared?.available !== true,
-          className: 'group text-left border min-h-[144px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 ' +
-            (availability?.shared?.available !== true ? 'border-zinc-900 bg-zinc-950/40 opacity-45 cursor-not-allowed ' : '') +
-            (driver === 'object_fuse' ? 'border-sky-500 bg-sky-950/30' : availability?.shared?.available === true ? 'border-zinc-800 hover:border-sky-800 hover:bg-sky-950/10' : ''),
-        },
-          h('div', { className: 'flex items-start justify-between gap-3' },
-            h('span', { className: driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-500 group-hover:text-sky-300' }, h(VolumePeopleIcon, { shared: true })),
-            h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'object_fuse' ? 'text-sky-300' : 'text-zinc-600') }, availability?.shared?.available === true ? 'many sandboxes' : availability == null ? 'checking…' : 'temporarily unavailable')),
-          h('div', { className: driver === 'object_fuse' ? 'text-sky-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'Shared Volume'),
-          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Portable storage that multiple sandboxes can mount across hosts.')),
-      ),
-      juicefsEnabled && h('button', {
-        type: 'button', onClick: () => setDriver('juicefs'), 'aria-pressed': driver === 'juicefs', disabled: availability?.juicefs?.available !== true,
-        className: 'group text-left border min-h-[112px] px-4 py-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 ' +
-          (availability?.juicefs?.available !== true ? 'border-zinc-900 bg-zinc-950/40 opacity-45 cursor-not-allowed ' : '') +
-          (driver === 'juicefs' ? 'border-violet-600 bg-violet-950/25' : availability?.juicefs?.available === true ? 'border-zinc-800 hover:border-violet-800 hover:bg-violet-950/10' : ''),
-      }, h('div', { className: 'flex items-start justify-between gap-3' },
-        h('span', { className: driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-500 group-hover:text-violet-300' }, h(VolumePeopleIcon, { shared: true })),
-        h('span', { className: 'text-[9px] uppercase tracking-[0.16em] ' + (driver === 'juicefs' ? 'text-violet-300' : 'text-zinc-600') }, availability?.juicefs?.available === true ? 'development' : availability == null ? 'checking…' : 'temporarily unavailable')),
-        h('div', { className: driver === 'juicefs' ? 'text-violet-200 text-[13px] mt-3' : 'text-zinc-100 text-[13px] mt-3' }, 'JuiceFS Shared Volume'),
-        h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Distributed POSIX mounts, multi-writer locking, hard bytes and inode quotas.')),
-      driver === 'object_fuse' && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 text-sky-200 text-[11px] px-3 py-2 leading-relaxed' },
-        'Concurrent writes to the same path use last-writer-wins. Do not use this for databases, SQLite, lockfiles, or transactional workloads.'),
-      driver === 'juicefs' && h('div', { className: 'frame border-violet-900/60 bg-violet-950/15 text-violet-200 text-[11px] px-3 py-2 leading-relaxed' },
-        'Different files may be written concurrently. Closing then reopening observes writes; use flock/fcntl for ordering on the same file. Concurrent overwrites are not merged.'),
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to sandbox'),
-        h('select', { value: sbxId, onChange: e => setSbxId(e.target.value), className: 'input' },
-          h('option', { value: '' }, 'none — just create (attach later)'),
-          sbxs.length === 0
-            ? h('option', { value: '', disabled: true }, '— no running sandboxes —')
-            : sbxs.map(s => h('option', { key: s.id, value: s.id },
-                `${s.id.slice(0, 22)} · ${s.region ?? '—'}`)),
+      // Volume type picker — square cards, isometric voxel figure, capability
+      // chips instead of prose. One accent marks the selection whichever card
+      // it is, so the eye lands on "which did I pick" before "what is it".
+      // Every colour is a ramp utility, never a literal: the drawer is used in
+      // both themes and a hardcoded dark hex is invisible on white.
+      //
+      // A driver whose backing storage is degraded stays visible but disabled,
+      // and its corner tag carries the reason instead of the sandbox count —
+      // the picker must not offer a type the create call is going to refuse.
+      h('div', { className: 'grid grid-cols-2 gap-2.5', role: 'group', 'aria-label': 'Volume type' },
+        VOLUME_TYPES.filter(v => v.enabled(sharedEnabled, juicefsEnabled)).map(v => {
+          const on = driver === v.driver;
+          const probe = v.availKey ? availability?.[v.availKey] : null;
+          const ready = v.availKey ? probe?.available === true : true;
+          const tag = ready ? (v.many ? 'many sandboxes' : 'one sandbox')
+            : availability == null ? 'checking…' : 'temporarily unavailable';
+          return h('button', {
+            key: v.driver,
+            type: 'button', onClick: () => setDriver(v.driver), 'aria-pressed': on, disabled: !ready,
+            title: ready ? undefined : (probe?.reason || 'This storage type is temporarily unavailable.'),
+            className: 'vol-card group text-left border aspect-square p-3 flex flex-col justify-between transition-colors'
+              + ' focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 '
+              + (!ready ? 'border-zinc-900 opacity-45 cursor-not-allowed '
+                : on ? 'vol-card-on border-violet-600 ' : 'border-zinc-800 hover:border-zinc-600 '),
+          },
+            h('div', { className: 'flex items-start justify-between gap-2' },
+              h(VolumePeopleIcon, { shared: v.many, active: on && ready }),
+              h('span', {
+                className: 'text-[8.5px] uppercase tracking-[0.16em] pt-0.5 ' + (on && ready ? 'text-violet-300' : 'text-zinc-600'),
+              }, tag)),
+            h('div', { className: 'flex flex-col gap-2' },
+              h('div', { className: 'text-zinc-100 text-[12.5px]' }, v.label),
+              h('div', { className: 'flex flex-wrap gap-1' }, v.chips.map(c => h('span', {
+                key: c,
+                className: 'text-[8.5px] leading-none whitespace-nowrap px-1.5 py-1 border '
+                  + (on && ready ? 'border-violet-500/45 bg-violet-500/20 text-violet-200' : 'border-zinc-800 bg-zinc-900/60 text-zinc-400'),
+              }, c)))),
+          );
+        })),
+      h('div', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
+          driver === 'local' ? 'Attach to sandbox' : 'Attach to sandboxes'),
+        tooManyForLocal && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
+          'A Local Volume attaches to one sandbox. Remove rows below until only one is left, or switch back to a shared type.'),
+        tooManyRwForPortable && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
+          'Only one sandbox may mount this volume read/write at a time. Set the extra rw rows to ro.'),
+        h(SearchInput, {
+          value: query, onChange: setQuery,
+          placeholder: driver === 'local' ? 'search sandboxes…' : 'search sandboxes to add…',
+          onKeyDown: onSearchKeyDown,
+        }),
+        !!q && h('div', { className: 'frame border-zinc-800 max-h-40 overflow-y-auto flex flex-col' },
+          searchResults.length === 0
+            ? h('div', { className: 'px-3 py-2 text-[11px] text-zinc-500' }, 'no matching sandboxes')
+            : searchResults.map(s => h('button', {
+                key: s.id, type: 'button', onClick: () => { addTarget(s); setQuery(''); },
+                className: 'flex items-center justify-between gap-2 px-3 py-1.5 text-left text-[12px] border-b border-zinc-900 last:border-b-0 hover:bg-zinc-900/60',
+              },
+                h('span', { className: 'font-mono text-zinc-200 truncate' }, s.id.slice(0, 22)),
+                h('span', { className: 'text-zinc-500 text-[11px] shrink-0' }, [s.name, s.region].filter(Boolean).join(' · ') || '—'),
+              )),
         ),
-        h('span', { className: 'text-[11px] text-zinc-600' },
-          sbxId ? 'Attached and mounted immediately.' : 'You can attach it later from the volumes table.'),
+        targets.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
+          targets.map(t => {
+            const canRetryRo = t.status === 'failed' && t.mode === 'rw' && RETRY_RO_CODES.includes(t.code);
+            return h('div', { key: t.id, className: 'frame border-zinc-800 px-2.5 py-1.5 flex flex-col gap-1' },
+              h('div', { className: 'flex items-center gap-2' },
+                h('span', { className: 'font-mono text-[11px] text-zinc-200 truncate max-w-[176px]' }, t.id.slice(0, 22)),
+                (t.name || t.region) && h('span', { className: 'text-[10px] text-zinc-500 truncate' }, [t.name, t.region].filter(Boolean).join(' · ')),
+                h('div', { className: 'flex-1' }),
+                t.status !== 'idle' && h('span', {
+                  className: 'badge shrink-0 ' + (t.status === 'attached' || t.status === 'queued' ? 'border-emerald-800 text-emerald-300'
+                    : t.status === 'failed' ? 'border-red-800 text-red-300'
+                    : 'border-amber-800 text-amber-300'),
+                }, t.status),
+                driver === 'local'
+                  ? h('span', { className: 'badge shrink-0 border-zinc-700 text-zinc-400' }, 'rw')
+                  : h(Segmented, {
+                      options: [{ key: 'rw', label: 'RW' }, { key: 'ro', label: 'RO' }],
+                      value: t.mode, onChange: m => setTargetMode(t.id, m), ariaLabel: `mode for ${t.id}`, disabled: busy,
+                    }),
+                h('button', {
+                  type: 'button', onClick: () => removeTarget(t.id), disabled: busy,
+                  className: 'icon-btn shrink-0', 'aria-label': `remove ${t.id}`, title: 'remove',
+                }, '×'),
+              ),
+              t.status === 'failed' && t.error && h('div', { className: 'flex items-center gap-2 text-[11px] text-red-300/90' },
+                h('span', { className: 'truncate' }, t.error),
+                canRetryRo && h('button', {
+                  type: 'button', className: 'btn-ghost text-[10px] shrink-0', disabled: busy,
+                  onClick: () => { setTargetMode(t.id, 'ro'); setTargetStatus(t.id, { status: 'idle', error: '', code: null }); },
+                }, 'switch to ro'),
+              ),
+            );
+          }),
+        ),
       ),
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('label', { className: 'flex flex-col gap-1' },
@@ -7522,10 +7736,10 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availabil
       driver === 'juicefs' && h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Inode quota'),
         h('input', { type: 'number', min: 1, max: 100000000, value: inodeQuota, onChange: e => setInodeQuota(e.target.value), className: 'input' }),
-        h('span', { className: 'text-[11px] text-zinc-600' }, 'Hard directory inode limit enforced by JuiceFS.')),
-      type === 'shared' && h('div', { className: 'grid grid-cols-1 sm:grid-cols-[1fr_96px] gap-3' },
-        h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Subpath'), h('input', { value: subpath, onChange: e => setSubpath(e.target.value), className: 'input', placeholder: 'users/alice' })),
-        h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Mode'), h('select', { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
+      ),
+      type === 'shared' && h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Subpath'),
+        h('input', { value: subpath, onChange: e => setSubpath(e.target.value), className: 'input', placeholder: 'users/alice' }),
       ),
     ),
   );
@@ -10275,7 +10489,12 @@ function App() {
     // EXPERIMENTAL, flag-gated. If the flag is off, a deep-link #apps bounces
     // to sandboxes (mirrors the #cluster fall-through). When on, the tab drives
     // /v1/apps with the dashboard's shared UI primitives passed in.
-    if (!me?.features?.appsEnabled) {
+    // `me` is null until the session probe resolves. Redirecting on a falsy
+    // flag inside that window bounced every refresh on this tab back to
+    // Sandboxes before the features had loaded, so only decide once we know.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.appsEnabled) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
@@ -10285,7 +10504,11 @@ function App() {
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled
     // bounces to sandboxes, mirroring the apps guard.
-    if (!me?.features?.volumesEnabled) {
+    // Same pre-probe guard as #apps above: a refresh on #volumes used to land
+    // on Sandboxes because the flag read as false while `me` was still null.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.volumesEnabled) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes are not enabled for this organization.');
     } else {
