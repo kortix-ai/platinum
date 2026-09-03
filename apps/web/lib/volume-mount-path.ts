@@ -35,3 +35,18 @@ export function deriveVolumeMountPath(name: string): string {
 export function volumeMountPathsCollide(left: string, right: string): boolean {
   return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
+
+/** The guest path a volume should attach at.
+ *
+ *  A volume that is already mounted somewhere keeps that location: the second
+ *  attachment of a volume belongs at the same guest path as the first, and a
+ *  rename must not move it. Deriving afresh from the current name would do
+ *  both. Only a volume with no live mount takes a name-derived path. */
+export function settledVolumeMountPath(
+  volumeId: string,
+  name: string,
+  settledByVolume?: Map<string, string> | null,
+): string {
+  const settled = settledByVolume?.get(volumeId);
+  return settled || deriveVolumeMountPath(name);
+}

@@ -15,7 +15,7 @@ test('both dashboard drawers derive one informational mount location with no edi
   expect(createDrawer).toContain('const mount = deriveVolumeMountPath(name)');
   expect(createDrawer).toContain('This volume will be available at ${mount}');
   expect(createDrawer).toContain("'aria-describedby': 'new-volume-mount-location'");
-  expect(attachDrawer).toContain('const mount = deriveVolumeMountPath(volume.name || volume.id)');
+  expect(attachDrawer).toContain('const mount = settledVolumeMountPath(volume.id, volume.name || volume.id, settledMounts)');
   expect(attachDrawer).toContain("'This volume will be available at '");
   expect(createDrawer).not.toMatch(/'Mount path'|'mount path'/);
   expect(attachDrawer).not.toMatch(/'Mount path'|'mount path'/);
@@ -50,6 +50,6 @@ test('slug collisions stay sandbox-local and are explained before submission', (
   expect(createDrawer).toContain('Choose another sandbox or detach the existing volume first.');
   expect(attachDrawer).toContain('volumeMountPathsCollide(entry.path, mount)');
   expect(attachDrawer).toContain('Detach it first or choose another sandbox.');
-  expect(attachDrawer).toContain('disabled: busy || mountsLoading || !!mountConflict');
+  expect(attachDrawer).toContain('disabled: busy || mountsLoading || mountsLoadFailed || !!mountConflict');
   expect(attachDrawer).toContain("if (e?.status === 409) toast.error(apiErrorSummary(e?.body)");
 });
