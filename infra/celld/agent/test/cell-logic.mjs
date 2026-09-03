@@ -447,5 +447,50 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   check("and every prompt reached the transcript, none stranded", users === 5, `${users} user messages`);
 }
 
+// ── the socket upgrade, on both runtimes ────────────────────────────────────
+// `acceptWebSocket` hands the socket to the RUNTIME, so it outlives the isolate
+// being evicted — that is the whole reason a parked session costs a file
+// descriptor instead of memory. `accept()` keeps it on this instance and loses
+// it. celld offers the first; a runtime that does not is why the fallback
+// exists, and the harness always provided acceptWebSocket, so neither the
+// fallback nor the CHOICE had ever run.
+//
+// A version calling acceptWebSocket unconditionally passes every other claim in
+// this file and throws a TypeError on any runtime without it.
+{
+  const upgrade = () => ({ headers: { upgrade: "websocket" } });
+
+  const hib = makeCell(AgentCell, ENV);
+  const res = await hib.fetch("/?c=sess-a", upgrade());
+  check("the upgrade is a 101 carrying a socket", res.status === 101 && res.webSocket !== undefined,
+    `${res.status} ${typeof res.webSocket}`);
+  check("on a runtime WITH hibernation the socket is handed to the runtime, not kept by the cell",
+    hib.sockets.length === 1, `runtime holds ${hib.sockets.length}`);
+  check("tagged with the session, which is how a broadcast finds it again",
+    JSON.stringify(hib.acceptedTags[0]) === JSON.stringify(["sess-a"]), JSON.stringify(hib.acceptedTags));
+  // "A parked session that is woken every 30s by a heartbeat is not parked."
+  check("and a ping/pong auto-response is registered, so a keepalive does not wake the isolate",
+    hib.autoResponses.length === 1 && hib.autoResponses[0]?.req === "ping" && hib.autoResponses[0]?.res === "pong",
+    JSON.stringify(hib.autoResponses));
+  // Written on the SERVER end of the pair — the client end is the one returned
+  // in the response, and the harness does not wire the two together.
+  const hello = JSON.parse(hib.sockets[0]?.sent?.[0] ?? "{}");
+  check("the client is told where things stand immediately, without waiting for an event",
+    hello.type === "hello" && hello.sessionId === "sess-a", JSON.stringify(hello).slice(0, 120));
+
+  // The other runtime: no acceptWebSocket at all.
+  const plain = makeCell(AgentCell, ENV, { sockets: "plain" });
+  const res2 = await plain.fetch("/?c=sess-b", upgrade());
+  check("a runtime WITHOUT hibernation still completes the upgrade rather than throwing",
+    res2.status === 101 && res2.webSocket !== undefined, `${res2.status}`);
+  check("and the cell keeps the socket itself, since nothing else will",
+    plain.cell.sockets.size === 1, `cell holds ${plain.cell.sockets.size}`);
+  check("the runtime is handed nothing, because it has nowhere to put it",
+    plain.sockets.length === 0, `runtime holds ${plain.sockets.length}`);
+  const hello2 = JSON.parse([...plain.cell.sockets][0]?.sent?.[0] ?? "{}");
+  check("and the client still gets its hello", hello2.type === "hello" && hello2.sessionId === "sess-b",
+    JSON.stringify(hello2).slice(0, 120));
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);

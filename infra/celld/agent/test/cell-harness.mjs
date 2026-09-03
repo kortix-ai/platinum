@@ -96,6 +96,8 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
   let alarmAt = null;
   const alarmTimers = [];
   const sockets = [];
+  const acceptedTags = [];
+  const autoResponses = [];
 
   const state = {
     id: { toString: () => opts.id ?? "harness-cell" },
@@ -138,9 +140,19 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
       },
       async getAlarm() { return alarmAt; },
     },
-    acceptWebSocket(ws) { sockets.push(ws); },
+    // HIBERNATION IS OPTIONAL, so both runtimes have to be modelled.
+    //
+    // The worker asks `typeof this.state.acceptWebSocket === "function"` and
+    // falls back to a plain accept() when it is not there. A harness that always
+    // provides it never runs the fallback, and never runs the CHOICE either —
+    // so a version that called acceptWebSocket unconditionally would pass here
+    // and throw a TypeError on any runtime without it. `sockets: "plain"` is the
+    // other runtime.
+    ...(opts.sockets === "plain" ? {} : {
+      acceptWebSocket(ws, tags) { sockets.push(ws); acceptedTags.push(tags); },
+      setWebSocketAutoResponse(pair) { autoResponses.push(pair); },
+    }),
     getWebSockets() { return sockets; },
-    setWebSocketAutoResponse() {},
     getTags() { return []; },
   };
 
@@ -148,6 +160,9 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
   return {
     cell,
     db,
+    /** What the runtime was handed: tags per accepted socket, and any ping/pong pair. */
+    acceptedTags,
+    autoResponses,
     /** The same storage, a new instance — an eviction, as celld performs one. */
     rebuild: () => makeCell(AgentCell, env, { ...opts, db }),
     sockets,
@@ -178,5 +193,26 @@ export function installWorkerGlobals() {
   }
   if (typeof globalThis.WebSocketRequestResponsePair === "undefined") {
     globalThis.WebSocketRequestResponsePair = function (req, res) { return { req, res }; };
+  }
+  // A 101 WITH A SOCKET ON IT, which is how a Worker completes an upgrade and
+  // which node's Response refuses outright ("status must be in the range of 200
+  // to 599"). Without this the upgrade path cannot be exercised at all outside
+  // a container — which is why it never was.
+  //
+  // Only 101 is treated specially; every other status goes to the native
+  // constructor untouched, so this cannot quietly change what the rest of the
+  // suites see.
+  if (!globalThis.__cellResponsePatched) {
+    const Native = globalThis.Response;
+    globalThis.Response = class extends Native {
+      constructor(body, init) {
+        const upgrade = init?.status === 101;
+        const { status, webSocket, ...rest } = init ?? {};
+        super(upgrade ? null : body, upgrade ? { ...rest, status: 200 } : init);
+        if (upgrade) Object.defineProperty(this, "status", { value: 101, configurable: true });
+        if (webSocket !== undefined) Object.defineProperty(this, "webSocket", { value: webSocket, configurable: true });
+      }
+    };
+    globalThis.__cellResponsePatched = true;
   }
 }

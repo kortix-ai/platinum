@@ -24,7 +24,7 @@ const HERE = new URL("..", import.meta.url).pathname;
 
 /** Every node suite test/all.sh runs. The shell suites need a live container. */
 export const ALL_SUITES = [
-  "platinum-shapes.mjs", "compaction-logic.mjs", "daemon-safety.mjs", "cell-logic.mjs",
+  "tools-logic.mjs", "platinum-shapes.mjs", "compaction-logic.mjs", "daemon-safety.mjs", "cell-logic.mjs",
   "atob-shim.mjs", "model-logic.mjs", "celldctl-logic.mjs", "deploy-contract.mjs",
   "build-and-model.mjs", "execenv-logic.mjs", "daemon-persist.mjs", "opid-identity.mjs",
   "cancel-logic.mjs", "skills-logic.mjs", "ledger-parity.mjs", "archive-logic.mjs",

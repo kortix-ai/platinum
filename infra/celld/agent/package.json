@@ -32,7 +32,8 @@
     "atob": "node test/atob-shim.mjs",
     "conditions": "node test/mutate-conditions.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs",
-    "guards": "node test/mutate-guards.mjs"
+    "guards": "node test/mutate-guards.mjs",
+    "tools": "node test/tools-logic.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",
