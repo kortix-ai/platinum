@@ -43,9 +43,37 @@ prompt() { curl -s -o /dev/null -m 10 -X POST -H 'content-type: application/json
 epochs()  { docker logs "$CELL" 2>&1 | grep "$1" | grep -oE 'epoch=[0-9]+' | sort -u | tr '\n' ' '; }
 freshes() { docker logs "$CELL" 2>&1 | grep "$1" | grep -oE 'fresh=(true|false)' | tr '\n' ' '; }
 
+scopes()  { docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | sort -u; }
+
+# THE SCOPE OF THE CELL I JUST PROMPTED, not the last one anybody logged.
+#
+# This was `docker logs ... | tail -1`, over the WHOLE container log. `up`
+# deliberately keeps the node alive between suites, so by the time this runs the
+# log already holds the scopes of every cell e2e, streaming and platinum made —
+# and `tail -1` is "the newest line anyone wrote", which is only my cell if
+# nothing else wrote after my prompt. It is a race, and it lost: a run failed
+# with `epochs=[epoch=5 epoch=6]`, measuring a cell created by an earlier suite.
+#
+# Worse in the other direction: had that stranger's cell happened to sit at
+# epoch=1, section 1 would have PASSED while measuring the wrong cell.
+#
+# A new cell's scope is, by definition, one that was not there before. So the
+# set is taken before the prompt and the new member is the answer — exact, and
+# polled rather than slept, because the log lags the request.
+new_scope() {
+  local before="$1" found=""
+  for _ in $(seq 1 30); do
+    found=$(comm -13 <(printf '%s\n' "$before" | grep . | sort -u) <(scopes) | tail -1 | cut -d: -f2)
+    [ -n "$found" ] && break
+    sleep 0.5
+  done
+  printf '%s' "$found"
+}
+
 echo "== 1. a cell is created, and celld names its scope =="
+BEFORE=$(scopes)
 prompt "$S" "hello"
-H=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+H=$(new_scope "$BEFORE")
 [ -n "$H" ] && [ "$(epochs "$H")" = "epoch=1 " ] \
   && pass "the cell started at epoch=1 (${H:0:12})" \
   || fail "no fresh scope for ${S}: epochs=[$(epochs "$H")]"
@@ -193,8 +221,8 @@ node celldctl.mjs down >/dev/null 2>&1
 if CELLD_IDLE_EVICT_S=3 node celldctl.mjs up >/dev/null 2>&1; then
   CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
   IDLE="idle-$RANDOM"; WARM="warm-$RANDOM"
-  prompt "$IDLE" "x"; IH=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
-  prompt "$WARM" "x"; WH=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+  B1=$(scopes); prompt "$IDLE" "x"; IH=$(new_scope "$B1")
+  B2=$(scopes); prompt "$WARM" "x"; WH=$(new_scope "$B2")
   # 12 seconds against a 3-second threshold, with the warm cell touched each second.
   for _ in $(seq 1 12); do curl -s -o /dev/null -m 5 "http://127.0.0.1:${PORT}/history?c=${WARM}" >/dev/null 2>&1; sleep 1; done
   curl -s -o /dev/null -m 10 "http://127.0.0.1:${PORT}/history?c=${IDLE}" >/dev/null 2>&1
@@ -226,8 +254,10 @@ node celldctl.mjs down >/dev/null 2>&1
 if CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1; then
   CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
   MS="meter-$RANDOM"
+  # Taken AFTER the restart above, so it describes this container's log.
+  B3=$(scopes)
   for _ in $(seq 1 5); do curl -s -o /dev/null -m 10 "http://127.0.0.1:${PORT}/history?c=${MS}" >/dev/null 2>&1; done
-  MH=$(docker logs "$CELL" 2>&1 | grep -oE "scope=AgentCell:[a-f0-9]{64}" | tail -1 | cut -d: -f2)
+  MH=$(new_scope "$B3")
   BEFORE=$(curl -s -m 10 "http://127.0.0.1:${PORT}/meter?c=${MS}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["meters"].get("requests",0))' 2>/dev/null || echo 0)
   for i in $(seq 1 10); do prompt "m-$RANDOM-$i" "x"; done          # evict it
   # The read comes FIRST. celld logs nothing at eviction time — the fresh=false
