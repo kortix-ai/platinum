@@ -547,5 +547,34 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
     kinds.has("tool_execution_update"), JSON.stringify([...kinds]));
 }
 
+// ── the schema is built once, not on every request ──────────────────────────
+// init() opens with `if (this.ready) return`, and removing it changes no
+// answer: the statements are CREATE TABLE IF NOT EXISTS, so re-running them is
+// idempotent. Verified against the Docker suites too, not just these — the
+// mutant survives e2e.sh, which deploys to a real celld node and drives a whole
+// turn through it. Nothing anywhere covers this guard.
+//
+// What it costs is the point. A cell's SQLite is flushed to object storage on
+// every change, every HTTP request to a cell calls init(), and there are five
+// tables. So the claim is about statements issued, which is the only thing that
+// moves when the guard goes.
+{
+  const h = makeCell(AgentCell, ENV);
+  await h.fetch("/health?c=s");
+  const creates = () => h.sqlLog.filter((q) => /^CREATE TABLE/i.test(q)).length;
+  const first = creates();
+  check("the first request builds the schema", first > 0, `${first} CREATE statements`);
+  for (let i = 0; i < 10; i++) await h.fetch(`/history?c=s&n=${i}`);
+  check("and ten more requests add NOT ONE — this SQLite is flushed to object storage on every change",
+    creates() === first, `${creates()} after eleven requests, was ${first}`);
+  // A rebuilt instance is a new isolate and must set itself up again; the guard
+  // is per-instance, not per-cell.
+  const woken = h.rebuild();
+  await woken.fetch("/health?c=s");
+  check("a rebuilt instance does build it again, because `ready` did not survive the eviction",
+    woken.sqlLog.filter((q) => /^CREATE TABLE/i.test(q)).length === first,
+    `${woken.sqlLog.filter((q) => /^CREATE TABLE/i.test(q)).length} vs ${first}`);
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);
