@@ -44,6 +44,17 @@ await KV.put("bin", bytes);
 const back = new Uint8Array(await KV.get("bin", "arrayBuffer"));
 check("a typed array round-trips byte for byte", back.length === 5 && back[3] === 255 && back[0] === 0,
   JSON.stringify([...back]));
+// A bare ArrayBuffer, not a view of one. Both are documented and only the view
+// was ever exercised — found by npm run conditions.
+// Caught, not awaited bare: without the ArrayBuffer branch this throws, and an
+// uncaught throw ends the process without printing a failure — the regression
+// would look like a crash rather than a failing claim.
+const rawBuf = new Uint8Array([5, 6, 7]).buffer;
+const rawPut = await threw(() => KV.put("rawbuf", rawBuf));
+const rawGot = rawPut ? null : [...new Uint8Array(await KV.get("rawbuf", "arrayBuffer"))].join(",");
+check("put accepts a bare ArrayBuffer, not only a view of one",
+  rawPut === null && rawGot === "5,6,7", rawPut ?? String(rawGot));
+
 await KV.put("streamed", new ReadableStream({ start(c) { c.enqueue(new Uint8Array([7, 8, 9])); c.close(); } }));
 check("put accepts a ReadableStream", [...new Uint8Array(await KV.get("streamed", "arrayBuffer"))].join(",") === "7,8,9");
 
@@ -81,6 +92,21 @@ check("bulk getWithMetadata is a Map of {value, metadata}",
 check("an empty key is rejected", /cannot be empty/.test(await threw(() => KV.get("")) ?? ""));
 check('"." is an illegal key name, as it is in Cloudflare', /Illegal key/.test(await threw(() => KV.put(".", "x")) ?? ""));
 check("a key over 512 bytes is rejected", /512/.test(await threw(() => KV.put("k".repeat(513), "x")) ?? ""));
+// The 25 MB value limit, documented and never exercised. Checked at the
+// boundary rather than with a token oversized value, so an off-by-one in the
+// comparison is visible.
+{
+  const MAX = 25 * 1024 * 1024;
+  const justOver = "x".repeat(MAX + 1);
+  check("a value over 25 MB is rejected, naming the limit",
+    /exceeds limit of 26214400/.test(await threw(() => KV.put("toobig", justOver)) ?? ""),
+    String(await threw(() => KV.put("toobig", justOver))).slice(0, 90));
+  // And exactly at the limit is accepted — a `>=` here would reject a legal value.
+  check("a value of exactly 25 MB is accepted", (await threw(() => KV.put("atlimit", "y".repeat(MAX)))) === null,
+    String(await threw(() => KV.put("atlimit", "y".repeat(MAX)))).slice(0, 90));
+  await KV.delete("atlimit");
+}
+
 check("metadata over 1024 bytes is rejected",
   /1024/.test(await threw(() => KV.put("big", "v", { metadata: { pad: "x".repeat(2000) } })) ?? ""));
 check("a bulk get over 100 keys is rejected",

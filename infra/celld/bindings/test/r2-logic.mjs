@@ -67,6 +67,23 @@ check("httpMetadata comes back as R2's field names", withMeta.httpMetadata.conte
 check("cacheControl survives the round trip", withMeta.httpMetadata.cacheControl === "max-age=60", JSON.stringify(withMeta.httpMetadata));
 check("customMetadata rides as x-amz-meta-* and comes back keyed plainly",
   withMeta.customMetadata.owner === "platinum" && withMeta.customMetadata.tier === "gold", JSON.stringify(withMeta.customMetadata));
+// cacheExpiry: an `expires` header parsed into a Date on read, and written back
+// out by writeHttpMetadata. Both branches were unexercised — found by
+// npm run conditions.
+{
+  const when = new Date(Date.now() + 3600_000);
+  await R2.put(`${P}expiring.txt`, "later", { httpMetadata: { cacheExpiry: when } });
+  const back = await R2.head(`${P}expiring.txt`);
+  check("an Expires header comes back as a cacheExpiry Date",
+    back.httpMetadata.cacheExpiry instanceof Date &&
+      Math.abs(back.httpMetadata.cacheExpiry.getTime() - when.getTime()) < 2000,
+    String(back.httpMetadata.cacheExpiry));
+  const h2 = new Headers();
+  back.writeHttpMetadata(h2);
+  check("and writeHttpMetadata writes it back out as an HTTP date",
+    !Number.isNaN(Date.parse(h2.get("expires") ?? "")), h2.get("expires"));
+}
+
 const hdrs = new Headers();
 withMeta.writeHttpMetadata(hdrs);
 check("writeHttpMetadata writes real HTTP headers", hdrs.get("content-type")?.startsWith("text/plain") && hdrs.get("cache-control") === "max-age=60",

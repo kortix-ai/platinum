@@ -159,6 +159,23 @@ check('contentType "text" with a non-string body is rejected',
   /must be a string/.test(await threw(() => Q.send({ a: 1 }, { contentType: "text" })) ?? ""));
 check('an unknown contentType is rejected', /Unsupported contentType/.test(await threw(() => Q.send({}, { contentType: "yaml" })) ?? ""));
 
+// handleQueueDelivery must return null for anything that is not a delivery, so a
+// Worker can pass every request through it without a route check of its own.
+// Documented, never exercised — found by npm run conditions.
+{
+  // Caught: without the path check this tries to parse a non-delivery body and
+  // throws, which would end the run instead of failing this claim.
+  let notDelivery;
+  try { notDelivery = await handleQueueDelivery(new Request("http://w/anything-else"), () => {}, {}, {}); }
+  catch (e) { notDelivery = `THREW ${String(e?.message ?? e)}`; }
+  check("handleQueueDelivery ignores a request that is not a delivery", notDelivery === null, String(notDelivery));
+  const isDelivery = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ queue: "q", messages: [] }) }),
+    () => {}, {}, {});
+  check("and answers one that is", isDelivery instanceof Response, String(isDelivery?.constructor?.name));
+}
+
 // ── the alarm is what makes it durable ──────────────────────────────────────
 // Delivery is alarm-driven, not request-driven: a send commits a row and arms a
 // wake-up. If it were request-driven, a node dying between send and deliver

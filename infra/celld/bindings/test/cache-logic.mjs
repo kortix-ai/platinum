@@ -61,6 +61,16 @@ check("matching a non-GET request returns undefined without ignoreMethod",
   (await cache.match(new Request("https://x/a", { method: "POST" }))) === undefined);
 check("and returns the entry with ignoreMethod",
   (await cache.match(new Request("https://x/a", { method: "POST" }), { ignoreMethod: true })) !== undefined);
+// delete honours ignoreMethod too, not only match. Documented on both, and only
+// match's was exercised — found by npm run conditions.
+await cache.put(req("https://x/delmethod"), new Response("d"));
+check("delete on a non-GET request is a no-op without ignoreMethod",
+  (await cache.delete(new Request("https://x/delmethod", { method: "POST" }))) === false &&
+  (await cache.match(req("https://x/delmethod"))) !== undefined);
+check("and deletes with ignoreMethod",
+  (await cache.delete(new Request("https://x/delmethod", { method: "POST" }), { ignoreMethod: true })) === true &&
+  (await cache.match(req("https://x/delmethod"))) === undefined);
+
 check("delete reports true when something was removed", (await cache.delete(req("https://x/a"))) === true);
 check("and false when there was nothing", (await cache.delete(req("https://x/a"))) === false);
 check("a string URL works wherever a Request does",
