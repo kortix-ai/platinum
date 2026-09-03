@@ -63,7 +63,7 @@ const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
 const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
 
-const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, deployOutcome, pollDelay, pollUntil, freePort } =
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, deployOutcome, skipRestart, pollDelay, pollUntil, freePort } =
   await import("../celldctl.mjs");
 
 // ── an API key from the environment ─────────────────────────────────────────
@@ -399,6 +399,52 @@ time.sleep(30)`], { stdio: "ignore" });
     JSON.stringify(deployOutcome({ status: 0, stdout: "Current Version ID: aaa\nCurrent Version ID: bbb\n" })));
   check("while the same id twice is not ambiguous and is accepted",
     deployOutcome({ status: 0, stdout: "Current Version ID: aaa\nCurrent Version ID: aaa\n" }).version === "aaa");
+}
+
+// ── when `up` is allowed to leave the container alone ───────────────────────
+// `up` skips the restart when the running node is already serving this bundle,
+// and that is worth having: restarts are what this machine's Docker VM keeps
+// dying under. But every term of the decision is a way to end up testing code
+// that was never loaded — the worst outcome a deploy tool has, because
+// everything downstream still passes.
+//
+// It lived as a five-term condition inside cmdUp, reachable only by a suite
+// with Docker, so nothing checked it. As a function, all five are claimable
+// here, and the interesting half is the FALSE cases: a decision that always
+// restarts is safe, one that skips wrongly is silent.
+{
+  const agreeing = {
+    running: "Up 3 minutes", version: "v2", startedVersion: "v2",
+    fingerprint: "cfg-abc", startedConfig: "cfg-abc", health: () => "200",
+  };
+  check("with everything in agreement and the node healthy, the container is left alone",
+    skipRestart(agreeing) === true);
+
+  const mustRestart = {
+    "the container is gone": { running: "" },
+    "the deploy produced no version id": { version: undefined },
+    "the bundle is NEW": { startedVersion: "v1" },
+    "the container was started from a different image, bucket or port": { startedConfig: "cfg-old" },
+    "the label is missing entirely": { startedVersion: null, startedConfig: null },
+    "the node is up but answers nothing": { health: () => "000" },
+    "the node is up but answers 500": { health: () => "500" },
+  };
+  const wrongly = Object.entries(mustRestart).filter(([, over]) => skipRestart({ ...agreeing, ...over }) !== false);
+  check("and it restarts in every case where the running node might not be what was just deployed",
+    wrongly.length === 0, `wrongly skipped: ${wrongly.map(([k]) => k).join("; ")}`);
+
+  // The health check is a curl into the VM, and polling the VM is what got
+  // OrbStack SIGKILLed. It must not run for a container that is already
+  // disqualified.
+  let asked = 0;
+  const counting = { ...agreeing, health: () => { asked++; return "200"; } };
+  skipRestart({ ...counting, running: "" });
+  skipRestart({ ...counting, startedVersion: "v1" });
+  skipRestart({ ...counting, startedConfig: "other" });
+  check("health is not asked at all when something else already decided it",
+    asked === 0, `asked ${asked} times`);
+  skipRestart(counting);
+  check("and is asked once when it is the last thing left to check", asked === 1, `asked ${asked} times`);
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");

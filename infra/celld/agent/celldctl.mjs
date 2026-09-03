@@ -398,6 +398,31 @@ function freePort(port) {
   }
 }
 
+/**
+ * May `up` leave the running container alone?
+ *
+ * Five things have to agree, and every one of them is a way to end up testing
+ * code that was never loaded:
+ *
+ *   running          nothing to keep if the container is gone
+ *   version          a deploy that produced no id is not something to match
+ *   version match    a new bundle is the whole reason to restart
+ *   config match     a new image, bucket, port or node var is too
+ *   health 200       a container that is up but wedged is not "already serving"
+ *
+ * A separate function because it is the decision, and because the alternative
+ * is a five-term condition inside `up`, which only a Docker suite can reach and
+ * which therefore nothing checks. Health is a THUNK so it is asked only when
+ * everything else already agreed — the curl is a wake-up, and this is the loop
+ * that used to cost OrbStack its life.
+ */
+function skipRestart({ running, version, startedVersion, fingerprint, startedConfig, health }) {
+  if (!running) return false;
+  if (!version || version !== startedVersion) return false;
+  if (fingerprint !== startedConfig) return false;
+  return health() === "200";
+}
+
 function cmdUp() {
   requireLocal();
   const port = startDaemon();
@@ -415,13 +440,11 @@ function cmdUp() {
   // So: same version, container up, health 200 -> leave it alone.
   const running = out("docker", ["ps", "--filter", `name=^/${CONTAINER}$`, "--format", "{{.Status}}"]);
   const fingerprint = configFingerprint();
-  if (running && version && version === lastStartedVersion() && fingerprint === lastStartedConfig()) {
-    const code = out("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "2",
-      `http://127.0.0.1:${target.host_ports.cell}/health`]);
-    if (code === "200") {
-      console.log(`cell already serving ${version} — not restarting`);
-      return;
-    }
+  const health = () => out("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "2",
+    `http://127.0.0.1:${target.host_ports.cell}/health`]);
+  if (skipRestart({ running, version, startedVersion: lastStartedVersion(), fingerprint, startedConfig: lastStartedConfig(), health })) {
+    console.log(`cell already serving ${version} — not restarting`);
+    return;
   }
   sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
   const started = sh("docker", [
@@ -554,4 +577,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, deployOutcome, pollDelay, pollUntil, freePort, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, deployOutcome, skipRestart, pollDelay, pollUntil, freePort, CFG };
