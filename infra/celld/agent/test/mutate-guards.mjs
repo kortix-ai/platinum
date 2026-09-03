@@ -29,7 +29,35 @@ const SUITES = [
 // and tools.js is the retired hand-rolled tool set kept for reference.
 const UNAUDITED = ["providers.all.js", "providers.slim.js", "tools.js"];
 
-const SINGLE_LINE_THROW = /^(\s*)throw new [\s\S]*;\s*$/;
+// SPANS, NOT LINES.
+//
+// The first version only mutated `throw new ...;` that fitted on one line,
+// which was 3 of 9 guards here and 11 of 44 in the bindings — and it still
+// printed "every guard is covered by a claim". An audit that silently skips
+// two thirds of what it audits has the defect it exists to find.
+//
+// A throw is now located by scanning from `throw new` to the semicolon that
+// closes it at bracket depth zero, and the whole span is replaced. Strings and
+// template literals are tracked so a `;` or a bracket inside a message does not
+// end the statement early.
+function throwSpans(src) {
+  const spans = [];
+  const re = /\bthrow new\b/g;
+  let m;
+  while ((m = re.exec(src))) {
+    let i = m.index, depth = 0, quote = null;
+    for (; i < src.length; i++) {
+      const c = src[i], prev = src[i - 1];
+      if (quote) { if (c === quote && prev !== "\\") quote = null; continue; }
+      if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") depth--;
+      else if (c === ";" && depth === 0) break;
+    }
+    if (i < src.length) { spans.push([m.index, i + 1]); re.lastIndex = i; }
+  }
+  return spans;
+}
 const sources = readdirSync(`${HERE}src`).filter((f) => f.endsWith(".js") && !UNAUDITED.includes(f));
 
 async function suitesPass() {
@@ -41,26 +69,26 @@ async function suitesPass() {
 }
 
 const survivors = [];
-let mutated = 0, skipped = 0;
+let mutated = 0;
 
 for (const file of sources) {
   const path = `${HERE}src/${file}`;
   const original = readFileSync(path, "utf8");
-  const lines = original.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!SINGLE_LINE_THROW.test(lines[i])) { if (/throw new/.test(lines[i])) skipped++; continue; }
-    const copy = [...lines];
-    copy[i] = `${/^\s*/.exec(lines[i])[0]}/* guard removed by mutate-guards */;`;
-    writeFileSync(path, copy.join("\n"));
+  for (const [from, to] of throwSpans(original)) {
+    const mutant = `${original.slice(0, from)}/* guard removed by mutate-guards */;${original.slice(to)}`;
+    writeFileSync(path, mutant);
     mutated++;
     const survived = await suitesPass();
     writeFileSync(path, original);
-    if (survived) survivors.push({ file, line: i + 1, code: lines[i].trim().slice(0, 96) });
+    if (survived) {
+      const line = original.slice(0, from).split("\n").length;
+      survivors.push({ file, line, code: original.slice(from, to).replace(/\s+/g, " ").slice(0, 96) });
+    }
     process.stdout.write(survived ? "!" : ".");
   }
 }
 
-console.log(`\n\n  ${mutated} guards mutated, ${skipped} skipped (multi-line), ${survivors.length} survived`);
+console.log(`\n\n  ${mutated} guards mutated, ${survivors.length} survived`);
 console.log(`  UNAUDITED (no fast suite reaches them): ${UNAUDITED.join(", ")}\n`);
 if (survivors.length === 0) console.log("  every guard a fast suite can reach is covered by a claim.");
 else {

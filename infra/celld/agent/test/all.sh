@@ -115,4 +115,12 @@ done
 
 echo
 [ "$RESTARTS" -gt 0 ] && printf '  the docker VM was restarted %s time(s) during this run\n' "$RESTARTS"
-[ "$FAILED" -eq 0 ] && echo "  every suite passed." || { printf '  %s suite(s) failed\n' "$FAILED"; exit 1; }
+# A SKIP IS NOT A PASS — see the note in the bindings runner.
+SKIPPED=$(printf '%s\n' "${RESULTS[@]}" | grep -c 'SKIPPED' || true)
+if [ "$FAILED" -ne 0 ]; then
+  printf '  %s suite(s) failed\n' "$FAILED"; exit 1
+elif [ "$SKIPPED" -ne 0 ]; then
+  printf '  every suite that RAN passed — %s skipped, see above\n' "$SKIPPED"
+else
+  echo "  every suite passed."
+fi

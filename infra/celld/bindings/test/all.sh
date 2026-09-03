@@ -67,5 +67,15 @@ fi
 
 printf '%s\n' "${RESULTS[@]}"
 echo
-[ "$FAILED" -eq 0 ] && echo "  every binding suite passed." || echo "  ${FAILED} suite(s) failed"
+# A SKIP IS NOT A PASS. "every binding suite passed" while r2 was skipped for
+# clock skew reads as a clean run of everything, and the one suite that did not
+# run is the one most likely to be hiding something.
+SKIPPED=$(printf '%s\n' "${RESULTS[@]}" | grep -c 'SKIPPED' || true)
+if [ "$FAILED" -ne 0 ]; then
+  echo "  ${FAILED} suite(s) failed"
+elif [ "$SKIPPED" -ne 0 ]; then
+  echo "  every binding suite that RAN passed — ${SKIPPED} skipped, see above"
+else
+  echo "  every binding suite passed."
+fi
 exit "$FAILED"
