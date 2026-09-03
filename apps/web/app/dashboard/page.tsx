@@ -237,10 +237,14 @@ const SearchIcon = () => h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 
   h('circle', { cx: 11, cy: 11, r: 7 }),
   h('path', { d: 'm21 21-4.3-4.3' }),
 );
-function SearchInput({ value, onChange, placeholder, className = '', onKeyDown }) {
-  return h('div', { className: `search-wrap ${className}` },
+function SearchInput({ value, onChange, placeholder, className = '', onKeyDown, disabled = false }) {
+  return h('div', { className: `search-wrap ${className}` + (disabled ? ' opacity-45' : '') },
     h(SearchIcon),
-    h('input', { value, onChange: e => onChange(e.target.value), placeholder, className: 'input', onKeyDown }),
+    h('input', {
+      value, onChange: e => onChange(e.target.value), placeholder, className: 'input',
+      onKeyDown, disabled,
+      ...(disabled ? { style: { cursor: 'not-allowed' } } : {}),
+    }),
   );
 }
 function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
@@ -7421,7 +7425,7 @@ function Volumes({ api, me, authedAt }) {
     attachFor && h(VolumeAttachModal, { api, volume: attachFor, juicefsScope, mutationsAvailable: driverAvailable(volumeDriver(attachFor)), onClose: () => setAttachFor(null), onOperation: observeOperation, onDone: () => { setAttachFor(null); refresh(); } }),
     detailsFor && h(SharedVolumeDetails, { api, volume: detailsFor, juicefsScope, gitEnabled: juicefsGitEnabled, mutationsAvailable: driverAvailable(volumeDriver(detailsFor)), onClose: () => setDetailsFor(null), onOperation: observeOperation, onChanged: refresh }),
     createOpen && h(VolumeCreateModal, {
-      api, sbxs, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation: observeOperation,
+      api, sbxs, volumes: rows, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation: observeOperation,
       onClose: () => setCreateOpen(false),
       onPartial: refresh,
       onDone:  () => { setCreateOpen(false); refresh(); loadSbxs(); },
@@ -7433,7 +7437,7 @@ function Volumes({ api, me, authedAt }) {
 // The previous inline form created the volume on some random host and
 // then attach would dead-end if your sandboxes were elsewhere. This flow
 // asks for the sandbox upfront so the volume lands where it's needed.
-function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation, onClose, onPartial, onDone }) {
+function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, availability, juicefsScope, onOperation, onClose, onPartial, onDone }) {
   // `targets` replaces the old single `sbxId`/`mode` pair — every driver can
   // now attach to more than one sandbox in one go (local is UI-capped to one
   // below, since the backing file really is host-local).
@@ -7480,8 +7484,39 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availabil
   // silently drop them — the user picked those sandboxes on purpose. Instead
   // the footer disables until they trim the list back down to one.
   const tooManyForLocal = driver === 'local' && targets.length > 1;
+  // Local is host-pinned to a single sandbox, so the search closes once one is
+  // chosen rather than letting the user queue rows the create will refuse.
+  const localSlotTaken = driver === 'local' && targets.length >= 1;
   const tooManyRwForPortable = driver === 'object_fuse' && rwCount > 1;
-  const canSubmit = !busy && selectedDriverAvailable && !!name.trim() && !tooManyForLocal && !tooManyRwForPortable;
+  // A sandbox may not mount two volumes at the same path; the control plane
+  // rejects it with MOUNT_PATH_COLLISION *after* the volume is created, which
+  // strands a volume nobody asked for. The list route carries only a count, so
+  // hydrate the attachments of the volumes that have any — bounded, and only
+  // while the drawer is open.
+  const [occupiedMounts, setOccupiedMounts] = useState(new Map());
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const withAttachments = (volumes || []).filter(v => (v.attachment_count ?? v.attachmentCount ?? 0) > 0);
+      const map = new Map();
+      await Promise.all(withAttachments.map(async v => {
+        const list = await api.get(`/v1/volumes/${encodeURIComponent(v.id)}/attachments`, { quiet: true }).catch(() => null);
+        for (const a of list || []) {
+          const sid = a.sandbox_id ?? a.sandboxId, mp = a.mount_path ?? a.mountPath;
+          if (!sid || !mp || (a.detached_at ?? a.detachedAt)) continue;
+          if (!map.has(sid)) map.set(sid, new Map());
+          map.get(sid).set(mp, v.name || v.id);
+        }
+      }));
+      if (!cancelled) setOccupiedMounts(map);
+    })();
+    return () => { cancelled = true; };
+  }, [volumes, api]);
+  const mountConflicts = targets
+    .filter(t => t.status !== 'attached' && t.status !== 'queued')
+    .map(t => ({ id: t.id, holder: occupiedMounts.get(t.id)?.get(mount) }))
+    .filter(c => !!c.holder);
+  const canSubmit = !busy && selectedDriverAvailable && !!name.trim() && !tooManyForLocal && !tooManyRwForPortable && mountConflicts.length === 0;
 
   const q = query.trim().toLowerCase();
   const searchResults = q ? sbxs.filter(s => !targets.some(t => t.id === s.id) && (
@@ -7669,15 +7704,21 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, juicefsEnabled, availabil
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
           driver === 'local' ? 'Attach to sandbox' : 'Attach to sandboxes'),
         tooManyForLocal && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
-          'A Local Volume attaches to one sandbox. Remove rows below until only one is left, or switch back to a shared type.'),
+          'Local attaches to one sandbox — remove the extras.'),
+        mountConflicts.length > 0 && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
+          mountConflicts.length === 1
+            ? `${mount} is already used by ${mountConflicts[0].holder} on that sandbox — pick another mount path.`
+            : `${mount} is already used on ${mountConflicts.length} of the selected sandboxes — pick another mount path.`),
         tooManyRwForPortable && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
           'Only one sandbox may mount this volume read/write at a time. Set the extra rw rows to ro.'),
-        h(SearchInput, {
-          value: query, onChange: setQuery,
-          placeholder: driver === 'local' ? 'search sandboxes…' : 'search sandboxes to add…',
-          onKeyDown: onSearchKeyDown,
-        }),
-        !!q && h('div', { className: 'frame border-zinc-800 max-h-40 overflow-y-auto flex flex-col' },
+        h('div', { title: localSlotTaken ? 'A Local Volume attaches to one sandbox.' : undefined },
+          h(SearchInput, {
+            value: query, onChange: setQuery,
+            placeholder: localSlotTaken ? 'one sandbox only' : driver === 'local' ? 'search sandboxes…' : 'search sandboxes to add…',
+            onKeyDown: onSearchKeyDown,
+            disabled: localSlotTaken,
+          })),
+        !!q && !localSlotTaken && h('div', { className: 'frame border-zinc-800 max-h-40 overflow-y-auto flex flex-col' },
           searchResults.length === 0
             ? h('div', { className: 'px-3 py-2 text-[11px] text-zinc-500' }, 'no matching sandboxes')
             : searchResults.map(s => h('button', {
