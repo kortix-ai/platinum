@@ -77,7 +77,7 @@ pi's `createBashTool`, `createReadTool`, `createWriteTool` and `createEditTool`
 run in the cell unmodified. Their only host dependency is an `ExecutionEnv`
 (`FileSystem & Shell`), which `src/execenv.js` implements over the workspace
 daemon; `src/pitools.js` binds that env per session and wraps each call in the
-op ledger. The hand-rolled bash/read/write in `tools.js` are retired as the
+op ledger. The hand-rolled bash/read/write that preceded them are gone as the
 default — they were three tools maintained worse than pi maintains them, and
 there was no `edit` at all, so every change to a file cost a whole-file rewrite.
 

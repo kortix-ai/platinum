@@ -24,10 +24,18 @@ const SUITES = [
   "platinum-shapes.mjs",
 ];
 
-// Sources whose guards these suites cannot reach. Named rather than silently
-// mis-reported: providers.* are bundle manifests exercised by build-and-model,
-// and tools.js is the retired hand-rolled tool set kept for reference.
-const UNAUDITED = ["providers.all.js", "providers.slim.js", "tools.js"];
+// Nothing is excluded any more, and both previous exclusions were wrong.
+//
+// providers.all.js and providers.slim.js were listed as unreachable, but
+// model-logic.mjs imports them and is in the suite list above — they were
+// simply not being audited for no reason.
+//
+// tools.js was listed as "retired but kept for reference" and was imported by
+// NOTHING: 130 lines of dead code whose guards no suite could ever reach. An
+// exclusion list is where that hides, so the file is deleted rather than
+// excused. If a source genuinely cannot be reached by these suites, the honest
+// options are to add a suite or to delete it — not to name it here.
+const UNAUDITED = [];
 
 // SPANS, NOT LINES.
 //

@@ -85,7 +85,7 @@ const SCRIPTED_MODEL = { id: "scripted", api: "anthropic-messages", provider: "s
 function toolsFor(env, sessionId, sql) {
   const wantsPlatinum = env.PT_API_URL && env.PT_SANDBOX_KEY && env.PT_WORKSPACE_ID;
   // The daemon backend now runs pi's OWN tools over an ExecutionEnv — bash,
-  // read, write and, the one that matters, edit. tools.js's hand-rolled set is
+  // read, write and, the one that matters, edit. The hand-rolled set is
   // retired: it maintained three tools worse than pi does and had no edit at
   // all, so every change to a file cost a whole-file rewrite.
   if (!wantsPlatinum) return piTools(env, sessionId, sql);
