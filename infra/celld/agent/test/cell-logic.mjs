@@ -7,6 +7,7 @@
 // and another to confirm.
 //
 // It is pure logic. Here it takes two seconds and no container.
+import { createServer } from "node:http";
 import { makeCell, makeNamespace, installWorkerGlobals } from "./cell-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
@@ -490,6 +491,60 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   const hello2 = JSON.parse([...plain.cell.sockets][0]?.sent?.[0] ?? "{}");
   check("and the client still gets its hello", hello2.type === "hello" && hello2.sessionId === "sess-b",
     JSON.stringify(hello2).slice(0, 120));
+}
+
+// ── what a watcher actually sees during a turn ──────────────────────────────
+// The subscription is the streaming contract. Tool events are rewritten to
+// carry detail — "previously this sent only {type}, which tells a UI that
+// something happened and nothing about what" — and everything else is forwarded
+// bare. Three conditionals, none of them ever run outside Docker.
+//
+// The one that matters most is the exclusion on the third: without it a tool
+// event goes out TWICE, once detailed and once bare, and a UI counting tool
+// starts silently doubles.
+{
+  // A daemon that answers with a long stdout, because the truncation below is a
+  // bound on what gets pushed to every connected socket.
+  const daemon = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ stdout: "L".repeat(1000), stderr: "", exitCode: 0, killed: false, cancelled: false }));
+    });
+  });
+  await new Promise((r) => daemon.listen(0, "127.0.0.1", r));
+  const h = makeCell(AgentCell, { ...ENV, TOOL_DAEMON_URL: `http://127.0.0.1:${daemon.address().port}` });
+  await h.fetch("/?c=w", { headers: { upgrade: "websocket" } });
+  await h.fetch("/prompt?c=w&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "go", script: [{ tool: "bash", id: "call-7", args: { command: "echo hi" } }, { text: "done" }] }),
+  });
+  await h.drain();
+  daemon.close();
+
+  const frames = h.sockets[0].sent.map((f) => JSON.parse(f));
+  const start = frames.filter((f) => f.type === "tool_start");
+  const end = frames.filter((f) => f.type === "tool_end");
+  check("a watcher is told WHICH tool started, not merely that something did",
+    start.length === 1 && start[0].tool === "bash" && start[0].id === "call-7", JSON.stringify(start));
+  check("and gets the output when it finishes, under the same id, so a UI can pair them",
+    end.length === 1 && end[0].id === "call-7" && typeof end[0].output === "string", JSON.stringify(end).slice(0, 140));
+  check("the output is TRUNCATED — an unbounded tool result is pushed to every connected socket",
+    end[0].output.length === 400, `${end[0].output.length} chars`);
+
+  // The exclusion. A tool event must not also arrive in its raw form.
+  const raw = frames.filter((f) => f.type === "tool_execution_start" || f.type === "tool_execution_end");
+  check("a tool event is sent ONCE — the raw form is not forwarded alongside the detailed one",
+    raw.length === 0, JSON.stringify(raw));
+
+  // And everything that is not a tool event still reaches the watcher.
+  const kinds = new Set(frames.map((f) => f.type));
+  const expected = ["hello", "turn_started", "agent_start", "turn_start", "message_start", "message_end", "turn_end", "agent_end", "turn_done"];
+  check("every other event is still forwarded, so a UI can follow the turn",
+    expected.every((k) => kinds.has(k)), `missing ${expected.filter((k) => !kinds.has(k)).join(", ")}`);
+  check("and tool_execution_update, which carries no detail here, comes through as itself",
+    kinds.has("tool_execution_update"), JSON.stringify([...kinds]));
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
