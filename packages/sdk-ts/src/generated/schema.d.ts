@@ -564,6 +564,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesAvailability"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/by-name": {
         parameters: {
             query?: never;
@@ -1315,6 +1331,21 @@ export interface components {
             deletion_completed_at?: string | null;
             /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
             deletion_error?: string | null;
+        };
+        /** @description Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now. */
+        VolumeAvailability: {
+            local: {
+                enabled: boolean;
+                available: boolean;
+            };
+            shared: {
+                enabled: boolean;
+                available: boolean;
+            };
+            juicefs: {
+                enabled: boolean;
+                available: boolean;
+            };
         };
         /** @description Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume. */
         VolumeCreateResponse: {
@@ -3562,6 +3593,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeCreateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesAvailability: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAvailability"];
                 };
             };
             /** @description Unauthorized */
