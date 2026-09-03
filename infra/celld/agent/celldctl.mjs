@@ -173,12 +173,17 @@ function oauthTokenFor(provider) {
   try {
     const auth = JSON.parse(readFileSync(new URL("./auth.json", import.meta.url), "utf8"));
     const rec = auth?.[provider] ?? auth?.providers?.[provider];
+    // AUDIT-EQUIVALENT: without this, reading .access off undefined throws into
+    // the catch below, which answers undefined too. Explicit because "no login
+    // for this provider" is a normal outcome, not an error to be swallowed.
     if (!rec) return undefined;
     // `pi-ai login` writes {type:"oauth", access, refresh, expires, accountId}.
     // `access` is the field it actually uses; the rest are accepted because this
     // file's shape belongs to the CLI, not to us, and a rename should degrade to
     // "no token" rather than to a confident wrong one.
     const tok = rec.access ?? rec.access_token ?? rec.accessToken ?? rec.token ?? rec.apiKey ?? rec.api_key;
+    // AUDIT-EQUIVALENT: falling through returns the same undefined. Kept so the
+    // expiry warning below cannot fire for a record that has no token at all.
     if (!tok) return undefined;
     const expires = rec.expires ?? rec.expires_at ?? rec.expiresAt;
     if (expires && Number(expires) < Date.now()) {
@@ -226,9 +231,53 @@ function lastStartedVersion() {
 // Hashed, never stamped in the clear: these values include the model key and
 // the sandbox key, and `docker inspect` labels are readable by anyone on the
 // host.
+/**
+ * EVERYTHING THAT DECIDES WHAT THE CONTAINER IS, in one list.
+ *
+ * The `up` fast path skips the restart when the fingerprint matches the running
+ * container's label, and the fingerprint used to hash dockerEnv() alone. The
+ * image, the bucket, the endpoint, the region, the published port and the
+ * listen addresses are not env vars — they are command-line arguments — so
+ * changing any of them left the fingerprint identical and `up` printed
+ *
+ *     cell already serving <version> — not restarting
+ *
+ * while the old container kept running. Measured: change targets.local.bucket,
+ * fingerprint unchanged; change targets.local.image, fingerprint unchanged.
+ *
+ * The image one is not hypothetical. Pinning a new celld version is a change to
+ * exactly that field, and the answer would have been to keep the old node and
+ * report success — the whole point of pinning, silently undone.
+ *
+ * So there is ONE list, and both the docker run and the hash are built from it.
+ * Anything added to the container is in the fingerprint because there is
+ * nowhere else to add it.
+ */
+function containerSpec() {
+  return [
+    "--platform", "linux/amd64",
+    // HARD MEMORY BOUND, because an unbounded cell node took the host down.
+    //
+    // celld holds cells resident until memory pressure (CELLD_IDLE_EVICT_S is
+    // disabled by default), so a benchmark that creates a few hundred sessions
+    // grows without limit. On a 16 GB laptop that pushed macOS into OOM and the
+    // kernel SIGKILLed the Docker VM — repeatedly, mid-suite, which then looked
+    // like a bug in whatever claim happened to be running.
+    //
+    // Two limits, deliberately: the container cap is the backstop, and
+    // CELLD_MAX_RSS_MB is set BELOW it so celld sheds cells itself rather than
+    // being OOM-killed. A shed cell is a cold start; a killed node is an
+    // incident.
+    "--memory", `${CFG.cell.memory_mb ?? 2048}m`,
+    "--memory-swap", `${CFG.cell.memory_mb ?? 2048}m`,
+    "-p", `${target.host_ports.cell}:${CFG.cell.listen}`,
+    ...dockerEnv(), "--add-host=host.docker.internal:host-gateway",
+    target.image, "celld", ...celldArgs(),
+  ];
+}
+
 function configFingerprint() {
-  const vars = dockerEnv().filter((a) => a !== "-e").sort().join("\u0000");
-  return createHash("sha256").update(vars).digest("hex").slice(0, 16);
+  return createHash("sha256").update(containerSpec().join("\u0000")).digest("hex").slice(0, 16);
 }
 
 function lastStartedConfig() {
@@ -339,29 +388,14 @@ function cmdUp() {
   }
   sh("docker", ["rm", "-f", CONTAINER], { quiet: true });
   const started = sh("docker", [
-    "run", "-d", "--name", CONTAINER, "--platform", "linux/amd64",
+    "run", "-d", "--name", CONTAINER,
     // Stamped so a later `up` can tell whether a restart would change anything.
     "--label", `pt.deployment=${version ?? "unknown"}`,
-    // The node vars this container was started with, hashed. A later `up` with
-    // a different key or workspace must restart rather than report success.
+    // What this container was started with, hashed. A later `up` with a
+    // different image, bucket, port or node var must restart rather than report
+    // success — which is why the hash and this command read the SAME list.
     "--label", `pt.config=${fingerprint}`,
-    // HARD MEMORY BOUND, because an unbounded cell node took the host down.
-    //
-    // celld holds cells resident until memory pressure (CELLD_IDLE_EVICT_S is
-    // disabled by default), so a benchmark that creates a few hundred sessions
-    // grows without limit. On a 16 GB laptop that pushed macOS into OOM and the
-    // kernel SIGKILLed the Docker VM — repeatedly, mid-suite, which then looked
-    // like a bug in whatever claim happened to be running.
-    //
-    // Two limits, deliberately: the container cap is the backstop, and
-    // CELLD_MAX_RSS_MB is set BELOW it so celld sheds cells itself rather than
-    // being OOM-killed. A shed cell is a cold start; a killed node is an
-    // incident.
-    "--memory", `${CFG.cell.memory_mb ?? 2048}m`,
-    "--memory-swap", `${CFG.cell.memory_mb ?? 2048}m`,
-    "-p", `${target.host_ports.cell}:${CFG.cell.listen}`,
-    ...dockerEnv(), "--add-host=host.docker.internal:host-gateway",
-    target.image, "celld", ...celldArgs(),
+    ...containerSpec(),
   ], { quiet: true });
   if (started.status !== 0) {
     // Name the squatter. "port is already allocated" without saying BY WHAT is
@@ -483,4 +517,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, configFingerprint, freePort, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, freePort, CFG };

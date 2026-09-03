@@ -17,6 +17,8 @@ const WRANGLER = `${HERE}../wrangler.json`;
 const AUTH = `${HERE}../auth.json`;
 const BACKUP = `${HERE}../wrangler.json.testbak`;
 const AUTH_BACKUP = `${HERE}../auth.json.testbak`;
+const CONFIG = `${HERE}../agent.config.json`;
+const CONFIG_BACKUP = `${HERE}../agent.config.json.testbak`;
 
 let bad = 0;
 const check = watchClaims((name, cond, detail = "") => {
@@ -24,12 +26,30 @@ const check = watchClaims((name, cond, detail = "") => {
   else { console.log(`  FAIL  ${name}${detail ? `\n          ${detail}` : ""}`); bad++; }
 });
 
+// TWO OF THESE MUST NOT RUN AT ONCE.
+//
+// This suite writes the real wrangler.json and puts it back at exit. Run it
+// while another copy is mid-flight — a full sweep in one terminal, a mutation
+// run in another — and the second one's backup is taken from the FIRST one's
+// scratch state, so the restore writes that scratch state back and a tracked
+// file is quietly corrupted. Observed exactly that: MODEL_PROVIDER came out
+// empty in the working tree, from a run that reported success.
+//
+// The backup file is the lock. It exists only between the copy below and the
+// restore at exit, so finding one means someone else owns the file.
+if (existsSync(BACKUP)) {
+  console.error(`  celldctl-logic: ${BACKUP} exists, so another run owns wrangler.json.\n` +
+    "  Refusing rather than corrupting it. If no other run is live, delete that file.");
+  process.exit(1);
+}
+
 // Restore whatever was here, whatever happens — this test writes real files.
 copyFileSync(WRANGLER, BACKUP);
 const hadAuth = existsSync(AUTH);
 if (hadAuth) copyFileSync(AUTH, AUTH_BACKUP);
 const restore = () => {
   copyFileSync(BACKUP, WRANGLER); unlinkSync(BACKUP);
+  if (existsSync(CONFIG_BACKUP)) { copyFileSync(CONFIG_BACKUP, CONFIG); unlinkSync(CONFIG_BACKUP); }
   if (hadAuth) { copyFileSync(AUTH_BACKUP, AUTH); unlinkSync(AUTH_BACKUP); }
   else if (existsSync(AUTH)) unlinkSync(AUTH);
 };
@@ -81,6 +101,57 @@ check("an oauth login is read from auth.json's `access` field",
   oauthTokenFor("openai-codex") === "oauth-access-token-value", String(oauthTokenFor("openai-codex")));
 check("a provider with no login yields nothing",
   oauthTokenFor("anthropic") === undefined, String(oauthTokenFor("anthropic")));
+
+// ── the shape of auth.json is the CLI's, not ours ───────────────────────────
+// This file is written by `pi-ai login` and can change without asking. The
+// contract in the code is that a shape it does not recognise degrades to "no
+// token" rather than to a confident wrong one — because a wrong credential
+// surfaces as an opaque 401 several layers away from here, which is the failure
+// this repo has already spent cycles on twice.
+{
+  const withAuth = (obj) => { writeFileSync(AUTH, JSON.stringify(obj, null, 2)); };
+  for (const field of ["access_token", "accessToken", "token", "apiKey", "api_key"]) {
+    withAuth({ p: { type: "oauth", [field]: `tok-${field}` } });
+    check(`a token under \`${field}\` is found too`, oauthTokenFor("p") === `tok-${field}`, String(oauthTokenFor("p")));
+  }
+  withAuth({ providers: { nested: { access: "nested-token" } } });
+  check("a login filed under `providers` is found", oauthTokenFor("nested") === "nested-token", String(oauthTokenFor("nested")));
+
+  withAuth({ p: { type: "oauth", secret: "not-a-field-we-know" } });
+  check("a record with no recognised field yields NOTHING, rather than a confident wrong value",
+    oauthTokenFor("p") === undefined, String(oauthTokenFor("p")));
+
+  writeFileSync(AUTH, "{ this is not json");
+  check("an auth.json that will not parse yields nothing rather than throwing",
+    oauthTokenFor("p") === undefined, String(oauthTokenFor("p")));
+}
+
+// An EXPIRED token is still returned — the CLI may refresh it — but silence
+// here is what turns "your login lapsed" into an opaque 401 four layers up.
+{
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...a) => warned.push(a.join(" "));
+  try {
+    writeFileSync(AUTH, JSON.stringify({ p: { access: "stale", expires: Date.now() - 60_000 } }));
+    const stale = oauthTokenFor("p");
+    writeFileSync(AUTH, JSON.stringify({ p: { access: "fresh", expires: Date.now() + 3_600_000 } }));
+    const fresh = oauthTokenFor("p");
+    console.warn = realWarn;
+    check("an expired token WARNS, naming the command that fixes it",
+      warned.length === 1 && /expired/.test(warned[0]) && /login/.test(warned[0]), JSON.stringify(warned));
+    check("and is still returned, because the CLI may refresh it", stale === "stale", String(stale));
+    check("while a token that has not expired warns about nothing", fresh === "fresh" && warned.length === 1, JSON.stringify(warned));
+  } finally { console.warn = realWarn; }
+}
+
+// Put back the login the claims below this point are written against: these
+// blocks write the real auth.json, and leaving it holding a probe's fixture
+// makes the next claim fail for a reason that has nothing to do with it.
+writeFileSync(AUTH, JSON.stringify({
+  "openai-codex": { type: "oauth", access: "oauth-access-token-value", refresh: "r", expires: Date.now() + 3_600_000 },
+}, null, 2));
+
 
 summary = syncWorkerVars();
 check("a subscription login is used when there is no API key",
@@ -158,6 +229,63 @@ time.sleep(30)`], { stdio: "ignore" });
     running(farEnd.pid), "the far end was killed");
   try { farEnd.kill("SIGKILL"); } catch {}
   try { listener.kill("SIGKILL"); } catch {}
+}
+
+// ── the restart fast path is only safe if the fingerprint is complete ───────
+// `up` skips restarting when the running container's pt.config label matches
+// the fingerprint of what it would start. Anything that decides what the
+// container IS and is missing from that hash means a change that silently does
+// not take effect — `up` prints "cell already serving <version> — not
+// restarting" and the old container keeps running.
+//
+// It hashed dockerEnv() alone. The image, bucket, endpoint, region and
+// published port are command-line arguments, not env vars. Measured before the
+// fix: change targets.local.bucket, fingerprint identical; change
+// targets.local.image, fingerprint identical.
+//
+// The image one is not hypothetical. Pinning a new celld version IS a change to
+// that field, and the answer would have been to keep the old node and report
+// success — the pin silently undone, and every measurement after it taken
+// against the version you thought you had replaced.
+{
+  copyFileSync(CONFIG, CONFIG_BACKUP);
+  const base = readFileSync(CONFIG, "utf8");
+  const fingerprintWith = async (mutate, tag) => {
+    const j = JSON.parse(base);
+    mutate(j);
+    writeFileSync(CONFIG, JSON.stringify(j, null, 2));
+    return (await import(`../celldctl.mjs?fp=${tag}`)).configFingerprint();
+  };
+  const baseline = await fingerprintWith(() => {}, "base");
+  const again = await fingerprintWith(() => {}, "base2");
+  check("the fingerprint is stable when nothing changed", baseline === again, `${baseline} vs ${again}`);
+
+  const mutations = {
+    "the bucket": (j) => { j.targets.local.bucket += "-other"; },
+    "the celld image": (j) => { j.targets.local.image = "ghcr.io/example/celld:9.9.9"; },
+    "the endpoint": (j) => { j.targets.local.endpoint += "/other"; },
+    "the region": (j) => { j.targets.local.region = "eu-west-9"; },
+    "the published port": (j) => { j.targets.local.host_ports.cell = 19999; },
+    "the memory cap": (j) => { j.cell.memory_mb = 9999; },
+    "the cell listen port": (j) => { j.cell.listen = 18888; },
+  };
+  const missed = [];
+  for (const [label, mutate] of Object.entries(mutations)) {
+    const fp = await fingerprintWith(mutate, label.replace(/\W+/g, ""));
+    if (fp === baseline) missed.push(label);
+  }
+  writeFileSync(CONFIG, base);
+  check("every setting that changes what the container IS changes the fingerprint",
+    missed.length === 0, `not covered: ${missed.join(", ")}`);
+
+  // The structural half: the hash and the docker run read the SAME list, so a
+  // future addition cannot land in one and not the other.
+  const src = readFileSync(`${HERE}../celldctl.mjs`, "utf8");
+  const runArgs = src.slice(src.indexOf('const started = sh("docker", ['));
+  check("the run command is built from containerSpec() rather than repeating it",
+    /\.\.\.containerSpec\(\)/.test(runArgs.slice(0, 600)), runArgs.slice(0, 200));
+  check("and the fingerprint hashes that same list",
+    /createHash\("sha256"\)\.update\(containerSpec\(\)/.test(src));
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");

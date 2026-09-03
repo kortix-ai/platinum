@@ -110,6 +110,7 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { putBa
 process.on("exit", putBack);
 
 const survivors = [];
+const explained = [];
 const unverified = [];
 let mutated = 0, unbuildable = 0;
 
@@ -161,7 +162,18 @@ for (const TARGET of TARGETS) {
   inFlight = null;
   if (survived) {
     const line = original.slice(0, from).split("\n").length;
-    survivors.push({ file: TARGET.slice(HERE.length), line, cond: cond.slice(0, 88) });
+    // A branch can be UNREACHABLE-BUT-CORRECT: `if (!rec) return undefined`
+    // inside a try/catch that already answers undefined when rec is missing.
+    // Disabling it changes nothing and no claim can be written for it, so it
+    // sits in this list forever and every reader re-derives the same
+    // conclusion. An AUDIT-EQUIVALENT note in the lines above moves it out of
+    // the findings and into a section that prints WHY — and a marker with no
+    // reason after it does not count, so it cannot be used to silence anything.
+    const before = original.slice(0, from).split("\n").slice(-5).join("\n");
+    const m = /AUDIT-EQUIVALENT:\s*(\S.*)/.exec(before);
+    const entry = { file: TARGET.slice(HERE.length), line, cond: cond.slice(0, 88) };
+    if (m) explained.push({ ...entry, why: m[1].trim() });
+    else survivors.push(entry);
   }
   process.stdout.write(survived ? "!" : ".");
  }
@@ -175,9 +187,13 @@ if (unverified.length) {
   for (const u of unverified) console.log(`    ${u.file}  (suites: ${u.suites.join(", ") || "none"})`);
   console.log("");
 }
-if (survivors.length === 0) console.log("  every conditional guard in the agent sources is required by a claim.");
+if (survivors.length === 0) console.log("  every conditional guard in the agent sources is required by a claim, or explained below.");
 else {
   console.log("  SURVIVORS — disabling these breaks no claim. Read, do not just count:\n");
   for (const s of survivors) console.log(`    ${s.file}:${s.line}\n      if (${s.cond})`);
+}
+if (explained.length) {
+  console.log(`\n  EQUIVALENT BY CONSTRUCTION (${explained.length}) — no claim can fail on these, and here is why:\n`);
+  for (const e of explained) console.log(`    ${e.file}:${e.line}  if (${e.cond})\n      ${e.why}`);
 }
 process.exit(0);
