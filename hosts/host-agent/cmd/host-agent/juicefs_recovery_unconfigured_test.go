@@ -113,7 +113,7 @@ func TestPersistedAttachmentStateSTILLRequiresTheCarrier(t *testing.T) {
 	juicefsUnconfigured(t)
 	dir := t.TempDir()
 	withAttachmentRoot(t, dir)
-	if err := os.WriteFile(filepath.Join(dir, "vatt_real.json"), []byte(`{}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "vatt_real.json"), []byte(`{"meta":{"attachmentId":"vatt_real","volumeId":"vol_real","organizationId":"org_real","sandboxId":"sbx_with_state"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -122,9 +122,75 @@ func TestPersistedAttachmentStateSTILLRequiresTheCarrier(t *testing.T) {
 		t.Fatal("persisted attachment state was replayed with NO carrier — a VM would be " +
 			"reported healthy while its storage is unknown")
 	}
-	if !strings.Contains(err.Error(), "carrier is unavailable") &&
-		!strings.Contains(err.Error(), "state is unreadable") {
+	if !strings.Contains(err.Error(), "carrier is unavailable") {
 		t.Fatalf("unexpected failure for persisted state: %v", err)
+	}
+}
+
+func TestUnrelatedAttachmentStateDoesNotRequireCarrier(t *testing.T) {
+	juicefsUnconfigured(t)
+	dir := t.TempDir()
+	withAttachmentRoot(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "vatt_other.json"), []byte(`{"meta":{"attachmentId":"vatt_other","volumeId":"vol_other","organizationId":"org_other","sandboxId":"sbx_other"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := recoverJuiceFSVolumesForSandbox("sbx_without_attachments"); err != nil {
+		t.Fatalf("another sandbox's valid attachment state required the disabled carrier: %v", err)
+	}
+}
+
+func TestUnrelatedMalformedAttachmentStateDoesNotBreakVolumeFreeStart(t *testing.T) {
+	juicefsUnconfigured(t)
+	dir := t.TempDir()
+	withAttachmentRoot(t, dir)
+	// This record still identifies its owner, but is invalid attachment state
+	// because it lacks the attachment identity and transport evidence.
+	if err := os.WriteFile(filepath.Join(dir, "vatt_broken.json"), []byte(`{"meta":{"sandboxId":"sbx_other"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := recoverJuiceFSVolumesForSandbox("sbx_without_attachments"); err != nil {
+		t.Fatalf("another sandbox's malformed attachment state broke a volume-free start: %v", err)
+	}
+}
+
+func TestUnattributableAttachmentDamageFencesJuiceFSButNotOrdinaryStart(t *testing.T) {
+	juicefsUnconfigured(t)
+	dir := t.TempDir()
+	withAttachmentRoot(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "vatt_broken.json"), []byte(`not-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	juicefsRootMountState.Lock()
+	wasFenced := juicefsRootMountState.fenced
+	juicefsRootMountState.fenced = false
+	juicefsRootMountState.Unlock()
+	t.Cleanup(func() {
+		juicefsRootMountState.Lock()
+		juicefsRootMountState.fenced = wasFenced
+		juicefsRootMountState.Unlock()
+	})
+
+	if err := recoverJuiceFSVolumesForSandbox("sbx_without_attachments"); err != nil {
+		t.Fatalf("unattributable state damage broke an ordinary start: %v", err)
+	}
+	if !juicefsRootMountFenced() {
+		t.Fatal("unattributable attachment damage did not retract JuiceFS capability")
+	}
+}
+
+func TestMatchingMalformedAttachmentStateFailsClosed(t *testing.T) {
+	juicefsUnconfigured(t)
+	dir := t.TempDir()
+	withAttachmentRoot(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "vatt_broken.json"), []byte(`{"meta":{"sandboxId":"sbx_with_state"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := recoverJuiceFSVolumesForSandbox("sbx_with_state")
+	if err == nil || !strings.Contains(err.Error(), "state is unreadable") {
+		t.Fatalf("matching malformed attachment state did not fail closed: %v", err)
 	}
 }
 
@@ -139,7 +205,7 @@ func TestTheCheapCheckRunsFirst(t *testing.T) {
 	body := string(raw)
 	fn := body[strings.Index(body, "func recoverJuiceFSVolumesForSandbox("):]
 	fn = fn[:strings.Index(fn, "\nfunc ")]
-	readAt := strings.Index(fn, "os.ReadDir(juicefsAttachmentRoot)")
+	readAt := strings.Index(fn, "juicefsAttachmentStatesForSandbox(sandboxID)")
 	cfgAt := strings.Index(fn, "juicefsConfigFromEnv()")
 	if readAt < 0 || cfgAt < 0 {
 		t.Fatal("recoverJuiceFSVolumesForSandbox no longer has both the attachment scan and the config gate")
