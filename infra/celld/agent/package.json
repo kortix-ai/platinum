@@ -29,6 +29,8 @@
     "parity": "node test/ledger-parity.mjs",
     "archive": "node test/archive-logic.mjs",
     "meter": "node test/meter-logic.mjs",
+    "atob": "node test/atob-shim.mjs",
+    "conditions": "node test/mutate-conditions.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs"
   },
   "dependencies": {

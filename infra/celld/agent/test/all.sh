@@ -82,6 +82,7 @@ run_suite shapes     node test/platinum-shapes.mjs
 run_suite compaction node test/compaction-logic.mjs
 run_suite safety     node test/daemon-safety.mjs
 run_suite cell       node --experimental-sqlite test/cell-logic.mjs
+run_suite atob       node test/atob-shim.mjs
 run_suite models     node test/model-logic.mjs
 run_suite ctl        node test/celldctl-logic.mjs
 run_suite deploy     node test/deploy-contract.mjs
