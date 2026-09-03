@@ -282,5 +282,22 @@ await OTHER.put("greeting", "different");
 check("TWO NAMESPACES DO NOT SEE EACH OTHER'S KEYS",
   (await OTHER.get("greeting")) === "different" && (await KV.get("greeting")) === null);
 
+// ── when the store underneath fails ─────────────────────────────────────────
+// The store is a Durable Object, and a Durable Object can be evicted mid-flight,
+// throw, or answer 500. Returning undefined from get() then reads as "the key is
+// not there", and a caller that writes a default has just destroyed the value.
+{
+  const dead = { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("boom", { status: 500 }) }) };
+  const sick = kvNamespace(dead, "sick");
+  const errs = {
+    get: await threw(() => sick.get("k")), put: await threw(() => sick.put("k", "v")),
+    list: await threw(() => sick.list()), delete: await threw(() => sick.delete("k")),
+  };
+  check("a 500 from the store throws on every operation, rather than reading as an empty namespace",
+    Object.values(errs).every((e) => e !== null), JSON.stringify(errs));
+  check("and the message names the route and the status",
+    Object.values(errs).every((e) => e.includes("KV /") && e.includes("500")), JSON.stringify(errs));
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  KV is Cloudflare's KV: ${claims} claims`);
 process.exit(bad ? 1 : 0);

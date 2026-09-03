@@ -189,5 +189,34 @@ await nsWithSelf.settle();
 check("and the alarm alone delivers the message", seen.includes("via-alarm"), JSON.stringify(seen));
 check("leaving the queue empty", (await peek()).depth === 0);
 
+// ── when the store, or the wiring to the consumer, is not there ─────────────
+{
+  const dead = { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("boom", { status: 500 }) }) };
+  const sick = queueProducer(dead, "sick", {});
+  check("a 500 on send throws — a queue that swallows a failed send loses the message",
+    (await threw(() => sick.send("m"))) !== null);
+  check("and sendBatch does too", (await threw(() => sick.sendBatch([{ body: "m" }]))) !== null);
+  check("with a message that says the send failed and how",
+    (await threw(() => sick.send("m")))?.includes("queue send failed") === true);
+
+  // Delivery reaches the consumer through a service binding the build
+  // generates. Without it there is nothing to deliver TO, and a queue that
+  // quietly drops on the floor is worse than one that refuses.
+  const orphan = makeNamespace(QueueStore, { SELF: undefined, __PT_SELF: undefined });
+  const obj = orphan.get(orphan.idFromName("queue:orphan"));
+  const post = (path, b = {}) => obj.fetch(`http://queue${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+  await post("/send", { messages: [{ id: "m1", body: "m", contentType: "text" }], config: { name: "orphan" } });
+  const out = await (await post("/deliver", { now: Date.now() + 60_000 })).json();
+  check("delivery with no service binding fails LOUDLY, naming what is missing",
+    out.threw?.includes("__PT_SELF") === true, JSON.stringify(out));
+  // And it lands on the right side of the rule above: a consumer that cannot be
+  // reached is a consumer that threw, so the message is retried rather than
+  // acked. The alternative — counting an undeliverable batch as delivered — is
+  // silent data loss caused by a missing config line.
+  const left = await (await post("/peek")).json();
+  check("and the message is still queued with its attempt counted, not acked away",
+    left.messages.length === 1 && left.messages[0].attempts === 1, JSON.stringify(left.messages));
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the queue behaves like Cloudflare's: ${claims} claims`);
 process.exit(bad ? 1 : 0);

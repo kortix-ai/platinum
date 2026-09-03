@@ -10,6 +10,7 @@
 //   get() has a body, head() does not, and both carry the same metadata
 //   `uploaded` is a Date, `etag` is unquoted and `httpEtag` is quoted
 //   list() reports `truncated` and `delimitedPrefixes`, not S3's spelling
+import { createServer } from "node:http";
 import { r2Bucket } from "../r2.js";
 import { signRequest } from "../sigv4.js";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
@@ -335,6 +336,39 @@ check("delete takes an array of keys",
 // Clean up the rest of the run's prefix.
 const left = await R2.list({ prefix: P });
 if (left.objects.length) await R2.delete(left.objects.map((o) => o.key));
+
+// ── when S3 itself fails ────────────────────────────────────────────────────
+// Every operation above has a `!res.ok` guard, and until now not one of them
+// could fail: MinIO answers, so the branch was never taken. A shim that returns
+// undefined instead of throwing on a 500 turns a storage outage into corrupt
+// data — get() answers nothing, the caller writes a default, and the object is
+// gone. So the backend is made to fail on purpose.
+{
+  const xml = `<?xml version="1.0"?><Error><Code>InternalError</Code><Message>We encountered an internal error</Message></Error>`;
+  const srv = createServer((req, res) => { res.writeHead(500, { "content-type": "application/xml" }); res.end(xml); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const sick = r2Bucket({ endpoint: `http://127.0.0.1:${srv.address().port}`, bucket: BUCKET, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
+  const ops = {
+    head: () => sick.head("k"), get: () => sick.get("k"), put: () => sick.put("k", "v"),
+    delete: () => sick.delete("k"), list: () => sick.list(),
+  };
+  const errs = {};
+  for (const [name, fn] of Object.entries(ops)) errs[name] = await quiet(fn);
+  srv.close();
+  const silent = Object.entries(errs).filter(([, e]) => !e?.threw);
+  check("a 500 from S3 THROWS on every operation — none of them answers null or undefined",
+    silent.length === 0, `silently returned: ${JSON.stringify(silent)}`);
+  const unnamed = Object.entries(errs).filter(([name, e]) => !e.threw?.includes(name === "delete" ? "delete" : name));
+  check("and the message says which operation failed",
+    unnamed.length === 0, JSON.stringify(errs));
+  check("get, put, delete and list carry S3's own error code, not just the status",
+    ["get", "put", "delete", "list"].every((n) => errs[n].threw.includes("InternalError")), JSON.stringify(errs));
+  // head is the exception, and deliberately: a HEAD response has no body, so
+  // there is no error document to read a code out of. Status only, said here so
+  // the asymmetry is a decision rather than an oversight.
+  check("head has only the status, because a HEAD reply has no body to parse",
+    errs.head.threw.includes("500") && !errs.head.threw.includes("InternalError"), errs.head.threw);
+}
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  R2 over real S3: ${claims} claims`);
 process.exit(bad ? 1 : 0);

@@ -121,5 +121,21 @@ check('caches.open("default") is refused, because the default cache is caches.de
   /reserved/.test(await threw(() => caches.open("default")) ?? ""));
 check("an empty cache name is refused", /non-empty/.test(await threw(() => caches.open("")) ?? ""));
 
+// ── when the store underneath fails ─────────────────────────────────────────
+// A cache miss and a broken cache must not look the same. match() answering
+// undefined on a 500 means every request is served as a miss forever, silently,
+// and the only symptom is a bill.
+{
+  const dead = { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("boom", { status: 500 }) }) };
+  const sick = makeCaches(dead).default;
+  const onMatch = await threw(() => sick.match(req("https://x/a")));
+  const onPut = await threw(() => sick.put(req("https://x/a"), new Response("b")));
+  check("a 500 from the store throws on match, rather than being indistinguishable from a miss",
+    onMatch !== null, String(onMatch));
+  check("and on put", onPut !== null, String(onPut));
+  check("with the route and the status in the message",
+    onMatch?.includes("cache /") && onMatch?.includes("500"), String(onMatch));
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the cache refuses what Cloudflare refuses: ${claims} claims`);
 process.exit(bad ? 1 : 0);

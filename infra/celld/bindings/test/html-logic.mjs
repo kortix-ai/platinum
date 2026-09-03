@@ -204,5 +204,20 @@ const original = new Response("<p>x</p>", { status: 201, headers: { "x-k": "v", 
 const transformed = new HTMLRewriter().transform(original);
 check("status and headers are preserved", transformed.status === 201 && transformed.headers.get("x-k") === "v");
 
+// ── selectors it will not pretend to understand ─────────────────────────────
+// The selector engine covers a subset. The failure mode that matters is not
+// "unsupported" — it is a selector that is quietly parsed as something else and
+// then matches the wrong elements, or nothing, with no way to tell which. So
+// on() refuses at the point of registration, before a single byte is rewritten.
+const rejects = (sel) => { try { new HTMLRewriter().on(sel, {}); return null; } catch (e) { return String(e.message); } };
+check("an attribute selector outside the supported subset is refused, naming the selector",
+  rejects("[a!=b]")?.includes("[a!=b]") === true, String(rejects("[a!=b]")));
+check("and so is an operator with no value", rejects("[href$]") !== null, String(rejects("[href$]")));
+check("an empty selector is refused rather than matching everything",
+  rejects("")?.includes("empty selector") === true, String(rejects("")));
+check("as is one that is nothing but a combinator",
+  rejects(">")?.includes("empty selector") === true, String(rejects(">")));
+check("a selector it DOES support still registers", rejects("div.card > a[href^=\"/x\"]") === null, String(rejects('div.card > a[href^="/x"]')));
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  HTMLRewriter, streaming and 1:1: ${claims} claims`);
 process.exit(bad ? 1 : 0);

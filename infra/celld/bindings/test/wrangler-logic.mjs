@@ -89,6 +89,15 @@ check("$schema is dropped silently — it is a hint to editors, not a binding",
 check("a KV entry with no binding is rejected", /binding/.test(threw(() => translate({ ...base, kv_namespaces: [{ id: "x" }] })) ?? ""));
 check("an R2 entry with no bucket_name is rejected", /bucket_name/.test(threw(() => translate({ ...base, r2_buckets: [{ binding: "B" }] })) ?? ""));
 check("a producer with no queue is rejected", /queue/.test(threw(() => translate({ ...base, queues: { producers: [{ binding: "Q" }] } })) ?? ""));
+// The other half of each pair. An entry missing the OTHER required field is a
+// different branch, and a config that half-declares a binding must fail at
+// build time — not deploy as a Worker whose env is missing a name it uses.
+check("an R2 entry with a bucket but no binding is rejected too",
+  /binding/.test(threw(() => translate({ ...base, r2_buckets: [{ bucket_name: "b" }] })) ?? ""),
+  String(threw(() => translate({ ...base, r2_buckets: [{ bucket_name: "b" }] }))));
+check("and a CONSUMER with no queue, which is what tells a producer its batch size",
+  /queue/.test(threw(() => translate({ ...base, queues: { consumers: [{ max_batch_size: 5 }] } })) ?? ""),
+  String(threw(() => translate({ ...base, queues: { consumers: [{ max_batch_size: 5 }] } }))));
 
 // ── the file is JSONC, and both of its passes must respect a string ─────────
 // Wrangler allows comments and trailing commas, so the reader strips them. The
