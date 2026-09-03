@@ -29,6 +29,44 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
 }
 
+describe('resource ids stay inside one URL segment', () => {
+  const invalid = ['.', '..', '../volumes/vol_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
+
+  for (const id of invalid) {
+    test(`rejects ${JSON.stringify(id)} before fetch`, async () => {
+      const { dn, calls } = client(() => json(200, {}));
+      await expect(dn.sandboxes.delete(id)).rejects.toMatchObject({
+        name: 'ValidationError', code: 'invalid_resource_id', status: 0,
+      });
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  test('covers nested ids while preserving valid routes and low-level request', async () => {
+    const { dn, calls } = client(() => json(200, {}));
+    await expect(dn.webhooks.retryDelivery('wh_1', '../sandboxes/sbx_victim'))
+      .rejects.toMatchObject({ code: 'invalid_resource_id' });
+    await expect(dn.volumes.snapshots.delete('vol_1', '..'))
+      .rejects.toMatchObject({ code: 'invalid_resource_id' });
+    await expect(dn.volumes.git.projects.delete('../volumes/vol_victim'))
+      .rejects.toMatchObject({ code: 'invalid_resource_id' });
+    await expect(dn.secrets.get('..'))
+      .rejects.toMatchObject({ code: 'invalid_resource_id' });
+    await expect(new Sandbox(dn, 'sbx_1').secrets.detach('..'))
+      .rejects.toMatchObject({ code: 'invalid_resource_id' });
+    await expect(new Sandbox(dn, 'sbx_1').unexpose('..' as unknown as number))
+      .rejects.toMatchObject({ code: 'invalid_port' });
+    expect(calls).toHaveLength(0);
+
+    await dn.sandboxes.delete('sbx_valid-1');
+    expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_valid-1');
+
+    // The expert escape hatch still accepts a complete caller-owned path.
+    await dn.request('GET', '/v1/volumes/by-name', undefined, { query: { name: 'x' } });
+    expect(calls[1].url.pathname).toBe('/v1/volumes/by-name');
+  });
+});
+
 /** A fetch that answers 200 with a body stream that never closes — but errors
  *  the moment its AbortSignal fires, so a consumer's arrayBuffer()/reader.read()
  *  rejects. Reproduces a server that sends headers then stalls the body. */

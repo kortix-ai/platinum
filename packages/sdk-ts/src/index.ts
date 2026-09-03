@@ -30,6 +30,8 @@
 
 // ───────────────────────── types ─────────────────────────
 
+import { portSegment, resourceIdSegment } from './resource-id.js';
+
 export interface PlatinumOptions {
   apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
@@ -851,7 +853,11 @@ function toBinding(raw: unknown): SecretBinding {
  *  reaching a different route — and the scope gate refuses `%` outright, so a
  *  smuggled path can never be graded as a weaker scope than it deserves. */
 function secretPath(id: string): string {
-  return encodeURIComponent(String(id ?? ''));
+  const value = String(id ?? '');
+  if (value === '.' || value === '..') {
+    throw new ValidationError(0, { field: 'secret id' }, 'secret id cannot be a dot path segment', 'invalid_resource_id');
+  }
+  return encodeURIComponent(value);
 }
 
 /** Normalize one attach entry into the wire shape. A string passes straight
@@ -1318,7 +1324,7 @@ export class Platinum {
         exposed: created.exposed,
       });
     },
-    get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${id}`),
+    get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`),
     /** Fetch an existing sandbox by id and return a hydrated handle (name,
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
@@ -1339,12 +1345,12 @@ export class Platinum {
      *  Throws NotFoundError(404) for a sandbox you don't own, rather than
      *  returning an empty list. */
     children: async (id: string): Promise<SandboxState[]> =>
-      this.request('GET', `/v1/sandboxes/${id}/children`),
-    delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${id}`); },
+      this.request('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}/children`),
+    delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`); },
     /** Set or clear a sandbox's display label by id. Pass null/'' to clear it.
      *  Throws ConflictError(409) if another active sandbox already uses the name. */
     rename: async (id: string, name: string | null): Promise<SandboxState> =>
-      this.request('PATCH', `/v1/sandboxes/${id}`, { name }),
+      this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, { name }),
     /** Iterate ALL sandboxes (auto-pagination over list()):
      *    for await (const s of dn.sandboxes.iterate({ state: 'running' })) ...
      */
@@ -1369,11 +1375,11 @@ export class Platinum {
     /** GET /v1/templates/:id — one template incl. state/build fields
      *  (build internals are stripped unless you own it). */
     get: async (id: string): Promise<Record<string, unknown>> =>
-      this.request('GET', `/v1/templates/${id}`),
+      this.request('GET', `/v1/templates/${resourceIdSegment(id, 'template id')}`),
     /** DELETE /v1/templates/:id — refuses while a build is in flight or a
      *  live sandbox still uses the template (409). */
     delete: async (id: string): Promise<void> => {
-      await this.request('DELETE', `/v1/templates/${id}`);
+      await this.request('DELETE', `/v1/templates/${resourceIdSegment(id, 'template id')}`);
     },
   };
 
@@ -1388,20 +1394,20 @@ export class Platinum {
       this.request('GET', '/v1/webhooks', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
     /** PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events. */
     update: async (id: string, patch: { enabled?: boolean; url?: string; events?: string[] }): Promise<Record<string, unknown>> =>
-      this.request('PATCH', `/v1/webhooks/${id}`, patch),
+      this.request('PATCH', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}`, patch),
     delete: async (id: string): Promise<void> => {
-      await this.request('DELETE', `/v1/webhooks/${id}`);
+      await this.request('DELETE', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}`);
     },
     /** POST /v1/webhooks/:id/test — synthetic `ping` through the real
      *  delivery path (HMAC + reachability). Poll deliveries() for the result. */
     test: async (id: string): Promise<{ delivery_id: string; status: string }> =>
-      this.request('POST', `/v1/webhooks/${id}/test`, {}),
+      this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/test`, {}),
     deliveries: async (id: string, opts?: { status?: 'pending' | 'success' | 'failed' | 'dead_letter'; limit?: number; offset?: number }): Promise<{ rows: Array<Record<string, unknown>>; total: number; has_more: boolean }> =>
-      this.request('GET', `/v1/webhooks/${id}/deliveries`, undefined, { query: { status: opts?.status, limit: opts?.limit, offset: opts?.offset } }),
+      this.request('GET', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries`, undefined, { query: { status: opts?.status, limit: opts?.limit, offset: opts?.offset } }),
     /** POST /v1/webhooks/:id/deliveries/:dlvId/retry — retry a failed or
      *  dead-lettered delivery now, with a fresh attempt budget. */
     retryDelivery: async (id: string, deliveryId: string): Promise<Record<string, unknown>> =>
-      this.request('POST', `/v1/webhooks/${id}/deliveries/${deliveryId}/retry`, {}),
+      this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries/${resourceIdSegment(deliveryId, 'delivery id')}/retry`, {}),
   };
 
   /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
@@ -1417,25 +1423,25 @@ export class Platinum {
         include_deleting: opts?.includeDeleting ? 'true' : undefined,
       } }),
     get: async (id: string): Promise<Volume> =>
-      this.request('GET', `/v1/volumes/${id}`),
+      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`),
     /** Case-insensitive exact lookup; unlike list(), this is not capped at 200 rows. */
     getByName: async (name: string): Promise<Volume> =>
       this.request('GET', '/v1/volumes/by-name', undefined, { query: { name } }),
     /** Rename without moving the Local backing file or Shared object prefix. */
     rename: async (id: string, name: string): Promise<VolumeRenameResponse> =>
-      this.request('PATCH', `/v1/volumes/${id}`, { name }),
+      this.request('PATCH', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, { name }),
     /** Change a Shared Volume's admitted logical cap. Physical bytes are never
      * deleted by resize; a JuiceFS cap below current usage blocks growth while
      * preserving reads and deletes. */
     resize: async (id: string, sizeGiB: number, opts?: VolumeIdempotencyOptions): Promise<{ id: string; size_gb: number } | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${id}/resize`, { size_gb: sizeGiB }, { headers: volumeIdempotencyHeaders(opts) }),
+      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/resize`, { size_gb: sizeGiB }, { headers: volumeIdempotencyHeaders(opts) }),
     delete: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeDeleteResponse | JuicefsVolumeOperation> =>
-      this.request('DELETE', `/v1/volumes/${id}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+      this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
     /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */
     attachments: async (id: string): Promise<VolumeAttachment[]> =>
-      this.request('GET', `/v1/volumes/${id}/attachments`),
+      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attachments`),
     attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode; idempotencyKey?: string }): Promise<VolumeAttachResponse | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${id}/attach`, {
+      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attach`, {
         sandbox_id: sandboxId,
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
         ...(opts?.subpath !== undefined ? { subpath: opts.subpath } : {}),
@@ -1444,7 +1450,7 @@ export class Platinum {
     /** Local Volume detach needs no selector. For a multi-attach Shared
      * Volume, pass the exact sandbox + mountPath attachment selector. */
     detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string; idempotencyKey?: string }): Promise<VolumeDetachResponse | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${id}/detach`, {
+      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/detach`, {
         ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
       }, { headers: volumeIdempotencyHeaders(opts) }),
@@ -1453,20 +1459,20 @@ export class Platinum {
      * proves every thaw before this durable operation completes. */
     snapshots: {
       create: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsCheckpointResponse> =>
-        this.request('POST', `/v1/volumes/${id}/snapshots`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`, {}, { headers: volumeIdempotencyHeaders(opts) }),
       list: async (id: string): Promise<VolumeSnapshot[]> =>
-        this.request('GET', `/v1/volumes/${id}/snapshots`),
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`),
       /** JuiceFS restore is always fork-only: it returns a new target volume id
        * and never overwrites the source. */
       restore: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions & { name?: string }): Promise<VolumeSnapshot | JuicefsRestoreForkResponse> =>
-        this.request('POST', `/v1/volumes/${id}/snapshots/${snapshotId}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
       delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
-        this.request('DELETE', `/v1/volumes/${id}/snapshots/${snapshotId}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
     },
     /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
     usage: {
       reconcile: async (id: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsVolumeOperation> =>
-        this.request('POST', `/v1/volumes/${id}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
     },
     operations: {
       get: async (id: string, opts?: { waitMs?: number }): Promise<JuicefsVolumeOperation> => {
@@ -1474,7 +1480,7 @@ export class Platinum {
         if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
           throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
         }
-        return this.request('GET', `/v1/volume-operations/${id}`, undefined, { query: { wait_ms: waitMs } });
+        return this.request('GET', `/v1/volume-operations/${resourceIdSegment(id, 'volume operation id')}`, undefined, { query: { wait_ms: waitMs } });
       },
       /** Poll until a terminal durable operation state or the caller’s bounded
        * local deadline. A wait timeout never submits a second mutation. */
@@ -1488,7 +1494,7 @@ export class Platinum {
         while (Date.now() < deadline) {
           if (opts?.signal?.aborted) throw new PlatinumConnectionError(undefined, `GET /v1/volume-operations/${id} aborted by caller`);
           const remaining = deadline - Date.now();
-          operation = await this.request<JuicefsVolumeOperation>('GET', `/v1/volume-operations/${id}`, undefined, {
+          operation = await this.request<JuicefsVolumeOperation>('GET', `/v1/volume-operations/${resourceIdSegment(id, 'volume operation id')}`, undefined, {
             query: { wait_ms: Math.min(5_000, Math.max(0, remaining)) },
             // The server long-poll is at most `remaining`, but the transport
             // deadline must be too: a stalled socket must not turn a 1 s wait
@@ -1512,22 +1518,22 @@ export class Platinum {
         list: async (): Promise<JuicefsGitProject[]> =>
           this.request('GET', '/v1/git-projects'),
         workspaces: async (projectId: string): Promise<JuicefsGitWorkspace[]> =>
-          this.request('GET', `/v1/git-projects/${projectId}/workspaces`),
+          this.request('GET', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/workspaces`),
         merges: async (projectId: string): Promise<JuicefsGitMerge[]> =>
-          this.request('GET', `/v1/git-projects/${projectId}/merges`),
+          this.request('GET', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/merges`),
         usage: {
           /** Reconcile the hidden canonical bare repository's separate hard
            * quota. This is observe-only and returns a durable operation. */
           reconcile: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectUsageResponse> =>
-            this.request('POST', `/v1/git-projects/${projectId}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+            this.request('POST', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
         },
         /** Purge a project only after all retained/active workspaces have
          * been deleted. The host proves bare-repository absence and quota
          * release before the durable project tombstone is published. */
         delete: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectDeleteResponse> =>
-          this.request('DELETE', `/v1/git-projects/${projectId}`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+          this.request('DELETE', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}`, {}, { headers: volumeIdempotencyHeaders(opts) }),
         merge: async (projectId: string, spec: { sourceBranch: string; targetBranch: string; expectedTarget?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitMergeResponse> =>
-          this.request('POST', `/v1/git-projects/${projectId}/merge`, {
+          this.request('POST', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/merge`, {
             source_branch: spec.sourceBranch,
             target_branch: spec.targetBranch,
             ...(spec.expectedTarget !== undefined ? { expected_target: spec.expectedTarget } : {}),
@@ -1536,7 +1542,7 @@ export class Platinum {
       },
       workspaces: {
         create: async (volumeId: string, spec: { projectId: string; sandboxId: string; branch?: string; baseCommit?: string | null; mountPath?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitWorkspaceCreateResponse> =>
-          this.request('POST', `/v1/volumes/${volumeId}/git/workspaces`, {
+          this.request('POST', `/v1/volumes/${resourceIdSegment(volumeId, 'volume id')}/git/workspaces`, {
             project_id: spec.projectId,
             sandbox_id: spec.sandboxId,
             ...(spec.branch !== undefined ? { branch: spec.branch } : {}),
@@ -1544,31 +1550,31 @@ export class Platinum {
             ...(spec.mountPath !== undefined ? { mount_path: spec.mountPath } : {}),
           }, { headers: volumeIdempotencyHeaders(opts) }),
         get: async (workspaceId: string): Promise<JuicefsGitWorkspace> =>
-          this.request('GET', `/v1/git-workspaces/${workspaceId}`),
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`),
         status: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${workspaceId}/status`),
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/status`),
         diff: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${workspaceId}/diff`),
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/diff`),
         log: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${workspaceId}/log`),
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/log`),
         branches: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${workspaceId}/branches`),
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/branches`),
         checkpoints: {
           list: async (workspaceId: string): Promise<JuicefsGitCheckpoint[]> =>
-            this.request('GET', `/v1/git-workspaces/${workspaceId}/checkpoints`),
+            this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/checkpoints`),
           create: async (workspaceId: string, spec?: { expectedHead?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitCheckpointCreateResponse> =>
-            this.request('POST', `/v1/git-workspaces/${workspaceId}/checkpoints`, {
+            this.request('POST', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/checkpoints`, {
               ...(spec?.expectedHead !== undefined ? { expected_head: spec.expectedHead } : {}),
               ...(spec?.message !== undefined ? { message: spec.message } : {}),
             }, { headers: volumeIdempotencyHeaders(opts) }),
         },
         restore: async (workspaceId: string, checkpointId: string, opts?: VolumeIdempotencyOptions & { expectedHead?: string | null }): Promise<JuicefsGitRestoreResponse> =>
-          this.request('POST', `/v1/git-workspaces/${workspaceId}/restore`, {
+          this.request('POST', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/restore`, {
             checkpoint_id: checkpointId,
             ...(opts?.expectedHead !== undefined ? { expected_head: opts.expectedHead } : {}),
           }, { headers: volumeIdempotencyHeaders(opts) }),
         delete: async (workspaceId: string, opts?: VolumeIdempotencyOptions & { retentionDays?: number }): Promise<JuicefsGitWorkspaceDeleteResponse> =>
-          this.request('DELETE', `/v1/git-workspaces/${workspaceId}`, opts?.retentionDays === undefined ? {} : { retention_days: opts.retentionDays }, { headers: volumeIdempotencyHeaders(opts) }),
+          this.request('DELETE', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`, opts?.retentionDays === undefined ? {} : { retention_days: opts.retentionDays }, { headers: volumeIdempotencyHeaders(opts) }),
       },
     },
     files: {
@@ -1576,7 +1582,7 @@ export class Platinum {
        * the file in SDK memory. The byte length is inferred for byte-like
        * bodies; pass `contentLength` for a ReadableStream. */
       upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; size_bytes: number }> =>
-        this.request('PUT', `/v1/volumes/${id}/files`, undefined, {
+        this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, {
           rawBody: body,
           query: { path },
           headers: {
@@ -1589,25 +1595,25 @@ export class Platinum {
       /** Returns the raw streaming Response. Consume `response.body`; this is
        * intentionally not a convenience `bytes()` call. */
       download: async (id: string, path: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
-        this.request<Response>('GET', `/v1/volumes/${id}/files/download`, undefined, {
+        this.request<Response>('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/download`, undefined, {
           query: { path }, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 300_000,
         }),
       stat: async (id: string, path: string): Promise<{ path: string; size_bytes: number; etag?: string | null; content_type?: string | null; last_modified: string }> =>
-        this.request('GET', `/v1/volumes/${id}/files/stat`, undefined, { query: { path } }),
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/stat`, undefined, { query: { path } }),
       list: async (id: string, opts?: { path?: string; cursor?: string; limit?: number }): Promise<{ path: string; entries: SharedVolumeFileEntry[]; next_cursor: string | null }> =>
-        this.request('GET', `/v1/volumes/${id}/files`, undefined, { query: { path: opts?.path, cursor: opts?.cursor, limit: opts?.limit } }),
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, { query: { path: opts?.path, cursor: opts?.cursor, limit: opts?.limit } }),
       mkdir: async (id: string, path: string): Promise<{ path: string; type: 'directory' }> =>
-        this.request('POST', `/v1/volumes/${id}/files/mkdir`, { path }),
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/mkdir`, { path }),
       delete: async (id: string, path: string, opts?: { recursive?: boolean }): Promise<{ path: string; deleted: number; recursive: boolean }> =>
-        this.request('DELETE', `/v1/volumes/${id}/files`, { path, ...(opts?.recursive ? { recursive: true } : {}) }),
+        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, { path, ...(opts?.recursive ? { recursive: true } : {}) }),
       copy: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
-        this.request('POST', `/v1/volumes/${id}/files/copy`, { source_path: sourcePath, destination_path: destinationPath }),
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/copy`, { source_path: sourcePath, destination_path: destinationPath }),
       /** Object-store move is copy+delete; it is explicitly non-atomic. */
       move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
-        this.request('POST', `/v1/volumes/${id}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
       presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> => {
         if (spec.operation && spec.operation !== 'download') throw new Error('Shared Volume upload presigns are disabled; use files.upload()');
-        return this.request('POST', `/v1/volumes/${id}/files/presign`, {
+        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/presign`, {
           path: spec.path, operation: 'download',
           ...(spec.expiresIn !== undefined ? { expires_in: spec.expiresIn } : {}),
           ...(spec.contentType !== undefined ? { content_type: spec.contentType } : {}),
@@ -1774,6 +1780,7 @@ export interface SandboxInit {
 }
 
 export class Sandbox {
+  public readonly id: string;
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
   readonly warm: boolean;
   /** Display label set at create (or via .rename()), or null if none. */
@@ -1799,12 +1806,13 @@ export class Sandbox {
    *  would capture undefined for both. */
   readonly process: SandboxProcesses;
 
-  constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
+  constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
+    this.id = resourceIdSegment(id, 'sandbox id');
     this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
-    this.process = new SandboxProcesses(client, id);
+    this.process = new SandboxProcesses(client, this.id);
   }
 
   /** Convenience: URL of an exposed port — whether from the inline `expose:` at
@@ -1929,7 +1937,7 @@ export class Sandbox {
 
   /** DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob. */
   async deleteSnapshot(snapshotId: string): Promise<{ id: string; deleted: boolean }> {
-    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/snapshots/${snapshotId}`);
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/snapshots/${resourceIdSegment(snapshotId, 'sandbox snapshot id')}`);
   }
 
   /** POST /:id/restore — roll THIS sandbox back to a snapshot (latest when
@@ -1995,7 +2003,7 @@ export class Sandbox {
     return res;
   }
   async unexpose(port: number): Promise<void> {
-    await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${port}`);
+    await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${portSegment(port)}`);
     this._exposed = this._exposed.filter((e) => e.port !== port);
   }
   /** POST /:id/expose/revoke — kill ONE leaked preview token without tearing
@@ -2080,7 +2088,7 @@ export class Sandbox {
      *  leaves this sandbox's requests to that hostname failing CLOSED. */
     detach: async (alias: string): Promise<SandboxSecrets> =>
       toSandboxSecrets(await this.client.request(
-        'DELETE', `/v1/sandboxes/${this.id}/secrets/${encodeURIComponent(String(alias ?? ''))}`)),
+        'DELETE', `/v1/sandboxes/${this.id}/secrets/${secretPath(alias)}`)),
   };
 
   // ── observability ──

@@ -27,6 +27,7 @@ import base64
 import codecs
 import json as _json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast
@@ -442,7 +443,7 @@ class _Sandboxes:
                        host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{sandbox_id}"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
 
     def connect(self, sandbox_id: str) -> "Sandbox":
         """Fetch an existing sandbox by id and return a hydrated handle
@@ -475,7 +476,7 @@ class _Sandboxes:
         returning an empty list.
         """
         return cast("List[dict[str, Any]]",
-                    self._c.request("GET", f"/v1/sandboxes/{sandbox_id}/children"))
+                    self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}/children"))
 
     def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> Iterator[dict[str, Any]]:
         """Iterate ALL sandboxes (auto-pagination over list()):
@@ -494,13 +495,13 @@ class _Sandboxes:
             offset += len(rows)
 
     def delete(self, sandbox_id: str) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{sandbox_id}")
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}")
 
     def rename(self, sandbox_id: str, name: Optional[str]) -> dict[str, Any]:
         """Set or clear a sandbox's display label. Pass ``None``/``""`` to clear.
         Raises PlatinumError(409) if another active sandbox uses the name."""
         return cast("dict[str, Any]", self._c.request(
-            "PATCH", f"/v1/sandboxes/{sandbox_id}", json={"name": name}))
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
 
 class _Templates:
@@ -513,12 +514,12 @@ class _Templates:
     def get(self, template_id: str) -> dict[str, Any]:
         """GET /v1/templates/:id — one template incl. state/build fields
         (build internals are stripped unless you own it)."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/templates/{template_id}"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/templates/{_resource_id_segment(template_id, 'template id')}"))
 
     def delete(self, template_id: str) -> None:
         """DELETE /v1/templates/:id — refuses while a build is in flight or a
         live sandbox still uses the template (409)."""
-        self._c.request("DELETE", f"/v1/templates/{template_id}")
+        self._c.request("DELETE", f"/v1/templates/{_resource_id_segment(template_id, 'template id')}")
 
 
 class _Webhooks:
@@ -542,26 +543,26 @@ class _Webhooks:
     def update(self, webhook_id: str, enabled: Optional[bool] = None,
                url: Optional[str] = None, events: Optional[List[str]] = None) -> dict[str, Any]:
         """PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events."""
-        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/webhooks/{webhook_id}",
+        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}",
                                json=_compact({"enabled": enabled, "url": url, "events": events})))
 
     def delete(self, webhook_id: str) -> None:
-        self._c.request("DELETE", f"/v1/webhooks/{webhook_id}")
+        self._c.request("DELETE", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}")
 
     def test(self, webhook_id: str) -> dict[str, Any]:
         """POST /v1/webhooks/:id/test — synthetic ping through the real
         delivery path. Poll deliveries() for the result."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/webhooks/{webhook_id}/test", json={}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/test", json={}))
 
     def deliveries(self, webhook_id: str, status: Optional[str] = None,
                    limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/webhooks/{webhook_id}/deliveries",
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries",
                                query={"status": status, "limit": limit, "offset": offset}))
 
     def retry_delivery(self, webhook_id: str, delivery_id: str) -> dict[str, Any]:
         """POST — retry a failed/dead-lettered delivery now, fresh attempt budget."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/webhooks/{webhook_id}/deliveries/{delivery_id}/retry", json={}))
+            "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
 class _Volumes:
@@ -599,7 +600,7 @@ class _Volumes:
                                       "include_deleting": "true" if include_deleting else None}))
 
     def get(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}"))
 
     def get_by_name(self, name: str) -> dict[str, Any]:
         """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
@@ -607,26 +608,26 @@ class _Volumes:
 
     def rename(self, volume_id: str, name: str) -> dict[str, Any]:
         """Rename without moving the backing disk or Shared Volume objects."""
-        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
+        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}", json={"name": name}))
 
     def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Resize a cap. JuiceFS returns a durable asynchronous operation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/resize", json={"size_gb": size_gib},
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/resize", json={"size_gb": size_gib},
                                headers=_volume_idempotency_headers(idempotency_key)))
 
     def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}",
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}",
                                headers=_volume_idempotency_headers(idempotency_key)))
 
     def attachments(self, volume_id: str) -> List[dict[str, Any]]:
         """List all attachments (Shared Volumes can have many)."""
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{volume_id}/attachments"))
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attachments"))
 
     def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
                subpath: Optional[str] = None, mode: Optional[str] = None,
                *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Hot-attach with mount path/subpath/mode. JuiceFS returns an operation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attach",
                                json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
                                               "subpath": subpath, "mode": mode}),
                                headers=_volume_idempotency_headers(idempotency_key)))
@@ -634,7 +635,7 @@ class _Volumes:
     def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
                mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Detach. Shared Volume calls select an attachment with sandbox + path."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/detach",
                                json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
                                headers=_volume_idempotency_headers(idempotency_key)))
 
@@ -644,25 +645,25 @@ class _Volumes:
         Shared snapshots require no active read/write attachments. Local
         snapshots use an offline verified capture and require detachment.
         """
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={},
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots", json={},
                                headers=_volume_idempotency_headers(idempotency_key)))
 
     def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{volume_id}/snapshots"))
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots"))
 
     def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
                          idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Restore a snapshot. JuiceFS always forks a new target volume."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
                                json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
 
     def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}",
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}",
                                headers=_volume_idempotency_headers(idempotency_key)))
 
     def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/usage/reconcile", json={},
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
                                headers=_volume_idempotency_headers(idempotency_key)))
 
     def get_operation(self, operation_id: str, *, wait_ms: int = 0,
@@ -671,7 +672,7 @@ class _Volumes:
         if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
             raise ValueError("wait_ms must be an integer from 0 through 5000")
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/volume-operations/{operation_id}",
+            "GET", f"/v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')}",
             query={"wait_ms": wait_ms}, timeout=timeout))
 
     def wait_operation(self, operation_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
@@ -682,7 +683,7 @@ class _Volumes:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{operation_id} did not reach a terminal state within {timeout}s")
+                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')} did not reach a terminal state within {timeout}s")
             operation = self.get_operation(
                 operation_id, wait_ms=min(5_000, max(0, int(remaining * 1000))),
                 # Never let the normal SDK request timeout extend a caller's
@@ -706,14 +707,14 @@ class _Volumes:
         iterator or file-like stream; it is sent before the stream is consumed
         so the control plane can admit the write safely.
         """
-        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{volume_id}/files",
+        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
                                query={"path": path}, content=content,
                                headers=_shared_volume_upload_headers(content, content_type, content_length),
                                timeout=timeout))
 
     def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
         """Download a file into memory. Use ``download_stream`` for large files."""
-        return cast(bytes, self._c.request("GET", f"/v1/volumes/{volume_id}/files/download",
+        return cast(bytes, self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
                                            query={"path": path}, raw=True, timeout=timeout))
 
     def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
@@ -721,12 +722,12 @@ class _Volumes:
         """Yield a Shared Volume file without buffering it in control-plane or SDK memory."""
         def iterator() -> Iterator[bytes]:
             try:
-                with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{volume_id}/files/download",
+                with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
                                           params={"path": path}, timeout=timeout) as response:
                     if response.status_code >= 400:
                         try: body: Any = response.json()
                         except Exception: body = response.text
-                        raise _error_from_response("GET", f"/v1/volumes/{volume_id}/files/download", response.status_code, body)
+                        raise _error_from_response("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download", response.status_code, body)
                     yield from response.iter_bytes(chunk_size=chunk_size)
             except PlatinumError:
                 raise
@@ -737,27 +738,27 @@ class _Volumes:
         return iterator()
 
     def stat(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}/files/stat", query={"path": path}))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
 
     def list_files(self, volume_id: str, *, path: Optional[str] = None,
                    cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}/files",
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
                                query={"path": path, "cursor": cursor, "limit": limit}))
 
     def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/mkdir", json={"path": path}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/mkdir", json={"path": path}))
 
     def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/files",
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
                                json={"path": path, "recursive": recursive}))
 
     def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/copy",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/copy",
                                json={"source_path": source_path, "destination_path": destination_path}))
 
     def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
         """Move is object-store copy+delete and is not atomic across paths."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/move",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/move",
                                json={"source_path": source_path, "destination_path": destination_path}))
 
     def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
@@ -769,7 +770,7 @@ class _Volumes:
         """
         if operation != "download":
             raise ValueError('Shared Volume upload presigns are disabled; use upload()')
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/presign",
                                json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                               "content_type": content_type})))
 
@@ -790,14 +791,14 @@ class _GitWorkspaces:
         return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/git-projects"))
 
     def project_workspaces(self, project_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{project_id}/workspaces"))
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/workspaces"))
 
     def project_merges(self, project_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{project_id}/merges"))
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merges"))
 
     def reconcile_project_usage(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-projects/{project_id}/usage/reconcile", json={},
+            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/usage/reconcile", json={},
             headers=_volume_idempotency_headers(idempotency_key)))
 
     def delete_project(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
@@ -807,7 +808,7 @@ class _GitWorkspaces:
         repository quota. Reuse the supplied key if the HTTP response is lost.
         """
         return cast("dict[str, Any]", self._c.request(
-            "DELETE", f"/v1/git-projects/{project_id}", json={},
+            "DELETE", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}", json={},
             headers=_volume_idempotency_headers(idempotency_key)))
 
     def create_workspace(self, volume_id: str, project_id: str, sandbox_id: str, *,
@@ -815,47 +816,47 @@ class _GitWorkspaces:
                          mount_path: Optional[str] = None,
                          idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/volumes/{volume_id}/git/workspaces",
+            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/git/workspaces",
             json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
                            "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
             headers=_volume_idempotency_headers(idempotency_key)))
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}"))
 
     def status(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/status"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/status"))
 
     def diff(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/diff"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/diff"))
 
     def log(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/log"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/log"))
 
     def branches(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/branches"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/branches"))
 
     def list_checkpoints(self, workspace_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-workspaces/{workspace_id}/checkpoints"))
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints"))
 
     def checkpoint(self, workspace_id: str, *, expected_head: Optional[str] = None,
                    message: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-workspaces/{workspace_id}/checkpoints",
+            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints",
             json=_compact({"expected_head": expected_head, "message": message}),
             headers=_volume_idempotency_headers(idempotency_key)))
 
     def restore(self, workspace_id: str, checkpoint_id: str, *, expected_head: Optional[str] = None,
                 idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-workspaces/{workspace_id}/restore",
+            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/restore",
             json=_compact({"checkpoint_id": checkpoint_id, "expected_head": expected_head}),
             headers=_volume_idempotency_headers(idempotency_key)))
 
     def delete_workspace(self, workspace_id: str, *, retention_days: Optional[int] = None,
                          idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "DELETE", f"/v1/git-workspaces/{workspace_id}",
+            "DELETE", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}",
             json=_compact({"retention_days": retention_days}),
             headers=_volume_idempotency_headers(idempotency_key)))
 
@@ -863,7 +864,7 @@ class _GitWorkspaces:
               expected_target: Optional[str] = None, message: Optional[str] = None,
               idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-projects/{project_id}/merge",
+            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merge",
             json=_compact({"source_branch": source_branch, "target_branch": target_branch,
                            "expected_target": expected_target, "message": message}),
             headers=_volume_idempotency_headers(idempotency_key)))
@@ -904,12 +905,35 @@ def _check_allow(allow: List[str]) -> List[str]:
     return list(allow)
 
 
+def _resource_id_segment(value: str, label: str = "resource id") -> str:
+    """Validate an opaque API id before placing it in one URL segment."""
+    resource_id = str(value or "")
+    if not 1 <= len(resource_id) <= 128 or re.fullmatch(r"[A-Za-z0-9_-]+", resource_id) is None:
+        raise ValidationError(
+            0, {"field": label},
+            f"{label} must be 1-128 characters using only letters, numbers, underscore, or hyphen",
+            "invalid_resource_id")
+    return resource_id
+
+
+def _port_segment(value: Any) -> str:
+    """Validate a numeric TCP port before using it as a URL path segment."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise ValidationError(0, {"field": "port"},
+                              "port must be an integer from 1 through 65535", "invalid_port")
+    return str(value)
+
+
 def _secret_path(secret_id: str) -> str:
     """Encode an id into one path segment. A malformed id then 404s instead of
     reaching a different route — and the scope gate refuses ``%`` outright, so
     a smuggled path can never be graded as a weaker scope than it deserves."""
     from urllib.parse import quote
-    return quote(str(secret_id or ""), safe="")
+    value = str(secret_id or "")
+    if value in (".", ".."):
+        raise ValidationError(0, {"field": "secret id"},
+                              "secret id cannot be a dot path segment", "invalid_resource_id")
+    return quote(value, safe="")
 
 
 def _serialize_secret_attach(entry: Any) -> Any:
@@ -1287,7 +1311,7 @@ class Sandbox:
             if st == target:
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {self.id} terminal: {st}", "terminal_state")
+                raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
             if time.time() + interval >= deadline:
                 break
             time.sleep(interval)
@@ -1297,13 +1321,13 @@ class Sandbox:
         self._c.sandboxes.delete(self.id)
 
     def pause(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self.id}/pause", json={})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={})
 
     def resume(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self.id}/resume", json={})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
 
     def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json=_compact({"volume_policy": volume_policy})))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json=_compact({"volume_policy": volume_policy})))
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
@@ -1323,13 +1347,13 @@ class Sandbox:
 
         A slow snapshot returns 202 with state='in_progress' — poll
         list_snapshots() for the row."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
                                json=_compact({"name": name, "scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
                                               "clear_ssh_keys": clear_ssh_keys})))
 
     def archive(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self.id}/archive", json={})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/archive", json={})
 
     def rename(self, name: Optional[str]) -> dict[str, Any]:
         """Set or clear this sandbox's display label. Raises PlatinumError(409)
@@ -1339,7 +1363,7 @@ class Sandbox:
         return s
 
     def backup(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/backup", json={}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
 
     def kill(self) -> None:
         """Alias of delete() — the name most sandbox users reach for first."""
@@ -1353,7 +1377,7 @@ class Sandbox:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
 
@@ -1364,7 +1388,7 @@ class Sandbox:
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/start", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
 
@@ -1373,35 +1397,35 @@ class Sandbox:
         """POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox
         and cold-boot it at the new size. Disk survives; in-memory state does
         not. disk_gb can only grow."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
                                json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
     def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
         snapshots (latest when omitted). The source keeps running."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/clone",
                                json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""
-        return cast("list[dict[str, Any]]", self._c.request("GET", f"/v1/sandboxes/{self.id}/snapshots"))
+        return cast("list[dict[str, Any]]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshots"))
 
     def delete_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         """DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob."""
         return cast("dict[str, Any]", self._c.request(
-            "DELETE", f"/v1/sandboxes/{self.id}/snapshots/{snapshot_id}"))
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}"))
 
     def restore(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/restore — roll THIS sandbox back to a snapshot (latest
         when omitted). Returns state='resuming'; wait_running() to block."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/restore",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore",
                                json={"snapshot_id": snapshot_id} if snapshot_id else {}))
 
     def restore_from_backup(self) -> dict[str, Any]:
         """POST /:id/restore-from-backup — rebuild this sandbox from its
         off-host backup (409 when no backup exists)."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/restore-from-backup", json={}))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore-from-backup", json={}))
 
     # ── exec / run-code ──
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
@@ -1409,7 +1433,7 @@ class Sandbox:
         plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
-        r = self._c.request("POST", f"/v1/sandboxes/{self.id}/exec",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
                             json={"cmd": cmd, "timeout_ms": timeout_ms},
                             timeout=timeout_ms / 1000.0 + 10.0)
         if r.get("error"):
@@ -1427,7 +1451,7 @@ class Sandbox:
         body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
         if lang is not None:
             body["lang"] = lang
-        r = self._c.request("POST", f"/v1/sandboxes/{self.id}/run-code",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
                             json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
@@ -1439,7 +1463,7 @@ class Sandbox:
         """POST /:id/expose — publish a port through the edge proxy. Default is
         a private HMAC-token URL; ``public=True`` skips the token.
         ``ttl_seconds`` bounds how long the signed URL stays valid."""
-        res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
+        res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose",
                                json=_compact({"port": port, "public": public,
                                               "ttl_seconds": ttl_seconds})))
         # keep the local cache (and exposed_url()) in sync with this post-create expose
@@ -1449,13 +1473,13 @@ class Sandbox:
         return res
 
     def unexpose(self, port: int) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self.id}/expose/{port}")
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose/{_port_segment(port)}")
         self.exposed = [e for e in self.exposed if e.get("port") != port]
 
     def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/expose/revoke — kill ONE leaked preview token without
         tearing down the port (other clients' tokens keep working)."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose/revoke",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose/revoke",
                                json=_compact({"token": token, "reason": reason})))
 
     def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict[str, Any]:
@@ -1464,7 +1488,7 @@ class Sandbox:
         'allow' → listed CIDRs are BLOCKED, everything else allowed (deny-list);
         'deny'  → listed CIDRs are ALLOWED, everything else blocked (allow-list).
         Kill all egress: mode='deny', cidrs=[] (or mode='allow', ['0.0.0.0/0'])."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/egress-policy",
                                json={"mode": mode, "cidrs": cidrs}))
 
     def update_network(self, network: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -1483,28 +1507,28 @@ class Sandbox:
             })
         """
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/network", json=serialize_network(network or {})))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
 
     def get_network(self) -> dict[str, Any]:
         """GET /:id/network — the policy currently in force."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/network"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
 
     def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/ssh-keys", json={"keys": keys}))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/ssh-keys", json={"keys": keys}))
 
     # ── observability ──
     def metrics(self) -> dict[str, Any]:
         """GET /:id/metrics — allocated resources + live cpu/mem/disk
         utilisation (live values are None until the first heartbeat sample,
         ~30s after start)."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/metrics"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/metrics"))
 
     def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
         cost) plus live utilisation; ``since_ms`` bounds the window."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/usage",
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/usage",
                                query={"since_ms": since_ms}))
 
     def __repr__(self) -> str:
@@ -1519,21 +1543,21 @@ class _SandboxFiles:
         self._id = sbx.id
 
     def read(self, path: str, timeout: Optional[float] = None) -> bytes:
-        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{self._id}/files",
+        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                query={"path": path}, raw=True, timeout=timeout))
 
     def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        self._c.request("PUT", f"/v1/sandboxes/{self._id}/files",
+        self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                         query={"path": path}, content=body, timeout=timeout)
 
     def delete(self, path: str, recurse: bool = False) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self._id}/files",
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                         query={"path": path, "recurse": "true" if recurse else None})
 
     def exists(self, path: str) -> bool:
         """stat() that answers False instead of raising NotFoundError."""
         try:
-            self._c.request("GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path})
+            self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/stat", query={"path": path})
             return True
         except PlatinumError as e:
             if e.status == 404:
@@ -1543,21 +1567,21 @@ class _SandboxFiles:
     def find(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
         """GET /:id/files/find — filenames under ``path`` matching a glob
         (whatever ``find -name`` accepts). Returns matched paths."""
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/find",
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/find",
                             query={"path": path, "pattern": pattern, "max": max})
         return cast("list[str]", r.get("matches") or [])
 
     def grep(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
         """GET /:id/files/grep — recursive content search. Returns one
         ``file:line:content`` string per match."""
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/grep",
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/grep",
                             query={"path": path, "pattern": pattern, "max": max})
         return cast("list[str]", r.get("lines") or [])
 
     def replace(self, path: str, find: str, replace: str, glob: str = "*") -> dict[str, Any]:
         """POST /:id/files/replace — in-place ``sed -E`` find/replace across
         files under ``path`` (``glob`` restricts which files)."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self._id}/files/replace",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/replace",
                                json={"path": path, "find": find, "replace": replace, "glob": glob}))
 
     def watch(self, path: str, interval_ms: Optional[int] = None,
@@ -1574,7 +1598,7 @@ class _SandboxFiles:
         params: Dict[str, Any] = {"path": path, "max_seconds": max_seconds}
         if interval_ms is not None:
             params["interval_ms"] = interval_ms
-        route = f"/v1/sandboxes/{self._id}/files/watch"
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/watch"
         try:
             with self._c._http.stream("GET", self._c.api_url + route, params=params,
                                       timeout=max_seconds + 30.0) as r:
@@ -1610,17 +1634,17 @@ class _SandboxFiles:
 
     def list(self, path: str) -> list[dict[str, Any]]:
         # API returns {ok, entries?}; unwrap to the entries list (or []).
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/list", query={"path": path})
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/list", query={"path": path})
         if isinstance(r, dict) and r.get("ok") is False:
             raise PlatinumError(0, r, r.get("error") or f"files.list {path} failed")
         return cast("list[dict[str, Any]]", (r or {}).get("entries") or [])
 
     def stat(self, path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path}))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/stat", query={"path": path}))
 
     def mkdir(self, path: str) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self._id}/files/mkdir", query={"path": path})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/mkdir", query={"path": path})
 
 
 # ───────────────────────── managed processes ─────────────────────────
@@ -2249,7 +2273,7 @@ class Process:
 
     @property
     def _route(self) -> str:
-        return f"/v1/sandboxes/{self._sbx}/processes/{self.handle}"
+        return f"/v1/sandboxes/{_resource_id_segment(self._sbx, 'sandbox id')}/processes/{_resource_id_segment(self.handle, 'process handle')}"
 
     def refresh(self) -> "Process":
         """GET the record and update this handle in place.
@@ -2466,7 +2490,7 @@ class _SandboxProcesses:
         group is SIGKILLed and the record is marked ``timed_out`` — it stays
         readable, so the kill is never silent.
         """
-        r = self._c.request("POST", f"/v1/sandboxes/{self._id}/processes",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes",
                             json=_proc_start_body(cmd, cwd, env, pty, cols, rows, timeout_ms))
         return Process(self._c, self._id, r, cmd=_normalize_proc_cmd(cmd))
 
@@ -2477,7 +2501,7 @@ class _SandboxProcesses:
         already exited but are still inside the retention window (default 600s).
         That inclusion is the point: a client that was offline when a process
         finished still finds its exit code and final logs here."""
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/processes")
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes")
         procs = (r or {}).get("procs") or []
         return [Process(self._c, self._id, p) for p in procs]
 
@@ -2486,7 +2510,7 @@ class _SandboxProcesses:
         window has passed (or if the VM was stopped after it started — handles
         are unique per agent boot)."""
         return Process(self._c, self._id, self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/processes/{handle}"))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes/{_resource_id_segment(handle, 'process handle')}"))
 
 
 class _SandboxSecrets:
@@ -2509,7 +2533,7 @@ class _SandboxSecrets:
             s = sbx.secrets.list()
             if s["state"] != "armed": ...   # "arming" -> retry; "unavailable" -> fix something
         """
-        return _to_sandbox_secrets(self._c.request("GET", f"/v1/sandboxes/{self._id}/secrets"))
+        return _to_sandbox_secrets(self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets"))
 
     def set(self, secrets: List[Any]) -> dict[str, Any]:
         """PUT /:id/secrets — make the attached set be EXACTLY this.
@@ -2527,7 +2551,7 @@ class _SandboxSecrets:
         """
         body = {"secrets": [_serialize_secret_attach(e) for e in secrets]}
         return _to_sandbox_secrets(self._c.request(
-            "PUT", f"/v1/sandboxes/{self._id}/secrets", json=body))
+            "PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets", json=body))
 
     def detach(self, alias: str) -> dict[str, Any]:
         """DELETE /:id/secrets/:alias — drop one, by the key you gave it.
@@ -2538,7 +2562,7 @@ class _SandboxSecrets:
         that hostname failing CLOSED.
         """
         return _to_sandbox_secrets(self._c.request(
-            "DELETE", f"/v1/sandboxes/{self._id}/secrets/{_secret_path(alias)}"))
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets/{_secret_path(alias)}"))
 
 
 class _SandboxShare:
@@ -2549,29 +2573,29 @@ class _SandboxShare:
         self._id = sbx.id
 
     def info(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self._id}/share/info"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/info"))
 
     def list(self, path: str = "") -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/share/list", query={"path": path}))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/list", query={"path": path}))
 
     def stat(self, path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/share/stat", query={"path": path}))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/stat", query={"path": path}))
 
     def get(self, path: str, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{self._id}/share/get",
+        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/get",
                                query={"path": path}, raw=True, timeout=timeout))
 
     def put(self, path: str, body: _Bytes, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self._id}/share/put",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/put",
                                query={"path": path}, content=body, timeout=timeout))
 
     def mkdir(self, path: str) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self._id}/share/mkdir", query={"path": path})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/mkdir", query={"path": path})
 
     def delete(self, path: str, recursive: bool = False) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self._id}/share/delete",
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/delete",
                         query={"path": path, "recursive": "1" if recursive else None})
 
 
@@ -2813,7 +2837,7 @@ class Template:
                     # logs/hash (fall back to whatever the list row carried).
                     detail = t
                     try:
-                        got = dn.request("GET", f"/v1/templates/{tid}")
+                        got = dn.request("GET", f"/v1/templates/{_resource_id_segment(tid, 'template id')}")
                         if isinstance(got, dict):
                             detail = got
                     except PlatinumError:

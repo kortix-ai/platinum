@@ -160,6 +160,21 @@ describe('Shared Volume tools', () => {
     await close();
   });
 
+  it('rejects traversal-shaped Git ids before the SDK builds a route', async () => {
+    const mock = routeMock([]);
+    const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+    for (const [tool, input] of [
+      ['volume_git_project_delete', { project_id: '../volumes/vol_victim', idempotency_key: '00000000-0000-4000-8000-000000000021' }],
+      ['volume_git_workspace_get', { workspace_id: '%2e%2e' }],
+      ['volume_git_workspace_restore', { workspace_id: 'jfgw_1', checkpoint_id: '..', idempotency_key: '00000000-0000-4000-8000-000000000022' }],
+      ['volume_git_workspace_create', { volume_id: 'vol_j', project_id: 'proj_1', sandbox_id: 'sbx/other', idempotency_key: '00000000-0000-4000-8000-000000000023' }],
+    ] as const) {
+      expect((await callTool(client, tool, input)).isError).toBe(true);
+    }
+    expect(mock.calls).toHaveLength(0);
+    await close();
+  });
+
   it('mirrors the public Git workspace lifecycle with one key per mutation and no repository internals', async () => {
     const mock = routeMock([
       { method: 'GET', path: '/v1/git-projects', respond: () => ({ json: [{ id: 'proj_1', state: 'ready', logical_bytes: 8, logical_inodes: 2 }] }) },
