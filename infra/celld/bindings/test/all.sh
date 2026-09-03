@@ -34,7 +34,21 @@ run html     node test/html-logic.mjs
 # R2 runs against the fleet's own MinIO. Skipped rather than failed when it is
 # not up: a suite that cannot reach its dependency has not found a bug.
 SECRET="${AWS_SECRET_ACCESS_KEY:-$(python3 -c "import json;print(json.load(open('../agent/agent.config.json'))['targets']['local']['credentials']['secret_key'])" 2>/dev/null)}"
-if [ -n "$SECRET" ] && curl -s -o /dev/null -m 2 "${S3_ENDPOINT:-http://127.0.0.1:19000}/minio/health/live"; then
+# CLOCK SKEW BEFORE CREDENTIALS.
+#
+# SigV4 signs the request time, and S3 rejects a signature more than 900 seconds
+# out with a 403 — which reads as "bad credentials". OrbStack's VM clock drifts
+# from the host, typically after the Mac sleeps, and this suite then failed on
+# an unrelated later claim ("get on a missing key is NULL") while the real cause
+# was invisible. It took two cycles and a preserved log to find.
+SKEW=0
+if docker exec pt-minio date -u +%s >/dev/null 2>&1; then
+  SKEW=$(( $(date -u +%s) - $(docker exec pt-minio date -u +%s 2>/dev/null || date -u +%s) ))
+  SKEW=${SKEW#-}
+fi
+if [ "$SKEW" -gt 300 ]; then
+  RESULTS+=("  r2  SKIPPED (clock skew ${SKEW}s between host and storage — restart OrbStack)")
+elif [ -n "$SECRET" ] && curl -s -o /dev/null -m 2 "${S3_ENDPOINT:-http://127.0.0.1:19000}/minio/health/live"; then
   docker exec pt-minio mc alias set local http://127.0.0.1:9000 "${AWS_ACCESS_KEY_ID:-celldev}" "$SECRET" >/dev/null 2>&1 || true
   docker exec pt-minio mc mb local/r2test >/dev/null 2>&1 || true
   AWS_SECRET_ACCESS_KEY="$SECRET" run r2 node test/r2-logic.mjs

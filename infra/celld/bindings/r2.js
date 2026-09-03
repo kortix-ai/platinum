@@ -78,6 +78,24 @@ function makeObject(key, headers, extra = {}) {
   };
 }
 
+/**
+ * S3 answers an error as XML, and the status alone is misleading.
+ *
+ * A 403 reads as "bad credentials", which sent an investigation the wrong way
+ * for two cycles: the real cause was RequestTimeTooSkewed — the host clock and
+ * the storage node's clock had drifted, so every SigV4 signature was rejected.
+ * The suite failed on an unrelated later claim and the cause was invisible.
+ */
+function s3Error(status, body) {
+  const code = /<Code>([^<]+)<\/Code>/.exec(body)?.[1];
+  const message = /<Message>([^<]+)<\/Message>/.exec(body)?.[1];
+  if (!code) return `${status} ${String(body).slice(0, 200)}`;
+  const hint = code === "RequestTimeTooSkewed"
+    ? " — the signing clock and the storage node's clock have drifted apart"
+    : code === "SignatureDoesNotMatch" ? " — the secret key does not match" : "";
+  return `${status} ${code}: ${message ?? ""}${hint}`;
+}
+
 const textOf = (xml, tag) => {
   const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(xml);
   return m ? m[1] : null;
@@ -127,6 +145,8 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
     async head(key) {
       const res = await call("HEAD", objectUrl(key));
       if (res.status === 404) return null;
+      // HEAD has no body to parse, so the status is all there is — but a GET or
+      // PUT right after it will say why.
       if (!res.ok) throw new Error(`R2 head ${key}: ${res.status}`);
       return makeObject(key, res.headers);
     },
@@ -153,7 +173,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       // 304 and 412 are "the precondition said no", which R2 reports by
       // returning an object with no body rather than by throwing.
       if (res.status === 304 || res.status === 412) return makeObject(key, res.headers);
-      if (!res.ok) throw new Error(`R2 get ${key}: ${res.status}`);
+      if (!res.ok) throw new Error(`R2 get ${key}: ${s3Error(res.status, await res.text())}`);
       const bytes = new Uint8Array(await res.arrayBuffer());
       return makeObject(key, res.headers, {
         size: bytes.length,
@@ -178,7 +198,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
 
       const res = await call("PUT", objectUrl(key), { headers, body: bytes });
       if (res.status === 412) return null; // onlyIf failed, as R2 reports it
-      if (!res.ok) throw new Error(`R2 put ${key}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+      if (!res.ok) throw new Error(`R2 put ${key}: ${s3Error(res.status, await res.text())}`);
       return makeObject(key, res.headers, {
         size: bytes.length,
         uploaded: new Date(),
@@ -192,7 +212,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       // XML body, and doing them one at a time is both simpler and correct.
       for (const key of Array.isArray(keys) ? keys : [keys]) {
         const res = await call("DELETE", objectUrl(key));
-        if (!res.ok && res.status !== 404) throw new Error(`R2 delete ${key}: ${res.status}`);
+        if (!res.ok && res.status !== 404) throw new Error(`R2 delete ${key}: ${s3Error(res.status, await res.text())}`);
       }
     },
 
@@ -205,7 +225,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       u.searchParams.set("max-keys", String(options.limit ?? 1000));
 
       const res = await call("GET", u.toString());
-      if (!res.ok) throw new Error(`R2 list: ${res.status}`);
+      if (!res.ok) throw new Error(`R2 list: ${s3Error(res.status, await res.text())}`);
       const xml = await res.text();
 
       const objects = allOf(xml, "Contents").map((c) => {
