@@ -113,9 +113,27 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
       // celld 0.4.0 serialises them; 0.3.0 does not. Modelling the version that
       // does NOT is the useful choice: a queue correct under overlap is correct
       // under serialisation, and never the other way round.
+      // BOTH RUNTIMES, because the worker must be correct on both.
+      //
+      // The note above explains why overlap is modelled: a queue correct under
+      // overlap is correct under serialisation. That is true of the CLAIM race,
+      // and it hid the opposite hazard — under Cloudflare's and celld 0.4.0's
+      // AT-MOST-ONE-ALARM rule, calling setAlarm twice before it fires leaves
+      // ONE alarm. One alarm runs one turn, and a queue that does not re-arm
+      // strands every turn after the first, forever.
+      //
+      // Modelling only overlap gives every prompt its own timer, so the re-arm
+      // is never needed and its absence is invisible. `alarms: "coalesce"` is
+      // the other runtime, and the queue has to drain under both.
       async setAlarm(at) {
         alarmAt = at;
-        const t = setTimeout(() => { alarmAt = null; cell.alarm().catch(() => {}); }, Math.max(1, at - Date.now()));
+        if (opts.alarms === "coalesce") { for (const t of alarmTimers.splice(0)) clearTimeout(t); }
+        // alarmDelayMs holds delivery back so a test can get several turns PENDING
+        // before a single alarm fires. Without it the worker's now+1ms alarm
+        // fires between prompts, every turn gets its own, and coalescing changes
+        // nothing — which is exactly what the first version of this measured.
+        const delay = Math.max(1, (at - Date.now()) + (opts.alarmDelayMs ?? 0));
+        const t = setTimeout(() => { alarmAt = null; cell.alarm().catch(() => {}); }, delay);
         alarmTimers.push(t);
       },
       async getAlarm() { return alarmAt; },

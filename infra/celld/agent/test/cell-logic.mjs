@@ -419,5 +419,33 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
     /consumed twice/.test(threw2 ?? ""), String(threw2));
 }
 
+// ── the queue drains under AT-MOST-ONE-ALARM, not only under overlap ────────
+// celld 0.3.0 delivers overlapping alarms and the harness models that, which is
+// what caught the claim race. It also hid the opposite hazard: Cloudflare and
+// celld 0.4.0 keep at most ONE pending alarm, so N prompts leave one alarm, one
+// alarm runs one turn, and a queue that does not re-arm strands the rest
+// forever.
+//
+// Found by npm run conditions — disabling `if (more > 0)` broke nothing,
+// because every prompt got its own timer.
+{
+  // 300ms of held-back delivery: long enough for all five prompts to be PENDING
+  // when the single surviving alarm finally fires.
+  const q = makeCell(AgentCell, ENV, { alarms: "coalesce", alarmDelayMs: 300 });
+  for (let i = 1; i <= 5; i++) {
+    await q.fetch("/prompt?c=q&async=1", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: `queued ${i}` }),
+    });
+  }
+  const drained = await q.drain(20000);
+  const left = q.rows("SELECT COUNT(*) AS n FROM turns WHERE status IN ('pending','running')")[0].n;
+  const done = q.rows("SELECT COUNT(*) AS n FROM turns WHERE status='done'")[0].n;
+  check("five queued turns all run when the runtime keeps only ONE alarm",
+    drained && left === 0 && done === 5, `drained=${drained} left=${left} done=${done}`);
+  const users = q.rows("SELECT COUNT(*) AS n FROM msgs WHERE role='user'")[0].n;
+  check("and every prompt reached the transcript, none stranded", users === 5, `${users} user messages`);
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);

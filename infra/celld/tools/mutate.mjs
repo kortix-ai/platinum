@@ -17,9 +17,22 @@
 // So: the anchor must match or nothing runs, and the restore is in a finally
 // with a byte-for-byte check that it actually happened.
 //
+// A MUTATED SOURCE THAT IS BUNDLED MUST BE REBUILT FIRST.
+//
+// This tool edits a source file and runs a command. If the suite under test
+// imports a BUNDLE built from that source, it reads the old bytes and passes —
+// a silent false negative, and the one this tool exists to prevent, in a
+// different disguise. It cost a real finding: removing the agent's alarm re-arm
+// strands four of five queued turns, and every mutation of it read as "0 claims
+// failed" because dist/worker.js was never rebuilt.
+//
+// --build runs a command after the mutation and before the test, and a build
+// that fails aborts rather than testing stale output.
+//
 // Usage:
 //   node mutate.mjs --file F --from STR --to STR -- command args...
 //   node mutate.mjs --file F --line N --from STR --to STR -- command args...
+//   node mutate.mjs --file F --from STR --to STR --build "npm run build" -- command args...
 //
 // Exit code is the command's, so `mutate ... && echo caught-nothing` reads the
 // way you expect: a mutant that changes nothing exits 0.
@@ -61,6 +74,10 @@ let code = 0;
 try {
   const mutated = apply();               // throws if the anchor is wrong — before anything runs
   writeFileSync(opts.file, mutated);
+  if (opts.build) {
+    try { await run("sh", ["-c", opts.build], { maxBuffer: 32 * 1024 * 1024 }); }
+    catch (e) { throw new Error(`--build failed, so the command would have tested stale output: ${String(e.stderr ?? e.message).slice(0, 200)}`); }
+  }
   try {
     const r = await run(cmd[0], cmd.slice(1), { maxBuffer: 32 * 1024 * 1024 });
     process.stdout.write(r.stdout ?? "");
@@ -77,6 +94,9 @@ try {
   writeFileSync(opts.file, original);
   // Verified, not assumed. A restore that silently failed is how a mutation
   // ends up committed.
+  // Rebuild from the restored source as well: a clean tree with a mutated
+  // bundle is the same false negative one step later.
+  if (opts.build) { try { await run("sh", ["-c", opts.build], { maxBuffer: 32 * 1024 * 1024 }); } catch { /* reported below */ } }
   const now = readFileSync(opts.file, "utf8");
   if (now !== original) {
     console.error(`mutate: RESTORE FAILED for ${opts.file} — the file is still modified`);
