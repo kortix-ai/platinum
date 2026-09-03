@@ -56,7 +56,15 @@ function customMetaFromHeaders(headers) {
 /** The common half of R2Object; `get` adds a body on top of it. */
 function makeObject(key, headers, extra = {}) {
   const etag = unquote(headers.get("etag"));
-  return {
+  // Getters are carried separately so they survive as getters — see the note
+  // where they are applied below.
+  const accessors = {};
+  const spreadable = {};
+  for (const name of Object.keys(extra)) {
+    const desc = Object.getOwnPropertyDescriptor(extra, name);
+    if (desc.get || desc.set) accessors[name] = desc; else spreadable[name] = desc.value;
+  }
+  const obj = {
     key,
     version: headers.get("x-amz-version-id") ?? etag,
     size: Number(headers.get("content-length") ?? extra.size ?? 0),
@@ -74,8 +82,17 @@ function makeObject(key, headers, extra = {}) {
       }
       if (this.httpMetadata.cacheExpiry) target.set("expires", this.httpMetadata.cacheExpiry.toUTCString());
     },
-    ...extra,
+    ...spreadable,
   };
+  // ACCESSORS ARE DEFINED, NOT SPREAD.
+  //
+  // Spreading an object EVALUATES its getters, so `get bodyUsed()` would become
+  // a static `false` captured at construction and never change. That is the
+  // second time this exact trap has bitten in this repo — HTMLRewriter's
+  // `element.removed` was the first — and both times the symptom was a property
+  // that reads plausibly and never updates.
+  for (const [name, desc] of Object.entries(accessors)) Object.defineProperty(obj, name, desc);
+  return obj;
 }
 
 /**
@@ -175,14 +192,31 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       if (res.status === 304 || res.status === 412) return makeObject(key, res.headers);
       if (!res.ok) throw new Error(`R2 get ${key}: ${s3Error(res.status, await res.text())}`);
       const bytes = new Uint8Array(await res.arrayBuffer());
+      // A BODY IS READ ONCE, as R2ObjectBody's is.
+      //
+      // This returned a fresh copy on every call and left bodyUsed permanently
+      // false — MORE PERMISSIVE THAN PRODUCTION. `await obj.text()` followed by
+      // `await obj.json()` worked here and throws on Cloudflare, so code could
+      // pass locally and fail in the only place that matters. Same shape as a
+      // lenient atob or a re-readable SQL cursor: the local environment forgives
+      // something the real one does not.
+      let used = false;
+      const consume = (how) => {
+        if (used) throw new TypeError(`Body has already been used. It can only be used once. Use tee() first. (${how})`);
+        used = true;
+        return bytes;
+      };
+      const stream = new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
       return makeObject(key, res.headers, {
         size: bytes.length,
-        body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }),
-        bodyUsed: false,
-        async arrayBuffer() { return bytes.slice().buffer; },
-        async text() { return dec.decode(bytes); },
-        async json() { return JSON.parse(dec.decode(bytes)); },
-        async blob() { return new Blob([bytes]); },
+        // Accessing `.body` does not consume it; reading the stream does, and a
+        // stream can only be read once on its own account.
+        get body() { return stream; },
+        get bodyUsed() { return used; },
+        async arrayBuffer() { return consume("arrayBuffer").slice().buffer; },
+        async text() { return dec.decode(consume("text")); },
+        async json() { return JSON.parse(dec.decode(consume("json"))); },
+        async blob() { return new Blob([consume("blob")]); },
       });
     },
 

@@ -69,6 +69,37 @@ check("json() parses", (await (await R2.get(`${P}doc.json`)).json()).n === 5);
   check("put()'s returned key reads back", (await viaPutKey.text()) === "shape");
 }
 
+// ── a body is read ONCE, as Cloudflare's is ─────────────────────────────────
+// This implementation used to hand back a fresh copy on every call and leave
+// bodyUsed permanently false — more permissive than production. `text()` then
+// `json()` worked here and throws on Cloudflare, so a Worker could pass locally
+// and fail in the only place that matters.
+{
+  await R2.put(`${P}once.json`, JSON.stringify({ n: 1 }));
+  const o = await R2.get(`${P}once.json`);
+  check("bodyUsed is false before anything reads it", o.bodyUsed === false, String(o.bodyUsed));
+  const first = await o.text();
+  check("the first read works", first.includes('"n":1'), first);
+  check("and bodyUsed flips to true", o.bodyUsed === true, String(o.bodyUsed));
+  let second = null;
+  try { await o.text(); } catch (e) { second = String(e?.message ?? e); }
+  check("A SECOND READ THROWS rather than quietly succeeding",
+    /already been used/.test(second ?? ""), String(second));
+  // Across methods too: text() then json() is the shape that bites, because it
+  // looks like reading two different things.
+  const o2 = await R2.get(`${P}once.json`);
+  await o2.arrayBuffer();
+  let mixed = null;
+  try { await o2.json(); } catch (e) { mixed = String(e?.message ?? e); }
+  check("arrayBuffer() then json() throws too — it is one body, not one per method",
+    /already been used/.test(mixed ?? ""), String(mixed));
+  // Accessing .body is not reading it.
+  const o3 = await R2.get(`${P}once.json`);
+  void o3.body;
+  check("touching .body does not consume it", o3.bodyUsed === false && (await o3.text()).includes('"n":1'),
+    String(o3.bodyUsed));
+}
+
 // ── the metadata shapes ─────────────────────────────────────────────────────
 const head = await R2.head(`${P}hello.txt`);
 check("head returns an object with NO body", head !== null && head.body === undefined, JSON.stringify(Object.keys(head)));
