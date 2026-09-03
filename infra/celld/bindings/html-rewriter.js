@@ -125,7 +125,7 @@ export class HTMLRewriter {
               }
               await runDocument("comments", node);
               out(mut.before.join(""));
-              out(mut.removed ? mut.replacement : `<!--${node._text}-->`);
+              out(mut.removed ? mut.replacement : `<!--${node._text}${t.terminated === false ? "" : "-->"}`);
               out(mut.after.join(""));
               continue;
             }

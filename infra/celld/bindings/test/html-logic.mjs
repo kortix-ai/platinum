@@ -219,5 +219,51 @@ check("as is one that is nothing but a combinator",
   rejects(">")?.includes("empty selector") === true, String(rejects(">")));
 check("a selector it DOES support still registers", rejects("div.card > a[href^=\"/x\"]") === null, String(rejects('div.card > a[href^="/x"]')));
 
+// ── a document that stops in the middle ─────────────────────────────────────
+// An origin dies, a connection drops, a proxy times out: the body arrives cut
+// off at an arbitrary byte. The tokenizer holds a partial tag back on purpose,
+// so the question is what it does with what it is still holding when the stream
+// ends — and the answer has to be "emit it", because the alternative is losing
+// page content with no error anywhere.
+//
+// Stated as one property rather than a handful of cases: with NO handlers this
+// rewriter is a pass-through, so its output must equal its input for EVERY
+// prefix of a document. Exhaustive, because the interesting cuts are the ones
+// nobody thinks to write down.
+{
+  const doc = `<!DOCTYPE html><div id="a" class="x">hi <b>bold</b><!--note--><script>if (a<b) x();</script><img src="s"></div>`;
+  const differed = [];
+  for (let i = 1; i <= doc.length; i++) {
+    const prefix = doc.slice(0, i);
+    const out = await new HTMLRewriter().transform(new Response(prefix)).text();
+    if (out !== prefix) differed.push(i);
+  }
+  check(`with no handlers, output is byte-identical to input at all ${doc.length} truncation points`,
+    differed.length === 0, `differed at ${JSON.stringify(differed.slice(0, 8))}${differed.length > 8 ? ` (+${differed.length - 8})` : ""}`);
+
+  // The two that were wrong, named so a regression is diagnosable rather than
+  // "some prefix differs".
+  const cutDoctype = await new HTMLRewriter().transform(new Response("<!DOCTYPE htm")).text();
+  check("a body cut off inside its doctype comes out as text, not as an EMPTY response",
+    cutDoctype === "<!DOCTYPE htm", JSON.stringify(cutDoctype));
+  const cutComment = await new HTMLRewriter().transform(new Response("<p><!--note")).text();
+  check("and an unterminated comment does not acquire a --> the input never had",
+    cutComment === "<p><!--note", JSON.stringify(cutComment));
+  const wholeComment = await new HTMLRewriter().transform(new Response("<p><!--note-->")).text();
+  check("while a comment that WAS closed keeps its terminator",
+    wholeComment === "<p><!--note-->", JSON.stringify(wholeComment));
+
+  // Handlers still see the truncated tail as content, rather than it being
+  // dropped before they run.
+  const seen = [];
+  await new HTMLRewriter().on("p", { text(t) { seen.push(t.text); } })
+    .transform(new Response("<p>tail with no close")).text();
+  check("a handler is given the trailing text of a document that never closed its tag",
+    seen.join("") === "tail with no close", JSON.stringify(seen));
+  const rawTail = await new HTMLRewriter().transform(new Response("<script>var a = 1;")).text();
+  check("and raw-text content is released too, rather than held forever waiting for </script>",
+    rawTail === "<script>var a = 1;", JSON.stringify(rawTail));
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  HTMLRewriter, streaming and 1:1: ${claims} claims`);
 process.exit(bad ? 1 : 0);

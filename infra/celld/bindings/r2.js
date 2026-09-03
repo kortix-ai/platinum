@@ -116,6 +116,32 @@ function customMetaFromHeaders(headers) {
   return meta;
 }
 
+/**
+ * R2's onlyIf, as conditional HTTP headers.
+ *
+ * Written once because it was written once and then only USED once. get() built
+ * these; put() did not, and yet checked for the 412 that only a precondition
+ * can produce — so the line `if (res.status === 412) return null` read like the
+ * feature was there while `put(k, v, { onlyIf: { etagMatches: e } })` sent no
+ * condition at all and wrote unconditionally.
+ *
+ * Measured against MinIO before the fix: a put with a deliberately stale
+ * etagMatches returned an object and the value changed. That is optimistic
+ * concurrency silently not working — two writers both succeed, one clobbers the
+ * other, and nothing anywhere reports it. `*` is passed through unquoted
+ * because it is the wildcard, not an etag.
+ */
+function conditionalHeaders(only) {
+  if (!only) return {};
+  const etag = (v) => (v === "*" ? "*" : `"${unquote(v)}"`);
+  const h = {};
+  if (only.etagMatches) h["if-match"] = etag(only.etagMatches);
+  if (only.etagDoesNotMatch) h["if-none-match"] = etag(only.etagDoesNotMatch);
+  if (only.uploadedBefore) h["if-unmodified-since"] = new Date(only.uploadedBefore).toUTCString();
+  if (only.uploadedAfter) h["if-modified-since"] = new Date(only.uploadedAfter).toUTCString();
+  return h;
+}
+
 /** The common half of R2Object; `get` adds a body on top of it. */
 function makeObject(key, headers, extra = {}) {
   const etag = unquote(headers.get("etag"));
@@ -262,13 +288,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       const headers = {};
       // R2's onlyIf maps onto conditional GET. A caller using it expects null
       // for "condition failed", not a 412 thrown at them.
-      const only = options.onlyIf;
-      if (only) {
-        if (only.etagMatches) headers["if-match"] = `"${unquote(only.etagMatches)}"`;
-        if (only.etagDoesNotMatch) headers["if-none-match"] = `"${unquote(only.etagDoesNotMatch)}"`;
-        if (only.uploadedBefore) headers["if-unmodified-since"] = new Date(only.uploadedBefore).toUTCString();
-        if (only.uploadedAfter) headers["if-modified-since"] = new Date(only.uploadedAfter).toUTCString();
-      }
+      Object.assign(headers, conditionalHeaders(options.onlyIf));
       if (options.range) {
         const r = options.range;
         headers.range = r.suffix !== undefined
@@ -330,6 +350,26 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       }
       const packed = pack.toString();
       if (packed) headers[`x-amz-meta-${PACK_KEY}`] = packed;
+      // The precondition. Without this the 412 branch below is unreachable and
+      // every conditional write succeeds.
+      //
+      // Etag conditions only, and the time ones are REFUSED rather than sent.
+      // S3's conditional-write API is If-Match and If-None-Match; a PUT
+      // carrying If-Unmodified-Since is accepted and ignored, which was
+      // measured — the write went through and the value changed. Sending a
+      // header the storage does not enforce is the same silent no-op this whole
+      // function exists to fix, so a time precondition on a write says so at the
+      // call site instead. On get it works, because a conditional GET does
+      // honour them.
+      const when = options.onlyIf && (options.onlyIf.uploadedBefore || options.onlyIf.uploadedAfter);
+      if (when) {
+        throw new Error(
+          `R2 put ${key}: onlyIf.uploadedBefore/uploadedAfter cannot be enforced on a write by this storage backend — ` +
+          `use onlyIf.etagMatches (compare-and-swap) or onlyIf.etagDoesNotMatch (create-if-absent), which are enforced. ` +
+          `Time preconditions DO work on get().`,
+        );
+      }
+      Object.assign(headers, conditionalHeaders(options.onlyIf));
       headers["content-length"] = String(bytes.length);
 
       const res = await call("PUT", objectUrl(key), { headers, body: bytes });

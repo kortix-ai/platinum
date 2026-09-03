@@ -100,14 +100,24 @@ export class Tokenizer {
       // At a '<'. Comment, doctype, end tag or start tag.
       if (this.buffer.startsWith("<!--")) {
         const end = this.buffer.indexOf("-->", 4);
-        if (end === -1) { if (final) { tokens.push({ type: "comment", text: this.buffer.slice(4) }); this.buffer = ""; } break; }
-        tokens.push({ type: "comment", text: this.buffer.slice(4, end) });
+        // `terminated` because a comment the document never closed must not
+        // come back out with a `-->` the input did not have. With no handlers
+        // at all this rewriter is a pass-through, and a pass-through that adds
+        // three bytes is not one.
+        if (end === -1) { if (final) { tokens.push({ type: "comment", text: this.buffer.slice(4), terminated: false }); this.buffer = ""; } break; }
+        tokens.push({ type: "comment", text: this.buffer.slice(4, end), terminated: true });
         this.buffer = this.buffer.slice(end + 3);
         continue;
       }
       if (/^<!doctype/i.test(this.buffer)) {
         const end = this.buffer.indexOf(">");
-        if (end === -1) break;
+        // Every other branch here releases what it is holding when the document
+        // ends. This one did not, and the buffer was dropped: a response cut off
+        // inside its doctype — `<!DOCTYPE htm` — produced an EMPTY body. Six
+        // truncated bytes deleted the page, silently. An unterminated doctype is
+        // not a doctype, so it comes out as the text it is, the same way an
+        // unterminated tag does.
+        if (end === -1) { if (final) { tokens.push({ type: "text", text: this.buffer }); this.buffer = ""; } break; }
         tokens.push({ type: "doctype", raw: this.buffer.slice(0, end + 1) });
         this.buffer = this.buffer.slice(end + 1);
         continue;

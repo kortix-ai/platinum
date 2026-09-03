@@ -337,6 +337,60 @@ check("delete takes an array of keys",
 const left = await R2.list({ prefix: P });
 if (left.objects.length) await R2.delete(left.objects.map((o) => o.key));
 
+// ── onlyIf: the conditional write that was not conditional ──────────────────
+// put() built no precondition headers at all — get() did, put() did not — and
+// yet checked for the 412 only a precondition can produce. So
+// `if (res.status === 412) return null` read like the feature was there while
+// every conditional write went through. Measured against MinIO: a put with a
+// deliberately stale etagMatches returned an object and the value changed.
+//
+// That is optimistic concurrency silently not working. Two writers both
+// succeed, one clobbers the other, and nothing anywhere reports it — the worst
+// failure this file could have, because the caller's whole reason for using
+// onlyIf is that it does not trust itself to be the only writer.
+{
+  const k = `${P}cas`;
+  await R2.put(k, "v1");
+  const live = (await R2.head(k)).etag;
+  const stale = "0".repeat(32);
+
+  const refused = await R2.put(k, "clobbered", { onlyIf: { etagMatches: stale } });
+  check("a put whose etagMatches is stale is REFUSED, and reports it as null",
+    refused === null, JSON.stringify(refused && Object.keys(refused)));
+  check("and the value is untouched — this is the whole point of compare-and-swap",
+    (await (await R2.get(k)).text()) === "v1", await (await R2.get(k)).text());
+
+  const won = await R2.put(k, "v2", { onlyIf: { etagMatches: live } });
+  check("the same put with the CURRENT etag goes through",
+    won !== null && (await (await R2.get(k)).text()) === "v2");
+
+  check("etagDoesNotMatch:* refuses to overwrite a key that exists",
+    (await R2.put(k, "v3", { onlyIf: { etagDoesNotMatch: "*" } })) === null,
+    await (await R2.get(k)).text());
+  check("and creates one that does not — create-if-absent, the other half",
+    (await R2.put(`${P}cas-new`, "created", { onlyIf: { etagDoesNotMatch: "*" } })) !== null);
+
+  // The time conditions. They work on a conditional GET and cannot be enforced
+  // on a write by S3, so the write REFUSES rather than accepting a header the
+  // storage ignores — measured: a PUT carrying if-unmodified-since went through
+  // and changed the value.
+  const past = new Date(Date.now() - 3600_000), future = new Date(Date.now() + 3600_000);
+  check("get with uploadedBefore in the future returns the body",
+    (await R2.get(k, { onlyIf: { uploadedBefore: future } }))?.body !== undefined);
+  check("get with uploadedBefore in the past returns an object with NO body, not a throw",
+    (await R2.get(k, { onlyIf: { uploadedBefore: past } }))?.body === undefined);
+  check("get with uploadedAfter in the past returns the body",
+    (await R2.get(k, { onlyIf: { uploadedAfter: past } }))?.body !== undefined);
+  check("get with uploadedAfter in the future returns no body",
+    (await R2.get(k, { onlyIf: { uploadedAfter: future } }))?.body === undefined);
+  const timed = await quiet(() => R2.put(k, "v4", { onlyIf: { uploadedBefore: past } }));
+  check("a time precondition on a PUT is refused at the call site, not ignored",
+    typeof timed?.threw === "string" && timed.threw.includes("uploadedBefore"), JSON.stringify(timed));
+  check("and the refusal names what DOES work instead of just saying no",
+    timed.threw.includes("etagMatches") && timed.threw.includes("etagDoesNotMatch"), timed.threw);
+  check("the value survived the refusal", (await (await R2.get(k)).text()) === "v2");
+}
+
 // ── when S3 itself fails ────────────────────────────────────────────────────
 // Every operation above has a `!res.ok` guard, and until now not one of them
 // could fail: MinIO answers, so the branch was never taken. A shim that returns
