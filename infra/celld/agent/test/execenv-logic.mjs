@@ -98,6 +98,53 @@ check("pi's bash tool receives the command's OUTPUT, not '(no output)'",
 const bfail = await createBashTool().execute("op-bash-2", { command: "echo to-stderr >&2; exit 0" }, undefined, undefined, ctx);
 check("stderr reaches the tool too", JSON.stringify(bfail).includes("to-stderr"), JSON.stringify(bfail).slice(0, 120));
 
+// ── ROUND TRIPS: what a function returns must be what its sibling accepts ───
+// The symlink bug was exactly this shape — canonicalPath produced a path
+// readTextFile then rejected — and five more producers had never been fed back
+// into a consumer at all. Each is an ExecutionEnv method pi's tools call.
+{
+  await env.writeFile("trip/a.txt", "round trip\n");
+
+  const abs = await env.absolutePath("trip/a.txt");
+  const viaAbs = abs.ok ? await env.readTextFile(abs.value) : { ok: false, error: abs.error };
+  check("absolutePath's output reads back", viaAbs.ok && viaAbs.value.includes("round trip"),
+    `${JSON.stringify(abs).slice(0, 70)} -> ${JSON.stringify(viaAbs).slice(0, 70)}`);
+
+  const joined = await env.joinPath(["trip", "a.txt"]);
+  const viaJoin = joined.ok ? await env.readTextFile(joined.value) : { ok: false };
+  check("joinPath's output reads back", viaJoin.ok && viaJoin.value.includes("round trip"),
+    `${JSON.stringify(joined).slice(0, 70)} -> ${JSON.stringify(viaJoin).slice(0, 70)}`);
+
+  const listed = await env.listDir("trip");
+  const entry = listed.ok ? listed.value.find((e) => e.name === "a.txt") : null;
+  const viaList = entry ? await env.readTextFile(entry.path) : { ok: false };
+  check("a listDir entry's `path` reads back — it is what a model is shown and then uses",
+    viaList.ok && viaList.value.includes("round trip"),
+    `${JSON.stringify(entry).slice(0, 80)} -> ${JSON.stringify(viaList).slice(0, 70)}`);
+
+  const tmpDir = await env.createTempDir("rt");
+  check("createTempDir returns an absolute path too", tmpDir.ok && tmpDir.value.startsWith("/"),
+    JSON.stringify(tmpDir).slice(0, 90));
+  const inTmp = tmpDir.ok ? await env.writeFile(`${tmpDir.value}/f.txt`, "in temp\n") : { ok: false };
+  const readTmp = inTmp.ok ? await env.readTextFile(`${tmpDir.value}/f.txt`) : { ok: false };
+  check("createTempDir's path can be written to and read back",
+    readTmp.ok && readTmp.value.includes("in temp"),
+    `${JSON.stringify(tmpDir).slice(0, 70)} -> ${JSON.stringify(readTmp).slice(0, 70)}`);
+
+  // Absolute, and claimed separately because the round trip cannot see it: a
+  // relative temp path still reads back through this env, so only the contract
+  // distinguishes them. A temp file's location must not depend on the caller's
+  // cwd — that is the whole point of asking the env for one.
+  const tmpFile = await env.createTempFile({ prefix: "rt", suffix: ".txt" });
+  check("createTempFile returns an ABSOLUTE path, not one relative to cwd",
+    tmpFile.ok && tmpFile.value.startsWith("/"), JSON.stringify(tmpFile).slice(0, 90));
+  const wrote = tmpFile.ok ? await env.writeFile(tmpFile.value, "temp file\n") : { ok: false };
+  const readBack = wrote.ok ? await env.readTextFile(tmpFile.value) : { ok: false };
+  check("createTempFile's path can be written to and read back",
+    readBack.ok && readBack.value.includes("temp file"),
+    `${JSON.stringify(tmpFile).slice(0, 70)} -> ${JSON.stringify(readBack).slice(0, 70)}`);
+}
+
 // ── absolute paths, which is what pi's own tools hand back ──────────────────
 // Found by npm run conditions: rel()'s absolute branch had no claim. It is not
 // an edge case — pi's edit tool calls canonicalPath, which returns an ABSOLUTE
