@@ -49,6 +49,26 @@ check("and as a stream", typeof got.body?.getReader === "function");
 await R2.put(`${P}doc.json`, JSON.stringify({ ok: true, n: 5 }));
 check("json() parses", (await (await R2.get(`${P}doc.json`)).json()).n === 5);
 
+// ── put() returns an R2Object, get() an R2ObjectBody ────────────────────────
+// The difference is easy to erase by reusing one constructor for both, and a
+// Worker that does `(await bucket.put(...)).text()` on Cloudflare gets a
+// TypeError — so a version that helpfully returns a body here would let code
+// pass locally and fail in production.
+{
+  const written = await R2.put(`${P}shape.txt`, "shape");
+  check("put() returns an object with NO body — that is R2Object, not R2ObjectBody",
+    written.body === undefined && typeof written.text !== "function", JSON.stringify(Object.keys(written)));
+  check("but it still carries the metadata a caller needs",
+    written.key === `${P}shape.txt` && written.size === 5 && written.uploaded instanceof Date,
+    JSON.stringify({ key: written.key, size: written.size }));
+  const read = await R2.get(`${P}shape.txt`);
+  check("get() DOES return a body, which is the whole distinction",
+    typeof read.text === "function" && read.body !== undefined && (await read.text()) === "shape");
+  // And the round trip: put's own key reads back.
+  const viaPutKey = await R2.get(written.key);
+  check("put()'s returned key reads back", (await viaPutKey.text()) === "shape");
+}
+
 // ── the metadata shapes ─────────────────────────────────────────────────────
 const head = await R2.head(`${P}hello.txt`);
 check("head returns an object with NO body", head !== null && head.body === undefined, JSON.stringify(Object.keys(head)));

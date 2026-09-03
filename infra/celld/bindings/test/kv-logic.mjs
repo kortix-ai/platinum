@@ -78,6 +78,23 @@ check("and both are null for a missing key, rather than the call throwing",
 check("a value stored without metadata reports null metadata",
   (await KV.getWithMetadata("greeting")).metadata === null);
 
+// ── metadata survives a read/write round trip ───────────────────────────────
+// A Worker updating a value while keeping its metadata reads it, then writes it
+// back. If getWithMetadata returns a shape put() does not accept, that loses the
+// metadata silently — the write succeeds and the metadata is gone.
+{
+  await KV.put("rt:meta", "v1", { metadata: { owner: "platinum", tags: ["a", "b"], n: 3 } });
+  const first = await KV.getWithMetadata("rt:meta");
+  await KV.put("rt:meta", "v2", { metadata: first.metadata });
+  const second = await KV.getWithMetadata("rt:meta");
+  check("metadata read from getWithMetadata can be written straight back",
+    second.value === "v2" && second.metadata?.owner === "platinum" && second.metadata?.n === 3,
+    JSON.stringify(second));
+  check("and nested structure survives the trip, not just scalars",
+    Array.isArray(second.metadata?.tags) && second.metadata.tags.join(",") === "a,b",
+    JSON.stringify(second.metadata));
+}
+
 // ── the bulk form returns a MAP ─────────────────────────────────────────────
 // A plain object here is the classic "shaped like it" failure: `.get(k)` on it
 // is a TypeError in the caller's code, far from this file.

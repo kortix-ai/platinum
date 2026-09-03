@@ -55,6 +55,40 @@ check("an Expires date in the past is a miss", (await cache.match(req("https://x
 await cache.put(req("https://x/forever"), new Response("no expiry"));
 check("a response with no freshness information is kept", (await cache.match(req("https://x/forever"))) !== undefined);
 
+// ── a Response from match() can be cached again ─────────────────────────────
+// Read-modify-write on a cache is ordinary: match, inspect, put back. match()
+// hands out a Response whose body is a stream, and a put() that consumed it
+// without cloning would store an empty entry — the second read returns nothing
+// and nothing reports an error.
+{
+  await cache.put(req("https://x/rmw"), new Response("original", { headers: { "cache-control": "max-age=300" } }));
+  const got = await cache.match(req("https://x/rmw"));
+  await cache.put(req("https://x/rmw2"), got);
+  const again = await cache.match(req("https://x/rmw2"));
+  // Read the body ONCE into a variable. Consuming it in the condition and then
+  // cloning it for the failure detail throws "Body has already been consumed",
+  // and the crash reporter correctly blamed the suite rather than the cache.
+  const body = again === undefined ? null : await again.text();
+  check("a Response taken from the cache can be put back into it",
+    body === "original", JSON.stringify({ found: again !== undefined, body }));
+
+  // AND put() MUST NOT CONSUME THE CALLER'S RESPONSE. Cloudflare's does not —
+  // it clones internally — and a Worker that caches a response and then returns
+  // it is the ordinary pattern:
+  //
+  //     const res = await fetch(req); await cache.put(req, res); return res;
+  //
+  // Without the clone that returns an empty body to the user, with no error
+  // anywhere. The round-trip claim above cannot see it: the first read succeeds
+  // either way.
+  const fresh = new Response("still readable", { headers: { "cache-control": "max-age=60" } });
+  await cache.put(req("https://x/noconsume"), fresh);
+  let after;
+  try { after = await fresh.text(); } catch (e) { after = `THREW ${String(e?.message ?? e)}`; }
+  check("put() leaves the caller's Response readable — it clones rather than consuming",
+    after === "still readable", JSON.stringify(after).slice(0, 90));
+}
+
 // ── keys, methods and delete ────────────────────────────────────────────────
 check("the query string is part of the key",
   (await cache.match(req("https://x/a?v=2"))) === undefined && (await cache.match(req("https://x/a"))) !== undefined);
