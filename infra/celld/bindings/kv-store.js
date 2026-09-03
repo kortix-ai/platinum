@@ -19,6 +19,25 @@ const TABLE = `CREATE TABLE IF NOT EXISTS kv (
   expires_at INTEGER
 )`;
 
+/** The first string that sorts after every string starting with `prefix`, or null when there is none. */
+export function prefixEnd(prefix) {
+  const cps = [...prefix];
+  for (let i = cps.length - 1; i >= 0; i--) {
+    const cp = cps[i].codePointAt(0);
+    if (cp === 0x10ffff) continue; // already the maximum: carry into the character before it
+    // U+D800..U+DFFF are surrogates and never appear on their own in text.
+    const next = cp + 1 >= 0xd800 && cp + 1 <= 0xdfff ? 0xe000 : cp + 1;
+    return cps.slice(0, i).join("") + String.fromCodePoint(next);
+  }
+  return null; // an empty prefix, or one that is all U+10FFFF: nothing bounds it above
+}
+
+/** The four shapes of the listing query, spelled out rather than concatenated. */
+function listQuery(bounded, paged) {
+  const where = ["key >= ?", ...(bounded ? ["key < ?"] : []), ...(paged ? ["key > ?"] : [])].join(" AND ");
+  return [`SELECT key, expires_at, metadata FROM kv WHERE ${where} ORDER BY key LIMIT ?`];
+}
+
 export class KVStore {
   constructor(state, env) {
     this.state = state;
@@ -82,13 +101,26 @@ export class KVStore {
       // keying on the last name is what makes a page boundary stable when keys
       // are inserted or deleted between calls.
       const after = body.after ?? null;
+      // The upper bound of the prefix range, and the reason it is computed
+      // rather than written as `prefix + "\uffff"`.
+      //
+      // SQLite compares TEXT as UTF-8 bytes. In UTF-8 the order of bytes is the
+      // order of code points, and U+FFFF is not the largest one — every astral
+      // character is above it. So `key < prefix + "\uffff"` silently drops any
+      // key whose next character is an emoji, or anything else outside the BMP.
+      // Measured: six keys put under one prefix, four listed. `list()` with no
+      // prefix returned all six, so the data was there and only the prefix
+      // listing lost it.
+      //
+      // It reads as correct in JS, which is why it survived: JS compares UTF-16
+      // code units, where "a\u{1F30D}" < "a\uffff" is true. SQLite disagrees.
+      //
+      // Incrementing the last code point gives the first string that sorts after
+      // every extension of the prefix — exactly, for any prefix.
+      const end = prefixEnd(prefix);
       const rows = [...this.sql.exec(
-        after === null
-          ? "SELECT key, expires_at, metadata FROM kv WHERE key >= ? AND key < ? ORDER BY key LIMIT ?"
-          : "SELECT key, expires_at, metadata FROM kv WHERE key >= ? AND key < ? AND key > ? ORDER BY key LIMIT ?",
-        ...(after === null
-          ? [prefix, `${prefix}￿`, limit + 1]
-          : [prefix, `${prefix}￿`, after, limit + 1]),
+        ...listQuery(end !== null, after !== null),
+        ...[prefix, ...(end === null ? [] : [end]), ...(after === null ? [] : [after]), limit + 1],
       )];
       const complete = rows.length <= limit;
       const page = complete ? rows : rows.slice(0, limit);

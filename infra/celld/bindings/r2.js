@@ -34,6 +34,66 @@ const HTTP_META = [
 
 const unquote = (etag) => String(etag ?? "").replace(/^(W\/)?"|"$/g, "");
 
+/**
+ * METADATA THAT AN HTTP HEADER CANNOT CARRY.
+ *
+ * On R2 the binding stores metadata directly, so `{ note: "café" }` comes back
+ * as `{ note: "café" }`. Here it has to cross the S3 wire as a header, and a
+ * header cannot carry most of what a JS string can. Measured against MinIO,
+ * before this existed:
+ *
+ *   { note: "a  b" }    403 SignatureDoesNotMatch   (sequential spaces)
+ *   { note: "a\tb" }    403 SignatureDoesNotMatch
+ *   { note: "café" }    403 SignatureDoesNotMatch   (UTF-8 signed, latin-1 sent)
+ *   { note: "  hi  " }  came back "hi"
+ *   { uploadedBy: 1 }   came back as `uploadedby`
+ *
+ * A 403 is the worst of those. It reads as "your credentials are wrong" and
+ * sent an investigation the wrong way once already in this repo, when the real
+ * cause was clock skew. Nothing about the message says "your metadata had two
+ * spaces in it".
+ *
+ * So anything a header cannot carry verbatim rides in ONE extra header as
+ * urlencoded pairs, and the reader puts it back. `h:` is an httpMetadata field,
+ * `c:` a customMetadata key. Entries that ARE header-safe still go across as
+ * plain `x-amz-meta-*`, so an object this writes stays readable to any other S3
+ * client — only the awkward ones move.
+ *
+ * An object written by something else has no pack header and is returned
+ * untouched, which is why this is a marker rather than always-decode: there is
+ * no string a foreign writer can store that this misreads.
+ */
+const PACK_KEY = "platinum-meta-v1";
+/** Printable ASCII, single-spaced, no leading or trailing space — what survives. */
+const HEADER_SAFE_VALUE = /^[\x21-\x7e]+(?: [\x21-\x7e]+)*$/;
+/** RFC 7230 token, and already lowercase, because S3 lowercases what it stores. */
+const HTTP_TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+const safeMetaName = (k) => k !== PACK_KEY && k === k.toLowerCase() && HTTP_TOKEN.test(k);
+const safeMetaValue = (v) => HEADER_SAFE_VALUE.test(v);
+
+/**
+ * An ASCII stand-in for an httpMetadata value, so the header S3 serves to a
+ * browser is still a valid header. The exact value is in the pack; this is what
+ * a direct S3 GET sees. Percent-encoding only the offending characters keeps
+ * `attachment; filename="café.pdf"` recognisable instead of encoding the whole
+ * header into one opaque blob.
+ */
+const asciiFold = (s) => s
+  .replace(/[^\x21-\x7e ]/gu, (c) => { try { return encodeURIComponent(c); } catch { return "?"; } })
+  .replace(/ +/g, " ").trim();
+
+function unpackMeta(headers) {
+  const raw = headers.get(`x-amz-meta-${PACK_KEY}`);
+  if (!raw) return null;
+  const http = {}, custom = {};
+  for (const [k, v] of new URLSearchParams(raw)) {
+    if (k.startsWith("h:")) http[k.slice(2)] = v;
+    else if (k.startsWith("c:")) custom[k.slice(2)] = v;
+  }
+  return { http, custom };
+}
+
 function httpMetaFromHeaders(headers) {
   const meta = {};
   for (const [field, header] of HTTP_META) {
@@ -42,6 +102,7 @@ function httpMetaFromHeaders(headers) {
   }
   const exp = headers.get("expires");
   if (exp) meta.cacheExpiry = new Date(exp);
+  Object.assign(meta, unpackMeta(headers)?.http ?? {});
   return meta;
 }
 
@@ -50,6 +111,8 @@ function customMetaFromHeaders(headers) {
   for (const [k, v] of headers.entries()) {
     if (k.toLowerCase().startsWith("x-amz-meta-")) meta[k.slice("x-amz-meta-".length)] = v;
   }
+  delete meta[PACK_KEY];
+  Object.assign(meta, unpackMeta(headers)?.custom ?? {});
   return meta;
 }
 
@@ -250,11 +313,23 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
     async put(key, value, options = {}) {
       const bytes = await toBytes(value);
       const headers = {};
+      const pack = new URLSearchParams();
       for (const [field, header] of HTTP_META) {
-        if (options.httpMetadata?.[field]) headers[header] = options.httpMetadata[field];
+        if (!options.httpMetadata?.[field]) continue;
+        const v = String(options.httpMetadata[field]);
+        if (safeMetaValue(v)) { headers[header] = v; continue; }
+        // A real header, so it gets an ASCII stand-in rather than being hidden.
+        headers[header] = asciiFold(v);
+        pack.append(`h:${field}`, v);
       }
       if (options.httpMetadata?.cacheExpiry) headers.expires = new Date(options.httpMetadata.cacheExpiry).toUTCString();
-      for (const [k, v] of Object.entries(options.customMetadata ?? {})) headers[`x-amz-meta-${k}`] = String(v);
+      for (const [k, v] of Object.entries(options.customMetadata ?? {})) {
+        const s = String(v);
+        if (safeMetaName(k) && safeMetaValue(s)) headers[`x-amz-meta-${k}`] = s;
+        else pack.append(`c:${k}`, s);
+      }
+      const packed = pack.toString();
+      if (packed) headers[`x-amz-meta-${PACK_KEY}`] = packed;
       headers["content-length"] = String(bytes.length);
 
       const res = await call("PUT", objectUrl(key), { headers, body: bytes });

@@ -11,6 +11,7 @@
 //   `uploaded` is a Date, `etag` is unquoted and `httpEtag` is quoted
 //   list() reports `truncated` and `delimitedPrefixes`, not S3's spelling
 import { r2Bucket } from "../r2.js";
+import { signRequest } from "../sigv4.js";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const ENDPOINT = process.env.S3_ENDPOINT ?? "http://127.0.0.1:19000";
@@ -119,6 +120,86 @@ check("httpMetadata comes back as R2's field names", withMeta.httpMetadata.conte
 check("cacheControl survives the round trip", withMeta.httpMetadata.cacheControl === "max-age=60", JSON.stringify(withMeta.httpMetadata));
 check("customMetadata rides as x-amz-meta-* and comes back keyed plainly",
   withMeta.customMetadata.owner === "platinum" && withMeta.customMetadata.tier === "gold", JSON.stringify(withMeta.customMetadata));
+// METADATA A HEADER CANNOT CARRY. On R2 the binding stores these directly, so
+// whatever string goes in comes back out. Here it crosses the S3 wire, and
+// measured against MinIO before this was handled: two spaces, a tab, or any
+// non-ASCII character in a value answered 403 SignatureDoesNotMatch — which
+// reads as "your credentials are wrong" and says nothing about metadata. A
+// mixed-case key came back lowercased; a key with a space threw from fetch.
+{
+  const awkward = {
+    "two  spaces": "a  b",
+    "a\ttab": "x\ty",
+    "non-ASCII": "café \u{1F30D}",
+    "kept spaces": "  hi  ",
+    "empty": "",
+    "MixedCaseKey": "v",
+    "a key with spaces": "v",
+    "unicode-key-café": "v",
+  };
+  await R2.put(`${P}awkward`, "V", { customMetadata: awkward });
+  const back = await R2.head(`${P}awkward`);
+  const differs = Object.entries(awkward).filter(([k, v]) => back.customMetadata[k] !== v);
+  check("every customMetadata key and value round-trips EXACTLY, whatever is in it",
+    differs.length === 0, `differed: ${JSON.stringify(differs.map(([k]) => [k, back.customMetadata[k]]))}`);
+  const got = await R2.get(`${P}awkward`);
+  check("and get() reports the same metadata as head()",
+    JSON.stringify(got.customMetadata) === JSON.stringify(back.customMetadata),
+    `${JSON.stringify(got.customMetadata)} vs ${JSON.stringify(back.customMetadata)}`);
+  check("the header carrying them does not leak in as a metadata key of its own",
+    !Object.keys(back.customMetadata).some((k) => k.includes("platinum-meta")),
+    JSON.stringify(Object.keys(back.customMetadata)));
+}
+
+// An httpMetadata field is a REAL header, so it has two jobs at once: the
+// binding must hand back the exact string, and what S3 serves to a browser must
+// still be a valid ASCII header rather than raw UTF-8 bytes.
+{
+  const cd = 'attachment; filename="café.pdf"';
+  await R2.put(`${P}disp`, "V", { httpMetadata: { contentDisposition: cd, contentType: "text/plain" } });
+  const back = await R2.head(`${P}disp`);
+  check("a non-ASCII contentDisposition round-trips through the binding exactly",
+    back.httpMetadata.contentDisposition === cd, JSON.stringify(back.httpMetadata.contentDisposition));
+  const url = `${ENDPOINT}/${BUCKET}/${P}disp`;
+  const signed = await signRequest({ method: "HEAD", url, headers: {}, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1", service: "s3" });
+  const wire = await fetch(url, { method: "HEAD", headers: signed });
+  const served = wire.headers.get("content-disposition") ?? "";
+  check("and what S3 serves is ASCII, so the header itself stays valid",
+    /^[\x20-\x7e]*$/.test(served) && served.includes("filename="), JSON.stringify(served));
+  check("a header-safe value still crosses as a plain x-amz-meta-*, readable by any S3 client",
+    wire.headers.get("content-type") === "text/plain", JSON.stringify(wire.headers.get("content-type")));
+}
+
+// SIGNING, one level below the shim. The pack means R2 no longer puts an
+// awkward value in a header at all, so nothing above would notice if the
+// canonical request went back to signing header values verbatim. It matters
+// anyway: SigV4 says collapse sequential whitespace in a header value, S3 does,
+// and a signer that does not sends one string and is checked against another.
+// The failure is a bare 403 SignatureDoesNotMatch — the message that already
+// cost this repo two cycles when the real cause was clock skew.
+{
+  const url = `${ENDPOINT}/${BUCKET}/${P}sig`;
+  const send = async (value) => {
+    const headers = { "x-amz-meta-t": value, "content-length": "1" };
+    const signed = await signRequest({ method: "PUT", url, headers, body: new TextEncoder().encode("V"),
+      accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1", service: "s3" });
+    return (await fetch(url, { method: "PUT", headers: signed, body: "V" })).status;
+  };
+  check("a raw signed request with two spaces in a header value is accepted, not 403",
+    (await send("a  b")) === 200, `status ${await send("a  b")}`);
+  check("and one with a tab is too", (await send("a\tb")) === 200, `status ${await send("a\tb")}`);
+}
+
+// The pack is a marker, not always-on decoding: an object written by anything
+// else has no pack header and must come back byte for byte — including a value
+// that merely LOOKS urlencoded.
+{
+  await R2.put(`${P}foreign`, "V", { customMetadata: { note: "a%20b+c" } });
+  check("a plain value that looks urlencoded is NOT decoded",
+    (await R2.head(`${P}foreign`)).customMetadata.note === "a%20b+c",
+    JSON.stringify((await R2.head(`${P}foreign`)).customMetadata));
+}
+
 // cacheExpiry: an `expires` header parsed into a Date on read, and written back
 // out by writeHttpMetadata. Both branches were unexercised — found by
 // npm run conditions.

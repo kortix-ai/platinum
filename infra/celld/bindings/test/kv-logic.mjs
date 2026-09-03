@@ -10,7 +10,7 @@
 //
 // Every claim below is a documented Cloudflare behaviour, not an invention.
 import { kvNamespace } from "../kv.js";
-import { KVStore } from "../kv-store.js";
+import { KVStore, prefixEnd } from "../kv-store.js";
 import { makeNamespace } from "./do-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
@@ -169,6 +169,106 @@ check("keys come back in lexicographic order",
   (await KV.list({ prefix: "page:" })).keys.map((k) => k.name).join(",") ===
   ["00","01","02","03","04","05","06"].map((n) => `page:${n}`).join(","));
 check("a prefix only matches that prefix", (await KV.list({ prefix: "page:0" })).keys.length === 7);
+
+// A PREFIX RANGE IS BOUNDED IN SQLITE'S ORDER, NOT JAVASCRIPT'S.
+//
+// The store lists a prefix as `key >= prefix AND key < <end>`. SQLite compares
+// TEXT as UTF-8 bytes, where byte order is code-point order and U+FFFF is not
+// the largest code point — every emoji is above it. A `prefix + "￿"` bound
+// therefore drops those keys, while reading as obviously correct in JS, which
+// compares UTF-16 code units and puts "\u{1F30D}" below "￿".
+//
+// Measured before the fix: six keys under one prefix, four listed. `list()` with
+// no prefix returned all six, so the keys were stored — only the prefix listing
+// lost them, silently, for exactly the users whose keys contain an emoji.
+{
+  const wide = ["w/plain", "w/z", "w/￾-just-below-the-old-bound", "w/é-latin", "w/\u{1F30D}-astral", "w/\u{10FFFD}-near-the-top"];
+  for (const k of wide) await KV.put(k, "v");
+  const names = (await KV.list({ prefix: "w/" })).keys.map((k) => k.name);
+  check("a prefix listing includes keys with an astral character right after the prefix",
+    wide.every((k) => names.includes(k)),
+    `missing ${JSON.stringify(wide.filter((k) => !names.includes(k)))}`);
+  // Sorted by CODE POINT, which is what UTF-8 byte order is — and not what JS's
+  // `<` gives, since that compares UTF-16 units and puts an emoji below U+FFFE.
+  // Getting this comparator wrong is the same mistake as the bound itself.
+  const byCodePoint = (a, b) => {
+    const A = [...a], B = [...b];
+    for (let i = 0; i < Math.max(A.length, B.length); i++) {
+      const x = A[i]?.codePointAt(0) ?? -1, y = B[i]?.codePointAt(0) ?? -1;
+      if (x !== y) return x - y;
+    }
+    return 0;
+  };
+  const expected = [...wide].sort(byCodePoint);
+  check("and lists them in SQLite's order, which is code-point order",
+    names.join(",") === expected.join(","), `${JSON.stringify(names)} vs ${JSON.stringify(expected)}`);
+  check("a prefix that is itself astral bounds correctly",
+    (await KV.put("\u{1F30D}/one", "v"), (await KV.list({ prefix: "\u{1F30D}/" })).keys.map((k) => k.name).join(",")) === "\u{1F30D}/one",
+    JSON.stringify((await KV.list({ prefix: "\u{1F30D}/" })).keys.map((k) => k.name)));
+  const bounded = await KV.list({ prefix: "w/", limit: 2 });
+  check("and paging through that range still terminates and reaches every key",
+    bounded.keys.length === 2 && bounded.list_complete === false,
+    JSON.stringify(bounded.keys.map((k) => k.name)));
+  let seen = [], cur;
+  for (let i = 0; i < 10; i++) {
+    const pg = await KV.list({ prefix: "w/", limit: 2, ...(cur ? { cursor: cur } : {}) });
+    seen.push(...pg.keys.map((k) => k.name));
+    if (pg.list_complete) break;
+    cur = pg.cursor;
+  }
+  check("paging a prefix range returns every key exactly once",
+    seen.length === wide.length && wide.every((k) => seen.filter((x) => x === k).length === 1),
+    JSON.stringify(seen));
+  // The cursor is that last key, base64'd. btoa takes a BYTE string, so doing it
+  // directly threw InvalidCharacterError the moment a page ended on a key with
+  // an emoji in it — the caller got an exception, not a page.
+  const mid = await KV.list({ prefix: "w/", limit: 4 });
+  check("a cursor survives a page ending on a key that is not Latin-1",
+    typeof mid.cursor === "string" && mid.cursor.length > 0, JSON.stringify(mid.cursor));
+  check("and resuming from it returns the keys after that one, unmangled",
+    (await KV.list({ prefix: "w/", cursor: mid.cursor })).keys.map((k) => k.name).join(",") ===
+      expected.slice(4).join(","),
+    JSON.stringify((await KV.list({ prefix: "w/", cursor: mid.cursor })).keys.map((k) => k.name)));
+
+  // Two edges of computing that bound, both reachable because a KV key is any
+  // UTF-8 string. U+D7FF is the last code point before the surrogate block, so
+  // incrementing it lands in a hole where no character lives; U+10FFFF is the
+  // last code point there is, so incrementing it is not a code point at all and
+  // the carry has to fall back to "no upper bound".
+  for (const k of ["퟿", "퟿a", "퟿\u{1F30D}"]) await KV.put(k, "v");
+  check("a prefix ending just below the surrogate block lists its keys",
+    (await KV.list({ prefix: "퟿" })).keys.length === 3,
+    JSON.stringify((await KV.list({ prefix: "퟿" })).keys.map((k) => k.name)));
+  for (const k of ["\u{10FFFF}", "\u{10FFFF}a"]) await KV.put(k, "v");
+  check("and a prefix ending at the highest code point there is has no upper bound, rather than throwing",
+    (await KV.list({ prefix: "\u{10FFFF}" })).keys.length === 2,
+    JSON.stringify((await KV.list({ prefix: "\u{10FFFF}" })).keys.map((k) => k.name)));
+
+  // The bound itself, checked as a value rather than through SQLite — because
+  // what a storage engine does with a LONE SURROGATE is its own business, and a
+  // claim that depends on that is a claim about node:sqlite rather than about
+  // this code. The property is engine-independent: the bound must be a
+  // well-formed string, and it must sort after every extension of the prefix in
+  // code-point order. Incrementing U+D7FF lands in the surrogate block and
+  // breaks the first half of that.
+  const wellFormed = (x) => x === null || !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(x);
+  const above = (bound, str) => bound === null || byCodePoint(bound, str) > 0;
+  const edges = ["퟿", "a", "\u{1F30D}", "", "\u{10FFFF}", "z\u{10FFFF}"];
+  const illFormed = edges.filter((pre) => !wellFormed(prefixEnd(pre)));
+  check("the computed bound is always a well-formed string, never a lone surrogate",
+    illFormed.length === 0, `ill-formed for ${JSON.stringify(illFormed.map((p) => [p, prefixEnd(p)]))}`);
+  const notAbove = edges.flatMap((pre) => ["", "a", "\u{1F30D}", "\u{10FFFF}", "￿"]
+    .map((suf) => [pre, pre + suf]))
+    .filter(([pre, full]) => !above(prefixEnd(pre), full));
+  check("and it sorts above every extension of its prefix, in code-point order",
+    notAbove.length === 0, JSON.stringify(notAbove));
+
+  // An empty prefix has no upper bound at all, which is a different branch.
+  const everything = (await KV.list({})).keys.map((k) => k.name);
+  check("an unbounded listing still sees the astral keys too",
+    wide.every((k) => everything.includes(k)),
+    `missing ${JSON.stringify(wide.filter((k) => !everything.includes(k)))}`);
+}
 check("a limit outside 1..1000 is rejected", /between 1 and 1000/.test(await threw(() => KV.list({ limit: 0 })) ?? ""));
 check("list carries metadata when a key has it",
   (await KV.list({ prefix: "withmeta" })).keys[0].metadata.owner === "platinum");

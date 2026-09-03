@@ -180,7 +180,13 @@ export function kvNamespace(ns, name = "default") {
       if (!Number.isFinite(limit) || limit < 1 || limit > MAX_LIST) {
         throw new TypeError(`Invalid limit of ${options.limit}. Please specify an integer between 1 and ${MAX_LIST}.`);
       }
-      const after = options.cursor ? atob(options.cursor) : null;
+      // The cursor is the last key of the page, base64'd — via UTF-8, not
+      // btoa'd directly. btoa takes a byte string, so any key holding a
+      // character above U+00FF made it THROW InvalidCharacterError: a listing
+      // that paginated over a key with an emoji in it crashed the caller
+      // instead of returning a page. Found by listing a prefix range that
+      // contained one.
+      const after = options.cursor ? dec.decode(b64.to(options.cursor)) : null;
       const r = await call("/list", { prefix: options.prefix ?? "", limit, after });
       const keys = r.keys.map((k) => ({
         name: k.name,
@@ -191,7 +197,7 @@ export function kvNamespace(ns, name = "default") {
       // cursor ABSENT rather than null when the listing is done.
       return r.complete
         ? { keys, list_complete: true, cacheStatus: null }
-        : { keys, list_complete: false, cursor: btoa(r.last), cacheStatus: null };
+        : { keys, list_complete: false, cursor: b64.from(enc.encode(r.last)), cacheStatus: null };
     },
   };
 }

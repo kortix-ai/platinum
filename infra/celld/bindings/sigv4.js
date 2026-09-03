@@ -51,7 +51,11 @@ export async function signRequest({ method, url, headers = {}, body, accessKeyId
   const payloadHash = body === undefined || body === null ? EMPTY_SHA256 : await sha256(body);
 
   const h = {};
-  for (const [k, v] of Object.entries(headers)) h[k.toLowerCase()] = String(v).trim();
+  // Trimmed AND inner runs of whitespace collapsed, which the spec requires and
+  // this did not do. S3 canonicalises the value it receives that way, so any
+  // header carrying two spaces — `x-amz-meta-note: a  b` — signed one string and
+  // was verified against another, and came back 403 SignatureDoesNotMatch.
+  for (const [k, v] of Object.entries(headers)) h[k.toLowerCase()] = String(v).trim().replace(/[ \t]+/g, " ");
   h.host = u.host;
   h["x-amz-date"] = amzDate;
   h["x-amz-content-sha256"] = payloadHash;
