@@ -27,7 +27,7 @@ const HERE = new URL("..", import.meta.url).pathname;
 // rather than surviving.
 // The mapping lives in suite-map.mjs, shared with mutate-conditions, which had
 // this defect rather than this comment.
-import { UNAUDITED, suitesFor } from "./suite-map.mjs";
+import { UNAUDITED, canary, suitesFor } from "./suite-map.mjs";
 
 // Single-line throws only. A multi-line one cannot be removed by deleting a
 // line without breaking the parse, and a mutation that fails to compile proves
@@ -77,6 +77,22 @@ async function suitesPass(SUITES) {
   return true;
 }
 
+/**
+ * Break the file completely and check that the chosen suites notice.
+ *
+ * Every wrong finding these tools have produced came from running suites that
+ * could not reach the mutated code. A survivor then means "nothing ran", which
+ * is indistinguishable in the output from "nothing depends on it". This makes
+ * them distinguishable.
+ */
+async function canaryFails(target, original, suites) {
+  writeFileSync(target, canary(original));
+  const noticed = !(await suitesPass(suites));
+  writeFileSync(target, original);
+  return noticed;
+}
+
+const unverified = [];
 const survivors = [];
 let mutated = 0;
 
@@ -84,6 +100,11 @@ for (const file of sources) {
   const path = `${HERE}${file}`;
   const original = readFileSync(path, "utf8");
   const suites = suitesFor(path);
+  if (throwSpans(original).length && !(await canaryFails(path, original, suites))) {
+    unverified.push({ file, suites });
+    process.stdout.write("?");
+    continue;
+  }
   for (const [from, to] of throwSpans(original)) {
     const mutant = `${original.slice(0, from)}/* guard removed by mutate-guards */;${original.slice(to)}`;
     writeFileSync(path, mutant);

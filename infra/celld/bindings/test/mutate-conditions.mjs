@@ -25,7 +25,7 @@ const HERE = new URL("..", import.meta.url).pathname;
 // Every source in the package, not one file: the bindings are small enough to
 // audit whole, and the stores are where the conditionals live.
 import { readdirSync } from "node:fs";
-import { UNAUDITED, suitesFor } from "./suite-map.mjs";
+import { UNAUDITED, canary, suitesFor } from "./suite-map.mjs";
 // The suite list used to be typed out here, and left out r2-logic — so all
 // forty-odd conditions in r2.js were reported as survivors when nothing that
 // covers them had been run. Derived from imports now, per file, which also
@@ -69,13 +69,34 @@ async function suitesPass(SUITES) {
   return true;
 }
 
+/**
+ * Break the file completely and check that the chosen suites notice.
+ *
+ * Every wrong finding these tools have produced came from running suites that
+ * could not reach the mutated code. A survivor then means "nothing ran", which
+ * is indistinguishable in the output from "nothing depends on it". This makes
+ * them distinguishable.
+ */
+async function canaryFails(target, original, suites) {
+  writeFileSync(target, canary(original));
+  const noticed = !(await suitesPass(suites));
+  writeFileSync(target, original);
+  return noticed;
+}
+
 const survivors = [];
 const explained = [];
+const unverified = [];
 let mutated = 0, unbuildable = 0;
 
 for (const TARGET of TARGETS) {
  const original = readFileSync(TARGET, "utf8");
  const suites = suitesFor(TARGET);
+ if (!(await canaryFails(TARGET, original, suites))) {
+   unverified.push({ file: TARGET.split("/").pop(), suites });
+   process.stdout.write("?");
+   continue;
+ }
  for (const [from, to] of conditionSpans(original)) {
   const cond = original.slice(from, to).replace(/\s+/g, " ").trim();
   // `if (false)` on a condition that is already constant proves nothing.
@@ -106,6 +127,12 @@ for (const TARGET of TARGETS) {
 }
 
 console.log(`\n\n  ${mutated} conditions disabled, ${unbuildable} unbuildable, ${survivors.length} survived\n`);
+if (unverified.length) {
+  console.log("  NOT AUDITED — a module that throws on load did not fail these suites, so the");
+  console.log("  mapping is wrong and any survivor from this file would be noise:\n");
+  for (const u of unverified) console.log(`    ${u.file}  (${u.suites.join(", ") || "none"})`);
+  console.log("");
+}
 if (survivors.length === 0) console.log("  every conditional guard in the bindings is required by a claim, or explained below.");
 else {
   console.log("  SURVIVORS — disabling these breaks no claim. Read, do not just count:\n");

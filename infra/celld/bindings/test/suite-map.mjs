@@ -52,3 +52,18 @@ export function suitesFor(sourceFile) {
   const hits = ALL_SUITES.filter((s) => reaches(s, sourceFile));
   return hits.length ? hits : ALL_SUITES;
 }
+
+/**
+ * A mutation so total that the chosen suites MUST notice it.
+ *
+ * The mapping above is derived, which is better than typed, and still only a
+ * claim about what imports what. If it is wrong the auditors report covered
+ * code as untested and the output looks exactly the same as a real finding —
+ * the failure this file was written for, one level up.
+ *
+ * So before a file's results are believed, the file is broken completely: a
+ * module that throws the moment it loads. If the suites do not fail, nothing
+ * that runs them touches this file, and its survivors are noise rather than
+ * findings.
+ */
+export const canary = (src) => `throw new Error("audit canary");\n${src}`;

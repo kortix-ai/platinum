@@ -25,48 +25,17 @@ const HERE = new URL("..", import.meta.url).pathname;
 // EVERY SOURCE, not only the worker. worker.js was audited first because it had
 // zero throws and so was invisible to mutate-guards; the other eleven files
 // carry 61 more conditions that had never been audited either.
+//
+// And two files that are not under src/ at all. daemon/server.js is the tool
+// daemon every remote ExecutionEnv talks to, celldctl.mjs is what deploys a
+// cell — 878 lines between them, both with suites, neither ever audited,
+// because TARGETS was a readdir of one directory.
 import { readdirSync } from "node:fs";
-const TARGETS = readdirSync(`${HERE}src`).filter((f) => f.endsWith(".js")).map((f) => `${HERE}src/${f}`);
-// WHICH SUITES ACTUALLY EXERCISE WHICH SOURCE — DERIVED, NOT DECLARED.
-//
-// This was a hand-written map, and it was wrong within one run: execenv.js was
-// mapped to three suites and the abort-signal branches are exercised only by
-// cancel-logic, which was not among them. Both were reported as survivors —
-// false ones, produced by the optimisation itself. A suite that is not run
-// cannot fail, and that is the whole defect these auditors exist to find.
-//
-// So the mapping is computed from the imports instead. A suite reaches a source
-// if it imports it, directly or through another module; importing
-// dist/worker.js reaches EVERY src file, because that is what the bundle
-// contains. A source nothing imports runs every suite, which is slow and
-// correct rather than fast and wrong.
-function suitesFor(sourceFile) {
-  const reaches = (suite) => {
-    const seen = new Set();
-    const walk = (file) => {
-      if (seen.has(file)) return false;
-      seen.add(file);
-      let text;
-      try { text = readFileSync(file, "utf8"); } catch { return false; }
-      // The bundle contains every source, so importing it reaches all of them.
-      if (/["']\.\.\/dist\/worker\.js["']/.test(text) && sourceFile.startsWith(`${HERE}src/`)) return true;
-      for (const m of text.matchAll(/from\s+["'](\.[^"']+)["']/g)) {
-        const target = new URL(m[1], `file://${file}`).pathname;
-        if (target === sourceFile) return true;
-        if (walk(target)) return true;
-      }
-      return false;
-    };
-    return walk(`${HERE}test/${suite}`);
-  };
-  const hits = ALL_SUITES.filter(reaches);
-  return hits.length ? hits : ALL_SUITES;
-}
-
-const ALL_SUITES = [
-  "cell-logic.mjs", "archive-logic.mjs", "meter-logic.mjs", "skills-logic.mjs", "cancel-logic.mjs",
-  "execenv-logic.mjs", "execenv-platinum.mjs", "ledger-parity.mjs", "opid-identity.mjs",
-  "compaction-logic.mjs", "model-logic.mjs", "platinum-shapes.mjs", "atob-shim.mjs",
+import { ALL_SUITES, canary, nodeArgsFor, suitesFor, wasDeclared } from "./suite-map.mjs";
+const TARGETS = [
+  ...readdirSync(`${HERE}src`).filter((f) => f.endsWith(".js")).map((f) => `${HERE}src/${f}`),
+  `${HERE}daemon/server.js`,
+  `${HERE}celldctl.mjs`,
 ];
 
 /** Every `if (` at the start of a statement, with the span of its condition. */
@@ -103,7 +72,7 @@ async function build() {
 
 async function suitesPass(suites) {
   for (const s of suites) {
-    try { await run(process.execPath, [`test/${s}`], { cwd: HERE, timeout: 180_000 }); }
+    try { await run(process.execPath, [...nodeArgsFor(s), `test/${s}`], { cwd: HERE, timeout: 180_000 }); }
     catch { return false; }
   }
   return true;
@@ -121,11 +90,44 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { putBa
 process.on("exit", putBack);
 
 const survivors = [];
+const unverified = [];
 let mutated = 0, unbuildable = 0;
+
+/**
+ * Before trusting a file's suite list, break the file completely and check that
+ * the list NOTICES.
+ *
+ * Every wrong finding this tool has produced came from running suites that
+ * could not reach the mutated code — a survivor then means "nothing ran", not
+ * "nothing depends on it", and the two are indistinguishable in the output. A
+ * canary makes them distinguishable: if a module that throws on load does not
+ * fail these suites, the mapping is wrong and this file's results are dropped
+ * rather than reported.
+ *
+ * It matters most for daemon/server.js and celldctl.mjs, whose suites are
+ * declared by hand because they are SPAWNED rather than imported. Those are
+ * exactly the entries that could rot silently.
+ */
+async function canaryFails(target, original, suites) {
+  writeFileSync(target, canary(original));
+  const built = await build();
+  const noticed = built ? !(await suitesPass(suites)) : true;
+  writeFileSync(target, original);
+  await build();
+  return noticed;
+}
 
 for (const TARGET of TARGETS) {
  const original = readFileSync(TARGET, "utf8");
  const suites = suitesFor(TARGET);
+ inFlight = { file: TARGET, original };
+ const verified = await canaryFails(TARGET, original, suites);
+ inFlight = null;
+ if (!verified) {
+   unverified.push({ file: TARGET.slice(HERE.length), suites, declared: wasDeclared(TARGET) });
+   process.stdout.write("?");
+   continue;
+ }
  for (const [from, to] of conditionSpans(original)) {
   const cond = original.slice(from, to).replace(/\s+/g, " ").trim();
   // `if (false)` on a condition that is already constant proves nothing.
@@ -139,7 +141,7 @@ for (const TARGET of TARGETS) {
   inFlight = null;
   if (survived) {
     const line = original.slice(0, from).split("\n").length;
-    survivors.push({ file: TARGET.split("/").pop(), line, cond: cond.slice(0, 88) });
+    survivors.push({ file: TARGET.slice(HERE.length), line, cond: cond.slice(0, 88) });
   }
   process.stdout.write(survived ? "!" : ".");
  }
@@ -147,9 +149,15 @@ for (const TARGET of TARGETS) {
 await build();
 
 console.log(`\n\n  ${mutated} conditions disabled, ${unbuildable} unbuildable, ${survivors.length} survived\n`);
+if (unverified.length) {
+  console.log("  NOT AUDITED — a module that throws on load did not fail these suites, so the");
+  console.log("  mapping is wrong and any survivor from this file would be noise:\n");
+  for (const u of unverified) console.log(`    ${u.file}  (${u.declared ? "declared" : "derived"}: ${u.suites.join(", ") || "none"})`);
+  console.log("");
+}
 if (survivors.length === 0) console.log("  every conditional guard in the agent sources is required by a claim.");
 else {
   console.log("  SURVIVORS — disabling these breaks no claim. Read, do not just count:\n");
-  for (const s of survivors) console.log(`    src/${s.file}:${s.line}\n      if (${s.cond})`);
+  for (const s of survivors) console.log(`    ${s.file}:${s.line}\n      if (${s.cond})`);
 }
 process.exit(0);
