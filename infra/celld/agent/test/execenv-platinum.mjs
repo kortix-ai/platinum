@@ -135,6 +135,29 @@ catch (e) { b = { threw: String(e?.message ?? e) }; }
 check("pi's bash tool runs over Platinum's /exec, in the env's cwd",
   JSON.stringify(b).includes("made by pi"), JSON.stringify(b).slice(0, 140));
 
+// ── the read paths that had no error claim ──────────────────────────────────
+// Found by npm run conditions. readTextFile's failure is claimed above;
+// readTextLines and readBinaryFile have the SAME check and neither was reached,
+// and fileInfo was only ever tested on success. These are the calls pi's own
+// tools make — a read that returns ok(undefined) instead of a FileError hands
+// the edit tool a file it thinks is empty, and it writes that back.
+{
+  const lines = await env.readTextLines("src/main.py", { maxLines: 2 });
+  check("readTextLines returns the file's lines", lines.ok && Array.isArray(lines.value) && lines.value.length > 0,
+    JSON.stringify(lines).slice(0, 110));
+  const missingLines = await env.readTextLines("src/no-such-file.py");
+  check("and a missing file is a not_found FileError, not an empty list",
+    !missingLines.ok && missingLines.error?.code === "not_found", JSON.stringify(missingLines).slice(0, 120));
+
+  const missingBin = await env.readBinaryFile("src/no-such-file.py");
+  check("readBinaryFile fails the same way rather than returning zero bytes",
+    !missingBin.ok && missingBin.error?.code === "not_found", JSON.stringify(missingBin).slice(0, 120));
+
+  const missingInfo = await env.fileInfo("src/no-such-file.py");
+  check("fileInfo on a missing path is a not_found FileError — pi's edit tool gates on this",
+    !missingInfo.ok && missingInfo.error?.code === "not_found", JSON.stringify(missingInfo).slice(0, 120));
+}
+
 // ── stderr reaches the tool, not only stdout ────────────────────────────────
 // Found by npm run conditions: the `if (r.stderr && options.onStderr)` branch
 // had no claim behind it on this path. Its SIBLING was a real bug — pi's bash
