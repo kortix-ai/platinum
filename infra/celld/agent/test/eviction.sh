@@ -120,9 +120,25 @@ sleep 2
 prompt "$S2" "after reconnect"
 wait $P2 2>/dev/null
 RE=$(cat /tmp/reconnect.json)
-echo "$RE" | grep -qE '"events":\[[^]]*turn' \
-  && pass "A FRESH SOCKET RECEIVES EVENTS from the rebuilt cell — reconnecting is the mitigation" \
-  || fail "even a fresh socket saw no turn events: ${RE}"
+# THREE OUTCOMES, NOT TWO. "the socket saw no events" conflated a real failure
+# with the socket never having connected — and the second happens when the node
+# is still rebuilding cells after the eviction storm above. One retry, then a
+# claim that names which of the two it was.
+if echo "$RE" | grep -q '"opened":false'; then
+  node test/evict-probe.mjs "$PORT" "$S2" 9000 > /tmp/reconnect.json 2>&1 &
+  P3=$!
+  sleep 2
+  prompt "$S2" "after reconnect retry"
+  wait $P3 2>/dev/null
+  RE=$(cat /tmp/reconnect.json)
+fi
+if echo "$RE" | grep -q '"opened":false'; then
+  fail "the fresh socket never CONNECTED, twice — the node is not accepting sockets: ${RE}"
+elif echo "$RE" | grep -qE '"events":\[[^]]*turn'; then
+  pass "A FRESH SOCKET RECEIVES EVENTS from the rebuilt cell — reconnecting is the mitigation"
+else
+  fail "the fresh socket connected but saw no turn events: ${RE}"
+fi
 
 echo "== 4d. IDLE eviction, with the control inside the same node =="
 # celldctl carried a note saying idle eviction "did nothing at

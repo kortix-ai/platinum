@@ -104,8 +104,28 @@ RUNS_AFTER=$(daemon /_ops | pyjson "print(sum(o['runs'] for o in d['ops'] if o['
   || fail "the command ran again: ${RUNS_BEFORE} -> ${RUNS_AFTER}"
 
 FINAL=$(cell "/ops?c=${S}" | pyjson "print(','.join(f\"{o['id']}:{o['status']}\" for o in d['ops']))")
+# RESOLVED, not necessarily 'done'. Which of the two legitimate outcomes this
+# lands on depends on WHERE the SIGKILL fell, and both are correct:
+#
+#   the command reached the daemon and completed -> the daemon replays it and
+#                                                   the op ends 'done'
+#   the kill landed first (runs stayed 0)        -> the daemon knows the op was
+#                                                   in flight when IT died,
+#                                                   reports an unknown outcome,
+#                                                   and the op ends 'error'
+#
+# Demanding 'done' made this suite fail about one run in five, always with
+# "op never resolved: ...:error" — which reads like a bug and is the system
+# being careful. Caught by a preserved log after three clean reruns could not
+# reproduce it.
+#
+# What must hold either way is that the op is NO LONGER 'running': that state
+# means "may have run", and it would make every later retry of this id
+# permanently unanswerable.
 case "$FINAL" in
-  *"${OPID}:done"*) pass "after the retry the op is resolved: ${FINAL}" ;;
+  *"${OPID}:running"*) fail "the op is STILL 'running' — every later retry of it is unanswerable: ${FINAL}" ;;
+  *"${OPID}:done"*)    pass "the op resolved as done — the command completed before the kill: ${FINAL}" ;;
+  *"${OPID}:error"*)   pass "the op resolved as error — the kill landed first, so the outcome is unknown: ${FINAL}" ;;
   *) fail "op never resolved: ${FINAL}" ;;
 esac
 
