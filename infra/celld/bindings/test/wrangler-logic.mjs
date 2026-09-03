@@ -6,6 +6,7 @@
 // out loud rather than dropped. A silent drop is the worst outcome — the Worker
 // deploys and then fails at the first use of a binding nobody said was missing.
 import { MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
+import { parseJsonc } from "../build.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
@@ -88,6 +89,36 @@ check("$schema is dropped silently — it is a hint to editors, not a binding",
 check("a KV entry with no binding is rejected", /binding/.test(threw(() => translate({ ...base, kv_namespaces: [{ id: "x" }] })) ?? ""));
 check("an R2 entry with no bucket_name is rejected", /bucket_name/.test(threw(() => translate({ ...base, r2_buckets: [{ binding: "B" }] })) ?? ""));
 check("a producer with no queue is rejected", /queue/.test(threw(() => translate({ ...base, queues: { producers: [{ binding: "Q" }] } })) ?? ""));
+
+// ── the file is JSONC, and both of its passes must respect a string ─────────
+// Wrangler allows comments and trailing commas, so the reader strips them. The
+// hazard is that a `,` or a `//` inside a string value is not syntax, and a
+// stripper that does not know the difference edits the user's data. The
+// trailing-comma pass used to do exactly that, and the damage was invisible:
+// a regex quantifier `{2,}` came out as `{2}` — still valid JSON, still a
+// deployable config, matching something else entirely in production.
+const jvar = (src) => Object.values(parseJsonc(src).vars)[0];
+check("a regex quantifier in a var keeps its comma: {2,} does not become {2}",
+  jvar(String.raw`{"vars":{"RE":"^\\d{2,}$"}}`) === String.raw`^\d{2,}$`,
+  JSON.stringify(jvar(String.raw`{"vars":{"RE":"^\\d{2,}$"}}`)));
+check("a string value ending in a comma and a bracket is left alone",
+  jvar(`{"vars":{"L":"a,b, ]"}}`) === "a,b, ]", JSON.stringify(jvar(`{"vars":{"L":"a,b, ]"}}`)));
+check("an escaped quote does not end the string early",
+  jvar(`{"vars":{"Q":"say \\"hi\\",}"}}`) === `say "hi",}`, JSON.stringify(jvar(`{"vars":{"Q":"say \\"hi\\",}"}}`)));
+check("a URL keeps its //, which is not a comment",
+  parseJsonc(`{"main":"https://e.com/x"}`).main === "https://e.com/x");
+check("and a // that is genuinely inside a string survives",
+  jvar(`{"vars":{"C":"not // a comment"}}`) === "not // a comment");
+
+// The features it is actually there for, so the fix above cannot have cost them.
+check("a trailing comma in an object is still stripped",
+  JSON.stringify(parseJsonc(`{"main":"a.js", }`)) === `{"main":"a.js"}`);
+check("a trailing comma in an array is still stripped",
+  JSON.stringify(parseJsonc(`{"x":[1,2, ]}`)) === `{"x":[1,2]}`);
+check("a trailing comma with a comment after it is stripped — comments go first for this reason",
+  JSON.stringify(parseJsonc(`{"main":"a.js", // note\n}`)) === `{"main":"a.js"}`);
+check("a block comment containing a comma and a bracket is removed whole",
+  JSON.stringify(parseJsonc(`{ /* x, ] */ "main":"a.js" }`)) === `{"main":"a.js"}`);
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the translation is total: ${claims} claims`);
 process.exit(bad ? 1 : 0);

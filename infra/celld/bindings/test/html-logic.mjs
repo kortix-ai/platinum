@@ -170,6 +170,35 @@ out = await new HTMLRewriter().on("p.x", { element(el) { el.setAttribute("ok", "
 check("A TAG SPLIT ACROSS CHUNKS IS REASSEMBLED, and still matches its selector",
   out === `<p class="x" ok="1">hello</p>`, out);
 
+// The tag test above is pure ASCII, so it passes whether or not the decoder is
+// told the bytes are a stream. A CHARACTER split across chunks is what separates
+// them: `é` is two bytes and the globe is four, and a decoder called without
+// {stream:true} turns the leading half of either into U+FFFD and never recovers.
+// A socket hands over whatever bytes have arrived, so the split lands mid
+// character on real traffic and nowhere in a test that feeds one buffer. Every
+// offset is tried rather than a lucky one, because correct means split-invariant.
+{
+  const src = `<p class="x">héllo \u{1F30D} wörld</p>`;
+  const bytes = new TextEncoder().encode(src);
+  const want = `<p class="x" data-seen="1">héllo \u{1F30D} wörld</p>`;
+  const torn = [];
+  for (let i = 1; i < bytes.length; i++) {
+    const st = new ReadableStream({ start(c) { c.enqueue(bytes.slice(0, i)); c.enqueue(bytes.slice(i)); c.close(); } });
+    const got = await new HTMLRewriter().on("p", { element(e) { e.setAttribute("data-seen", "1"); } })
+      .transform(new Response(st)).text();
+    if (got !== want) torn.push(i);
+  }
+  check(`a multi-byte character survives a split at any of the ${bytes.length - 1} byte offsets`,
+    torn.length === 0, `corrupted at byte offset(s) ${torn.join(",")}`);
+
+  // And the text handler, which is handed the decoded string rather than the output.
+  const st = new ReadableStream({ start(c) { c.enqueue(bytes.slice(0, 15)); c.enqueue(bytes.slice(15)); c.close(); } });
+  const seen = [];
+  await new HTMLRewriter().on("p", { text(t) { seen.push(t.text); } }).transform(new Response(st)).text();
+  check("and a text handler is handed the character, not a replacement char",
+    seen.join("") === `héllo \u{1F30D} wörld`, JSON.stringify(seen.join("")));
+}
+
 // ── the response itself ─────────────────────────────────────────────────────
 const original = new Response("<p>x</p>", { status: 201, headers: { "x-k": "v", "content-type": "text/html" } });
 const transformed = new HTMLRewriter().transform(original);

@@ -19,13 +19,38 @@ import { translate } from "./wrangler.js";
 
 const HERE = dirname(new URL(import.meta.url).pathname);
 
-/** JSONC: comments and trailing commas, both of which Wrangler allows. */
+/**
+ * JSONC: comments and trailing commas, both of which Wrangler allows.
+ *
+ * BOTH passes have to know what a string literal is. The comment pass always
+ * did — it matches string literals first and hands them back untouched, so
+ * `"https://x"` survives. The trailing-comma pass did not, and ran over the
+ * whole text, so any `,` that happened to sit before a `}` or `]` INSIDE a
+ * string was deleted:
+ *
+ *     "RE": "^\\d{2,}$"   ->  "^\\d{2}$"     two-or-more became exactly-two
+ *     "L":  "a,b, ]"      ->  "a,b ]"
+ *
+ * No error, no warning — a regex in `vars` that quietly means something else in
+ * production. So it is the same alternation trick: match a string literal, give
+ * it back, and only delete a comma that matched outside one.
+ *
+ * Two passes rather than one, deliberately. Stripping comments first turns
+ * `{"a": 1, // note\n}` into whitespace before the close brace, which is what
+ * lets the trailing comma be seen at all.
+ */
+const STRING = /"(?:[^"\\]|\\.)*"/.source;
 function parseJsonc(text) {
-  const stripped = text
-    .replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m) => (m.startsWith('"') ? m : " "))
-    .replace(/,(\s*[}\]])/g, "$1");
+  const noComments = text.replace(
+    new RegExp(`${STRING}|\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*`, "g"),
+    (m) => (m.startsWith('"') ? m : " "));
+  const stripped = noComments.replace(
+    new RegExp(`${STRING}|,(?=\\s*[}\\]])`, "g"),
+    (m) => (m.startsWith('"') ? m : ""));
   return JSON.parse(stripped);
 }
+
+export { parseJsonc };
 
 async function readConfig(projectDir) {
   for (const name of ["wrangler.jsonc", "wrangler.json"]) {

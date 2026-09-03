@@ -184,6 +184,42 @@ await R2.put(`${P}unicode/\u00e9\u2014\u65e5.txt`, "utf8 key");
 check("a key with non-ASCII characters signs correctly",
   (await (await R2.get(`${P}unicode/\u00e9\u2014\u65e5.txt`)).text()) === "utf8 key");
 
+// The list response is XML, so a key is not the text between the tags. These
+// six characters are the ones S3 has to escape, and a caller that lists and
+// then gets is the most ordinary thing an R2 user writes:
+//
+//     for (const o of (await bucket.list()).objects) await bucket.get(o.key)
+//
+// Before this was fixed, four of these eight came back as `a&amp;b.txt` and
+// friends, and get() answered null for every one of them — no error, no 404 in
+// a log, just objects that quietly stopped existing to anyone using list().
+const ESCAPED = ["amp&sand", "lt<gt>", "quote'single", 'quote"double', "nl\nbreak", "plain-ok"];
+for (const k of ESCAPED) await R2.put(`${P}xml/${k}`, "x");
+const xmlList = await R2.list({ prefix: `${P}xml/` });
+const wrong = ESCAPED.filter((k) => !xmlList.objects.some((o) => o.key === `${P}xml/${k}`));
+check("list decodes XML character references, so a listed key IS the key that was put",
+  wrong.length === 0, `not returned verbatim: ${JSON.stringify(wrong)}`);
+const gettable = [];
+for (const o of xmlList.objects) if (await R2.get(o.key)) gettable.push(o.key);
+check("and every key list returns can be fed straight back to get()",
+  gettable.length === xmlList.objects.length,
+  `${gettable.length}/${xmlList.objects.length}; dead: ${JSON.stringify(xmlList.objects.map((o) => o.key).filter((k) => !gettable.includes(k)))}`);
+
+// The same escaping applies to a delimited prefix, which is parsed by the same
+// leaf reader but reached through CommonPrefixes rather than Contents.
+await R2.put(`${P}dir&amp/inside.txt`, "d");
+const delim = await R2.list({ prefix: `${P}`, delimiter: "/" });
+check("a delimitedPrefix containing & is decoded too",
+  delim.delimitedPrefixes.includes(`${P}dir&amp/`),
+  JSON.stringify(delim.delimitedPrefixes));
+
+// Decoding must not run twice. `&amp;lt;` is a key holding the literal text
+// `&lt;`, and a chain of replaces rather than one pass turns it into `<`.
+await R2.put(`${P}xml2/looks&lt;encoded`, "y");
+const twice = await R2.list({ prefix: `${P}xml2/` });
+check("a key whose own text looks like an entity is decoded once, not twice",
+  twice.objects[0]?.key === `${P}xml2/looks&lt;encoded`, JSON.stringify(twice.objects.map((o) => o.key)));
+
 // ── list, with R2's spelling ────────────────────────────────────────────────
 for (let i = 0; i < 5; i++) await R2.put(`${P}page/${String(i).padStart(2, "0")}`, `v${i}`);
 const listed = await R2.list({ prefix: `${P}page/` });

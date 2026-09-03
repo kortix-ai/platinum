@@ -106,16 +106,43 @@ function makeObject(key, headers, extra = {}) {
 function s3Error(status, body) {
   const code = /<Code>([^<]+)<\/Code>/.exec(body)?.[1];
   const message = /<Message>([^<]+)<\/Message>/.exec(body)?.[1];
+  const readable = message === undefined ? undefined : unescapeXml(message);
   if (!code) return `${status} ${String(body).slice(0, 200)}`;
   const hint = code === "RequestTimeTooSkewed"
     ? " — the signing clock and the storage node's clock have drifted apart"
     : code === "SignatureDoesNotMatch" ? " — the secret key does not match" : "";
-  return `${status} ${code}: ${message ?? ""}${hint}`;
+  return `${status} ${code}: ${readable ?? ""}${hint}`;
 }
+
+/**
+ * XML character references, because a key is not the text between the tags.
+ *
+ * S3 answers list() in XML, so a key containing `&`, `<`, `>`, `'`, `"` or a
+ * newline arrives escaped: `a&b.txt` is `<Key>a&amp;b.txt</Key>`. Returning the
+ * raw text hands back a key that is not the key, and the pattern every caller
+ * writes —
+ *
+ *     for (const o of (await bucket.list()).objects) await bucket.get(o.key)
+ *
+ * — then gets null for exactly those objects, silently. Measured against MinIO:
+ * of eight keys put, four came back unusable.
+ *
+ * One pass, not a chain of replaces: `&amp;lt;` is the literal text `&lt;` and
+ * must decode to `&lt;`, which decoding `&amp;` first and `&lt;` second would
+ * turn into `<`.
+ */
+const XML_ENTITY = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const unescapeXml = (s) => String(s).replace(
+  /&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));/g,
+  (whole, dec, hex, name) => {
+    if (dec !== undefined) return String.fromCodePoint(Number(dec));
+    if (hex !== undefined) return String.fromCodePoint(parseInt(hex, 16));
+    return XML_ENTITY[name] ?? whole;
+  });
 
 const textOf = (xml, tag) => {
   const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(xml);
-  return m ? m[1] : null;
+  return m ? unescapeXml(m[1]) : null;
 };
 const allOf = (xml, tag) => [...xml.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "g"))].map((m) => m[1]);
 
