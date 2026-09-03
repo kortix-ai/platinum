@@ -153,6 +153,50 @@ for (const b of BACKENDS) {
   db.close();
 }
 
+// ── what /ops says a call actually WAS ──────────────────────────────────────
+// The ledger's `detail` is what an operator reads during an incident to find
+// out which command the agent ran. Found unclaimed by npm run conditions: both
+// branches of detailOf could go without breaking anything, and the failure is
+// silent — /ops keeps answering, with "undefined" or "[object Object]" where
+// the command should be.
+{
+  const { sql, db } = freshLedger();
+  const b = BACKENDS[0];
+  const tools = b.tools(b.env, sql);
+  const run = async (name, id, args) => {
+    try { await tools.find((t) => t.name === name).execute(id, args, undefined, undefined, undefined); } catch { /* the detail is written either way */ }
+    return db.prepare("SELECT kind, detail FROM ops WHERE id = ?").get(id) ?? {};
+  };
+
+  const bash = await run("bash", "d_bash", { command: "echo hello && ls -la /tmp" });
+  check("a bash op records the COMMAND, so /ops says what ran",
+    bash.detail === "echo hello && ls -la /tmp", JSON.stringify(bash));
+
+  const write = await run("write", "d_write", { path: "notes/a.txt", content: "x" });
+  check("a write op records the path", write.detail === "notes/a.txt", JSON.stringify(write));
+
+  await run("write", "d_seed", { path: "edit-me.txt", content: "one\ntwo\n" });
+  const edit = await run("edit", "d_edit", { path: "edit-me.txt", edits: [{ oldText: "one", newText: "1" }] });
+  check("an edit op records the path AND how many edits, singular when it is one",
+    edit.detail === "edit-me.txt (1 edit)", JSON.stringify(edit));
+  const edit2 = await run("edit", "d_edit2", { path: "edit-me.txt", edits: [{ oldText: "two", newText: "2" }, { oldText: "1", newText: "one" }] });
+  check("and plural when it is more", edit2.detail === "edit-me.txt (2 edits)", JSON.stringify(edit2));
+
+  // The ledger records enough to recognise a call, never the whole payload: it
+  // lives in the cell's SQLite and is flushed to object storage on every change.
+  const long = await run("bash", "d_long", { command: `echo ${"x".repeat(900)}` });
+  check("a long command is truncated rather than stored whole",
+    long.detail.length === 400, `${long.detail.length} chars`);
+
+  // The shape of the failure this exists to catch.
+  for (const row of [bash, write, edit, edit2, long]) {
+    check(`detail is readable text, not "${String(row.detail).slice(0, 18)}…"`,
+      typeof row.detail === "string" && row.detail.length > 0 &&
+        !/\[object|undefined/.test(row.detail), JSON.stringify(row));
+  }
+  db.close();
+}
+
 // ── the single-flight join, which needs ONE tool set to exist at all ────────
 // A real turn builds its tool set once, so every tool in it shares an in-flight
 // map. pi issuing the same toolCallId twice concurrently within that turn is
