@@ -75,6 +75,20 @@ check("and is told where the text node ends", seen[0][1] === true, JSON.stringif
 out = await run(new HTMLRewriter().on("p", { text(t) { t.remove(); } }), `<p>gone</p>`);
 check("text.remove() empties the element without removing it", out === `<p></p>`, out);
 
+// `removed` on TEXT and COMMENT, not only on elements. It was a static false on
+// both: mutationApi returned it as a getter and every node SPREAD that object,
+// which evaluates the getter and freezes it. Third instance of that trap here —
+// element.removed and R2's bodyUsed were the others.
+{
+  let textRemoved = null, textBefore = null, commentRemoved = null;
+  await run(new HTMLRewriter().on("p", { text(t) { textBefore = t.removed; t.remove(); textRemoved = t.removed; } }), `<p>x</p>`);
+  check("text.removed is false before remove() and TRUE after",
+    textBefore === false && textRemoved === true, `${textBefore} -> ${textRemoved}`);
+  await run(new HTMLRewriter().on("div", { comments(c) { c.remove(); commentRemoved = c.removed; } }), `<div><!--x--></div>`);
+  check("comment.removed reports the same, rather than a value frozen at construction",
+    commentRemoved === true, String(commentRemoved));
+}
+
 // ── comments ────────────────────────────────────────────────────────────────
 out = await run(new HTMLRewriter().on("div", { comments(c) { c.text = "kept"; } }), `<div><!-- secret --></div>`);
 check("a comment's text can be rewritten", out === `<div><!--kept--></div>`, out);

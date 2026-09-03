@@ -40,9 +40,24 @@ class Mutations {
 // so `...mutationApi(...)` would copy `removed` as a frozen `false` and every
 // handler asking "did I already remove this?" would get the wrong answer.
 // Applied with Object.defineProperties instead.
+// `removed` IS DEFINED, NEVER SPREAD.
+//
+// It used to live as `get removed()` in the object this returns, and every
+// caller spread that object into a node. Spreading EVALUATES a getter, so
+// `removed` became a static false captured at construction: a handler calling
+// t.remove() and then reading t.removed got the wrong answer, silently and
+// forever.
+//
+// This is the third time the same trap has bitten here — element.removed and
+// R2's bodyUsed were the others — so the accessor is attached by a function
+// that cannot be spread away.
+function withRemoved(node, mut) {
+  Object.defineProperty(node, "removed", { get: () => mut.removed, enumerable: true, configurable: true });
+  return node;
+}
+
 function mutationApi(target, mut) {
   return {
-    get removed() { return mut.removed; },
     before(c, o) { mut.before.push(content(c, o)); return this; },
     after(c, o) { mut.after.unshift(content(c, o)); return this; },
     replace(c, o) { mut.replacement = content(c, o); mut.removed = true; return this; },
@@ -99,12 +114,12 @@ export class HTMLRewriter {
 
             if (t.type === "comment") {
               const mut = new Mutations();
-              const node = {
+              const node = withRemoved({
                 ...mutationApi(null, mut),
                 get text() { return this._text; },
                 set text(v) { this._text = v; },
                 _text: t.text,
-              };
+              }, mut);
               for (const h of rewriter.handlers) {
                 if (h.handlers.comments && stack.length && matches(h.parts, stack)) await h.handlers.comments(node);
               }
@@ -119,7 +134,7 @@ export class HTMLRewriter {
               const mut = new Mutations();
               // lastInTextNode is true because the tokenizer only emits a text
               // token when the node is complete — a partial one is held back.
-              const node = { ...mutationApi(null, mut), text: t.text, lastInTextNode: true };
+              const node = withRemoved({ ...mutationApi(null, mut), text: t.text, lastInTextNode: true }, mut);
               for (const h of rewriter.handlers) {
                 if (h.handlers.text && stack.length && matches(h.parts, stack)) await h.handlers.text(node);
               }
@@ -169,8 +184,7 @@ export class HTMLRewriter {
                 removeAndKeepContent() { mut.removed = true; keepContent = true; mut.replacement = ""; return this; },
                 onEndTag(fn) { endTagHandlers.push({ depth: myDepth, name: el.original, fn }); return this; },
               };
-              // A live getter, for the reason in mutationApi's note above.
-              Object.defineProperty(api, "removed", { get: () => mut.removed, enumerable: true });
+              withRemoved(api, mut);
 
               for (const h of rewriter.handlers) {
                 if (h.handlers.element && matches(h.parts, stack)) await h.handlers.element(api);
