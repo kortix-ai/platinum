@@ -1,46 +1,59 @@
 import { describe, expect, test } from 'bun:test';
-import { deriveVolumeMountPath, volumeMountPathsCollide } from '../lib/volume-mount-path';
+import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from '../lib/volume-mount-path';
 
 describe('dashboard volume mount-path derivation', () => {
-  test('uses a lowercase, separator-safe location beneath /mnt', () => {
-    expect(deriveVolumeMountPath('project-data')).toBe('/mnt/project-data');
-    expect(deriveVolumeMountPath('IPL 2026')).toBe('/mnt/ipl-2026');
-    expect(deriveVolumeMountPath('  Client @ Files...2026  ')).toBe('/mnt/client-files-2026');
-    expect(deriveVolumeMountPath('資料 共有')).toBe('/mnt/資料-共有');
-    expect(deriveVolumeMountPath('हिंदी डेटा')).toBe('/mnt/हिंदी-डेटा');
-    expect(deriveVolumeMountPath('Cafe\u0301')).toBe('/mnt/café');
+  test('derives the guest path from the full, untruncated volume id', () => {
+    const id = 'vol_01K4M8C2Y7G3Q9N6X5T1B4R8PZ';
+    expect(volumeMountPath(id)).toBe(`/mnt/${id}`);
+    expect(volumeMountPath(id)).toContain(id); // never truncated
   });
 
-  test('handles empty, punctuation-only, malformed, and long input safely', () => {
-    expect(deriveVolumeMountPath('')).toBe('/mnt/volume');
-    expect(deriveVolumeMountPath('   ')).toBe('/mnt/volume');
-    expect(deriveVolumeMountPath('!!!')).toMatch(/^\/mnt\/volume-[a-z0-9]{7}$/);
-    expect(deriveVolumeMountPath('..//\\%%')).toMatch(/^\/mnt\/volume-[a-z0-9]{7}$/);
-    const path = deriveVolumeMountPath('a'.repeat(500));
-    expect(path.length).toBeLessThanOrEqual(255);
-    expect(path).toMatch(/^\/mnt\/[\p{L}\p{N}-]+$/u);
+  test('two volumes with identical names still land at different paths', () => {
+    const a = volumeMountPath('vol_01AAAAAAAAAAAAAAAAAAAAAAAA');
+    const b = volumeMountPath('vol_01BBBBBBBBBBBBBBBBBBBBBBBB');
+    expect(a).not.toBe(b);
   });
 
-  test('is deterministic so create and later attach cannot disagree', () => {
-    const name = 'Research & Development';
-    expect(deriveVolumeMountPath(name)).toBe(deriveVolumeMountPath(name));
+  test('a rename cannot move the path — it is a pure function of the id', () => {
+    const id = 'vol_01K4M8C2Y7G3Q9N6X5T1B4R8PZ';
+    // The function does not even take a name, so there is nothing for a
+    // rename to feed it — calling it twice for the same id is the closest
+    // proxy for "renaming did nothing to the path".
+    expect(volumeMountPath(id)).toBe(volumeMountPath(id));
   });
 
-  test('makes normalization collisions explicit for the sandbox collision guard', () => {
-    const spaced = deriveVolumeMountPath('IPL 2026');
-    const punctuated = deriveVolumeMountPath('IPL---2026');
-    expect(spaced).toBe(punctuated);
-    expect(volumeMountPathsCollide(spaced, punctuated)).toBeTrue();
+  test('an empty or missing id throws rather than yielding a bare /mnt/', () => {
+    expect(() => volumeMountPath('')).toThrow();
+    expect(() => volumeMountPath('   ')).toThrow();
+    expect(() => volumeMountPath(undefined)).toThrow();
+    expect(() => volumeMountPath(null)).toThrow();
   });
 
-  test('detects exact and nested collisions but allows the same path in another sandbox', () => {
-    expect(volumeMountPathsCollide('/mnt/project', '/mnt/project')).toBeTrue();
-    expect(volumeMountPathsCollide('/mnt/project', '/mnt/project/cache')).toBeTrue();
-    expect(volumeMountPathsCollide('/mnt/project/cache', '/mnt/project')).toBeTrue();
-    expect(volumeMountPathsCollide('/mnt/project', '/mnt/project-two')).toBeFalse();
+  test('detects exact, parent, and child collisions', () => {
+    expect(volumeMountPathsCollide('/mnt/vol_x', '/mnt/vol_x')).toBeTrue();
+    expect(volumeMountPathsCollide('/mnt', '/mnt/vol_x')).toBeTrue();
+    expect(volumeMountPathsCollide('/mnt/vol_x', '/mnt')).toBeTrue();
+    expect(volumeMountPathsCollide('/mnt/vol_x', '/mnt/vol_x/cache')).toBeTrue();
+    expect(volumeMountPathsCollide('/mnt/vol_x/cache', '/mnt/vol_x')).toBeTrue();
+  });
 
-    const reservations = new Map([['sbx_a', ['/mnt/project']]]);
-    expect(reservations.get('sbx_a')?.some(path => volumeMountPathsCollide(path, '/mnt/project'))).toBeTrue();
-    expect(reservations.get('sbx_b')?.some(path => volumeMountPathsCollide(path, '/mnt/project')) ?? false).toBeFalse();
+  test('near-misses at a shared prefix do not collide', () => {
+    expect(volumeMountPathsCollide('/mnt/vol_a', '/mnt/vol_ab')).toBeFalse();
+    expect(volumeMountPathsCollide('/mnt/vol_ab', '/mnt/vol_a')).toBeFalse();
+    expect(volumeMountPathsCollide('/mnternal', '/mnt')).toBeFalse();
+    expect(volumeMountPathsCollide('/mnt', '/mnternal')).toBeFalse();
+  });
+
+  test('mountRootBlockedBy catches only a real ancestor of the mount root', () => {
+    expect(mountRootBlockedBy([{ path: '/mnt' }])).toEqual({ path: '/mnt' });
+    expect(mountRootBlockedBy([{ path: '/mnt', holder: 'legacy' }])).toEqual({ path: '/mnt', holder: 'legacy' });
+    // A sibling directory that merely shares a prefix must not match.
+    expect(mountRootBlockedBy([{ path: '/mnternal' }])).toBeNull();
+    // A mount under /mnt cannot block the root — it is a descendant, not an
+    // ancestor, and this check only ever runs before the volume's id (and
+    // therefore its exact path) exists.
+    expect(mountRootBlockedBy([{ path: '/mnt/vol_existing' }])).toBeNull();
+    expect(mountRootBlockedBy([])).toBeNull();
+    expect(mountRootBlockedBy(undefined)).toBeNull();
   });
 });

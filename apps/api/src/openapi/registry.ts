@@ -653,6 +653,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.' },
       inode_quota: { type: 'integer', minimum: 1, maximum: 100000000, description: 'Required for driver=juicefs; the logical inode hard quota.' },
       mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
+      mount_path_policy: { type: 'string', enum: ['volume_id'], description: 'Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.' },
       sandbox_id: { type: 'string', description: 'Local Volume only: pick this sandbox host and attach when it is running.' },
       host_id: { type: 'string', description: 'Local Volume only: pin the backing disk to this host.' },
     },

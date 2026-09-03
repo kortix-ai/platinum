@@ -194,6 +194,46 @@ export function resolveVolumeCreateName(id: string, type: 'local' | 'shared', na
   return `local-${id}`;
 }
 
+// The only value `mount_path` takes when nobody sets one. Kept as a named
+// constant (rather than re-typing the literal) so the opt-in derivation
+// below can tell "caller didn't ask for a path" apart from "caller asked for
+// this exact path AND opted into server-side derivation", which is the one
+// combination that has to be rejected rather than silently resolved.
+export const DEFAULT_LOCAL_MOUNT_PATH = '/mnt/data';
+
+/** Thrown by `resolveLocalMountPath` when the caller's `mount_path_policy`
+ * and `mount_path` contradict each other. Carries a `code` so the route can
+ * report a structured error instead of a bare 500/parse failure. */
+export class MountPathPolicyConflictError extends Error {
+  code = 'mount_path_conflict' as const;
+  constructor() { super('mount_path_policy: "volume_id" cannot be combined with an explicit mount_path'); }
+}
+
+/**
+ * Resolves the mount path a new Local Volume row is written with.
+ *
+ * Absent (or default) `mount_path_policy` preserves today's behavior exactly
+ * — whatever `mount_path` the caller sent (or its schema default) is used
+ * unchanged. `mount_path_policy: 'volume_id'` asks the server to derive
+ * `/mnt/<id>` from the id it just minted, instead — the id already exists by
+ * the time this runs, so the row is never written with the default path and
+ * corrected later.
+ *
+ * The one combination this refuses is both being set to different things:
+ * that is a caller contradiction to reject, not a preference to arbitrate
+ * silently in either direction.
+ */
+export function resolveLocalMountPath(
+  id: string,
+  body: { mount_path: string; mount_path_policy?: 'volume_id' },
+): string {
+  if (body.mount_path_policy === 'volume_id') {
+    if (body.mount_path !== DEFAULT_LOCAL_MOUNT_PATH) throw new MountPathPolicyConflictError();
+    return `/mnt/${id}`;
+  }
+  return body.mount_path;
+}
+
 type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
 
 /** Legacy database rows predate the explicit column. Their fallback is their
@@ -305,7 +345,13 @@ const CreateBody = z.object({
   driver: z.enum(['local', 'object_fuse', 'juicefs']).optional(),
   size_gb: z.number().int().min(1).max(8192).default(1),
   inode_quota: z.number().int().min(1).max(100_000_000).optional(),
-  mount_path: z.string().default('/mnt/data'),
+  mount_path: z.string().default(DEFAULT_LOCAL_MOUNT_PATH),
+  // Opt-in, additive: absent (default) preserves today's explicit-mount_path
+  // behavior exactly. 'volume_id' asks the server to derive `/mnt/<id>` from
+  // the id it mints for this row, in the same insert — so the row can never
+  // be written with the default path and corrected later. Callers that don't
+  // know the id yet (every dashboard create) send this instead of a path.
+  mount_path_policy: z.enum(['volume_id']).optional(),
   // Pin the volume to a specific host. Two ways: pass a sandbox_id (we look
   // up its host) or a host_id directly. Both optional — omit for scheduler
   // pick. Pinning to a sandbox is the common case: the volume only matters
@@ -471,7 +517,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id, name, type: 'shared', driver: 'object_fuse', size_gb: body.size_gb, state: 'available' }, 201);
     }
 
-    try { validateGuestMountPath(body.mount_path); }
+    // The id was minted above, before this row (or any path) existed, so the
+    // derived path is available here — and only here, inside the same
+    // request that inserts the row below. It is never computed anywhere the
+    // row could be written with the default path first and corrected later.
+    let resolvedMountPath: string;
+    try { resolvedMountPath = resolveLocalMountPath(id, body); }
+    catch (error) {
+      if (error instanceof MountPathPolicyConflictError) return c.json({ error: error.message, code: error.code }, 400);
+      throw error;
+    }
+
+    try { validateGuestMountPath(resolvedMountPath); }
     catch (error) { return sharedFileError(c, error); }
 
     // Resolve the PREFERRED host: explicit host_id > sandbox_id's host >
@@ -509,7 +566,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           try {
             await tx.insert(volumes).values({
               id, orgId: auth.orgId, hostId,
-              name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
+              name, type: 'local', sizeGb: body.size_gb, mountPath: resolvedMountPath,
               driver: 'local', state: 'pending',
             });
           } catch (error) {
@@ -592,7 +649,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || sandboxRow.host_id !== host.id) {
               throw new Error('volume_auto_attach_sandbox_changed');
             }
-            if (await sandboxVolumeMountPathCollision(tx, sandboxRow.id, body.mount_path)) {
+            if (await sandboxVolumeMountPathCollision(tx, sandboxRow.id, resolvedMountPath)) {
               throw new Error('volume_mount_path_collision');
             }
             // The same ceiling the explicit /attach route takes. Without it,
@@ -601,21 +658,21 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // them afterwards.
             await assertLocalMountedLimitInTransaction(tx, { orgId: auth.orgId, sandboxId: sandboxRow.id });
             await tx.update(volumes).set({
-              state: 'attaching', attachedTo: body.sandbox_id, mountPath: body.mount_path,
+              state: 'attaching', attachedTo: body.sandbox_id, mountPath: resolvedMountPath,
             }).where(and(eq(volumes.id, id), eq(volumes.state, 'available')));
             await tx.insert(volumeAttachments).values({
               id: attachmentId,
               volumeId: id,
               sandboxId: body.sandbox_id!,
               hostId: host.id,
-              mountPath: body.mount_path,
+              mountPath: resolvedMountPath,
               subpath: '',
               mode: 'rw',
               state: 'pending',
             });
             const operationCommandId = await enqueueHostCommand({
               hostId: host.id, sandboxId: body.sandbox_id, op: 'volume.attach',
-              payload: { attachmentId, sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: body.mount_path },
+              payload: { attachmentId, sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: resolvedMountPath },
             }, tx);
             await tx.update(volumeAttachments).set({ operationCommandId, updatedAt: new Date() })
               .where(and(eq(volumeAttachments.id, attachmentId), eq(volumeAttachments.state, 'pending')));
@@ -623,7 +680,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           });
         } catch (error: any) {
           const collision = error?.code === '23505' || error?.message === 'volume_mount_path_collision';
-          const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id, state: 'available' as const };
+          const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: resolvedMountPath, host_id: host.id, state: 'available' as const };
           // The volume itself was created; only the chained attach was refused.
           // Report the real reason instead of a generic dispatch failure.
           const limited = localVolumeLimitResponse(error);
@@ -631,7 +688,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return c.json({ ...baseResp, auto_attach: { ok: false, error_code: collision ? 'MOUNT_PATH_COLLISION' : 'ATTACH_DISPATCH_FAILED', detail: collision ? 'mount path is already attached on this sandbox' : 'attach could not be queued; the volume remains available' } }, 207);
         }
         const aCmd = await waitForCommand(attachCmdId, 30_000);
-        const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
+        const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: resolvedMountPath, host_id: host.id };
         if (!aCmd) return c.json({ ...baseResp, attachment_id: attachmentId, state: 'attaching', auto_attach: { ok: false, error_code: 'ATTACH_PENDING', detail: 'attach is still completing asynchronously' } }, 202);
         if (aCmd.status === 'failed') {
           const closed = await db.transaction(async (tx) => {
@@ -663,12 +720,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Volume is still created; caller can use /attach when ready.
       return c.json({
         id, name, type: 'local', size_gb: body.size_gb, state: 'available',
-        mount_path: body.mount_path, host_id: host.id,
+        mount_path: resolvedMountPath, host_id: host.id,
         auto_attach: { ok: false, error_code: 'SANDBOX_NOT_ELIGIBLE',
           detail: sbx ? `sandbox state=${sbx.state} host=${sbx.hostId} (expected running on ${host.id})` : 'sandbox not found' },
       }, 207);
     }
-    return c.json({ id, name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
+    return c.json({ id, name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: resolvedMountPath, host_id: host.id });
   })
 
   // One CP-owned, durable formatter claim. The common host carrier always has
