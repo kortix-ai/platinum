@@ -9,6 +9,7 @@
 //   every matching handler runs, in registration order
 //   inside <script>, `<` is not markup
 import { HTMLRewriter } from "../html-rewriter.js";
+import { matches, parseSelector } from "../html-selector.js";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 let bad = 0, claims = 0;
@@ -263,6 +264,132 @@ check("a selector it DOES support still registers", rejects("div.card > a[href^=
   const rawTail = await new HTMLRewriter().transform(new Response("<script>var a = 1;")).text();
   check("and raw-text content is released too, rather than held forever waiting for </script>",
     rawTail === "<script>var a = 1;", JSON.stringify(rawTail));
+}
+
+// ── the selector walk, where greedy is not the same as correct ──────────────
+// Matching ran right to left and, for a descendant combinator, took the FIRST
+// ancestor that matched. That is optimal while everything to the left is also a
+// descendant — an inner match leaves more stack — but a `>` further left turns
+// the choice into a commitment it can never take back:
+//
+//   div > section p   against   <div><section><section><p>
+//
+// The OUTER section's parent is the div and the p is its descendant, so this
+// matches in CSS and on Cloudflare. The walk took the inner section, found a
+// section where it wanted a div, and returned false. The handler never fired:
+// no error, no warning, the page went out unmodified.
+//
+// Both directions are claimed. A matcher that says yes to everything would pass
+// the positive half on its own.
+{
+  const cases = [
+    // selector,             document,                                                       fires
+    ["div > section p",  "<div><section><section><p>x</p></section></section></div>",     1], // the bug
+    ["div > section p",  "<main><section><section><p>x</p></section></section></main>",   0],
+    ["div section p",    "<div><section><section><p>x</p></section></section></div>",     1],
+    ["div > p",          "<div><p>x</p></div>",                                           1],
+    ["div > p",          "<div><span><p>x</p></span></div>",                              0],
+    ["a > b > c",        "<a><b><c>x</c></b></a>",                                        1],
+    // the inner b's parent is a b, not an a — a chain of `>` has no slack
+    ["a > b > c",        "<a><b><b><c>x</c></b></b></a>",                                 0],
+    ["ul > li a",        "<ul><li><ul><li><a>x</a></li></ul></li></ul>",                  1],
+    ["main div > p",     "<main><div><div><p>x</p></div></div></main>",                   1],
+    ["main div > p",     "<main><div><section><p>x</p></section></div></main>",           0],
+    ["section > div > p","<section><div><span><div><p>x</p></div></span></div></section>",0],
+    ["p",                "<div><p>x</p></div>",                                           1],
+  ];
+  const wrong = [];
+  for (const [sel, html, want] of cases) {
+    let fired = 0;
+    await new HTMLRewriter().on(sel, { element() { fired++; } }).transform(new Response(html)).text();
+    if (fired !== want) wrong.push(`${sel} on ${html}: fired ${fired}, expected ${want}`);
+  }
+  check(`the descendant walk backtracks: all ${cases.length} selector/document pairs match as CSS says`,
+    wrong.length === 0, wrong.join("\n          "));
+
+  // Backtracking must not be bought with exponential time — a hostile page is
+  // just a deeply nested one, and a rewriter that stalls on it is a DoS.
+  const deep = "<div>".repeat(400) + "<p>x</p>" + "</div>".repeat(400);
+  const t0 = Date.now();
+  let n = 0;
+  await new HTMLRewriter().on("div div div > p", { element() { n++; } }).transform(new Response(deep)).text();
+  const ms = Date.now() - t0;
+  check("and a 4-part selector on a 400-deep document stays fast, rather than exploring every path",
+    n === 1 && ms < 2000, `fired ${n} in ${ms}ms`);
+}
+
+// ── the matcher's own vocabulary ────────────────────────────────────────────
+// Each operator is one line of a switch, and a wrong line matches the wrong
+// elements forever without ever raising anything. The class check is the one
+// with a trap in it: `.btn` must not match class="btn-primary", which is what a
+// substring test would do.
+{
+  const fires = async (sel, html) => {
+    let n = 0;
+    await new HTMLRewriter().on(sel, { element() { n++; } }).transform(new Response(html)).text();
+    return n;
+  };
+  const el = (attrs) => `<p ${attrs}>x</p>`;
+  const cases = [
+    [".btn",            `<p class="btn go">x</p>`,      1],
+    [".btn",            `<p class="btn-primary">x</p>`, 0], // substring, not a class
+    [".a.b",            `<p class="a b c">x</p>`,       1],
+    [".a.b",            `<p class="a c">x</p>`,         0], // EVERY class, not any
+    ["p[data-x]",       el(`data-x="1"`),               1],
+    ["p[data-x]",       el(`data-y="1"`),               0], // absent attribute
+    [`p[href="/a"]`,    el(`href="/a"`),                1],
+    [`p[href="/a"]`,    el(`href="/ab"`),               0],
+    [`p[rel~="me"]`,    el(`rel="nofollow me"`),        1],
+    [`p[rel~="me"]`,    el(`rel="menu"`),               0],
+    [`p[href^="/a"]`,   el(`href="/abc"`),              1],
+    [`p[href^="/a"]`,   el(`href="/bac"`),              0],
+    [`p[src$=".png"]`,  el(`src="a/b.png"`),            1],
+    [`p[src$=".png"]`,  el(`src="a.png.txt"`),          0],
+    [`p[href*="ab"]`,   el(`href="/xabx"`),             1],
+    [`p[href*="ab"]`,   el(`href="/xaxb"`),             0],
+    [`p[lang|="en"]`,   el(`lang="en"`),                1],
+    [`p[lang|="en"]`,   el(`lang="en-GB"`),             1],
+    [`p[lang|="en"]`,   el(`lang="english"`),           0], // the hyphen is required
+  ];
+  const wrong = [];
+  for (const [sel, html, want] of cases) {
+    const n = await fires(sel, html);
+    if (n !== want) wrong.push(`${sel} on ${html}: ${n} != ${want}`);
+  }
+  check(`every attribute operator and the class check agree with CSS, across ${cases.length} pairs`,
+    wrong.length === 0, wrong.join("\n          "));
+  check("matches() on an empty stack is false rather than a crash on stack[-1]",
+    matches(parseSelector("p"), []) === false);
+}
+
+// ── tag syntax the parser has to survive ────────────────────────────────────
+// Real pages are not well formed. None of these should lose the element, and
+// none should invent an attribute.
+{
+  const attrsOf = async (html) => {
+    let got = null;
+    await new HTMLRewriter().on("p", { element(e) { got = [...e.attributes].map(([k, v]) => `${k}=${v}`); } })
+      .transform(new Response(html)).text();
+    return got;
+  };
+  check("trailing whitespace inside a tag does not produce a phantom attribute",
+    JSON.stringify(await attrsOf(`<p class="x"   >y</p>`)) === JSON.stringify(["class=x"]),
+    JSON.stringify(await attrsOf(`<p class="x"   >y</p>`)));
+  check("a stray = or / inside a tag is skipped rather than becoming an attribute",
+    JSON.stringify(await attrsOf(`<p / = class="x">y</p>`)) === JSON.stringify(["class=x"]),
+    JSON.stringify(await attrsOf(`<p / = class="x">y</p>`)));
+  const stray = await new HTMLRewriter().transform(new Response(`<p>a</p></div>b`)).text();
+  check("a close tag with nothing open is passed through, the way a browser ignores it",
+    stray === `<p>a</p></div>b`, JSON.stringify(stray));
+  let renamed = null;
+  const upd = await new HTMLRewriter().on("p", { element(e) { e.setAttribute("class", "new"); e.setAttribute("id", "added"); renamed = e.getAttribute("class"); } })
+    .transform(new Response(`<p class="old">x</p>`)).text();
+  check("setAttribute REPLACES an existing attribute and APPENDS a new one, in place",
+    upd === `<p class="new" id="added">x</p>` && renamed === "new", upd);
+  const voidAppend = await new HTMLRewriter().on("img", { element(e) { e.append("<b>after</b>", { html: true }); } })
+    .transform(new Response(`<img src="s">`)).text();
+  check("append on a void element emits right after the tag, since no close tag is coming",
+    voidAppend === `<img src="s"><b>after</b>`, JSON.stringify(voidAppend));
 }
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  HTMLRewriter, streaming and 1:1: ${claims} claims`);

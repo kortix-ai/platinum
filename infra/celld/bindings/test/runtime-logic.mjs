@@ -207,5 +207,36 @@ const obj = fresh.get(fresh.idFromName("queue:alarmed"));
 check("alarm() on an object with no impl yet does not throw",
   (await threw(async () => { await obj.fetch("http://s/queue/peek", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); await fresh.settle(); })) === null);
 
+// ── a store sets its tables up ONCE ─────────────────────────────────────────
+// Every store guards its init with `if (this.ready) return`, and every one of
+// those guards survived mutation: the DDL is `CREATE TABLE IF NOT EXISTS`, so
+// running it on every request is harmless — to correctness. It is not harmless
+// to the bill. celld charges a cell for what it writes, and the reason
+// PlatinumStore builds its impl lazily is spelled out in that file: an object
+// that is only ever a KV namespace should not pay for a queue's tables.
+//
+// So the claim is about work, not about answers: N requests must not mean N
+// schema setups.
+{
+  const counted = [];
+  const spyState = (real) => ({
+    ...real,
+    storage: { ...real.storage, sql: { exec: (q, ...a) => { counted.push(String(q)); return real.storage.sql.exec(q, ...a); } } },
+  });
+  // A namespace whose objects report every statement they run.
+  const ns2 = makeNamespace(class Counting extends PlatinumStore {
+    constructor(state, env) { super(spyState(state), env); }
+  });
+  const obj = ns2.get(ns2.idFromName("kv:counted"));
+  const post = (path, body = {}) => obj.fetch(`http://s${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  for (let i = 0; i < 5; i++) await post("/kv/put", { key: `k${i}`, value: "v" });
+  const creates = counted.filter((q) => /CREATE TABLE/i.test(q)).length;
+  const tables = new Set(counted.filter((q) => /CREATE TABLE/i.test(q))).size;
+  check("five requests to one store run its CREATE TABLE statements once, not five times",
+    creates === tables && creates > 0, `${creates} CREATE statements for ${tables} distinct tables`);
+  check("and the requests themselves still all landed",
+    (await (await post("/kv/get", { keys: ["k0", "k4"] })).json()).values.k4?.value === "v");
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the manifest really becomes bindings: ${claims} claims`);
 process.exit(bad ? 1 : 0);

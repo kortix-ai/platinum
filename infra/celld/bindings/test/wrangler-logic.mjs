@@ -5,7 +5,7 @@
 // key it accepts survives, and anything that cannot be carried across is said
 // out loud rather than dropped. A silent drop is the worst outcome — the Worker
 // deploys and then fails at the first use of a binding nobody said was missing.
-import { MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
+import { KEY_SETS, MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
 import { parseJsonc } from "../build.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
@@ -128,6 +128,35 @@ check("a trailing comma with a comment after it is stripped — comments go firs
   JSON.stringify(parseJsonc(`{"main":"a.js", // note\n}`)) === `{"main":"a.js"}`);
 check("a block comment containing a comma and a bracket is removed whole",
   JSON.stringify(parseJsonc(`{ /* x, ] */ "main":"a.js" }`)) === `{"main":"a.js"}`);
+
+// ── the four key sets, and why one of them cannot be mutation-tested ────────
+// A key is passed through, translated, warned about, dropped ($schema) or
+// copied. The passthrough branch reads first, and disabling it changes nothing
+// today — an unrecognised key falls to the same `config[k] = v` at the end. It
+// is not dead: it is correct only while the sets stay DISJOINT, and the day
+// someone lists a key in both PASSTHROUGH and UNSUPPORTED the order decides
+// whether a config silently loses a warning. So the invariant is claimed
+// instead of the branch.
+{
+  const pass = translate({ ...base, vars: { A: "1" }, compatibility_flags: ["nodejs_compat"], observability: { enabled: true } });
+  check("a passthrough key reaches celld untouched",
+    pass.config.compatibility_flags?.[0] === "nodejs_compat" && pass.config.observability?.enabled === true,
+    JSON.stringify(pass.config));
+  const withEnv = translate({ ...base, env: { staging: { vars: { A: "2" } } } });
+  check("`env` is WARNED about, not silently applied — a per-environment override that vanished would deploy the wrong config",
+    withEnv.warnings.some((w) => w.startsWith("env:")) && !("env" in withEnv.config),
+    JSON.stringify(withEnv.warnings));
+  const seen = new Map();
+  const overlap = [];
+  for (const [setName, keys] of Object.entries(KEY_SETS)) {
+    for (const k of keys) {
+      if (seen.has(k)) overlap.push(`${k} is in both ${seen.get(k)} and ${setName}`);
+      seen.set(k, setName);
+    }
+  }
+  check("no key appears in two of PASSTHROUGH / TRANSLATED / UNSUPPORTED, which is what makes their order irrelevant",
+    overlap.length === 0, overlap.join("; "));
+}
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the translation is total: ${claims} claims`);
 process.exit(bad ? 1 : 0);

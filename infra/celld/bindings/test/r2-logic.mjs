@@ -337,6 +337,78 @@ check("delete takes an array of keys",
 const left = await R2.list({ prefix: P });
 if (left.objects.length) await R2.delete(left.objects.map((o) => o.key));
 
+// ── every type put() claims to accept ───────────────────────────────────────
+// R2 takes a string, an ArrayBuffer, a view, a Blob, a ReadableStream or null.
+// The string, the view and the stream were claimed; the rest were branches in
+// toBytes that no claim reached, so a wrong one would ship as an object with
+// the wrong bytes in it rather than as an error.
+{
+  const cases = {
+    "a null body":       [null, ""],
+    "an undefined body": [undefined, ""],
+    "an ArrayBuffer":    [new TextEncoder().encode("from-arraybuffer").buffer, "from-arraybuffer"],
+    "a Blob":            [new Blob(["from-blob"]), "from-blob"],
+    "a Response":        [new Response("from-response"), "from-response"],
+  };
+  const wrong = [];
+  for (const [label, [value, want]] of Object.entries(cases)) {
+    const k = `${P}type/${label.replace(/\W+/g, "-")}`;
+    await R2.put(k, value);
+    const got = await (await R2.get(k)).text();
+    if (got !== want) wrong.push(`${label}: ${JSON.stringify(got)} != ${JSON.stringify(want)}`);
+  }
+  check("put stores the right bytes for every body type R2 accepts",
+    wrong.length === 0, wrong.join("; "));
+  check("and a null body is a zero-length object, not a missing one",
+    (await R2.head(`${P}type/a-null-body`))?.size === 0,
+    JSON.stringify(await R2.head(`${P}type/a-null-body`)));
+}
+
+// A header-safe entry must still cross the wire as a plain x-amz-meta-*, or an
+// object this writes stops being readable to any other S3 client. The pack is
+// for what a header cannot carry, not for everything.
+{
+  await R2.put(`${P}plainmeta`, "v", { customMetadata: { owner: "platinum", note: "café" } });
+  const url = `${ENDPOINT}/${BUCKET}/${P}plainmeta`;
+  const signed = await signRequest({ method: "HEAD", url, headers: {}, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1", service: "s3" });
+  const wire = await fetch(url, { method: "HEAD", headers: signed });
+  check("a header-safe custom metadata entry is a plain x-amz-meta-* on the wire",
+    wire.headers.get("x-amz-meta-owner") === "platinum", JSON.stringify(wire.headers.get("x-amz-meta-owner")));
+  check("and only the awkward one is packed",
+    wire.headers.get("x-amz-meta-note") === null && wire.headers.get("x-amz-meta-platinum-meta-v1")?.includes("caf") === true,
+    JSON.stringify([wire.headers.get("x-amz-meta-note"), wire.headers.get("x-amz-meta-platinum-meta-v1")]));
+}
+
+// An error body that is not S3's XML at all — a proxy's HTML page, a gateway's
+// plain text. The status alone is useless; the body has to survive into the
+// message or there is nothing to debug with.
+{
+  const srv = createServer((req, res) => { res.writeHead(502, { "content-type": "text/plain" }); res.end("upstream connect error"); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const proxied = r2Bucket({ endpoint: `http://127.0.0.1:${srv.address().port}`, bucket: BUCKET, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
+  const e = await quiet(() => proxied.get("k"));
+  srv.close();
+  check("a non-XML error body is reported verbatim rather than swallowed for lack of a <Code>",
+    e.threw?.includes("502") && e.threw?.includes("upstream connect error"), String(e.threw));
+}
+
+// STS credentials carry a session token, which must be SIGNED and not merely
+// sent — an unsigned x-amz-security-token is a 403 on every temporary credential.
+{
+  const signed = await signRequest({
+    method: "GET", url: `${ENDPOINT}/${BUCKET}`, headers: {},
+    accessKeyId: KEY, secretAccessKey: SECRET, sessionToken: "FQoGZXIvYXdzEJr__TOKEN", region: "us-east-1", service: "s3",
+  });
+  check("a session token is sent as x-amz-security-token",
+    signed["x-amz-security-token"] === "FQoGZXIvYXdzEJr__TOKEN", JSON.stringify(Object.keys(signed)));
+  check("and is inside SignedHeaders, so the signature covers it",
+    /SignedHeaders=[^,]*x-amz-security-token/.test(signed.authorization ?? signed.Authorization ?? ""),
+    String(signed.authorization ?? signed.Authorization));
+  const without = await signRequest({ method: "GET", url: `${ENDPOINT}/${BUCKET}`, headers: {}, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1", service: "s3" });
+  check("while a request with no session token does not sign a header it never sent",
+    !("x-amz-security-token" in without) && !/x-amz-security-token/.test(without.authorization ?? without.Authorization ?? ""));
+}
+
 // ── onlyIf: the conditional write that was not conditional ──────────────────
 // put() built no precondition headers at all — get() did, put() did not — and
 // yet checked for the 412 only a precondition can produce. So

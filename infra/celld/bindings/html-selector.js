@@ -89,23 +89,39 @@ function matchesSimple(el, c) {
  */
 export function matches(parts, stack) {
   if (stack.length === 0) return false;
-  let si = stack.length - 1;
-  let pi = parts.length - 1;
-  if (!matchesSimple(stack[si], parts[pi].conds)) return false;
-  si--; pi--;
-  while (pi >= 0) {
-    const part = parts[pi + 1]; // the combinator belongs to the part on its right
-    if (part.combinator === "child") {
-      if (si < 0 || !matchesSimple(stack[si], parts[pi].conds)) return false;
-      si--; pi--;
-    } else {
-      let found = false;
-      while (si >= 0) {
-        if (matchesSimple(stack[si], parts[pi].conds)) { found = true; si--; pi--; break; }
-        si--;
-      }
-      if (!found) return false;
+
+  // WALKED WITH BACKTRACKING, because a greedy walk gets descendants wrong.
+  //
+  // This used to scan right to left and, for a descendant combinator, take the
+  // FIRST ancestor that matched. That choice is optimal while the parts to its
+  // left are also descendants — an inner match always leaves more stack — but a
+  // `>` to the left turns it into a commitment:
+  //
+  //   div > section p   against   <div><section><section><p>
+  //
+  // The outer section's parent IS the div and the p IS its descendant, so CSS
+  // matches. The greedy walk took the INNER section, found its parent was a
+  // section rather than a div, and returned false with no second attempt. The
+  // handler simply never fired: no error, page out unmodified, and the same
+  // selector works on Cloudflare.
+  //
+  // So: a sweep over positions rather than a single path. prev[si] means
+  // "parts[0..pi] are satisfied with parts[pi] matching stack[si]". A child
+  // combinator reads one position back; a descendant reads a running OR of
+  // every position before. O(parts x depth) and no recursion, so a deep
+  // document with a long selector cannot make this explode.
+  let prev = stack.map((el) => matchesSimple(el, parts[0].conds));
+  for (let pi = 1; pi < parts.length; pi++) {
+    const child = parts[pi].combinator === "child";
+    const next = new Array(stack.length).fill(false);
+    let anyBefore = false; // OR of prev[0 .. si-1], maintained as si advances
+    for (let si = 0; si < stack.length; si++) {
+      next[si] = matchesSimple(stack[si], parts[pi].conds)
+        && (child ? si > 0 && prev[si - 1] : anyBefore);
+      anyBefore = anyBefore || prev[si];
     }
+    prev = next;
   }
-  return true;
+  // The last part must match the CANDIDATE, which is the element on top.
+  return prev[stack.length - 1] === true;
 }

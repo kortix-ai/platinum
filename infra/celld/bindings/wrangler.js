@@ -41,6 +41,15 @@ const UNSUPPORTED = new Set([
 ]);
 
 /**
+ * The three sets, exported so their DISJOINTNESS can be claimed.
+ *
+ * The order they are tested in only stops mattering while no key is in two of
+ * them; a key listed in both PASSTHROUGH and UNSUPPORTED would be passed
+ * through with its warning silently dropped.
+ */
+export const KEY_SETS = { PASSTHROUGH, TRANSLATED, UNSUPPORTED };
+
+/**
  * Translate a Wrangler config into one celld will accept, plus the manifest the
  * runtime needs to rebuild the bindings.
  *
