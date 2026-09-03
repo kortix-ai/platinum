@@ -139,5 +139,48 @@ const revived = await get("/history?c=s");
 check("and the session works again after a reset", revived.messages.some((m) => JSON.stringify(m).includes("after reset")),
   JSON.stringify(revived.messages).slice(0, 140));
 
+// ── pruning that has nothing to do must do nothing ──────────────────────────
+// Two early returns in pruneArchive look like they cannot matter, and SQLite is
+// the reason: `WHERE i < 0` matches nothing because rowids start at 1, and
+// `WHERE i <= NULL` is never true, so removing either guard changes no ROW.
+// Measured, not assumed — five rows, `i < 0` matches 0, and a DELETE bound to
+// NULL removes 0.
+//
+// What changes is the WORK. This SQLite is flushed to object storage on every
+// change and pruneArchive runs after every compaction, so a guard that skips a
+// scan of the whole table is not decoration. Claimed by counting statements,
+// which is the only way an early return whose absence deletes nothing can fail.
+{
+  const fresh = makeCell(AgentCell, { SCRIPT: JSON.stringify([{ text: "ok" }]), CONTEXT_WINDOW: "3000" });
+  const ask = async (text) => await (await fresh.fetch("/prompt?c=s", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, contextWindow: 3000 }),
+  })).json();
+  await ask("one");
+
+  // Nothing compacted yet: context_from is 0, so there is no archive to scan.
+  const before = fresh.sqlLog.length;
+  const droppedNone = fresh.cell.pruneArchive(200);
+  const issued = fresh.sqlLog.slice(before);
+  check("pruning a cell that has never compacted drops nothing", droppedNone === 0, String(droppedNone));
+  check("and reads the watermark ONLY — no scan of a table with no archive in it",
+    issued.length === 1 && /^SELECT v FROM meta/i.test(issued[0]), JSON.stringify(issued).slice(0, 180));
+
+  // Now force a real archive, the way the claims above this one do.
+  for (let i = 0; i < 16; i++) await ask(`turn ${i} ${FILLER}`);
+  await fresh.drain();
+  const archived = (await (await fresh.fetch("/history?c=s")).json()).archived;
+  check("and once compaction has run there IS an archive to prune", archived > 0, `archived=${archived}`);
+
+  const before2 = fresh.sqlLog.length;
+  const droppedFits = fresh.cell.pruneArchive(10_000_000);
+  const issued2 = fresh.sqlLog.slice(before2);
+  check("an archive well inside its budget drops nothing", droppedFits === 0, String(droppedFits));
+  check("and costs the watermark read plus one scan — not a COUNT and a DELETE that match nothing",
+    issued2.length === 2 && issued2.every((q) => /^SELECT/i.test(q)), JSON.stringify(issued2).slice(0, 220));
+  check("in particular no DELETE is issued, which is what an unguarded null would have run",
+    !issued2.some((q) => /^DELETE/i.test(q)), JSON.stringify(issued2).slice(0, 220));
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the record survives compaction: ${claims} claims`);
 process.exit(bad ? 1 : 0);

@@ -46,10 +46,15 @@ function cursor(rows, query) {
   };
 }
 
-function makeSql(db) {
+function makeSql(db, log) {
   return {
     exec(query, ...args) {
       const trimmed = query.trim();
+      // EVERY STATEMENT, recorded. A cell's SQLite is flushed to object storage
+      // on every change, so "did this do any work at all" is a question with a
+      // bill attached — and it is the only way to claim an early return that
+      // SQLite's own NULL handling would otherwise make invisible.
+      log?.push(trimmed);
       // Multi-statement CREATEs arrive as one string; SQLite's prepare takes one.
       if (/^CREATE|^DELETE|^UPDATE|^INSERT|^DROP/i.test(trimmed) && !/RETURNING/i.test(trimmed)) {
         if (args.length === 0) {
@@ -98,11 +103,12 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
   const sockets = [];
   const acceptedTags = [];
   const autoResponses = [];
+  const sqlLog = [];
 
   const state = {
     id: { toString: () => opts.id ?? "harness-cell" },
     storage: {
-      sql: makeSql(db),
+      sql: makeSql(db, sqlLog),
       // ALARMS MAY OVERLAP, because on celld 0.3.0 they do.
       //
       // The first version of this harness cleared the pending timer on every
@@ -163,6 +169,8 @@ export function makeCell(AgentCell, env = {}, opts = {}) {
     /** What the runtime was handed: tags per accepted socket, and any ping/pong pair. */
     acceptedTags,
     autoResponses,
+    /** Every SQL statement this cell has run, in order. */
+    sqlLog,
     /** The same storage, a new instance — an eviction, as celld performs one. */
     rebuild: () => makeCell(AgentCell, env, { ...opts, db }),
     sockets,

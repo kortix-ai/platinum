@@ -39,14 +39,37 @@ trap cleanup EXIT
 node celldctl.mjs up >/dev/null 2>&1
 
 echo "== the socket is accepted hibernatably =="
+# SCOPED TO THIS RUN, AND POLLED — it used to be neither.
+#
+# The grep read the WHOLE container log for a constant string, and `up`
+# deliberately keeps the node alive between suites, so one successful run left a
+# line that satisfied this check forever after. Measured: with no socket opened
+# at all this run, the old form still passed. That is the central claim of this
+# file, and it could not fail.
+#
+# The fixed 2-second sleep was the other half. On a node that had just been
+# restarted the line had not been written yet, and this failed twice in a row
+# for no reason but timing. Polling at 2 Hz with a deadline fixes that without
+# going back to the 20 Hz that used to get OrbStack killed.
+SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 node test/wsstream-probe.mjs "$CELL_PORT" "$S" > /tmp/stream-out.txt 2>&1 &
 PROBE=$!
-sleep 2
-SOCKETS=$(curl -s "http://127.0.0.1:${CELL_PORT}/sockets?c=${S}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sockets"])')
+SOCKETS=0
+for _ in $(seq 1 30); do
+  SOCKETS=$(curl -s "http://127.0.0.1:${CELL_PORT}/sockets?c=${S}" 2>/dev/null \
+    | python3 -c 'import sys,json;print(json.load(sys.stdin).get("sockets",0))' 2>/dev/null || echo 0)
+  [ "$SOCKETS" = "1" ] && break
+  sleep 0.5
+done
 [ "$SOCKETS" = "1" ] || fail "the cell does not hold the socket (${SOCKETS})"
-docker logs "$C" 2>&1 | grep -q "accepted hibernatable WebSocket" \
-  && pass "celld accepted it through the hibernation API, not accept()" \
-  || fail "celld did not log a hibernatable accept — the socket is instance-bound"
+HIB=""
+for _ in $(seq 1 30); do
+  if docker logs --since "$SINCE" "$C" 2>&1 | grep -q "accepted hibernatable WebSocket"; then HIB=yes; break; fi
+  sleep 0.5
+done
+[ -n "$HIB" ] \
+  && pass "celld accepted it through the hibernation API, not accept() — logged during THIS run" \
+  || fail "celld did not log a hibernatable accept in this run — the socket is instance-bound"
 
 echo "== a turn streams what a watcher needs =="
 curl -s -o /dev/null -X POST "http://127.0.0.1:${CELL_PORT}/prompt?c=${S}&async=1" \
