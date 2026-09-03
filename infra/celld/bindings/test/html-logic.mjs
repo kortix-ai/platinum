@@ -89,6 +89,18 @@ check("[attr] matches on presence", (await tag("[data-k]", `<p data-k=""></p>`))
 check("[attr=v] matches on value", (await tag(`[type="text"]`, `<input type="text"><input type="tel">`)).split("hit").length === 2);
 check("[attr^=v] matches a prefix", (await tag(`a[href^="/in"]`, `<a href="/internal"></a><a href="/x"></a>`)).split("hit").length === 2);
 check("[attr*=v] matches a substring", (await tag(`a[href*="mid"]`, `<a href="/a-mid-b"></a>`)).includes("hit"));
+// The other three operators. The README claimed all six worked and only three
+// were ever exercised — found by test/mutate-conditions.mjs, where disabling
+// each of these comparisons broke nothing.
+check('[attr~=v] matches one word of a space-separated list, not a substring',
+  (await tag(`p[rel~="next"]`, `<p rel="prev next last"></p><p rel="nextish"></p>`)).split("hit").length === 2,
+  await tag(`p[rel~="next"]`, `<p rel="prev next last"></p><p rel="nextish"></p>`));
+check('[attr$=v] matches a suffix',
+  (await tag(`a[href$=".pdf"]`, `<a href="/a.pdf"></a><a href="/a.pdf.txt"></a>`)).split("hit").length === 2,
+  await tag(`a[href$=".pdf"]`, `<a href="/a.pdf"></a><a href="/a.pdf.txt"></a>`));
+check('[attr|=v] matches the value or a value-hyphen prefix, which is what it is for',
+  (await tag(`p[lang|="en"]`, `<p lang="en"></p><p lang="en-GB"></p><p lang="english"></p>`)).split("hit").length === 3,
+  await tag(`p[lang|="en"]`, `<p lang="en"></p><p lang="en-GB"></p><p lang="english"></p>`));
 check("a descendant selector matches at any depth",
   (await tag("div p", `<div><section><p></p></section></div><p></p>`)).split("hit").length === 2);
 check("a child selector matches only the direct child",

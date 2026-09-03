@@ -181,7 +181,10 @@ that is the whole reason the API exists: a tokenizer that holds a partial tag
 across chunk boundaries, so a 50 MB page is rewritten in constant memory.
 
 Selectors are the subset Cloudflare documents: `*`, tag, `#id`, `.class`,
-`[attr]` with all six operators, descendant and `>`. Sibling combinators are
+`[attr]` with all six operators, descendant and `>`. All six are claimed
+individually — for a while the README said all six worked and only three were
+exercised, which `npm run conditions` found by disabling each comparison and
+watching nothing fail. Sibling combinators are
 **refused where they are written** rather than silently matching nothing.
 
 The behaviours that break ported code, each its own claim:
@@ -255,3 +258,16 @@ Two honest limits, printed by the tool rather than left implicit:
   because their suite cannot run. A suite that is not run cannot fail, so every
   guard it covers would be reported as a survivor. A tool that hunts guards
   which cannot fail must not have that defect itself.
+
+## Which conditions cannot fail?
+
+`npm run guards` audits `throw` statements; `npm run conditions` audits the rest.
+Most of what a store decides is not a throw — an expired key skipped, an alarm
+not pushed later than one already set, a page boundary, an attribute operator —
+and none of it was audited until this existed.
+
+First run: **201 conditions disabled, 87 survived**. The number is not a score to
+drive to zero. Many survivors are branches whose absence is invisible by design
+(a tokenizer's defensive bounds check), and the list is meant to be read: three
+of them were the `~=`, `$=` and `|=` attribute operators, documented as
+supported and never once exercised.

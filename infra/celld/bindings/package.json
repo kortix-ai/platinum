@@ -12,6 +12,7 @@
     "html": "node test/html-logic.mjs",
     "wrangler": "node test/wrangler-logic.mjs",
     "guards": "node test/mutate-guards.mjs",
+    "conditions": "node test/mutate-conditions.mjs",
     "e2e": "./test/e2e-wrangler.sh",
     "durability": "./test/e2e-durability.sh",
     "build": "node build.mjs"
