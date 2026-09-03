@@ -937,6 +937,66 @@
           "state"
         ]
       },
+      "VolumeAvailability": {
+        "type": "object",
+        "description": "Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.",
+        "properties": {
+          "local": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "available": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "enabled",
+              "available"
+            ],
+            "additionalProperties": false
+          },
+          "shared": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "available": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "enabled",
+              "available"
+            ],
+            "additionalProperties": false
+          },
+          "juicefs": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "available": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "enabled",
+              "available"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "local",
+          "shared",
+          "juicefs"
+        ],
+        "additionalProperties": false
+      },
       "VolumeCreateResponse": {
         "type": "object",
         "description": "Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.",
@@ -5334,6 +5394,31 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VolumeCreateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/availability": {
+      "get": {
+        "operationId": "getV1VolumesAvailability",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeAvailability"
                 }
               }
             }
