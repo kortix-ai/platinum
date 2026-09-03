@@ -179,6 +179,40 @@ check("and a slow one is not cancelled by its own duration", /SLOW_OK/.test(slow
   check("AND THE COMMAND IS DEAD — /stop reaches all the way to the process",
     (await there("never.txt", "z")) === false, "the command finished after /stop");
 
+  // ── /stop?queue=1 also DISCARDS what has not started ──────────────────────
+  // Found by npm run conditions: the whole `queue=1` branch could be removed
+  // without breaking a claim. It is a user-facing intent — "stop, and drop what
+  // I queued" — and the failure mode is silent: the running turn stops, the
+  // caller sees success, and the queue keeps draining work they asked to
+  // discard.
+  //
+  // Off by default on purpose, so the contrast is claimed too: stopping the
+  // command someone is watching must NOT throw away work they queued.
+  {
+    const queued = makeCell(AgentCell, { SCRIPT: JSON.stringify([{ text: "ok" }]), CONTEXT_WINDOW: "8000" },
+      { alarms: "coalesce", alarmDelayMs: 5000 });
+    const send = (t) => queued.fetch("/prompt?c=z&async=1", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: t }) });
+    for (let i = 0; i < 4; i++) await send(`queued ${i}`);
+    const pendingBefore = queued.rows("SELECT COUNT(*) AS n FROM turns WHERE status='pending'")[0].n;
+    check("four turns are queued and not yet started", pendingBefore === 4, `${pendingBefore} pending`);
+
+    // Without queue=1: the queue is left alone.
+    const plain = await (await queued.fetch("/stop?c=z", { method: "POST" })).json();
+    const stillPending = queued.rows("SELECT COUNT(*) AS n FROM turns WHERE status='pending'")[0].n;
+    check("a plain /stop does NOT discard queued work", stillPending === 4 && plain.dropped === 0,
+      `${stillPending} pending, dropped=${plain.dropped}`);
+
+    // With queue=1: dropped, counted, and recorded with a reason.
+    const withQueue = await (await queued.fetch("/stop?c=z&queue=1", { method: "POST" })).json();
+    const afterPending = queued.rows("SELECT COUNT(*) AS n FROM turns WHERE status='pending'")[0].n;
+    check("/stop?queue=1 discards every pending turn", afterPending === 0, `${afterPending} pending`);
+    check("and reports how many it discarded", withQueue.dropped === 4, JSON.stringify(withQueue));
+    const reasons = queued.rows("SELECT error FROM turns WHERE status='error'").map((r) => r.error);
+    check("each discarded turn records WHY, rather than vanishing",
+      reasons.length === 4 && reasons.every((r) => /dropped by \/stop/.test(r ?? "")), JSON.stringify(reasons.slice(0, 2)));
+  }
+
   // A stopped turn must not wedge the queue: 'running' is the state the alarm
   // claim checks, so a turn stuck there stops every later turn forever.
   const after = await (await post("/prompt?c=z", { text: "after", script: [{ tool: "bash", id: "after_stop", args: { command: "echo AFTER" } }, { text: "ok" }] })).json();
