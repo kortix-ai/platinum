@@ -391,5 +391,32 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   void ns;
 }
 
+// ── the harness models a REAL cursor, not a friendlier one ──────────────────
+// celld hands the worker a SqlStorageCursor, which is consumed once. This
+// double used to return the same rows however many times they were asked for —
+// more permissive than production, so worker code that read a cursor twice
+// would pass here and get nothing the second time in a real cell.
+//
+// The guard is only worth having if it fires, so this drives it directly.
+{
+  // A cell of its own, so this does not consume a cursor another claim is
+  // still holding.
+  const hc = makeCell(AgentCell, ENV);
+  await hc.fetch("/history?c=cursor");
+  const c = hc.cell.sql.exec("SELECT COUNT(*) AS n FROM msgs");
+  const first = c.toArray();
+  check("a cursor can be read once", Array.isArray(first) && first.length === 1, JSON.stringify(first));
+  let threw = null;
+  try { c.toArray(); } catch (e) { threw = String(e?.message ?? e); }
+  check("and reading it a SECOND time throws, as a real cell would return nothing",
+    /consumed twice/.test(threw ?? ""), String(threw));
+  let threw2 = null;
+  const c2 = hc.cell.sql.exec("SELECT COUNT(*) AS n FROM msgs");
+  [...c2];
+  try { [...c2]; } catch (e) { threw2 = String(e?.message ?? e); }
+  check("iterating twice throws too, not only toArray twice",
+    /consumed twice/.test(threw2 ?? ""), String(threw2));
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the cell's logic holds");
 process.exit(bad ? 1 : 0);

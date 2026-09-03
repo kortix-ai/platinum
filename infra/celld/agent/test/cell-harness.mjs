@@ -17,6 +17,35 @@
 import { DatabaseSync } from "node:sqlite";
 
 /** celld hands the worker a `sql` with .exec(query, ...args) -> iterable + toArray(). */
+// A CURSOR IS CONSUMED ONCE, as Cloudflare's SqlStorageCursor is.
+//
+// This double used to hand back the same rows however many times they were
+// asked for, which is MORE PERMISSIVE THAN PRODUCTION: worker code that read a
+// cursor twice would pass every test here and get nothing the second time in a
+// real cell. That is precisely the shape of bug this harness exists to catch,
+// and it could not have seen it.
+//
+// A second read THROWS rather than returning empty, because empty is what the
+// bug looks like in production and a double should name it rather than
+// reproduce it.
+function cursor(rows, query) {
+  let spent = false;
+  const consume = (how) => {
+    if (spent) {
+      throw new Error(
+        `SQL cursor consumed twice (${how}) — a real cell returns nothing the second time. ` +
+        `Read it once: ${String(query).slice(0, 80)}`,
+      );
+    }
+    spent = true;
+    return rows;
+  };
+  return {
+    toArray: () => consume("toArray"),
+    [Symbol.iterator]: function* () { yield* consume("iteration"); },
+  };
+}
+
 function makeSql(db) {
   return {
     exec(query, ...args) {
@@ -25,13 +54,13 @@ function makeSql(db) {
       if (/^CREATE|^DELETE|^UPDATE|^INSERT|^DROP/i.test(trimmed) && !/RETURNING/i.test(trimmed)) {
         if (args.length === 0) {
           for (const stmt of trimmed.split(";").map((x) => x.trim()).filter(Boolean)) db.exec(stmt);
-          return { toArray: () => [], [Symbol.iterator]: function* () {} };
+          return cursor([], trimmed);
         }
         db.prepare(trimmed).run(...args);
-        return { toArray: () => [], [Symbol.iterator]: function* () {} };
+        return cursor([], trimmed);
       }
       const rows = db.prepare(trimmed).all(...args).map((r) => ({ ...r }));
-      return { toArray: () => rows, [Symbol.iterator]: function* () { yield* rows; } };
+      return cursor(rows, trimmed);
     },
   };
 }
