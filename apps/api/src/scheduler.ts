@@ -149,12 +149,17 @@ export const hostHealthGate = () => sql`
 // runtimes.ts — both answer the same question, so the default lives in exactly
 // one place (DEFAULT_RUNNER_KINDS) and this reads it rather than restating it.
 //
-// INERT TODAY, and provably so: no host writes metadata.runnerKinds, so every
-// row takes the ELSE branch, which is `true` for microvm — every placement the
-// CP makes. It exists now because the safe order is to land the seam while it
-// changes nothing and can be reasoned about, not on the day a second backend
-// makes it load-bearing. Absent, non-array and empty all mean microVM, exactly
-// as hostRunnerKinds() decides it.
+// NO LONGER INERT. This said "no host writes metadata.runnerKinds, so every row
+// takes the ELSE branch"; the host-agent now sends the field on every heartbeat,
+// unconditionally (host-agent/cmd/host-agent/main.go, advertisedRunnerKinds).
+// So the WHEN branch is the live one, and this gate really does filter: a host
+// advertises "isolate" only when it has PT_S3_* credentials, and one without
+// them stops attracting cells here rather than failing the spawn later.
+//
+// microvm is seeded into that array structurally and only ever appended to, so
+// the change cannot cost a host its microVM work. Absent, non-array and empty
+// still mean microVM — an old agent that sends nothing keeps its placements,
+// exactly as hostRunnerKinds() decides it.
 //
 // jsonb_exists() rather than the `?` operator: `?` is a placeholder character
 // in several drivers, and this fragment travels through drizzle's parameter
