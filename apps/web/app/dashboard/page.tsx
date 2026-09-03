@@ -7494,8 +7494,10 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
   // hydrate the attachments of the volumes that have any — bounded, and only
   // while the drawer is open.
   const [occupiedMounts, setOccupiedMounts] = useState(new Map());
+  const [mountsLoading, setMountsLoading] = useState(true);
   useEffect(() => {
     let cancelled = false;
+    setMountsLoading(true);
     (async () => {
       const withAttachments = (volumes || []).filter(v => (v.attachment_count ?? v.attachmentCount ?? 0) > 0);
       const map = new Map();
@@ -7508,7 +7510,7 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
           map.get(sid).set(mp, v.name || v.id);
         }
       }));
-      if (!cancelled) setOccupiedMounts(map);
+      if (!cancelled) { setOccupiedMounts(map); setMountsLoading(false); }
     })();
     return () => { cancelled = true; };
   }, [volumes, api]);
@@ -7516,7 +7518,8 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
     .filter(t => t.status !== 'attached' && t.status !== 'queued')
     .map(t => ({ id: t.id, holder: occupiedMounts.get(t.id)?.get(mount) }))
     .filter(c => !!c.holder);
-  const canSubmit = !busy && selectedDriverAvailable && !!name.trim() && !tooManyForLocal && !tooManyRwForPortable && mountConflicts.length === 0;
+  const canSubmit = !busy && selectedDriverAvailable && !!name.trim() && !tooManyForLocal && !tooManyRwForPortable && mountConflicts.length === 0
+    && !(targets.length > 0 && mountsLoading);
 
   const q = query.trim().toLowerCase();
   const searchResults = q ? sbxs.filter(s => !targets.some(t => t.id === s.id) && (
@@ -7538,6 +7541,13 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
     if (!name.trim()) { toast.error('volume name is required'); return; }
     if (tooManyForLocal) { toast.error('a Local Volume can attach to only one sandbox — remove the extra rows'); return; }
     if (tooManyRwForPortable) { toast.error('only one sandbox may mount a Shared Volume read/write — change the others to read-only'); return; }
+    // The occupied-path map is hydrated asynchronously, so the disabled state
+    // alone is not a guarantee: a click landing before it resolves would create
+    // a volume the attach then rejects. Re-check here, where the values are final.
+    if (mountConflicts.length > 0) {
+      toast.error(`${mount} is already in use on ${mountConflicts.length === 1 ? 'that sandbox' : 'the selected sandboxes'} — pick another mount path`);
+      return;
+    }
     setBusy(true);
     try {
       const localTarget = driver === 'local' ? targets[0] : null;
