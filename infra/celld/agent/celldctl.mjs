@@ -328,9 +328,18 @@ function startDaemon() {
 // Backoff keeps the fast path fast — a warm node answers on the first or second
 // try — while a slow start settles to 2 Hz instead of 20. Deadline-based, so a
 // longer wait costs patience rather than wakes.
+/**
+ * Seconds to wait before attempt `n`. Separate from the loop so the SHAPE can
+ * be claimed without waiting for it: the property that matters is not any one
+ * delay, it is how many wakes a long wait adds up to.
+ */
+function pollDelay(attempt) {
+  return attempt < 6 ? 0.05 : attempt < 20 ? 0.25 : 0.5;
+}
+
 function pollUntil(deadlineMs, attempt) {
   if (Date.now() >= deadlineMs) return false;
-  execFileSync("sleep", [String(attempt < 6 ? 0.05 : attempt < 20 ? 0.25 : 0.5)]);
+  execFileSync("sleep", [String(pollDelay(attempt))]);
   return true;
 }
 
@@ -517,4 +526,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, freePort, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, pollDelay, pollUntil, freePort, CFG };

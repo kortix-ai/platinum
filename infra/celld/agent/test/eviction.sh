@@ -105,11 +105,19 @@ else
   #
   # The actionable truth is unchanged and is claimed at 4c: a client cannot rely
   # on a socket that predates an eviction, and reconnecting always works.
-  if echo "$HOLD" | grep -q '"probeAnswered":true'; then
-    pass "this time the old socket still reached its cell — an inbound message was answered"
-  else
-    pass "this time the old socket reached nothing — which is why reconnecting, not probing, is the mitigation"
-  fi
+fi
+
+# ASKED UNCONDITIONALLY, so the claim count cannot move with the branch.
+#
+# This sat inside the orphaned branch, so a run where the socket survived
+# reported 12 claims and a run where it did not reported 13 — and "12 passed"
+# then looks exactly like "13 claims, one silently skipped". Observed both, one
+# sweep apart, which is the nondeterminism this file documents rather than a
+# regression. Two questions, two claims, every run.
+if echo "$HOLD" | grep -q '"probeAnswered":true'; then
+  pass "this time the old socket still reached its cell — an inbound message was answered"
+else
+  pass "this time the old socket reached nothing — which is why reconnecting, not probing, is the mitigation"
 fi
 
 echo "== 4b. whatever happened, the cell and the watcher must AGREE =="

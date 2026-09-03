@@ -31,9 +31,13 @@ const check = watchClaims((name, cond, detail = "") => {
 // This suite writes the real wrangler.json and puts it back at exit. Run it
 // while another copy is mid-flight — a full sweep in one terminal, a mutation
 // run in another — and the second one's backup is taken from the FIRST one's
-// scratch state, so the restore writes that scratch state back and a tracked
-// file is quietly corrupted. Observed exactly that: MODEL_PROVIDER came out
-// empty in the working tree, from a run that reported success.
+// scratch state, so the restore writes that scratch state back.
+//
+// CORRECTED: I said I had observed that corruption. I had not. What I saw was a
+// dirty working tree while a sweep was still running, which is this suite's
+// NORMAL mid-flight state — once the sweep finished, the file was byte-identical
+// again. The hazard above is real and the lock is worth having; the observation
+// I used to justify it was a snapshot mistaken for a result.
 //
 // The backup file is the lock. It exists only between the copy below and the
 // restore at exit, so finding one means someone else owns the file.
@@ -59,7 +63,7 @@ const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
 const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
 
-const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, freePort } =
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, pollDelay, pollUntil, freePort } =
   await import("../celldctl.mjs");
 
 // ── an API key from the environment ─────────────────────────────────────────
@@ -286,6 +290,59 @@ time.sleep(30)`], { stdio: "ignore" });
     /\.\.\.containerSpec\(\)/.test(runArgs.slice(0, 600)), runArgs.slice(0, 200));
   check("and the fingerprint hashes that same list",
     /createHash\("sha256"\)\.update\(containerSpec\(\)/.test(src));
+}
+
+// ── the polling that used to kill the machine's Docker ─────────────────────
+// These loops ran at a flat 20 Hz — a curl into the VM every 50 ms, on every
+// `up`, in every suite — and macOS SIGKILLed OrbStack Helper for it:
+//
+//   caught waking the CPU 45001 times over ~101 seconds, averaging 442 wakes /
+//   second and violating a limit of 45000 wakes over 300 seconds
+//
+// That is the "the Docker VM keeps dying" this repo blamed on memory for weeks.
+// The host had gigabytes free. The wakeups were ours.
+//
+// So the backoff is not a nicety, it is the fix, and what has to be claimed is
+// not any single delay but the TOTAL over a long wait — the number macOS
+// actually counts. Computed from the schedule rather than waited out, because a
+// claim that takes five minutes to run is a claim nobody runs.
+{
+  const pollsWithin = (seconds) => {
+    let elapsed = 0, n = 0;
+    while (elapsed < seconds) { elapsed += pollDelay(n); n++; }
+    return n;
+  };
+  const over300 = pollsWithin(300);
+  check("a five-minute wait costs a few hundred polls, not six thousand",
+    over300 <= 700, `${over300} polls in the 300s window macOS measures (flat 20Hz would be 6000)`);
+  check("and a one-minute wait costs under 200",
+    pollsWithin(60) < 200, `${pollsWithin(60)} polls`);
+
+  // The other half: backing off must not make a warm node slow to notice. The
+  // fast path is the common one — the container is already up and answers on
+  // the first or second try.
+  const firstTwo = pollDelay(0) + pollDelay(1);
+  check("the first two attempts cost under 150ms in total, so a warm node is not made to wait",
+    firstTwo < 0.15, `${firstTwo}s`);
+
+  const delays = Array.from({ length: 200 }, (_, n) => pollDelay(n));
+  check("the delay never DECREASES as attempts go on",
+    delays.every((d, n) => n === 0 || d >= delays[n - 1]), JSON.stringify(delays.filter((d, n) => n > 0 && d < delays[n - 1])));
+  check("and is bounded, so a slow start is still noticed within half a second",
+    Math.max(...delays) <= 0.5, String(Math.max(...delays)));
+
+  // Termination. Every one of these loops is `for (;;)` with pollUntil as the
+  // only way out, so a pollUntil that never returns false is a hang in CI with
+  // no output.
+  check("pollUntil says stop once the deadline has passed",
+    pollUntil(Date.now() - 1, 0) === false);
+  check("and says stop exactly AT the deadline, not one poll later",
+    pollUntil(Date.now(), 0) === false);
+  const t0 = Date.now();
+  const cont = pollUntil(Date.now() + 5_000, 0);
+  const waited = Date.now() - t0;
+  check("while before the deadline it continues, having actually WAITED rather than spun",
+    cont === true && waited >= 40, `${waited}ms`);
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");
