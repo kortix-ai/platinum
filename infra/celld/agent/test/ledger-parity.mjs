@@ -153,6 +153,43 @@ for (const b of BACKENDS) {
   db.close();
 }
 
+// ── the daemon still protects a call the CELL has forgotten ─────────────────
+// npm run conditions found `if (meta.replayed)` unreachable by any claim, and
+// working out WHY is the interesting part: the cell's own ledger now answers a
+// retry before the env is ever called, so the env's replay signal only matters
+// when the cell has forgotten a call the daemon remembers.
+//
+// /reset is exactly that. It clears the conversation and the op ledger — and it
+// must NOT make an already-executed command runnable again. The daemon's ledger
+// is the thing standing between a reset and a second `rm -rf`.
+{
+  const { sql, db } = freshLedger();
+  const b = BACKENDS[0];                       // the daemon: the only backend with a ledger of its own
+  const bash = () => b.tools(b.env, sql).find((t) => t.name === "bash");
+  const CMD = "echo x >> reset-guard.txt; echo RAN";
+  const marker = `${process.env.WORK_ROOT}/sess/reset-guard.txt`;
+  const call = async (id) => {
+    try { const r = await bash().execute(id, { command: CMD }, undefined, undefined, undefined);
+          return { text: r.content?.[0]?.text ?? "", details: r.details ?? {} }; }
+    catch (e) { return { threw: String(e?.message ?? e) }; }
+  };
+
+  const first = await call("c_reset");
+  const ranOnce = await runs(marker);
+  check("the call runs once", /RAN/.test(first.text ?? "") && ranOnce === 1, `${ranOnce} executions`);
+
+  // The cell forgets: /reset clears ops.
+  db.prepare("DELETE FROM ops").run();
+  check("the cell's ledger is empty after a reset", db.prepare("SELECT COUNT(*) AS n FROM ops").get().n === 0);
+
+  const after = await call("c_reset");
+  check("A RESET DOES NOT MAKE THE COMMAND RUNNABLE AGAIN — the daemon still holds it",
+    (await runs(marker)) === ranOnce, `${await runs(marker)} executions, was ${ranOnce}`);
+  check("and the answer comes back marked as a replay, so the transcript can say so",
+    after.details?.replayed === true, JSON.stringify(after).slice(0, 140));
+  db.close();
+}
+
 // ── what /ops says a call actually WAS ──────────────────────────────────────
 // The ledger's `detail` is what an operator reads during an incident to find
 // out which command the agent ran. Found unclaimed by npm run conditions: both
