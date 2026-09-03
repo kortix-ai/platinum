@@ -139,11 +139,44 @@ for (const b of BACKENDS) {
     `${await runs(b.marker)} vs ${ranOnce} (started at ${failMarker})`);
 
   // ── two concurrent identical calls execute once ───────────────────────────
+  //
+  // NOTE WHICH MECHANISM THIS TESTS. `call()` builds a fresh tool set each time,
+  // and every piTools() gets its OWN in-flight map — so the single-flight join
+  // cannot fire here. What stops the second and third is the 'running' row the
+  // first wrote: the ledger gate, not the join. Both are real, and the join has
+  // its own claim below because this one cannot reach it. Found by
+  // npm run conditions, where disabling `if (joined)` broke nothing.
   const n0 = await runs(b.marker);
   await Promise.all([call("c_race", CMD), call("c_race", CMD), call("c_race", CMD)]);
-  check(`${b.name}: three concurrent retries execute the command once`, (await runs(b.marker)) === n0 + 1,
+  check(`${b.name}: three concurrent retries execute the command once (via the ledger gate)`, (await runs(b.marker)) === n0 + 1,
     `${(await runs(b.marker)) - n0} executions`);
   db.close();
+}
+
+// ── the single-flight join, which needs ONE tool set to exist at all ────────
+// A real turn builds its tool set once, so every tool in it shares an in-flight
+// map. pi issuing the same toolCallId twice concurrently within that turn is
+// what the join is for: the second caller waits for the first and gets its
+// RESULT, rather than being refused as an unknown outcome.
+//
+// The claim above cannot reach this, because it constructs a tool set per call.
+{
+  const { sql } = freshLedger();
+  const b = BACKENDS[0];
+  const tools = b.tools(b.env, sql);          // ONE set, as a turn has
+  const bash = tools.find((t) => t.name === "bash");
+  const marker = `${process.env.WORK_ROOT}/sess/joined.txt`;
+  const one = async () => {
+    try { const r = await bash.execute("c_joined", { command: "echo x >> joined.txt; sleep 0.3; echo JOINED" }, undefined, undefined, undefined);
+          return (r.content?.[0]?.text ?? "").trim(); }
+    catch (e) { return `THREW ${String(e?.message ?? e).slice(0, 60)}`; }
+  };
+  const before = await runs(marker);
+  const [a, b2, c] = await Promise.all([one(), one(), one()]);
+  check("all three concurrent callers get the RESULT, not a refusal",
+    [a, b2, c].every((r) => /JOINED/.test(r)), JSON.stringify([a, b2, c]).slice(0, 160));
+  check("and the command ran exactly once", (await runs(marker)) === before + 1,
+    `${(await runs(marker)) - before} executions`);
 }
 
 // ── the result-size backstop ────────────────────────────────────────────────

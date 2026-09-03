@@ -135,6 +135,30 @@ catch (e) { b = { threw: String(e?.message ?? e) }; }
 check("pi's bash tool runs over Platinum's /exec, in the env's cwd",
   JSON.stringify(b).includes("made by pi"), JSON.stringify(b).slice(0, 140));
 
+// ── stderr reaches the tool, not only stdout ────────────────────────────────
+// Found by npm run conditions: the `if (r.stderr && options.onStderr)` branch
+// had no claim behind it on this path. Its SIBLING was a real bug — pi's bash
+// tool reads what a command printed from onStdout/onStderr, not from the
+// returned value, and without the callbacks it reported "(no output)" for a
+// command that had produced output and exited 0. stderr has the same shape and
+// was never exercised here, only on the daemon path.
+{
+  const seen = { out: [], err: [] };
+  const r = await env.exec("echo to-stdout; echo to-stderr >&2", {
+    onStdout: (c) => seen.out.push(c),
+    onStderr: (c) => seen.err.push(c),
+  });
+  check("exec delivers stdout through onStdout", r.ok && seen.out.join("").includes("to-stdout"),
+    JSON.stringify(seen).slice(0, 120));
+  check("AND stderr through onStderr — pi's bash tool reads both from the callbacks",
+    seen.err.join("").includes("to-stderr"), JSON.stringify(seen).slice(0, 120));
+  // A command that writes only to stderr must not look like it printed nothing.
+  const seen2 = { err: [] };
+  const only = await env.exec("echo just-stderr >&2", { onStderr: (c) => seen2.err.push(c) });
+  check("a command whose only output is stderr is not reported as silent",
+    only.ok && seen2.err.join("").includes("just-stderr"), JSON.stringify(seen2).slice(0, 120));
+}
+
 // ── the scope refusal still holds underneath all of it ──────────────────────
 const other = platinumExecutionEnv({ apiUrl: `http://127.0.0.1:${PORT}`, key: "pt_live_envkey", sandboxId: "sbx_someone_else", cwd: `${ROOT}/w` });
 r = await other.readTextFile("src/main.py");
