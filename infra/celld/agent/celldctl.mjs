@@ -524,6 +524,46 @@ function cmdDown() {
 //
 // Keeps the current version. Local target only — on Platinum the bucket is the
 // org's, reached through the host gateway, and this is not the tool for it.
+/**
+ * What `purge` may delete — or why it must not delete anything.
+ *
+ * This runs `mc rm --recursive --force` on names parsed out of `mc ls` text,
+ * which makes every weakness in the parse an irreversible one. Two were real.
+ *
+ * THE POINTER FILE WAS A VERSION. `mc ls` marks directories with a trailing
+ * slash, and the parse stripped that slash before deciding — throwing away the
+ * one signal that tells a version directory from `current.json` sitting beside
+ * it. Measured against the live bucket: 48 entries, and the file naming the
+ * live deployment was among the 48 it would have removed.
+ *
+ * A FAILED READ DELETED EVERYTHING. `keep` came from JSON.parse in a try/catch
+ * that fell back to "". Nothing equals "", so a transient failure reading
+ * current.json — mc not pulled, alias not set, endpoint down — turned the loop
+ * into "delete every version", the live one included, and then printed
+ * "kept <none>" as if that had been the plan.
+ *
+ * So: no version to keep is a REFUSAL, a listing that does not contain the
+ * version to keep is a refusal, and a name that is not a plain token is a
+ * refusal rather than something to interpolate into `sh -c`.
+ */
+function purgePlan(currentJson, listing) {
+  let keep = "";
+  try { keep = JSON.parse(currentJson)?.version ?? ""; } catch { keep = ""; }
+  if (!keep) return { error: "deploy/current.json named no version — every version would look deletable" };
+
+  const names = String(listing).split("\n").map((l) => l.trim()).filter(Boolean)
+    .map((l) => l.split(/\s+/).pop()).filter(Boolean);
+  // A version is a DIRECTORY. mc writes the slash; keeping it is what stops the
+  // pointer file being treated as a version.
+  const versions = names.filter((n) => n.endsWith("/")).map((n) => n.slice(0, -1));
+  const unsafe = versions.filter((v) => !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v));
+  if (unsafe.length) return { error: `listing held names that are not version ids: ${unsafe.slice(0, 3).join(", ")}` };
+  if (!versions.includes(keep)) {
+    return { error: `the live version ${keep} is not in the listing — refusing rather than deleting what is beside it` };
+  }
+  return { keep, remove: versions.filter((v) => v !== keep) };
+}
+
 function cmdPurge() {
   requireLocal();
   const mc = (cmd) => out("docker", [
@@ -532,18 +572,14 @@ function cmdPurge() {
     `${target.credentials.access_key} ${target.credentials.secret_key} >/dev/null 2>&1; ${cmd}`,
   ]);
   const base = target.bucket.replace(/^s3:\/\//, "");
-  const cur = mc(`mc cat m/${base}/deploy/current.json 2>/dev/null`);
-  let keep = "";
-  try { keep = JSON.parse(cur).version ?? ""; } catch { /* no deployment yet */ }
-  const listing = mc(`mc ls m/${base}/deploy/${CFG.name === "pi-agent" ? "ptagent" : CFG.name} 2>/dev/null`);
-  const versions = listing.split("\n").map((l) => l.trim().split(/\s+/).pop()?.replace(/\/$/, "")).filter(Boolean);
-  let removed = 0;
-  for (const v of versions) {
-    if (!v || v === keep) continue;
-    mc(`mc rm --recursive --force m/${base}/deploy/${CFG.name === "pi-agent" ? "ptagent" : CFG.name}/${v} >/dev/null 2>&1`);
-    removed++;
-  }
-  console.log(`purged ${removed} old version(s); kept ${keep || "<none>"}`);
+  const script = CFG.name === "pi-agent" ? "ptagent" : CFG.name;
+  const plan = purgePlan(
+    mc(`mc cat m/${base}/deploy/${script}/current.json 2>/dev/null`),
+    mc(`mc ls m/${base}/deploy/${script} 2>/dev/null`),
+  );
+  if (plan.error) die(`purge refused: ${plan.error}`);
+  for (const v of plan.remove) mc(`mc rm --recursive --force m/${base}/deploy/${script}/${v} >/dev/null 2>&1`);
+  console.log(`purged ${plan.remove.length} old version(s); kept ${plan.keep}`);
 }
 
 function cmdStatus() {
@@ -577,4 +613,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, deployOutcome, skipRestart, pollDelay, pollUntil, freePort, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, deployOutcome, purgePlan, skipRestart, pollDelay, pollUntil, freePort, CFG };

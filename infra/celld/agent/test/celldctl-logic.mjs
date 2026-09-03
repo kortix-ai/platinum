@@ -63,7 +63,7 @@ const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
 const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
 
-const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, deployOutcome, skipRestart, pollDelay, pollUntil, freePort } =
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, deployOutcome, purgePlan, skipRestart, pollDelay, pollUntil, freePort } =
   await import("../celldctl.mjs");
 
 // ── an API key from the environment ─────────────────────────────────────────
@@ -445,6 +445,68 @@ time.sleep(30)`], { stdio: "ignore" });
     asked === 0, `asked ${asked} times`);
   skipRestart(counting);
   check("and is asked once when it is the last thing left to check", asked === 1, `asked ${asked} times`);
+}
+
+// ── purge deletes, so it has to be sure ─────────────────────────────────────
+// `purge` runs `mc rm --recursive --force` on names parsed out of `mc ls` text.
+// Every weakness in that parse is an irreversible one, and two were real.
+//
+// Fixtures captured from the live bucket on 2026-09-03, verbatim, because the
+// bug was IN the shape: `mc ls` lists the pointer file right alongside the
+// version directories, and only the trailing slash tells them apart.
+{
+  const LISTING = [
+    "[2026-09-03 20:12:12 UTC]   149B STANDARD current.json",
+    "[2026-09-03 20:17:57 UTC]     0B 0aa2d46aaa6ab790/",
+    "[2026-09-03 20:17:57 UTC]     0B 101e7a0d6063dd34/",
+    "[2026-09-03 20:17:57 UTC]     0B f52019b23292ad01/",
+  ].join("\n") + "\n";
+  const CURRENT = JSON.stringify({
+    script_name: "ptagent", version: "f52019b23292ad01",
+    prefix: "deploy/ptagent/f52019b23292ad01", rollout: { percent: 100 },
+  });
+
+  const plan = purgePlan(CURRENT, LISTING);
+  check("the live version is kept", plan.keep === "f52019b23292ad01", JSON.stringify(plan));
+  check("and the older versions are the ones removed",
+    JSON.stringify(plan.remove) === JSON.stringify(["0aa2d46aaa6ab790", "101e7a0d6063dd34"]), JSON.stringify(plan.remove));
+  // THE BUG. `mc ls` lists current.json beside the version directories, and the
+  // old parse stripped the trailing slash before deciding — throwing away the
+  // only thing that told them apart. Measured against the live bucket: 48
+  // entries, and the file naming the live deployment was among the 48 it would
+  // have deleted.
+  check("current.json is NOT treated as a version — it is the file that says which one is live",
+    !plan.remove.includes("current.json"), JSON.stringify(plan.remove));
+
+  // THE OTHER BUG, and the worse one. `keep` came from a JSON.parse in a
+  // try/catch that fell back to "". Nothing equals "", so a transient failure
+  // reading current.json turned the loop into "delete every version", the live
+  // one included, and printed "kept <none>" as though that had been the plan.
+  const blind = purgePlan("", LISTING);
+  check("a current.json that cannot be read is a REFUSAL, not a licence to delete everything",
+    blind.remove === undefined && /no version/.test(blind.error), JSON.stringify(blind));
+  check("and so is one that parses but names no version",
+    purgePlan("{}", LISTING).remove === undefined);
+  check("the refusal says why, so it reads as a decision rather than a crash",
+    /every version would look deletable/.test(blind.error), blind.error);
+
+  // The listing and current.json have to agree. If the version that is supposed
+  // to be live is not there, something is wrong that deleting will not fix.
+  const mismatched = purgePlan(JSON.stringify({ version: "deadbeefdeadbeef" }), LISTING);
+  check("a live version missing from the listing is refused rather than purged around",
+    mismatched.remove === undefined && /not in the listing/.test(mismatched.error), JSON.stringify(mismatched));
+  check("an empty listing is refused too — an ls that returned nothing is a failure, not an empty bucket",
+    purgePlan(CURRENT, "").remove === undefined);
+
+  // These names are interpolated into `sh -c`. A listing line that is not a
+  // version id must not become part of a command.
+  const hostile = purgePlan(CURRENT, LISTING + "[2026-09-03 20:17:57 UTC]     0B a;rm -rf //\n");
+  check("a name that is not a plain token is refused rather than shelled",
+    hostile.remove === undefined && /not version ids/.test(hostile.error), JSON.stringify(hostile));
+
+  const only = purgePlan(CURRENT, "[2026-09-03 20:17:57 UTC]     0B f52019b23292ad01/\n");
+  check("a bucket holding only the live version removes nothing, and is not an error",
+    only.error === undefined && only.remove.length === 0, JSON.stringify(only));
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");
