@@ -16,10 +16,30 @@ export function makeNamespace(Class, env = {}) {
       const name = String(id);
       if (!objects.has(name)) {
         const db = new DatabaseSync(":memory:");
+        // A CURSOR, NOT AN ARRAY.
+        //
+        // celld hands a Durable Object a SqlStorageCursor: iterable, with
+        // toArray(), consumed ONCE, and with none of an array's methods. This
+        // double used to return a plain array, which is permissive in three
+        // ways at once — a store could call .map() on a result, or read it
+        // twice, and pass every claim here while returning nothing (or
+        // throwing) in a real cell.
+        //
+        // Same class of gap as the agent harness had. Fixed here before it
+        // costs anything rather than after.
+        const cursor = (rows, q) => {
+          let spent = false;
+          const consume = (how) => {
+            if (spent) throw new Error(`SQL cursor consumed twice (${how}) — a real cell returns nothing the second time: ${String(q).slice(0, 70)}`);
+            spent = true;
+            return rows;
+          };
+          return { toArray: () => consume("toArray"), [Symbol.iterator]: function* () { yield* consume("iteration"); } };
+        };
         const sql = {
           exec: (q, ...a) => {
             const st = db.prepare(q);
-            return /^\s*SELECT/i.test(q) ? st.all(...a) : (st.run(...a), []);
+            return /^\s*SELECT/i.test(q) ? cursor(st.all(...a), q) : (st.run(...a), cursor([], q));
           },
         };
         // Alarms, because a queue's delivery is alarm-driven and a harness
