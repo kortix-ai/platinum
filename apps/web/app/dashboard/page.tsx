@@ -21,6 +21,7 @@ import { isDurableJuicefsMutationRoute, isReplayableJuicefsRequest, juicefsIdent
 import { userFacingStorageError, volumeKindLabel } from '@/lib/storage-vocabulary';
 import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from '@/lib/volume-mount-path';
 import { loadOccupiedVolumeMounts, settledMountPath } from '@/lib/volume-mount-lookup';
+import { formatFileCount, fileCountNotice } from '@/lib/file-count-usage';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -7420,7 +7421,7 @@ function Volumes({ api, me, authedAt }) {
                   ? h(React.Fragment, null,
                       `${fmtBytes(v.usageBytes ?? v.usage_bytes ?? 0)} / ${v.sizeGb ?? v.size_gb} GiB`,
                       juicefs && h('div', { className: 'text-[10px] text-zinc-600 mt-1' },
-                        `${Number(v.usageInodes ?? v.usage_inodes ?? 0).toLocaleString()} / ${Number(v.inodeQuota ?? v.inode_quota ?? 0).toLocaleString()} inodes · drift ${fmtBytes(Math.abs(Number(v.usageDriftBytes ?? v.usage_drift_bytes ?? 0)))}`))
+                        `${formatFileCount(v.usageInodes ?? v.usage_inodes ?? 0)} / ${formatFileCount(v.inodeQuota ?? v.inode_quota ?? 0)} files and folders · drift ${fmtBytes(Math.abs(Number(v.usageDriftBytes ?? v.usage_drift_bytes ?? 0)))}`))
                   : `${v.sizeGb ?? v.size_gb} GiB`),
               h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' },
                 v.type === 'shared' ? (v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count ?? '—') : ((v.attachedTo ?? v.attached_to) ? '1' : '0')),
@@ -7461,6 +7462,14 @@ function Volumes({ api, me, authedAt }) {
   );
 }
 
+// A distributed Shared Volume also enforces a file-count (inode) quota
+// server-side, but "inode" is engine trivia a customer never opted into —
+// it is dropped from the create form entirely rather than explained. This
+// default is generous for the vast majority of workloads (small-file heavy
+// repos, node_modules, etc.); a caller that genuinely needs a different cap
+// still sets `inode_quota` explicitly via the API, SDKs, or CLI.
+const DEFAULT_JUICEFS_INODE_QUOTA = 100000;
+
 // + new volume modal — create + (optionally) auto-attach in one go.
 // The previous inline form created the volume on some random host and
 // then attach would dead-end if your sandboxes were elsewhere. This flow
@@ -7475,7 +7484,6 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
   const [name, setName] = useState('');
   const [driver, setDriver] = useState('local');
   const type = driver === 'local' ? 'local' : 'shared';
-  const [inodeQuota, setInodeQuota] = useState(100000);
   const [busy, setBusy] = useState(false);
   const [createdVolume, setCreatedVolume] = useState(null);
   const [partialError, setPartialError] = useState('');
@@ -7592,7 +7600,7 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
       // The create intent stays driver/name/size/inodes only — it must not
       // embed per-sandbox fields, since the shared drivers can now carry any
       // number of targets and the intent string has a 512-char cap.
-      const createIntent = `volume-create:${driver}:${name.trim()}:${Number(size)}:${Number(inodeQuota)}`;
+      const createIntent = `volume-create:${driver}:${name.trim()}:${Number(size)}:${DEFAULT_JUICEFS_INODE_QUOTA}`;
       const createPath = '/v1/volumes';
       const createBody = {
         name: name.trim(), type, driver, size_gb: Number(size),
@@ -7601,7 +7609,7 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
         // in the same insert; asking for that here would be a race with an
         // id neither side has yet.
         mount_path_policy: 'volume_id',
-        ...(driver === 'juicefs' ? { inode_quota: Number(inodeQuota) } : {}),
+        ...(driver === 'juicefs' ? { inode_quota: DEFAULT_JUICEFS_INODE_QUOTA } : {}),
         ...(localTarget ? { sandbox_id: localTarget.id } : {}),
       };
       const r = createdVolume ?? await api.post(createPath, createBody,
@@ -7840,10 +7848,6 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Size (GiB)'),
         h('input', { type: 'number', min: 1, max: 500, value: size, onChange: e => setSize(e.target.value), className: 'input' }),
-      ),
-      driver === 'juicefs' && h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Inode quota'),
-        h('input', { type: 'number', min: 1, max: 100000000, value: inodeQuota, onChange: e => setInodeQuota(e.target.value), className: 'input' }),
       ),
     ),
   );
@@ -8257,15 +8261,23 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
       if (operationId) onOperation?.(operationId); toast.success('checkpoint deletion queued'); await refresh();
     } catch { /* toasted */ }
   };
+  // "inode" is engine trivia — the customer-facing tile and any threshold
+  // notice both call this quota "files and folders", matching the volumes
+  // table row. A missing/zero quota (nothing to divide by) yields no notice.
+  const fileNotice = juicefs ? fileCountNotice(volume.usageInodes ?? volume.usage_inodes, volume.inodeQuota ?? volume.inode_quota) : null;
   return h(Drawer, { title: volume.name || volume.id, subtitle: juicefs ? 'Shared Volume attachments · checkpoints' : 'Shared Volume attachments', onClose, width: '760px' },
     h('div', { className: 'frame ' + (juicefs ? 'border-violet-900/60 bg-violet-950/15 text-violet-200' : 'border-sky-900/60 bg-sky-950/15 text-sky-200') + ' px-3 py-2 text-[11px] mb-4 leading-relaxed' },
       juicefs ? 'Guest files are POSIX mounts only; credentials and sibling directories are never exposed. Direct object/file actions are intentionally unavailable on this volume.' : 'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
     juicefs && h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4' },
       h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'logical bytes'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${fmtBytes(volume.usageBytes ?? volume.usage_bytes ?? 0)} / ${volume.sizeGb ?? volume.size_gb} GiB`)),
-      h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'inodes'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${Number(volume.usageInodes ?? volume.usage_inodes ?? 0).toLocaleString()} / ${Number(volume.inodeQuota ?? volume.inode_quota ?? 0).toLocaleString()}`)),
+      h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'files and folders'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${formatFileCount(volume.usageInodes ?? volume.usage_inodes ?? 0)} / ${formatFileCount(volume.inodeQuota ?? volume.inode_quota ?? 0)}`)),
       h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'usage drift'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, fmtBytes(Math.abs(Number(volume.usageDriftBytes ?? volume.usage_drift_bytes ?? 0))))),
       h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'last reconciled'), h('div', { className: 'text-[12px] text-zinc-200' }, volume.usageReconciledAt || volume.usage_reconciled_at ? fmtDate(volume.usageReconciledAt ?? volume.usage_reconciled_at) : 'unavailable')),
     ),
+    fileNotice && h('div', {
+      className: 'frame px-3 py-2 mb-4 text-[11px] leading-relaxed ' + (fileNotice.level === 'reached' ? 'border-red-900/60 bg-red-950/20 text-red-300' : 'border-amber-900/60 bg-amber-950/15 text-amber-300'),
+      role: 'status',
+    }, h('div', null, fileNotice.title), h('div', { className: 'mt-0.5 opacity-90' }, fileNotice.detail)),
     juicefs && h('div', { className: 'frame px-3 py-2 mb-4 text-[11px] text-zinc-400' },
       `compatible hosts: ${compatibleHosts == null ? 'checking…' : compatibleHosts.compatible === false ? 'none — namespace unavailable' : (compatibleHosts.hosts || []).map(h => h.id).join(', ') || 'none'}`),
     juicefs && !mutationsAvailable && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 mb-4 text-[11px] text-zinc-400', role: 'status' },
