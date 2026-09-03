@@ -5330,6 +5330,13 @@
                     "type": "string",
                     "description": "Local Volume default mount path. Shared Volume paths belong to individual attachments."
                   },
+                  "mount_path_policy": {
+                    "type": "string",
+                    "enum": [
+                      "volume_id"
+                    ],
+                    "description": "Opt-in, additive. When set to \"volume_id\", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`."
+                  },
                   "sandbox_id": {
                     "type": "string",
                     "description": "Local Volume only: pick this sandbox host and attach when it is running."
