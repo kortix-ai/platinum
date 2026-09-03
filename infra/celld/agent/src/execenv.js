@@ -34,6 +34,10 @@ const codeFor = (r) => CODES[r?.code] ?? (/no such file|ENOENT/i.test(String(r?.
 /** Normalise a path the way the workspace expects: relative, no leading slash. */
 function rel(p, cwd) {
   const s = String(p ?? "");
+  // AUDIT-EQUIVALENT: a relative path reaches the same answer through the line
+  // below — it does not start with cwd, so it falls to the leading-slash strip,
+  // which finds no leading slash. Kept because "already relative, nothing to
+  // do" is the case a reader looks for first.
   if (!s.startsWith("/")) return s;
   // An absolute path inside the workspace is addressed relative to it; anything
   // else is caught by the daemon's own containment check, not guessed at here.

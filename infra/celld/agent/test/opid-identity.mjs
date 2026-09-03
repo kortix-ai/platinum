@@ -32,7 +32,11 @@ const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok
 
 // The cell's ops table, as pitools writes it.
 const rows = new Map();
+// Every statement, so a claim can be about how many DISPATCHES happened rather
+// than only about what came back.
+const issued = [];
 const sql = { exec: (q, ...a) => {
+  issued.push(String(q).trim());
   // The ledger reads its own prior state before every call, so this double
   // has to answer a SELECT, not only record writes.
   if (/^SELECT/i.test(q)) { const r = rows.get(a[0]); return r ? [r] : []; }
@@ -113,6 +117,36 @@ const { readFile } = await import("node:fs/promises");
 const readW = async (p) => (await readFile(`${process.env.WORK_ROOT}/sess/${p}`, "utf8").catch(() => "<missing>"));
 check("a second write in a later turn writes ITS OWN content", (await readW("b.txt")) === "BBB", `b.txt = ${await readW("b.txt")}`);
 check("and the first write is untouched", (await readW("a.txt")) === "AAA", `a.txt = ${await readW("a.txt")}`);
+
+// ── the same call, twice AT ONCE ────────────────────────────────────────────
+// Everything above retries sequentially, so the ledger row is already written
+// when the second attempt arrives. Concurrently it is not: both attempts read
+// the ops table before either has finished writing, both find nothing, and both
+// dispatch. That is what the in-flight map is for, and nothing drove it —
+// removing the join broke no claim.
+//
+// It matters most on the backend that cannot help: the daemon single-flights by
+// op id too, so a double dispatch there is absorbed. The Platinum backend keeps
+// no ledger (idempotent === false), and there a second dispatch is a second
+// side effect.
+{
+  const tool = turn();
+  const before = issued.filter((q) => /^INSERT OR IGNORE INTO ops/.test(q)).length;
+  const runsBefore = await totalRuns();
+  const [a, b] = await Promise.all([
+    run(tool, "call_concurrent", "echo CONCURRENT >> twice.txt; wc -l < twice.txt"),
+    run(tool, "call_concurrent", "echo CONCURRENT >> twice.txt; wc -l < twice.txt"),
+  ]);
+  const dispatches = issued.filter((q) => /^INSERT OR IGNORE INTO ops/.test(q)).length - before;
+  check("two concurrent calls with the SAME id dispatch ONCE, not twice",
+    dispatches === 1, `${dispatches} dispatches`);
+  check("and the command ran once",
+    (await totalRuns()) - runsBefore === 1, `${(await totalRuns()) - runsBefore} runs`);
+  check("both callers get the SAME answer — the second joins the first rather than racing it",
+    a === b, `${a.slice(0, 70)} vs ${b.slice(0, 70)}`);
+  check("and it is a real answer, not an error either of them invented",
+    a.includes("1"), a.slice(0, 120));
+}
 
 // ── an unknown outcome is never a silent empty success ──────────────────────
 // The daemon answers an op that was in flight when a previous daemon died with
