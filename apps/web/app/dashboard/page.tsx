@@ -18,6 +18,7 @@ import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { isDurableJuicefsMutationRoute, isReplayableJuicefsRequest, juicefsIdentityScope, sameJuicefsIdentityScope } from '@/lib/juicefs-durable-request';
+import { userFacingStorageError, volumeKindLabel } from '@/lib/storage-vocabulary';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -1265,7 +1266,9 @@ function useApi(onAuthFail) {
       let body;
       try { body = txt ? JSON.parse(txt) : null; } catch { body = txt; }
       if (!r.ok) {
-        const msg = typeof body === 'string' ? body : (body?.error || `HTTP ${r.status}`);
+        // Sanitised for display only. `err.body` below keeps the raw code so
+        // callers can still branch on the machine-readable contract.
+        const msg = userFacingStorageError(typeof body === 'string' ? body : (body?.error || `HTTP ${r.status}`));
         // Surface server-side errors as a toast so the user sees them even
         // when the calling component has no inline error UI. Stay quiet on:
         //   - /me probes (401 is the auth gate, not an error)
@@ -1278,7 +1281,7 @@ function useApi(onAuthFail) {
         const isTransientConflict = r.status === 409;
         // Prefer the per-field zod detail so the toast reads
         // "name: lowercase + . _ - only" instead of "invalid request body".
-        if (!isMeProbe && !isTransientConflict && !quiet) toast.error(apiErrorSummary(body) || msg);
+        if (!isMeProbe && !isTransientConflict && !quiet) toast.error(userFacingStorageError(apiErrorSummary(body)) || msg);
         // Carry the full body so callers can render field-level errors inline.
         const err = new Error(msg);
         err.status = r.status;
@@ -7031,7 +7034,7 @@ function juicefsScopedStorageKey(prefix, scope, suffix) {
   return `${prefix}${scope.key}:${suffix}`;
 }
 function juicefsIdempotencyKey() {
-  if (!globalThis.crypto?.randomUUID) throw new Error('JuiceFS mutations require durable browser storage and a secure idempotency-key source. Retry from a supported browser.');
+  if (!globalThis.crypto?.randomUUID) throw taggedStorageError('durability', 'Shared Volume changes require durable browser storage and a secure idempotency-key source. Retry from a supported browser.');
   return `web-${globalThis.crypto.randomUUID()}`;
 }
 function juicefsIntentStorageKey(scope, intent) { return juicefsScopedStorageKey(JfsIntentPrefix, scope, intent); }
@@ -7041,8 +7044,14 @@ function juicefsCanonicalValue(value) {
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${juicefsCanonicalValue(value[key])}`).join(',')}}`;
   return JSON.stringify(value ?? null);
 }
+function taggedStorageError(kind, message) {
+  const error = new Error(message);
+  // Identity travels on the error, not in its wording, so this survives copy edits.
+  error.storageActionError = kind;
+  return error;
+}
 function juicefsStorageFailure() {
-  return new Error('JuiceFS mutation was not sent because this browser cannot durably save its caller idempotency key. Enable session storage and retry.');
+  return taggedStorageError('durability', 'That change was not sent because this browser cannot durably save its caller idempotency key. Enable session storage and retry.');
 }
 function juicefsIntentKey(scope, intent) {
   // A browser retry after fetch lost its response must submit exactly the same
@@ -7062,14 +7071,14 @@ function juicefsIntentKey(scope, intent) {
     if (sessionStorage.getItem(storageKey) !== key) throw juicefsStorageFailure();
     return key;
   } catch (error) {
-    if (error instanceof Error && /JuiceFS mutation/.test(error.message)) throw error;
+    if (error instanceof Error && error.storageActionError) throw error;
     throw juicefsStorageFailure();
   }
 }
 function persistJuicefsRequest(scope, intent, request) {
   const method = String(request?.method || '').toUpperCase();
   const path = String(request?.path || '');
-  if (!isDurableJuicefsMutationRoute(method, path)) throw new Error('invalid durable JuiceFS request descriptor');
+  if (!isDurableJuicefsMutationRoute(method, path)) throw new Error('invalid durable storage request descriptor');
   const key = juicefsIntentKey(scope, intent);
   const record = { version: 2, scope: { userId: scope.userId, organizationId: scope.organizationId }, intent, key, method, path, body: request?.body ?? null };
   const encoded = JSON.stringify(record);
@@ -7079,7 +7088,7 @@ function persistJuicefsRequest(scope, intent, request) {
     if (prior) {
       const parsed = JSON.parse(prior);
       if (!parsed || parsed.key !== key || juicefsCanonicalValue(parsed) !== juicefsCanonicalValue(record)) {
-        throw new Error('a different JuiceFS request already owns this durable action; wait for its operation or use the original fields');
+        throw taggedStorageError('conflict', 'a different request already owns this durable action; wait for its operation or use the original fields');
       }
       return record;
     }
@@ -7087,7 +7096,7 @@ function persistJuicefsRequest(scope, intent, request) {
     if (sessionStorage.getItem(storageKey) !== encoded) throw juicefsStorageFailure();
     return record;
   } catch (error) {
-    if (error instanceof Error && /different JuiceFS request/.test(error.message)) throw error;
+    if (error instanceof Error && error.storageActionError === 'conflict') throw error;
     throw juicefsStorageFailure();
   }
 }
@@ -7123,13 +7132,13 @@ function restorePendingJuicefsRequests(scope) {
   } catch { return []; }
 }
 async function replayJuicefsRequest(api, scope, record) {
-  if (!sameJuicefsIdentityScope(scope, record?.scope)) throw new Error('refusing to replay a JuiceFS action from another account or organization');
+  if (!sameJuicefsIdentityScope(scope, record?.scope)) throw new Error('refusing to replay a storage action from another account or organization');
   const options = { quiet: true, headers: { 'content-type': 'application/json', 'idempotency-key': record.key } };
   const result = record.method === 'POST'
     ? await api.post(record.path, record.body ?? {}, options)
     : await api.del(record.path, options);
   const operationId = trackJuicefsIntent(scope, record.intent, result);
-  if (!operationId) throw new Error('JuiceFS replay did not return a durable operation receipt');
+  if (!operationId) throw new Error('Replay did not return a durable operation receipt');
   return operationId;
 }
 function replayPendingJuicefsRequests(api, scope, records) {
@@ -7254,7 +7263,7 @@ function Volumes({ api, me, authedAt }) {
         else if (!failure) failure = outcome.reason;
       }
       if (operationIds.length) setOperationIds((current) => [...new Set([...current, ...operationIds])]);
-      if (failure) setErr(`Could not resume a pending JuiceFS action: ${String(failure?.message || failure)}`);
+      if (failure) setErr(`Could not resume a pending storage action: ${userFacingStorageError(failure?.message || failure)}`);
     });
     return () => { cancelled = true; };
   }, [api, juicefsScope]);
@@ -7281,13 +7290,13 @@ function Volumes({ api, me, authedAt }) {
       if (!['succeeded', 'failed', 'cancelled'].includes(state) && !manualRequired) continue;
       settled.add(operationId); sawTerminal = true;
       settleJuicefsIntent(juicefsScope, operationId, state, manualRequired);
-      if (state === 'succeeded') toast.success('JuiceFS operation completed');
+      if (state === 'succeeded') toast.success('Shared Volume operation completed');
       else if (manualRequired) {
         const message = 'Shared storage needs attention. Your data is preserved, and Local Volumes are unaffected.';
         setSharedNotice(message);
         toast.error(message);
       }
-      else toast.error(`JuiceFS operation ${state}`);
+      else toast.error(`Shared Volume operation ${state}`);
     }
     if (settled.size) setOperationIds((current) => current.filter((id) => !settled.has(id)));
     if (sawTerminal) await refresh();
@@ -7376,14 +7385,15 @@ function Volumes({ api, me, authedAt }) {
           : visibleRows.map(v => {
             const driver = volumeDriver(v);
             const juicefs = driver === 'juicefs';
-            const deletionError = v.deletionError ?? v.deletion_error;
+            const kind = volumeKindLabel(v);
+            const deletionError = userFacingStorageError(v.deletionError ?? v.deletion_error);
             const deletionStarted = v.deletionStartedAt ?? v.deletion_started_at;
             const displayState = deletionError ? 'delete failed' : deletionStarted ? 'deleting' : v.state;
             return h('tr', { key: v.id },
               h('td', { className: 'text-[13px] max-w-[240px]' },
                 h('div', { className: 'text-zinc-200 truncate', title: v.name || v.id }, v.name || v.id),
                 h('div', { className: 'text-zinc-600 font-mono text-[10px] truncate', title: v.id }, v.id)),
-              h('td', null, h('span', { className: 'badge ' + (juicefs ? 'border-violet-800 text-violet-300' : driver === 'object_fuse' ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-300') }, juicefs ? 'juicefs' : driver === 'object_fuse' ? 'object-fuse' : 'local')),
+              h('td', null, h('span', { className: 'badge ' + (kind === 'shared' ? 'border-violet-800 text-violet-300' : 'border-zinc-700 text-zinc-300') }, kind)),
               h('td', null,
                 h('span', { title: deletionError || undefined, className: 'badge ' + (displayState === 'attached' ? 'border-emerald-700 text-emerald-400' : displayState === 'available' ? 'border-zinc-700 text-zinc-400' : deletionError ? 'border-red-800 text-red-300' : 'border-amber-700 text-amber-300') }, displayState),
                 deletionError && h('div', { className: 'text-red-400 text-[10px] mt-1 max-w-[180px] truncate', title: deletionError }, deletionError)),
@@ -7572,17 +7582,17 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
       // operation rail reports completion.
       if (driver === 'juicefs' && r?.operation_id && !createdVolume) {
         setCreatedVolume(r);
-        setPartialError(`JuiceFS is provisioning ${r.name || r.id}. Wait for the operation rail to report completion, then retry the attach. The new volume is durable and appears in the table.`);
+        setPartialError(`Shared storage is provisioning ${r.name || r.id}. Wait for the operation rail to report completion, then retry the attach. The new volume is durable and appears in the table.`);
         onPartial?.();
-        toast.success('JuiceFS volume creation queued; attach after provisioning completes');
+        toast.success('Shared Volume creation queued; attach after provisioning completes');
         return;
       }
       if (driver === 'juicefs' && createdVolume?.operation_id) {
         const operation = await api.get(`/v1/volume-operations/${encodeURIComponent(createdVolume.operation_id)}?wait_ms=0`, { quiet: true });
         if (operation?.state !== 'succeeded') {
-          setPartialError(`JuiceFS provisioning is still ${operation?.state || 'pending'}. The attachment has not been attempted; wait for completion and retry.`);
+          setPartialError(`Provisioning is still ${operation?.state || 'pending'}. The attachment has not been attempted; wait for completion and retry.`);
           onPartial?.();
-          toast.error('JuiceFS volume is not ready to attach yet');
+          toast.error('Shared Volume is not ready to attach yet');
           return;
         }
       }
@@ -7640,8 +7650,8 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
         return;
       }
       toast.success(pendingTargets.length
-        ? `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created · attached to ${pendingTargets.length} sandbox${pendingTargets.length === 1 ? '' : 'es'}`
-        : `${driver === 'juicefs' ? 'JuiceFS' : 'Shared'} Volume created`);
+        ? `Shared Volume created · attached to ${pendingTargets.length} sandbox${pendingTargets.length === 1 ? '' : 'es'}`
+        : 'Shared Volume created');
       setCreatedVolume(null); setPartialError('');
       onDone();
     } catch (e) { toast.error(String(e?.message || e || 'volume creation failed')); }
@@ -7835,7 +7845,7 @@ function VolumeAttachModal({ api, volume, juicefsScope, mutationsAvailable = tru
     !mutationsAvailable && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 mb-4 text-[11px] text-zinc-400', role: 'status' },
       'Shared storage is temporarily unavailable. Local Volumes remain available.'),
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
-      shared ? (driver === 'juicefs' ? 'JuiceFS mounts only onto hosts with a fresh matching filesystem fingerprint. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no S3 credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
+      shared ? (driver === 'juicefs' ? 'This volume attaches only to hosts that can currently serve it. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no storage credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
@@ -8133,7 +8143,7 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
     } catch { /* toasted */ }
   };
   const forkRestore = async (snapshot) => {
-    const name = await confirm({ title: 'Fork checkpoint', subtitle: snapshot.id, body: 'Creates a new JuiceFS volume from this immutable checkpoint. The live volume is not overwritten.', input: { label: 'New volume name', defaultValue: `${volume.name || 'volume'}-restore`, maxLength: 128, validate: value => value.trim() ? null : 'name is required' }, confirmLabel: 'Fork checkpoint' });
+    const name = await confirm({ title: 'Fork checkpoint', subtitle: snapshot.id, body: 'Creates a new Shared Volume from this immutable checkpoint. The live volume is not overwritten.', input: { label: 'New volume name', defaultValue: `${volume.name || 'volume'}-restore`, maxLength: 128, validate: value => value.trim() ? null : 'name is required' }, confirmLabel: 'Fork checkpoint' });
     if (!name) return;
     try {
       const intent = `volume-restore:${volume.id}:${snapshot.id}:${String(name).trim()}`;
@@ -8153,9 +8163,9 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
       if (operationId) onOperation?.(operationId); toast.success('checkpoint deletion queued'); await refresh();
     } catch { /* toasted */ }
   };
-  return h(Drawer, { title: volume.name || volume.id, subtitle: juicefs ? 'JuiceFS attachments · checkpoints' : 'Shared Volume attachments', onClose, width: '760px' },
+  return h(Drawer, { title: volume.name || volume.id, subtitle: juicefs ? 'Shared Volume attachments · checkpoints' : 'Shared Volume attachments', onClose, width: '760px' },
     h('div', { className: 'frame ' + (juicefs ? 'border-violet-900/60 bg-violet-950/15 text-violet-200' : 'border-sky-900/60 bg-sky-950/15 text-sky-200') + ' px-3 py-2 text-[11px] mb-4 leading-relaxed' },
-      juicefs ? 'Guest files are POSIX mounts only; credentials, JuiceFS root and sibling directories are never exposed. Direct object/file actions are intentionally unavailable for this driver.' : 'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
+      juicefs ? 'Guest files are POSIX mounts only; credentials and sibling directories are never exposed. Direct object/file actions are intentionally unavailable on this volume.' : 'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
     juicefs && h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4' },
       h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'logical bytes'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${fmtBytes(volume.usageBytes ?? volume.usage_bytes ?? 0)} / ${volume.sizeGb ?? volume.size_gb} GiB`)),
       h('div', { className: 'frame px-2 py-2' }, h('div', { className: 'text-[9px] uppercase text-zinc-600' }, 'inodes'), h('div', { className: 'text-[12px] tabular-nums text-zinc-200' }, `${Number(volume.usageInodes ?? volume.usage_inodes ?? 0).toLocaleString()} / ${Number(volume.inodeQuota ?? volume.inode_quota ?? 0).toLocaleString()}`)),
