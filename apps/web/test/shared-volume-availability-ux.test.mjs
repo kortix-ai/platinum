@@ -8,7 +8,7 @@ test('degraded Shared storage stays visible but cannot start new mutations', () 
   assert.match(dashboard, /api\.get\('\/v1\/volumes\/availability'/);
   assert.match(dashboard, /Shared storage is temporarily unavailable/);
   assert.match(dashboard, /Local Volumes remain available/);
-  assert.match(dashboard, /disabled: availability\?\.juicefs\?\.available !== true/);
+  assert.match(dashboard, /const driverAvailable = useCallback\(\(driver\) => driver === 'local' \|\| availability\?\.\[driver === 'object_fuse' \? 'shared' : 'juicefs'\]\?\.available === true/);
   assert.match(dashboard, /disabled: !driverAvailable\(driver\)/);
   assert.match(dashboard, /disabled: attachments == null \|\| !mutationsAvailable/);
   assert.match(dashboard, /juicefs && mutationsAvailable && gitEnabled/);
@@ -21,4 +21,3 @@ test('manual recovery details are replaced with customer-safe copy', () => {
   assert.doesNotMatch(volumes, /toast\.error\(`JuiceFS operation requires manual recovery/);
   assert.doesNotMatch(volumes, /manual_resolution \?/);
 });
-
