@@ -191,6 +191,19 @@ if (survivors.length === 0) console.log("  every conditional guard in the agent 
 else {
   console.log("  SURVIVORS — disabling these breaks no claim. Read, do not just count:\n");
   for (const s of survivors) console.log(`    ${s.file}:${s.line}\n      if (${s.cond})`);
+  // WHAT THIS AUDIT CANNOT SEE, said here rather than left for the reader to
+  // rediscover. Only the node suites run: e2e.sh, streaming.sh, crash.sh,
+  // platinum.sh and eviction.sh need a live container and a bucket, and a
+  // mutation run that started one per condition would take a day.
+  //
+  // So a branch reachable ONLY through `celldctl up` or `deploy` — the poll
+  // loops, the restart path, the exit-code handling around docker run — appears
+  // in the list above with nothing behind it, and that is a statement about
+  // this tool, not about the code. The honest options for one of those are to
+  // give it a claim a node suite can reach (which is what deployOutcome and
+  // pollDelay were extracted for) or to say out loud that it is untested.
+  console.log(`\n  Audited against the node suites only: ${ALL_SUITES.join(", ")}.`);
+  console.log("  A branch reachable only through a Docker suite will appear above regardless.");
 }
 if (explained.length) {
   console.log(`\n  EQUIVALENT BY CONSTRUCTION (${explained.length}) — no claim can fail on these, and here is why:\n`);

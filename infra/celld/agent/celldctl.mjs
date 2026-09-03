@@ -193,6 +193,34 @@ function oauthTokenFor(provider) {
   } catch { return undefined; }
 }
 
+/**
+ * What a `celld deploy` run MEANT: a version id, or the reason there is none.
+ *
+ * This was one regex and no exit check. celld prints
+ *
+ *     Current Version ID: 3d9518e83a27310f
+ *     Nodes load a deployment at startup; restart them to serve this version.
+ *
+ * and the version was taken from that line whatever the process did afterwards.
+ * A deploy that printed the id and then failed — a signal, an upload that died
+ * after the manifest went up — exited non-zero and was still reported as
+ * `deployed pi-agent version X`. `up` then labelled the container with a
+ * version the bucket may not fully hold, and the next `up` skipped the restart
+ * because the label matched.
+ *
+ * Same shape as the fingerprint bug one function down: reporting success for
+ * something that did not happen. So the exit status counts, and so does
+ * ambiguity — two different ids in one output is not a deploy to pick from, it
+ * is a deploy nobody understands.
+ */
+function deployOutcome({ status, stdout = "", stderr = "" }) {
+  const ids = [...new Set([...String(stdout).matchAll(/Current Version ID: (\S+)/g)].map((m) => m[1]))];
+  if (status !== 0) return { error: `celld deploy exited ${status}${ids.length ? ` after printing ${ids[0]}` : ""}` };
+  if (ids.length === 0) return { error: "celld printed no version id" };
+  if (ids.length > 1) return { error: `celld printed more than one version id: ${ids.join(", ")}` };
+  return { version: ids[0] };
+}
+
 function cmdDeploy() {
   requireLocal();
   console.log(`model      ${syncWorkerVars()}`);
@@ -204,10 +232,10 @@ function cmdDeploy() {
     target.image, "celld", "deploy", ".",
     "--bucket", target.bucket, "--endpoint", target.endpoint, "--region", target.region,
   ], { quiet: true });
-  const version = (r.stdout ?? "").match(/Current Version ID: (\S+)/)?.[1];
-  if (!version) die(`deploy failed:\n${r.stdout}${r.stderr}`);
-  console.log(`deployed ${CFG.name} version ${version}`);
-  return version;
+  const outcome = deployOutcome(r);
+  if (outcome.error) die(`deploy failed: ${outcome.error}\n${r.stdout}${r.stderr}`);
+  console.log(`deployed ${CFG.name} version ${outcome.version}`);
+  return outcome.version;
 }
 
 // Which deployment the RUNNING container was started against. Kept next to the
@@ -526,4 +554,4 @@ if (isMain) {
     ?? (() => die(`unknown command '${cmd}'`)))();
 }
 
-export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, pollDelay, pollUntil, freePort, CFG };
+export { syncWorkerVars, modelCredential, oauthTokenFor, celldArgs, dockerEnv, containerSpec, configFingerprint, deployOutcome, pollDelay, pollUntil, freePort, CFG };

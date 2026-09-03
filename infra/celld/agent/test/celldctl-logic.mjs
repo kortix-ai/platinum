@@ -63,7 +63,7 @@ const vars = () => JSON.parse(readFileSync(WRANGLER, "utf8")).vars ?? {};
 const SECRETISH = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const ALLOWED = new Set(["MODEL_BASE_URL", "TOOL_DAEMON_URL", "MODEL_PROVIDER", "MODEL_ID"]);
 
-const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, pollDelay, pollUntil, freePort } =
+const { syncWorkerVars, modelCredential, oauthTokenFor, dockerEnv, celldArgs, configFingerprint, deployOutcome, pollDelay, pollUntil, freePort } =
   await import("../celldctl.mjs");
 
 // ── an API key from the environment ─────────────────────────────────────────
@@ -343,6 +343,62 @@ time.sleep(30)`], { stdio: "ignore" });
   const waited = Date.now() - t0;
   check("while before the deadline it continues, having actually WAITED rather than spun",
     cont === true && waited >= 40, `${waited}ms`);
+}
+
+// ── what a deploy MEANT ─────────────────────────────────────────────────────
+// The version was one regex over stdout and no exit check at all. celld can
+// print the id and then fail — a signal, an upload that dies after the manifest
+// is up — and every one of those was reported as `deployed pi-agent version X`.
+// `up` then labels the container with a version the bucket may not fully hold,
+// and the NEXT `up` skips the restart because the label matches.
+//
+// Same shape as the fingerprint bug: reporting success for something that did
+// not happen.
+//
+// The fixture is real: captured from celld 0.3.0 on 2026-09-03, verbatim, so a
+// wording change in celld fails here rather than in a deploy.
+{
+  const REAL = [
+    " celld 0.3.0",
+    "───────────────────────────────────────────────",
+    "Total Upload: 3003.36 KiB / gzip: 449.94 KiB",
+    "Your Worker has access to the following bindings:",
+    "Binding                         Resource",
+    "env.AGENT (AgentCell)           Durable Object (SQLite)",
+    "Bundled ptagent (0.27 sec)",
+    "Uploaded ptagent (0.06 sec)",
+    "  s3://cells/orgs/demo/deploy/ptagent/3d9518e83a27310f",
+    "Current Version ID: 3d9518e83a27310f",
+    "Nodes load a deployment at startup; restart them to serve this version.",
+  ].join("\n") + "\n";
+
+  check("the real celld 0.3.0 output yields the version id",
+    deployOutcome({ status: 0, stdout: REAL }).version === "3d9518e83a27310f",
+    JSON.stringify(deployOutcome({ status: 0, stdout: REAL })));
+  // The same hash also appears in the s3:// line above it. Taking the first
+  // thing that looks like a version rather than the labelled one is how a
+  // parser starts pinning the wrong string.
+  check("and takes it from the labelled line, not from the s3:// path that repeats it",
+    (REAL.match(/3d9518e83a27310f/g) ?? []).length === 2, "fixture should contain the id twice");
+
+  const failed = deployOutcome({ status: 1, stdout: REAL });
+  check("a NON-ZERO exit is a failure even though the output carries a version id",
+    failed.version === undefined && /exited 1/.test(failed.error), JSON.stringify(failed));
+  const signalled = deployOutcome({ status: null, stdout: REAL });
+  check("and so is being killed by a signal, where the status is not a number",
+    signalled.version === undefined, JSON.stringify(signalled));
+  check("the error says the id WAS printed, so the reader knows the upload got that far",
+    /3d9518e83a27310f/.test(failed.error), failed.error);
+
+  const silent = deployOutcome({ status: 0, stdout: "Total Upload: 1 KiB\n" });
+  check("a clean exit with no version id is still a failure, not an undefined version",
+    silent.version === undefined && /no version id/.test(silent.error), JSON.stringify(silent));
+
+  check("two DIFFERENT ids in one output is refused rather than picked from",
+    deployOutcome({ status: 0, stdout: "Current Version ID: aaa\nCurrent Version ID: bbb\n" }).version === undefined,
+    JSON.stringify(deployOutcome({ status: 0, stdout: "Current Version ID: aaa\nCurrent Version ID: bbb\n" })));
+  check("while the same id twice is not ambiguous and is accepted",
+    deployOutcome({ status: 0, stdout: "Current Version ID: aaa\nCurrent Version ID: aaa\n" }).version === "aaa");
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");
