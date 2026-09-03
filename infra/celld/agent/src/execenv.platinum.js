@@ -29,10 +29,29 @@ const fail = (message, path, code = "unknown") => err(new FileError(code, String
 /** Shell-quote one argument. Paths are the model's; never interpolate them raw. */
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
-function rel(p, cwd) {
+// PREFIX COMPARISON IS NOT PATH COMPARISON.
+//
+// An absolute path is treated as inside the workspace when it starts with cwd,
+// as a string. That breaks the moment the sandbox's own idea of cwd differs by
+// so much as a symlink — and it does: canonicalPath runs `readlink -f`, and on
+// a workspace reached through one, its answer comes back with a different
+// prefix than the cwd this env was configured with.
+//
+// pi's edit tool calls canonicalPath and feeds the result straight back into
+// read and write, so the failure is not theoretical: every edit after a
+// canonicalPath reports not_found on a file that plainly exists. Measured with
+// cwd=/tmp/... on a host where /tmp is a symlink to /private/tmp.
+//
+// `alsoInside` carries the sandbox's canonical form of cwd once it is known, so
+// both spellings resolve. Nothing here guesses at containment — a path under
+// neither is left alone for the platform to refuse.
+function rel(p, cwd, alsoInside) {
   const s = String(p ?? "");
   if (!s.startsWith("/")) return s;
-  return s.startsWith(cwd) ? s.slice(cwd.length).replace(/^\/+/, "") : s.replace(/^\/+/, "");
+  for (const base of [cwd, alsoInside]) {
+    if (base && s.startsWith(base)) return s.slice(base.length).replace(/^\/+/, "");
+  }
+  return s.replace(/^\/+/, "");
 }
 
 export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user" }) {
@@ -55,7 +74,10 @@ export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user
 
   // Absolute inside the sandbox. Platinum paths are sandbox-absolute, so a
   // relative path is joined onto cwd rather than left for the guest to guess.
-  const abs = (p) => { const r = rel(p, cwd); return r.startsWith("/") ? r : `${cwd}/${r}`.replace(/\/+/g, "/"); };
+  // Learned from the sandbox the first time canonicalPath is called, and used
+  // for prefix matching from then on.
+  let canonicalCwd = null;
+  const abs = (p) => { const r = rel(p, cwd, canonicalCwd); return r.startsWith("/") ? r : `${cwd}/${r}`.replace(/\/+/g, "/"); };
 
   async function sh(command, timeoutMs = 30_000, signal) {
     const r = await api("POST", "/exec", { body: { cmd: command, timeout_ms: Math.min(Math.max(timeoutMs, 100), 300_000) }, signal });
@@ -135,8 +157,17 @@ export function platinumExecutionEnv({ apiUrl, key, sandboxId, cwd = "/home/user
     // No route: readlink -f, and pi calls this for paths that do not exist yet,
     // so a missing target falls back to the addressed path.
     async canonicalPath(path) {
-      const r = await sh(`readlink -f ${q(abs(path))} 2>/dev/null || echo ${q(abs(path))}`);
-      return r.ok ? ok(r.stdout.trim() || abs(path)) : fail(r.error ?? "canonical failed", path);
+      const target = abs(path);
+      const r = await sh(`readlink -f ${q(target)} 2>/dev/null || echo ${q(target)}`);
+      if (!r.ok) return fail(r.error ?? "canonical failed", path);
+      const resolved = r.stdout.trim() || target;
+      // Learn the sandbox's own spelling of cwd from the answer, so the result
+      // can be handed straight back in — which is exactly what pi does.
+      if (!canonicalCwd && resolved !== target && target.startsWith(cwd)) {
+        const tail = target.slice(cwd.length);
+        if (tail && resolved.endsWith(tail)) canonicalCwd = resolved.slice(0, resolved.length - tail.length);
+      }
+      return ok(resolved);
     },
 
     async exists(path) {

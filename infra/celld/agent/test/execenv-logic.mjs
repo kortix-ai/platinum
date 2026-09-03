@@ -98,6 +98,35 @@ check("pi's bash tool receives the command's OUTPUT, not '(no output)'",
 const bfail = await createBashTool().execute("op-bash-2", { command: "echo to-stderr >&2; exit 0" }, undefined, undefined, ctx);
 check("stderr reaches the tool too", JSON.stringify(bfail).includes("to-stderr"), JSON.stringify(bfail).slice(0, 120));
 
+// ── absolute paths, which is what pi's own tools hand back ──────────────────
+// Found by npm run conditions: rel()'s absolute branch had no claim. It is not
+// an edge case — pi's edit tool calls canonicalPath, which returns an ABSOLUTE
+// path, and then reads and writes with that. If the cwd prefix is not stripped
+// the daemon sees a path outside its session directory and refuses, so every
+// edit after a canonicalPath fails.
+{
+  await env.writeFile("abs/here.txt", "by relative path\n");
+  const viaAbs = await env.readTextFile("/work/abs/here.txt");
+  check("an absolute path inside the workspace reads the same file as the relative one",
+    viaAbs.ok && viaAbs.value.includes("by relative path"), JSON.stringify(viaAbs).slice(0, 120));
+
+  const w = await env.writeFile("/work/abs/written.txt", "by absolute path\n");
+  const back = await env.readTextFile("abs/written.txt");
+  check("and a write through an absolute path lands where the relative read finds it",
+    w.ok && back.ok && back.value.includes("by absolute path"), JSON.stringify(back).slice(0, 120));
+
+  const info = await env.fileInfo("/work/abs/here.txt");
+  check("fileInfo takes one too — canonicalPath's output goes straight back in",
+    info.ok && info.value.kind === "file", JSON.stringify(info).slice(0, 120));
+
+  // The other half: an absolute path OUTSIDE the workspace must not resolve.
+  // rel() does not guess at containment, the daemon enforces it — this claims
+  // the env does not smuggle one past it.
+  const outside = await env.readTextFile("/etc/hosts");
+  check("an absolute path outside the workspace is refused, not silently rebased",
+    !outside.ok, JSON.stringify(outside).slice(0, 120));
+}
+
 // ── the read paths that had no failure claim, on this side too ──────────────
 // The Platinum env had exactly this gap and it is closed there; the daemon env
 // has the same three functions with the same unclaimed checks. Parity is the

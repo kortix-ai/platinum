@@ -135,6 +135,28 @@ catch (e) { b = { threw: String(e?.message ?? e) }; }
 check("pi's bash tool runs over Platinum's /exec, in the env's cwd",
   JSON.stringify(b).includes("made by pi"), JSON.stringify(b).slice(0, 140));
 
+// ── absolute paths on this side too ─────────────────────────────────────────
+// Same gap, same reason: pi's edit tool feeds canonicalPath's ABSOLUTE result
+// straight back into read and write. The Platinum env resolves a relative path
+// against cwd and strips the prefix from an absolute one; neither direction had
+// a claim.
+{
+  await env.writeFile("abs/here.txt", "by relative path\n");
+  const viaAbs = await env.readTextFile(`${ROOT}/w/abs/here.txt`);
+  check("an absolute path inside the sandbox reads the same file as the relative one",
+    viaAbs.ok && viaAbs.value.includes("by relative path"), JSON.stringify(viaAbs).slice(0, 120));
+  const w = await env.writeFile(`${ROOT}/w/abs/written.txt`, "by absolute path\n");
+  const back = await env.readTextFile("abs/written.txt");
+  check("and a write through an absolute path lands where the relative read finds it",
+    w.ok && back.ok && back.value.includes("by absolute path"), JSON.stringify(back).slice(0, 120));
+  const canon = await env.canonicalPath("abs/here.txt");
+  check("canonicalPath returns an absolute path, which is why this matters",
+    canon.ok && canon.value.startsWith("/"), JSON.stringify(canon).slice(0, 120));
+  const round = await env.readTextFile(canon.value);
+  check("and feeding its own output back in reads the file — the pi edit-tool sequence",
+    round.ok && round.value.includes("by relative path"), JSON.stringify(round).slice(0, 120));
+}
+
 // ── the read paths that had no error claim ──────────────────────────────────
 // Found by npm run conditions. readTextFile's failure is claimed above;
 // readTextLines and readBinaryFile have the SAME check and neither was reached,
