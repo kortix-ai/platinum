@@ -7495,14 +7495,21 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
   // while the drawer is open.
   const [occupiedMounts, setOccupiedMounts] = useState(new Map());
   const [mountsLoading, setMountsLoading] = useState(true);
+  const [mountsLoadFailed, setMountsLoadFailed] = useState(false);
+  const [mountsLoadRevision, setMountsLoadRevision] = useState(0);
   useEffect(() => {
     let cancelled = false;
     setMountsLoading(true);
+    setMountsLoadFailed(false);
     (async () => {
       const withAttachments = (volumes || []).filter(v => (v.attachment_count ?? v.attachmentCount ?? 0) > 0);
       const map = new Map();
+      let failed = false;
       await Promise.all(withAttachments.map(async v => {
-        const list = await api.get(`/v1/volumes/${encodeURIComponent(v.id)}/attachments`, { quiet: true }).catch(() => null);
+        const list = await api.get(`/v1/volumes/${encodeURIComponent(v.id)}/attachments`, { quiet: true }).catch(() => {
+          failed = true;
+          return null;
+        });
         for (const a of list || []) {
           const sid = a.sandbox_id ?? a.sandboxId, mp = a.mount_path ?? a.mountPath;
           if (!sid || !mp || (a.detached_at ?? a.detachedAt)) continue;
@@ -7510,16 +7517,20 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
           map.get(sid).set(mp, v.name || v.id);
         }
       }));
-      if (!cancelled) { setOccupiedMounts(map); setMountsLoading(false); }
+      if (!cancelled) {
+        setOccupiedMounts(map);
+        setMountsLoadFailed(failed);
+        setMountsLoading(false);
+      }
     })();
     return () => { cancelled = true; };
-  }, [volumes, api]);
+  }, [volumes, api, mountsLoadRevision]);
   const mountConflicts = targets
     .filter(t => t.status !== 'attached' && t.status !== 'queued')
     .map(t => ({ id: t.id, holder: occupiedMounts.get(t.id)?.get(mount) }))
     .filter(c => !!c.holder);
   const canSubmit = !busy && selectedDriverAvailable && !!name.trim() && !tooManyForLocal && !tooManyRwForPortable && mountConflicts.length === 0
-    && !(targets.length > 0 && mountsLoading);
+    && !(targets.length > 0 && (mountsLoading || mountsLoadFailed));
 
   const q = query.trim().toLowerCase();
   const searchResults = q ? sbxs.filter(s => !targets.some(t => t.id === s.id) && (
@@ -7541,6 +7552,10 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
     if (!name.trim()) { toast.error('volume name is required'); return; }
     if (tooManyForLocal) { toast.error('a Local Volume can attach to only one sandbox — remove the extra rows'); return; }
     if (tooManyRwForPortable) { toast.error('only one sandbox may mount a Shared Volume read/write — change the others to read-only'); return; }
+    if (targets.length > 0 && (mountsLoading || mountsLoadFailed)) {
+      toast.error('existing volume mounts could not be verified — retry before attaching');
+      return;
+    }
     // The occupied-path map is hydrated asynchronously, so the disabled state
     // alone is not a guarantee: a click landing before it resolves would create
     // a volume the attach then rejects. Re-check here, where the values are final.
@@ -7715,6 +7730,9 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
           driver === 'local' ? 'Attach to sandbox' : 'Attach to sandboxes'),
         tooManyForLocal && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
           'Local attaches to one sandbox — remove the extras.'),
+        targets.length > 0 && mountsLoadFailed && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2 flex items-center justify-between gap-3', role: 'alert' },
+          h('span', null, 'Couldn\u2019t verify existing mounts. Retry before attaching.'),
+          h('button', { type: 'button', className: 'btn-ghost text-[11px]', onClick: () => setMountsLoadRevision(n => n + 1) }, 'retry')),
         mountConflicts.length > 0 && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
           mountConflicts.length === 1
             ? `${mount} is already used by ${mountConflicts[0].holder} on that sandbox — pick another mount path.`

@@ -18,3 +18,10 @@ test('the volume chooser communicates explicit Local, object-FUSE and JuiceFS dr
 test('Shared Volumes have no rollout-status label in the customer frontend', () => {
   expect(`${dashboard}\n${spawnModal}`).not.toMatch(/private[ -]beta/i);
 });
+
+test('volume creation fails closed when occupied-mount hydration fails', () => {
+  expect(dashboard).toContain('setMountsLoadFailed(failed)');
+  expect(dashboard).toContain('targets.length > 0 && (mountsLoading || mountsLoadFailed)');
+  expect(dashboard).toContain('existing volume mounts could not be verified — retry before attaching');
+  expect(dashboard).toContain('setMountsLoadRevision(n => n + 1)');
+});
