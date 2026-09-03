@@ -59,7 +59,9 @@ Lifted verbatim from the static pages, including the `React.createElement(...)` 
 
 SSR caveats: any `useState(() => location.…)` / `useState(() => window.…)` initialiser must guard `typeof window === 'undefined'` (Next renders an initial pass on the server even for `'use client'` pages). The dashboard already has one such guard (top of `App()`); add more if you touch initialisers.
 
-xterm: `apps/web/app/admin/page.tsx` re-publishes `window.Terminal` and `window.FitAddon.FitAddon` from the npm packages so the original `new window.Terminal(...)` references resolve. Don't remove the global re-publish unless you also refactor the terminal modal.
+xterm: `apps/web/app/admin/admin-app.tsx` (NOT page.tsx, which is only the `ssr:false` stub) re-publishes `window.Terminal` and `window.FitAddon` — the latter shaped `{FitAddon}` to match the CDN UMD global — so the `new window.Terminal(...)` / `W.FitAddon.FitAddon(...)` references in `app/dashboard/page.tsx` and `components/tabs/terminal-tab.tsx` resolve. Don't remove the global re-publish; those two consumers still read it.
+
+Inside `admin-app.tsx` itself, construct from the IMPORTS (`new Terminal(...)`, `new FitAddon()`) — never `FitAddon.FitAddon`, which the module-scope import shadows. Writing it the CDN way there threw `TypeError: FitAddon.FitAddon is not a constructor` inside a `useEffect`, and because `/admin` has no `error.tsx` a throwing effect unmounts the tree: opening a compute unit's terminal replaced the whole panel with "This page couldn't load" (prod, 2026-09-02). Pinned by `test/xterm-fit-addon.test.mjs`.
 
 ## What's left (in order)
 1. Verify production build (`bun run build`) — not done yet because memory was tight; the typecheck passed.

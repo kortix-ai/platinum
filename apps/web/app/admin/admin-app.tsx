@@ -2724,7 +2724,26 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
       cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
       theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
     });
-    const fit = new FitAddon.FitAddon();
+    // The IMPORTED class, not `FitAddon.FitAddon`.
+    //
+    // This read `new FitAddon.FitAddon()`, which is correct only against the
+    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
+    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
+    // Here the identifier resolves to the module-scope `import { FitAddon }`
+    // instead, which IS the class, so `.FitAddon` is undefined and this threw
+    //
+    //   TypeError: FitAddon.FitAddon is not a constructor
+    //
+    // inside useEffect, on every attempt to open a compute unit's terminal from
+    // the admin panel. An effect that throws is not caught by rendering: React
+    // unmounts the tree, and /admin has no error boundary, so the whole page
+    // went to "This page couldn't load" rather than the modal failing.
+    //
+    // The window shim on line ~50 stays — dashboard/page.tsx and
+    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
+    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
+    // file simply has the real import in scope and should use it.
+    const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(containerRef.current);
     fit.fit();

@@ -2270,6 +2270,41 @@ func juicefsRuntimeHealthyUnfenced(c juicefsConfig) bool {
 
 var juicefsMountGenerationProbe = juicefsRootMountGeneration
 
+// juicefsRootClientLost answers the only question that may tear down every
+// transport on this host: is the root JuiceFS client actually GONE?
+//
+// It deliberately does NOT consult the dependency probes. Those measure the
+// metadata database and the object store, and folding them into the recovery
+// trigger is what fenced a live host: a single 30-second object-store PUT
+// stall timed out the probe, that timeout is cached negative for 45s, so the
+// supervisor counted consecutive "unhealthy" ticks and entered root-mount
+// recovery against a client that had never moved. The fence it wrote claimed
+// the loss of a generation it simultaneously recorded as still current.
+//
+// Dependency health still withholds capability through juicefsRuntimeHealthy;
+// it simply no longer destroys anything. A wedged-but-present client stays
+// fail-closed at v0 until it recovers or an operator restarts the unit, which
+// is safer than tearing down every organization's transports because object
+// storage was briefly slow.
+var juicefsRootClientLost = func(c juicefsConfig) (bool, string) {
+	if _, err := juicefsMountGenerationProbe(c); err != nil {
+		return true, "root mount entry is absent"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if juicefsSystemctl(ctx, "is-active", "--quiet", "platinum-juicefs-mount.service") != nil {
+		return true, "mount unit is not active"
+	}
+	// A dead FUSE daemon can leave its mount entry in place; the superblock
+	// then answers ENOTCONN. That is a real loss with an unchanged generation.
+	if _, err := os.Stat(c.MountRoot); err != nil {
+		if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.EIO) {
+			return true, "root mount is not connected"
+		}
+	}
+	return false, ""
+}
+
 // juicefsRootMountGeneration derives a kernel mount generation, not a path
 // string. FUSE can be restarted at the same pathname; the mountinfo ID and
 // device tuple change, which is the fence for every bind export pinned to the
@@ -2457,7 +2492,10 @@ func juicefsObserveRootMountGeneration() {
 	// quota-repair record on disk.
 	juicefsRestoreQuotaRecoveryFenceFromDisk()
 	generation, generationErr := juicefsMountGenerationProbe(c)
-	healthy := generationErr == nil && juicefsRuntimeHealthyUnfenced(c)
+	// Dependency health is NOT read here any more. It still gates capability
+	// through juicefsRuntimeHealthy on every heartbeat (juicefsCapabilityForBeat),
+	// which is where a slow metadata store or object store belongs: it makes the
+	// host ineligible for new work without destroying the work it already has.
 	juicefsRootMountState.Lock()
 	if juicefsRootMountState.recovering {
 		juicefsRootMountState.Unlock()
@@ -2502,13 +2540,19 @@ func juicefsObserveRootMountGeneration() {
 		}
 		return
 	}
-	needsRecovery := generationErr != nil || generation != juicefsRootMountState.generation
+	needsRecovery, recoveryReason := generationErr != nil || generation != juicefsRootMountState.generation, "root mount generation changed"
 	if !needsRecovery {
-		if healthy {
+		// Only a positively LOST client may trigger a teardown. `healthy` folds
+		// in the metadata/object-store probes and still governs capability, but
+		// a slow dependency must never be read as a missing root client.
+		lost, reason := juicefsRootClientLost(c)
+		if !lost {
 			juicefsRootMountState.unhealthySuccessive = 0
 		} else {
 			juicefsRootMountState.unhealthySuccessive++
-			needsRecovery = juicefsRootMountState.unhealthySuccessive >= 2
+			if juicefsRootMountState.unhealthySuccessive >= 2 {
+				needsRecovery, recoveryReason = true, reason
+			}
 		}
 	}
 	if !needsRecovery {
@@ -2517,6 +2561,9 @@ func juicefsObserveRootMountGeneration() {
 	}
 	juicefsRootMountState.recovering, juicefsRootMountState.fenced = true, true
 	juicefsRootMountState.Unlock()
+	// Recovery used to begin in total silence, which is why a live-client fence
+	// took a day to trace. Always say what triggered it.
+	log.Printf("[juicefs] entering root-mount recovery: %s", recoveryReason)
 	juicefsMetricCounters.recovery.Add(1)
 	juicefsMetricCounters.mountRecoveryAttempts.Add(1)
 	newGeneration, recoverErr := juicefsRecoverRootMount(c)
@@ -5823,6 +5870,17 @@ func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duratio
 	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
 	rm, ok := r.(map[string]any)
 	if err != nil || !ok || exitCodeOf(rm) != 0 {
+		// Every failure here used to collapse into one sentence, so a resume
+		// that could never succeed was indistinguishable from a transient
+		// timeout. The exit code says which branch failed: 82 unreadable
+		// /proc/mounts, 83 mount-table scan, 84 umount, 85 placeholder mount,
+		// 86 unknown state. Root-only journal, no tenant data in it.
+		code := -1
+		if ok {
+			code = exitCodeOf(rm)
+		}
+		log.Printf("[juicefs] guest unmount of %s in %s not confirmed: exit=%d err=%v stderr=%q",
+			mountPath, sandboxID, code, err, strings.TrimSpace(asString(rm["stderr"])))
 		return false, errors.New("guest mount absence/unmount was not confirmed")
 	}
 	switch strings.TrimSpace(asString(rm["stdout"])) {
