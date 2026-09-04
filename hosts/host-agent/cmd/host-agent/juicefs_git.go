@@ -745,23 +745,18 @@ func juicefsGitProjectEvidence(c juicefsConfig, p juicefsGitRequest) (map[string
 	if err != nil {
 		return nil, err
 	}
-	bytes, err := strconv.ParseInt(row[0], 10, 64)
-	if err != nil || bytes < 0 {
-		return nil, errors.New("Git project logical bytes are invalid")
-	}
-	dirs, err := strconv.ParseInt(row[1], 10, 64)
-	if err != nil || dirs < 0 {
-		return nil, errors.New("Git project logical directories are invalid")
-	}
-	files, err := strconv.ParseInt(row[2], 10, 64)
-	if err != nil || files < 0 {
-		return nil, errors.New("Git project logical files are invalid")
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a Git project's reported usage
+	// agrees with a volume's.
+	logicalBytes, logicalInodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return nil, err
 	}
 	quota, err := juicefsQuotaObservationForPath(c, path)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"projectId": p.ProjectID, "projectLogicalBytes": bytes, "projectLogicalInodes": dirs + files, "projectQuotaBytes": quota.QuotaBytes, "projectInodeQuota": quota.InodeQuota}, nil
+	return map[string]any{"projectId": p.ProjectID, "projectLogicalBytes": logicalBytes, "projectLogicalInodes": logicalInodes, "projectQuotaBytes": quota.QuotaBytes, "projectInodeQuota": quota.InodeQuota}, nil
 }
 
 // juicefsGitProjectUsage emits only the authoritative, bounded JuiceFS
@@ -824,6 +819,17 @@ func juicefsGitProjectDelete(p juicefsGitRequest) (map[string]any, error) {
 	if err := juicefsGitVerifyProjectQuota(c, p); err != nil {
 		return nil, err
 	}
+	// The quota must be cleared and verified while the bare repository
+	// directory it is scoped to still resolves -- as in deleteJuiceFSVolume,
+	// a check issued after rmr can never succeed. The preflight and quota
+	// verification above have already proven there is no live workspace to
+	// race against this project's namespace.
+	if err := juicefsDeleteQuotaPath(c, internalPath); err != nil {
+		return nil, err
+	}
+	if err := juicefsQuotaPathRemoved(c, internalPath); err != nil {
+		return nil, err
+	}
 	// This is the host-side flush boundary before a destructive `rmr`. The
 	// target is derived solely from the validated project ID and root-owned
 	// mount configuration; the following rmr still reopens it by descriptor so
@@ -832,9 +838,6 @@ func juicefsGitProjectDelete(p juicefsGitRequest) (map[string]any, error) {
 		return nil, err
 	}
 	if err := juicefsRmrSkipTrashRelative(c, parts); err != nil {
-		return nil, err
-	}
-	if err := juicefsQuotaPathRemoved(c, internalPath); err != nil {
 		return nil, err
 	}
 	return map[string]any{"projectId": p.ProjectID, "deleted": true, "quotaReleased": true}, nil
