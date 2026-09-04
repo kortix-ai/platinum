@@ -297,6 +297,21 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
   check("per-claim lines still win when a suite prints them",
     verdict({ code: 0, output: "  ok    one\n\n 99 pass\n 0 fail\n" }).claims === 1);
 
+  // A RUNNER THAT MATCHED NOTHING. "Produced no claims" is the correct verdict
+  // and a useless one — it cost a round. Three mutations reported SILENT, the
+  // same mutations run singly were CAUGHT, and I wrote that I could not explain
+  // it. The cause was the shell: zsh does NOT word-split an unquoted `$S`, so
+  // three test paths arrived as ONE argument and bun answered `Test filter
+  // "..." had no matches`. bun had said so; the verdict had not passed it on.
+  const noMatch = verdict({ code: 1, output: 'bun test v1.3.9\nTest filter "./a ./b" had no matches in --cwd="/x"\n' });
+  check("a runner that matched no tests says THAT, not merely that nothing was claimed",
+    noMatch.outcome === "silent" && /matched no tests/.test(noMatch.detail), JSON.stringify(noMatch));
+  check("and it still exits as a tool failure rather than a result",
+    noMatch.outcome !== "caught" && noMatch.outcome !== "survived");
+  const genuinelyQuiet = verdict({ code: 1, output: "some other failure\n" });
+  check("while an ordinary silent run keeps the general message",
+    /produced no claims/.test(genuinelyQuiet.detail), JSON.stringify(genuinelyQuiet));
+
   // 4. The colour codes. A counter that does not strip them sees no claims,
   //    which lands back on SILENT and reads as "proved nothing".
   const coloured = verdict({ code: 1, output: `  ${colour("FAIL")}  a coloured claim\n` });

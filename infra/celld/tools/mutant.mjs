@@ -104,7 +104,21 @@ export function verdict({ code, output }) {
   if (short) return { outcome: "caught", detail: short[0].trim(), claims: countClaims(output).claims, failed: 1 };
 
   const { claims, failed, first } = countClaims(output);
-  if (claims === 0) return { outcome: "silent", detail: `the command produced no claims (exit ${code})`, claims, failed };
+  if (claims === 0) {
+    // A RUNNER THAT MATCHED NOTHING, said so rather than left as a puzzle.
+    //
+    // "produced no claims" is the correct verdict and a useless one. It cost a
+    // round: three mutations reported SILENT, the same mutations run singly were
+    // CAUGHT, and I wrote that I could not explain it. The cause was zsh — it
+    // does NOT word-split an unquoted `$S`, so three test paths arrived as one
+    // argument and bun answered `Test filter "..." had no matches`. It had told
+    // me; the verdict had not passed it on.
+    const nothing = /Test filter .* had no matches|Tests need "\.test"|no test files found/i.exec(clean);
+    if (nothing) {
+      return { outcome: "silent", detail: `the runner matched no tests: ${nothing[0].slice(0, 120)}`, claims, failed };
+    }
+    return { outcome: "silent", detail: `the command produced no claims (exit ${code})`, claims, failed };
+  }
   if (code === 0 && failed === 0) return { outcome: "survived", detail: `${claims} claims ran, none failed`, claims, failed };
   if (failed === 0) return { outcome: "silent", detail: `exit ${code} but no claim failed — the run broke rather than catching anything`, claims, failed };
   return { outcome: "caught", detail: first, claims, failed };
