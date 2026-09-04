@@ -132,6 +132,11 @@ print("%d %s %s" % (len(p), last.get("attempts"), last.get("queue")))' 2>/dev/nu
 
 # THE PLATFORM'S CREDENTIALS ARE NOT THE WORKER'S. The R2 binding above worked
 # through SigV4 with the platform's key; user code must not be able to read it.
+# D1 IS NOT TRANSLATED — celld implements it — and that is a claim, not a note:
+# a translator that dropped d1_databases would leave env.DB undefined.
+D1=$(get /d1)
+case "$D1" in *'"d1":"ok"'*) pass "a stock d1_databases binding is a working D1 in the isolate — prepare().first() answered (celld's own D1, passed through)";; *) fail "D1 did not work: ${D1:0:160}";; esac
+
 KEYS=$(get /env-keys)
 case "$KEYS" in
   *PT_S3_*) fail "the platform's S3 credentials are READABLE from the Worker's env: ${KEYS}";;
@@ -172,7 +177,7 @@ echo
 # was missing is anything comparing that tally to what the suite is supposed to
 # run. A run that aborts after three claims prints "3 claims" in a sentence that
 # reads exactly like success.
-EXPECTED_PASSES=14
+EXPECTED_PASSES=15
 if [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
   printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
 fi

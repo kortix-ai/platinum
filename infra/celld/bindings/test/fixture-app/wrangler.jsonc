@@ -22,4 +22,7 @@
   },
 
   "vars": { "SHOP_NAME": "platinum-shop" },
+
+  // D1 is celld's own: passed through untouched, and proven below.
+  "d1_databases": [{ "binding": "DB", "database_name": "shop", "database_id": "shop-db" }],
 }

@@ -83,6 +83,11 @@ export default {
         .transform(page);
     }
 
+    if (url.pathname === "/d1") {
+      // D1, exactly as on Cloudflare: prepare().first(). celld implements it natively.
+      const row = await env.DB.prepare("SELECT 1 + 1 AS two").first();
+      return Response.json({ d1: row?.two === 2 ? "ok" : "wrong", row });
+    }
     if (url.pathname === "/env-keys") {
       // What user code can see. The platform's storage credentials must not be here.
       return Response.json({ keys: Object.keys(env).sort() });
