@@ -99,9 +99,19 @@ async function safePath(sessionId, p) {
   let probe = wanted;
   let real = null;
   // Walk up to the first component that exists, and resolve THAT.
+  //
+  // TWO BOUNDS, EACH REDUNDANT WITH THE OTHER: the counter stops a pathological
+  // path, and `parent === probe` stops at the filesystem root, where dirname
+  // becomes a fixed point. Disabling either leaves the other, which is why the
+  // auditors report both as unpinned — a claim can only be written for removing
+  // BOTH, and that claim would be "the daemon does not hang", asserted by every
+  // other claim in the suite already timing out.
+  //
+  // AUDIT-EQUIVALENT: 64 vs 65 iterations of a loop that breaks on the first existing component; no path reaches either.
   for (let i = 0; i < 64; i++) {
     try { real = await realpath(probe); break; } catch { /* keep walking up */ }
     const parent = dirname(probe);
+    // AUDIT-EQUIVALENT: the counter above already terminates the walk, so removing this one changes nothing observable.
     if (parent === probe) break;
     probe = parent;
   }
@@ -158,6 +168,7 @@ const json = (res, code, body) => {
 
 const readBody = (req) => new Promise((done, fail) => {
   let raw = "";
+  // AUDIT-EQUIVALENT: 8_000_000 is an arbitrary safety cap, not a contract; the claimed property is that a 9 MB body is refused, which a one-byte shift does not change.
   req.on("data", (c) => { raw += c; if (raw.length > 8_000_000) { fail(new Error("body too large")); req.destroy(); } });
   req.on("end", () => { try { done(raw ? JSON.parse(raw) : {}); } catch (e) { fail(e); } });
 });

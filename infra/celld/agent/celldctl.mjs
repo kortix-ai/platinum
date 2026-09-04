@@ -372,6 +372,7 @@ function startDaemon() {
  * be claimed without waiting for it: the property that matters is not any one
  * delay, it is how many wakes a long wait adds up to.
  */
+// AUDIT-EQUIVALENT: the step positions are deliberately unpinned — the claims are aggregate (monotone, bounded, total polls in a window) and a one-attempt shift moves none of them.
 function pollDelay(attempt) {
   return attempt < 6 ? 0.05 : attempt < 20 ? 0.25 : 0.5;
 }

@@ -11,7 +11,7 @@
 // Read by test/all.sh. The suite's own tail line catches a section that ran
 // and produced nothing; it cannot catch an exit partway through, which skips
 // the tail entirely. This is the number that check compares against.
-// EXPECTED_PASSES=21
+// EXPECTED_PASSES=24
 
 import { mkdir, rm, symlink, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -201,6 +201,40 @@ check("a command past its timeout is killed", timed.body.killed === true && time
   }));
   check("a caller that JOINED a failing op is settled with the failure, not left waiting",
     both.every((r) => r.status !== "HUNG"), JSON.stringify(both));
+}
+
+// ── /health, which celldctl polls to decide the daemon is up ────────────────
+// The condition auditor found three guards here that no claim reached: the
+// health route itself, the method check behind it, and the auth check in front.
+// Disabling the health route makes /health fall through to the POST check and
+// answer 405 — celldctl would then poll a daemon that is running and never see
+// it come up, on every deploy. Nothing failed, because nothing asked.
+{
+  const get = async (path, token = "test-token") => {
+    const res = await fetch(`http://127.0.0.1:${PORT}${path}`, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  const h = await get("/health");
+  check("/health answers 200 with ok:true — this is what celldctl polls to call a node up",
+    h.status === 200 && h.body.ok === true, JSON.stringify(h));
+
+  // GET is answered ONLY for the introspection routes. Everything else is a
+  // command and needs a POST; without that check a GET reaches readBody and
+  // fails as a parse error instead of a method error.
+  const g = await get("/exec");
+  check("and a GET to a command route is 405, not a parse failure",
+    g.status === 405, JSON.stringify(g));
+
+  // Health is BEHIND the token. It reports that this daemon, with this work
+  // root, is alive — which is not something an unauthenticated caller should be
+  // able to confirm. Moving the route above the auth check would be an easy
+  // 'fix' for a polling problem; this is what stops it.
+  const anon = await get("/health", null);
+  check("and /health is behind the token like everything else",
+    anon.status === 401, JSON.stringify(anon));
 }
 
 server.close();
