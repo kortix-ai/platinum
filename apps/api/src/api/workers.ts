@@ -24,6 +24,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { s3Cfg, makeClient } from '../s3';
+import { audit } from '../audit';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION = /^[0-9a-f]{16}$/;
@@ -126,6 +127,8 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await client.write(base + 'manifest.json', JSON.stringify(manifest, null, 2) + '\n');
     await client.write(root(auth.orgId, name) + `versions/${version}.json`,
       JSON.stringify({ script_name: m.script_name, bytes: bytes.byteLength, uploaded_at: new Date().toISOString() }));
+    await audit(c, 'worker.version_upload', { resourceType: 'worker', resourceId: name,
+      metadata: { version, script_name: m.script_name, bytes: bytes.byteLength } });
     return c.json({ name, script_name: m.script_name, version, prefix: `deploy/${m.script_name}/${version}`, bytes: bytes.byteLength }, 201);
   })
   .post('/:name/activate', async (c) => {
@@ -146,6 +149,8 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await client.write(root(auth.orgId, name) + `deploy/${script}/current.json`, pointer(script, version));
     await client.write(root(auth.orgId, name) + 'deploy/current.json', pointer(script, version));
     const cells = await cellsOf(auth.orgId, name);
+    await audit(c, 'worker.activate', { resourceType: 'worker', resourceId: name,
+      metadata: { version, script_name: script, cells: cells.map((s) => s.id) } });
     // celld 0.3.0 loads a deployment at startup; 0.4.0 polls the pointer.
     return c.json({ name, script_name: script, version, cells, restart_required: true });
   });

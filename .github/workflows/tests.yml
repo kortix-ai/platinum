@@ -139,13 +139,6 @@ jobs:
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
-      minio:
-        image: bitnami/minio:2025
-        env:
-          MINIO_ROOT_USER: platinum
-          MINIO_ROOT_PASSWORD: platinum-int-secret
-          MINIO_DEFAULT_BUCKETS: pt-int
-        ports: ['19000:9000']
       # Throwaway test DB → data dir on tmpfs (RAM): migrate + integration
       # inserts don't pay for real disk fsync. Nothing here is persisted.
     env:
@@ -175,6 +168,11 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+      - name: Start MinIO (a real S3 for the suites that write object storage)
+        run: |
+          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
+          docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
