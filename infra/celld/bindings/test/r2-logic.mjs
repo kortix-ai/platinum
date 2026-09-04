@@ -14,7 +14,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=93
+// EXPECTED_PASSES=98
 
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -357,6 +357,25 @@ check("with `include`, the listed object carries the customMetadata and httpMeta
 const onlyCustom = await R2.list({ prefix: `${P}inc/`, include: ["customMetadata"] });
 check("and `include` is selective — asking for customMetadata alone leaves httpMetadata empty",
   onlyCustom.objects[0]?.customMetadata?.owner === "ops" && Object.keys(onlyCustom.objects[0]?.httpMetadata ?? { x: 1 }).length === 0);
+// ── a PREFIXED binding: R2 as a folder inside the deployment's bucket ────────
+// Inside a cell a config's bucket name is workers/<name>/r2/<bucket>/ in the
+// platform bucket. The Worker must see its own keys, not the folder path.
+{
+  const folder = `${P}r2fold/media/`;
+  const scopedBucket = r2Bucket({ endpoint: ENDPOINT, bucket: BUCKET, prefix: folder, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
+  await scopedBucket.put("img/a.png", "A");
+  await scopedBucket.put("img/b.png", "B");
+  check("a prefixed binding writes under its folder in the real bucket",
+    (await R2.get(`${folder}img/a.png`))?.body != null && (await (await R2.get(`${folder}img/a.png`)).text()) === "A");
+  check("and reads its own key back without knowing the folder", (await (await scopedBucket.get("img/a.png")).text()) === "A");
+  const listed = await scopedBucket.list({ prefix: "img/" });
+  check("a listing returns the Worker's keys, folder stripped — and nothing from outside the folder",
+    listed.objects.map((o) => o.key).sort().join(",") === "img/a.png,img/b.png", JSON.stringify(listed.objects.map((o) => o.key)));
+  const delim = await scopedBucket.list({ delimiter: "/" });
+  check("delimitedPrefixes are stripped too", delim.delimitedPrefixes.includes("img/") && !delim.delimitedPrefixes.some((d) => d.startsWith(P)), JSON.stringify(delim.delimitedPrefixes));
+  await scopedBucket.delete(["img/a.png", "img/b.png"]);
+  check("a delete through the binding removes the folder's object", (await R2.head(`${folder}img/a.png`)) === null);
+}
 const page1 = await R2.list({ prefix: `${P}page/`, limit: 2 });
 check("a limited list is truncated and carries a cursor",
   page1.truncated === true && typeof page1.cursor === "string", JSON.stringify({ t: page1.truncated, c: !!page1.cursor }));

@@ -673,6 +673,18 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs", token)
 	}
 
+	// CELLS GET DISK-ONLY STOPS TOO, for the opposite reason: nothing in their
+	// memory is worth keeping. A cell's state replicates to the bucket (KV,
+	// queues, caches — all Durable Objects with LTX to S3); celld reads the
+	// active Worker version from deploy/current.json when it STARTS. A memory
+	// image resumed the old process, so three activations and three "restarts"
+	// on dev left a cell serving the first version it ever loaded (measured
+	// 2026-09-05). Cold-booting the kept rootfs is the restart the activate
+	// contract promises, and it is what scale-to-zero means for a cell.
+	if isCellSandbox(sandboxID) {
+		return stopDiskOnly(sandboxID, v, "cell: state is in the bucket and the Worker version is read at boot; memory snap skipped, resume = cold boot", token)
+	}
+
 	// SNAPSHOT-SAFETY GATE for stop-snap resumes. A VM that was itself
 	// restored with memory_restore_mode=ondemand has lazily-faulted RAM:
 	// snapshotting it before the UFFD background prefault has finished

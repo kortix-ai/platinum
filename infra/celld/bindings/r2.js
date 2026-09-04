@@ -257,9 +257,15 @@ const allOf = (xml, tag) => [...xml.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</$
  * of the platform uses, so an R2 binding and a cell's own storage are the same
  * bucket with the same policy.
  */
-export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessionToken, region = "us-east-1" }) {
+export function r2Bucket({ endpoint, bucket, prefix = "", accessKeyId, secretAccessKey, sessionToken, region = "us-east-1" }) {
   const base = String(endpoint).replace(/\/+$/, "");
-  const objectUrl = (key) => `${base}/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
+  // `prefix` is the folder this binding lives in. On Platinum a Worker's R2
+  // bucket is not a bucket of its own but workers/<name>/r2/<bucket>/ inside
+  // the deployment's storage identity, so every key is prefixed on the way
+  // out and stripped on the way back — a Worker sees the keys it wrote.
+  const scoped = (key) => `${prefix}${key}`;
+  const unscoped = (key) => (prefix && key.startsWith(prefix) ? key.slice(prefix.length) : key);
+  const objectUrl = (key) => `${base}/${bucket}/${scoped(key).split("/").map(encodeURIComponent).join("/")}`;
 
   async function call(method, url, { headers = {}, body } = {}) {
     const signed = await signRequest({ method, url, headers, body, accessKeyId, secretAccessKey, sessionToken, region });
@@ -410,7 +416,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
     async list(options = {}) {
       const u = new URL(`${base}/${bucket}`);
       u.searchParams.set("list-type", "2");
-      if (options.prefix) u.searchParams.set("prefix", options.prefix);
+      if (options.prefix || prefix) u.searchParams.set("prefix", scoped(options.prefix ?? ""));
       if (options.delimiter) u.searchParams.set("delimiter", options.delimiter);
       if (options.cursor) u.searchParams.set("continuation-token", options.cursor);
       u.searchParams.set("max-keys", String(options.limit ?? 1000));
@@ -420,7 +426,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
       const xml = await res.text();
 
       const objects = allOf(xml, "Contents").map((c) => {
-        const key = textOf(c, "Key");
+        const key = unscoped(textOf(c, "Key"));
         const etag = unquote(textOf(c, "ETag"));
         return {
           key,
@@ -459,7 +465,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
         objects,
         truncated,
         ...(truncated && cursor ? { cursor } : {}),
-        delimitedPrefixes: allOf(xml, "CommonPrefixes").map((p) => textOf(p, "Prefix")).filter(Boolean),
+        delimitedPrefixes: allOf(xml, "CommonPrefixes").map((p) => unscoped(textOf(p, "Prefix"))).filter(Boolean),
       };
     },
   };

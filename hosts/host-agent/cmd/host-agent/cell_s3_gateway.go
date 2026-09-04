@@ -123,6 +123,15 @@ func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, erro
 // releaseCellS3Identity revokes a sandbox's credential. Called from teardown for
 // the same reason peer elements are withdrawn there (see l2iso.go): guest
 // addresses are recycled, so anything keyed to one has to die with it.
+// isCellSandbox reports whether this host minted a cell storage identity for the
+// sandbox — i.e. it runs the cell runtime and its state lives in the bucket.
+func isCellSandbox(sandboxID string) bool {
+	cellS3Mu.Lock()
+	defer cellS3Mu.Unlock()
+	_, ok := cellS3BySandbox[sandboxID]
+	return ok
+}
+
 func releaseCellS3Identity(sandboxID string) {
 	if sandboxID == "" {
 		return
