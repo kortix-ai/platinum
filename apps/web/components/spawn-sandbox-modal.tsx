@@ -499,7 +499,7 @@ export function SpawnSandboxModal({
           value: runtime,
           onChange: (e: any) => setRuntime(e.target.value),
           className: fieldCls,
-          title: (runtimes.find(r => r.key === runtime) || {}).description || '',
+          title: runtimes.find(r => r.key === runtime)?.description ?? '',
         },
           runtimes.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
             (r.label || r.key) + (r.status && r.status !== 'available' ? ` (${r.status})` : ''))),

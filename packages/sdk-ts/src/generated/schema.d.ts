@@ -1157,6 +1157,8 @@ export interface components {
             cpu: number;
             ramMb: number;
             diskGb: number;
+            /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
+            runtime?: string;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
@@ -2885,6 +2887,7 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 state?: string;
+                runtime?: string;
             };
             header?: never;
             path?: never;

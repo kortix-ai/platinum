@@ -285,6 +285,10 @@
           "diskGb": {
             "type": "integer"
           },
+          "runtime": {
+            "type": "string",
+            "description": "Execution backend; one of GET /v1/runtimes. Default microvm."
+          },
           "vsockCid": {
             "type": [
               "integer",
@@ -4111,6 +4115,14 @@
           },
           {
             "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "runtime",
             "in": "query",
             "required": false,
             "schema": {
