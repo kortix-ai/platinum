@@ -54,6 +54,16 @@ dbTest('the sandbox usage view shows the requests and their cost', async () => {
   expect(u.cost_breakdown_usd.requests).toBeCloseTo(21 / 1_000_000, 9);
 });
 
+dbTest('with billing disabled nothing accumulates — not even in memory, so re-enabling cannot bill the gap', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'requestMeter.int');
+  try {
+    bumpRequests(sbxId); bumpRequests(sbxId);
+    expect(pendingRequests().get(sbxId)).toBeUndefined();
+    expect(await flushRequestUsage()).toEqual([]);
+  } finally { await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.int'); }
+  expect((await rows()).length).toBe(1);                      // still only the earlier event
+});
+
 dbTest('a sandbox that does not exist bills no one', async () => {
   bumpRequests('sbx_NOSUCH00000000000000000');
   expect(await flushRequestUsage()).toEqual([]);
