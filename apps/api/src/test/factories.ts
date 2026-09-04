@@ -173,5 +173,12 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // its fixture org.
   await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
+  // AGAIN, immediately before the org row. The first delete above runs before
+  // fifteen others, and an in-process audit writer flushing a late event for
+  // this org — the org-delete audit itself — can land in that window. Measured
+  // once the merged tree ran everything in one process: auth.orgdelete.int
+  // raised 23503 on this exact row while passing alone. Idempotent, so it is
+  // free when nothing raced.
+  await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }
