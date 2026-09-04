@@ -21,8 +21,8 @@ RESULTS=()
 # that means nothing.
 #
 # Deliberately not everything. wrangler.json is rewritten by the suites
-# themselves, dist/ is rebuilt, agent.config.json is written and restored by
-# celldctl-logic — hashing those would report drift on every clean run.
+# themselves, and dist/ is rebuilt — hashing those would report drift on every
+# clean run.
 #
 # Which is exactly what the first version did: the pattern was anchored at the
 # top level, so test/fixture-app/.platinum-build — 15 generated files the e2e
@@ -86,7 +86,7 @@ run runtime  node test/runtime-logic.mjs
 
 # R2 runs against the fleet's own MinIO. Skipped rather than failed when it is
 # not up: a suite that cannot reach its dependency has not found a bug.
-SECRET="${AWS_SECRET_ACCESS_KEY:-$(python3 -c "import json;print(json.load(open('../agent/agent.config.json'))['targets']['local']['credentials']['secret_key'])" 2>/dev/null)}"
+. "$(dirname "$0")/env.sh"
 # CLOCK SKEW BEFORE CREDENTIALS.
 #
 # SigV4 signs the request time, and S3 rejects a signature more than 900 seconds

@@ -104,25 +104,9 @@ async function resetFixtureStore() {
 }
 
 const bad = [];
-// THE PRECONDITION THIS SET HAS ALWAYS HAD, now stated.
-//
-// e2e-wrangler.sh and e2e-durability.sh both exit 0 with a single SKIP line when
-// no celld node is running. Every entry then reports "no claims" and the summary
-// says NOT PROVEN — which reads as "these claims cannot fail" when the truth is
-// that nothing ran. A full set reported that once, and the entries had passed
-// individually minutes earlier only because an agent sweep had left a node up.
-//
-// Checked once, up front, and refused loudly rather than discovered ten Docker
-// runs later.
-{
-  const node = await run("docker", ["ps", "--filter", "name=pt-cell", "--format", "{{.Names}}"])
-    .then((r) => r.stdout.trim()).catch(() => "");
-  if (!node) {
-    console.error("  no celld node is running, so every suite here would SKIP and prove nothing.");
-    console.error("  start one first:  node ../agent/celldctl.mjs up");
-    process.exit(2);
-  }
-}
+// The two suites here boot their own celld node from CELLD_IMAGE (test/env.sh)
+// and SKIP — with a claim-less exit the verdict reports as `skipped` — when the
+// image is not built. Nothing external has to be running first.
 
 for (const c of CHECKS) {
   await resetFixtureStore();

@@ -20,10 +20,9 @@ cleanup() { docker rm -f pt-dur-node pt-cap-node >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 docker version >/dev/null 2>&1 || { echo "  SKIP: no docker"; exit 0; }
-CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
-[ -z "$CELL" ] && { echo "  SKIP: no celld node to build with"; exit 0; }
-SECRET="${AWS_SECRET_ACCESS_KEY:-$(python3 -c "import json;print(json.load(open('../agent/agent.config.json'))['targets']['local']['credentials']['secret_key'])")}"
-IMG=$(docker inspect "$CELL" --format '{{.Config.Image}}')
+. "$(dirname "$0")/env.sh"
+docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1 || { echo "  SKIP: celld image $CELLD_IMAGE not built (see ../pt-celld.spec.json)"; exit 0; }
+IMG="$CELLD_IMAGE"
 
 rm -rf test/fixture-app/.platinum-build
 node build.mjs test/fixture-app >/dev/null 2>&1 || { echo "  SKIP: build failed"; exit 0; }

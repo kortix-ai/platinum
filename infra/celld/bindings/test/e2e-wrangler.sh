@@ -15,14 +15,18 @@ PASS=0; FAIL=0
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
 NODE_PORT=18081
-CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+. "$(dirname "$0")/env.sh"
 
 cleanup() { docker rm -f pt-shop-node >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-if [ -z "$CELL" ]; then echo "  SKIP: no celld node running (start one with ../agent/celldctl.mjs up)"; exit 0; fi
-SECRET="${AWS_SECRET_ACCESS_KEY:-$(python3 -c "import json;print(json.load(open('../agent/agent.config.json'))['targets']['local']['credentials']['secret_key'])")}"
-IMG=$(docker inspect "$CELL" --format '{{.Config.Image}}')
+docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1 || { echo "  SKIP: celld image $CELLD_IMAGE not built (see ../pt-celld.spec.json)"; exit 0; }
+IMG="$CELLD_IMAGE"
+# celld deploy runs in a throwaway container of the same image, with the fixture
+# mounted — no long-lived node is borrowed for it.
+deploy() { docker run --rm --platform linux/amd64 --add-host=host.docker.internal:host-gateway \
+  -v "$(pwd)/test/fixture-app:/shop" -e AWS_ACCESS_KEY_ID="$MINIO_ACCESS" -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \
+  --entrypoint sh "$IMG" -c "cd /shop/.platinum-build && celld deploy --bucket s3://cells/shop --endpoint http://host.docker.internal:${MINIO_PORT} --region us-east-1 $1" 2>&1; }
 
 echo "== 1. a stock Cloudflare config builds =="
 rm -rf test/fixture-app/.platinum-build
@@ -44,15 +48,13 @@ assert "__PLATINUM_BINDINGS" in c["vars"]
 PY
 
 echo "== 2. celld itself accepts it =="
-docker exec "$CELL" rm -rf /shop 2>/dev/null
-docker cp test/fixture-app "$CELL":/shop >/dev/null 2>&1
-DRY=$(docker exec "$CELL" sh -c 'cd /shop/.platinum-build && celld deploy --bucket s3://cells/shop --endpoint http://host.docker.internal:19000 --region us-east-1 --dry-run' 2>&1)
+DRY=$(deploy --dry-run)
 echo "$DRY" | grep -q "Current Version ID" \
   && pass "celld bundles the generated project without complaint" \
   || fail "celld refused: $(echo "$DRY" | tail -3 | tr '\n' ' ')"
 
 echo "== 3. it runs on a real node =="
-docker exec "$CELL" sh -c 'cd /shop/.platinum-build && celld deploy --bucket s3://cells/shop --endpoint http://host.docker.internal:19000 --region us-east-1' >/dev/null 2>&1
+deploy "" >/dev/null
 docker rm -f pt-shop-node >/dev/null 2>&1
 docker run -d --name pt-shop-node --platform linux/amd64 --memory 512m \
   -e AWS_ACCESS_KEY_ID=celldev -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \
