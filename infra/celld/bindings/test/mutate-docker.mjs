@@ -15,6 +15,11 @@
 // NOTICES. Slow — a build, a deploy and a full suite per entry — so it is not in
 // all.sh: `npm run docker-guards`.
 //
+// Node suites are pinned here too, for what the auditors cannot reach: an
+// arithmetic constant such as the queue's 60s delivery lease is neither a
+// comparison nor a guard, so no auditor ever mutated it — measured SURVIVING
+// with every suite green until queue-logic gained the three lease claims.
+//
 // "CAUGHT" IS NOT ENOUGH ON ITS OWN. A mutation that fails to build, or that
 // trips an unrelated claim in a suite with a dozen of them, prints exactly the
 // same word — and then the claim this entry names has been proved by nothing.
@@ -92,6 +97,12 @@ const CHECKS = [
   { claim: "and the queue name Cloudflare hands a consumer", expect: new RegExp("batch shape wrong"),
     suite: "e2e-wrangler.sh", file: "queue-store.js",
     from: "      queue: name,", to: '      queue: "not-the-queue",' },
+  { claim: "a batch in the consumer's hands is not handed out again — the delivery lease", expect: new RegExp("not handed out again"),
+    suite: "queue-logic.mjs", file: "queue-store.js",
+    from: "now + 60_000, m.id", to: "now, m.id" },
+  { claim: "and the lease ENDS — a hung consumer's batch is redelivered as attempt 2", expect: new RegExp("lease expires"),
+    suite: "queue-logic.mjs", file: "queue-store.js",
+    from: "now + 60_000, m.id", to: "now + 6e9, m.id" },
 ];
 
 /**
@@ -128,13 +139,13 @@ const bad = [];
 // image is not built. Nothing external has to be running first.
 
 for (const c of SELECTED) {
-  await resetFixtureStore();
+  if (c.suite.endsWith(".sh")) await resetFixtureStore();   // a node suite has no store to poison
   process.stdout.write(`  ${c.claim.padEnd(56)} `);
   let out = "", code = 0;
   try {
     const r = await run(process.execPath, [
       `${CELLD}tools/mutate.mjs`, "--file", `${HERE}${c.file}`, "--from", c.from, "--to", c.to,
-      "--", "sh", "-c", `cd ${HERE} && ./test/${c.suite}`,
+      "--", "sh", "-c", `cd ${HERE} && ${c.suite.endsWith(".mjs") ? "node " : ""}./test/${c.suite}`,
     ], { cwd: HERE, maxBuffer: 64 * 1024 * 1024, timeout: 900_000, env: process.env });
     out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   } catch (e) {

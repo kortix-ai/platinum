@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=56
+// EXPECTED_PASSES=59
 
 import { handleQueueDelivery, queueProducer } from "../queue.js";
 import { QueueStore } from "../queue-store.js";
@@ -144,6 +144,33 @@ await deliver(t1);
 check("a delayed message is not delivered early", seen.length === 0, JSON.stringify(seen));
 await deliver(t1 + 61_000);
 check("and is delivered once its delay elapses", seen.length === 1, JSON.stringify(seen));
+
+// ── the in-flight lease ─────────────────────────────────────────────────────
+// deliver() hides a batch for 60s BEFORE the consumer sees it. Without that, a
+// second delivery — an alarm racing an operator's /deliver, or two nodes — hands
+// the same rows out again while the first consumer is still running them.
+// Nothing above could see this: every consumer returned before the next
+// deliver() began. The harness does not serialize requests, and neither does a
+// Durable Object while it awaits a subrequest.
+seen = [];
+let release; const gate = new Promise((r) => { release = r; });
+consumer = async (batch) => {
+  seen.push(batch.messages.map((m) => m.attempts));
+  if (batch.messages[0].attempts === 1) await gate;   // attempt 1 hangs; a later attempt returns
+  batch.ackAll();
+};
+const t2 = Date.now() + 2e6;
+await Q.send({ n: "slow" });
+const first = deliver(t2);                     // still inside the consumer
+const second = await deliver(t2 + 1);
+check("a batch still in the consumer's hands is not handed out again",
+  second.delivered === 0 && seen.length === 1, JSON.stringify({ second, seen }));
+const third = await deliver(t2 + 60_001);
+check("and IS handed out again once its lease expires, as attempt 2 — a hung consumer is a crash, not a hold",
+  third.delivered === 1 && seen.length === 2 && seen[1][0] === 2, JSON.stringify({ third, seen }));
+release(); await first;
+check("the late ack from attempt 1 neither duplicates nor resurrects the message",
+  (await peek()).depth === 0 && seen.length === 2, JSON.stringify(await peek()));
 
 // ── content types ───────────────────────────────────────────────────────────
 seen = [];
