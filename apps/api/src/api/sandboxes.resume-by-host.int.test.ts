@@ -1,0 +1,64 @@
+// THE HOST EDGE WAKES WHAT IT HOSTS — AND NOTHING ELSE.
+//
+// A request for a stopped sandbox's preview URL reaches the edge on the host
+// that last ran it; the edge POSTs /v1/sandboxes/:id/resume with the host's own
+// key. Host keys are confined machine credentials (hostConfinement.ts), so the
+// handler admits one only for a sandbox placed on that host: the edge can wake
+// its own tenants, a stolen host key still cannot touch another host's.
+import { beforeAll, afterAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
+import { sandboxesRoute } from './sandboxes';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let ORG = '', TPL = '', HOST_A = '', HOST_B = '', SBX = '';
+const appAs = (auth: Record<string, unknown>) => {
+  const app = new Hono();
+  app.use('*', async (c: any, next: any) => { c.set('auth', auth); await next(); });
+  app.route('/v1/sandboxes', sandboxesRoute);
+  return app;
+};
+const hostKey = (hostId: string) => appAs({ role: 'host', hostId, apiKeyId: 'key_host_test', orgId: 'org_admin', scopes: ['host:*'] });
+const resume = (app: Hono, id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST', headers: { 'content-type': 'application/json' } });
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  ORG = await makeOrg(pg); TPL = await makeTemplate(pg);
+  HOST_A = await makeHost(pg, { state: 'ready' }); HOST_B = await makeHost(pg, { state: 'ready' });
+  // A host the scheduler will resume onto: capacity, a fresh heartbeat, a proxy.
+  for (const [i, h] of [HOST_A, HOST_B].entries()) await pg`
+    UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
+      cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
+      family = 'x86', region = 'test-dc', secret_policy_v = 0, proxy_reachable = true,
+      public_ip = ${'198.51.100.' + (20 + i)}, last_heartbeat = now(),
+      metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5, 's3Configured', true, 'dataRoot', '/var/platinum/data')
+    WHERE id = ${h}`;
+  SBX = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST_A }, { state: 'stopped' });
+});
+afterAll(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM host_commands WHERE sandbox_id = ${SBX}`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;
+  await pg`DELETE FROM hosts WHERE id IN (${HOST_A}, ${HOST_B})`;
+  await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  await cleanupOrg(pg, ORG);
+  await pg.end();
+});
+
+dbTest("another host's key does not even see the sandbox — 404, as for a stranger", async () => {
+  const r = await resume(hostKey(HOST_B), SBX);
+  expect(r.status).toBe(404);
+  expect((await pg!`SELECT state FROM sandboxes WHERE id = ${SBX}`)[0].state).toBe('stopped');
+});
+
+dbTest("the key of the host that holds the sandbox wakes it — the row moves to starting and a start is enqueued for THAT host", async () => {
+  const r = await resume(hostKey(HOST_A), SBX);
+  expect(r.status, await r.text()).toBe(200);
+  expect((await pg!`SELECT state FROM sandboxes WHERE id = ${SBX}`)[0].state).toBe('starting');
+  const cmds = await pg!`SELECT host_id, op FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.start'`;
+  expect(cmds.length).toBe(1);
+  expect(cmds[0].host_id).toBe(HOST_A);
+});

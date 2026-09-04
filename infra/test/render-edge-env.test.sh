@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# infra/scripts/render-edge-env.sh: the edge proxy gets the control plane and the
+# host key from host.env, keeps what it already had, and refuses a host.env that
+# cannot make a wake possible.
+set -u
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+PASS=0; FAIL=0; pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }; fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
+printf 'CONTROL_PLANE_URL=https://api-dev.example\nADMIN_TOKEN=pt_live_hostkey_test\nOTHER=1\n' > "$T/host.env"
+printf 'DATABASE_URL=postgres://edge:pw@127.0.0.1/db\nEDGE_HMAC_SECRET=abc\nEDGE_PORT=80\n' > "$T/edge-proxy.env"
+OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -qx 'CONTROL_PLANE_URL=https://api-dev.example' "$T/edge-proxy.env" && grep -qx 'ADMIN_TOKEN=pt_live_hostkey_test' "$T/edge-proxy.env" \
+  && pass "the edge env carries the control plane URL and the host key from host.env" || fail "exit $RC: $OUT / $(cat "$T/edge-proxy.env")"
+grep -qx 'DATABASE_URL=postgres://edge:pw@127.0.0.1/db' "$T/edge-proxy.env" && grep -qx 'EDGE_HMAC_SECRET=abc' "$T/edge-proxy.env" \
+  && pass "and keeps what it already had — the database and the HMAC secret survive a render" || fail "existing keys lost"
+[ "$(grep -c '^ADMIN_TOKEN=' "$T/edge-proxy.env")" = "1" ] && [ "$(grep -c '^EDGE_PORT=' "$T/edge-proxy.env")" = "1" ] \
+  && pass "rendering twice does not duplicate keys" || fail "duplicates"
+bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" >/dev/null 2>&1
+[ "$(grep -c '^ADMIN_TOKEN=' "$T/edge-proxy.env")" = "1" ] && pass "idempotent on a second run" || fail "second run duplicated"
+mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }   # GNU first: on GNU, `stat -f` is the FILESYSTEM and answers with prose
+[ "$(mode "$T/edge-proxy.env")" = "600" ] && pass "the file is 0600 — it holds a credential" || fail "mode $(mode "$T/edge-proxy.env")"
+printf 'OTHER=1\n' > "$T/bad.env"; cp "$T/edge-proxy.env" "$T/before"
+OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/bad.env" "$T/edge-proxy.env" 2>&1); RC=$?
+[ $RC -ne 0 ] && cmp -s "$T/before" "$T/edge-proxy.env" && echo "$OUT" | grep -q "CONTROL_PLANE_URL" \
+  && pass "a host.env without a control plane is refused and the edge env is left untouched (exit $RC)" || fail "accepted a host.env that cannot wake anything: $OUT"
+EXPECTED_PASSES=6
+[ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
+printf '\n  render-edge-env: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
