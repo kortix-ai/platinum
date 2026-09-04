@@ -1258,6 +1258,7 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
       <td class="text-zinc-500">${s.orgId.slice(0, 12)}</td>
       <td><${Badge} state=${s.state} /></td>
       <td class="text-zinc-300 tabular-nums text-[11px]">${s.cpu}c·${(s.ramMb/1024).toFixed(1)}g${s.gpus?`·${s.gpus}gpu`:''}</td>
+      <td class="text-violet-300 font-mono text-[11px]" title="the Worker this cell boots from (runtime cell)">${s.worker || '—'}</td>
       <td class="text-zinc-300 text-[11px]">${s.internalIp || '—'}</td>
       <td class="text-zinc-500 text-[11px]">${ageStr(s.createdAt)}</td>
       <td class="px-3">
@@ -1306,7 +1307,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
           <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-                <th>id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="text-right">actions</th>
+                <th>id</th><th>org</th><th>state</th><th>spec</th><th>worker</th><th>ip</th><th>age</th><th class="text-right">actions</th>
               </tr></thead>
               <tbody class="divide-y divide-zinc-900">${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
             </table>
