@@ -1,0 +1,17 @@
+// THE EDGE'S OWN VERDICTS ARE MARKED.
+//
+// A response the edge generates itself — no such sandbox, port not exposed,
+// token missing or bad, sandbox not running, upstream unreachable — is not a
+// response the sandbox served. The control plane meters requests for billing
+// and must not bill the customer for traffic the edge turned away: within
+// seconds of a certificate appearing in the CT logs, scanners probe the new
+// hostname (measured on dev 2026-09-05: 56 rejected probes in 75 s against a
+// sandbox that received one real request). This header is the contract that
+// lets the control plane tell the two apart. Mirrored by name in
+// apps/api/src/sandboxProxy.ts (EDGE_VERDICT_HEADER) — a test there pins it.
+export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
+
+/** A response from the edge itself, carrying the reason it was not proxied. */
+export function edgeVerdict(body: string, status: number, reason: string, headers: Record<string, string> = {}): Response {
+  return new Response(body, { status, headers: { ...headers, [EDGE_VERDICT_HEADER]: reason } });
+}

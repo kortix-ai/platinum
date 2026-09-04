@@ -3,8 +3,25 @@ import type postgres from 'postgres';
 process.env.PT_SBX_DOMAIN = 'sbx-test.example';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
-import { proxySandboxRequest } from './sandboxProxy';
 import { pendingRequests } from './requestMeter';
+
+// A FAKE EDGE. The proxy dials <host public_ip>:PT_EDGE_PORT and, since
+// 2026-09-05, moves the meter only when the answer carries no edge verdict.
+// PT_EDGE_PORT is read when sandboxProxy loads, so the fake listens first and
+// the module is imported after it.
+const edge = Bun.serve({
+  port: 0, hostname: '127.0.0.1',
+  fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === '/edge-404') return new Response('no', { status: 404, headers: { 'x-pt-edge-verdict': 'token-required' } });
+    if (path === '/edge-502') return new Response('upstream-unreachable', { status: 502, headers: { 'x-pt-edge-verdict': 'upstream-unreachable' } });
+    if (path === '/app-404')  return new Response('not here', { status: 404 });   // the customer's own app said 404
+    if (path === '/app-500')  return new Response('boom', { status: 500 });       // …or crashed
+    return new Response('ok');
+  },
+});
+process.env.PT_EDGE_PORT = String(edge.port);
+const { proxySandboxRequest, EDGE_VERDICT_HEADER } = await import('./sandboxProxy');
 import { setConfig, K } from './config';
 
 // THE COUNTER IS WIRED WHERE REQUESTS ARRIVE. requestMeter.int proves the
@@ -32,14 +49,33 @@ afterAll(async () => {
   await pg.end();
 });
 const hostOf = (id: string) => `8080-${id.replace(/^sbx_/, '').toLowerCase()}.eu-west.sbx-test.example`;
-const hit = (host: string) => proxySandboxRequest(new Request(`http://${host}/`, { headers: { host } }));
+const hit = (host: string, path = '/') => proxySandboxRequest(new Request(`http://${host}${path}`, { headers: { host } }));
+const count = () => pendingRequests().get(sbxId) ?? 0;
 
-dbTest('one proxied request counts one, even when the sandbox refuses it', async () => {
+dbTest('a request the sandbox served counts one — and its own 404 or 500 counts too, the app was asked and answered', async () => {
+  const before = count();
+  expect((await hit(hostOf(sbxId))).status).toBe(200);
+  expect(count()).toBe(before + 1);
+  expect((await hit(hostOf(sbxId), '/app-404')).status).toBe(404);
+  expect((await hit(hostOf(sbxId), '/app-500')).status).toBe(500);
+  expect(count()).toBe(before + 3);
+});
+
+dbTest("a request the EDGE turned away counts nothing — the customer is not billed for a scanner's probe", async () => {
+  const before = count();
+  const r = await hit(hostOf(sbxId), '/edge-404');
+  expect(r.status).toBe(404);
+  expect(r.headers.get(EDGE_VERDICT_HEADER)).toBe('token-required');   // the verdict travels to the client too
+  expect((await hit(hostOf(sbxId), '/edge-502')).status).toBe(502);
+  expect(count()).toBe(before);
+});
+
+dbTest('an edge that cannot be reached counts nothing either — the sandbox was never asked (this claim used to assert the opposite)', async () => {
+  const before = count();
+  edge.stop(true);                                                     // nothing listens on the fake edge's port any more
   const res = await hit(hostOf(sbxId));
-  expect(res.status).toBeGreaterThanOrEqual(500);          // nothing listens on loopback :80 — the upstream refused
-  expect(pendingRequests().get(sbxId)).toBe(1);
-  await hit(hostOf(sbxId));
-  expect(pendingRequests().get(sbxId)).toBe(2);
+  expect(res.status).toBeGreaterThanOrEqual(500);
+  expect(count()).toBe(before);
 });
 
 dbTest('a hostname that routes to no sandbox counts nothing', async () => {
