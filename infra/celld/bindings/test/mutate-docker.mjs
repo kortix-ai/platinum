@@ -106,6 +106,9 @@ const CHECKS = [
   { claim: "a forged POST to /__queue from outside is not a delivery", expect: new RegExp("FORGED batch was processed"),
     suite: "e2e-wrangler.sh", file: "queue.js",
     from: "  if (!token || req.headers.get(DELIVERY_HEADER) !== token) return null;", to: "  if (false) return null;" },
+  { claim: "the platform's S3 credentials are not in the Worker's env", expect: new RegExp("READABLE from the Worker's env"),
+    suite: "e2e-wrangler.sh", file: "runtime.js",
+    from: '  for (const k of Object.keys(out)) if (k.startsWith("PT_S3_")) delete out[k];', to: '  for (const k of Object.keys(out)) if (false) delete out[k];' },
 ];
 
 /**

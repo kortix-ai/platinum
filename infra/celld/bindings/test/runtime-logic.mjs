@@ -20,7 +20,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=37
+// EXPECTED_PASSES=39
 
 import { PlatinumStore } from "../platinum-store.js";
 import { bindingsFor, withPlatinumBindings } from "../runtime.js";
@@ -95,6 +95,17 @@ try {
 } finally { globalThis.fetch = spy; }
 check("an R2 binding talks to the PLATFORM's endpoint, whatever the manifest says",
   reached?.startsWith("http://platform.invalid/mine"), String(reached));
+// The binding holds the platform's credentials so the Worker does not have to
+// — and must not be able to. runtime.js said "a Worker never sees an access
+// key" while spreading the whole env into what user code receives.
+const s3Env = envWith({ r2: [{ binding: "BUCKET", bucket: "mine" }] },
+  { PT_S3_ENDPOINT: "http://platform.invalid", PT_S3_ACCESS_KEY_ID: "ours", PT_S3_SECRET_ACCESS_KEY: "k", PT_S3_REGION: "" });
+const s3Bound = bindingsFor(s3Env);
+check("the platform's S3 credentials are NOT in the env the Worker's code receives — the binding holds them",
+  typeof s3Bound.BUCKET?.get === "function" && !Object.keys(s3Bound).some((k) => k.startsWith("PT_S3_")),
+  `visible: ${Object.keys(s3Bound).filter((k) => k.startsWith("PT_S3_")).join(",") || "none"}`);
+check("and the platform's own env object still has them — the copy is stripped, not the source",
+  s3Env.PT_S3_SECRET_ACCESS_KEY === "k" && s3Env.PT_S3_ENDPOINT === "http://platform.invalid");
 
 // ── a producer takes its settings from ITS consumer ─────────────────────────
 // Observed on the wire rather than assumed: the producer puts its config in the

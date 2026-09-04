@@ -64,6 +64,11 @@ export function bindingsFor(env) {
       region: env.PT_S3_REGION || "us-east-1",
     });
   }
+  // The R2 bindings above hold the platform's credentials; the Worker's code
+  // must not. Stripped from the copy user code receives — until this line the
+  // comment above promised it and nothing enforced it (env.PT_S3_SECRET_ACCESS_KEY
+  // was readable from any handler).
+  for (const k of Object.keys(out)) if (k.startsWith("PT_S3_")) delete out[k];
 
   for (const p of manifest.queues?.producers ?? []) {
     if (!store) throw new Error(`Queue binding ${p.binding} needs the ${STORE_BINDING} Durable Object binding`);

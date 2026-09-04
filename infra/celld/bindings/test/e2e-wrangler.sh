@@ -130,6 +130,15 @@ print("%d %s %s" % (len(p), last.get("attempts"), last.get("queue")))' 2>/dev/nu
   && pass "and arrived with attempts=1 and its queue name, as Cloudflare delivers it (exactly one entry: attempts=1 queue=orders)" \
   || fail "batch shape wrong — want '1 1 orders' (count attempts queue), got '${SHAPE}': $(get /processed)"
 
+# THE PLATFORM'S CREDENTIALS ARE NOT THE WORKER'S. The R2 binding above worked
+# through SigV4 with the platform's key; user code must not be able to read it.
+KEYS=$(get /env-keys)
+case "$KEYS" in
+  *PT_S3_*) fail "the platform's S3 credentials are READABLE from the Worker's env: ${KEYS}";;
+  *'"keys"'*) pass "and the platform's S3 credentials are not in the Worker's env — the binding holds them";;
+  *) fail "/env-keys returned: ${KEYS}";;
+esac
+
 # AN OUTSIDER CANNOT INVENT A BATCH. /__queue is how the queue store reaches the
 # Worker; on Cloudflare no such route exists. A POST from outside carries no
 # delivery token, so it falls through to the Worker's own fetch, unprocessed.
@@ -163,7 +172,7 @@ echo
 # was missing is anything comparing that tally to what the suite is supposed to
 # run. A run that aborts after three claims prints "3 claims" in a sentence that
 # reads exactly like success.
-EXPECTED_PASSES=13
+EXPECTED_PASSES=14
 if [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
   printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
 fi

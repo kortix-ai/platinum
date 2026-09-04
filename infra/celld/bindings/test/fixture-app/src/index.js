@@ -83,6 +83,11 @@ export default {
         .transform(page);
     }
 
+    if (url.pathname === "/env-keys") {
+      // What user code can see. The platform's storage credentials must not be here.
+      return Response.json({ keys: Object.keys(env).sort() });
+    }
+
     return Response.json({ ok: true, shop: env.SHOP_NAME });
   },
 
