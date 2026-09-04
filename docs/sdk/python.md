@@ -312,3 +312,10 @@ except RateLimitError as e:
 ```
 
 Branch on `.code` for conflict detail, for example `sandbox_not_running`.
+## Workers
+
+```python
+client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.jsonc").read_text()), bundle=Path("dist/worker.js").read_bytes())
+client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
+client.workers.activate("pi-agent", version)
+```
