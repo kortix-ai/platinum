@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=65
+// EXPECTED_PASSES=66
 
 import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
 import { MANIFEST_VAR } from "../wrangler.js";
@@ -299,12 +299,16 @@ check("leaving the queue empty", (await peek()).depth === 0);
   await dl(T + 60_000);                                   // attempt 3, retried with no delay of its own
   check("retry() without delaySeconds waits the consumer's retry_delay too — an omitted delay is not a zero delay",
     (await dl(T + 89_000)).delivered === 0 && (await dl(T + 90_000)).delivered === 1);
+  consumer = async (b) => { b.retryAll(); };
+  await dl(T + 120_000);                                  // attempt 5, the whole batch retried with no delay of its own
+  check("retryAll() without delaySeconds waits the consumer's retry_delay too — the batch-level call has the same default as the per-message one",
+    (await dl(T + 149_000)).delivered === 0 && (await dl(T + 150_000)).delivered === 1);
   consumer = async (b) => { b.messages[0].retry({ delaySeconds: 0 }); };
-  await dl(T + 120_000);                                  // attempt 5, retried with an EXPLICIT zero
+  await dl(T + 180_000);                                  // attempt 7, retried with an EXPLICIT zero
   check("while an explicit delaySeconds of 0 is honoured over the default — zero is a choice, not an omission",
-    (await dl(T + 120_000)).delivered === 1);
+    (await dl(T + 180_000)).delivered === 1);
   consumer = async (b) => b.ackAll();
-  await dl(T + 120_000);
+  await dl(T + 180_000);
   check("and acking drains it", (await pk()).depth === 0, JSON.stringify(await pk()));
 }
 
