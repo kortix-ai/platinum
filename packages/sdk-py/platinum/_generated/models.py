@@ -9,6 +9,38 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
 
 
+class Worker(BaseModel):
+    """
+    A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.
+    """
+    name: str
+    script_name: str | None = Field(None, description='The wrangler `name` of the active version; null before the first activation.')
+    version: str | None = Field(None, description='Active version (16 hex, content-addressed); null before the first activation.')
+    prefix: str | None = None
+    cells: Any | None = Field(None, description='Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}.')
+
+
+class WorkerVersion(BaseModel):
+    name: str
+    script_name: str
+    version: str = Field(..., description="First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version.")
+    prefix: str
+    bytes: int
+
+
+class Cell(BaseModel):
+    id: str | None = None
+    state: str | None = None
+
+
+class WorkerActivation(BaseModel):
+    name: str
+    script_name: str
+    version: str
+    cells: list[Cell]
+    restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
+
+
 class ExposedPort(BaseModel):
     port: int
     url: str

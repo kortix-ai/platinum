@@ -17,6 +17,108 @@
       }
     },
     "schemas": {
+      "Worker": {
+        "type": "object",
+        "description": "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The wrangler `name` of the active version; null before the first activation."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active version (16 hex, content-addressed); null before the first activation."
+          },
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cells": {
+            "description": "Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "WorkerVersion": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string",
+            "description": "First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version."
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "script_name",
+          "version",
+          "prefix",
+          "bytes"
+        ]
+      },
+      "WorkerActivation": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "cells": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "restart_required": {
+            "type": "boolean",
+            "description": "celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place."
+          }
+        },
+        "required": [
+          "name",
+          "script_name",
+          "version",
+          "cells",
+          "restart_required"
+        ]
+      },
       "ExposedPort": {
         "type": "object",
         "properties": {
@@ -5770,6 +5872,77 @@
         }
       }
     },
+    "/v1/workers": {
+      "get": {
+        "operationId": "getV1Workers",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "workers": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Worker"
+                      }
+                    }
+                  },
+                  "required": [
+                    "workers"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers/{name}": {
+      "get": {
+        "operationId": "getV1WorkersName",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Worker"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/git-projects/{projectId}/merge": {
       "post": {
         "operationId": "postV1GitprojectsProjectIdMerge",
@@ -7747,6 +7920,119 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/JuicefsVolumeOperation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers/{name}/activate": {
+      "post": {
+        "operationId": "postV1WorkersNameActivate",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "string",
+                    "description": "16 hex, from POST …/versions"
+                  }
+                },
+                "required": [
+                  "version"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerActivation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers/{name}/versions": {
+      "post": {
+        "operationId": "postV1WorkersNameVersions",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "description": "multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.",
+                "properties": {
+                  "bundle": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The built main module (esbuild output), ≤ 32 MiB."
+                  },
+                  "manifest": {
+                    "type": "string",
+                    "description": "JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations."
+                  }
+                },
+                "required": [
+                  "bundle",
+                  "manifest"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerVersion"
                 }
               }
             }

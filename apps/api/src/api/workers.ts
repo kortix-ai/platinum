@@ -1,0 +1,156 @@
+// WORKERS: DEPLOY WITHOUT STORAGE CREDENTIALS.
+//
+// A cell serves the Worker whose folder it was created for (`worker` on the
+// sandbox → the host roots CELLD_BUCKET at orgs/<org>/workers/<name>). Until
+// this router the only way to put a bundle there was `celld deploy` with the
+// platform's own S3 credentials — which a customer can never hold. Measured on
+// dev 2026-09-04: that is exactly how the first bundle got there.
+//
+// The layout is celld's, byte for byte, so a node reads it with no shim:
+//   deploy/<script>/<version>/index.js       the bundle
+//   deploy/<script>/<version>/manifest.json  celld's manifest (schema_version 1)
+//   deploy/<script>/current.json             pointer, and
+//   deploy/current.json                      the pointer a node boots from
+// plus one index of ours, versions/<version>.json, so activate can find the
+// script a version belongs to without listing.
+//
+// Keys are built from the authenticated org and a validated name — never from
+// the request path verbatim — and live at the bucket ROOT (the host's cell
+// gateway roots cells there, not under PT_S3_PREFIX).
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { and, eq, isNull } from 'drizzle-orm';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import type { AuthCtx } from '../auth';
+import { s3Cfg, makeClient } from '../s3';
+import { audit } from '../audit';
+
+const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const VERSION = /^[0-9a-f]{16}$/;
+const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 256 * 1024;
+
+const Manifest = z.object({
+  script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
+  main_module: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/),
+  do_classes: z.array(z.string()).default([]),
+  sqlite_classes: z.array(z.string()).default([]),
+  raw_metadata: z.record(z.unknown()).default({}),
+}).strip();
+
+const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
+const pointer = (script: string, version: string) =>
+  JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+
+function store() {
+  const cfg = s3Cfg();
+  return cfg ? makeClient(cfg) : null;
+}
+async function readJson(client: any, key: string): Promise<any | null> {
+  const f = client.file(key);
+  if (!(await f.exists())) return null;
+  try { return JSON.parse(await f.text()); } catch { return null; }
+}
+async function cellsOf(orgId: string, name: string) {
+  const rows = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
+    .where(and(eq(sandboxes.orgId, orgId), eq(sandboxes.worker, name), isNull(sandboxes.deletedAt)));
+  return rows;
+}
+
+export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/', async (c) => {
+    const auth = c.get('auth');
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const l = await client.list({ prefix: `orgs/${auth.orgId}/workers/`, delimiter: '/' });
+    const names = ((l.commonPrefixes ?? []) as { prefix: string }[])
+      .map((p) => p.prefix.slice(`orgs/${auth.orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
+    const workers = await Promise.all(names.map(async (name) => {
+      const cur = await readJson(client, root(auth.orgId, name) + 'deploy/current.json');
+      const cells = await cellsOf(auth.orgId, name);
+      return { name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, cells: cells.length };
+    }));
+    return c.json({ workers });
+  })
+  .get('/:name', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const cur = await readJson(client, root(auth.orgId, name) + 'deploy/current.json');
+    const cells = await cellsOf(auth.orgId, name);
+    if (!cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    return c.json({ name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, prefix: cur?.prefix ?? null, cells });
+  })
+  .post('/:name/versions', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const declared = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declared) && declared > MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES) {
+      return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+    }
+    const body = await c.req.parseBody();
+    const bundle = body['bundle'];
+    const manifestRaw = body['manifest'];
+    if (!(bundle instanceof Blob)) return c.json({ error: 'multipart field "bundle" (the built module) is required', code: 'bad_request' }, 400);
+    if (bundle.size > MAX_BUNDLE_BYTES) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+    const manifestText = manifestRaw instanceof Blob ? await manifestRaw.text() : typeof manifestRaw === 'string' ? manifestRaw : '';
+    if (manifestText.length > MAX_MANIFEST_BYTES) return c.json({ error: 'manifest too large', code: 'payload_too_large' }, 413);
+    let manifestIn: unknown;
+    try { manifestIn = JSON.parse(manifestText); } catch { return c.json({ error: 'multipart field "manifest" must be JSON', code: 'bad_request' }, 400); }
+    const parsed = Manifest.safeParse(manifestIn);
+    if (!parsed.success) return c.json({ error: 'manifest: ' + parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const m = parsed.data;
+    const bytes = new Uint8Array(await bundle.arrayBuffer());
+    // celld's version and module digest: the first 16 hex of sha256 (measured
+    // against a manifest celld itself wrote). Content-addressed, so the same
+    // bundle is the same version.
+    const digest = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+    const version = digest.slice(0, 16);
+    const manifest = {
+      schema_version: 1,
+      version,
+      script_name: m.script_name,
+      main_module: m.main_module,
+      do_classes: m.do_classes,
+      sqlite_classes: m.sqlite_classes,
+      modules: [{ name: m.main_module, bytes: bytes.byteLength, sha256: digest.slice(0, 16) }],
+      raw_metadata: m.raw_metadata,
+    };
+    const base = root(auth.orgId, name) + `deploy/${m.script_name}/${version}/`;
+    await client.write(base + m.main_module, bytes);
+    await client.write(base + 'manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+    await client.write(root(auth.orgId, name) + `versions/${version}.json`,
+      JSON.stringify({ script_name: m.script_name, bytes: bytes.byteLength, uploaded_at: new Date().toISOString() }));
+    await audit(c, 'worker.version_upload', { resourceType: 'worker', resourceId: name,
+      metadata: { version, script_name: m.script_name, bytes: bytes.byteLength } });
+    return c.json({ name, script_name: m.script_name, version, prefix: `deploy/${m.script_name}/${version}`, bytes: bytes.byteLength }, 201);
+  })
+  .post('/:name/activate', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const body = z.object({ version: z.string().regex(VERSION) }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: 'version: 16 hex characters, from POST …/versions', code: 'bad_request' }, 400);
+    const { version } = body.data;
+    const idx = await readJson(client, root(auth.orgId, name) + `versions/${version}.json`);
+    if (!idx?.script_name) return c.json({ error: `no such version ${version} for worker ${name}`, code: 'not_found' }, 404);
+    const script = String(idx.script_name);
+    if (!(await client.file(root(auth.orgId, name) + `deploy/${script}/${version}/manifest.json`).exists())) {
+      return c.json({ error: `version ${version} has no manifest`, code: 'not_found' }, 404);
+    }
+    await client.write(root(auth.orgId, name) + `deploy/${script}/current.json`, pointer(script, version));
+    await client.write(root(auth.orgId, name) + 'deploy/current.json', pointer(script, version));
+    const cells = await cellsOf(auth.orgId, name);
+    await audit(c, 'worker.activate', { resourceType: 'worker', resourceId: name,
+      metadata: { version, script_name: script, cells: cells.map((s) => s.id) } });
+    // celld 0.3.0 loads a deployment at startup; 0.4.0 polls the pointer.
+    return c.json({ name, script_name: script, version, cells, restart_required: true });
+  });
