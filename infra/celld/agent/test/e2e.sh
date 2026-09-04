@@ -254,7 +254,13 @@ if SCAN=$(docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
    done" 2>/dev/null | python3 test/scan-secrets.py); then
   pass "no credential value in any deployed object ($(echo "$SCAN" | grep -o 'scanned=[0-9]*'))"
 else
-  fail "credential values in the bucket: $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')"
+  # 2 means the walk found nothing to look at, which is a broken check rather
+  # than a clean bucket — a distinction the old form could not make, because it
+  # exited 0 on an empty scan.
+  case "$?" in
+    2) fail "the secret scan examined NOTHING — $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')" ;;
+    *) fail "credential values in the bucket: $(echo "$SCAN" | grep -v '^scanned=' | tr '\n' ' ')" ;;
+  esac
 fi
 
 echo "== 9. compaction bounds the transcript, which is the bill =="

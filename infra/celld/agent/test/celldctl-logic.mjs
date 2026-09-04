@@ -9,6 +9,7 @@
 // stopped it coming back until this file existed.
 //
 // Pure logic: a JSON file in, a JSON file out. No Docker, no celld, no bucket.
+import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
@@ -507,6 +508,72 @@ time.sleep(30)`], { stdio: "ignore" });
   const only = purgePlan(CURRENT, "[2026-09-03 20:17:57 UTC]     0B f52019b23292ad01/\n");
   check("a bucket holding only the live version removes nothing, and is not an error",
     only.error === undefined && only.remove.length === 0, JSON.stringify(only));
+}
+
+// ── the scanner that stands between a credential and the bucket ─────────────
+// e2e ends by walking every deployed object and asking whether any of them
+// carries a secret VALUE. That check has caught a real leak — three manifests
+// once held a complete OAuth JWT — and its own header records that the FIRST
+// version reported clean while a planted canary sat in the manifest, because it
+// pattern-matched a serialisation instead of parsing it.
+//
+// It runs only inside e2e, against a live bucket, so nothing exercised the
+// judgement itself. Here it is fed the shapes directly.
+{
+  // A FAILURE TO RUN IT IS NOT A RESULT. Without the `status` check this
+  // swallowed a ReferenceError and handed back {code: undefined, out: ""} —
+  // and an empty output made "the value is not echoed in full" pass while the
+  // scanner had never executed. Exactly the shape these claims are hunting.
+  const scan = (input) => {
+    try {
+      return { code: 0, out: execFileSync("python3", [`${HERE}scan-secrets.py`], { input, encoding: "utf8" }) };
+    } catch (e) {
+      if (typeof e.status !== "number") throw new Error(`scan-secrets.py did not run: ${e.message}`);
+      return { code: e.status, out: String(e.stdout ?? "") };
+    }
+  };
+  const object = (bindings) => `a/b.json\0${JSON.stringify({ raw_metadata: { bindings } })}\0`;
+
+  // The real deployed shape: {name, text, type}, not {name: text}. Getting that
+  // wrong is what let the canary through.
+  const leaked = scan(object([{ name: "MODEL_API_KEY", text: "sk-a-real-looking-value", type: "plain_text" }]));
+  check("a credential VALUE in the deployed shape is caught", leaked.code === 1 && /MODEL_API_KEY/.test(leaked.out), JSON.stringify(leaked).slice(0, 140));
+  check("and the finding names the var while truncating the value it found",
+    /MODEL_API_KEY=sk-a-rea… \(23 chars\)/.test(leaked.out) && !leaked.out.includes("sk-a-real-looking-value"),
+    leaked.out.slice(0, 140));
+
+  const jwt = scan(`a/b.json\0{"anything":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"}\0`);
+  check("a JWT anywhere in a body is caught, whatever the key is called", jwt.code === 1 && /JWT/.test(jwt.out), jwt.out.slice(0, 120));
+
+  const benign = scan(object([{ name: "MODEL_ID", text: "gpt-5.6-luna", type: "plain_text" }]));
+  check("an ordinary var is not a finding", benign.code === 0 && /scanned=1/.test(benign.out), benign.out.slice(0, 120));
+  const address = scan(object([{ name: "MODEL_BASE_URL", text: "https://api.example.com", type: "plain_text" }]));
+  check("nor is a name that carries the word but is an address", address.code === 0, address.out.slice(0, 120));
+  const named = scan(object([{ name: "MODEL_API_KEY", text: "", type: "plain_text" }]));
+  check("nor a secret-shaped NAME with no value — that is the config doing its job",
+    named.code === 0, named.out.slice(0, 120));
+
+  // The allow-list is INERT, and that is worth writing down rather than
+  // discovering. It exists so a name carrying the word but meaning an address
+  // is not a finding — and measured: not one of its four entries is a name the
+  // secret pattern would flag in the first place, so removing the whole check
+  // changes nothing today. Verified by mutation: dropping it fails no claim.
+  //
+  // Claimed in the direction that matters. The day someone adds an entry the
+  // pattern DOES match — AUTH_URL, say — this fails and says to test the
+  // exemption for real, which is the moment it stops being decoration.
+  const inert = execFileSync("python3", ["-c",
+    "import re,sys;sys.path.insert(0,'" + HERE + "');import importlib.util as u;" +
+    "s=u.spec_from_file_location('m','" + HERE + "scan-secrets.py');m=u.module_from_spec(s);s.loader.exec_module(m);" +
+    "print(','.join(n for n in sorted(m.ALLOWED) if m.SECRET_NAME.search(n)))"], { encoding: "utf8" }).trim();
+  check("every name on the allow-list is one the secret pattern would ignore anyway — the list is inert",
+    inert === "", `these are exempted and WOULD otherwise be flagged, so the exemption needs its own claim: ${inert}`);
+
+  // The one that could not fail. With nothing to walk the answer is trivially
+  // "no secrets", and a renamed prefix or a broken alias produces exactly that.
+  const nothing = scan("");
+  check("A SCAN THAT EXAMINED NOTHING IS NOT A PASS — it exits 2, distinctly from a finding",
+    nothing.code === 2 && /scanned nothing/.test(nothing.out), JSON.stringify(nothing).slice(0, 140));
 }
 
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  celldctl keeps secrets out of the deployment");

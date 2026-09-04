@@ -65,6 +65,19 @@ def main() -> int:
             print(f"{path}: {f}")
             bad += 1
     print(f"scanned={scanned}")
+    # A SCAN THAT EXAMINED NOTHING IS NOT A PASS.
+    #
+    # Everything above answers "did any object carry a secret", and with no
+    # objects the answer is trivially no. The caller finds the objects with
+    # `mc find` against a bucket path built from config — rename a prefix, break
+    # an alias, purge a bucket, and this would report clean on zero objects while
+    # protecting the one thing that has already gone wrong here once: three
+    # manifests holding a complete OAuth JWT.
+    #
+    # Exit 2, distinct from 1, so the caller can say WHICH failure it was.
+    if scanned == 0:
+        print("scanned nothing — the object walk found no deployed manifests, so this proves nothing")
+        return 2
     return 1 if bad else 0
 
 
