@@ -436,6 +436,21 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
         };
       });
 
+      // R2 fills httpMetadata / customMetadata on listed objects only when
+      // asked: `include: ["httpMetadata", "customMetadata"]`. S3's listing never
+      // carries either, so asking costs one HEAD per object — the same price R2
+      // charges in Class B operations. Without `include` they stay {} as on R2.
+      const include = new Set(options.include ?? []);
+      if (include.has("httpMetadata") || include.has("customMetadata")) {
+        await Promise.all(objects.map(async (o) => {
+          const res = await call("HEAD", objectUrl(o.key));
+          if (!res.ok) return;                              // deleted between LIST and HEAD: keep the bare entry
+          const full = makeObject(o.key, res.headers);
+          if (include.has("httpMetadata")) o.httpMetadata = full.httpMetadata;
+          if (include.has("customMetadata")) o.customMetadata = full.customMetadata;
+        }));
+      }
+
       const truncated = textOf(xml, "IsTruncated") === "true";
       const cursor = textOf(xml, "NextContinuationToken");
       // R2's names, not S3's: `truncated` and `delimitedPrefixes`, and the

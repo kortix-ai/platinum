@@ -14,7 +14,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=90
+// EXPECTED_PASSES=93
 
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -341,6 +341,22 @@ check("each object carries size and a Date", listed.objects[0].size === 2 && lis
 check("list reports `truncated`, R2's name — not S3's IsTruncated",
   "truncated" in listed && listed.truncated === false, JSON.stringify(Object.keys(listed)));
 check("and OMITS the cursor when the listing is complete", !("cursor" in listed), JSON.stringify(Object.keys(listed)));
+// ── list({ include }) — metadata on listed objects, only when asked ──────────
+// R2 returns httpMetadata and customMetadata on list() entries only with
+// `include`; a Worker that syncs a bucket by listing relies on it. The S3
+// listing never carries either, and this binding returned {} whatever was
+// asked — silently, since the field existed.
+await R2.put(`${P}inc/one`, "1", { httpMetadata: { contentType: "text/csv" }, customMetadata: { owner: "ops" } });
+const bareList = await R2.list({ prefix: `${P}inc/` });
+check("without `include`, a listed object carries no metadata — as on R2",
+  Object.keys(bareList.objects[0].customMetadata).length === 0 && Object.keys(bareList.objects[0].httpMetadata).length === 0);
+const listedWithMeta = await R2.list({ prefix: `${P}inc/`, include: ["customMetadata", "httpMetadata"] });
+check("with `include`, the listed object carries the customMetadata and httpMetadata it was put with",
+  listedWithMeta.objects[0]?.customMetadata?.owner === "ops" && listedWithMeta.objects[0]?.httpMetadata?.contentType === "text/csv",
+  JSON.stringify({ c: listedWithMeta.objects[0]?.customMetadata, h: listedWithMeta.objects[0]?.httpMetadata }));
+const onlyCustom = await R2.list({ prefix: `${P}inc/`, include: ["customMetadata"] });
+check("and `include` is selective — asking for customMetadata alone leaves httpMetadata empty",
+  onlyCustom.objects[0]?.customMetadata?.owner === "ops" && Object.keys(onlyCustom.objects[0]?.httpMetadata ?? { x: 1 }).length === 0);
 const page1 = await R2.list({ prefix: `${P}page/`, limit: 2 });
 check("a limited list is truncated and carries a cursor",
   page1.truncated === true && typeof page1.cursor === "string", JSON.stringify({ t: page1.truncated, c: !!page1.cursor }));
