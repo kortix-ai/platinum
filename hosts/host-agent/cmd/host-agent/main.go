@@ -1618,6 +1618,7 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
+			body["peering"] = peerStatsSnapshot()
 			// Aggregate counters only: no endpoint, token path, certificate path,
 			// object key, tenant, or hash is ever placed in heartbeat metadata.
 			// Field absence means the optional cache is disabled.
