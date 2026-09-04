@@ -26,9 +26,11 @@ IMG="$CELLD_IMAGE"
 
 rm -rf test/fixture-app/.platinum-build
 node build.mjs test/fixture-app >/dev/null 2>&1 || { echo "  SKIP: build failed"; exit 0; }
-docker exec "$CELL" rm -rf /dur 2>/dev/null
-docker cp test/fixture-app "$CELL":/dur >/dev/null 2>&1
-docker exec "$CELL" sh -c 'cd /dur/.platinum-build && celld deploy --bucket s3://cells/dur --endpoint http://host.docker.internal:19000 --region us-east-1' >/dev/null 2>&1
+# celld deploy runs in a throwaway container of the same image, with the fixture
+# mounted — the pi agent's node used to be borrowed for this and is gone.
+docker run --rm --platform linux/amd64 --add-host=host.docker.internal:host-gateway \
+  -v "$(pwd)/test/fixture-app:/dur" -e AWS_ACCESS_KEY_ID="$MINIO_ACCESS" -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \
+  --entrypoint sh "$IMG" -c "cd /dur/.platinum-build && celld deploy --bucket s3://cells/dur --endpoint http://host.docker.internal:19000 --region us-east-1" >/dev/null 2>&1
 
 # WHY 2 AND NOT 1.
 #

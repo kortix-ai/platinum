@@ -111,11 +111,13 @@ fi
 
 # The end-to-end claim: a stock Cloudflare project, deployed to a real node.
 # Skipped rather than failed when there is no celld to deploy to.
-if docker ps --filter name=pt-cell --format '{{.Names}}' 2>/dev/null | grep -q .; then
+# The Docker suites boot their own celld node from CELLD_IMAGE (test/env.sh); the
+# gate is the image, not a node somebody else left running.
+if docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1; then
   run e2e ./test/e2e-wrangler.sh
   run durability ./test/e2e-durability.sh
 else
-  RESULTS+=("  e2e  SKIPPED (no celld node running)")
+  RESULTS+=("  e2e  SKIPPED (celld image $CELLD_IMAGE not built)")
 fi
 
 printf '%s\n' "${RESULTS[@]}"
