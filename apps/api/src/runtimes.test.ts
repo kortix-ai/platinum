@@ -318,3 +318,37 @@ test('the backup sweep and scale-to-zero are mutually exclusive by construction'
     expect(BACKUP_ELIGIBLE_RUNTIMES, `${key} cannot both need image backups and be safe to terminate`).not.toContain(key);
   }
 });
+
+// A DESCRIPTION IS SERVED TO USERS, so it is not a comment.
+//
+// `cell` carried wasm's sentence: "registered type, backend not yet implemented
+// (create returns 501)". Every word of that is wrong for this runtime. It is
+// status:'available', runtimeAvailable() passes it, and the 501 a caller
+// actually gets comes from the operator flag — as the comment beside that gate
+// says, "nothing else stands between a deploy and a creatable cell except the
+// absence of a template named pt-celld". GET /v1/runtimes serves this string to
+// the SDKs, so it misinformed exactly the operator deciding whether to turn the
+// flag on: told the backend does not exist, when the truth is it is switched
+// off.
+//
+// Pinned as a rule rather than a fixture, so the next runtime that copies a
+// neighbour's sentence is caught too.
+test('a runtime that is available must not describe itself as unimplemented', () => {
+  for (const [key, r] of Object.entries(RUNTIMES)) {
+    if (r.status !== 'available') continue;
+    expect(
+      /not yet implemented|not implemented|backend not built/i.test(r.description),
+      `${key} is status:'available' but its description claims the backend is missing: ${r.description}`,
+    ).toBe(false);
+  }
+});
+
+test("and a runtime that is NOT available must say so, rather than read as ready", () => {
+  for (const [key, r] of Object.entries(RUNTIMES)) {
+    if (r.status === 'available') continue;
+    expect(
+      /not yet implemented|not implemented|planned|experimental|not built/i.test(r.description),
+      `${key} is status:'${r.status}' but its description does not say the backend is unavailable: ${r.description}`,
+    ).toBe(true);
+  }
+});

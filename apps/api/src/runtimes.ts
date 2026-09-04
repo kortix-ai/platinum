@@ -227,7 +227,7 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     key: 'cell',
     label: 'Durable cell',
     status: 'available',
-    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — registered type, backend not yet implemented (create returns 501).',
+    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — implemented, and gated OFF by default: create returns 501 until an operator enables flags.cell_runtime_enabled.',
     runnerKind: 'isolate',
     isolation: 'v8-isolate',
     // ONE ORG PER RUNNER. Cells are isolates inside one celld process; an
