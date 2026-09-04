@@ -33,7 +33,8 @@
     "conditions": "node test/mutate-conditions.mjs",
     "execenv-platinum": "node test/execenv-platinum.mjs",
     "guards": "node test/mutate-guards.mjs",
-    "tools": "node test/tools-logic.mjs"
+    "tools": "node test/tools-logic.mjs",
+    "docker-guards": "node test/mutate-docker.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",
