@@ -282,10 +282,10 @@ function routeUnavailable(err: unknown): Response {
   });
 }
 
-async function lookupRoute(shortId: string): Promise<RouteRow | null> {
+async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Promise<RouteRow | null> {
   const now = Date.now();
   const c = routeCache.get(shortId);
-  if (c && c.until > now) return c.row;
+  if (c && c.until > now && !opts.fresh) return c.row;
 
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
   // add noise. Pull everything the host edge needs so we can hint-forward
@@ -981,6 +981,8 @@ function indexOfCRLF(buf: Uint8Array): number {
 export async function sandboxHostServable(hostHeader: string): Promise<boolean> {
   const m = matchSandboxHost(hostHeader);
   if (!m) return false;
-  const row = await lookupRoute(m.shortId);
-  return !!row;
+  // Fresh, not from the route cache: issuance is rare and a stale row let a
+  // sandbox deleted seconds earlier keep earning certificates (measured on dev).
+  const row = await lookupRoute(m.shortId, { fresh: true });
+  return !!row && !row.deleted;
 }

@@ -42,6 +42,13 @@ dbTest('a hostname of a sandbox that does not exist is refused', async () => {
   expect(await ask('8080-01zzzzzzzzzzzzzzzzzzzzzzzz.eu-west.sbx-test.example')).toBe(403);
 });
 
+dbTest('a deleted sandbox\'s hostname is refused — measured 200 on dev for a sandbox deleted seconds earlier', async () => {
+  const short = sbxId.replace(/^sbx_/, '').toLowerCase();
+  await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${sbxId}`;
+  try { expect(await ask(`8080-${short}.eu-west.sbx-test.example`)).toBe(403); }
+  finally { await pg!`UPDATE sandboxes SET deleted_at = NULL WHERE id = ${sbxId}`; }
+});
+
 dbTest('anything that is not a preview hostname is refused — another domain, a bare name, no name', async () => {
   const short = sbxId.replace(/^sbx_/, '').toLowerCase();
   expect(await ask(`8080-${short}.eu-west.sbx-other.example`)).toBe(403);
