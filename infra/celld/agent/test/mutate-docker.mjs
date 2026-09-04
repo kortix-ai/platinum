@@ -104,6 +104,28 @@ const CHECKS = [
       + 'mc rm --recursive --force m/cells/orgs/demo/cells >/dev/null 2>&1; true" >/dev/null 2>&1\n'
       + 'start_cell' },
 
+  // THE OTHER TWO STANDING ITEMS, probed the same way: does the claim depend on
+  // the thing it names, or on something incidental?
+  //
+  // Idle eviction is the one with a history. celldctl carried a note saying it
+  // "did nothing at CELLD_IDLE_EVICT_S=3", written by looking for a log line
+  // celld never writes; the epoch/fresh pair showed it does evict. A correction
+  // of a previous wrong belief deserves to be provable, so: run the same section
+  // WITHOUT the variable and the claim has to fail. It does — fresh=true and
+  // nothing else, meaning the cell was made and never evicted.
+  { claim: "idle eviction is caused by CELLD_IDLE_EVICT_S, not by something incidental",
+    expect: new RegExp("idle cell was never evicted"), suite: "eviction.sh", file: "test/eviction.sh",
+    from: "if CELLD_IDLE_EVICT_S=3 node celldctl.mjs up >/dev/null 2>&1; then",
+    to: "if node celldctl.mjs up >/dev/null 2>&1; then" },
+
+  // And scale-to-zero: without the resident cap there is no memory pressure, so
+  // nothing is evicted and the suite says so in its own words — "nothing below
+  // would mean anything".
+  { claim: "the evict-and-rebuild claims rest on a real eviction",
+    expect: new RegExp("NEVER EVICTED"), suite: "eviction.sh", file: "test/eviction.sh",
+    from: 'CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1 || { echo "  SKIP: could not start a capped node"; exit 0; }',
+    to: 'node celldctl.mjs up >/dev/null 2>&1 || { echo "  SKIP: could not start a capped node"; exit 0; }' },
+
   { claim: "the meter is in SQLite, so it survives object storage", expect: new RegExp("meter did not count"), suite: "eviction.sh",
     file: "src/worker.js",
     from: '      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",',
