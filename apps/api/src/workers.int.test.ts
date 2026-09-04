@@ -105,6 +105,19 @@ s3Test('another org sees nothing of it — not in its list, not by name, and can
   expect((await other.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) })).status).toBe(404);
 });
 
+s3Test('activate follows the script recorded at upload — two scripts in one worker keep their own pointers', async () => {
+  const shop = { ...manifest, script_name: 'shop-api' };
+  const vShop = (await (await upload(app, 'pi-agent', shop, new TextEncoder().encode('export default { fetch() { return new Response("shop") } }\n'))).json() as any).version;
+  const res = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: vShop }) });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).script_name).toBe('shop-api');
+  const c = makeClient(s3Cfg()!);
+  expect(JSON.parse(await c.file(key('pi-agent', 'deploy/current.json')).text())).toMatchObject({ script_name: 'shop-api', version: vShop, prefix: `deploy/shop-api/${vShop}` });
+  expect(await c.file(key('pi-agent', 'deploy/shop-api/current.json')).exists()).toBe(true);
+  // back to the first script, so the list/GET claims above are not order-dependent
+  await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) });
+});
+
 s3Test('refusals by name: a bad worker name, a manifest that is not celld\'s, a version that does not exist', async () => {
   // A traversal survives only when encoded: the URL layer folds a literal `..` away before any handler sees it.
   expect((await upload(app, '%2e%2e%2fpi')).status).toBe(400);
