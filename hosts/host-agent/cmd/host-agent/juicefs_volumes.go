@@ -3345,39 +3345,54 @@ func juicefsAttachmentLock(id string) func() {
 }
 
 func juicefsStatePath(root, id string) string { return filepath.Join(root, id+".json") }
+// writeJuiceFSJSON writes atomically via a unique per-call temp file, never a
+// fixed path+".tmp" name. Some callers (e.g. the per-VOLUME cache at
+// juicefsVolumeStateRoot/<id>.json) write the same target path from
+// concurrent attaches of the same volume while holding only a per-attachment
+// lock -- there is no per-volume lock serializing them. A fixed temp name let
+// two concurrent writers race one file: the loser's rename failed with "no
+// such file or directory" once the winner had already renamed it away
+// (observed: 3 of 8 parallel attaches failed). os.CreateTemp gives every
+// writer its own file until the final atomic rename, which removes the race
+// without requiring a new lock.
 func writeJuiceFSJSON(path string, v any) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	dirF, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	return dir.Sync()
+	defer dirF.Close()
+	return dirF.Sync()
 }
 func readJuiceFSJSON(path string, v any) error {
 	b, e := os.ReadFile(path)
@@ -3974,6 +3989,9 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		// envelope. It is required to prove the old guest mount is absent.
 		if p.MountPath == "" {
 			return nil, errors.New("detach reconstruction lacks a safe mount identity")
+		}
+		if err := juicefsResumeInterruptedDetach(p); err != nil {
+			return nil, err
 		}
 		if err := juicefsProveAttachmentAbsent(p); err != nil {
 			return nil, err
@@ -4607,6 +4625,52 @@ func juicefsSummaryRow(c juicefsConfig, path string) ([]string, error) {
 	return rows[1][1:], nil
 }
 
+// juicefsSummaryRootInodes/juicefsSummaryRootBytes are the accounting
+// `juicefs summary --depth 0 <path>` always attributes to <path> itself, not
+// its contents: one directory inode, and that inode's own (fixed 4 KiB)
+// entry. Every caller that turns a summary row into a "logical usage"
+// number the control plane can see -- volume usage, a Git project's usage,
+// a repaired quota's logical usage, a checkpoint's logical usage -- must
+// subtract these, and must all subtract the SAME constants: reported usage
+// disagreeing by exactly one directory between two of these surfaces would
+// be strictly worse than the uniform one-directory overcount every one of
+// them has always had.
+const (
+	juicefsSummaryRootInodes = 1
+	juicefsSummaryRootBytes  = int64(4096)
+)
+
+// juicefsSummaryLogicalUsage turns a raw summary row (bytes, dirs, files)
+// into the logical usage attributable to a directory's CONTENTS, per
+// juicefsSummaryRootInodes/juicefsSummaryRootBytes above. Floored at zero so
+// a genuinely empty directory can never report negative usage.
+func juicefsSummaryLogicalUsage(row []string) (logicalBytes, inodes int64, err error) {
+	if len(row) != 3 {
+		return 0, 0, errors.New("invalid JuiceFS summary row")
+	}
+	rawBytes, e := strconv.ParseInt(row[0], 10, 64)
+	if e != nil || rawBytes < 0 {
+		return 0, 0, errors.New("JuiceFS usage bytes are invalid")
+	}
+	dirs, e := strconv.ParseInt(row[1], 10, 64)
+	if e != nil || dirs < 0 {
+		return 0, 0, errors.New("JuiceFS usage directories are invalid")
+	}
+	files, e := strconv.ParseInt(row[2], 10, 64)
+	if e != nil || files < 0 || dirs > int64(^uint64(0)>>1)-files {
+		return 0, 0, errors.New("JuiceFS usage files are invalid")
+	}
+	logicalBytes = rawBytes - juicefsSummaryRootBytes
+	if logicalBytes < 0 {
+		logicalBytes = 0
+	}
+	inodes = dirs + files - juicefsSummaryRootInodes
+	if inodes < 0 {
+		inodes = 0
+	}
+	return logicalBytes, inodes, nil
+}
+
 func validateJuiceFSIDs(values map[string]string) error {
 	for label, v := range values {
 		if err := validateSharedID(label, v); err != nil {
@@ -4827,6 +4891,66 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	return map[string]any{"filesystemUuid": c.FilesystemUUID, "bootstrapConfigFingerprint": actualFingerprint, "configFingerprint": configFingerprint, "storageIdentityHash": storageIdentityHash}, nil
 }
 
+// juicefsCommandFailureClass is a small, bounded taxonomy of juicefs CLI
+// failures. It exists so a caller can distinguish "the target path does not
+// resolve" (expected once its owning directory is gone) from every other
+// command/metadata failure, without the raw CLI output -- which can carry a
+// canonical path -- ever reaching a log line or the control plane. Collapsing
+// every failure to one generic error made "cannot be verified" and "verified
+// absent" indistinguishable, which is what left skip-trash quota readbacks
+// permanently uncertain after their target was legitimately removed.
+type juicefsCommandFailureClass int
+
+const (
+	juicefsCommandFailureUnknown juicefsCommandFailureClass = iota
+	juicefsCommandFailureNotFound
+)
+
+// juicefsClassifyCommandFailure inspects only whether the combined CLI
+// output matches a bounded set of known "path does not resolve" phrasings.
+// It never returns, logs, or otherwise retains the output itself -- only the
+// coarse two-value classification leaves this function.
+func juicefsClassifyCommandFailure(out []byte) juicefsCommandFailureClass {
+	lower := strings.ToLower(string(out))
+	for _, marker := range []string{
+		"no such file or directory",
+		"no such file",
+		"not found",
+		"does not exist",
+		"no entry",
+		"invalid path",
+	} {
+		if strings.Contains(lower, marker) {
+			return juicefsCommandFailureNotFound
+		}
+	}
+	return juicefsCommandFailureUnknown
+}
+
+// juicefsCommandError is the one typed, bounded error juicefsCommand ever
+// returns. Its Error() string is fixed and small by construction -- exactly
+// like the untyped error it replaces -- so every existing "never forward
+// err.Error() from a volume.juicefs_* command" guarantee still holds; only
+// the class is new, and it is reachable solely through
+// juicefsCommandFailureIsNotFound for callers that need it.
+type juicefsCommandError struct {
+	class juicefsCommandFailureClass
+}
+
+func (e *juicefsCommandError) Error() string {
+	if e.class == juicefsCommandFailureNotFound {
+		return "JuiceFS command failed: target path could not be resolved (inspect root-only JuiceFS service logs)"
+	}
+	return "JuiceFS command failed (inspect root-only JuiceFS service logs)"
+}
+
+// juicefsCommandFailureIsNotFound reports whether a juicefsCommand failure
+// was classified as an unresolvable target path.
+func juicefsCommandFailureIsNotFound(err error) bool {
+	var ce *juicefsCommandError
+	return errors.As(err, &ce) && ce.class == juicefsCommandFailureNotFound
+}
+
 func juicefsCommand(ctx context.Context, c juicefsConfig, args ...string) ([]byte, error) {
 	started := time.Now()
 	juicefsMetricCounters.metadataOps.Add(1)
@@ -4844,7 +4968,7 @@ func juicefsCommand(ctx context.Context, c juicefsConfig, args ...string) ([]byt
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		juicefsMetricCounters.metadataErrors.Add(1)
-		return nil, errors.New("JuiceFS command failed (inspect root-only JuiceFS service logs)")
+		return nil, &juicefsCommandError{class: juicefsClassifyCommandFailure(out)}
 	}
 	if elapsed := time.Since(started).Microseconds(); elapsed > 0 {
 		juicefsMetricCounters.metadataLatencyMicros.Add(uint64(elapsed))
@@ -5106,19 +5230,13 @@ func juicefsQuotaRepairStrict(c juicefsConfig, canonicalPath string, quotaBytes,
 	if err != nil {
 		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", err)
 	}
-	bytes, err := strconv.ParseInt(row[0], 10, 64)
-	if err != nil || bytes < 0 {
-		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", errors.New("invalid strict logical bytes"))
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a repaired volume's reported
+	// logical usage (juicefsQuotaRepairResult) agrees with juicefsUsage's.
+	bytes, inodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", err)
 	}
-	dirs, err := strconv.ParseInt(row[1], 10, 64)
-	if err != nil || dirs < 0 {
-		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", errors.New("invalid strict logical directories"))
-	}
-	files, err := strconv.ParseInt(row[2], 10, 64)
-	if err != nil || files < 0 || dirs > int64(^uint64(0)>>1)-files {
-		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", errors.New("invalid strict logical files"))
-	}
-	inodes := dirs + files
 	if bytes > quotaBytes || inodes > inodeQuota || observation.UsedBytes > quotaBytes || observation.UsedInodes > inodeQuota {
 		juicefsMetricCounters.quotaDrift.Add(1)
 		return juicefsQuotaObservation{}, 0, 0, errors.New("JuiceFS repaired quota still exceeds its hard limit")
@@ -6366,9 +6484,31 @@ func juicefsVolumeCheckpointRWAttachmentsQuiesced(volumeID, checkpointLeaseID st
 var juicefsCHInfo = func(api string) ([]byte, error) {
 	return chRemoteCtx(api, 15*time.Second, "info")
 }
-var juicefsCHRemoveDevice = func(api, attachmentID string) error {
-	_, err := chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
-	return err
+var juicefsCHRemoveDevice = func(api, attachmentID string) ([]byte, error) {
+	return chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
+}
+
+// juicefsCHConfiguredFSTags parses only the running config's fs[].tag list
+// out of a `ch-remote info` reply. Matching against the parsed tag list
+// (rather than substring-matching the entire info blob) is deliberate: the
+// attachment tag can otherwise appear inside unrelated fields -- a serial, a
+// device-tree string -- and read as a live device that was never attached.
+func juicefsCHConfiguredFSTags(info []byte) ([]string, error) {
+	var payload struct {
+		Config struct {
+			Fs []struct {
+				Tag string `json:"tag"`
+			} `json:"fs"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(info, &payload); err != nil {
+		return nil, err
+	}
+	tags := make([]string, 0, len(payload.Config.Fs))
+	for _, fs := range payload.Config.Fs {
+		tags = append(tags, fs.Tag)
+	}
+	return tags, nil
 }
 
 func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
@@ -6376,17 +6516,41 @@ func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(info), sharedVolumeTag(attachmentID)), nil
+	tags, err := juicefsCHConfiguredFSTags(info)
+	if err != nil {
+		return false, err
+	}
+	want := sharedVolumeTag(attachmentID)
+	for _, tag := range tags {
+		if tag == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
+
+// juicefsCHDeviceAbsencePollInterval/Deadline bound how long
+// juicefsRemoveStaleCHDevice waits for Cloud Hypervisor to retire a device
+// after an accepted remove-device. CH PCI hot-unplug is asynchronous -- CH
+// accepts the API call, then the guest ACPI-ejects the device a moment
+// later -- so the device can still be advertised for a short window after a
+// successful call returns. An instant readback races that window and is not
+// evidence of failure: proven live, a sandbox with 4 wedged "detaching"
+// attachments reported `fs entries: 0` on inspection once given time.
+// Overridable by tests.
+var (
+	juicefsCHDeviceAbsencePollInterval = 200 * time.Millisecond
+	juicefsCHDeviceAbsencePollDeadline = 15 * time.Second
+)
 
 // juicefsRemoveStaleCHDevice proves the inventory before and after removal.
 // A fresh guest after a normal sandbox stop has neither mount nor device; that
 // is safe. A readable guest with a leftover vhost-user device is also safe to
 // detach, but an unreadable CH inventory always fences recovery instead.
-// The three failure modes below are deliberately reported as three distinct
-// log lines. They have different operator responses -- an unreachable CH API,
-// a rejected remove-device, and a device CH still advertises after a
-// successful removal -- and collapsing them into the single caller-visible
+// The failure modes below are deliberately reported as distinct log lines.
+// They have different operator responses -- an unreachable CH API, a
+// rejected remove-device, and a device CH still advertises after the bounded
+// post-removal poll -- and collapsing them into the single caller-visible
 // "device cleanup is uncertain" left the actual cause undiagnosable.
 func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	present, err := juicefsCHDevicePresent(api, attachmentID)
@@ -6397,20 +6561,34 @@ func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	if !present {
 		return nil
 	}
-	if err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
-		return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+	if out, err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
+		// CH can reply to remove-device after the device has already left the
+		// running config -- a retry racing an earlier accepted removal, or a
+		// guest-triggered eject that beat this call. The object_fuse
+		// shared-volume detach path (chRemoveSharedFS) tolerates the identical
+		// class of reply as success; do the same rather than fencing recovery
+		// on a device that is already gone.
+		if !sharedVolumeFSDeviceAlreadyAbsent(string(out)) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
+			return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+		}
 	}
-	present, err = juicefsCHDevicePresent(api, attachmentID)
-	if err != nil {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+	deadline := time.Now().Add(juicefsCHDeviceAbsencePollDeadline)
+	for {
+		present, err = juicefsCHDevicePresent(api, attachmentID)
+		if err != nil {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
+		if !present {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
+		time.Sleep(juicefsCHDeviceAbsencePollInterval)
 	}
-	if present {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
-	}
-	return nil
 }
 
 // juicefsProveAttachmentTransportAbsent checks the I/O-capable parts of an
@@ -6679,6 +6857,86 @@ func juicefsRecordAdoptedTransportLoss(m *juicefsVolumeMount) {
 		juicefsRootMountState.Unlock()
 	}
 }
+// juicefsMountMatchesDetachRequest is the identity guard the resume path
+// uses before touching a live *juicefsVolumeMount entry from a read/replay
+// call. It mirrors the identity check detachJuiceFSVolume performs on its
+// own request; quota fields are deliberately excluded for the same
+// online-resize reason juicefsAttachmentIdentityMatches documents.
+func juicefsMountMatchesDetachRequest(m *juicefsVolumeMount, p juicefsDetachRequest) bool {
+	if m == nil {
+		return false
+	}
+	meta := m.meta
+	return meta.AttachmentID == p.AttachmentID && meta.VolumeID == p.VolumeID && meta.OrganizationID == p.OrganizationID &&
+		meta.SandboxID == p.SandboxID && meta.MountPath == p.MountPath && meta.NamespaceFingerprint == p.NamespaceFingerprint &&
+		meta.VolumeGeneration == p.VolumeGeneration && meta.AttachEpoch == p.AttachEpoch
+}
+
+// juicefsResumeInterruptedDetach re-runs the idempotent tail of a detach that
+// already flushed the guest but left device/transport/export cleanup
+// uncertain. The durable evidence gating it is a persisted replay_required
+// recovery state under the SAME attachment identity being reconstructed --
+// exactly what detachJuiceFSVolume leaves behind when juicefsRemoveStaleCHDevice,
+// juicefsStopVirtiofsd or juicefsRemoveAttachmentBase fails after the guest
+// has already been unmounted and flushed. Without this, that interrupted
+// detach could only ever be answered "started" until the manual-recovery
+// grace period promoted it to manual_required -- permanently, since nothing
+// else ever retries the mutation.
+//
+// This is the one place juicefsReconstructStartedOperation performs a side
+// effect instead of only proving one. It is safe to do here because every
+// step it calls -- juicefsRemoveStaleCHDevice, juicefsStopVirtiofsd,
+// juicefsRemoveAttachmentBase, juicefsFinalizeDetachedAttachment -- is
+// independently identity-checked and idempotent: detachJuiceFSVolume itself
+// runs the exact same sequence on a first attempt, so replaying it under the
+// same operation id can only converge to the same durable outcome a fresh
+// detach would have produced, never diverge from it.
+func juicefsResumeInterruptedDetach(p juicefsDetachRequest) error {
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
+	v, ok := juicefsVolumes.Load(p.AttachmentID)
+	if !ok {
+		// Nothing left in memory to resume. Either the tail already finished
+		// and finalized -- juicefsProveAttachmentAbsent below will confirm it
+		// -- or the detach never got far enough to need resuming.
+		return nil
+	}
+	m := v.(*juicefsVolumeMount)
+	if !juicefsMountMatchesDetachRequest(m, p) {
+		return errors.New("JuiceFS detach reconstruction identity conflicts with active attachment")
+	}
+	state, err := readJuiceFSAttachmentState(p.AttachmentID)
+	if err != nil || state.RecoveryState != "replay_required" || !juicefsDetachStateMatchesRequest(state, p) {
+		// No durable evidence the risky tail was ever entered for this exact
+		// identity. Never touch a live/active attachment from a read path.
+		return nil
+	}
+	vmsMu.Lock()
+	vm := vms[p.SandboxID]
+	api := ""
+	if vm != nil {
+		api = vm.apiSock
+	}
+	vmsMu.Unlock()
+	if api == "" {
+		return errors.New("JuiceFS detach reconstruction cannot resume without its running sandbox")
+	}
+	if err := juicefsRemoveStaleCHDevice(api, p.AttachmentID); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	if err := juicefsStopVirtiofsd(m); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	if err := juicefsRemoveAttachmentBase(filepath.Dir(m.export), m.export); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	juicefsVolumes.Delete(p.AttachmentID)
+	return juicefsFinalizeDetachedAttachment(p)
+}
+
 func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	if err := p.validated(); err != nil {
 		return "", err
@@ -6771,6 +7029,74 @@ func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID string) {
 		unlock()
 		return true
 	})
+}
+
+// removeJuiceFSVolumeMetadataForSandbox is the sandbox.delete-only JuiceFS
+// counterpart to removeSharedVolumeMetadataForSandbox: it forgets every
+// attachment this sandbox ever held, including the cross-host RW fence.
+//
+// It must run ONLY on sandbox delete, never on stop/start.
+// deactivateJuiceFSVolumesForSandboxAfterGuestDeath (the stop/guest-death
+// path) deliberately keeps the attachment state file and RW marker so a
+// restarted sandbox reattaches at the same epoch; calling this from that
+// path would break every stop/start cycle. Delete has no restart to
+// reattach for, so those records must go here instead -- without this, a
+// deleted sandbox left behind an attachment directory, state file and RW
+// marker with zero control-plane attachment rows, which permanently refused
+// every future JuiceFS volume delete for it ("has active attachment"
+// locally, "live read-write attachment on another host" everywhere else).
+func removeJuiceFSVolumeMetadataForSandbox(sandboxID string) error {
+	states, err := juicefsPersistedAttachmentStates()
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	for _, state := range states {
+		if state.Meta.SandboxID != sandboxID {
+			continue
+		}
+		if err := removeJuiceFSAttachmentForSandboxDelete(state.Meta); err != nil {
+			log.Printf("[host-agent] sandbox.delete %s: JuiceFS attachment %s cleanup pending: %v", sandboxID, state.Meta.AttachmentID, err)
+			cleanupErr = fmt.Errorf("JuiceFS attachment %s cleanup pending: %w", state.Meta.AttachmentID, err)
+		}
+	}
+	return cleanupErr
+}
+
+// removeJuiceFSAttachmentForSandboxDelete tears down exactly one attachment:
+// stop virtiofsd (if a live in-memory mount is still tracked), remove the
+// export/base via the same idempotent helper juicefsRemoveAttachmentBase
+// uses on every other cleanup path, drop the durable state file, and only
+// once every local record is provably gone, retract the cross-host RW fence
+// -- last, for the same reason juicefsFinalizeDetachedAttachment retracts it
+// last: retracting it earlier would open a window where a sibling host sees
+// an unfenced volume while this host still holds transport.
+func removeJuiceFSAttachmentForSandboxDelete(meta juicefsAttachmentMeta) error {
+	unlock := juicefsAttachmentLock(meta.AttachmentID)
+	defer unlock()
+	if v, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
+		if m, ok := v.(*juicefsVolumeMount); ok {
+			if err := juicefsStopVirtiofsd(m); err != nil {
+				return fmt.Errorf("virtiofsd stop: %w", err)
+			}
+		}
+	}
+	export := filepath.Join(juicefsAttachmentRoot, meta.AttachmentID, "export")
+	if err := juicefsRemoveAttachmentBase(filepath.Dir(export), export); err != nil {
+		return fmt.Errorf("export/base removal: %w", err)
+	}
+	if err := os.Remove(juicefsAttachmentStatePath(meta.AttachmentID)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("state removal: %w", err)
+	}
+	juicefsVolumes.Delete(meta.AttachmentID)
+	c, err := juicefsConfigFromEnv()
+	if err != nil {
+		return errors.New("fence cannot be retracted without host configuration")
+	}
+	if err := juicefsRemoveRWAttachmentMarker(c, meta.OrganizationID, meta.VolumeID, meta.AttachmentID); err != nil {
+		return fmt.Errorf("fence retraction: %w", err)
+	}
+	return nil
 }
 
 // recoverJuiceFSVolumesForSandbox is used both after host-agent adoption of a
@@ -7011,23 +7337,15 @@ func juicefsUsage(p juicefsVolumeRequest) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	bytes, e := strconv.ParseInt(row[0], 10, 64)
-	if e != nil {
-		return nil, errors.New("JuiceFS usage bytes are invalid")
-	}
-	dirs, e := strconv.ParseInt(row[1], 10, 64)
-	if e != nil {
-		return nil, errors.New("JuiceFS usage directories are invalid")
-	}
-	files, e := strconv.ParseInt(row[2], 10, 64)
-	if e != nil {
-		return nil, errors.New("JuiceFS usage files are invalid")
+	logicalBytes, inodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return nil, err
 	}
 	quota, err := juicefsQuotaObservationFor(c, p.OrganizationID, p.VolumeID)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"volumeId": p.VolumeID, "organizationId": p.OrganizationID, "volumeGeneration": p.VolumeGeneration, "logicalBytes": bytes, "inodes": dirs + files, "quotaBytes": quota.QuotaBytes, "inodeQuota": quota.InodeQuota}, nil
+	return map[string]any{"volumeId": p.VolumeID, "organizationId": p.OrganizationID, "volumeGeneration": p.VolumeGeneration, "logicalBytes": logicalBytes, "inodes": inodes, "quotaBytes": quota.QuotaBytes, "inodeQuota": quota.InodeQuota}, nil
 }
 
 func juicefsVolumeHasRW(volumeID string) bool {
@@ -7175,6 +7493,14 @@ func juicefsQuotaRemovalOutputProven(out []byte, canonicalPath, invariant string
 	return nil
 }
 
+// juicefsQuotaPathRemovedWithInvariant proves a directory quota is gone.
+// JuiceFS resolves the target directory before it can answer `quota get`, so
+// once the directory itself has been removed (skip-trash rmr, or a sibling
+// host's earlier attempt at the same delete), the read is expected to fail
+// with an unresolvable-path error -- that failure is itself the strongest
+// possible proof the quota cannot still be charging or reserving capacity
+// against a destroyed inode. Only a failure NOT classified that way remains
+// genuinely uncertain.
 func juicefsQuotaPathRemovedWithInvariant(c juicefsConfig, canonicalPath, invariant string) error {
 	if canonicalPath == "" || !strings.HasPrefix(canonicalPath, "/") || strings.Contains(canonicalPath, "\x00") {
 		return errors.New("JuiceFS quota cleanup path is invalid")
@@ -7183,6 +7509,9 @@ func juicefsQuotaPathRemovedWithInvariant(c juicefsConfig, canonicalPath, invari
 	defer cancel()
 	out, err := juicefsCommand(ctx, c, "quota", "get", c.MetaURL, "--path", canonicalPath)
 	if err != nil {
+		if juicefsCommandFailureIsNotFound(err) {
+			return nil
+		}
 		return juicefsPostEffectUncertain("skip-trash quota readback", errors.New("JuiceFS quota cleanup cannot be verified"))
 	}
 	return juicefsQuotaRemovalOutputProven(out, canonicalPath, invariant)
@@ -7192,12 +7521,38 @@ func juicefsQuotaPathRemoved(c juicefsConfig, canonicalPath string) error {
 	return juicefsQuotaPathRemovedWithInvariant(c, canonicalPath, "JuiceFS quota remains after skip-trash cleanup")
 }
 
-// juicefsVolumeQuotaRemoved is the final delete fence. A successful rmr is
-// not enough: JuiceFS quota remains after volume directory deletion must
-// remain an uncertain operation, preserving CP fencing and the local state
-// file for exact status recovery rather than claiming a released volume.
+// juicefsDeleteQuotaPath issues the actual quota removal. It must run before
+// the directory it targets is unlinked: like `quota get`, `quota delete`
+// resolves the target directory first, so calling this after rmr can never
+// succeed -- that ordering is exactly what made every skip-trash delete
+// collapse to uncertain. Removing the directory does not by itself release
+// its metadata-engine quota entry, so this is not redundant with rmr.
+func juicefsDeleteQuotaPath(c juicefsConfig, canonicalPath string) error {
+	if canonicalPath == "" || !strings.HasPrefix(canonicalPath, "/") || strings.Contains(canonicalPath, "\x00") {
+		return errors.New("JuiceFS quota cleanup path is invalid")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if _, err := juicefsCommand(ctx, c, "quota", "delete", c.MetaURL, "--path", canonicalPath); err != nil {
+		return juicefsPostEffectUncertain("pre-rmr quota delete", err)
+	}
+	return nil
+}
+
+// juicefsVolumeQuotaRemoved is the delete fence for a volume's live quota. A
+// successful rmr is not enough: it must be proven -- while the directory
+// still resolves, before rmr runs -- that the quota was actually deleted,
+// preserving CP fencing and the local state file for exact status recovery
+// rather than claiming a released volume.
 func juicefsVolumeQuotaRemoved(c juicefsConfig, organizationID, volumeID string) error {
 	return juicefsQuotaPathRemovedWithInvariant(c, juicefsInternalPath(organizationID, volumeID), "JuiceFS quota remains after volume directory deletion")
+}
+
+// juicefsVolumeQuotaDelete clears a volume's live-directory quota. Callers
+// must run this -- and juicefsVolumeQuotaRemoved to verify it -- before the
+// volume directory is removed; see juicefsDeleteQuotaPath.
+func juicefsVolumeQuotaDelete(c juicefsConfig, organizationID, volumeID string) error {
+	return juicefsDeleteQuotaPath(c, juicefsInternalPath(organizationID, volumeID))
 }
 
 func writeJuiceFSSnapshotState(c juicefsConfig, state juicefsSnapshotState) error {
@@ -7260,10 +7615,8 @@ func snapshotJuiceFSVolume(p juicefsVolumeRequest, snapshotID string, sourceGene
 				if summaryErr != nil || len(row) < 3 {
 					return juicefsPostEffectUncertain("checkpoint published summary reconstruction", errors.New("JuiceFS checkpoint published summary is unavailable"))
 				}
-				bytes, bytesErr := strconv.ParseInt(row[0], 10, 64)
-				dirs, dirsErr := strconv.ParseInt(row[1], 10, 64)
-				files, filesErr := strconv.ParseInt(row[2], 10, 64)
-				if bytesErr != nil || dirsErr != nil || filesErr != nil || bytes != state.LogicalBytes || dirs < 0 || files < 0 || dirs > int64(^uint64(0)>>1)-files || dirs+files != state.Inodes {
+				logicalBytes, inodes, usageErr := juicefsSummaryLogicalUsage(row)
+				if usageErr != nil || logicalBytes != state.LogicalBytes || inodes != state.Inodes {
 					return juicefsPostEffectUncertain("checkpoint published summary reconstruction", errors.New("JuiceFS checkpoint published summary conflicts with durable state"))
 				}
 				state.State, state.UpdatedAt = "ready", time.Now().UTC()
@@ -7319,16 +7672,13 @@ func snapshotJuiceFSVolume(p juicefsVolumeRequest, snapshotID string, sourceGene
 	if strings.Join(sourceSummary, "\x00") != strings.Join(stageSummary, "\x00") {
 		return errors.New("JuiceFS checkpoint staging verification differs from source")
 	}
-	state.LogicalBytes, err = strconv.ParseInt(sourceSummary[0], 10, 64)
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a checkpoint's reported logical
+	// usage agrees with the live volume's.
+	state.LogicalBytes, state.Inodes, err = juicefsSummaryLogicalUsage(sourceSummary)
 	if err != nil {
-		return errors.New("JuiceFS checkpoint source logical bytes are invalid")
+		return errors.New("JuiceFS checkpoint source accounting is invalid")
 	}
-	dirs, dirsErr := strconv.ParseInt(sourceSummary[1], 10, 64)
-	files, filesErr := strconv.ParseInt(sourceSummary[2], 10, 64)
-	if dirsErr != nil || filesErr != nil {
-		return errors.New("JuiceFS checkpoint source inode count is invalid")
-	}
-	state.Inodes = dirs + files
 	state.State, state.UpdatedAt = "publishing", time.Now().UTC()
 	if err := writeJuiceFSSnapshotState(c, state); err != nil {
 		return err
@@ -7402,17 +7752,31 @@ func deleteJuiceFSSnapshot(p juicefsVolumeRequest, snapshotID string) error {
 			return err
 		}
 	}
-	if _, err := os.Lstat(target); err != nil && !os.IsNotExist(err) {
+	targetExists := false
+	if _, err := os.Lstat(target); err == nil {
+		targetExists = true
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	deleting := juicefsSnapshotState{VolumeID: p.VolumeID, OrganizationID: p.OrganizationID, SnapshotID: snapshotID, OperationID: p.OperationID, NamespaceFingerprint: p.NamespaceFingerprint, CheckpointLeaseID: p.CheckpointLeaseID, QuotaBytes: p.QuotaBytes, InodeQuota: p.InodeQuota, SourceGeneration: prior.SourceGeneration, State: "deleting", UpdatedAt: time.Now().UTC()}
 	if err := writeJuiceFSSnapshotState(c, deleting); err != nil {
 		return err
 	}
-	if err := juicefsRmrSkipTrash(c, target); err != nil {
-		return err
+	// As in deleteJuiceFSVolume, the quota must be cleared and verified while
+	// its directory still resolves -- checking after rmr can never succeed.
+	// A checkpoint's exclusive lease (verified above) is what excludes a
+	// concurrent writer here, in place of the attachment/RW-marker fence a
+	// live volume delete relies on.
+	if targetExists {
+		targetInternal := juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, snapshotID)
+		if err := juicefsDeleteQuotaPath(c, targetInternal); err != nil {
+			return err
+		}
+		if err := juicefsQuotaPathRemoved(c, targetInternal); err != nil {
+			return err
+		}
 	}
-	if err := juicefsQuotaPathRemoved(c, juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, snapshotID)); err != nil {
+	if err := juicefsRmrSkipTrash(c, target); err != nil {
 		return err
 	}
 	parent := filepath.Dir(target)
@@ -7423,10 +7787,14 @@ func deleteJuiceFSSnapshot(p juicefsVolumeRequest, snapshotID string) error {
 	stagePrefix := ".staging-" + snapshotID + "-"
 	for _, entry := range entries {
 		if entry.IsDir() && strings.HasPrefix(entry.Name(), stagePrefix) {
-			if err := juicefsRmrSkipTrash(c, filepath.Join(parent, entry.Name())); err != nil {
+			stageInternal := juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, entry.Name())
+			if err := juicefsDeleteQuotaPath(c, stageInternal); err != nil {
 				return err
 			}
-			if err := juicefsQuotaPathRemoved(c, juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, entry.Name())); err != nil {
+			if err := juicefsQuotaPathRemoved(c, stageInternal); err != nil {
+				return err
+			}
+			if err := juicefsRmrSkipTrash(c, filepath.Join(parent, entry.Name())); err != nil {
 				return err
 			}
 		}
@@ -7656,6 +8024,22 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 	} else if hasWriter {
 		return errors.New("JuiceFS volume has a live read-write attachment on another host")
 	}
+	// The quota must be cleared while the directory it is scoped to still
+	// resolves: JuiceFS resolves the target path before it can read or clear
+	// a quota on it, so a check issued after the directory is gone can never
+	// succeed -- it collapsed every skip-trash delete to uncertain by
+	// construction. Deleting the quota ahead of removing the directory it
+	// protects opens a bounded window where a concurrent writer could be
+	// unquota'd; that window is accepted because the fences immediately
+	// above have already proven no attachment -- local or a sibling host's
+	// RW marker -- exists for this volume, so nothing can be writing into it
+	// here.
+	if err := juicefsVolumeQuotaDelete(c, p.OrganizationID, p.VolumeID); err != nil {
+		return err
+	}
+	if err := juicefsVolumeQuotaRemoved(c, p.OrganizationID, p.VolumeID); err != nil {
+		return err
+	}
 	// This is the host-side boundary for the final lifecycle mutation too.
 	// Do not turn a failed sync into an apparently-clean volume deletion.
 	if err := juicefsSyncFS(juicefsLiveDir(c, p.OrganizationID, p.VolumeID)); err != nil {
@@ -7667,9 +8051,6 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 	absent, err := juicefsCanonicalVolumeAbsent(c, p.OrganizationID, p.VolumeID)
 	if err != nil || !absent {
 		return juicefsPostEffectUncertain("volume delete absence readback", errors.New("JuiceFS volume directory absence is not proven"))
-	}
-	if err := juicefsVolumeQuotaRemoved(c, p.OrganizationID, p.VolumeID); err != nil {
-		return err
 	}
 	if err := os.Remove(juicefsStatePath(juicefsVolumeStateRoot, p.VolumeID)); err != nil && !os.IsNotExist(err) {
 		return juicefsPostEffectUncertain("volume delete durable evidence", err)

@@ -6968,6 +6968,19 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 		// deleted here would terminalize the CP row and strand that debt forever.
 		return fmt.Errorf("shared-volume cleanup pending: %w", err)
 	}
+	// JuiceFS attachment metadata gets the identical treatment, and for the
+	// identical reason: this sandbox is never coming back, so nothing should
+	// keep believing it holds a live attachment. deactivateJuiceFSVolumesForSandboxAfterGuestDeath
+	// (the stop/guest-death path) deliberately preserves the attachment state
+	// file and cross-host RW marker so a restarted sandbox can reattach at the
+	// same epoch -- but delete has no restart to reattach for. Left as-is,
+	// those records permanently block every future delete of the volume, on
+	// every host that ever held the attachment ("has active attachment" /
+	// "live read-write attachment on another host", forever, with zero
+	// control-plane attachment rows left to explain why).
+	if err := removeJuiceFSVolumeMetadataForSandbox(sandboxID); err != nil {
+		return fmt.Errorf("JuiceFS volume cleanup pending: %w", err)
+	}
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
