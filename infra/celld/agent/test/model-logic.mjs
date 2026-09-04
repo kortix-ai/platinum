@@ -94,5 +94,37 @@ check("slim's set name is reported", slim.SET_NAME === "slim" && all.SET_NAME ==
     typeof slim.streamFor(slim.listProviders()[0]) === "function", slim.listProviders().join(","));
 }
 
+// ── the provider is loaded LAZILY, and once ─────────────────────────────────
+// "Lazy, so a cell running the scripted model never initialises a provider."
+// That is a cold-start claim: the slim set exists because 768 KB and 11 ms of
+// first-cell startup are worth opting out of, and a streamFor() that imported
+// eagerly would spend them on every cell whether or not a model is ever called.
+//
+// The memo is the second half. Without it the module is re-imported on every
+// stream call — cheap after the first, since the loader caches, but an await
+// per call in the hot path and a claim nobody could have made about it.
+{
+  const entry = slim.PROVIDER_APIS.openai;
+  const realLoad = entry.load;
+  let loads = 0;
+  entry.load = async () => { loads++; return { streamSimple: async () => "STREAMED" }; };
+  try {
+    const stream = slim.streamFor("openai");
+    check("streamFor does not load the provider — a scripted cell pays nothing for one it never calls",
+      loads === 0, `${loads} loads`);
+    const first = await stream({}, {}, {});
+    check("the first call loads it", loads === 1 && first === "STREAMED", `${loads} loads, got ${first}`);
+    const second = await stream({}, {}, {});
+    check("and the second call reuses it rather than importing again",
+      loads === 1 && second === "STREAMED", `${loads} loads`);
+    // Each streamFor is its own memo, which is what keeps two providers from
+    // sharing one loaded module.
+    const other = slim.streamFor("openai");
+    await other({}, {}, {});
+    check("a separately built stream loads for itself, so the memo is per-stream not global",
+      loads === 2, `${loads} loads`);
+  } finally { entry.load = realLoad; }
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  the provider layer holds");
 process.exit(bad ? 1 : 0);

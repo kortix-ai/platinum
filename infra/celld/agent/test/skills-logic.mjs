@@ -134,5 +134,45 @@ const bareRan = await bareCall.post(`/prompt?c=${SESSION}`, { text: "hi" });
 check("and a turn runs normally there", bareRan.status === 200, JSON.stringify(bareRan).slice(0, 120));
 
 await new Promise((r) => server.close(r));
+// ── a cell with skills switched off builds nothing ─────────────────────────
+// loadWorkspaceSkills runs on every turn. SKILLS_DIR="" is how a deployment says
+// "this cell has no skills", and the early return is what stops it building an
+// ExecutionEnv anyway — which on the Platinum backend is a remote client and an
+// op-id prefix spent on a lookup that was always going to be empty.
+//
+// The answer is the same either way, so the claim is about whether the env
+// factory was CALLED.
+{
+  let built = 0;
+  const factory = (opId) => { built++; return executionEnvFor(ENV, SESSION, opId); };
+  const off = await loadWorkspaceSkills({ SKILLS_DIR: "" }, factory);
+  check("SKILLS_DIR=\"\" yields no skills and no directories",
+    off.skills.length === 0 && off.dirs.length === 0, JSON.stringify(off).slice(0, 100));
+  check("and NO execution env is built for it — every turn would otherwise pay for a lookup that cannot find anything",
+    built === 0, `${built} env(s) built`);
+  // The default is NOT off: an env with nothing set still looks in .pi/skills,
+  // so the branch above is a deliberate switch rather than the common path.
+  check("while the default configuration does look for skills",
+    (await loadWorkspaceSkills({}, factory)).dirs.length === 1 && built === 1,
+    `${built} env(s) built`);
+
+  // A directory that is ALREADY absolute needs no resolving. The answer is the
+  // same either way — absolutePath hands an absolute path back unchanged — so
+  // what moves is a round trip through the workspace, per directory, per turn.
+  let resolves = 0;
+  const counting = (opId) => {
+    const env = executionEnvFor(ENV, SESSION, opId);
+    return { ...env, absolutePath: (p) => { resolves++; return env.absolutePath(p); } };
+  };
+  const abs = await loadWorkspaceSkills({ SKILLS_DIR: "/tmp/skills-abs-a,/tmp/skills-abs-b" }, counting);
+  check("an absolute skills directory is used as-is, with no round trip to resolve it",
+    resolves === 0, `${resolves} absolutePath call(s) for ${JSON.stringify(abs.dirs)}`);
+  check("and both of them come back as the absolute paths they were",
+    JSON.stringify(abs.dirs) === JSON.stringify(["/tmp/skills-abs-a", "/tmp/skills-abs-b"]), JSON.stringify(abs.dirs));
+  const relDir = await loadWorkspaceSkills({ SKILLS_DIR: "some/relative" }, counting);
+  check("while a relative one IS resolved, once",
+    resolves === 1 && relDir.dirs[0].startsWith("/"), `${resolves} call(s), ${JSON.stringify(relDir.dirs)}`);
+}
+
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  skills come from the workspace: ${claims} claims`);
 process.exit(bad ? 1 : 0);

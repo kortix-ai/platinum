@@ -91,5 +91,26 @@ const none = await maybeCompact({
 });
 check("no model call when compaction is not needed", none === null && called === false);
 
+// ── nothing older to summarise means no model call ─────────────────────────
+// planCut can leave the older half empty — one huge turn, for instance, where
+// everything is inside keepRecentTokens. Summarising then spends a model call
+// to produce a transcript LONGER than the one it started with: a summary of
+// nothing, prepended to everything.
+//
+// Claimed by whether summarise was CALLED, because the return value is null
+// either way and only the spend moves.
+{
+  let calls = 0;
+  const huge = [{ role: "user", content: [{ type: "text", text: "x".repeat(40_000) }] }];
+  const res = await maybeCompact({
+    messages: huge,
+    contextWindow: 1000,
+    summarise: async () => { calls++; return "SUMMARY"; },
+  });
+  check("a single turn bigger than the window compacts to nothing", res === null, JSON.stringify(res)?.slice(0, 80));
+  check("and does NOT spend a model call to summarise an empty half",
+    calls === 0, `${calls} summarise call(s)`);
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  compaction logic holds");
 process.exit(bad ? 1 : 0);
