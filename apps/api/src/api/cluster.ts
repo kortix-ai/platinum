@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
-import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
+import { hosts, hostBootstrapTokens, sandboxes, apiKeys, volumes, volumeAttachments, juicefsVolumeOperations } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -20,6 +20,11 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
+import { wakeHost } from '../commandWake';
+import { canonicalJson, sha256hex } from '../idempotency';
+import { JUICEFS_GIB } from '../juicefsVolumeQuota';
+import { hostSupportsJuicefs, juicefsHostSqlGate, readyJuicefsConfigFingerprint } from '../juicefsHostCapability';
+import { publicJuicefsOperation } from './volumes';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -648,6 +653,195 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'host.bootstrap_token_deleted', { resourceType: 'host', resourceId: c.req.param('id'),
       metadata: {} });
     return c.json({ ok: true });
+  })
+
+  // ── JuiceFS operator escape hatch ─────────────────────────────────────
+  // A detach/delete/snapshot_delete that goes `uncertain` with
+  // `manual_required_at` set has already had its side effect on the host
+  // proven unrecoverable by the normal reconciler path (reconciler.ts's
+  // replayUncertainJuicefsOperations() deliberately refuses any row where
+  // manual_required_at IS NOT NULL -- "safe" automatic replay stops exactly
+  // where the prior host effect can no longer be proven, and re-issuing past
+  // that point is a human decision, not a retry). This endpoint is that
+  // human decision, made explicit and audited instead of hand-written SQL.
+  .post('/juicefs/operations/:id/resolve', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const opId = c.req.param('id');
+    const Body = z.object({ action: z.enum(['resume', 'abandon']).default('resume') });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body', code: 'bad_request' }, 400); }
+
+    const [op] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, opId)).limit(1);
+    if (!op) return c.json({ error: 'operation not found' }, 404);
+    if (op.state !== 'uncertain' || !op.manualRequiredAt) {
+      return c.json({
+        error: 'operation is not an uncertain, manual-required JuiceFS operation',
+        code: 'juicefs_operation_not_manual', state: op.state,
+      }, 409);
+    }
+    if (op.kind !== 'detach' && op.kind !== 'delete' && op.kind !== 'snapshot_delete') {
+      return c.json({
+        error: `resolve does not support operation kind '${op.kind}'`,
+        code: 'juicefs_operation_kind_unsupported',
+      }, 409);
+    }
+
+    if (body.action === 'abandon') {
+      // Only for the exact case Fix 3 leaves behind: a detach that was never
+      // even dispatched (or went uncertain) because its sandbox is already
+      // gone. There is no guest left to unmount and no future retry target,
+      // but the host-side JuiceFS attachment state (state file, virtiofsd
+      // export, cross-host RW marker) is NOT known to be cleaned up -- that
+      // cleanup command does not exist on the host-agent yet. So this marks
+      // the CP side detached (unblocking DELETE /v1/volumes/:id) and says so
+      // plainly, rather than pretending the volume is actually clean.
+      if (op.kind !== 'detach') {
+        return c.json({ error: 'abandon is only supported for a stuck detach operation', code: 'juicefs_abandon_kind_unsupported' }, 409);
+      }
+      if (!op.attachmentId) return c.json({ error: 'operation has no attachment to abandon', code: 'juicefs_operation_missing_attachment' }, 409);
+      const [attachment] = await db.select().from(volumeAttachments).where(eq(volumeAttachments.id, op.attachmentId)).limit(1);
+      if (!attachment) return c.json({ error: 'attachment not found' }, 404);
+      const [sbx] = await db.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes).where(eq(sandboxes.id, attachment.sandboxId)).limit(1);
+      if (!sbx || !sbx.deletedAt) {
+        return c.json({
+          error: 'abandon is only allowed once the attachment\'s sandbox has been deleted',
+          code: 'juicefs_abandon_sandbox_not_deleted',
+        }, 409);
+      }
+      const resolved = await db.transaction(async (tx) => {
+        await tx.update(volumeAttachments).set({
+          state: 'detached', detachedAt: new Date(), updatedAt: new Date(),
+          error: 'operator-abandoned after sandbox deletion; host-side JuiceFS attachment state was not verified cleaned up',
+        }).where(and(eq(volumeAttachments.id, attachment.id), isNull(volumeAttachments.detachedAt)));
+        const [updated] = await tx.update(juicefsVolumeOperations).set({
+          // `manual_resolution` carries a DB-enforced fixed taxonomy
+          // (bootstrap_identity | attachment_transport | namespace_mutation
+          // | git_workspace | usage_evidence) for what a HOST receipt proved
+          // -- an operator decision is not one of those, so it is recorded
+          // in `result` instead of forcing a schema change onto this fix.
+          state: 'cancelled', updatedAt: new Date(), completedAt: new Date(),
+          result: { resolved_by: 'operator_abandon' },
+          error: 'operator abandoned: sandbox already deleted, host-side cleanup not confirmed',
+        }).where(eq(juicefsVolumeOperations.id, op.id)).returning();
+        return updated!;
+      });
+      await audit(c, 'juicefs.admin_operation_abandoned', {
+        orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: op.id,
+        metadata: { attachment_id: attachment.id, sandbox_id: attachment.sandboxId, volume_id: op.volumeId },
+        sync: true,
+      });
+      return c.json({
+        ok: true,
+        action: 'abandon',
+        operation: publicJuicefsOperation(resolved),
+        warning: 'the attachment is marked detached on the control plane only -- host-side JuiceFS export/attachment state may still be live, and a subsequent host volume delete may still refuse until that residue is cleaned up',
+      });
+    }
+
+    // resume: re-issue the same logical operation as a NEW operation/command,
+    // carrying the SAME fence the original admission recorded (attachment id
+    // + attach_epoch + volume generation come from `expected`, never
+    // recomputed from current rows -- a stale fence fails closed on the
+    // host's own check rather than racing whatever changed since).
+    const expected = (op.expected ?? {}) as Record<string, unknown>;
+    const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+    if (!namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration is unavailable', code: 'juicefs_storage_mismatch' }, 503);
+
+    let volumeId: string | null = op.volumeId;
+    let targetHostId: string | null = null;
+    let commandOp: 'volume.juicefs_detach' | 'volume.juicefs_delete' | 'volume.juicefs_snapshot_delete';
+    let payload: Record<string, unknown>;
+    let sandboxIdForCommand: string | null = null;
+
+    if (op.kind === 'detach') {
+      if (!op.attachmentId || !volumeId) return c.json({ error: 'operation has no attachment/volume to resume', code: 'juicefs_operation_missing_attachment' }, 409);
+      const [attachment] = await db.select().from(volumeAttachments).where(eq(volumeAttachments.id, op.attachmentId)).limit(1);
+      if (!attachment || attachment.detachedAt) return c.json({ error: 'attachment is no longer live', code: 'juicefs_attachment_not_attached' }, 409);
+      const [v] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+      if (!v || v.driver !== 'juicefs') return c.json({ error: 'volume not found' }, 404);
+      // A detach must land on the SAME host that holds the live export --
+      // it cannot be relocated like delete/snapshot_delete can.
+      const hostId = attachment.hostId;
+      if (!hostId) return c.json({ error: 'attachment has no host to resume onto', code: 'juicefs_host_incompatible' }, 409);
+      const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint })
+        .from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).limit(1);
+      if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return c.json({ error: 'the attachment\'s host is not fresh or lacks a matching JuiceFS capability', code: 'juicefs_host_incompatible' }, 409);
+      targetHostId = host.id;
+      commandOp = 'volume.juicefs_detach';
+      sandboxIdForCommand = attachment.sandboxId;
+      payload = {
+        attachmentId: attachment.id, volumeId: v.id, organizationId: v.orgId, sandboxId: attachment.sandboxId,
+        mountPath: typeof expected.mountPath === 'string' ? expected.mountPath : attachment.mountPath,
+        quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota,
+        volumeGeneration: expected.volumeGeneration ?? v.generation,
+        attachEpoch: expected.attachEpoch ?? attachment.attachEpoch,
+        namespaceFingerprint,
+      };
+    } else {
+      if (!volumeId) return c.json({ error: 'operation has no volume to resume', code: 'juicefs_operation_missing_attachment' }, 409);
+      const [v] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+      if (!v || v.driver !== 'juicefs') return c.json({ error: 'volume not found' }, 404);
+      const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint })
+        .from(hosts).where(and(eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint)))
+        .orderBy(desc(hosts.lastHeartbeat)).limit(1);
+      if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+      targetHostId = host.id;
+      if (op.kind === 'delete') {
+        commandOp = 'volume.juicefs_delete';
+        payload = {
+          volumeId: v.id, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota,
+          volumeGeneration: expected.volumeGeneration ?? v.generation, namespaceFingerprint,
+        };
+      } else {
+        commandOp = 'volume.juicefs_snapshot_delete';
+        if (!op.snapshotId) return c.json({ error: 'operation has no snapshot to resume', code: 'juicefs_operation_missing_attachment' }, 409);
+        payload = {
+          volumeId: v.id, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota,
+          volumeGeneration: expected.volumeGeneration ?? v.generation, namespaceFingerprint, snapshotId: op.snapshotId,
+        };
+      }
+    }
+
+    const newOpId = `jfop_${ulid()}`;
+    const idempotencyKey = `admin-resume:${op.id}:${ulid()}`;
+    const request = { ...payload, resumedFrom: op.id };
+    const created = await db.transaction(async (tx) => {
+      await tx.insert(juicefsVolumeOperations).values({
+        id: newOpId, orgId: op.orgId, kind: op.kind, idempotencyKey,
+        requestHash: sha256hex(canonicalJson(request)),
+        expected: { ...expected, resumedFrom: op.id },
+        volumeId: op.volumeId, targetVolumeId: op.targetVolumeId, attachmentId: op.attachmentId,
+        snapshotId: op.snapshotId, hostId: targetHostId, state: 'pending',
+      });
+      const commandId = await enqueueHostCommand({
+        hostId: targetHostId!, sandboxId: sandboxIdForCommand, op: commandOp,
+        payload: { ...payload, operationId: newOpId, ...(op.kind === 'delete' ? { deleteLeaseId: newOpId } : {}), ...(op.kind === 'snapshot_delete' ? { checkpointLeaseId: newOpId } : {}) },
+      }, tx);
+      const [dispatched] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() })
+        .where(eq(juicefsVolumeOperations.id, newOpId)).returning();
+      if (op.attachmentId) {
+        await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() })
+          .where(eq(volumeAttachments.id, op.attachmentId));
+      }
+      // Link the old operation as superseded rather than deleting it -- it
+      // remains the durable record of the first attempt and why it needed a
+      // human decision.
+      await tx.update(juicefsVolumeOperations).set({
+        // See the `abandon` branch above for why this does not set
+        // `manual_resolution`.
+        state: 'cancelled', updatedAt: new Date(), completedAt: new Date(),
+        result: { resolved_by: 'operator_resume', superseded_by: newOpId },
+      }).where(eq(juicefsVolumeOperations.id, op.id));
+      return dispatched!;
+    });
+    wakeHost(targetHostId!);
+    await audit(c, 'juicefs.admin_operation_resumed', {
+      orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: op.id,
+      metadata: { new_operation_id: newOpId, kind: op.kind, host_id: targetHostId },
+      sync: true,
+    });
+    return c.json({ ok: true, action: 'resume', operation: publicJuicefsOperation(created), superseded_operation_id: op.id }, 202);
   })
 
   // ── Scaleway integration: design-stage stub ──────────────────────────

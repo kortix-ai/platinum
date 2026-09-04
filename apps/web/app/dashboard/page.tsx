@@ -7942,7 +7942,15 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
       shared ? (driver === 'juicefs' ? 'This volume attaches only to hosts that can currently serve it. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no storage credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
     h('div', { className: 'text-[11px] text-zinc-500 mb-3', role: 'status' },
-      'This volume will be available at ', h('span', { className: 'font-mono text-zinc-400' }, mount)),
+      'This volume will be available at ',
+      // While the existing-mounts lookup is still in flight, `mount` is only
+      // a provisional guess (settledMountPath falls back to an id-derived
+      // path until `byVolume` resolves) — never advertise it as settled. A
+      // hung lookup now times out (see loadOccupiedVolumeMounts) and flips
+      // to the Retry banner instead of hanging this placeholder forever.
+      mountsLoading
+        ? h('span', { className: 'font-mono text-zinc-500 italic' }, 'verifying…')
+        : h('span', { className: 'font-mono text-zinc-400' }, mount)),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
         h('div', { className: 'label' }, shared ? 'sandbox' : `sandbox (${sameHostCount} on the same host)`),

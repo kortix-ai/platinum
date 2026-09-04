@@ -10,6 +10,7 @@ import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { juicefsHostSqlGate } from './juicefsHostCapability';
+import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -914,8 +915,7 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
 export function isVsockCidCollision(e: any): boolean {
-  return e?.code === '23505'
-    && String(e?.constraint_name ?? e?.constraint ?? '').includes('host_vsock_cid');
+  return isUniqueViolation(e) && !!pgConstraintName(e)?.includes('host_vsock_cid');
 }
 
 // Allocate a vsock cid, run `write(cid)` to stamp it onto a row, and re-roll +
