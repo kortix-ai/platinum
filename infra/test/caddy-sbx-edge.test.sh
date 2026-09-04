@@ -8,6 +8,10 @@ PASS=0; FAIL=0; pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+
 docker image inspect caddy:2 >/dev/null 2>&1 || docker pull -q caddy:2 >/dev/null 2>&1 || { echo "  SKIP: no docker caddy:2"; exit 0; }
 export CADDY="docker run --rm -v $T:$T caddy:2 caddy" NO_RELOAD=1
 main() { cat > "$T/Caddyfile" <<'C'
+# The control plane's Caddyfile. A real one opens with comments like this one —
+# Development's does — and the global block follows them.
+# api-dev.example → Bun on :3000
+
 {
 	auto_https disable_redirects
 }
@@ -24,6 +28,10 @@ grep -q 'on_demand' "$T/conf.d/sbx.caddy" && grep -q 'ask http://127.0.0.1:3000/
 [ "$(grep -c '^import .*conf.d/\*\.caddy' "$T/Caddyfile")" = "1" ] && pass "the import line is present once" || fail "import lines: $(grep -c 'conf.d' "$T/Caddyfile")"
 bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east >/dev/null 2>&1
 [ "$(grep -c 'on_demand_tls' "$T/Caddyfile")" = "1" ] && [ "$(grep -c '^import .*conf.d' "$T/Caddyfile")" = "1" ] && pass "a second run changes nothing — idempotent" || fail "second run duplicated: $(grep -c on_demand_tls "$T/Caddyfile") global, $(grep -c 'conf.d' "$T/Caddyfile") imports"
+# a main file with NO global block at all, comments first: the installer must add one before the first site
+printf '# comments first\n\napi-dev.example {\n\treverse_proxy 127.0.0.1:3000\n}\n' > "$T/Caddyfile"; rm -rf "$T/conf.d"
+OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west 2>&1); RC=$?
+[ $RC -eq 0 ] && [ "$(grep -c '^{' "$T/Caddyfile")" = "1" ] && awk 'NR==1' "$T/Caddyfile" | grep -q '^# comments first' && pass "a main file without a global block gets exactly one, after its leading comments, and validates" || fail "no-global-block case: exit $RC, global blocks=$(grep -c '^{' "$T/Caddyfile"): $OUT"
 main; printf '*.sbx-dev.example {\n\trespond "prod wildcard"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1)
 echo "$OUT" | grep -q "already serves" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a main file that already serves the wildcard (production) is left alone" || fail "touched a file that already had the block: $OUT"
@@ -31,6 +39,6 @@ main; cp "$T/Caddyfile" "$T/orig"; rm -rf "$T/conf.d"; cp "$T/Caddyfile" "$T/bef
 # a validator that refuses everything stands in for any config caddy rejects
 OUT=$(CADDY=false bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
 [ $RC -ne 0 ] && cmp -s "$T/before" "$T/Caddyfile" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a Caddyfile that does not validate with the edge is restored byte for byte, snippet removed (exit $RC)" || fail "broken config: exit $RC, main changed=$(cmp -s "$T/before" "$T/Caddyfile" || echo yes), snippet=$(ls "$T/conf.d" 2>/dev/null)"
-EXPECTED_PASSES=7
+EXPECTED_PASSES=8
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
