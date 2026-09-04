@@ -126,6 +126,16 @@ const CHECKS = [
     from: 'CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1 || { echo "  SKIP: could not start a capped node"; exit 0; }',
     to: 'node celldctl.mjs up >/dev/null 2>&1 || { echo "  SKIP: could not start a capped node"; exit 0; }' },
 
+  // PINNED TO THE CLAIM THAT ACTUALLY PROVES IT. Disabling the broadcast leaves
+  // the consistency claim in 4b passing — after an eviction both sides are empty
+  // and that is consistent — so what catches a dead broadcast is 4c, on a fresh
+  // socket. Without this entry, deleting 4c as "redundant with 4b" would go
+  // unnoticed.
+  { claim: "a watcher on a fresh socket receives the turn's events",
+    expect: new RegExp("saw no turn events"), suite: "eviction.sh", file: "src/worker.js",
+    from: "      try { ws.send(payload); } catch { /* closing; the runtime will drop it */ }",
+    to: "      try { void payload; } catch { /* closing; the runtime will drop it */ }" },
+
   { claim: "the meter is in SQLite, so it survives object storage", expect: new RegExp("meter did not count"), suite: "eviction.sh",
     file: "src/worker.js",
     from: '      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",',

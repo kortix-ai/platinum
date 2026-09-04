@@ -161,6 +161,17 @@ echo "== 4b. whatever happened, the cell and the watcher must AGREE =="
 # received nothing the cell must not. A cell that broadcasts to a socket it does
 # not hold, or holds one it cannot reach, is a real bug in a way that neither
 # outcome on its own is.
+#
+# WHAT THIS CLAIM DOES NOT PROVE, measured rather than assumed. Disabling the
+# broadcast entirely — the cell holds sockets and sends to none of them — leaves
+# this PASSING, because after an eviction the socket is orphaned anyway: the
+# watcher gets nothing, the cell holds nothing, and nothing is inconsistent
+# about that. It is the honest limit of a consistency claim. When both sides are
+# empty, consistency holds whether or not broadcasting works.
+#
+# The claim that catches a dead broadcast is 4c, on a FRESH socket, which fails
+# with "connected but saw no turn events". Anyone tempted to drop 4c as
+# redundant should read this paragraph first.
 HELD=$(curl -s -m 5 "http://127.0.0.1:${PORT}/sockets?c=${S}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["sockets"])' 2>/dev/null || echo "?")
 GOT_EVENTS=no
 echo "$HOLD" | grep -qE '"events":\[[^]]*turn' && GOT_EVENTS=yes
