@@ -30,6 +30,7 @@
 // the KV claims PASSED: the mutation broke an unrelated queue claim, and the
 // value "surviving eviction" was one an earlier run had left in the bucket.
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { verdict } from "../../tools/mutant.mjs";
 
@@ -115,6 +116,12 @@ const CHECKS = [
   { claim: "a private=Set-Cookie response is stored without its cookie", expect: new RegExp("carries NO Set-Cookie"),
     suite: "cache-logic.mjs", file: "cache.js",
     from: '.filter(([k]) => k.toLowerCase() !== "set-cookie")', to: "" },
+  { claim: "an R2 object carries checksums.md5, the MD5 of its bytes", expect: new RegExp("checksums.md5"),
+    suite: "r2-logic.mjs", file: "r2.js",
+    from: "    checksums: checksumsOf(etag),\n    /** Write", to: "    checksums: {},\n    /** Write" },
+  { claim: "and so does a listed R2 object", expect: new RegExp("listed object carries"),
+    suite: "r2-logic.mjs", file: "r2.js",
+    from: "          checksums: checksumsOf(etag),", to: "          checksums: {}," },
 ];
 
 /**
@@ -145,6 +152,10 @@ const ONLY = process.argv.slice(2).filter((a) => !a.startsWith("-")).join(" ").t
 const SELECTED = ONLY ? CHECKS.filter((c) => c.claim.toLowerCase().includes(ONLY)) : CHECKS;
 if (ONLY && SELECTED.length === 0) { console.error(`no entry matches ${JSON.stringify(ONLY)}`); process.exit(2); }
 
+// r2-logic reads AWS_SECRET_ACCESS_KEY itself; all.sh exports it from env.sh's
+// SECRET, and a bare runner invocation must not silently SKIP the r2 entries.
+const DEV_SECRET = /SECRET="?\$\{AWS_SECRET_ACCESS_KEY:-([^}]+)\}/.exec(readFileSync(`${HERE}test/env.sh`, "utf8"))?.[1] ?? "";
+
 const bad = [];
 // The two suites here boot their own celld node from CELLD_IMAGE (test/env.sh)
 // and SKIP — with a claim-less exit the verdict reports as `skipped` — when the
@@ -158,7 +169,7 @@ for (const c of SELECTED) {
     const r = await run(process.execPath, [
       `${CELLD}tools/mutate.mjs`, "--file", `${HERE}${c.file}`, "--from", c.from, "--to", c.to,
       "--", "sh", "-c", `cd ${HERE} && ${c.suite.endsWith(".mjs") ? "node " : ""}./test/${c.suite}`,
-    ], { cwd: HERE, maxBuffer: 64 * 1024 * 1024, timeout: 900_000, env: process.env });
+    ], { cwd: HERE, maxBuffer: 64 * 1024 * 1024, timeout: 900_000, env: { ...process.env, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? DEV_SECRET } });
     out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   } catch (e) {
     out = `${e.stdout ?? ""}${e.stderr ?? ""}`;

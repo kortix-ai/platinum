@@ -14,8 +14,9 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=86
+// EXPECTED_PASSES=90
 
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { r2Bucket } from "../r2.js";
 import { signRequest } from "../sigv4.js";
@@ -349,6 +350,37 @@ check("the cursor continues where the previous page stopped",
 const delimited = await R2.list({ prefix: P, delimiter: "/" });
 check("a delimiter yields delimitedPrefixes, R2's name for CommonPrefixes",
   delimited.delimitedPrefixes.includes(`${P}page/`), JSON.stringify(delimited.delimitedPrefixes));
+
+// ── checksums ───────────────────────────────────────────────────────────────
+// R2 reports the MD5 of a single-part upload as checksums.md5 (an ArrayBuffer;
+// toJSON() gives hex). S3's ETag for such an object IS that digest, so the
+// value is compared against an independent MD5 of the bytes, not to itself.
+const sumBytes = new TextEncoder().encode("checksum me, but honestly");
+const sumHex = createHash("md5").update(sumBytes).digest("hex");
+const sumPut = await R2.put(`${P}sum.bin`, sumBytes);
+const hex = (b) => b instanceof ArrayBuffer ? Buffer.from(b).toString("hex") : String(b);
+check("put returns checksums.md5 — an ArrayBuffer equal to the MD5 of the bytes, computed independently",
+  sumPut.checksums?.md5 instanceof ArrayBuffer && hex(sumPut.checksums.md5) === sumHex, `got ${hex(sumPut.checksums?.md5)} want ${sumHex}`);
+check("and checksums.toJSON() gives the hex form, as R2's R2StringChecksums does",
+  sumPut.checksums?.toJSON?.().md5 === sumHex, JSON.stringify(sumPut.checksums));
+const sumListed = (await R2.list({ prefix: `${P}sum.bin` })).objects[0];
+check("a listed object carries the same checksums.md5",
+  sumListed && hex(sumListed.checksums?.md5) === sumHex, `got ${hex(sumListed?.checksums?.md5)}`);
+
+// A multipart ETag ends in "-N" and is not a digest of anything. MinIO never
+// answers one for this client's single-part puts, so a stub does.
+{
+  const srv = createServer((req, res) => {
+    res.writeHead(200, { etag: '"d41d8cd98f00b204e9800998ecf8427e-2"', "content-length": "0", "last-modified": new Date().toUTCString() });
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const parts = r2Bucket({ endpoint: `http://127.0.0.1:${srv.address().port}`, bucket: BUCKET, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
+  const multi = await parts.head("k");
+  srv.close();
+  check("a multipart ETag ('…-2') is no digest: checksums carries no md5 rather than a wrong one",
+    multi !== null && multi.checksums.md5 === undefined && JSON.stringify(multi.checksums) === "{}", JSON.stringify(multi?.checksums));
+}
 
 // ── delete ──────────────────────────────────────────────────────────────────
 await R2.delete(`${P}hello.txt`);

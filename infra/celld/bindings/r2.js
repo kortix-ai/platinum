@@ -147,6 +147,17 @@ function conditionalHeaders(only) {
 }
 
 /** The common half of R2Object; `get` adds a body on top of it. */
+/**
+ * R2's checksums for an object. S3's ETag for a single-part upload is the MD5
+ * of the body (32 hex chars); a multipart ETag ends in "-N" and is no digest
+ * at all, so it yields nothing rather than a wrong md5.
+ */
+function checksumsOf(etag) {
+  if (!/^[0-9a-f]{32}$/i.test(etag ?? "")) return { toJSON() { return {}; } };
+  const md5 = Uint8Array.from(etag.match(/../g), (h) => parseInt(h, 16)).buffer;
+  return { md5, toJSON() { return { md5: etag.toLowerCase() }; } };
+}
+
 function makeObject(key, headers, extra = {}) {
   const etag = unquote(headers.get("etag"));
   // Getters are carried separately so they survive as getters — see the note
@@ -167,7 +178,7 @@ function makeObject(key, headers, extra = {}) {
     uploaded: new Date(headers.get("last-modified") ?? Date.now()),
     httpMetadata: httpMetaFromHeaders(headers),
     customMetadata: customMetaFromHeaders(headers),
-    checksums: {},
+    checksums: checksumsOf(etag),
     /** Write this object's httpMetadata into a Headers, as R2 does. */
     writeHttpMetadata(target) {
       for (const [field, header] of HTTP_META) {
@@ -420,7 +431,7 @@ export function r2Bucket({ endpoint, bucket, accessKeyId, secretAccessKey, sessi
           uploaded: new Date(textOf(c, "LastModified") ?? Date.now()),
           httpMetadata: {},
           customMetadata: {},
-          checksums: {},
+          checksums: checksumsOf(etag),
           writeHttpMetadata() {},
         };
       });
