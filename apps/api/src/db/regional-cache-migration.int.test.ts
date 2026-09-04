@@ -297,7 +297,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1788069600000);
+  // 0068_schema_snapshot_resync: an EMPTY migration carrying the snapshot that
+  // re-syncs drizzle's chain with schema.ts. It changes no table, so
+  // assertFinalSchema() below stands as written — looked at, as this tripwire
+  // asks, not merely bumped.
+  expect(finalMigration.folderMillis).toBe(1788532120732);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

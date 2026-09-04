@@ -477,6 +477,13 @@
       "when": 1788069600000,
       "tag": "0067_juicefs_recovery_epoch_requires_bootstrap",
       "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1788532120732,
+      "tag": "0068_schema_snapshot_resync",
+      "breakpoints": true
     }
   ]
 }
