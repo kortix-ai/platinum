@@ -420,6 +420,8 @@ export interface SandboxSpec {
   region?:            string;
   /** Execution backend — one of GET /v1/runtimes. Omit for microvm. See docs/runtimes.md. */
   runtime?:           string;
+  /** A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with runtime 'cell'. */
+  worker?:            string;
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
@@ -969,6 +971,8 @@ export interface SandboxState {
   region: string | null;
   /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
   runtime?: string;
+  /** A cell's Worker folder under the org prefix; null/absent = the org root. */
+  worker?: string | null;
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -1335,10 +1339,10 @@ export class Platinum {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
-    list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
+    list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: {
-          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state, runtime: opts?.runtime,
+          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state, runtime: opts?.runtime, worker: opts?.worker,
           // 'none' is the server's sentinel for "no parent". rootsOnly wins so
           // passing both can't silently produce a contradictory filter.
           parent_id: opts?.rootsOnly ? 'none' : opts?.parent_id,

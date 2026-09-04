@@ -1159,6 +1159,8 @@ export interface components {
             diskGb: number;
             /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
             runtime?: string;
+            /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
+            worker?: string | null;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
@@ -2888,6 +2890,7 @@ export interface operations {
                 offset?: number;
                 state?: string;
                 runtime?: string;
+                worker?: string;
             };
             header?: never;
             path?: never;

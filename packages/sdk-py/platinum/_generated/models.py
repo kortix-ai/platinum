@@ -918,6 +918,7 @@ class SandboxState(BaseModel):
     ramMb: int
     diskGb: int
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
+    worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
     vsockCid: int | None = None
     internalIp: str | None = None
     exposedPorts: list[int] | None = None

@@ -635,6 +635,11 @@ export const sandboxes = pgTable('sandboxes', {
   // 'microvm' = Cloud Hypervisor (the only implemented one today). Default keeps
   // every existing + future row a microVM until other runtimes are built.
   runtime: text('runtime').notNull().default('microvm'),
+  // The Worker a cell serves — its folder under the org's storage prefix
+  // (workers/<name>). Null = the org root, which every cell had before
+  // workers existed. Meaningful only for runtimes whose storage the host
+  // manages; the create route refuses it elsewhere.
+  worker: text('worker'),
   state: text('state').notNull(),
   cpu: integer('cpu').notNull(),
   ramMb: integer('ram_mb').notNull(),
