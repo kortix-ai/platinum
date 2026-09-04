@@ -96,6 +96,16 @@ func TestManagerRejectsUnsafeGrantAndUpdateAfterClose(t *testing.T) {
 	}
 }
 
+// TestErrDisabledIsDependencyNeutral pins ErrDisabled to the same
+// dependency-neutral shape as ErrMiss/fs.ErrNotExist: a caller that cannot
+// import this package (cas) must still be able to classify "never granted"
+// without string matching.
+func TestErrDisabledIsDependencyNeutral(t *testing.T) {
+	if !errors.Is(ErrDisabled, errors.ErrUnsupported) {
+		t.Fatalf("ErrDisabled = %v, want errors.Is(err, errors.ErrUnsupported)", ErrDisabled)
+	}
+}
+
 func TestStaticManagerRejectsSignedDiscovery(t *testing.T) {
 	manager := NewStaticManager(nil)
 	defer manager.Close()
