@@ -249,6 +249,17 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
   check("a run whose claims all PASSED but which exited non-zero is SILENT, not caught",
     brokeAfter.outcome === "silent" && brokeAfter.claims === 2, JSON.stringify(brokeAfter));
 
+  // EXIT 2 IS THE COMMAND'S TOO. mutate.mjs passes the command's status through,
+  // and e2e-wrangler.sh exits 2 on failure — so reading 2 as "the anchor never
+  // matched" reported a caught mutant as a tool failure. The message is the
+  // evidence, not the number.
+  const two = verdict({ code: 2, output: "  ok    one\n  FAIL  the suite noticed\n" });
+  check("an exit of 2 WITH claims is judged by the claims, not called an anchor failure",
+    two.outcome === "caught" && /the suite noticed/.test(two.detail), JSON.stringify(two));
+  const refused = verdict({ code: 2, output: "mutate: --from not found in x.js: nope\n" });
+  check("while an exit of 2 that mutate.mjs explains IS an anchor failure",
+    refused.outcome === "anchor", JSON.stringify(refused));
+
   // 4. The colour codes. A counter that does not strip them sees no claims,
   //    which lands back on SILENT and reads as "proved nothing".
   const coloured = verdict({ code: 1, output: `  ${colour("FAIL")}  a coloured claim\n` });

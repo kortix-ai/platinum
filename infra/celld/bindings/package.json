@@ -16,6 +16,7 @@
     "e2e": "./test/e2e-wrangler.sh",
     "durability": "./test/e2e-durability.sh",
     "build": "node build.mjs",
-    "runtime": "node test/runtime-logic.mjs"
+    "runtime": "node test/runtime-logic.mjs",
+    "docker-guards": "node test/mutate-docker.mjs"
   }
 }

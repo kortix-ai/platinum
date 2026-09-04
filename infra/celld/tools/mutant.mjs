@@ -57,10 +57,15 @@ export const countClaims = (output) => {
  * point of this file.
  */
 export function verdict({ code, output }) {
-  if (code === 2) {
-    const said = strip(output).split("\n").find((l) => l.startsWith("mutate:"));
-    return { outcome: "anchor", detail: said ?? "the anchor did not match", claims: 0, failed: 0 };
-  }
+  // EXIT 2 IS AMBIGUOUS, and assuming otherwise misclassified a real run.
+  //
+  // mutate.mjs's contract is "the exit code is the command's" — so 2 means its
+  // own refusal ONLY when it also said so. A suite that exits 2 on failure
+  // (e2e-wrangler.sh does) was being reported as an anchor that never matched,
+  // which is the same "something did not run" lie this file exists to stop,
+  // one level up. The message is the evidence; the code alone is not.
+  const said = strip(output).split("\n").find((l) => l.startsWith("mutate:"));
+  if (code === 2 && said) return { outcome: "anchor", detail: said, claims: 0, failed: 0 };
   const { claims, failed, first } = countClaims(output);
   if (claims === 0) return { outcome: "silent", detail: `the command produced no claims (exit ${code})`, claims, failed };
   if (code === 0 && failed === 0) return { outcome: "survived", detail: `${claims} claims ran, none failed`, claims, failed };
