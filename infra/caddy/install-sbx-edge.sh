@@ -94,10 +94,24 @@ BLK
 # 3. the import, once, at the end of the main file.
 grep -qE "^import $CONF/\*\.caddy" "$MAIN" || printf '\nimport %s/*.caddy\n' "$CONF" >> "$MAIN"
 
-# 4. prove it before it is live.
-if ! $CADDY validate --config "$MAIN" --adapter caddyfile >/dev/null 2>&1; then
+# 4. prove it before it is live — WITH THE SERVICE'S ENVIRONMENT. The running
+# caddy reads {env.X} placeholders (a DNS provider's API token, say) from its
+# unit's Environment= and EnvironmentFile=; a bare `caddy validate` has neither,
+# sees '', and rejects a Caddyfile the service runs happily. That is what failed
+# the third install on dev: "API token '' appears invalid". CADDY_ENVFILES adds
+# files where there is no systemd (tests).
+validate() {
+  ( set -a
+    for f in ${CADDY_ENVFILES:-} $(systemctl show caddy -p EnvironmentFiles --value 2>/dev/null | sed -E 's/ \(ignore_errors=(yes|no)\)//g; s/(^| )-/\1/g'); do
+      [ -r "$f" ] && . "$f"
+    done
+    for kv in $(systemctl show caddy -p Environment --value 2>/dev/null); do export "$kv"; done
+    set +a
+    $CADDY validate --config "$MAIN" --adapter caddyfile )
+}
+if ! validate >/dev/null 2>&1; then
   echo "install-sbx-edge: the Caddyfile does not validate with the sandbox edge — restored $MAIN, nothing changed"
-  $CADDY validate --config "$MAIN" --adapter caddyfile 2>&1 | tail -3 || true
+  validate 2>&1 | tail -3 || true
   restore; rm -f "$BACKUP"; exit 1
 fi
 rm -f "$BACKUP"

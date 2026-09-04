@@ -39,6 +39,17 @@ main; cp "$T/Caddyfile" "$T/orig"; rm -rf "$T/conf.d"; cp "$T/Caddyfile" "$T/bef
 # a validator that refuses everything stands in for any config caddy rejects
 OUT=$(CADDY=false bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
 [ $RC -ne 0 ] && cmp -s "$T/before" "$T/Caddyfile" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a Caddyfile that does not validate with the edge is restored byte for byte, snippet removed (exit $RC)" || fail "broken config: exit $RC, main changed=$(cmp -s "$T/before" "$T/Caddyfile" || echo yes), snippet=$(ls "$T/conf.d" 2>/dev/null)"
-EXPECTED_PASSES=8
+# THE SERVICE'S ENVIRONMENT. Development's Caddyfile reads a DNS provider token
+# through {env.…}; the caddy unit supplies it, a bare `caddy validate` does not,
+# and the third install on dev died on "API token '' appears invalid" with a
+# Caddyfile the service was running fine. acme_ca {env.X} fails the same way in
+# stock caddy when X is empty, so it stands in for the token here.
+main; sed -i.bak 's/\tauto_https disable_redirects/\tauto_https disable_redirects\n\tacme_ca {env.SBX_TEST_CA}/' "$T/Caddyfile"; rm -f "$T/Caddyfile.bak"; rm -rf "$T/conf.d"; cp "$T/Caddyfile" "$T/before"
+OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
+[ $RC -ne 0 ] && cmp -s "$T/before" "$T/Caddyfile" && pass "a {env.X} placeholder the validator cannot see fails validation — the fixture really depends on the environment (exit $RC)" || fail "expected a failure without the env, got exit $RC: $OUT"
+printf 'SBX_TEST_CA=https://acme.example/directory\n' > "$T/caddy.env"
+OUT=$(CADDY="docker run --rm -e SBX_TEST_CA -v $T:$T caddy:2 caddy" CADDY_ENVFILES="$T/caddy.env" bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
+[ $RC -eq 0 ] && [ -f "$T/conf.d/sbx.caddy" ] && pass "and validates once the installer reads the service's environment file — the running caddy's view, not a bare shell's" || fail "exit $RC with the env file: $OUT"
+EXPECTED_PASSES=10
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
