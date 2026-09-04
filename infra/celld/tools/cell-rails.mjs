@@ -19,6 +19,9 @@
 //   a cell manages its own storage, so the CP does not size a disk for it
 //   scale-to-zero and backup-eligibility are DERIVED from what a runtime
 //     declares, never from a hand-written list
+//   and the refusals the API actually returns: no exec on a runtime with no
+//     shell, no GPU on one with no GPU path, no inline image on one that
+//     cannot build it — each refused BEFORE the platform does the work
 //
 // Run from the repo root: node infra/celld/tools/cell-rails.mjs
 import { execFile } from "node:child_process";
@@ -32,6 +35,7 @@ const SUITES = [
   "./apps/api/src/runnerKindGate.test.ts",
   "./apps/api/src/runtimeGate.test.ts",
   "./apps/api/src/cellStorage.test.ts",
+  "./apps/api/src/runtimeGate.routing.test.ts",
 ];
 
 const RAILS = [
@@ -64,6 +68,22 @@ const RAILS = [
   { rail: "billing stays runtime-blind", file: "apps/api/src/billing.ts",
     from: "export async function emitCreate(",
     to: "export function billedFor(runtime) { return runtime; }\nexport async function emitCreate(" },
+
+  // THE LAYER A CUSTOMER ACTUALLY MEETS. Everything above is the registry; these
+  // are the refusals the API returns. A registry entry that other code is meant
+  // to branch on, which nothing branches on, is the failure both halves exist to
+  // prevent — and it has already happened here twice, with gpu and customImage.
+  { rail: "a capability refusal is actually returned", file: "apps/api/src/runtimeGate.ts",
+    from: "  if (def.capabilities[gate.cap]) return null;", to: "  return null;" },
+  { rail: "the refusal reads the path it was given", file: "apps/api/src/runtimeGate.ts",
+    from: "  const gate = requiredCapability(path);", to: '  const gate = requiredCapability("/nothing");' },
+  { rail: "an unknown runtime does not slip past the gate", file: "apps/api/src/runtimeGate.ts",
+    from: "  const def = RUNTIMES[runtime];\n  if (!def) return null;",
+    to: "  const def = RUNTIMES[runtime];\n  if (true) return null;" },
+  { rail: "no GPU is attached to a runtime with no GPU path", file: "apps/api/src/runtimeGate.ts",
+    from: "'gpu'", to: "'pauseResume'" },
+  { rail: "an inline image is refused before the build runs", file: "apps/api/src/runtimeGate.ts",
+    from: "'customImage'", to: "'pauseResume'" },
 ];
 
 const bad = [];
