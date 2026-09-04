@@ -8,6 +8,7 @@
 // The stub's ROOT stands in for the sandbox's filesystem, so `cwd` is a path
 // under it — in the real sandbox it is /home/user inside the VM.
 import { createEditTool, createReadTool, createWriteTool, createBashTool } from "@earendil-works/pi-agent-core";
+import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -300,5 +301,58 @@ if (!GUEST.error) {
 }
 
 stub.kill();
+// ── when the platform answers with a failure ────────────────────────────────
+// Every claim above runs against a stub that works. The branches that read the
+// status and turn it into an error had never run, and the failure mode they
+// prevent is the quiet one: a non-200 turned into `{ok: true, stdout: ""}` is a
+// command that "printed nothing and worked" as far as the model can tell, and
+// it will carry on building on top of it.
+//
+// pi's ExecutionError kinds are a short list — a 403 is "unknown" to pi — so the
+// platform's own status and code have to travel in the MESSAGE or the transcript
+// keeps no machine-readable reason at all.
+{
+  let reply = { status: 200, body: {} };
+  const api = createServer((req, res) => {
+    let b = "";
+    req.on("data", (c) => { b += c; });
+    req.on("end", () => { res.writeHead(reply.status, { "content-type": "application/json" }); res.end(JSON.stringify(reply.body)); });
+  });
+  await new Promise((r) => api.listen(0, "127.0.0.1", r));
+  const sick = platinumExecutionEnv({ apiUrl: `http://127.0.0.1:${api.address().port}`, key: "k", sandboxId: "sbx", cwd: "/work" });
+
+  reply = { status: 403, body: { error: "forbidden: this API key is scoped to another sandbox", code: "sandbox_scope" } };
+  const refused = await sick.exec("echo hi", {});
+  check("a 403 from the platform is an ERROR, not a command that printed nothing and worked",
+    refused.ok === false, JSON.stringify(refused).slice(0, 120));
+  check("and the status and the platform's own code travel in the message",
+    /403/.test(refused.error.message) && /sandbox_scope/.test(refused.error.message), String(refused.error.message));
+  check("which matters because pi has no kind for a scope refusal — it arrives as `unknown`",
+    refused.error.code === "unknown", String(refused.error.code));
+
+  reply = { status: 504, body: { error: "exec timed out (host agent not responding)", code: "exec_timeout" } };
+  const timedOut = await sick.exec("sleep 99", {});
+  check("a 504 exec_timeout is mapped to pi's TIMEOUT kind, not lumped in with unknown",
+    timedOut.ok === false && timedOut.error.code === "timeout", JSON.stringify(timedOut).slice(0, 120));
+
+  reply = { status: 500, body: { error: "boom" } };
+  const broke = await sick.exec("echo hi", {});
+  check("a 500 keeps the platform's message rather than inventing one",
+    broke.ok === false && /boom/.test(broke.error.message), String(broke.error?.message));
+
+  // canonicalPath is the one whose failure would be silent AND load-bearing:
+  // its answer is what every later absolute path is built from.
+  const canon = await sick.canonicalPath("a/b");
+  check("canonicalPath FAILS rather than handing back a path it never resolved",
+    canon.ok === false && canon.error.name === "FileError", JSON.stringify(canon).slice(0, 120));
+
+  // And a read, so an unreadable file is not an empty one.
+  const read = await sick.readTextFile("a/b");
+  check("a failed read is an error, not empty content",
+    read.ok === false, JSON.stringify(read).slice(0, 120));
+
+  api.close();
+}
+
 console.log(bad ? `\n  ${bad} failure(s)` : "\n  pi's own tools run over Platinum's API");
 process.exit(bad ? 1 : 0);

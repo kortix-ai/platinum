@@ -47,6 +47,10 @@ const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 // neither is left alone for the platform to refuse.
 function rel(p, cwd, alsoInside) {
   const s = String(p ?? "");
+  // AUDIT-EQUIVALENT: a relative path reaches the same answer below — both bases
+  // are absolute, so it matches neither, and the leading-slash strip finds no
+  // slash. Kept because "already relative, nothing to do" is the case a reader
+  // looks for first, and the same guard is spelled the same way in execenv.js.
   if (!s.startsWith("/")) return s;
   for (const base of [cwd, alsoInside]) {
     if (base && s.startsWith(base)) return s.slice(base.length).replace(/^\/+/, "");
