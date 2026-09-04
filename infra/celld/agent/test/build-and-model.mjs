@@ -8,6 +8,11 @@
 // And build.mjs chooses between two provider sets by rewriting one bare
 // specifier. A mistake there is invisible until someone flips a config value —
 // the build succeeds, the wrong providers ship.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=15
+
 import { readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { scriptedStream } from "../src/scripted.js";

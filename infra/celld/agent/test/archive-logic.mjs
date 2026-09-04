@@ -8,6 +8,11 @@
 // The transcript is now kept and the context is a WINDOW over it. These claims
 // are about the seam: the model must see only the window, /history must be able
 // to show everything, and the archive must not grow without bound.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=24
+
 import { installWorkerGlobals, makeCell } from "./cell-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 

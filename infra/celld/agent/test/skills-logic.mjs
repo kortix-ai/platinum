@@ -8,6 +8,11 @@
 // broken skills directory can take a turn down with it.
 //
 // Driven through the SHIPPED BUNDLE (dist/worker.js) over a real daemon.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=22
+
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { installWorkerGlobals, makeCell } from "./cell-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

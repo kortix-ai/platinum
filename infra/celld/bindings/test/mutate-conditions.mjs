@@ -30,9 +30,18 @@ import { UNAUDITED, canary, suitesFor } from "./suite-map.mjs";
 // forty-odd conditions in r2.js were reported as survivors when nothing that
 // covers them had been run. Derived from imports now, per file, which also
 // means mutating html-selector.js runs html-logic and nothing else.
+// An optional substring filter over the file name, so one file can be audited
+// on its own. Auditing the whole package rebuilds and re-runs the suites once
+// per conditional, which is minutes; attacking a single file should not be.
+const ONLY = process.argv.slice(2).filter((a) => !a.startsWith("-")).join(" ").toLowerCase();
 const TARGETS = readdirSync(HERE)
   .filter((f) => f.endsWith(".js") && !UNAUDITED.includes(f))
+  .filter((f) => !ONLY || f.toLowerCase().includes(ONLY))
   .map((f) => `${HERE}${f}`);
+if (ONLY && TARGETS.length === 0) {
+  console.error(`no source matches ${JSON.stringify(ONLY)}`);
+  process.exit(2);
+}
 
 /** Every `if (` at the start of a statement, with the span of its condition. */
 function conditionSpans(src) {

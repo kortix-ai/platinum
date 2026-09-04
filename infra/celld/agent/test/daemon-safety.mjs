@@ -8,6 +8,11 @@
 //
 // Runs in-process against the real createDaemon(). No Docker, no cell, no
 // bucket — this is HTTP and a filesystem, and both are here.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=21
+
 import { mkdir, rm, symlink, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

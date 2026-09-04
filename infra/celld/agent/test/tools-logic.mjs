@@ -14,6 +14,11 @@
 //
 // So this file mutates a scratch file, not a source, and checks what the tool
 // actually did to it.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=53
+
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

@@ -16,6 +16,12 @@
 // undefined that surfaces later as `env.SESSIONS.get is not a function`. And
 // that one Durable Object class really can serve three store kinds without
 // them colliding, which is the design the whole deployment story rests on.
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=36
+
 import { PlatinumStore } from "../platinum-store.js";
 import { bindingsFor, withPlatinumBindings } from "../runtime.js";
 import { MANIFEST_VAR, STORE_BINDING } from "../wrangler.js";

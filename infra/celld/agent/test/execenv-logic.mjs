@@ -4,6 +4,11 @@
 // [{oldText, newText}]} instead of making the model reproduce a whole file to
 // change one line. This drives the actual tool from pi against the actual
 // daemon, in-process, and asserts the file really changed.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=37
+
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-agent-core";
 import { remoteExecutionEnv } from "../src/execenv.js";
 import { rm, mkdir, readFile } from "node:fs/promises";

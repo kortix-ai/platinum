@@ -7,6 +7,11 @@
 // and another to confirm.
 //
 // It is pure logic. Here it takes two seconds and no container.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=76
+
 import { createServer } from "node:http";
 import { makeCell, makeNamespace, installWorkerGlobals } from "./cell-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

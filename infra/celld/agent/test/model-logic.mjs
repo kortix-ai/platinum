@@ -13,6 +13,11 @@
 // Both provider sets are tested, because build.mjs picks between them and a
 // mistake in the one you are not using is invisible until someone flips a config
 // value.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=29
+
 import * as all from "../src/providers.all.js";
 import * as slim from "../src/providers.slim.js";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

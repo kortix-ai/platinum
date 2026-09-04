@@ -52,7 +52,12 @@ run() {
     # two-line run, and nothing said a word. This is the other half.
     local ran want
     ran=$(grep -cE '^  ok|PASS' "$log")
-    want=$(grep -m1 -oE '^EXPECTED_PASSES=[0-9]+' "${SUITE_FILE:-/dev/null}" 2>/dev/null | cut -d= -f2)
+    # A comment prefix is allowed because a .mjs suite cannot carry a bare
+    # assignment — under ESM's strict mode `EXPECTED_PASSES=67` at top level is
+    # a ReferenceError. The seven .mjs suites declared nothing at all until this
+    # accepted `// EXPECTED_PASSES=`, so an exit partway through any of them was
+    # invisible; the anchored pattern silently matched none of them.
+    want=$(grep -m1 -oE '^(//|#)? *EXPECTED_PASSES=[0-9]+' "${SUITE_FILE:-/dev/null}" 2>/dev/null | cut -d= -f2)
     if [ -n "$want" ] && [ "$ran" -ne "$want" ]; then
       RESULTS+=("  ${name}  INCOMPLETE: ${ran} of ${want} claims ran")
       FAILED=$((FAILED + 1))

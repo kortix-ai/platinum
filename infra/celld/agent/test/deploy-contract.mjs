@@ -13,6 +13,11 @@
 // What it cannot check: that Platinum accepts the spec, that the cell boots,
 // that celld reaches the bucket through the host gateway. Those need an
 // environment with the cell runtime on it, and saying so is the point.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=15
+
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, copyFileSync } from "node:fs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

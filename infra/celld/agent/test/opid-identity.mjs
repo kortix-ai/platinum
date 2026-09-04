@@ -13,6 +13,11 @@
 // The worker builds a fresh tool set per turn (toolsFor is called inside the
 // turn), so "each env starts its counter at zero" is the real configuration,
 // not a hypothetical one. These claims drive it exactly that way.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=17
+
 import { createBashTool } from "@earendil-works/pi-agent-core";
 import { mkdir, rm } from "node:fs/promises";
 import { piTools } from "../src/pitools.js";

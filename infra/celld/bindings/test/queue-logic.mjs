@@ -11,6 +11,12 @@
 //
 // Backwards, either one is a data-loss bug that only appears under failure,
 // which is the condition nobody tests by hand. Both directions are claimed here.
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=50
+
 import { handleQueueDelivery, queueProducer } from "../queue.js";
 import { QueueStore } from "../queue-store.js";
 import { makeNamespace } from "./do-harness.mjs";

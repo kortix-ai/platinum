@@ -10,6 +10,11 @@
 // The wire is: pi names it `abortSignal` in ExecOptions (NOT `signal`, which is
 // what made this a silent no-op), the env passes it to fetch, the connection
 // drops, and the daemon kills the process group.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=21
+
 import { mkdir, rm, stat } from "node:fs/promises";
 import { piTools } from "../src/pitools.js";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

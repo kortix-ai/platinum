@@ -8,6 +8,11 @@
 // These claims are written once and run against BOTH backends, because parity
 // is the property being tested. A guarantee that holds only where it was
 // convenient to implement is not a guarantee.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=55
+
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";

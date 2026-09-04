@@ -136,16 +136,33 @@ const CHECKS = [
     from: "      try { ws.send(payload); } catch { /* closing; the runtime will drop it */ }",
     to: "      try { void payload; } catch { /* closing; the runtime will drop it */ }" },
 
-  { claim: "the meter is in SQLite, so it survives object storage", expect: new RegExp("meter did not count"), suite: "eviction.sh",
-    file: "src/worker.js",
+  { claim: "the meter's write reaches SQLite, not just the call site", expect: new RegExp("meter did not count"),
+    suite: "eviction.sh", file: "src/worker.js",
     from: '      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",',
     to: '      "SELECT ? AS k, ? AS n, ? AS m",' },
+
+  // THE DURABILITY HALF, ON ITS OWN.
+  //
+  // The two entries above both stop the counting, so both fail at "the meter did
+  // not count" and neither one ever reaches the round-trip claim. That left the
+  // headline — THE COUNT SURVIVED THE ROUND TRIP THROUGH OBJECT STORAGE — pinned
+  // by nothing: it could have been deleted, or been vacuously true, and the
+  // suite would still have gone green under every mutant.
+  //
+  // This one counts normally and loses the table on rebuild, so 5 is read before
+  // the eviction and 0 after. Measured: it fails at the round-trip claim and NOT
+  // at "did not count", which is what makes the two halves separable.
+  { claim: "the counted requests survive the round trip through object storage",
+    expect: new RegExp("meter LOST counts across a real eviction"),
+    suite: "eviction.sh", file: "src/worker.js",
+    from: "    this.sql.exec(`CREATE TABLE IF NOT EXISTS meter (",
+    to: '    this.sql.exec("DROP TABLE IF EXISTS meter"); this.sql.exec(`CREATE TABLE IF NOT EXISTS meter (' },
 ];
 
 /**
  * Prune the cells this run creates.
  *
- * Nine entries, each a full e2e or eviction run, each making its own cells and
+ * Thirteen entries, each a full e2e or eviction run, each making its own cells and
  * leaving them. The bindings version of this file has to reset its store for
  * CORRECTNESS — its fixture uses a fixed name, and a mutant poisoned it. Here
  * every suite names its cell with $$ or $RANDOM, so nothing is poisoned and the
@@ -156,8 +173,18 @@ const CHECKS = [
  */
 const prune = async () => { await run(process.execPath, [`${HERE}clean-store.mjs`], { cwd: HERE }).catch(() => {}); };
 
+// An optional substring filter, so one entry can be re-verified in a minute
+// rather than re-running thirteen docker suites to check a single edit. No
+// argument means all of them, which is what CI and `npm run docker-guards` do.
+const ONLY = process.argv.slice(2).filter((a) => !a.startsWith("-")).join(" ").toLowerCase();
+const SELECTED = ONLY ? CHECKS.filter((c) => c.claim.toLowerCase().includes(ONLY)) : CHECKS;
+if (ONLY && SELECTED.length === 0) {
+  console.error(`no entry matches ${JSON.stringify(ONLY)}`);
+  process.exit(2);
+}
+
 const bad = [];
-for (const c of CHECKS) {
+for (const c of SELECTED) {
   process.stdout.write(`  ${c.claim.padEnd(58)} `);
   let out = "", code = 0;
   try {
@@ -182,7 +209,7 @@ await prune();
 
 console.log("");
 if (bad.length === 0) {
-  console.log(`  every one of the ${CHECKS.length} headline claims noticed its mutation.`);
+  console.log(`  every one of the ${SELECTED.length} headline claims noticed its mutation.`);
 } else {
   console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
   for (const b of bad) {

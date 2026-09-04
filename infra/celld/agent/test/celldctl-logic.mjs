@@ -9,6 +9,11 @@
 // stopped it coming back until this file existed.
 //
 // Pure logic: a JSON file in, a JSON file out. No Docker, no celld, no bucket.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=84
+
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

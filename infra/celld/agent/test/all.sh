@@ -100,7 +100,12 @@ run_suite() {
     # suite never got as far as noticing.
     local ran want
     ran=$(grep -cE 'PASS|^  ok' "$log")
-    want=$(grep -m1 -oE '^EXPECTED_PASSES=[0-9]+' "${SUITE_FILE:-/dev/null}" 2>/dev/null | cut -d= -f2)
+    # A comment prefix is accepted so a .mjs suite can declare one too: under
+    # ESM's strict mode a bare top-level `EXPECTED_PASSES=53` is a ReferenceError,
+    # so every .mjs suite here declared nothing and the anchored pattern matched
+    # only the five shell suites. Nineteen suites, 653 of the run's claims, had
+    # no count to check against.
+    want=$(grep -m1 -oE '^(//|#)? *EXPECTED_PASSES=[0-9]+' "${SUITE_FILE:-/dev/null}" 2>/dev/null | cut -d= -f2)
     if [ -n "$want" ] && [ "$ran" -ne "$want" ]; then
       RESULTS+=("$name  INCOMPLETE: $ran of $want claims ran")
       FAILED=$((FAILED + 1))

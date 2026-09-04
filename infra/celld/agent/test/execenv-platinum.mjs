@@ -7,6 +7,11 @@
 //
 // The stub's ROOT stands in for the sandbox's filesystem, so `cwd` is a path
 // under it — in the real sandbox it is /home/user inside the VM.
+// Read by test/all.sh. The suite's own tail line catches a section that ran
+// and produced nothing; it cannot catch an exit partway through, which skips
+// the tail entirely. This is the number that check compares against.
+// EXPECTED_PASSES=55
+
 import { createEditTool, createReadTool, createWriteTool, createBashTool } from "@earendil-works/pi-agent-core";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";

@@ -8,6 +8,12 @@
 //   remove() takes the children; removeAndKeepContent takes only the tags
 //   every matching handler runs, in registration order
 //   inside <script>, `<` is not markup
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=67
+
 import { HTMLRewriter } from "../html-rewriter.js";
 import { matches, parseSelector } from "../html-selector.js";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
@@ -37,6 +43,25 @@ out = await run(new HTMLRewriter().on("input", { element(el) {
 } }), `<input disabled>`);
 check("a bare attribute reads as the empty string, not null — as a browser reports it",
   out.includes('data-has="true"') && out.includes('data-val="&quot;&quot;"'), out);
+// AN ATTRIBUTE VALUE CANNOT BREAK OUT OF ITS ATTRIBUTE.
+//
+// setAttribute takes a value from the handler — which in real code means from a
+// request, a KV read, a database row. Re-serializing it without escaping the
+// quote ends the attribute early and everything after it is parsed as markup:
+// a stored-XSS hole opened by a rewriter the page owner added for something
+// else entirely.
+//
+// This is asserted here because nothing asserted it. Deleting the quote from
+// escapeHtml used to be caught only by the bare-attribute claim above, and only
+// by accident: that claim round-trips JSON.stringify("") through the document,
+// so its expected text happens to contain &quot;&quot;. Rewrite it to compare
+// getAttribute directly — a reasonable edit, since attributes are what it is
+// about — and the hole opens with every suite still green.
+out = await run(new HTMLRewriter().on("a", { element(el) { el.setAttribute("title", '" onmouseover="alert(1)'); } }),
+  `<a href="/x">link</a>`);
+check("AN ATTRIBUTE VALUE IS ESCAPED, so it cannot close the quote and inject markup",
+  out.includes("&quot; onmouseover=&quot;alert(1)") && !out.includes('onmouseover="alert'), out);
+
 out = await run(new HTMLRewriter().on("*", { element(el) { el.setAttribute("n", [...el.attributes].length.toString()); } }),
   `<p a="1" b="2"></p>`);
 check("attributes is iterable as [name, value] pairs", out.includes('n="2"'), out);

@@ -10,6 +10,12 @@
 //   get() has a body, head() does not, and both carry the same metadata
 //   `uploaded` is a Date, `etag` is unquoted and `httpEtag` is quoted
 //   list() reports `truncated` and `delimitedPrefixes`, not S3's spelling
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=86
+
 import { createServer } from "node:http";
 import { r2Bucket } from "../r2.js";
 import { signRequest } from "../sigv4.js";

@@ -5,6 +5,12 @@
 // key it accepts survives, and anything that cannot be carried across is said
 // out loud rather than dropped. A silent drop is the worst outcome — the Worker
 // deploys and then fails at the first use of a binding nobody said was missing.
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=39
+
 import { KEY_SETS, MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
 import { parseJsonc } from "../build.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";

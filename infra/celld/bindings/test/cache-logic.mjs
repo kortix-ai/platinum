@@ -5,6 +5,12 @@
 // a cache that quietly accepts a response carrying Set-Cookie will serve one
 // user's session to another. Every throw below is a documented Cloudflare
 // behaviour.
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=30
+
 import { makeCaches } from "../cache.js";
 import { CacheStore } from "../cache-store.js";
 import { makeNamespace } from "./do-harness.mjs";

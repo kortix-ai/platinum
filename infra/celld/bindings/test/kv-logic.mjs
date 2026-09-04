@@ -9,6 +9,12 @@
 // list_complete is spelled the way the caller destructures it.
 //
 // Every claim below is a documented Cloudflare behaviour, not an invention.
+// EXPECTED_PASSES is read by test/all.sh. A suite's own tail line catches a
+// section that ran and produced nothing; it cannot catch an exit partway
+// through, because that skips the tail. This is the other half, and the shell
+// suites already declared it — the .mjs ones did not.
+// EXPECTED_PASSES=63
+
 import { kvNamespace } from "../kv.js";
 import { KVStore, prefixEnd } from "../kv-store.js";
 import { makeNamespace } from "./do-harness.mjs";
