@@ -4,7 +4,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { bumpRequests, flushRequestUsage, pendingRequests } from './requestMeter';
 import { setConfig, K } from './config';
-import { getSandboxUsage } from './billing';
+import { getSandboxUsage, getOrgUsageSeries } from './billing';
 
 // A REQUEST IS BILLED ONCE. Counted at the proxy, flushed by the sampler as a
 // `sandbox.requests` event priced by pricing.requests_micros, and visible in
@@ -52,6 +52,12 @@ dbTest('the sandbox usage view shows the requests and their cost', async () => {
   const u = await getSandboxUsage(orgId, sbxId);
   expect(u.requests).toBe(3);
   expect(u.cost_breakdown_usd.requests).toBeCloseTo(21 / 1_000_000, 9);
+});
+
+dbTest('and the usage time series carries them per bucket — the dashboard chart has a Requests metric to draw', async () => {
+  const series = await getOrgUsageSeries(orgId, Date.now() - 60 * 60 * 1000, 'hour');
+  const total = series.points.reduce((n: number, p: any) => n + Number(p.requests ?? 0), 0);
+  expect(total).toBe(3);
 });
 
 dbTest('with billing disabled nothing accumulates — not even in memory, so re-enabling cannot bill the gap', async () => {

@@ -4754,6 +4754,9 @@ const USAGE_METRICS = [
   { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
+  { key: 'requests', label: 'Requests', field: 'requests', color: '#d97706',
+    axis: v => usageShortNum(v),
+    tip:  v => Number(v).toLocaleString() + ' requests' },
 ];
 function usageShortNum(v) {
   v = Number(v) || 0;

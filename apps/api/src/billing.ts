@@ -965,6 +965,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            -- MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds. Keep both.
            COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
                              WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
+           COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
            COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                              ELSE quantity * unit_price_micros END), 0) AS micros
@@ -981,6 +982,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
       bucket: new Date(r.bucket).toISOString(),
       cpu_seconds: Number(r.cpu_seconds ?? 0),
       ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
+      requests: Number(r.requests ?? 0),
       cost_usd: +(Number(r.micros ?? 0) / 1_000_000).toFixed(6),
     })),
   };
