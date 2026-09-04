@@ -36,13 +36,20 @@ BACKUP=$(mktemp); cp "$MAIN" "$BACKUP"
 restore() { cp "$BACKUP" "$MAIN"; rm -f "$CONF/sbx.caddy"; }
 
 # 1. the global option: Caddy refuses on-demand issuance without a permission endpoint.
+#    The global block is the FIRST BLOCK, not the first byte: a real Caddyfile
+#    opens with comments (Development's does — the first deploy prepended a
+#    second global block and Caddy refused: "server block without any key is
+#    global configuration, and if used, it must be first"). So: the first line
+#    that is neither blank nor a comment decides. `{` → add inside it. Anything
+#    else → a new global block goes right before it, after the comments.
 if ! grep -qE "^\s*on_demand_tls" "$MAIN"; then
-  if [ "$(head -c1 "$MAIN")" = "{" ]; then
-    # insert inside the existing global block, right after its opening brace
-    awk 'NR==1 && $0 ~ /^\{/ { print; print "\ton_demand_tls {"; print "\t\task '"$ASK"'"; print "\t}"; next } { print }' "$MAIN" > "$MAIN.new" && mv "$MAIN.new" "$MAIN"
-  else
-    { printf '{\n\ton_demand_tls {\n\t\task %s\n\t}\n}\n\n' "$ASK"; cat "$BACKUP"; } > "$MAIN"
-  fi
+  awk -v ask="$ASK" '
+    BEGIN { done = 0 }
+    !done && ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) { print; next }
+    !done && $0 ~ /^[[:space:]]*\{[[:space:]]*$/ { print; print "\ton_demand_tls {"; print "\t\task " ask; print "\t}"; done = 1; next }
+    !done { print "{"; print "\ton_demand_tls {"; print "\t\task " ask; print "\t}"; print "}"; print ""; print; done = 1; next }
+    { print }
+  ' "$MAIN" > "$MAIN.new" && mv "$MAIN.new" "$MAIN"
 fi
 
 # 2. the site block, one wildcard per region label plus the bare domain.
