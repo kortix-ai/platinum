@@ -106,6 +106,8 @@ export function translate(input, options = {}) {
       maxBatchSize: c.max_batch_size ?? 10,
       maxBatchTimeout: c.max_batch_timeout ?? 5,
       maxRetries: c.max_retries ?? 3,
+      // Cloudflare's default wait before a retried message is visible again.
+      retryDelaySeconds: c.retry_delay ?? 0,
       deadLetterQueue: c.dead_letter_queue,
     });
   }

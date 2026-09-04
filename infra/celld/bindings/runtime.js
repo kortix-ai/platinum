@@ -76,6 +76,7 @@ export function bindingsFor(env) {
     out[p.binding] = queueProducer(scoped(store, "queue"), p.queue, {
       maxBatchSize: consumer.maxBatchSize,
       maxRetries: consumer.maxRetries,
+      retryDelaySeconds: consumer.retryDelaySeconds,
     });
   }
 
