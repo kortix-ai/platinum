@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { commentMask } from "../../tools/js-mask.mjs";
+import { countClaims, verdict } from "../../tools/mutant.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
 const run = promisify(execFile);
@@ -204,6 +205,64 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
     inComment === 1 && where[0]?.startsWith("r2.js:"), `${inComment} masked: ${where.join(", ")}`);
   check("and the other several hundred are code the auditors will still mutate",
     total - inComment > 200, `${total - inComment} auditable conditionals`);
+}
+
+// ── the verdict on a mutant, which I got wrong four times by hand ───────────
+// Every one of those was a throwaway wrapper around mutate.mjs, and every one
+// reported something false in the same direction: something did not run, and
+// the silence was read as a result. The classification is a function now, and
+// these are the four shapes it exists to tell apart — including the two that a
+// hand-rolled wrapper collapses into "pass".
+{
+  const E = String.fromCharCode(27);
+  const colour = (t) => `${E}[32m${t}${E}[0m`;
+
+  const caught = verdict({ code: 1, output: "  ok    one\n  FAIL  two\n\n  1 failure(s)\n" });
+  check("a run where a claim failed is CAUGHT, and names the claim",
+    caught.outcome === "caught" && /two/.test(caught.detail), JSON.stringify(caught));
+
+  const survived = verdict({ code: 0, output: "  ok    one\n  ok    two\n" });
+  check("a run where every claim passed is SURVIVED, with the count",
+    survived.outcome === "survived" && survived.claims === 2, JSON.stringify(survived));
+
+  // 1. The anchor that never matched, which I reported as SURVIVED.
+  const anchor = verdict({ code: 2, output: "mutate: --from not found in x.js: nope\n" });
+  check("an anchor that did not match is ANCHOR, not survived — the suite never ran",
+    anchor.outcome === "anchor" && /not found/.test(anchor.detail), JSON.stringify(anchor));
+
+  // 2. The missing argument, so the command was a directory. Non-zero exit, no
+  //    claims — which I reported as "caught -> 0 claims".
+  const broken = verdict({ code: 1, output: "Error: Cannot find module '/x/test/'\n" });
+  check("a command that failed WITHOUT producing a claim is SILENT, never caught",
+    broken.outcome === "silent", JSON.stringify(broken));
+
+  // 3. And the same shape with a zero exit — the one that looks most like a pass.
+  const quiet = verdict({ code: 0, output: "v22.15.0\n" });
+  check("a command that produced no claims at all is SILENT even when it exits 0",
+    quiet.outcome === "silent" && quiet.claims === 0, JSON.stringify(quiet));
+
+  // The case none of my four wrappers even had a branch for: claims RAN and all
+  // of them passed, and the process still exited non-zero — a suite that threw
+  // in teardown, or a runner that failed after the last claim. Calling that
+  // "caught" would credit the mutant with a failure that never happened.
+  const brokeAfter = verdict({ code: 1, output: "  ok    one\n  ok    two\n" });
+  check("a run whose claims all PASSED but which exited non-zero is SILENT, not caught",
+    brokeAfter.outcome === "silent" && brokeAfter.claims === 2, JSON.stringify(brokeAfter));
+
+  // 4. The colour codes. A counter that does not strip them sees no claims,
+  //    which lands back on SILENT and reads as "proved nothing".
+  const coloured = verdict({ code: 1, output: `  ${colour("FAIL")}  a coloured claim\n` });
+  check("ANSI colour does not hide a claim — this is what made seven claims read as none",
+    coloured.outcome === "caught" && /a coloured claim/.test(coloured.detail), JSON.stringify(coloured));
+
+  // Both packages' styles, since the bindings print `ok` and the shell suites
+  // print `PASS`.
+  const styles = countClaims("  ok    node style\n  PASS  shell style\n  FAIL  shell failure\n");
+  check("claims are counted in both the node and shell styles",
+    styles.claims === 3 && styles.failed === 1, JSON.stringify(styles));
+  check("and prose that merely contains the word is not a claim",
+    countClaims("this line says FAIL in the middle\nok, done\n").claims === 0,
+    JSON.stringify(countClaims("this line says FAIL in the middle\nok, done\n")));
 }
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the tools the other claims rest on: ${claims} claims`);

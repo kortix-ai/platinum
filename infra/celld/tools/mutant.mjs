@@ -1,0 +1,86 @@
+#!/usr/bin/env node
+// RUN ONE MUTANT AND SAY WHAT ACTUALLY HAPPENED.
+//
+// mutate.mjs applies the mutation and restores the file. What it does not do is
+// interpret the result, and that interpretation is where this session went
+// wrong four separate times — every one a throwaway shell wrapper written
+// fresh, and every one reporting something false:
+//
+//   an anchor that did not match, reported as "SURVIVED" — the suite never ran
+//   a missing argument, so the command was `node test/` (a directory), reported
+//     as "caught -> 0 claims"
+//   a claim counter whose regex did not allow for ANSI colour, so a suite that
+//     printed seven claims read as "produced no claims"
+//   a helper whose subprocess never started, whose empty output then satisfied
+//     a claim about what that output must not contain
+//
+// The shape is always the same: something did not run, and silence was read as
+// a result. So the classification lives here, in the repo, with claims on it,
+// rather than being retyped under time pressure.
+//
+// FOUR OUTCOMES, and the middle two are the ones a hand-rolled wrapper elides:
+//
+//   anchor    the mutation was never applied (mutate.mjs exits 2). Proves
+//             nothing about the guard.
+//   silent    the command ran and produced NO claims at all. Proves nothing
+//             either — and looks exactly like a pass to anything counting
+//             failures.
+//   survived  claims ran, none failed. The guard is not covered.
+//   caught    claims ran and at least one failed. The guard is covered, and the
+//             failing claim is named.
+//
+// Usage:
+//   node tools/mutant.mjs --file F --from STR --to STR [--build CMD] -- cmd args...
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+const HERE = new URL(".", import.meta.url).pathname;
+
+const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g");
+const strip = (s) => String(s ?? "").replace(ANSI, "");
+
+/** Claim lines look like `  ok  name` or `  PASS name`, in either package's style. */
+export const countClaims = (output) => {
+  const lines = strip(output).split("\n");
+  const claims = lines.filter((l) => /^\s{1,4}(ok|PASS|FAIL)\s/.test(l));
+  const failed = claims.filter((l) => /^\s{1,4}FAIL\s/.test(l));
+  return { claims: claims.length, failed: failed.length, first: (failed[0] ?? "").trim() };
+};
+
+/**
+ * Classify a completed mutation run.
+ *
+ * `code` is mutate.mjs's exit status: 2 means it refused (a bad anchor), and
+ * anything else is the command's own. A command that fails WITHOUT producing a
+ * claim has not caught anything — it has broken, and saying so is the whole
+ * point of this file.
+ */
+export function verdict({ code, output }) {
+  if (code === 2) {
+    const said = strip(output).split("\n").find((l) => l.startsWith("mutate:"));
+    return { outcome: "anchor", detail: said ?? "the anchor did not match", claims: 0, failed: 0 };
+  }
+  const { claims, failed, first } = countClaims(output);
+  if (claims === 0) return { outcome: "silent", detail: `the command produced no claims (exit ${code})`, claims, failed };
+  if (code === 0 && failed === 0) return { outcome: "survived", detail: `${claims} claims ran, none failed`, claims, failed };
+  if (failed === 0) return { outcome: "silent", detail: `exit ${code} but no claim failed — the run broke rather than catching anything`, claims, failed };
+  return { outcome: "caught", detail: first, claims, failed };
+}
+
+if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop())) {
+  const argv = process.argv.slice(2);
+  let out = "", code = 0;
+  try {
+    const r = await run(process.execPath, [`${HERE}mutate.mjs`, ...argv], { maxBuffer: 64 * 1024 * 1024 });
+    out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  } catch (e) {
+    out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+    code = typeof e.code === "number" ? e.code : 1;
+  }
+  const v = verdict({ code, output: out });
+  console.log(`${v.outcome.toUpperCase().padEnd(9)} ${v.detail}`);
+  // Only `caught` is a good outcome for a mutant. `anchor` and `silent` are
+  // tool failures, and exit 2 so a script cannot mistake either for a result.
+  process.exit(v.outcome === "caught" ? 0 : v.outcome === "survived" ? 1 : 2);
+}
