@@ -35,7 +35,7 @@ export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
 // that charges for what it does. Building it means counting at the gateway,
 // reporting on the heartbeat and metering in the CP, and none of that exists.
 // Until it does, no entry may claim it.
-export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram', 'storage'];
+export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram', 'storage', 'requests'];
 
 // The host-side executor that can run a runtime. A host advertises which
 // runnerKinds it supports (hostRunnerKinds); the scheduler places a sandbox
@@ -244,7 +244,7 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     // the right model for a runtime whose cells hibernate to nothing, and it is
     // one of the things that must be built before the operator flag is turned
     // on. It is not built.
-    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage', 'requests'] },
     capabilities: {
       exec: false, pty: false, files: false, snapshot: false, pauseResume: true,
       volumes: false, gpu: false, resize: false, customImage: false,
