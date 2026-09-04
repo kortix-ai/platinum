@@ -78,6 +78,16 @@ var ErrEncodedChunkCacheMiss = fs.ErrNotExist
 // errors.ErrUnsupported). Same reasoning as ErrEncodedChunkCacheMiss above:
 // attribution needs to tell "never attempted" from "attempted and failed"
 // without importing the cache package.
+//
+// That said, matching errors.ErrUnsupported via errors.Is does not itself
+// prove "never granted L2": since Go 1.21, syscall.Errno.Is aliases
+// ENOTSUP/EOPNOTSUPP/ENOSYS onto errors.ErrUnsupported, so a genuine
+// transport error carrying one of those underneath (a url.Error/net.OpError/
+// os.SyscallError chain, or the stdlib's http.ErrNotSupported) would also
+// match and get classified as "disabled" instead of a real error. This is a
+// known, accepted imprecision in classifyL2Err (see its comment) rather than
+// a guarantee this sentinel upholds — it is attribution-only and practically
+// unreachable on a Linux TCP client in this path.
 var ErrEncodedChunkCacheDisabled = errors.ErrUnsupported
 
 // sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
@@ -505,6 +515,14 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 }
 
 func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats) error {
+	// Seed the out-param before any return can happen, including the
+	// validation and follower-wait failures below that never reach the
+	// later `*stats = ...` assignments. Without this, those paths leave
+	// stats at its zero value and emit outcome="" — a label outside the
+	// documented set — instead of a valid "failed".
+	if stats != nil {
+		*stats = MaterializeStats{Outcome: materializeOutcomeFailed}
+	}
 	if bucket == "" {
 		bucket = m.bucket
 	}
@@ -901,8 +919,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
-			c.slotOcc.exit(time.Now())
-			c.slotWait.observe(time.Since(slotStart))
+			slotAcquired := time.Now()
+			c.slotOcc.exit(slotAcquired)
+			c.slotWait.observe(slotAcquired.Sub(slotStart))
 			defer func() { <-materializeInflight }()
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)

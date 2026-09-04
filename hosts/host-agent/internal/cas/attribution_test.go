@@ -592,6 +592,113 @@ func TestAttribution_MaterializeOutcomes(t *testing.T) {
 			t.Fatalf("parts sum = %d, want a shortfall below Chunks=%d on a failed run", sum, stats.Chunks)
 		}
 	})
+
+	// The three subtests below cover materializeFrom's early returns that
+	// predate any `*stats = MaterializeStats{...}` assignment in the function
+	// body: an invalid pinned manifest sha, and the two follower-wait bail-outs
+	// (ctx cancelled, timer fired). Before the fix these left stats at its zero
+	// value — Outcome == "" — which is not in the documented label set. Every
+	// case here must land on one of the four real constants instead.
+	t.Run("invalid pinned manifest sha never leaves Outcome empty", func(t *testing.T) {
+		r := newRig(t, "tpl-outcome-invalid-sha")
+		content := bytes.Repeat([]byte("bad-pin-content"), 100)
+		r.publish(content)
+
+		var stats MaterializeStats
+		err := r.m.MaterializeWith(context.Background(), MaterializeRequest{
+			Bucket: r.bucket, TemplateID: r.tplID, ManifestS3Key: r.manifest,
+			RootfsPath: r.rootfs, ExpectedSize: int64(len(content)),
+			ManifestSHA256: "not-a-valid-pinned-sha", Stats: &stats,
+		})
+		if err == nil {
+			t.Fatal("want an error from an invalid pinned manifest sha")
+		}
+		assertValidMaterializeOutcome(t, stats.Outcome)
+	})
+
+	t.Run("follower wait timing out never leaves Outcome empty", func(t *testing.T) {
+		t.Setenv("PT_CAS_MATERIALIZE_FOLLOWER_TIMEOUT_S", "1")
+		r := newRig(t, "tpl-outcome-follower-timeout")
+		content := bytes.Repeat([]byte{0x42}, ChunkSize) // exactly one chunk
+		r.publish(content)
+		// Holds the sole chunk GET open well past the 1s follower timeout, so
+		// the leader is still in flight when the follower gives up.
+		r.fake.delay = 3 * time.Second
+
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			leaderErrCh <- r.m.MaterializeWith(context.Background(), MaterializeRequest{
+				Bucket: r.bucket, TemplateID: r.tplID, ManifestS3Key: r.manifest,
+				RootfsPath: r.rootfs, ExpectedSize: int64(len(content)),
+			})
+		}()
+		time.Sleep(50 * time.Millisecond) // let the leader win the singleflight race
+
+		var stats MaterializeStats
+		err := r.m.MaterializeWith(context.Background(), MaterializeRequest{
+			Bucket: r.bucket, TemplateID: r.tplID, ManifestS3Key: r.manifest,
+			RootfsPath: r.rootfs, ExpectedSize: int64(len(content)), Stats: &stats,
+		})
+		if err == nil {
+			t.Fatal("want an error from a follower that timed out waiting on the leader")
+		}
+		assertValidMaterializeOutcome(t, stats.Outcome)
+
+		if lerr := <-leaderErrCh; lerr != nil {
+			t.Fatalf("leader materialize failed: %v", lerr)
+		}
+	})
+
+	t.Run("follower ctx cancellation never leaves Outcome empty", func(t *testing.T) {
+		r := newRig(t, "tpl-outcome-follower-cancel")
+		content := bytes.Repeat([]byte{0x24}, ChunkSize) // exactly one chunk
+		r.publish(content)
+		r.fake.delay = 2 * time.Second // keeps the leader in flight past the cancel
+
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			leaderErrCh <- r.m.MaterializeWith(context.Background(), MaterializeRequest{
+				Bucket: r.bucket, TemplateID: r.tplID, ManifestS3Key: r.manifest,
+				RootfsPath: r.rootfs, ExpectedSize: int64(len(content)),
+			})
+		}()
+		time.Sleep(50 * time.Millisecond) // let the leader win the singleflight race
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var stats MaterializeStats
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.m.MaterializeWith(ctx, MaterializeRequest{
+				Bucket: r.bucket, TemplateID: r.tplID, ManifestS3Key: r.manifest,
+				RootfsPath: r.rootfs, ExpectedSize: int64(len(content)), Stats: &stats,
+			})
+		}()
+		time.Sleep(20 * time.Millisecond) // let the follower actually reach the wait select
+		cancel()
+
+		err := <-errCh
+		if err == nil {
+			t.Fatal("want an error from a follower whose ctx was cancelled while waiting")
+		}
+		assertValidMaterializeOutcome(t, stats.Outcome)
+
+		if lerr := <-leaderErrCh; lerr != nil {
+			t.Fatalf("leader materialize failed: %v", lerr)
+		}
+	})
+}
+
+// assertValidMaterializeOutcome fails the test unless outcome is one of the
+// four documented MaterializeStats.Outcome labels — in particular, not the
+// empty string a missed `*stats = ...` seed would leave behind.
+func assertValidMaterializeOutcome(t *testing.T, outcome string) {
+	t.Helper()
+	switch outcome {
+	case materializeOutcomeFresh, materializeOutcomeMaterialized, materializeOutcomeCoalesced, materializeOutcomeFailed:
+		return
+	default:
+		t.Fatalf("Outcome = %q, want one of fresh/materialized/coalesced/failed", outcome)
+	}
 }
 
 // TestAttribution_CancellationUnchanged reruns the shape of

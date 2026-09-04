@@ -201,6 +201,21 @@ const (
 // most hosts ungranted would report a fabricated L2 error rate. Order
 // matters only in that ErrUnsupported is checked first: a disabled client
 // never actually reaches the point of returning a miss or a timeout.
+//
+// The errors.Is(err, errors.ErrUnsupported) check is deliberately loose: it
+// only guarantees "this error, as constructed by this codebase's disabled
+// path, matches ErrUnsupported" — it does NOT guarantee "any error matching
+// ErrUnsupported proves the host was never granted L2". Since Go 1.21,
+// syscall.Errno.Is aliases ENOTSUP/EOPNOTSUPP/ENOSYS to errors.ErrUnsupported,
+// so a genuine transport error of that shape (e.g. a url.Error wrapping a
+// net.OpError wrapping an os.SyscallError for EOPNOTSUPP, or the stdlib's own
+// http.ErrNotSupported) would also match here and get misclassified as
+// l2Disabled instead of l2Error. This is a known, accepted imprecision, not a
+// guarantee this function upholds: it is practically unreachable on a Linux
+// TCP client talking to regionalcache (there is no local syscall boundary in
+// that path that would surface ENOTSUP/EOPNOTSUPP/ENOSYS), and this function
+// exists purely for operational attribution, not correctness — a misfire
+// here misattributes one histogram bucket, it never changes fetch behaviour.
 func classifyL2Err(err error) l2Outcome {
 	switch {
 	case errors.Is(err, errors.ErrUnsupported):
@@ -273,6 +288,20 @@ type MaterializeStats struct {
 	WallMS  int64  `json:"wall_ms"`
 	Chunks  int64  `json:"chunks"`
 
+	// Zeroed..Coalesced are per-materialization hit counters: a coalesced
+	// follower that shares a leader's chunk counts here (see consume), so
+	// L2Hit/S3Hit measure how many chunk *slots* in this materialize were
+	// served from each tier, including ones a follower never itself
+	// requested. A manifest that repeats one SHA at two offsets can
+	// therefore report L2Hit/S3Hit greater than L2Attempts/S3Attempts below
+	// — that is by design, not an accounting bug (see consume's coalesced
+	// early-return). Contrast with L2Attempts..S3Errors and the SlotWait/
+	// L2Get/S3Get/Fetch histograms further down, which are per-request:
+	// only the leader that actually made the call records into them, so a
+	// coalesced follower is invisible there. To recover the leader-only L2
+	// hit count implied by the per-request counters (e.g. to sanity-check
+	// L2Hit against real request volume), derive it rather than reading
+	// L2Hit directly: L2Get.Samples - L2Misses - L2Timeouts - L2Errors.
 	Zeroed    int64 `json:"zeroed"`
 	L1Clone   int64 `json:"l1_clone"`
 	L1Read    int64 `json:"l1_read"`
@@ -288,6 +317,17 @@ type MaterializeStats struct {
 	BytesS3    int64 `json:"bytes_s3"`
 	BytesTrash int64 `json:"bytes_trash"`
 
+	// L2Attempts counts real L2 requests the leader actually sent — see the
+	// per-materialization-vs-per-request note on L2Hit above. It is also
+	// inflated by circuit-breaker behaviour: regionalcache.Client.GetVerified
+	// returns ErrUnavailable without sending anything when the endpoint
+	// breaker is open, classifyL2Err maps that to l2Error, and consume counts
+	// it as both an attempt and an error. During an L2 brown-out, L2Attempts
+	// and L2Errors therefore measure breaker-open time as much as real
+	// request volume. The tell: those breaker-skip errors land in L2Get's
+	// near-zero-latency bucket (no request was ever sent), so a spike in
+	// L2Errors concentrated at <=1ms is breaker state, not the remote
+	// failing real requests.
 	L2Attempts int64 `json:"l2_attempts"`
 	L2Misses   int64 `json:"l2_misses"`
 	L2Timeouts int64 `json:"l2_timeouts"`
