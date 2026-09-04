@@ -153,6 +153,7 @@ const hintWarnCls = 'text-[10px] text-amber-400 leading-snug';
 const subLabelCls = 'text-[10px] uppercase tracking-wider text-zinc-600 md:whitespace-nowrap';
 
 export function SpawnSandboxModal({
+  runtimes = [],
   open,
   onClose,
   onCreated,
