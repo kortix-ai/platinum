@@ -13,7 +13,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=63
+// EXPECTED_PASSES=65
 
 import { kvNamespace } from "../kv.js";
 import { KVStore, prefixEnd } from "../kv-store.js";
@@ -116,6 +116,13 @@ check("bulk getWithMetadata is a Map of {value, metadata}",
 check("an empty key is rejected", /cannot be empty/.test(await threw(() => KV.get("")) ?? ""));
 check('"." is an illegal key name, as it is in Cloudflare', /Illegal key/.test(await threw(() => KV.put(".", "x")) ?? ""));
 check("a key over 512 bytes is rejected", /512/.test(await threw(() => KV.put("k".repeat(513), "x")) ?? ""));
+// AT the limit, not over it. Every limit claim in this file used to test only
+// the rejecting side, so `> MAX_KEY` could have been `>=` and nothing would
+// fail — a Worker whose key is exactly 512 bytes runs on Cloudflare and would
+// have thrown here. The boundary auditor found this; the claim pins it.
+await KV.put("k".repeat(512), "at-limit");
+check("a key of EXACTLY 512 bytes is accepted, as it is on Cloudflare",
+  (await KV.get("k".repeat(512))) === "at-limit");
 // The 25 MB value limit, documented and never exercised. Checked at the
 // boundary rather than with a token oversized value, so an off-by-one in the
 // comparison is visible.
@@ -276,6 +283,8 @@ check("a prefix only matches that prefix", (await KV.list({ prefix: "page:0" }))
     `missing ${JSON.stringify(wide.filter((k) => !everything.includes(k)))}`);
 }
 check("a limit outside 1..1000 is rejected", /between 1 and 1000/.test(await threw(() => KV.list({ limit: 0 })) ?? ""));
+check("and the endpoints 1 and 1000 are INSIDE it — the boundary is inclusive both ways",
+  Array.isArray((await KV.list({ limit: 1 })).keys) && Array.isArray((await KV.list({ limit: 1000 })).keys));
 check("list carries metadata when a key has it",
   (await KV.list({ prefix: "withmeta" })).keys[0].metadata.owner === "platinum");
 

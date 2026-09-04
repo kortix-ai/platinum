@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=50
+// EXPECTED_PASSES=55
 
 import { handleQueueDelivery, queueProducer } from "../queue.js";
 import { QueueStore } from "../queue-store.js";
@@ -99,12 +99,20 @@ check("with attempts incremented", attemptsSeen[1] === 2, JSON.stringify(attempt
 
 // ── max retries, then dead-lettered rather than dropped ─────────────────────
 consumer = async (batch) => { batch.retryAll(); };
+// THREE DELIVERIES FOR maxRetries: 3, AND EXACTLY THREE. This ran four times and
+// asserted `attempts >= 3`, which is true after four attempts as well — so the
+// `attempts >= maxRetries` boundary could have been `>`, giving every message
+// one extra delivery, with both claims below still green. A consumer that is
+// slow or expensive gets billed for that extra attempt, and a non-idempotent
+// one runs again. The boundary auditor found it; the count is exact now.
 let now = Date.now() + 1e6;
-for (let i = 0; i < 4; i++) { await deliver(now); now += 1000; }
+for (let i = 0; i < 3; i++) { await deliver(now); now += 1000; }
 const dl = await peek();
 check("a message that exhausts its retries leaves the queue", dl.depth === 0, JSON.stringify(dl.messages));
 check("AND IS RECORDED AS DEAD, not silently dropped — 'where did it go' has an answer",
-  dl.dead.length >= 1 && dl.dead[0].attempts >= 3, JSON.stringify(dl.dead));
+  dl.dead.length >= 1, JSON.stringify(dl.dead));
+check("after EXACTLY maxRetries attempts, not one more — the extra delivery is billed and re-runs the consumer",
+  dl.dead[0]?.attempts === 3, JSON.stringify(dl.dead));
 
 // ── batching, ordering and ackAll ───────────────────────────────────────────
 seen = [];
@@ -154,6 +162,30 @@ check("a message over 128 KB is rejected",
   /exceeds limit of 131072 bytes/.test(await threw(() => Q.send({ pad: "x".repeat(200_000) })) ?? ""));
 check("a batch over 100 messages is rejected",
   /100/.test(await threw(() => Q.sendBatch(Array.from({ length: 101 }, () => ({ body: {} })))) ?? ""));
+// THE ACCEPTING SIDE OF EVERY LIMIT. Each of these was `> MAX` and could have
+// been `>=` with no claim failing — which would reject a batch of exactly 100,
+// a 128 KiB message and a 12-hour delay, all of which Cloudflare accepts. Found
+// by the boundary auditor, which shifts a comparison by one and asks who cares.
+const BEFORE_LIMITS = (await peek()).depth;
+check("a batch of EXACTLY 100 messages is accepted",
+  (await threw(() => Q.sendBatch(Array.from({ length: 100 }, (_, i) => ({ body: { i } }))))) === null
+  && (await peek()).depth === BEFORE_LIMITS + 100);
+check("a delay of EXACTLY 43200 seconds (12 hours) is accepted",
+  (await threw(() => Q.send({ x: 1 }, { delaySeconds: 43_200 }))) === null);
+check("and a delay of exactly 0 is accepted, not treated as out of range",
+  (await threw(() => Q.send({ x: 1 }, { delaySeconds: 0 }))) === null);
+// THESE CLAIMS PUT 102 MESSAGES IN A QUEUE THE REST OF THE FILE SHARES, and the
+// first version left them there: a later claim asserts the queue ends empty and
+// it failed. Drained here rather than moved to the end of the file, because a
+// limit claim is worth more where the other limit claims are.
+consumer = async (batch) => batch.ackAll();
+// A far-future clock and a LOOP: deliver() moves one batch of maxBatch (10) per
+// call, and the 12-hour delay above is invisible until its visible_at passes.
+// Draining with `Date.now() + 1` once left 92 of the 102 behind.
+const FUTURE = Date.now() + 44_000 * 1000;
+for (let i = 0; i < 20 && (await peek()).depth > BEFORE_LIMITS; i++) await deliver(FUTURE);
+check("and the 102 messages those limits queued are drained again",
+  (await peek()).depth === BEFORE_LIMITS, JSON.stringify((await peek()).depth));
 check("a delay beyond 12 hours is rejected",
   /12 hours/.test(await threw(() => Q.send({}, { delaySeconds: 43_201 })) ?? ""));
 check("a negative delay is rejected", /Invalid delaySeconds/.test(await threw(() => Q.send({}, { delaySeconds: -1 })) ?? ""));

@@ -17,6 +17,7 @@
     "durability": "./test/e2e-durability.sh",
     "build": "node build.mjs",
     "runtime": "node test/runtime-logic.mjs",
-    "docker-guards": "node test/mutate-docker.mjs"
+    "docker-guards": "node test/mutate-docker.mjs",
+    "bounds": "node test/mutate-bounds.mjs"
   }
 }

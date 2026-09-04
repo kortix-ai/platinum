@@ -9,7 +9,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=39
+// EXPECTED_PASSES=40
 
 import { KEY_SETS, MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
 import { parseJsonc } from "../build.mjs";
@@ -52,6 +52,14 @@ check("consumer settings are carried across, renamed to the runtime's spelling",
   JSON.stringify(q.manifest.queues.consumers));
 check("A QUEUE ADDS A SERVICE BINDING BACK TO THE WORKER — without it delivery goes nowhere",
   q.config.services.some((s) => s.binding === SELF_BINDING && s.service === "app"), JSON.stringify(q.config.services));
+// AND NOT WHEN THERE ARE NO QUEUES. `producers.length > 0 || consumers.length > 0`
+// could have been `>= 0` — always true — and every claim stayed green: a config
+// with no queues at all would silently gain a service binding pointing the
+// Worker at itself. Nothing failed because nothing asked about the absence.
+const noq = translate({ ...base });
+check("a config with NO queues gets no self-service binding — the plumbing is not unconditional",
+  !(noq.config.services ?? []).some((s) => s.binding === SELF_BINDING),
+  JSON.stringify(noq.config.services ?? []));
 check("consumer defaults match Cloudflare's when unspecified",
   translate({ ...base, queues: { consumers: [{ queue: "q" }] } }).manifest.queues.consumers[0].maxBatchSize === 10);
 

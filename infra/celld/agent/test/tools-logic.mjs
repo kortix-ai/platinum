@@ -17,14 +17,14 @@
 // Read by test/all.sh. The suite's own tail line catches a section that ran
 // and produced nothing; it cannot catch an exit partway through, which skips
 // the tail entirely. This is the number that check compares against.
-// EXPECTED_PASSES=53
+// EXPECTED_PASSES=64
 
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { commentMask } from "../../tools/js-mask.mjs";
+import { commentMask, literalMask } from "../../tools/js-mask.mjs";
 import { countClaims, verdict } from "../../tools/mutant.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
 
@@ -165,6 +165,38 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
   check("and a suite that does not crash is passed through untouched",
     /ok    passes/.test(clean.out) && /FAIL  fails/.test(clean.out) && !/the suite threw/.test(clean.out),
     clean.out.slice(0, 160));
+}
+
+// ── js-mask: literalMask, which also masks strings, templates and regexes ───
+// OVER-masking is the dangerous direction here too, and more likely: a regex
+// misread as division swallows everything to the next slash, and the auditor
+// built on this then reports "0 survived" over code it never examined.
+{
+  const at = (src, needle) => {
+    const m = literalMask(src);
+    const i = src.indexOf(needle);
+    return i === -1 ? null : Boolean(m[i]);
+  };
+  // The exact construct js-mask's own comment names as the reason it did not
+  // try: a regex holding both a double and a single quote.
+  const HARD = `const re = /^([\\w-]+)(?:([~^$*|]?=)"?'?([^"']*)"?'?)?$/;\nif (a >= b) x();\n`;
+  check("a regex holding both quote characters is masked", at(HARD, "[~^$*|]") === true);
+  check("AND THE CODE AFTER IT IS NOT — the failure that would silently shrink an audit",
+    at(HARD, ">=") === false);
+  check("a division is not mistaken for a regex", at("const r = a / b; const c = 1 > 0;", ">") === false);
+  check("a regex after a return is a regex, not a division", at("return /a>b/.test(s);", "a>b") === true);
+  check("a string is masked", at('const s = "a > b";', "a > b") === true);
+  check("a template literal's text is masked", at("const s = `a > b`;", "a > b") === true);
+  check("but its ${} substitution is code again",
+    at("const s = `x${ a > b }y`;", "a > b") === false);
+  check("a nested template inside a substitution still closes correctly",
+    at("const s = `a${ `b${ c }d` }e`; const t = 1 > 0;", "1 > 0") === false);
+  check("a character class containing a slash does not end the regex early",
+    at("const r = /[/]>/; const t = 2 > 1;", "2 > 1") === false);
+  check("an escaped quote does not end a string early",
+    at('const s = "a\\"b > c"; const t = 3 > 2;', "3 > 2") === false);
+  check("comments are masked by literalMask too, so it is a superset of commentMask",
+    at("// x > y\n", "x > y") === true);
 }
 
 // ── js-mask: mask comments, and nothing else ────────────────────────────────

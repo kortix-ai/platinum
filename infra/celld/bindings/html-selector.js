@@ -114,6 +114,12 @@ export function matches(parts, stack) {
     const next = new Array(stack.length).fill(false);
     let anyBefore = false; // OR of prev[0 .. si-1], maintained as si advances
     for (let si = 0; si < stack.length; si++) {
+      // The marker has to sit within five lines of the operator it explains,
+      // which is why it is last rather than first: the auditor reads the lines
+      // immediately above the mutation site, and an explanation further up is
+      // not found. It reported this boundary as unpinned twice for that reason.
+      //
+      // AUDIT-EQUIVALENT: si > 0 only avoids reading prev[-1], which is undefined and falsy anyway, and the answer is compared with === true.
       next[si] = matchesSimple(stack[si], parts[pi].conds)
         && (child ? si > 0 && prev[si - 1] : anyBefore);
       anyBefore = anyBefore || prev[si];
