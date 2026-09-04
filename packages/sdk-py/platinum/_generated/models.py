@@ -917,6 +917,7 @@ class SandboxState(BaseModel):
     cpu: int
     ramMb: int
     diskGb: int
+    runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     vsockCid: int | None = None
     internalIp: str | None = None
     exposedPorts: list[int] | None = None
