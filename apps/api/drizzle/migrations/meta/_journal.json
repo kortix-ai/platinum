@@ -484,6 +484,13 @@
       "when": 1788532120732,
       "tag": "0068_schema_snapshot_resync",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1788546609147,
+      "tag": "0069_sandbox_worker",
+      "breakpoints": true
     }
   ]
 }

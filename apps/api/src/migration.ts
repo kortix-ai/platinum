@@ -563,7 +563,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       // holding the SOURCE host's credential and the target's gateway answers
       // 403 to every storage request. This is the cross-host path those fields
       // exist for.
-      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId },
+      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -594,7 +594,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
         // reason: if the agent restarted between the stop and this, the identity
         // is gone from memory and only these two fields bring it back.
         await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
-          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId } });
+          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

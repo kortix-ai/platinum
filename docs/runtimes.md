@@ -80,3 +80,7 @@ A `cell` is a V8 isolate with a private SQLite database. The database replicates
 A cell does not run commands, open a terminal, or expose a filesystem. Read `capabilities` on `GET /v1/runtimes` for the current list.
 
 The `cell` runtime is switched off by default. An operator enables it per environment with the `flags.cell_runtime_enabled` setting.
+
+## Workers are folders
+
+A cell reads one deployment from the root of its storage prefix, so the org prefix alone would mean one Worker per org and every cell in the org serving it. `POST /v1/sandboxes {"runtime": "cell", "worker": "<name>"}` roots the cell at `workers/<name>/` under the org prefix instead — its own `deploy/`, `cells/` and `fleet/`. A name is one plain path segment (`[a-z0-9-]`, 1–63 characters, not starting with `-`); `worker` on any other runtime is refused with `worker_requires_cell`. `GET /v1/sandboxes?worker=<name>` lists that Worker's cells, and every sandbox carries `worker` (null = the org root).

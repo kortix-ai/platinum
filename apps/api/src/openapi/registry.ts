@@ -122,6 +122,7 @@ export const COMPONENTS: Record<string, JSON> = {
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
+      worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
@@ -1197,7 +1198,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
   ],
   'GET /v1/sandboxes': [
-    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'),
+    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/volumes': [q('include_deleted'), q('include_deleting')],
   'GET /v1/volumes/by-name': [q('name', 'string', true)],
