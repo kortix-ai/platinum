@@ -23,9 +23,16 @@ RESULTS=()
 # Deliberately not everything. wrangler.json is rewritten by the suites
 # themselves, dist/ is rebuilt, agent.config.json is written and restored by
 # celldctl-logic — hashing those would report drift on every clean run.
+#
+# Which is exactly what the first version did: the pattern was anchored at the
+# top level, so test/fixture-app/.platinum-build — 15 generated files the e2e
+# rebuilds every run — was hashed, and a clean bindings sweep declared itself
+# NOT ATTRIBUTABLE. A guard that fires when nothing is wrong is a guard someone
+# turns off, and I had written that sentence one commit before shipping it.
 tree_hash() {
   find . -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.sh' -o -name '*.py' \) \
-    -not -path './node_modules/*' -not -path './dist/*' -not -path './.platinum-build/*' 2>/dev/null \
+    -not -path '*/node_modules/*' -not -path '*/dist/*' -not -path '*/.platinum-build/*' \
+    -not -path '*/.next/*' -not -path '*/fixture-app/*' 2>/dev/null \
     | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1
 }
 TREE_BEFORE=$(tree_hash)

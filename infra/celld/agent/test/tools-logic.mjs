@@ -260,6 +260,26 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
   check("while an exit of 2 that mutate.mjs explains IS an anchor failure",
     refused.outcome === "anchor", JSON.stringify(refused));
 
+  // TWO THINGS BUILT TWO ROUNDS APART, and the interaction between them.
+  //
+  // The suites count their own claims now, so a mutation that makes one stop
+  // early trips that count instead of failing a claim — INCOMPLETE, and no FAIL
+  // line anywhere. This file called that "silent: the run broke rather than
+  // catching anything". The suite had not broken. It had noticed that claims
+  // went missing, which is precisely what the count is for, and calling it
+  // silent would have read as "no coverage here" for a guard that has it.
+  const short = verdict({ code: 1, output: `  ${colour("PASS")} one\n  ${colour("INCOMPLETE")} 2 claims ran, expected 7\n` });
+  check("a suite that stops early is CAUGHT — the missing claims are the failure",
+    short.outcome === "caught" && /expected 7/.test(short.detail), JSON.stringify(short));
+  const viaRunner = verdict({ code: 1, output: "  crash  INCOMPLETE: 2 of 7 claims ran\n\n  1 suite(s) failed\n" });
+  check("and so is the same thing reported by all.sh rather than by the suite",
+    viaRunner.outcome === "caught" && /2 of 7/.test(viaRunner.detail), JSON.stringify(viaRunner));
+
+  // The other new signal, which must NOT be read as a result either way.
+  const moved = verdict({ code: 1, output: "  ok    a claim\n\n  NOT ATTRIBUTABLE the sources or suites changed while this ran\n" });
+  check("a run whose tree changed underneath it is UNATTRIBUTABLE, not survived and not caught",
+    moved.outcome === "unattributable", JSON.stringify(moved));
+
   // 4. The colour codes. A counter that does not strip them sees no claims,
   //    which lands back on SILENT and reads as "proved nothing".
   const coloured = verdict({ code: 1, output: `  ${colour("FAIL")}  a coloured claim\n` });

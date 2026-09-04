@@ -66,6 +66,24 @@ export function verdict({ code, output }) {
   // one level up. The message is the evidence; the code alone is not.
   const said = strip(output).split("\n").find((l) => l.startsWith("mutate:"));
   if (code === 2 && said) return { outcome: "anchor", detail: said, claims: 0, failed: 0 };
+  const clean = strip(output);
+
+  // A RUN THE SUITE ITSELF DISOWNED. The sweep hashes its sources before and
+  // after; if they moved, the result is about no particular version of the code
+  // and nothing may be concluded from it — least of all "the mutant survived".
+  if (/NOT ATTRIBUTABLE/.test(clean)) {
+    return { outcome: "unattributable", detail: "the tree changed while the run was in flight", claims: 0, failed: 0 };
+  }
+
+  // INCOMPLETE IS A CATCH, and missing it was a real interaction between two
+  // things built two rounds apart. The suites now count their own claims, so a
+  // mutation that makes one stop early trips that count instead of failing a
+  // claim — no FAIL line, and this file called it "silent: the run broke rather
+  // than catching anything". The suite had not broken. It had noticed that
+  // claims went missing, which is exactly what it was given the count for.
+  const short = /^.*\bINCOMPLETE\b.*$/m.exec(clean);
+  if (short) return { outcome: "caught", detail: short[0].trim(), claims: countClaims(output).claims, failed: 1 };
+
   const { claims, failed, first } = countClaims(output);
   if (claims === 0) return { outcome: "silent", detail: `the command produced no claims (exit ${code})`, claims, failed };
   if (code === 0 && failed === 0) return { outcome: "survived", detail: `${claims} claims ran, none failed`, claims, failed };
@@ -87,5 +105,8 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()
   console.log(`${v.outcome.toUpperCase().padEnd(9)} ${v.detail}`);
   // Only `caught` is a good outcome for a mutant. `anchor` and `silent` are
   // tool failures, and exit 2 so a script cannot mistake either for a result.
+  // caught is the only good outcome. survived is a finding. anchor, silent and
+  // unattributable are tool or environment failures, and exit 2 so no script can
+  // mistake one for a result.
   process.exit(v.outcome === "caught" ? 0 : v.outcome === "survived" ? 1 : 2);
 }
