@@ -16,7 +16,8 @@ grep -qx 'DATABASE_URL=postgres://edge:pw@127.0.0.1/db' "$T/edge-proxy.env" && g
   && pass "rendering twice does not duplicate keys" || fail "duplicates"
 bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" >/dev/null 2>&1
 [ "$(grep -c '^ADMIN_TOKEN=' "$T/edge-proxy.env")" = "1" ] && pass "idempotent on a second run" || fail "second run duplicated"
-[ "$(stat -f '%Lp' "$T/edge-proxy.env" 2>/dev/null || stat -c '%a' "$T/edge-proxy.env")" = "600" ] && pass "the file is 0600 — it holds a credential" || fail "mode $(stat -f '%Lp' "$T/edge-proxy.env" 2>/dev/null || stat -c '%a' "$T/edge-proxy.env")"
+mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }   # GNU first: on GNU, `stat -f` is the FILESYSTEM and answers with prose
+[ "$(mode "$T/edge-proxy.env")" = "600" ] && pass "the file is 0600 — it holds a credential" || fail "mode $(mode "$T/edge-proxy.env")"
 printf 'OTHER=1\n' > "$T/bad.env"; cp "$T/edge-proxy.env" "$T/before"
 OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/bad.env" "$T/edge-proxy.env" 2>&1); RC=$?
 [ $RC -ne 0 ] && cmp -s "$T/before" "$T/edge-proxy.env" && echo "$OUT" | grep -q "CONTROL_PLANE_URL" \
