@@ -12,8 +12,8 @@
 // names a backend; a backend is run by a RUNNER on a host; a host advertises
 // which runner kinds it can run; the scheduler places a sandbox only on a host
 // whose runners can execute its runtime. See src/backends.ts for the lifecycle
-// contract a backend implements, and docs/architecture/runtimes.md for the
-// full picture + the "how to add a runtime" checklist.
+// contract a backend implements, and docs/runtimes.md for what a user sees —
+// the one page that owns the concept.
 //
 // STRUCTURE ONLY. A runtime marked 'planned' is a first-class registered type —
 // accepted by the schema, recorded on sandboxes.runtime, discoverable via

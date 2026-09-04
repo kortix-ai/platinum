@@ -38,6 +38,8 @@ const COLS: Column[] = [
   { key: 'state', get: (r) => stateColor(String(r.state ?? '-')) },
   { key: 'template', get: (r) => r.templateName || r.template_name || r.template || '-' },
   { key: 'region', get: (r) => r.region || '-' },
+  // Only a non-default runtime is worth a cell: every sandbox was a microVM before runtimes existed.
+  { key: 'runtime', get: (r) => (r.runtime && r.runtime !== 'microvm') ? r.runtime : paint.dim('-') },
   { key: 'age', header: 'age', get: (r) => AGE(r.createdAt || r.created_at) },
 ];
 
@@ -115,6 +117,7 @@ const list = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     state: { type: 'string', description: 'Filter by state (running, stopped, …)' },
+    runtime: { type: 'string', description: 'Filter by runtime (microvm, cell, …)' },
     parent: { type: 'string', description: 'Only children of this sandbox' },
     roots: { type: 'boolean', description: 'Only top-level sandboxes (no parent)' },
     limit: { type: 'string', description: 'Max rows (default 50)' },
@@ -122,6 +125,7 @@ const list = defineCommand({
   run: handler(async (ctx, args) => {
     const q: Record<string, unknown> = { paginated: 'true', limit: args.limit || '50' };
     if (args.state) q.state = args.state;
+    if (args.runtime) q.runtime = args.runtime;
     // --roots and --parent are the same server-side filter; 'none' is the
     // sentinel the API takes for "no parent".
     if (args.roots) q.parent_id = 'none';
@@ -158,6 +162,7 @@ const create = defineCommand({
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
     region: { type: 'string', description: 'Region' },
+    runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
@@ -183,6 +188,7 @@ const create = defineCommand({
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
+    if (args.runtime) body.runtime = args.runtime;
     if (args.parent) body.parent_id = args.parent;
     if (args.env) {
       const env: Record<string, string> = {};

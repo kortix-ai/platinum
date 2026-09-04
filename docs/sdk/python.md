@@ -80,7 +80,7 @@ Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the h
 |---|---|
 | `sandboxes.get(id)` | raw row (`dict`) |
 | `sandboxes.connect(id)` | hydrated `Sandbox` handle (404 raises `NotFoundError`) |
-| `sandboxes.list(limit=50, offset=0, state=None)` | `{rows, total, has_more}` |
+| `sandboxes.list(limit=50, offset=0, state=None, runtime=None)` | `{rows, total, has_more}` |
 | `sandboxes.iter(state=None, page_size=100)` | generator over every page |
 | `sandboxes.rename(id, name)` | set or clear the name (`None` clears; 409 if taken) |
 | `sandboxes.delete(id)` | delete (also `sbx.delete()`) |

@@ -220,6 +220,8 @@ export interface SandboxSpec {
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
+  /** Execution backend — one of GET /v1/runtimes. Omit for microvm. See docs/runtimes.md. */
+  runtime?:           string;
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;

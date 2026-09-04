@@ -55,6 +55,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",              // or image: <Template> for an inline build
     type: "ephemeral",               // persistent (default) | ephemeral
     region: "fr-par",
+    runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
     ram_mb: 2048,
     disk_gb: 10,
@@ -72,7 +73,7 @@ The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `m
 | `create(spec, opts?)` | Create, returns a `Sandbox` handle |
 | `get(id)` | Full sandbox state |
 | `connect(id)` | Hydrated handle for an existing sandbox |
-| `list({ limit?, offset?, state? })` | `{ rows, total, has_more }` |
+| `list({ limit?, offset?, state?, runtime? })` | `{ rows, total, has_more }` |
 | `iterate({ state?, pageSize? })` | Async generator over every page |
 | `rename(id, name)` | Set or clear the label (`null` clears) |
 | `delete(id)` | Destroy the sandbox |

@@ -155,6 +155,7 @@ class _AsyncSandboxes:
                      image: Optional[Union[Template, dict[str, Any]]] = None,
                      type: Optional[str] = None,
                      region: Optional[str] = None,
+                     runtime: Optional[str] = None,
                      name: Optional[str] = None,
                      cpu: Optional[int] = None,
                      ram_mb: Optional[int] = None,
@@ -191,7 +192,7 @@ class _AsyncSandboxes:
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("name", name), ("cpu", cpu),
+            ("type", type), ("region", region), ("runtime", runtime), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
