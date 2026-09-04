@@ -215,6 +215,17 @@ function oauthTokenFor(provider) {
  */
 function deployOutcome({ status, stdout = "", stderr = "" }) {
   const ids = [...new Set([...String(stdout).matchAll(/Current Version ID: (\S+)/g)].map((m) => m[1]))];
+  // THE FIRST-RUN FAILURE, said in one line instead of thirty-three.
+  //
+  // On a machine that has never run this, the bucket does not exist and celld
+  // answers with three nested XML error documents. The exit code is caught
+  // correctly — `up` refuses rather than reporting success — but what a new
+  // developer sees is a wall of markup with the actionable word buried in it.
+  const missing = /<Code>NoSuchBucket<\/Code>/.exec(`${stdout}${stderr}`)
+    && /<BucketName>([^<]+)<\/BucketName>/.exec(`${stdout}${stderr}`)?.[1];
+  if (missing) {
+    return { error: `the bucket '${missing}' does not exist — create it before deploying (mc mb <alias>/${missing}, or point targets.local.bucket at one that exists)` };
+  }
   if (status !== 0) return { error: `celld deploy exited ${status}${ids.length ? ` after printing ${ids[0]}` : ""}` };
   if (ids.length === 0) return { error: "celld printed no version id" };
   if (ids.length > 1) return { error: `celld printed more than one version id: ${ids.join(", ")}` };

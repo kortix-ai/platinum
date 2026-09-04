@@ -391,6 +391,21 @@ time.sleep(30)`], { stdio: "ignore" });
   check("the error says the id WAS printed, so the reader knows the upload got that far",
     /3d9518e83a27310f/.test(failed.error), failed.error);
 
+  // THE FIRST RUN. On a machine that has never done this the bucket does not
+  // exist, and celld answers with three nested XML error documents — 33 lines,
+  // with the one useful word buried in them. The exit code was already caught,
+  // so `up` refused rather than reporting success; what was missing was saying
+  // WHICH thing to go and do.
+  const noBucket = deployOutcome({
+    status: 1,
+    stderr: '<?xml version="1.0"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message><BucketName>cells</BucketName></Error>',
+  });
+  check("a missing bucket is named, with what to do about it",
+    /bucket 'cells' does not exist/.test(noBucket.error ?? "") && /mc mb/.test(noBucket.error ?? ""),
+    JSON.stringify(noBucket));
+  check("and it is preferred over the bare exit code, which says nothing actionable",
+    !/exited 1/.test(noBucket.error ?? ""), String(noBucket.error));
+
   const silent = deployOutcome({ status: 0, stdout: "Total Upload: 1 KiB\n" });
   check("a clean exit with no version id is still a failure, not an undefined version",
     silent.version === undefined && /no version id/.test(silent.error), JSON.stringify(silent));

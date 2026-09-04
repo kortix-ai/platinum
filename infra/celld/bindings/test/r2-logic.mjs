@@ -25,6 +25,27 @@ const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok
 
 const R2 = r2Bucket({ endpoint: ENDPOINT, bucket: BUCKET, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1" });
 
+// THE BUCKET IS THIS SUITE'S TO MAKE.
+//
+// On a machine that has never run these tests there is no r2test bucket, and
+// every claim below died on `404 NoSuchBucket` — as a THROW on the third claim,
+// so the first thing a new developer saw was a stack trace rather than a setup
+// step. Measured by removing the bucket: the suite crashed after "head on a
+// missing key is NULL too".
+//
+// R2 has no create-bucket call and should not grow one — a Cloudflare bucket is
+// made out of band, and the shim's job is to be R2, not to be more than R2. So
+// the SUITE creates it, with a plain signed S3 PUT, which is what a fresh
+// checkout needs and what the shim must never do.
+{
+  const url = `${ENDPOINT}/${BUCKET}`;
+  const signed = await signRequest({ method: "PUT", url, headers: {}, accessKeyId: KEY, secretAccessKey: SECRET, region: "us-east-1", service: "s3" });
+  const made = await fetch(url, { method: "PUT", headers: signed });
+  // 200 created it; 409 BucketAlreadyOwnedByYou means it was already there.
+  check("the suite makes its own bucket, so a fresh checkout needs no setup step",
+    made.ok || made.status === 409, `${made.status} ${(await made.text()).slice(0, 120)}`);
+}
+
 // A clean prefix per run, so a failed run cannot poison the next one.
 const P = `run-${Date.now().toString(36)}/`;
 
