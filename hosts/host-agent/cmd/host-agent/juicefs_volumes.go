@@ -3345,6 +3345,7 @@ func juicefsAttachmentLock(id string) func() {
 }
 
 func juicefsStatePath(root, id string) string { return filepath.Join(root, id+".json") }
+
 // writeJuiceFSJSON writes atomically via a unique per-call temp file, never a
 // fixed path+".tmp" name. Some callers (e.g. the per-VOLUME cache at
 // juicefsVolumeStateRoot/<id>.json) write the same target path from
@@ -6857,6 +6858,7 @@ func juicefsRecordAdoptedTransportLoss(m *juicefsVolumeMount) {
 		juicefsRootMountState.Unlock()
 	}
 }
+
 // juicefsMountMatchesDetachRequest is the identity guard the resume path
 // uses before touching a live *juicefsVolumeMount entry from a read/replay
 // call. It mirrors the identity check detachJuiceFSVolume performs on its
