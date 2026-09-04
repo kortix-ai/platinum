@@ -2505,6 +2505,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// row. See cell_s3_gateway.go.
 			Runtime string `json:"runtime,omitempty"`
 			OrgID   string `json:"orgId,omitempty"`
+			// The Worker this cell serves: its folder under the org prefix.
+			// Absent (older CP, or a cell created without one) means the org root.
+			Worker string `json:"worker,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2544,7 +2547,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// exactly the rollout window where it would matter.
 		env := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
-			managed, err := prepareCellStorage(p.SandboxID, p.OrgID)
+			managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)
 			if err != nil {
 				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
 				break
@@ -3858,6 +3861,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// from. Absent on an older CP, which reads as "not a cell".
 			Runtime string `json:"runtime,omitempty"`
 			OrgID   string `json:"orgId,omitempty"`
+			// The Worker this cell serves: its folder under the org prefix.
+			// Absent (older CP, or a cell created without one) means the org root.
+			Worker string `json:"worker,omitempty"`
 			// The sandbox's stored policy, replayed by the control plane.
 			// teardownTAP deleted the nft chain when it stopped, so a start
 			// with no policy in the payload means a locked-down sandbox comes
@@ -3882,7 +3888,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
 		// says so.
 		if cellRuntimeManagesStorage(p.Runtime) {
-			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID); err != nil {
+			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {

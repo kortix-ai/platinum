@@ -301,7 +301,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // re-syncs drizzle's chain with schema.ts. It changes no table, so
   // assertFinalSchema() below stands as written — looked at, as this tripwire
   // asks, not merely bumped.
-  expect(finalMigration.folderMillis).toBe(1788532120732);
+  expect(finalMigration.folderMillis).toBe(1788546609147);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -87,6 +87,7 @@ export const cellBackend: SandboxBackend = {
         volumes: spec.volumes ?? [],
         runtime: RUNTIME,
         orgId: ref.orgId,
+        worker: ref.worker ?? undefined,
       },
     });
   },
@@ -96,7 +97,7 @@ export const cellBackend: SandboxBackend = {
       hostId: hostOf(ref),
       sandboxId: ref.id,
       op: 'sandbox.start',
-      payload: { sandboxId: ref.id, runtime: RUNTIME, orgId: ref.orgId },
+      payload: { sandboxId: ref.id, runtime: RUNTIME, orgId: ref.orgId, worker: ref.worker ?? undefined },
     });
   },
 

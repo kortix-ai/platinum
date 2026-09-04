@@ -870,10 +870,43 @@ func cellNodePrefix(sandboxID string) string {
 	return string(out)
 }
 
+// A WORKER IS A FOLDER. celld reads one deploy/current.json from its bucket
+// root, so the org prefix alone means one Worker per org and every cell in the
+// org serving it. Naming a worker roots the guest's bucket at workers/<name>
+// under the org prefix the gateway already enforces — its own deploy/, cells/
+// and fleet/ — with no change to the gateway's key rewriting: the org stays
+// the trust boundary, the folder is the deployment boundary. Empty keeps the
+// org root, which is what every existing cell has.
+func validCellWorkerName(name string) bool {
+	if name == "" || len(name) > 63 {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		case r == '-' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func cellWorkerBucket(bucket, worker string) string {
+	if worker == "" {
+		return "s3://" + bucket
+	}
+	return "s3://" + bucket + "/workers/" + worker
+}
+
 func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
+	return cellS3GuestEnvFor(id, cfg, "")
+}
+
+func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[string]string {
 	endpoint := fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port)
 	return map[string]string{
-		"CELLD_BUCKET": "s3://" + cfg.Bucket,
+		"CELLD_BUCKET": cellWorkerBucket(cfg.Bucket, worker),
 		// BOTH spellings of the endpoint.
 		//
 		// celld's own `--help` lists `S3_ENDPOINT` as the variable it reads;
@@ -914,10 +947,17 @@ func cellRuntimeManagesStorage(runtime string) bool { return runtime == "cell" }
 // it would come up, report healthy, and silently never replicate. Refusing to
 // start is the only outcome that surfaces the problem while it is still cheap.
 func prepareCellStorage(sandboxID, orgID string) (map[string]string, error) {
+	return prepareCellStorageFor(sandboxID, orgID, "")
+}
+
+func prepareCellStorageFor(sandboxID, orgID, worker string) (map[string]string, error) {
 	if orgID == "" {
 		// Without an org there is no prefix, and without a prefix the fence has
 		// nothing to fence against. A CP too old to send it lands here.
 		return nil, fmt.Errorf("no org on the create payload — cannot scope this sandbox's storage")
+	}
+	if worker != "" && !validCellWorkerName(worker) {
+		return nil, fmt.Errorf("worker %q: a worker name is 1-63 of [a-z0-9-], not starting with '-'", worker)
 	}
 	cfg := cellS3ConfigFromEnv()
 	if err := startCellS3Gateway(cfg); err != nil {
@@ -944,7 +984,7 @@ func prepareCellStorage(sandboxID, orgID string) (map[string]string, error) {
 	if err := writeCellOrgMarker(sandboxID, orgID); err != nil {
 		return nil, err
 	}
-	return cellS3GuestEnv(id, cfg), nil
+	return cellS3GuestEnvFor(id, cfg, worker), nil
 }
 
 // cellOrgMarkerPath is inside the sandbox's jaildir on purpose. See above.

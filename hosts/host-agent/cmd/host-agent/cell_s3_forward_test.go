@@ -1583,7 +1583,7 @@ func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
 		`Runtime string `,                      // the payload carries it
 		`OrgID   string `,                      // …and the org
 		"cellRuntimeManagesStorage(p.Runtime)", // …and acts on it
-		"prepareCellStorage(p.SandboxID, p.OrgID)",
+		"prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)",
 		"pendingEnvVars[p.SandboxID] = managed", // staged for the overlay writer
 	} {
 		if !strings.Contains(block, want) {
@@ -1593,7 +1593,7 @@ func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
 	// It must run BEFORE the disk fetch: a cold-boot resume rewrites
 	// /etc/pt-env while cloning the overlay, and staging after that is staging
 	// after the only moment it could be read.
-	prep := strings.Index(block, "prepareCellStorage(p.SandboxID, p.OrgID)")
+	prep := strings.Index(block, "prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)")
 	fetch := strings.Index(block, "jailDir := filepath.Join(dataRoot")
 	if prep < 0 || fetch < 0 || prep > fetch {
 		t.Fatalf("cell storage must be prepared before the resume touches the disk (prep=%d fetch=%d)", prep, fetch)

@@ -303,6 +303,8 @@ const RenameBody = z.object({
 
 const CreateBody = z.object({
   template: z.string().optional(),
+  // A cell's Worker: one plain path segment, its folder under the org prefix.
+  worker: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, 'a worker name is 1-63 of [a-z0-9-], not starting with -').optional(),
   templateID: z.string().optional(),
   // Optional display name. Absent/blank → the sandbox id is shown instead.
   name: z.preprocess(
@@ -2395,6 +2397,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         code: 'runtime_not_enabled',
       }, 501);
     }
+    // A Worker is a folder under the org's storage prefix; only a runtime whose
+    // storage the host manages has one. Refused by name for anything else.
+    const worker: string | null = typeof raw.worker === 'string' ? raw.worker : null;
+    if (worker !== null && !storageIsHostManaged(runtime)) {
+      return c.json({ error: `worker is only meaningful for runtimes that manage their own storage; runtime '${runtime}' does not`, code: 'worker_requires_cell', runtime }, 400);
+    }
     // A runtime whose storage the HOST manages will not take storage settings
     // from the caller. Not a style rule: the runner reads its configuration
     // from the environment, so one of these entries is an instruction to ignore
@@ -3022,6 +3030,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: placement.hostId,
         region: sbxRegion,
         runtime,
+        worker,
         state: 'provisioning',
         cpu: body.cpu,
         ramMb: body.ram_mb,
@@ -3271,7 +3280,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
-              runtime, orgId: auth.orgId,
+              runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}) }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
               // Which backend to run, and whose prefix its storage belongs to.
@@ -3281,7 +3290,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // enforces it, the guest is never asked. Additive on the wire; an
               // agent that predates the field ignores it and boots a microVM,
               // which is what every row is today.
-              runtime, orgId: auth.orgId,
+              runtime, orgId: auth.orgId, worker: worker ?? undefined,
               // Applied to the TAP before the VM starts — see startVM in the
               // host-agent. A failure there fails the START rather than
               // downgrading to open egress.
@@ -3578,6 +3587,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (runtimeFilter !== undefined && !knownRuntime(runtimeFilter)) {
       return c.json({ error: `unknown runtime '${runtimeFilter}'`, known: Object.keys(RUNTIMES) }, 400);
     }
+    const workerFilter = c.req.query('worker');
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
@@ -3619,6 +3629,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       parentFilter,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
+      workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
@@ -5634,7 +5645,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // marker to recover one from. Without these a cell resumed anywhere but
         // its original host boots with that host's credential and 403s on every
         // storage request. Absent on an older agent, which ignores them.
-        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId,
+        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       });
     } catch (e: any) {
@@ -6883,7 +6894,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
-                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId } });
+                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
