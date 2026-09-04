@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=60
+// EXPECTED_PASSES=65
 
 import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
 import { MANIFEST_VAR } from "../wrangler.js";
@@ -272,6 +272,41 @@ check("sending arms an alarm", store().alarmAt !== null, String(store().alarmAt)
 await nsWithSelf.settle();
 check("and the alarm alone delivers the message", seen.includes("via-alarm"), JSON.stringify(seen));
 check("leaving the queue empty", (await peek()).depth === 0);
+
+// ── the consumer's retry_delay ──────────────────────────────────────────────
+// Cloudflare's `retry_delay` is the default wait before a retried message is
+// visible again: for a consumer that throws, and for retry() called with no
+// delaySeconds. Without it a broken consumer is re-run in a hot loop until
+// max_retries burns the message. Before 2026-09-04 the translator dropped the
+// key and the store read `outcome.retryDelaySeconds`, which nothing set.
+{
+  const Qd = queueProducer(nsWithSelf, "slow-retry", { maxBatchSize: 10, maxRetries: 10, retryDelaySeconds: 30 });
+  const sd = () => nsWithSelf.get(nsWithSelf.idFromName("queue:slow-retry"));
+  const post = (path, b) => sd().fetch(`http://queue${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+  const dl = async (now) => await (await post("/deliver", { now })).json();
+  const pk = async () => await (await post("/peek", {})).json();
+  let calls = 0;
+  consumer = async () => { calls++; throw new Error("still broken"); };
+  await Qd.send({ n: 1 });
+  const T = Date.now() + 1_000;                           // after the send, so the row is due at T
+  await dl(T);
+  check("a consumer that throws is not re-run at once when retry_delay is set — a deliver 29s later finds nothing due",
+    (await dl(T + 29_000)).delivered === 0 && calls === 1, `calls=${calls}`);
+  await dl(T + 30_000);
+  check("and one at 30s does — attempt 2 arrives after the configured delay, not before it",
+    calls === 2 && (await pk()).messages[0]?.attempts === 2, `calls=${calls} ${JSON.stringify((await pk()).messages)}`);
+  consumer = async (b) => { b.messages[0].retry(); };
+  await dl(T + 60_000);                                   // attempt 3, retried with no delay of its own
+  check("retry() without delaySeconds waits the consumer's retry_delay too — an omitted delay is not a zero delay",
+    (await dl(T + 89_000)).delivered === 0 && (await dl(T + 90_000)).delivered === 1);
+  consumer = async (b) => { b.messages[0].retry({ delaySeconds: 0 }); };
+  await dl(T + 120_000);                                  // attempt 5, retried with an EXPLICIT zero
+  check("while an explicit delaySeconds of 0 is honoured over the default — zero is a choice, not an omission",
+    (await dl(T + 120_000)).delivered === 1);
+  consumer = async (b) => b.ackAll();
+  await dl(T + 120_000);
+  check("and acking drains it", (await pk()).depth === 0, JSON.stringify(await pk()));
+}
 
 // ── when the store, or the wiring to the consumer, is not there ─────────────
 {

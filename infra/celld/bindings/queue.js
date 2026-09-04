@@ -155,7 +155,8 @@ export async function handleQueueDelivery(req, handler, env, ctx) {
     body: decodeBody(m.body, m.contentType),
     attempts: m.attempts,
     ack() { acked.add(m.id); retried.delete(m.id); },
-    retry(options = {}) { retried.set(m.id, checkDelay(options.delaySeconds) ?? 0); acked.delete(m.id); },
+    // No delaySeconds is NOT zero: the store fills in the consumer's retry_delay.
+    retry(options = {}) { retried.set(m.id, checkDelay(options.delaySeconds)); acked.delete(m.id); },
   }));
 
   const batch = {
@@ -163,7 +164,7 @@ export async function handleQueueDelivery(req, handler, env, ctx) {
     messages,
     ackAll() { ackAll = true; for (const m of messages) acked.add(m.id); retried.clear(); },
     retryAll(options = {}) {
-      retryAllDelay = checkDelay(options.delaySeconds) ?? 0;
+      retryAllDelay = checkDelay(options.delaySeconds);
       for (const m of messages) retried.set(m.id, retryAllDelay);
       acked.clear();
     },
