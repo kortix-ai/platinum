@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { GLOBAL_ARGS, handler, note, sdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError } from '../context';
@@ -28,12 +28,42 @@ const get = defineCommand({
   run: handler(async (ctx, args) => render(await sdk(ctx).workers.get(String(args.name)), ctx.output)),
 });
 
-function readWrangler(dir: string): any {
+/**
+ * The config a deploy is derived from. A project built with the Platinum
+ * bindings (`node build.mjs <dir>`) has `.platinum-build/wrangler.json`: the
+ * TRANSLATED config, carrying the store Durable Object and the bindings
+ * manifest the runtime rebuilds env from. Reading the project's own
+ * wrangler.jsonc instead deploys a Worker whose KV, R2 and queue bindings are
+ * simply gone — measured 2026-09-05: the raw config of a KV+R2+queue project
+ * produced a manifest with one plain_text var. Prefer the built config.
+ */
+export function readWrangler(dir: string): { config: any; dir: string; built: boolean } {
+  const built = join(dir, '.platinum-build', 'wrangler.json');
+  if (existsSync(built)) return { config: parseJsonc(readFileSync(built, 'utf8')), dir: join(dir, '.platinum-build'), built: true };
   for (const f of ['wrangler.jsonc', 'wrangler.json']) {
     const p = join(dir, f);
-    if (existsSync(p)) return parseJsonc(readFileSync(p, 'utf8'));
+    if (existsSync(p)) return { config: parseJsonc(readFileSync(p, 'utf8')), dir, built: false };
   }
   throw new CliError('no wrangler config', `expected ${join(dir, 'wrangler.jsonc')} or wrangler.json`);
+}
+
+/**
+ * One module to upload. celld runs a single file; the built project's
+ * `entry.js` imports `./lib/*`, so it is bundled here (esbuild when present),
+ * and the result is cached as `.platinum-build/index.js`.
+ */
+export async function bundleModule(entry: string): Promise<string> {
+  if (!/entry\.js$/.test(entry)) return entry;                 // already a single module
+  const out = join(dirname(entry), 'index.js');
+  try {
+    const esbuild: any = await import('esbuild');
+    await esbuild.build({ entryPoints: [entry], bundle: true, format: 'esm', platform: 'browser', target: 'esnext', outfile: out, logLevel: 'silent' });
+    return out;
+  } catch (e: any) {
+    if (e?.code === 'ERR_MODULE_NOT_FOUND' || /Cannot find (module|package) 'esbuild'/.test(String(e?.message)))
+      throw new CliError('module not bundled', `${entry} imports ./lib/*; bundle it into one file first — \`npx esbuild ${entry} --bundle --format=esm --outfile=${out}\` — or install esbuild so \`pt worker deploy\` can`);
+    throw e;
+  }
 }
 
 const deploy = defineCommand({
@@ -47,12 +77,13 @@ const deploy = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const dir = resolve(String(args.dir ?? '.'));
-    const wrangler = readWrangler(dir);
+    const { config: wrangler, dir: cfgDir, built } = readWrangler(dir);
     const name = String(args.name ?? wrangler.name ?? '');
     if (!name) throw new CliError('no worker name', 'pass --name or set `name` in wrangler config');
-    const bundlePath = resolve(dir, String(args.bundle ?? wrangler.main ?? ''));
+    let bundlePath = resolve(args.bundle ? dir : cfgDir, String(args.bundle ?? wrangler.main ?? ''));
     if (!args.bundle && !wrangler.main) throw new CliError('no module to upload', 'pass --bundle <built file> or set `main` in wrangler config');
-    if (!existsSync(bundlePath)) throw new CliError('module not built', `${bundlePath} does not exist — build first (esbuild), then deploy`);
+    if (!existsSync(bundlePath)) throw new CliError('module not built', `${bundlePath} does not exist — ${built ? 'rebuild with `node build.mjs`' : 'build first (esbuild)'}, then deploy`);
+    if (!args.bundle) bundlePath = await bundleModule(bundlePath);
     const bundle = new Uint8Array(readFileSync(bundlePath));
     const client = sdk(ctx);
     const { manifestFromWrangler } = await import('@platinum-dev/sdk');

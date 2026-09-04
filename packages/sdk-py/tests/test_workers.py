@@ -18,6 +18,19 @@ def test_manifest_matches_what_celld_wrote() -> None:
     assert m["raw_metadata"] == celld["raw_metadata"]
 
 
+def test_built_project_matches_celld_including_the_service_binding() -> None:
+    """The translated config the Platinum build emits vs the manifest celld wrote for
+    it. Without the `services` entry a deployed queue consumer never runs."""
+    built = json.loads((FIX / "wrangler.shop.translated.json").read_text())
+    shop = json.loads((FIX / "celld-manifest.shop.json").read_text())
+    m = platinum.manifest_from_wrangler(built)
+    assert m["do_classes"] == shop["do_classes"]
+    assert m["sqlite_classes"] == shop["sqlite_classes"]
+    strip = lambda bs: [b for b in bs if not (b["type"] == "plain_text" and b["name"] == "__PLATINUM_BINDINGS")]
+    assert strip(m["raw_metadata"]["bindings"]) == strip(shop["raw_metadata"]["bindings"])
+    assert {"name": "__PT_SELF", "service": "shop", "type": "service"} in m["raw_metadata"]["bindings"]
+
+
 def test_vars_sorted_after_durable_objects_and_no_name_refused() -> None:
     m = platinum.manifest_from_wrangler({"name": "w", "vars": {"Z": "1", "A": "2"}, "durable_objects": {"bindings": [{"name": "D", "class_name": "C"}]}})
     assert [b["name"] for b in m["raw_metadata"]["bindings"]] == ["D", "A", "Z"]

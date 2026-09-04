@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "version": "3d56fc7bfb47588e",
+  "script_name": "shop",
+  "main_module": "index.js",
+  "do_classes": [
+    "PlatinumStore"
+  ],
+  "sqlite_classes": [
+    "PlatinumStore"
+  ],
+  "modules": [
+    {
+      "name": "index.js",
+      "bytes": 67099,
+      "sha256": "276ab3e89b9df43e"
+    }
+  ],
+  "raw_metadata": {
+    "bindings": [
+      {
+        "class_name": "PlatinumStore",
+        "name": "__PT_STORE",
+        "type": "durable_object_namespace"
+      },
+      {
+        "name": "__PT_SELF",
+        "service": "shop",
+        "type": "service"
+      },
+      {
+        "name": "SHOP_NAME",
+        "text": "platinum-shop",
+        "type": "plain_text"
+      },
+      {
+        "name": "__PLATINUM_BINDINGS",
+        "text": "{\"kv\":[{\"binding\":\"SESSIONS\",\"namespace\":\"sessions-ns\"}],\"r2\":[{\"binding\":\"MEDIA\",\"bucket\":\"r2test\"}],\"queues\":{\"producers\":[{\"binding\":\"ORDERS\",\"queue\":\"orders\"}],\"consumers\":[{\"queue\":\"orders\",\"maxBatchSize\":5,\"maxBatchTimeout\":5,\"maxRetries\":3}]},\"token\":\"87e8ab6f-8644-49fb-8e2f-c37bcf04584a\"}",
+        "type": "plain_text"
+      }
+    ],
+    "compatibility_date": "2025-01-01",
+    "main_module": "index.js",
+    "migrations": {
+      "new_sqlite_classes": [
+        "PlatinumStore"
+      ]
+    }
+  }
+}

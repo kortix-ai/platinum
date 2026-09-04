@@ -10,6 +10,8 @@ export type WranglerConfig = {
   vars?: Record<string, unknown>;
   durable_objects?: { bindings?: Array<{ name: string; class_name: string; script_name?: string }> };
   migrations?: Array<{ tag?: string; new_classes?: string[]; new_sqlite_classes?: string[] }>;
+  /** Service bindings — the Platinum build adds `__PT_SELF` so a queue can call the Worker back. */
+  services?: Array<{ binding: string; service: string; environment?: string }>;
   [k: string]: unknown;
 };
 
@@ -48,6 +50,9 @@ export function manifestFromWrangler(cfg: WranglerConfig): WorkerManifestInput {
   const newClasses = Array.from(new Set((cfg.migrations ?? []).flatMap((m) => m.new_classes ?? [])));
   const bindings: Array<Record<string, unknown>> = [
     ...doBindings.map((b) => ({ class_name: b.class_name, name: b.name, type: 'durable_object_namespace', ...(b.script_name ? { script_name: b.script_name } : {}) })),
+    // celld's order: Durable Objects, then services, then vars. Dropping `services` deployed Workers whose
+    // queue consumers never ran — the store had no binding to deliver through (measured on dev 2026-09-05).
+    ...(cfg.services ?? []).map((sv) => ({ name: sv.binding, service: sv.service, type: 'service', ...(sv.environment ? { environment: sv.environment } : {}) })),
     ...Object.entries(cfg.vars ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([name, v]) => ({ name, text: typeof v === 'string' ? v : JSON.stringify(v), type: 'plain_text' })),
   ];

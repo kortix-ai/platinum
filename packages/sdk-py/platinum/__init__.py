@@ -2925,6 +2925,14 @@ def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if b.get("script_name"):
             entry["script_name"] = b["script_name"]
         bindings.append(entry)
+    # celld's order: Durable Objects, then services, then vars. The Platinum build adds a
+    # `__PT_SELF` service binding so a queue can deliver back into the Worker; without it
+    # a deployed consumer never runs (measured on dev 2026-09-05).
+    for sv in cfg.get("services") or []:
+        s_entry: Dict[str, Any] = {"name": sv["binding"], "service": sv["service"], "type": "service"}
+        if sv.get("environment"):
+            s_entry["environment"] = sv["environment"]
+        bindings.append(s_entry)
     for k in sorted((cfg.get("vars") or {}).keys()):
         v = cfg["vars"][k]
         bindings.append({"name": k, "text": v if isinstance(v, str) else _json.dumps(v), "type": "plain_text"})
