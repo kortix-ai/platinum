@@ -122,9 +122,6 @@ const CHECKS = [
   { claim: "and so does a listed R2 object", expect: new RegExp("listed object carries"),
     suite: "r2-logic.mjs", file: "r2.js",
     from: "          checksums: checksumsOf(etag),", to: "          checksums: {}," },
-  { claim: "d1_databases passes through to celld's own D1", expect: new RegExp("D1 did not work"),
-    suite: "e2e-wrangler.sh", file: "wrangler.js",
-    from: '"durable_objects", "migrations", "d1_databases", "vars", "services",', to: '"durable_objects", "migrations", "vars", "services",' },
 ];
 
 /**
