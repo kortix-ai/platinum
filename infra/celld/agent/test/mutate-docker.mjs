@@ -49,6 +49,7 @@
 // What belongs here is a claim whose ONLY proof is the Docker suite.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { readFileSync } from "node:fs";
 import { verdict } from "../../tools/mutant.mjs";
 
 const run = promisify(execFile);
@@ -56,6 +57,9 @@ const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g");
 const strip = (t) => String(t ?? "").replace(ANSI, "");
 const HERE = new URL("..", import.meta.url).pathname;
 const CELLD = new URL("../..", import.meta.url).pathname;
+
+const SECRET = JSON.parse(readFileSync(`${HERE}agent.config.json`, "utf8"))
+  .targets.local.credentials.secret_key;
 
 /** One headline claim per entry, and the smallest change that should break it. */
 const CHECKS = [
@@ -81,6 +85,25 @@ const CHECKS = [
   { claim: "requests are metered", expect: new RegExp("meter did not count"), suite: "eviction.sh",
     file: "src/worker.js",
     from: '    if (!UNBILLED_PATHS.has(url.pathname)) this.meter("requests");', to: "    ;" },
+  // NOT A CODE MUTATION — a STATE one, and the same question. "A new process
+  // read all N messages back from the bucket" is a claim about where the
+  // transcript comes from, and the way to test that is to take the bucket away
+  // between the kill and the resume. If it still passes, it was never reading
+  // from there.
+  //
+  // The bindings' durability suite failed exactly this test one round ago: its
+  // KV claim passed with the write disabled, because the value came from an
+  // earlier run. This one fails properly — 8 before, 0 after — so the round trip
+  // through object storage is real.
+  { claim: "the transcript really comes from the bucket, not from a surviving container",
+    expect: new RegExp("transcript did not survive"), suite: "e2e.sh", file: "test/e2e.sh",
+    from: 'docker kill "$CONTAINER" >/dev/null\nstart_cell',
+    to: 'docker kill "$CONTAINER" >/dev/null\n'
+      + 'docker run --rm --network host --entrypoint sh quay.io/minio/mc -c '
+      + `"mc alias set m http://127.0.0.1:19000 celldev ${SECRET} >/dev/null 2>&1; `
+      + 'mc rm --recursive --force m/cells/orgs/demo/cells >/dev/null 2>&1; true" >/dev/null 2>&1\n'
+      + 'start_cell' },
+
   { claim: "the meter is in SQLite, so it survives object storage", expect: new RegExp("meter did not count"), suite: "eviction.sh",
     file: "src/worker.js",
     from: '      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",',
