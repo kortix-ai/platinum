@@ -84,3 +84,17 @@ The `cell` runtime is switched off by default. An operator enables it per enviro
 ## Workers are folders
 
 A cell reads one deployment from the root of its storage prefix, so the org prefix alone would mean one Worker per org and every cell in the org serving it. `POST /v1/sandboxes {"runtime": "cell", "worker": "<name>"}` roots the cell at `workers/<name>/` under the org prefix instead — its own `deploy/`, `cells/` and `fleet/`. A name is one plain path segment (`[a-z0-9-]`, 1–63 characters, not starting with `-`); `worker` on any other runtime is refused with `worker_requires_cell`. `GET /v1/sandboxes?worker=<name>` lists that Worker's cells, and every sandbox carries `worker` (null = the org root).
+
+## Deploying a Worker
+
+No storage credentials. Build the module (esbuild, as wrangler does), then:
+
+```
+POST /v1/workers/<name>/versions      multipart: bundle=<index.js>, manifest=<json>
+  → { version, script_name, prefix }  version = first 16 hex of sha256(bundle)
+POST /v1/workers/<name>/activate      { "version": "…" }
+  → { cells: [...], restart_required: true }
+GET  /v1/workers · GET /v1/workers/<name>
+```
+
+The manifest is celld's: `script_name` (the wrangler `name`), `main_module`, `do_classes`, `sqlite_classes`, and `raw_metadata` (the wrangler `bindings`, `compatibility_date`, `migrations`). The control plane writes `deploy/<script>/<version>/{index.js,manifest.json}` and, on activate, the two `current.json` pointers under `orgs/<org>/workers/<name>/` — the folder a cell created with `worker: <name>` boots from. On celld 0.3.0 a cell loads a deployment at startup, so activate names the cells to stop/start; 0.4.0 adopts the pointer in place.

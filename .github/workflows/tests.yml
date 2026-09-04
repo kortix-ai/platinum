@@ -139,10 +139,22 @@ jobs:
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
+      minio:
+        image: bitnami/minio:2025
+        env:
+          MINIO_ROOT_USER: platinum
+          MINIO_ROOT_PASSWORD: platinum-int-secret
+          MINIO_DEFAULT_BUCKETS: pt-int
+        ports: ['19000:9000']
       # Throwaway test DB → data dir on tmpfs (RAM): migrate + integration
       # inserts don't pay for real disk fsync. Nothing here is persisted.
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+      # a real S3 for the suites that write object storage (workers deploy API)
+      PT_INT_S3_ENDPOINT: http://localhost:19000
+      PT_INT_S3_BUCKET: pt-int
+      PT_INT_S3_ACCESS_KEY: platinum
+      PT_INT_S3_SECRET_KEY: platinum-int-secret
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

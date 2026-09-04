@@ -660,6 +660,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Workers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1WorkersName"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/git-projects/{projectId}/merge": {
         parameters: {
             query?: never;
@@ -1076,10 +1108,72 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/workers/{name}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameActivate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameVersions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
+        Worker: {
+            name: string;
+            /** @description The wrangler `name` of the active version; null before the first activation. */
+            script_name?: string | null;
+            /** @description Active version (16 hex, content-addressed); null before the first activation. */
+            version?: string | null;
+            prefix?: string | null;
+            /** @description Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}. */
+            cells?: unknown;
+        };
+        WorkerVersion: {
+            name: string;
+            script_name: string;
+            /** @description First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version. */
+            version: string;
+            prefix: string;
+            bytes: number;
+        };
+        WorkerActivation: {
+            name: string;
+            script_name: string;
+            version: string;
+            cells: {
+                id?: string;
+                state?: string;
+            }[];
+            /** @description celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place. */
+            restart_required: boolean;
+        };
         ExposedPort: {
             port: number;
             url: string;
@@ -3843,6 +3937,64 @@ export interface operations {
             };
         };
     };
+    getV1Workers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        workers: components["schemas"]["Worker"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1WorkersName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Worker"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1GitprojectsProjectIdMerge: {
         parameters: {
             query?: never;
@@ -5007,6 +5159,83 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameActivate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description 16 hex, from POST …/versions */
+                    version: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerActivation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description The built main module (esbuild output), ≤ 32 MiB.
+                     */
+                    bundle: string;
+                    /** @description JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations. */
+                    manifest: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerVersion"];
                 };
             };
             /** @description Unauthorized */
