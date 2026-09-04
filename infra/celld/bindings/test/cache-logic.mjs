@@ -9,7 +9,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=32
+// EXPECTED_PASSES=35
 
 import { makeCaches } from "../cache.js";
 import { CacheStore } from "../cache-store.js";
@@ -48,6 +48,18 @@ check("unless the response says Cache-Control: private=Set-Cookie, as Cloudflare
   (await threw(() => cache.put(req("https://x/ok"), new Response("x", {
     headers: { "set-cookie": "s=1", "cache-control": "private=Set-Cookie, max-age=60" },
   })))) === null);
+// Cloudflare stores that response WITHOUT its Set-Cookie: the cookie was one
+// user's, the body is everyone's. Storing the header serves the session to the
+// next matcher — the exact leak the refusal above exists to prevent.
+const okHit = await cache.match(req("https://x/ok"));
+check("and what it stored carries NO Set-Cookie — the body is shared, the cookie was one user's",
+  okHit !== undefined && !okHit.headers.has("set-cookie"), okHit ? `set-cookie: ${okHit.headers.get("set-cookie")}` : "miss");
+await cache.put(req("https://x/ns"), new Response("x", { headers: { "cache-control": "no-store, max-age=60" } }));
+check("Cache-Control: no-store is not stored — put resolves and the next match misses",
+  (await cache.match(req("https://x/ns"))) === undefined);
+await cache.put(req("https://x/pv"), new Response("x", { headers: { "cache-control": "private, max-age=60" } }));
+check("nor is Cache-Control: private — a shared cache does not keep one user's response",
+  (await cache.match(req("https://x/pv"))) === undefined);
 
 // ── freshness ───────────────────────────────────────────────────────────────
 // An expired entry is a MISS. Serving it and letting the caller notice would

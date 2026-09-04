@@ -109,6 +109,12 @@ const CHECKS = [
   { claim: "the platform's S3 credentials are not in the Worker's env", expect: new RegExp("READABLE from the Worker's env"),
     suite: "e2e-wrangler.sh", file: "runtime.js",
     from: '  for (const k of Object.keys(out)) if (k.startsWith("PT_S3_")) delete out[k];', to: '  for (const k of Object.keys(out)) if (false) delete out[k];' },
+  { claim: "Cache-Control: no-store and private are not stored", expect: new RegExp("no-store is not stored"),
+    suite: "cache-logic.mjs", file: "cache.js",
+    from: "(?:no-store|private)(?=$|[,\\s])/i.test(cc)) return;", to: "(?:no-store|private)(?=$|[,\\s])/i.test(cc)) {}" },
+  { claim: "a private=Set-Cookie response is stored without its cookie", expect: new RegExp("carries NO Set-Cookie"),
+    suite: "cache-logic.mjs", file: "cache.js",
+    from: '.filter(([k]) => k.toLowerCase() !== "set-cookie")', to: "" },
 ];
 
 /**

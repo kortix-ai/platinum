@@ -66,9 +66,15 @@ function cacheFor(ns, name) {
       if (response.headers.has("set-cookie") && !/private=.*set-cookie/i.test(cc)) {
         throw new TypeError("Cannot cache response with Set-Cookie header.");
       }
+      // What a shared cache may not keep. Cloudflare stores neither: put
+      // resolves and the next match misses. `private=Set-Cookie` is not
+      // `private` — the lookahead keeps the exemption above intact.
+      if (/(?:^|[,\s])(?:no-store|private)(?=$|[,\s])/i.test(cc)) return;
 
       const bytes = new Uint8Array(await response.clone().arrayBuffer());
-      const headers = [...response.headers.entries()];
+      // Set-Cookie only reaches here under private=Set-Cookie, and Cloudflare
+      // strips it on the way in: the body is everyone's, the cookie was not.
+      const headers = [...response.headers.entries()].filter(([k]) => k.toLowerCase() !== "set-cookie");
       const now = Date.now();
       await call("/put", {
         key: keyFor(req),
