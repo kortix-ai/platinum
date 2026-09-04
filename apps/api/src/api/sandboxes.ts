@@ -6551,7 +6551,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/resume', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const { sbx } = await loadSbx(c);
+    // THE HOST EDGE MAY WAKE WHAT IT HOSTS. A host key is confined to
+    // /internal/hosts/<itself>/… everywhere else (hostConfinement.ts); here it
+    // may resume exactly the sandboxes placed on its own host — the ones the
+    // edge on that host receives requests for, and the ones that key already
+    // controls outright. Any other sandbox is not found, as for a stranger.
+    const sbx = auth?.role === 'host'
+      ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
+      : (await loadSbx(c)).sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);

@@ -58,6 +58,12 @@ const ALLOWED: Route[] = [
   // either line here is not a soft failure — the global middleware 403s it and
   // the feature is silently dead in production.
   'POST /internal/hosts/:hostId/sealing-key',
+  // The host edge's auto-resume: a request for a STOPPED sandbox's preview URL
+  // wakes it. The edge authenticates with the host's own key, so this is the
+  // one /v1 route a host credential may reach — and the handler admits it only
+  // for a sandbox placed on that very host (see /:id/resume). Measured on dev
+  // 2026-09-05: without it every auto-resume died after a 30 s poll as a 404.
+  'POST /v1/sandboxes/:id/resume',
   'POST /internal/hosts/:hostId/secrets/lease',
   // Restart recovery: the canonical egress policy for the sandboxes this host
   // just recovered from disk. Omitting this line 403s the recovery call, which

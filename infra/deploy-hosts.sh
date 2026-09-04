@@ -490,6 +490,7 @@ for H in "${HOSTS[@]}"; do
     sudo /opt/platinum/infra/scripts/install-host-bun.sh
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
+    sudo /opt/platinum/infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do
