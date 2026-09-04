@@ -2,7 +2,7 @@
 // Read by test/all.sh. The suite's own tail line catches a section that ran
 // and produced nothing; it cannot catch an exit partway through, which skips
 // the tail entirely. This is the number that check compares against.
-// EXPECTED_PASSES=15
+// EXPECTED_PASSES=17
 
 import { watchClaims } from "../../tools/crash-reporter.mjs";// COMPACTION LOGIC, with nothing running.
 //
@@ -17,6 +17,7 @@ import {
   maybeCompact,
   planCut,
 } from "../src/compaction.js";
+import { estimateTokens } from "@earendil-works/pi-agent-core";
 
 let bad = 0;
 const check = watchClaims((name, cond, detail = "") => {
@@ -60,6 +61,31 @@ check("something is always kept",
   "an impossibly small budget still keeps a tail");
 check("something is always summarised when the budget is tiny",
   planCut(turns(8), 1).older.length > 0);
+
+// ── the two boundaries inside planCut ───────────────────────────────────────
+// planCut decides what the model still sees and what is summarised away, and
+// three of its four comparisons could be moved by one with every claim above
+// still green. The boundary auditor found them; an off-by-one here silently
+// drops a turn, or spends a model call summarising nothing.
+//
+// `i >= 0` -> `i > 0` never visits message[0]. A transcript that fits entirely
+// inside the budget then cuts anyway: measured, olderCount goes 0 -> 2.
+check("A TRANSCRIPT THAT FITS ENTIRELY IN THE BUDGET IS NOT CUT AT ALL",
+  planCut(turns(1), 1e9).olderCount === 0,
+  `olderCount ${planCut(turns(1), 1e9).olderCount}`);
+
+// `budget <= 0` -> `budget < 0` keeps the message that exactly exhausts the
+// budget instead of summarising it. Three user messages so the turn-boundary
+// advance cannot mask the difference, and the budget is measured rather than
+// guessed — estimateTokens belongs to pi-agent-core and is not ours to assume.
+{
+  const three = [user("aaa"), user("bbb"), user("ccc")];
+  const exact = estimateTokens(three[2]);
+  const cutExact = planCut(three, exact);
+  check("a message that EXACTLY exhausts the budget is summarised, not kept",
+    cutExact.tail.length === 1 && cutExact.tail[0].content[0].text === "ccc",
+    `tail ${JSON.stringify(cutExact.tail.map((m) => m.content[0].text))} at budget ${exact}`);
+}
 
 // ── the decision ────────────────────────────────────────────────────────────
 const small = compactionState(turns(1), 200_000);

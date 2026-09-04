@@ -88,6 +88,8 @@ export function planCut(messages, keepRecentTokens) {
     cut = i;
   }
   // Advance to a turn boundary so the tail begins with a user message.
+  //
+  // AUDIT-EQUIVALENT: at cut === length, messages[length] is undefined and `?.role !== "user"` is true, so `<=` walks to length + 1 and the guard below resets it to length - 2 — the same place `<` reaches.
   while (cut < messages.length && messages[cut]?.role !== "user") cut++;
   // Never summarise everything: a transcript that is only a summary has lost
   // the turn in progress.

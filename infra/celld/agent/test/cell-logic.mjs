@@ -10,7 +10,7 @@
 // Read by test/all.sh. The suite's own tail line catches a section that ran
 // and produced nothing; it cannot catch an exit partway through, which skips
 // the tail entirely. This is the number that check compares against.
-// EXPECTED_PASSES=76
+// EXPECTED_PASSES=78
 
 import { createServer } from "node:http";
 import { makeCell, makeNamespace, installWorkerGlobals } from "./cell-harness.mjs";
@@ -121,6 +121,34 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
     seq.join(","));
   const stuck = h.rows("SELECT status FROM turns WHERE status='running'");
   check("no turn is left running once the alarms settle", stuck.length === 0, JSON.stringify(stuck));
+}
+
+// ── the re-arm, which only runs after a turn completes ──────────────────────
+// `if (more > 0) setAlarm(now + 1)`, and nothing asked what happens at zero.
+//
+// MEASURED, correcting the first version of this comment: `>= 0` is not an
+// infinite hot loop. The spurious alarm it arms finds no pending turn and
+// returns BEFORE reaching the re-arm, so the cost is one extra wake per drained
+// queue — metered, and on a cell that should be asleep.
+//
+// Observed as a CHANGE across an awaited alarm() rather than as "no alarm is
+// set": the prompt itself arms one, so the absolute value is never null here.
+// Two earlier versions of this claim passed under the mutation — one read
+// getAlarm() after drain(), which races the harness timer that nulls it, and
+// one called alarm() on an EMPTY queue, which returns before the re-arm line is
+// ever reached.
+{
+  const h = makeCell(AgentCell, ENV, { alarmDelayMs: 60_000 });
+  await h.fetch("/prompt?c=s&async=1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "only turn", script: JSON.parse(SCRIPT("done", 1)) }),
+  });
+  const armedBefore = await h.cell.state.storage.getAlarm();
+  await h.cell.alarm();
+  const armedAfter = await h.cell.state.storage.getAlarm();
+  check("the LAST turn does not arm another alarm — a drained cell is left asleep",
+    armedAfter === armedBefore,
+    `armed ${armedBefore} -> ${armedAfter}, pending ${h.rows("SELECT COUNT(*) AS n FROM turns WHERE status='pending'")[0].n}`);
 }
 
 // ── a turn from a previous life ─────────────────────────────────────────────
@@ -364,6 +392,14 @@ const ENV = { SCRIPT: "[]", TOOL_DAEMON_URL: "http://127.0.0.1:9", TOOL_DAEMON_T
   // Fork a PREFIX — branching at a point is the whole feature.
   const part = await (await post(parent, "/fork", { to: "child-part", upTo: 2 })).json();
   check("a prefix fork copies only that far", part.forked === 2 && part.of === parentCount, JSON.stringify(part));
+  // upTo COUNTS MESSAGES AND ZERO IS A NUMBER. The clamp is `upTo >= 0`, and
+  // `> 0` reads a request for nothing as a request for everything — the fork
+  // silently becomes a full copy. Nothing asked for zero until the boundary
+  // auditor moved the comparison.
+  const none = await (await post(parent, "/fork", { to: "child-none", upTo: 0 })).json();
+  check("upTo: 0 forks NOTHING, and is not read as 'all of it'",
+    none.forked === 0 && cell("child-none").rows("SELECT COUNT(*) AS n FROM msgs")[0].n === 0,
+    JSON.stringify(none));
   const childPart = cell("child-part");
   check("the branch child has exactly the prefix",
     childPart.rows("SELECT COUNT(*) AS n FROM msgs")[0].n === 2);
