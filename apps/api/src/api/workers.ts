@@ -48,9 +48,34 @@ function store() {
   return cfg ? makeClient(cfg) : null;
 }
 async function readJson(client: any, key: string): Promise<any | null> {
-  const f = client.file(key);
-  if (!(await f.exists())) return null;
-  try { return JSON.parse(await f.text()); } catch { return null; }
+  // One round trip: a missing key throws, and that is the "null" answer. The
+  // earlier exists()+text() pair doubled every read against a remote bucket.
+  try { return JSON.parse(await client.file(key).text()); } catch { return null; }
+}
+
+// THE LIST IS CACHED PER ORG. Listing means an object-store LIST plus one
+// pointer read per worker, against a bucket in another datacenter: measured
+// 3-5 s on dev for a single worker, while GET /v1/sandboxes took 90 ms. A
+// write through this API (a version upload, an activation) drops the org's
+// entry, so the page never shows a stale version after its own deploy.
+const LIST_TTL_MS = 30_000;
+const listCache = new Map<string, { at: number; workers: Promise<any[]> }>();
+export function forgetWorkerList(orgId: string): void { listCache.delete(orgId); }
+function listWorkers(client: any, orgId: string): Promise<any[]> {
+  const hit = listCache.get(orgId);
+  if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.workers;
+  const workers = (async () => {
+    const l = await client.list({ prefix: `orgs/${orgId}/workers/`, delimiter: '/' });
+    const names = ((l.commonPrefixes ?? []) as { prefix: string }[])
+      .map((p) => p.prefix.slice(`orgs/${orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
+    return Promise.all(names.map(async (name) => {
+      const [cur, cells] = await Promise.all([readJson(client, root(orgId, name) + 'deploy/current.json'), cellsOf(orgId, name)]);
+      return { name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, cells: cells.length };
+    }));
+  })();
+  listCache.set(orgId, { at: Date.now(), workers });
+  workers.catch(() => listCache.delete(orgId));   // a failed listing is not worth remembering
+  return workers;
 }
 async function cellsOf(orgId: string, name: string) {
   const rows = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
@@ -63,15 +88,7 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const client = store();
     if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
-    const l = await client.list({ prefix: `orgs/${auth.orgId}/workers/`, delimiter: '/' });
-    const names = ((l.commonPrefixes ?? []) as { prefix: string }[])
-      .map((p) => p.prefix.slice(`orgs/${auth.orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
-    const workers = await Promise.all(names.map(async (name) => {
-      const cur = await readJson(client, root(auth.orgId, name) + 'deploy/current.json');
-      const cells = await cellsOf(auth.orgId, name);
-      return { name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, cells: cells.length };
-    }));
-    return c.json({ workers });
+    return c.json({ workers: await listWorkers(client, auth.orgId) });
   })
   .get('/:name', async (c) => {
     const auth = c.get('auth');
@@ -79,8 +96,7 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
     const client = store();
     if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
-    const cur = await readJson(client, root(auth.orgId, name) + 'deploy/current.json');
-    const cells = await cellsOf(auth.orgId, name);
+    const [cur, cells] = await Promise.all([readJson(client, root(auth.orgId, name) + 'deploy/current.json'), cellsOf(auth.orgId, name)]);
     if (!cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     return c.json({ name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, prefix: cur?.prefix ?? null, cells });
   })
@@ -129,6 +145,7 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       JSON.stringify({ script_name: m.script_name, bytes: bytes.byteLength, uploaded_at: new Date().toISOString() }));
     await audit(c, 'worker.version_upload', { resourceType: 'worker', resourceId: name,
       metadata: { version, script_name: m.script_name, bytes: bytes.byteLength } });
+    forgetWorkerList(auth.orgId);
     return c.json({ name, script_name: m.script_name, version, prefix: `deploy/${m.script_name}/${version}`, bytes: bytes.byteLength }, 201);
   })
   .post('/:name/activate', async (c) => {
@@ -148,6 +165,7 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await client.write(root(auth.orgId, name) + `deploy/${script}/current.json`, pointer(script, version));
     await client.write(root(auth.orgId, name) + 'deploy/current.json', pointer(script, version));
+    forgetWorkerList(auth.orgId);
     const cells = await cellsOf(auth.orgId, name);
     await audit(c, 'worker.activate', { resourceType: 'worker', resourceId: name,
       metadata: { version, script_name: script, cells: cells.map((s) => s.id) } });

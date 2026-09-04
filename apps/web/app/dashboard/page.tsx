@@ -715,6 +715,11 @@ const _icoSvg = (paths) => h('svg', {
   width: 16, height: 16, 'aria-hidden': 'true',
 }, ...paths);
 const Ico = {
+  // worker — a bolt: something that runs on demand, not a thing you store
+  worker: () => _icoSvg([
+    h('rect', { width: 18, height: 18, x: 3, y: 3, rx: 3 }),
+    h('path', { d: 'M13 6.5 9.5 12.5H12l-1 5 3.5-6H12l1-5z' }),
+  ]),
   // network-port (Lucide "Network") — three-pin chip, intuitive for "expose ports"
   ports: () => _icoSvg([
     h('rect', { width: 6, height: 6, x: 16, y: 16, rx: 1 }),
@@ -1661,7 +1666,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
     // Workers: what a cell boots from. Not flag-gated — GET /v1/workers answers for every org.
-    ['Workers', [['workers', 'Workers', 'box']]],
+    ['Workers', [['workers', 'Workers', 'worker']]],
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -10691,7 +10696,7 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate } });
+    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, EmptyState, EaArt, IconBtn } });
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled

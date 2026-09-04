@@ -99,6 +99,18 @@ s3Test('GET lists the worker with its active version and cell count; GET /:name 
   expect(one.cells[0].id).toBe(cellId);
 });
 
+s3Test('the list answers from a per-org cache, and a write through the API drops it — the page never shows a stale version after its own deploy', async () => {
+  const before = (await (await app.request('/')).json() as any).workers[0].version;
+  // A new version, activated, then the list read at once: within the 30 s TTL
+  // only the invalidation on activate can make it tell the truth.
+  const target = (await (await upload(app, 'pi-agent', manifest, new TextEncoder().encode('export default { fetch() { return new Response("v-cache") } }\n'))).json() as any).version;
+  expect(target).not.toBe(before);
+  await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: target }) });
+  expect((await (await app.request('/')).json() as any).workers[0].version).toBe(target);
+  await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: before }) });
+  expect((await (await app.request('/')).json() as any).workers[0].version).toBe(before);
+});
+
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
   expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
   expect((await other.request('/pi-agent')).status).toBe(404);
