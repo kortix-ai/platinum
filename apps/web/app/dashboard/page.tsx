@@ -23,7 +23,8 @@ import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from '@/
 import { loadOccupiedVolumeMounts, settledMountPath } from '@/lib/volume-mount-lookup';
 import { formatFileCount, fileCountNotice } from '@/lib/file-count-usage';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { AppsTab } from './AppsTab';
+import { WorkersTab } from './WorkersTab';   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -1659,6 +1660,8 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // is purely presentational.) The whole section only renders when
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
+    // Workers: what a cell boots from. Not flag-gated — GET /v1/workers answers for every org.
+    ['Workers', [['workers', 'Workers', 'box']]],
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -2293,6 +2296,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       className: 'badge border-violet-800 text-violet-300 ml-1',
                       title: 'runtime: ' + s.runtime,
                     }, s.runtime) : null,
+                    // A cell's Worker: the folder it boots from (workers/<name>).
+                    s.worker ? h('span', {
+                      className: 'badge border-violet-900 text-violet-400 ml-1 font-mono',
+                      title: 'worker: ' + s.worker,
+                    }, s.worker) : null,
                     (s.metadata && s.metadata.maintenance) ? h('span', {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
@@ -10675,6 +10683,9 @@ function App() {
     } else {
       body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate } });
     }
+  }
+  else if (tab === 'workers') {
+    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate } });
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled
