@@ -66,6 +66,17 @@ export const countClaims = (output) => {
     const named = lines.find((l) => /^\s*\(fail\)/.test(l) || /^error:/.test(l));
     return { claims: p + f, failed: f, first: (named ?? `${f} of ${p + f} failed`).trim() };
   }
+  // PYTEST'S TALLY, which is the same shape one word longer: "2 passed, 104
+  // deselected in 0.15s" / "1 failed, 105 deselected". The Python SDK's list()
+  // filter was verified by hand after this file called its mutation SILENT —
+  // the test had failed, pytest had said so, and the verdict could not read it.
+  const ppass = /\b(\d+)\s+passed\b/.exec(clean);
+  const pfail = /\b(\d+)\s+failed\b/.exec(clean);
+  if (ppass || pfail) {
+    const p = Number(ppass?.[1] ?? 0), f = Number(pfail?.[1] ?? 0);
+    const named = lines.find((l) => /^FAILED\s/.test(l));
+    return { claims: p + f, failed: f, first: (named ?? `${f} of ${p + f} failed`).trim() };
+  }
   return { claims: 0, failed: 0, first: "" };
 };
 

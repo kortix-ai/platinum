@@ -230,7 +230,8 @@ class _AsyncSandboxes:
                             host_id=s.get("hostId"))
 
     async def list(self, *, limit: int = 50, offset: int = 0,
-                   state: Optional[str] = None, parent_id: Optional[str] = None,
+                   state: Optional[str] = None, runtime: Optional[str] = None,
+                 parent_id: Optional[str] = None,
                    roots_only: bool = False) -> dict[str, Any]:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
 
@@ -240,7 +241,7 @@ class _AsyncSandboxes:
         """
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/sandboxes",
                                      query={"paginated": "true", "limit": limit,
-                                            "offset": offset, "state": state,
+                                            "offset": offset, "state": state, "runtime": runtime,
                                             "parent_id": "none" if roots_only else parent_id}))
 
     # Annotated with typing.List, not the builtin: `list` is shadowed by the

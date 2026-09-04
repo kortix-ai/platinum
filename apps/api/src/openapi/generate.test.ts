@@ -95,6 +95,12 @@ test('routeCoverage lists every operation', () => {
 test('registry overlay: request bodies, typed responses, query params, components', () => {
   const s = generateOpenApi(makeApp()) as any;
 
+  // list: the filters the SDKs expose are declared, so a consumer generating
+  // a client from this spec gets the same surface the hand-written ones have.
+  const listQ = s.paths['/v1/sandboxes'].get.parameters.filter((p: any) => p.in === 'query').map((p: any) => p.name);
+  expect(listQ).toEqual(expect.arrayContaining(['state', 'runtime']));
+  expect(s.components.schemas.SandboxState?.properties?.runtime ?? s.components.schemas.Sandbox?.properties?.runtime).toBeTruthy();
+
   // request body from the registry (curated create)
   const create = s.paths['/v1/sandboxes'].post;
   expect(create.requestBody.content['application/json'].schema.properties.template).toBeTruthy();

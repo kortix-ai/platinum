@@ -17,7 +17,7 @@
 // Read by test/all.sh. The suite's own tail line catches a section that ran
 // and produced nothing; it cannot catch an exit partway through, which skips
 // the tail entirely. This is the number that check compares against.
-// EXPECTED_PASSES=64
+// EXPECTED_PASSES=66
 
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -274,6 +274,15 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
     broken.outcome === "silent", JSON.stringify(broken));
 
   // 3. And the same shape with a zero exit — the one that looks most like a pass.
+  // pytest reports a tally too, one word longer than bun's. The Python SDK's
+  // list() mutation was called SILENT while pytest was printing "1 failed" —
+  // the claim had done its job and the verdict could not read the runner.
+  const pyCaught = verdict({ code: 1, output: "FAILED tests/test_unit.py::test_list_runtime_filter_reaches_the_query_string\n1 failed, 105 deselected in 0.06s\n" });
+  check("a pytest tally with a failure is CAUGHT, naming the FAILED test",
+    pyCaught.outcome === "caught" && /test_list_runtime_filter/.test(pyCaught.detail), JSON.stringify(pyCaught));
+  const pyGreen = verdict({ code: 0, output: "..\n2 passed, 104 deselected in 0.15s\n" });
+  check("and a pytest tally with no failure is SURVIVED, not silent",
+    pyGreen.outcome === "survived" && pyGreen.claims === 2, JSON.stringify(pyGreen));
   const quiet = verdict({ code: 0, output: "v22.15.0\n" });
   check("a command that produced no claims at all is SILENT even when it exits 0",
     quiet.outcome === "silent" && quiet.claims === 0, JSON.stringify(quiet));

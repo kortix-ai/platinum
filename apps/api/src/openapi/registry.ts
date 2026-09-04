@@ -121,6 +121,7 @@ export const COMPONENTS: Record<string, JSON> = {
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
+      runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
@@ -1030,7 +1031,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
   ],
   'GET /v1/sandboxes': [
-    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'),
+    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'),
   ],
   'GET /v1/volumes': [q('include_deleted'), q('include_deleting')],
   'GET /v1/volumes/by-name': [q('name', 'string', true)],

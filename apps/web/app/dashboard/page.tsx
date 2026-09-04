@@ -1875,6 +1875,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
   const [stateFilter, setStateFilter] = useState('all');
+  const [runtimeFilter, setRuntimeFilter] = useState('all');
+  // GET /v1/runtimes, once — drives the list filter and the create modal's picker.
+  const [runtimes, setRuntimes] = useState([]);
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
@@ -1898,11 +1901,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   }, [api, authedAt, me?.features?.volumesEnabled]);
 
   // Reset to page 1 when filters change.
-  useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, limit]);
+  useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
+  useEffect(() => { api.get('/v1/runtimes').then(r => setRuntimes(r?.runtimes || [])).catch(() => {}); }, [api, authedAt]);
 
   const refresh = useCallback(async () => {
     const params = new URLSearchParams({ paginated: 'true', limit: String(limit), offset: String(offset) });
     if (stateFilter !== 'all') params.set('state', stateFilter);
+    if (runtimeFilter !== 'all') params.set('runtime', runtimeFilter);
     try {
       const r = await api.get(`/v1/sandboxes?${params}`);
       // Client-side narrows the current PAGE by query — for full-corpus search
@@ -1923,7 +1928,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // authedAt in deps so org-switch (which bumps it) forces an immediate
     // refetch under the new org context — without it, the cached `refresh`
     // closure would keep the previous org's view alive until next poll tick.
-  }, [api, limit, offset, stateFilter, debouncedQuery, authedAt]);
+  }, [api, limit, offset, stateFilter, runtimeFilter, debouncedQuery, authedAt]);
 
   // Initial load + filter change + 4 s poll for the current page only.
   // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
@@ -2089,6 +2094,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     apiPost: (path, body) => api.post(path, body),
     templates: tpls,
     templatesLoaded: tplsLoaded,
+    runtimes,
     regions,
     volumes: vols,
     sharedVolumesEnabled: !!me?.features?.sharedVolumesEnabled,
@@ -2110,6 +2116,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       },
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
+      // Only shown once a second runtime exists: a filter with one choice is noise.
+      runtimes.length > 1 ? h('select', {
+        value: runtimeFilter, onChange: e => setRuntimeFilter(e.target.value),
+        className: 'input', style: { width: 'auto', minWidth: 130 },
+        title: 'filter by runtime',
+      },
+        h('option', { value: 'all' }, 'all runtimes'),
+        runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
+      ) : null,
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
       }, '+ New sandbox'),
@@ -2199,6 +2214,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   ),
                   h('td', null,
                     h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+                    // Non-default runtime only: every sandbox was a microVM until
+                    // runtimes existed, and badging all of them says nothing.
+                    (s.runtime && s.runtime !== 'microvm') ? h('span', {
+                      className: 'badge border-violet-800 text-violet-300 ml-1',
+                      title: 'runtime: ' + s.runtime,
+                    }, s.runtime) : null,
                     (s.metadata && s.metadata.maintenance) ? h('span', {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
@@ -2579,6 +2600,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     )),
     // Resources
     section('Resources', h('div', { className: 'flex flex-wrap gap-2' },
+      (s.runtime && s.runtime !== 'microvm') ? chip(s.runtime + ' runtime') : null,
       chip((s.cpu ?? '—') + ' vCPU'),
       chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
       chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),

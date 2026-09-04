@@ -121,12 +121,12 @@ export async function makeSandbox(
   // the per-user billing tables, so an entire writer went unexercised while
   // firing on the very first real settlement.
   // `diskGb` is settable so storage metering can actually be driven.
-  opts: { id?: string; state?: string; billedThrough?: string; createdBy?: string | null; diskGb?: number } = {},
+  opts: { id?: string; state?: string; billedThrough?: string; createdBy?: string | null; diskGb?: number; runtime?: string } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('sbx_test');
-  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at)
+  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at, runtime)
            VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512,
-                   ${opts.diskGb ?? 2}, ${opts.createdBy ?? null}, now())`;
+                   ${opts.diskGb ?? 2}, ${opts.createdBy ?? null}, now(), ${opts.runtime ?? 'microvm'})`;
   // Seed the metering watermark, exactly as POST /v1/sandboxes does. The sampler
   // INNER JOINs this table (it is the billing anchor), so a sandbox without a
   // watermark is invisible to billing — which is the correct production behaviour

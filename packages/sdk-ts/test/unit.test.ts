@@ -866,3 +866,15 @@ describe('secrets', () => {
     }
   });
 });
+
+
+// list({ runtime }) reaches the wire as ?runtime=, next to state. The dashboard
+// filter and this option are the only callers, so if the query key drifts the
+// server silently returns every runtime and nothing notices.
+test('sandboxes.list({ runtime }) sends ?runtime= and omits it when unset', async () => {
+  const { dn, calls } = client(() => json(200, { rows: [], total: 0, has_more: false }));
+  await dn.sandboxes.list({ runtime: 'cell' });
+  expect(calls[0].url.searchParams.get('runtime')).toBe('cell');
+  await dn.sandboxes.list({ state: 'running' });
+  expect(calls[1].url.searchParams.has('runtime')).toBe(false);
+});

@@ -3365,6 +3365,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     const stateFilter = c.req.query('state');
+    // ?runtime=cell — the dashboard's runtime filter and the SDKs' list(). A
+    // value the registry does not know is refused rather than matched against
+    // nothing: an empty page for a typo looks exactly like "no cells", and that
+    // is the question the caller was asking.
+    const runtimeFilter = c.req.query('runtime');
+    if (runtimeFilter !== undefined && !knownRuntime(runtimeFilter)) {
+      return c.json({ error: `unknown runtime '${runtimeFilter}'`, known: Object.keys(RUNTIMES) }, 400);
+    }
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
@@ -3405,6 +3413,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       scopeFilter,
       parentFilter,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
+      runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,

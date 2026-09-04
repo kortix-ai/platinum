@@ -1101,6 +1101,12 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
           <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
+          ${/* runner kinds the host advertised on heartbeat — what the scheduler
+               gates a runtime's placement on. Absent means an agent older than
+               the field, which the CP treats as microvm-only. */
+            Array.isArray(h.metadata?.runnerKinds) && h.metadata.runnerKinds.length
+              ? html`<div class="text-[10px] text-zinc-500 mt-0.5" title="runner kinds advertised on heartbeat — the scheduler places a runtime only where its runner is">runs ${h.metadata.runnerKinds.join(' · ')}</div>`
+              : null}
         </div>
         <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
       </div>

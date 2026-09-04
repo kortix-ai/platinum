@@ -67,7 +67,11 @@ interface Secret {
 // overridden, otherwise the object form carrying only what differs.
 type SecretEntry = string | { secret: string; alias?: string; header?: string };
 
+export interface RuntimeOption { key: string; label?: string; status?: string; description?: string }
+
 export interface SpawnSandboxModalProps {
+  /** GET /v1/runtimes. Optional: a caller that does not pass it gets a microVM, which is the default anyway. */
+  runtimes?: RuntimeOption[];
   open: boolean;
   onClose: () => void;
   onCreated?: (sandbox: any) => void;
@@ -170,6 +174,7 @@ export function SpawnSandboxModal({
 
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
+  const [runtime, setRuntime] = useState<string>('microvm');
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
@@ -351,6 +356,9 @@ export function SpawnSandboxModal({
     try {
       const body = {
         template: tpl,
+        // Omitted for the default so a request from this modal is byte-identical
+        // to one from before runtimes existed; the API defaults to microvm.
+        ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
@@ -479,6 +487,24 @@ export function SpawnSandboxModal({
         (templatesLoaded && ready.length === 0) && h('span', { className: hintWarnCls },
           'None available here — build one in the Templates tab, or switch organization.'),
       ),
+
+      // ── 1b. Runtime — only when there is a choice to make ─────────────────
+      // Every runtime the registry lists is offered, including ones marked
+      // planned: the API answers 501 with the reason, and that answer is more
+      // useful than a picker that hides what exists. The description rides in
+      // the title so the reason is one hover away.
+      (runtimes && runtimes.length > 1) ? h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Runtime'),
+        h('select', {
+          value: runtime,
+          onChange: (e: any) => setRuntime(e.target.value),
+          className: fieldCls,
+          title: (runtimes.find(r => r.key === runtime) || {}).description || '',
+        },
+          runtimes.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
+            (r.label || r.key) + (r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
+        ),
+      ) : null,
 
       // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same
       //     control shape as Resources. 0 = never.
