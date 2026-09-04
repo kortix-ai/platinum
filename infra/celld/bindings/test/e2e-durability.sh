@@ -43,6 +43,27 @@ docker exec "$CELL" sh -c 'cd /dur/.platinum-build && celld deploy --bucket s3:/
 # 2 is used because it evicts hard while leaving room for the fixture to work
 # without thrashing on every single access.
 RESIDENT_CAP=2
+
+# START FROM AN EMPTY STORE, or the durability claims prove nothing.
+#
+# A cell's SQLite is replicated to the bucket and survives the container. So
+# `u1` written by yesterday's run is still there today, and "the value is still
+# there after the store was pushed out of memory" is satisfied by THAT — with no
+# write from this run at all.
+#
+# Measured: with the KV put disabled entirely, both KV claims passed against a
+# bucket holding 2,555 objects from earlier runs, and the only failure was an
+# unrelated queue claim. With cells/dur/cells cleared first, the same mutation
+# fails them immediately:
+#
+#   FAIL /session after eviction: {"value":null,"metadata":null}
+#
+# The deployment is left alone; only the cells are removed. The node loads the
+# deployment at startup and would have nothing to serve without it.
+docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
+  "mc alias set m http://127.0.0.1:${MINIO_PORT:-19000} celldev ${SECRET} >/dev/null 2>&1
+   mc rm --recursive --force m/cells/dur/cells >/dev/null 2>&1; true" >/dev/null 2>&1
+
 docker rm -f pt-dur-node >/dev/null 2>&1
 docker run -d --name pt-dur-node --platform linux/amd64 --memory 512m \
   -e AWS_ACCESS_KEY_ID=celldev -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \

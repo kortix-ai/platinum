@@ -22,6 +22,16 @@
 // full suite per entry — so it is not in all.sh; run it when the Docker suites
 // change, or when a claim starts looking too comfortable.
 //
+//
+// "CAUGHT" IS NOT ENOUGH ON ITS OWN. A mutation that fails to build, or that
+// trips an unrelated claim in a suite with a dozen of them, prints exactly the
+// same word — and then the claim this entry names has been proved by nothing.
+// Each entry says which claim ought to fail, and a catch by anything else is
+// reported as WRONG-CLAIM rather than counted.
+//
+// That is not hypothetical here. The KV durability entry reported CAUGHT while
+// the KV claims PASSED: the mutation broke an unrelated queue claim, and the
+// value "surviving eviction" was one an earlier run had left in the bucket.
 // Verdicts come from tools/mutant.mjs, because the four times I classified a
 // mutation by hand in a shell wrapper, I got it wrong four times.
 //
@@ -42,34 +52,36 @@ import { promisify } from "node:util";
 import { verdict } from "../../tools/mutant.mjs";
 
 const run = promisify(execFile);
+const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g");
+const strip = (t) => String(t ?? "").replace(ANSI, "");
 const HERE = new URL("..", import.meta.url).pathname;
 const CELLD = new URL("../..", import.meta.url).pathname;
 
 /** One headline claim per entry, and the smallest change that should break it. */
 const CHECKS = [
-  { claim: "the transcript is user,assistant,toolResult,assistant", suite: "e2e.sh",
+  { claim: "the transcript is user,assistant,toolResult,assistant", expect: new RegExp("unexpected transcript"), suite: "e2e.sh",
     file: "src/worker.js",
     from: 'for (const r of event.toolResults ?? []) this.saveMessage("toolResult", r);', to: ";" },
-  { claim: "the assistant message reaches the transcript", suite: "e2e.sh",
+  { claim: "the assistant message reaches the transcript", expect: new RegExp("unexpected transcript"), suite: "e2e.sh",
     file: "src/worker.js",
     from: "if (event.message) this.saveMessage(\"assistant\", event.message);", to: ";" },
-  { claim: "every tool call is in the op ledger", suite: "e2e.sh",
+  { claim: "every tool call is in the op ledger", expect: new RegExp("op ledger holds"), suite: "e2e.sh",
     file: "src/pitools.js",
     from: "        log.begin(toolCallId, tool.name, detailOf(tool.name, input));", to: "        ;" },
-  { claim: "concurrent prompts do not interleave", suite: "e2e.sh",
+  { claim: "concurrent prompts do not interleave", expect: new RegExp("interleaved transcript"), suite: "e2e.sh",
     file: "src/worker.js",
     from: "          AND NOT EXISTS (SELECT 1 FROM turns WHERE status='running')", to: "" },
-  { claim: "one session's events do not reach another's watcher", suite: "streaming.sh",
+  { claim: "one session's events do not reach another's watcher", expect: new RegExp("cross-session leakage"), suite: "streaming.sh",
     file: "src/worker.js",
     from: 'const name = url.searchParams.get("c") ?? "default";', to: 'const name = "default";' },
-  { claim: "a scope refusal is an error, not an empty success", suite: "platinum.sh",
+  { claim: "a scope refusal is an error, not an empty success", expect: new RegExp("scope refusal|sandbox_scope"), suite: "platinum.sh",
     file: "src/execenv.platinum.js",
     from: "if (r.status !== 200) return { ok: false, status: r.status, error: r.json?.error ?? `exec ${r.status}`, code: r.json?.code };",
     to: 'if (r.status !== 200) return { ok: true, stdout: "", stderr: "", exitCode: 0 };' },
-  { claim: "requests are metered", suite: "eviction.sh",
+  { claim: "requests are metered", expect: new RegExp("meter did not count"), suite: "eviction.sh",
     file: "src/worker.js",
     from: '    if (!UNBILLED_PATHS.has(url.pathname)) this.meter("requests");', to: "    ;" },
-  { claim: "the meter is in SQLite, so it survives object storage", suite: "eviction.sh",
+  { claim: "the meter is in SQLite, so it survives object storage", expect: new RegExp("meter did not count"), suite: "eviction.sh",
     file: "src/worker.js",
     from: '      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",',
     to: '      "SELECT ? AS k, ? AS n, ? AS m",' },
@@ -104,8 +116,11 @@ for (const c of CHECKS) {
     code = typeof e.code === "number" ? e.code : 1;
   }
   const v = verdict({ code, output: out });
-  console.log(`${v.outcome.toUpperCase().padEnd(9)} ${c.suite}`);
-  if (v.outcome !== "caught") bad.push({ ...c, v });
+  const failing = strip(out).split("\n").filter((l) => /^\s{1,4}FAIL\s/.test(l)).map((l) => l.replace(/^\s*FAIL\s*/, "").trim());
+  const right = v.outcome === "caught" && (!c.expect || failing.some((f) => c.expect.test(f)));
+  const label = right ? "CAUGHT" : v.outcome === "caught" ? "WRONG-CLAIM" : v.outcome.toUpperCase();
+  console.log(`${label.padEnd(11)} ${c.suite}  ${failing[0] ?? ""}`.trimEnd());
+  if (!right) bad.push({ ...c, v, failing });
 }
 
 await prune();
@@ -116,7 +131,10 @@ if (bad.length === 0) {
 } else {
   console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
   for (const b of bad) {
-    console.log(`    ${b.suite}: ${b.claim}\n      ${b.v.outcome}: ${b.v.detail}`);
+    const why = b.v.outcome !== "caught"
+      ? `${b.v.outcome}: ${b.v.detail}`
+      : `something failed, but not the claim this entry is about.\n      expected ${b.expect}\n      got: ${(b.failing ?? []).join(" | ") || "no named failure"}`;
+    console.log(`    ${b.suite}: ${b.claim}\n      ${why}`);
   }
 }
 process.exit(bad.length ? 1 : 0);

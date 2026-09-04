@@ -14,39 +14,51 @@
 // Each entry breaks the code one headline claim is about and asserts the suite
 // NOTICES. Slow — a build, a deploy and a full suite per entry — so it is not in
 // all.sh: `npm run docker-guards`.
+//
+// "CAUGHT" IS NOT ENOUGH ON ITS OWN. A mutation that fails to build, or that
+// trips an unrelated claim in a suite with a dozen of them, prints exactly the
+// same word — and then the claim this entry names has been proved by nothing.
+// Each entry says which claim ought to fail, and a catch by anything else is
+// reported as WRONG-CLAIM rather than counted.
+//
+// That is not hypothetical here. The KV durability entry reported CAUGHT while
+// the KV claims PASSED: the mutation broke an unrelated queue claim, and the
+// value "surviving eviction" was one an earlier run had left in the bucket.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { verdict } from "../../tools/mutant.mjs";
 
 const run = promisify(execFile);
+const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g");
+const strip = (t) => String(t ?? "").replace(ANSI, "");
 const HERE = new URL("..", import.meta.url).pathname;
 const CELLD = new URL("../..", import.meta.url).pathname;
 
 const CHECKS = [
-  { claim: "env.SESSIONS round-trips a value", suite: "e2e-wrangler.sh", file: "kv-store.js",
+  { claim: "env.SESSIONS round-trips a value", expect: new RegExp("/session after eviction|session returned"), suite: "e2e-wrangler.sh", file: "kv-store.js",
     from: '        body.key, body.value, body.binary ? 1 : 0, body.metadata ?? null, body.expiresAt ?? null,',
     to: '        body.key, "", body.binary ? 1 : 0, body.metadata ?? null, body.expiresAt ?? null,' },
-  { claim: "and its metadata, stored beside it", suite: "e2e-wrangler.sh", file: "kv-store.js",
+  { claim: "and its metadata, stored beside it", expect: new RegExp("metadata|session returned"), suite: "e2e-wrangler.sh", file: "kv-store.js",
     from: '        body.key, body.value, body.binary ? 1 : 0, body.metadata ?? null, body.expiresAt ?? null,',
     to: '        body.key, body.value, body.binary ? 1 : 0, null, body.expiresAt ?? null,' },
-  { claim: "env.MEDIA reads an object back through SigV4", suite: "e2e-wrangler.sh", file: "r2.js",
+  { claim: "env.MEDIA reads an object back through SigV4", expect: new RegExp("/media returned"), suite: "e2e-wrangler.sh", file: "r2.js",
     from: "      const res = await call(\"GET\", objectUrl(key), { headers });", to: "      const res = { status: 404 };" },
-  { claim: "a missing object is null, not a thrown 404", suite: "e2e-wrangler.sh", file: "r2.js",
+  { claim: "a missing object is null, not a thrown 404", expect: new RegExp("/media returned"), suite: "e2e-wrangler.sh", file: "r2.js",
     from: "      if (res.status === 404) return null;\n      // 304 and 412 are", to: "      // 304 and 412 are" },
-  { claim: "fetch() reaches queue() through a service binding", suite: "e2e-wrangler.sh",
+  { claim: "fetch() reaches queue() through a service binding", expect: new RegExp("never delivered"), suite: "e2e-wrangler.sh",
     file: "queue-store.js", from: "this.self().fetch(",
     to: 'Promise.reject(new Error("no consumer")) || this.self().fetch(' },
-  { claim: "caches.default missed then hit", suite: "e2e-wrangler.sh", file: "cache-store.js",
+  { claim: "caches.default missed then hit", expect: new RegExp("cache went"), suite: "e2e-wrangler.sh", file: "cache-store.js",
     from: "    if (this.ready) return;", to: "    this.sql.exec(\"DELETE FROM cache\"); if (false) return;" },
-  { claim: "a global HTMLRewriter rewrote the page", suite: "e2e-wrangler.sh", file: "runtime.js",
+  { claim: "a global HTMLRewriter rewrote the page", expect: new RegExp("/rewrite returned"), suite: "e2e-wrangler.sh", file: "runtime.js",
     from: "      if (!globalThis.HTMLRewriter) {", to: "      if (false) {" },
-  { claim: "KV survives being pushed out of memory", suite: "e2e-durability.sh", file: "kv-store.js",
+  { claim: "KV survives being pushed out of memory", expect: new RegExp("/session after eviction"), suite: "e2e-durability.sh", file: "kv-store.js",
     from: '      this.sql.exec(\n        "INSERT OR REPLACE INTO kv(key, value, binary, metadata, expires_at) VALUES (?, ?, ?, ?, ?)",',
     to: '      if (false) this.sql.exec(\n        "INSERT OR REPLACE INTO kv(key, value, binary, metadata, expires_at) VALUES (?, ?, ?, ?, ?)",' },
   // The alarm that wakes an evicted cell is armed by the SEND, not by the
   // re-arm at the end of deliver — breaking the latter proved nothing, which
   // the tool said plainly rather than pretending.
-  { claim: "a queued message survives eviction and is still delivered", suite: "e2e-durability.sh",
+  { claim: "a queued message survives eviction and is still delivered", expect: new RegExp("QUEUE DROPPED"), suite: "e2e-durability.sh",
     file: "queue-store.js",
     from: '      if (body.config) this.setCfg("config", body.config);\n      await this.rearm();',
     to: '      if (body.config) this.setCfg("config", body.config);' },
@@ -89,8 +101,11 @@ for (const c of CHECKS) {
     code = typeof e.code === "number" ? e.code : 1;
   }
   const v = verdict({ code, output: out });
-  console.log(`${v.outcome.toUpperCase().padEnd(9)} ${c.suite}`);
-  if (v.outcome !== "caught") bad.push({ ...c, v });
+  const failing = strip(out).split("\n").filter((l) => /^\s{1,4}FAIL\s/.test(l)).map((l) => l.replace(/^\s*FAIL\s*/, "").trim());
+  const right = v.outcome === "caught" && (!c.expect || failing.some((f) => c.expect.test(f)));
+  const label = right ? "CAUGHT" : v.outcome === "caught" ? "WRONG-CLAIM" : v.outcome.toUpperCase();
+  console.log(`${label.padEnd(11)} ${c.suite}  ${failing[0] ?? ""}`.trimEnd());
+  if (!right) bad.push({ ...c, v, failing });
 }
 
 await resetFixtureStore();
@@ -99,6 +114,11 @@ console.log("");
 if (bad.length === 0) console.log(`  every one of the ${CHECKS.length} headline claims noticed its mutation.`);
 else {
   console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
-  for (const b of bad) console.log(`    ${b.suite}: ${b.claim}\n      ${b.v.outcome}: ${b.v.detail}`);
+  for (const b of bad) {
+    const why = b.v.outcome !== "caught"
+      ? `${b.v.outcome}: ${b.v.detail}`
+      : `something failed, but not the claim this entry is about.\n      expected ${b.expect}\n      got: ${(b.failing ?? []).join(" | ") || "no named failure"}`;
+    console.log(`    ${b.suite}: ${b.claim}\n      ${why}`);
+  }
 }
 process.exit(bad.length ? 1 : 0);
