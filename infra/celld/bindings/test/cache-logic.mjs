@@ -9,7 +9,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=30
+// EXPECTED_PASSES=32
 
 import { makeCaches } from "../cache.js";
 import { CacheStore } from "../cache-store.js";
@@ -60,6 +60,30 @@ await cache.put(req("https://x/exp"), new Response("gone", { headers: { expires:
 check("an Expires date in the past is a miss", (await cache.match(req("https://x/exp"))) === undefined);
 await cache.put(req("https://x/forever"), new Response("no expiry"));
 check("a response with no freshness information is kept", (await cache.match(req("https://x/forever"))) !== undefined);
+
+// ── the expiry boundary, driven with an injected clock ──────────────────────
+// `expires_at <= now` decides a miss, and every claim above reaches it with
+// time already past: max-age=0 is checked milliseconds later, and the Expires
+// date is a second in the past. So `<` passes them all, and an entry expiring
+// at exactly the current instant would be served as fresh — the one moment a
+// TTL is meant to end. The store takes `body.now`, so this is exact rather
+// than a race.
+{
+  const store = ns.get(ns.idFromName("boundary"));
+  const post = (path, payload) => store.fetch(`http://cache${path}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+  });
+  const AT = 1_700_000_000_000;
+  await post("/put", { key: "edge", status: 200, statusText: "OK", headers: "{}", body: "x", expiresAt: AT });
+  const atExpiry = await (await post("/match", { key: "edge", now: AT })).json();
+  check("an entry expiring at EXACTLY now is a miss — the instant the TTL names is over",
+    atExpiry.hit === false, JSON.stringify(atExpiry));
+
+  await post("/put", { key: "edge2", status: 200, statusText: "OK", headers: "{}", body: "x", expiresAt: AT });
+  const before = await (await post("/match", { key: "edge2", now: AT - 1 })).json();
+  check("and one millisecond earlier is still a hit, so the boundary is not simply always-miss",
+    before.hit === true, JSON.stringify(before));
+}
 
 // ── a Response from match() can be cached again ─────────────────────────────
 // Read-modify-write on a cache is ordinary: match, inspect, put back. match()

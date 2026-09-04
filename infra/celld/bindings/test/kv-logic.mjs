@@ -13,7 +13,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=65
+// EXPECTED_PASSES=68
 
 import { kvNamespace } from "../kv.js";
 import { KVStore, prefixEnd } from "../kv-store.js";
@@ -115,6 +115,16 @@ check("bulk getWithMetadata is a Map of {value, metadata}",
 // ── limits, enforced here rather than discovered in production ──────────────
 check("an empty key is rejected", /cannot be empty/.test(await threw(() => KV.get("")) ?? ""));
 check('"." is an illegal key name, as it is in Cloudflare', /Illegal key/.test(await threw(() => KV.put(".", "x")) ?? ""));
+// METADATA AT EXACTLY THE LIMIT, for the same reason as the key length above.
+{
+  const pad = "x".repeat(1024 - JSON.stringify({ a: "" }).length);
+  const meta = { a: pad };
+  const metaErr = await threw(() => KV.put("meta-edge", "v", { metadata: meta }));
+  const got = metaErr === null ? await KV.getWithMetadata("meta-edge") : {};
+  check("metadata of EXACTLY 1024 bytes is accepted and comes back intact",
+    metaErr === null && JSON.stringify(meta).length === 1024 && got.metadata?.a === pad,
+    `${JSON.stringify(meta).length} bytes, ${metaErr ?? "no throw"}`);
+}
 check("a key over 512 bytes is rejected", /512/.test(await threw(() => KV.put("k".repeat(513), "x")) ?? ""));
 // AT the limit, not over it. Every limit claim in this file used to test only
 // the rejecting side, so `> MAX_KEY` could have been `>=` and nothing would
@@ -148,6 +158,16 @@ check("a bulk get over 100 keys is rejected",
 // expires — the failure only shows up as a storage bill months later.
 check("an expirationTtl below 60 seconds is REJECTED, not rounded up",
   /at least 60/.test(await threw(() => KV.put("quick", "v", { expirationTtl: 5 })) ?? ""));
+// AND EXACTLY 60 IS ACCEPTED. `ttl < MIN_TTL` could have been `<=` — every
+// claim here tested only the rejecting side, so Cloudflare's documented minimum
+// would have been off by one and the smallest legal TTL unusable.
+// Written through threw() rather than as a bare put: under the mutation the put
+// throws, and a bare one takes the whole suite down before it prints a single
+// claim — the runner then reports "no claims" instead of naming what broke. A
+// claim has to FAIL, not crash.
+const floorErr = await threw(() => KV.put("floor", "v", { expirationTtl: 60 }));
+check("and an expirationTtl of EXACTLY 60 is accepted — the floor is inclusive",
+  floorErr === null && (await KV.get("floor")) === "v", String(floorErr));
 check("an expiration in the past is rejected",
   /greater than the current/.test(await threw(() => KV.put("past", "v", { expiration: 1000 })) ?? ""));
 await KV.put("lives", "v", { expirationTtl: 120 });
@@ -177,6 +197,15 @@ check("the next page continues after the last key, with no overlap",
   p2.keys[0].name === "page:03", JSON.stringify(p2.keys.map((k) => k.name)));
 const p3 = await KV.list({ prefix: "page:", limit: 3, cursor: p2.cursor });
 check("the final page reports list_complete true", p3.list_complete === true, JSON.stringify(p3));
+// A LAST PAGE THAT IS EXACTLY FULL IS STILL THE LAST PAGE. The store reads
+// limit + 1 rows and calls the page complete when it got no more than limit;
+// `rows.length <= limit` could have been `<` and every claim above stayed green,
+// because no page in them ends exactly on the limit. A caller would then be
+// handed a cursor for a page that does not exist and paginate into nothing.
+for (const n of ["a", "b", "c"]) await KV.put(`exact:${n}`, "v");
+const exact = await KV.list({ prefix: "exact:", limit: 3 });
+check("a page holding EXACTLY the limit is complete, not a cursor into nothing",
+  exact.list_complete === true && exact.keys.length === 3, JSON.stringify(exact));
 check("and OMITS the cursor rather than sending null", !("cursor" in p3), JSON.stringify(Object.keys(p3)));
 check("keys come back in lexicographic order", 
   (await KV.list({ prefix: "page:" })).keys.map((k) => k.name).join(",") ===

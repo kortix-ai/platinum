@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=55
+// EXPECTED_PASSES=56
 
 import { handleQueueDelivery, queueProducer } from "../queue.js";
 import { QueueStore } from "../queue-store.js";
@@ -170,6 +170,18 @@ const BEFORE_LIMITS = (await peek()).depth;
 check("a batch of EXACTLY 100 messages is accepted",
   (await threw(() => Q.sendBatch(Array.from({ length: 100 }, (_, i) => ({ body: { i } }))))) === null
   && (await peek()).depth === BEFORE_LIMITS + 100);
+// A MESSAGE AT EXACTLY THE LIMIT. encodeBody wraps the value, so the padding is
+// sized against the encoded length rather than guessed: the claim is about the
+// boundary, and a claim that misses it by two bytes tests nothing.
+{
+  const enc = new TextEncoder();
+  let pad = 128 * 1024 - enc.encode(JSON.stringify({ p: "" })).length;
+  let msg = { p: "x".repeat(pad) };
+  const size = enc.encode(JSON.stringify(msg)).length;
+  const err = await threw(() => Q.send(msg));
+  check("a message of EXACTLY 131072 bytes is accepted, the byte Cloudflare allows",
+    size === 131_072 && err === null, `${size} bytes, ${err ?? "no throw"}`);
+}
 check("a delay of EXACTLY 43200 seconds (12 hours) is accepted",
   (await threw(() => Q.send({ x: 1 }, { delaySeconds: 43_200 }))) === null);
 check("and a delay of exactly 0 is accepted, not treated as out of range",
