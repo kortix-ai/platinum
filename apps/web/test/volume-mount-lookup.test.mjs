@@ -70,6 +70,23 @@ describe('loadOccupiedVolumeMounts', () => {
     expect(map.size).toBe(0);
     expect(byVolume.size).toBe(0);
   });
+
+  test('a request that never resolves times out and is treated as failed, not an infinite hang', async () => {
+    const volumes = [{ id: 'vol_a', name: 'a', attachment_count: 1 }];
+    // Never settles on its own — honors the AbortSignal passed in `opts`
+    // exactly like the real fetch-backed api.get does, so this proves the
+    // lookup itself enforces a deadline rather than relying on the caller.
+    const api = {
+      get: (_path, opts) => new Promise((resolve, reject) => {
+        const signal = opts?.signal;
+        if (signal) signal.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
+    };
+    const { map, byVolume, failed } = await loadOccupiedVolumeMounts(api, volumes, 25);
+    expect(failed).toBeTrue();
+    expect(map.size).toBe(0);
+    expect(byVolume.size).toBe(0);
+  });
 });
 
 describe('settledMountPath', () => {
