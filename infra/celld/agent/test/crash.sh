@@ -28,7 +28,8 @@ C=pt-cell-$(python3 -c "import json;print(json.load(open('agent.config.json'))['
 S=crash-$$
 OPID="crashop-$$"
 
-pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+PASS=0
+pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; exit 1; }
 cell()   { curl -s -m 90 "http://127.0.0.1:${CELL_PORT}$1" "${@:2}"; }
 daemon() { curl -s -m 20 "http://127.0.0.1:${DAEMON_PORT}$1" -H "authorization: Bearer ${TOKEN}" "${@:2}"; }
@@ -152,4 +153,19 @@ case "$FINAL" in
 esac
 
 echo
-echo "crash recovery holds."
+
+# A COUNT, NOT A CLOSING SENTENCE.
+#
+# Every one of these suites ends by announcing that it holds. e2e alone checked
+# that it had actually RUN — its comment says why: "the suite once aborted
+# mid-claim and still printed a clean-looking tail". The other six printed the
+# same confident line whatever they had got through, and the only signal was a
+# number in all.sh's summary that nobody compares to anything.
+#
+# It is not hypothetical. Eviction reported 12 claims one sweep and 13 the next,
+# and that was caught by reading, not by the suite.
+EXPECTED_PASSES=7
+if [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
+  printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
+fi
+echo "crash recovery holds (${PASS} claims)."

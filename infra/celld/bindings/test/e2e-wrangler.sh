@@ -120,6 +120,15 @@ echo "$R" | grep -q "<h1>New</h1>" && echo "$R" | grep -q 'rel="noopener"' \
   || fail "/rewrite returned: ${R}"
 
 echo
+
+# A COUNT, NOT A CLOSING SENTENCE. These already tally PASS and print it; what
+# was missing is anything comparing that tally to what the suite is supposed to
+# run. A run that aborts after three claims prints "3 claims" in a sentence that
+# reads exactly like success.
+EXPECTED_PASSES=11
+if [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
+  printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
+fi
 [ "$FAIL" -eq 0 ] \
   && echo "  a stock Cloudflare Worker runs on Platinum: ${PASS} claims" \
   || echo "  ${FAIL} of $((PASS+FAIL)) claims failed"

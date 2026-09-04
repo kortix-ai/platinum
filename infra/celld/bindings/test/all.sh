@@ -10,8 +10,25 @@ RESULTS=()
 run() {
   local name="$1"; shift
   local log="/tmp/binding-${name}.log"
+  # The suite's own file, so the count it declares can be read back.
+  local SUITE_FILE=""
+  for a in "$@"; do case "$a" in *test/*.sh|*test/*.mjs) SUITE_FILE="$a" ;; esac; done
   if "$@" >"$log" 2>&1; then
-    RESULTS+=("  ${name}  $(grep -cE '^  ok|PASS' "$log") ok")
+    # THE COUNT THE SUITE ITSELF DECLARES.
+    #
+    # A suite's own tail check catches a section that ran and produced nothing.
+    # It cannot catch an `exit 0` partway, because that skips the tail — proved
+    # by making crash.sh stop after two claims: it exited 0, printed a clean
+    # two-line run, and nothing said a word. This is the other half.
+    local ran want
+    ran=$(grep -cE '^  ok|PASS' "$log")
+    want=$(grep -m1 -oE '^EXPECTED_PASSES=[0-9]+' "${SUITE_FILE:-/dev/null}" 2>/dev/null | cut -d= -f2)
+    if [ -n "$want" ] && [ "$ran" -ne "$want" ]; then
+      RESULTS+=("  ${name}  INCOMPLETE: ${ran} of ${want} claims ran")
+      FAILED=$((FAILED + 1))
+      return
+    fi
+    RESULTS+=("  ${name}  ${ran} ok")
   else
     # Timestamped copy, because $log is overwritten by the next run and a rare
     # failure is undiagnosable by the time anyone reads the summary.

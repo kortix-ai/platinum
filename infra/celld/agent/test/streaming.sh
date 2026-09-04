@@ -31,7 +31,8 @@ CELL_PORT=${CELL_PORT:-18080}
 C=pt-cell-$(python3 -c "import json;print(json.load(open('agent.config.json'))['name'])")
 S=stream-$$
 
-pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+PASS=0
+pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; exit 1; }
 cleanup() { node celldctl.mjs down >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -173,4 +174,19 @@ while IFS='|' read -r status name detail; do
 done < /tmp/deep-verdict.txt
 
 echo
-echo "streaming holds. Socket survival across an eviction is NOT tested here — see the header."
+
+# A COUNT, NOT A CLOSING SENTENCE.
+#
+# Every one of these suites ends by announcing that it holds. e2e alone checked
+# that it had actually RUN — its comment says why: "the suite once aborted
+# mid-claim and still printed a clean-looking tail". The other six printed the
+# same confident line whatever they had got through, and the only signal was a
+# number in all.sh's summary that nobody compares to anything.
+#
+# It is not hypothetical. Eviction reported 12 claims one sweep and 13 the next,
+# and that was caught by reading, not by the suite.
+EXPECTED_PASSES=12
+if [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
+  printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
+fi
+echo "streaming holds (${PASS} claims). Socket survival across an eviction is NOT tested here — see the header."

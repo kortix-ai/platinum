@@ -14,7 +14,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIPPED=0
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
 PORT=18080
@@ -238,6 +238,7 @@ if CELLD_IDLE_EVICT_S=3 node celldctl.mjs up >/dev/null 2>&1; then
   esac
 else
   echo "  SKIP: could not start a node with CELLD_IDLE_EVICT_S"
+  SKIPPED=$((SKIPPED+2))
 fi
 
 echo "== 4e. the METER survives a real eviction, not just a harness one =="
@@ -287,6 +288,7 @@ if CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1; then
     || fail "the meter LOST counts across a real eviction: ${BEFORE} -> ${AFTER}"
 else
   echo "  SKIP: could not start a capped node"
+  SKIPPED=$((SKIPPED+4))
 fi
 
 echo "== 5. the transcript survived regardless =="
@@ -295,6 +297,25 @@ N=$(curl -s -m 10 "http://127.0.0.1:${PORT}/history?c=${S}" | python3 -c 'import
   && pass "the cell's transcript came back from the bucket (${N} messages)" \
   || fail "transcript lost across eviction: ${N} messages"
 
+
+# A COUNT, NOT A CLOSING SENTENCE — and this one has to allow for its own skips.
+#
+# Two sections here give up if the node they need will not start, and carry on:
+# the idle-eviction control and the metered cell. A bare count would fail on a
+# legitimate skip, so each skip declares how many claims it took with it and the
+# total still has to add up. That is the difference between "13 ran" being
+# noticed and being explained.
+#
+# This suite reported 12 claims one sweep and 13 the next. Both were correct at
+# the time; nothing said so.
+EXPECTED_PASSES=14
 echo
-[ "$FAIL" -eq 0 ] && echo "  eviction behaviour is measured, not assumed: ${PASS} claims" || echo "  ${FAIL} of $((PASS+FAIL)) claims failed"
+if [ "$FAIL" -eq 0 ] && [ $((PASS+SKIPPED)) -ne "$EXPECTED_PASSES" ]; then
+  printf '  \033[31mINCOMPLETE\033[0m %s claims ran and %s were skipped, expected %s in total\n' \
+    "$PASS" "$SKIPPED" "$EXPECTED_PASSES"
+  exit 1
+fi
+[ "$FAIL" -eq 0 ] \
+  && echo "  eviction behaviour is measured, not assumed: ${PASS} claims${SKIPPED:+ (${SKIPPED} skipped)}" \
+  || echo "  ${FAIL} of $((PASS+FAIL)) claims failed"
 exit "$FAIL"

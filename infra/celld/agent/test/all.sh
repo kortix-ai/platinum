@@ -45,6 +45,9 @@ ensure_docker() {
 
 run_suite() {
   local name="$1"; shift
+  # The suite's own file, so its declared claim count can be read back.
+  local SUITE_FILE=""
+  for a in "$@"; do case "$a" in *test/*.sh|*test/*.mjs) SUITE_FILE="$a" ;; esac; done
   local log="/tmp/suite-${name}.log"
   ensure_docker || { RESULTS+=("$name  SKIPPED (docker unavailable)"); FAILED=$((FAILED+1)); return; }
 
@@ -55,7 +58,25 @@ run_suite() {
       RESULTS+=("$name  SKIPPED ($(grep -m1 'SKIP:' "$log" | sed 's/.*SKIP: //'))")
       return
     fi
-    RESULTS+=("$name  $(grep -cE 'PASS|^  ok' "$log") ok")
+    # THE COUNT THE SUITE ITSELF DECLARES.
+    #
+    # A suite's own tail check catches a section that ran and produced nothing.
+    # It cannot catch an `exit 0` partway, because that skips the tail — proved
+    # by making crash.sh stop after two claims: it exited 0, printed a clean
+    # two-line run, and nothing said a word.
+    #
+    # This is the other half. Where a suite declares EXPECTED_PASSES, the number
+    # it printed has to match it, so a short run is a failure here even when the
+    # suite never got as far as noticing.
+    local ran want
+    ran=$(grep -cE 'PASS|^  ok' "$log")
+    want=$(grep -m1 -oE '^EXPECTED_PASSES=[0-9]+' "${SUITE_FILE:-/dev/null}" 2>/dev/null | cut -d= -f2)
+    if [ -n "$want" ] && [ "$ran" -ne "$want" ]; then
+      RESULTS+=("$name  INCOMPLETE: $ran of $want claims ran")
+      FAILED=$((FAILED + 1))
+      return
+    fi
+    RESULTS+=("$name  $ran ok")
     return
   fi
 
