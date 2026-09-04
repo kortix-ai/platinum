@@ -463,6 +463,20 @@
       "when": 1787896800000,
       "tag": "0065_shared_volume_write_gateway_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1787983200000,
+      "tag": "0066_juicefs_shared_volumes",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1788069600000,
+      "tag": "0067_juicefs_recovery_epoch_requires_bootstrap",
+      "breakpoints": true
     }
   ]
 }

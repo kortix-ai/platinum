@@ -33,8 +33,8 @@ mock.module('drizzle-orm', () => ({
     let out = strings[0] ?? '';
     for (let i = 0; i < values.length; i++) out += String(values[i]) + (strings[i + 1] ?? '');
     return out;
-  }, { raw: (s: string) => s }),
-  eq: () => ({}), and: () => ({}), isNull: () => ({}),
+  }, { raw: (s: string) => s, join: () => '' }),
+  eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
 }));
 
 const { adminRoute } = await import('./admin');

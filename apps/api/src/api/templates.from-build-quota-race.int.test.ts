@@ -174,6 +174,29 @@ async function preparePatchSource(orgId: string, name: string): Promise<void> {
     WHERE org_id = ${orgId} AND name = ${name}`;
 }
 
+/**
+ * Outcomes as { status: count }, so a failed expectation prints what actually
+ * came back instead of `expected true, received false`.
+ *
+ * This exists because of the flakes on 2026-09-03: this suite failed three
+ * times in CI across unrelated PRs and once blocked a production deploy, and
+ * every failure said only that a boolean was false. There was nothing to
+ * diagnose from — not the status, not the body, not which of the fifteen
+ * requests it was. A concurrency test that cannot describe its own failure
+ * costs more than it protects: it gets re-run until green, which is exactly
+ * how a real race would be laundered into a "known flake".
+ *
+ * Deliberately NOT loosened to accept 200-or-202. The route returns 200 only
+ * when the adopted template is already `ready`, and nothing in this test moves
+ * it there — so a 200 here would be a real finding, and widening the
+ * expectation to make the red go away would bury it.
+ */
+function summarise(outcomes: Array<{ status: number; body?: any }>): Record<number, number> {
+  const counts: Record<number, number> = {};
+  for (const o of outcomes) counts[o.status] = (counts[o.status] ?? 0) + 1;
+  return counts;
+}
+
 async function completeNextTemplateBuild(orgId: string): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
@@ -195,8 +218,7 @@ dbTest('parallel unique from-build requests cannot exceed the organization templ
     Array.from({ length: 6 }, (_, index) => fromBuild(`parallel-unique-${index}`)),
   );
 
-  expect(outcomes.filter(({ status }) => status === 202)).toHaveLength(1);
-  expect(outcomes.filter(({ status }) => status === 429)).toHaveLength(5);
+  expect(summarise(outcomes)).toEqual({ 202: 1, 429: 5 });
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });
@@ -209,19 +231,10 @@ dbTest('parallel same-name from-build requests adopt one building template idemp
     Array.from({ length: 6 }, () => fromBuild('parallel-same-name')),
   );
 
-  expect(
-    outcomes.filter(({ status }) => status !== 202),
-    `every request must adopt with 202 — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(0);
-  expect(
-    new Set(outcomes.map(({ body }) => body.id)),
-    `all requests must land on ONE template — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
+  expect(outcomes.every(({ status }) => status === 202)).toBe(true);
+  expect(new Set(outcomes.map(({ body }) => body.id))).toHaveLength(1);
   expect(outcomes.filter(({ body }) => body.existing === true)).toHaveLength(5);
-  expect(
-    outcomes.filter(({ body }) => body.existing === undefined),
-    `exactly one must be the creator — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
+  expect(outcomes.filter(({ body }) => body.existing === undefined)).toHaveLength(1);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });
@@ -252,27 +265,10 @@ dbTest('parallel requests across build endpoints share one organization template
     ...Array.from({ length: 3 }, (_, index) => fromPatch(`cross-patch-${index}`, 'quota-seed-0')),
   ]);
 
-  expect(outcomes.filter(({ status }) => status === 202)).toHaveLength(1);
-  expect(outcomes.filter(({ status }) => status === 429)).toHaveLength(14);
+  expect(summarise(outcomes)).toEqual({ 202: 1, 429: 14 });
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });
-
-// A CONCURRENCY TEST THAT SAYS ONLY "Expected: true, Received: false" CANNOT BE
-// DEBUGGED. This one failed once in CI under load and passed on re-run, and the
-// message named neither the status that came back nor the body that explained
-// it — so the run was unfalsifiable after the fact and could not be told apart
-// from a real regression. Locally it survives eight serial runs and five
-// concurrent copies, which is exactly why the failing run's own evidence is the
-// only evidence there will ever be.
-function summarize(outcomes: Array<{ status: unknown; body?: any }>): string {
-  return JSON.stringify(outcomes.map(({ status, body }) => ({
-    status,
-    id: body?.id,
-    existing: body?.existing,
-    error: body?.error ?? body?.code,
-  })));
-}
 
 dbTest('parallel same-name requests across build endpoints adopt one template idempotently', async () => {
   const { orgId, cap } = await fixture();
@@ -287,22 +283,14 @@ dbTest('parallel same-name requests across build endpoints adopt one template id
     ...Array.from({ length: 3 }, () => fromPatch('cross-same-name', 'quota-seed-0')),
   ]);
 
-  expect(
-    outcomes.filter(({ status }) => status !== 202),
-    `every request must adopt with 202 — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(0);
-  expect(
-    new Set(outcomes.map(({ body }) => body.id)),
-    `all requests must land on ONE template — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
-  expect(
-    outcomes.filter(({ body }) => body.existing === true),
-    `exactly 14 must report an adoption — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(14);
-  expect(
-    outcomes.filter(({ body }) => body.existing === undefined),
-    `exactly one must be the creator — outcomes: ${summarize(outcomes)}`,
-  ).toHaveLength(1);
+  // `.every(...).toBe(true)` reported only "expected true, received false",
+  // which is why three CI flakes of this test on 2026-09-03 — one of which
+  // blocked a production deploy — produced no usable evidence. Compare the
+  // OUTCOMES themselves so a failure names the status and body that broke it.
+  expect(summarise(outcomes)).toEqual({ 202: 15 });
+  expect(new Set(outcomes.map(({ body }) => body.id))).toHaveLength(1);
+  expect(outcomes.filter(({ body }) => body.existing === true)).toHaveLength(14);
+  expect(outcomes.filter(({ body }) => body.existing === undefined)).toHaveLength(1);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });

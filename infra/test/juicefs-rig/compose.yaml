@@ -1,0 +1,155 @@
+name: pt-juicefs-rig-20260828
+
+x-rig-labels: &rig-labels
+  com.platinum.juicefs-rig: pt-juicefs-rig-20260828
+  com.platinum.juicefs-rig.scope: disposable-local-only
+
+x-juicefs-client: &juicefs-client
+  build:
+    context: .
+    dockerfile: Dockerfile.juicefs
+  env_file: .state/compose.env
+  entrypoint: ["/opt/rig/client-entrypoint.sh"]
+  privileged: true
+  devices:
+    - /dev/fuse:/dev/fuse
+  security_opt:
+    - apparmor:unconfined
+  depends_on:
+    juicefs-format:
+      condition: service_completed_successfully
+  labels: *rig-labels
+  healthcheck:
+    test: ["CMD-SHELL", "mountpoint -q /mnt/jfs && juicefs version | grep -Fq '1.4.1'"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+    start_period: 10s
+
+services:
+  postgres:
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    env_file: .state/compose.env
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/var/lib/postgresql/juicefs-rig-tls/server.crt
+      - -c
+      - ssl_key_file=/var/lib/postgresql/juicefs-rig-tls/server.key
+      - -c
+      - password_encryption=scram-sha-256
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./.state/tls:/tls:ro
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-juicefs-rig-init.sh:ro
+      - ./postgres-ensure-app.sh:/opt/rig/postgres-ensure-app.sh:ro
+    # Loopback only: app-rig is a local source process.  These are never
+    # externally routable and do not expose a developer's control plane.
+    ports:
+      - "127.0.0.1:55476:5432"
+    networks: [rig_net]
+    labels: *rig-labels
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username=\"$$POSTGRES_USER\" --dbname=postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  minio:
+    # Docker Hub auth/TLS is not a test prerequisite. Pin the identical
+    # upstream release from MinIO's Quay registry by immutable digest.
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z@sha256:a1ea29fa28355559ef137d71fc570e508a214ec84ff8083e39bc5428980b015e
+    env_file: .state/compose.env
+    command: ["server", "/data", "--console-address", ":9001"]
+    volumes:
+      - minio_data:/data
+    ports:
+      - "127.0.0.1:59000:9000"
+    networks: [rig_net]
+    labels: *rig-labels
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  minio-bucket:
+    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z@sha256:aead63c77f9db9107f1696fb08ecb0faeda23729cde94b0f663edf4fe09728e3
+    env_file: .state/compose.env
+    entrypoint: ["/bin/sh", "-ec"]
+    # Compose does not wrap a scalar command in a shell. Keep this as one
+    # argv element because /bin/sh -c consumes precisely one command string.
+    command:
+      - >-
+        mc alias set rig "$$MINIO_ENDPOINT" "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null;
+        mc mb --ignore-existing "rig/$$JFS_BUCKET" >/dev/null
+    networks: [rig_net]
+    labels: *rig-labels
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  juicefs-format:
+    build:
+      context: .
+      dockerfile: Dockerfile.juicefs
+    env_file: .state/compose.env
+    entrypoint: ["/opt/rig/format.sh"]
+    networks: [rig_net]
+    labels: *rig-labels
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-bucket:
+        condition: service_completed_successfully
+
+  client-a:
+    <<: *juicefs-client
+    environment:
+      JFS_CLIENT_ID: rig-host-a
+    volumes:
+      - client_a_cache:/var/cache/juicefs
+    networks: [rig_net]
+
+  client-b:
+    <<: *juicefs-client
+    environment:
+      JFS_CLIENT_ID: rig-host-b
+    volumes:
+      - client_b_cache:/var/cache/juicefs
+    networks: [rig_net]
+
+  client-ro:
+    <<: *juicefs-client
+    environment:
+      JFS_CLIENT_ID: rig-host-ro
+      JFS_MOUNT_READ_ONLY: "1"
+    volumes:
+      - client_ro_cache:/var/cache/juicefs
+    networks: [rig_net]
+
+networks:
+  rig_net:
+    name: pt-juicefs-rig-20260828-net
+    labels: *rig-labels
+
+volumes:
+  postgres_data:
+    name: pt-juicefs-rig-20260828-postgres
+    labels: *rig-labels
+  minio_data:
+    name: pt-juicefs-rig-20260828-minio
+    labels: *rig-labels
+  client_a_cache:
+    name: pt-juicefs-rig-20260828-client-a-cache
+    labels: *rig-labels
+  client_b_cache:
+    name: pt-juicefs-rig-20260828-client-b-cache
+    labels: *rig-labels
+  client_ro_cache:
+    name: pt-juicefs-rig-20260828-client-ro-cache
+    labels: *rig-labels

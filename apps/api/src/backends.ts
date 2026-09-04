@@ -94,28 +94,12 @@ export interface SandboxBackend {
   guest: GuestChannel;
 }
 
-// Backend registry.
-//
-// microVM is still realized IMPLICITLY by the host-command + invm-agent paths —
-// it is deliberately not in this map, because putting it here would mean
-// refactoring the whole spawn path through this interface, which is the overhaul
-// this foundation exists to avoid.
-//
-// `cell` IS here, and the asymmetry is the point: a cell is the runtime whose
-// capabilities differ from the microVM assumptions the routes are built on, so
-// it is the one that needs something to answer for it. See backends/cell.ts.
-//
-// Registration alone does not make a runtime bootable — RUNTIMES.cell.status is
-// still 'planned' and the create path still 501s it. What registration buys
-// today is the capability gate (runtimeGate.ts), which refuses /exec, /files,
-// /terminal, /snapshot and /resize on a runtime that never claimed them.
+// Backend registry. EMPTY ON PURPOSE: microVM is realized implicitly by the
+// host-command + invm-agent paths today, and nothing dispatches through this
+// map yet. Registering a backend here (keyed by runtime) is the step that turns
+// a 'planned' runtime into a wired one — alongside flipping its status to
+// 'available' in runtimes.ts and having hosts advertise the runner kind.
 export const BACKENDS: Partial<Record<string, SandboxBackend>> = {};
-
-// Populated at the bottom of the module graph to avoid an import cycle:
-// backends/cell.ts imports the types above.
-export function registerBackend(backend: SandboxBackend): void {
-  BACKENDS[backend.runtime] = backend;
-}
 
 export class NotSupportedError extends Error {
   constructor(runtime: string, op: string) {
@@ -123,9 +107,3 @@ export class NotSupportedError extends Error {
     this.name = 'NotSupportedError';
   }
 }
-
-// Register the built-in backends. At the BOTTOM of this module on purpose:
-// backends/cell.ts imports the types declared above, so the registration has to
-// come after them or the cycle resolves to undefined at import time.
-import { cellBackend } from './backends/cell';
-registerBackend(cellBackend);

@@ -69,6 +69,7 @@ KillMode=process
 # (the second one wins if both exist).
 EnvironmentFile=-/etc/platinum/host.env
 EnvironmentFile=-/etc/platinum/host.env
+EnvironmentFile=-/etc/platinum/juicefs.env
 
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────
 # The egress proxy holds decrypted secret values in process memory in order to

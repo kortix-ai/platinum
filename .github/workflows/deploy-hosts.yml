@@ -1,4 +1,5 @@
 name: Deploy Hosts
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('host-roll:{0}:{1}', inputs.roll_token, inputs.hosts) || format('development-hosts:{0}', github.sha) }}
 
 # Host-agent roll:
 #   main host-runtime changes → automatically roll Development.HOSTS only
@@ -40,6 +41,7 @@ on:
       - 'infra/deploy-hosts.sh'
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-volume-env.sh'
+      - 'infra/scripts/apply-host-juicefs-env.sh'
       - 'infra/scripts/reconcile-shared-volume-runtime.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'
       - 'infra/scripts/verify-shared-volume-capability-readback.sh'
@@ -48,8 +50,16 @@ on:
       - 'infra/test/verify-shared-volume-rollout-gates.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/install-juicefs.sh'
+      - 'infra/scripts/juicefs-bootstrap.sh'
+      - 'infra/scripts/juicefs-identity.sh'
+      - 'infra/scripts/juicefs-health.sh'
+      - 'infra/scripts/juicefs-mount.sh'
+      - 'infra/scripts/juicefs-safe-log.sh'
+      - 'infra/scripts/juicefs-umount.sh'
       - 'infra/scripts/verify-fleet-list.sh'
       - 'infra/test/verify-fleet-list.test.sh'
+      - 'infra/test/juicefs-host-foundation.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
@@ -58,6 +68,11 @@ on:
       - 'infra/scripts/template-from-docker.sh'
       - 'infra/scripts/build-guest-rootfs.sh'
       - 'infra/systemd/platinum-host-agent.service'
+      - 'infra/systemd/platinum-juicefs-bootstrap.service'
+      - 'infra/systemd/platinum-juicefs-health.service'
+      - 'infra/systemd/platinum-juicefs-health.timer'
+      - 'infra/systemd/platinum-juicefs-mount.service'
+      - 'infra/systemd/platinum-juicefs.logrotate'
       - 'infra/systemd/platinum-edge-proxy.service'
       - '.github/workflows/deploy-hosts.yml'
   workflow_dispatch:
@@ -86,6 +101,9 @@ on:
         type: boolean
         required: false
         default: false
+      roll_token:
+        description: 'Opaque control-plane correlation token for an exact one-host roll; leave blank for an operator-initiated run.'
+        required: false
 
 concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
@@ -109,6 +127,11 @@ jobs:
         env:
           EXPLICIT_HOSTS: ${{ inputs.hosts }}
           ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          # Development carries authoritative host-key tuples in its protected
+          # GitHub Environment. A JuiceFS credential carrier is never sent over a
+          # first-seen ssh-keyscan/TOFU connection.
+          DEPLOY_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
+          DEVELOPMENT_HOSTS_KNOWN_HOSTS: ${{ vars.HOSTS_KNOWN_HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
           hosts="$EXPLICIT_HOSTS"
@@ -135,13 +158,27 @@ jobs:
             StrictHostKeyChecking yes
           EOF
           chmod 600 ~/.ssh/config
-          # Pin each target's host key at roll time (controlled, stable IPs).
-          # Replaces the hand-maintained HOSTS_KNOWN_HOSTS that rotted whenever a
-          # host was added/reimaged. StrictHostKeyChecking stays on, so a host
-          # whose key can't be scanned (down/unreachable) fails fast.
-          for h in $hosts; do
-            ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
-          done
+          if [ "$DEPLOY_ENVIRONMENT" = Development ]; then
+            # This is an authoritative, protected Environment variable containing
+            # complete OpenSSH known_hosts tuples. Do not discover Development host
+            # keys from the network before transferring a root-only credential
+            # carrier. Provision/reimage enrollment must update this value first.
+            [ -n "$(printf %s "$DEVELOPMENT_HOSTS_KNOWN_HOSTS" | tr -d '[:space:]')" ] || {
+              echo '::error::Development HOSTS_KNOWN_HOSTS is required; refusing TOFU host deployment'; exit 1;
+            }
+            printf '%s\n' "$DEVELOPMENT_HOSTS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            for h in $hosts; do
+              ssh-keygen -F "$h" -f ~/.ssh/known_hosts >/dev/null || {
+                echo "::error::Development host $h has no protected known_hosts pin"; exit 1;
+              }
+            done
+          else
+            # Preserve the pre-existing Staging/Production rollout behavior. JuiceFS
+            # carrier delivery is Development-only and cannot enter this branch.
+            for h in $hosts; do
+              ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
+            done
+          fi
           chmod 600 ~/.ssh/known_hosts
           # Fail before the expensive cross-compile and before rsync if a newly
           # provisioned host does not authorize the repository deploy key. The
@@ -265,6 +302,35 @@ jobs:
             echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Render Development JuiceFS host config
+        id: juicefs-config
+        # Optional-capability credentials move only during an explicit, watched
+        # configure operation — never on an ordinary binary roll.
+        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
+        env:
+          FLEET_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
+          DEPLOY_BRANCH: ${{ github.ref_name }}
+          DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
+        run: |
+          # Do not decrypt, render, transfer or enable the Development-only
+          # metadata/object client on another release line.
+          if [ "$FLEET_ENVIRONMENT" != Development ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$DEPLOY_BRANCH" != main ]; then
+            echo "::error::Development JuiceFS host rolls must run from main"
+            exit 1
+          fi
+          [ -n "$DOTENV_PRIVATE_KEY" ] || {
+            echo "::error::DOTENV_PRIVATE_KEY is missing from the Development environment"; exit 1;
+          }
+          export DOTENV_PRIVATE_KEY_DEV="$DOTENV_PRIVATE_KEY"
+          carrier="$RUNNER_TEMP/platinum-host-juicefs.env"
+          PT_ENV_NO_ARMOR=1 infra/env.sh host-juicefs dev "$carrier"
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+          echo "path=$carrier" >> "$GITHUB_OUTPUT"
+
       - name: Verify exact control-plane candidate before host mutation
         # The host bundle/config must not outrun the control-plane protocol.
         # Read the active listener's manifest, never branch state or an
@@ -317,6 +383,9 @@ jobs:
           PT_HOST_VOLUME_ENV_MODE: ${{ github.event_name == 'push' && 'preserve' || inputs.shared_volume_mode }}
           PT_SHARED_VOLUME_DISABLE_CONFIRMED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
           PT_SHARED_VOLUME_READBACK_MODE: ${{ (inputs.shared_volume_mode == 'configure' || inputs.shared_volume_mode == 'disable') && 'enforce' || 'observe' }}
+          PT_HOST_JUICEFS_ENV_FILE: ${{ steps.juicefs-config.outputs.path }}
+          PT_HOST_DEPLOY_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
+          PT_HOST_DEPLOY_BRANCH: ${{ github.ref_name }}
           # The gateway is never armed by this normal rollout. Its v0/null
           # state is itself a post-restart gate; a separately reviewed canary
           # workflow must provide an exact host-scoped root-owned change first.

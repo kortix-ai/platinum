@@ -14,12 +14,14 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
+import { sandboxes, hosts, hostCommands, volumes, volumeAttachments } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
+import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
+import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -232,6 +234,28 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  // `shared` is a public type, not a storage backend. A JuiceFS export can
+  // follow a sandbox only onto a fresh host advertising the exact ready
+  // fingerprint. Local and object-FUSE handling remains unchanged above/in its
+  // own dispatcher; never let a type='shared' fall through that namespace.
+  const juicefsAttachments = await db.select({ storageConfigFingerprint: volumes.storageConfigFingerprint })
+    .from(volumeAttachments)
+    .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sandboxId),
+      isNull(volumeAttachments.detachedAt),
+      eq(volumeAttachments.driver, 'juicefs'),
+      eq(volumes.driver, 'juicefs'),
+      isNull(volumes.deletedAt),
+    ));
+  if (juicefsAttachments.length) {
+    const fingerprint = await readyJuicefsConfigFingerprint();
+    if (!fingerprint
+      || juicefsAttachments.some((a) => a.storageConfigFingerprint !== fingerprint)
+      || !hostSupportsJuicefs(tgt, fingerprint)) {
+      throw new Error('target host is not configured for this JuiceFS volume namespace');
+    }
+  }
   const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sandboxId);
   if (Number(tgt.secretPolicyV ?? 0) < minSecretPolicyV) {
     throw new Error(
@@ -506,10 +530,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // completion dispatches it, while a late source command is ignored by the
   // host-id-correlated attachment reconciler.
   await db.transaction(async (tx) => {
+    await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
     const [locked] = await tx.select({ hostId: sandboxes.hostId })
       .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
     if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
     await moveSharedVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
+    await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
     await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
   });
   flipped = true;
@@ -531,13 +557,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      // runtime/orgId: the TARGET host has never held this sandbox, so it has no
-      // storage identity for it and no marker to recover one from. Cell
-      // credentials are derived per HOST, so without these the guest arrives
-      // holding the SOURCE host's credential and the target's gateway answers
-      // 403 to every storage request. This is the cross-host path those fields
-      // exist for.
-      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId },
+      payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -553,7 +573,9 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // ALSO fails do we settle on 'stopped' (still /start-recoverable).
     if (flipped) {
       await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
         await moveSharedVolumeAttachmentsToHost(tx, sandboxId, src.id);
+        await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, src.id);
         await tx.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId));
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
@@ -562,11 +584,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (startedRunning && !opts.keepStopped) {
       try {
         await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
-        // The ROLLBACK start, back on the source. It needs them for the same
-        // reason: if the agent restarted between the stop and this, the identity
-        // is gone from memory and only these two fields bring it back.
-        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
-          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId } });
+        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

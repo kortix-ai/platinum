@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hostCommands, hosts, sandboxes } from '../db/schema';
+import { hostCommands, hosts, sandboxes, juicefsFilesystemBootstraps } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -21,7 +21,10 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, sharedVolumeLimits, sharedVolumesGranted, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
+import { JuicefsHeartbeatMetrics } from './hosts';
+import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -216,6 +219,134 @@ function zodMessage(e: any): string {
   return field ? `${field}: ${first.message}` : String(first.message);
 }
 
+// The only tier/organization fields this surface can change.  Keeping this
+// list centralized does two things: it prevents a new Local/object-FUSE field
+// from accidentally becoming writable through the JuiceFS panel, and gives
+// merge regression tests a stable boundary to pin.
+export const JUICEFS_LIMIT_FIELDS = [
+  'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
+  'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
+  'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
+  'juicefsVolumeSnapshotPerTenMinutes', 'juicefsVolumeSnapshotPerDay',
+  // Canonical bare repositories live outside /orgs/<org>/volumes. Their
+  // capacity therefore has an explicit, independently-admitted policy.
+  'juicefsGitProjectMaxCount', 'juicefsGitProjectMaxSizeGiB',
+  'juicefsGitProjectMaxTotalGiB', 'juicefsGitProjectMaxInodes',
+] as const;
+
+type JuicefsLimitField = typeof JUICEFS_LIMIT_FIELDS[number];
+type JuicefsLimitPatch = Partial<Record<JuicefsLimitField, number>> & { juicefsVolumeAllowRwMount?: boolean };
+
+const juicefsLimitPatchShape: Record<string, z.ZodTypeAny> = Object.fromEntries(
+  JUICEFS_LIMIT_FIELDS.map((field) => [field, z.number().int().min(0).max(100_000_000).optional()]),
+);
+juicefsLimitPatchShape.juicefsVolumeAllowRwMount = z.boolean().optional();
+const JuicefsLimitPatchBody = z.object(juicefsLimitPatchShape).strict().refine(
+  (value) => Object.keys(value).length > 0,
+  'at least one JuiceFS limit is required',
+);
+
+/** Merge only JuiceFS tier fields, preserving every other product's keys. */
+export function mergeJuicefsTierConfig(
+  current: Record<string, unknown>, tier: string, patch: JuicefsLimitPatch,
+): Record<string, unknown> {
+  const existing = current[tier];
+  const previous = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? existing as Record<string, unknown>
+    : {};
+  const own: Record<string, unknown> = {};
+  for (const field of JUICEFS_LIMIT_FIELDS) if (patch[field] !== undefined) own[field] = patch[field];
+  if (patch.juicefsVolumeAllowRwMount !== undefined) own.juicefsVolumeAllowRwMount = patch.juicefsVolumeAllowRwMount;
+  return { ...current, [tier]: { ...previous, ...own } };
+}
+
+/** Merge/grant/reset only JuiceFS organization override fields. */
+export function mergeJuicefsOrgOverride(
+  current: Record<string, unknown>, orgId: string,
+  change: { grant?: boolean; patch?: JuicefsLimitPatch; reset?: boolean },
+): Record<string, unknown> {
+  const existing = current[orgId];
+  const next: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...(existing as Record<string, unknown>) }
+    : {};
+  if (change.reset) {
+    for (const field of JUICEFS_LIMIT_FIELDS) delete next[field];
+    delete next.juicefsVolumeAllowRwMount;
+  }
+  if (change.patch) {
+    for (const field of JUICEFS_LIMIT_FIELDS) if (change.patch[field] !== undefined) next[field] = change.patch[field];
+    if (change.patch.juicefsVolumeAllowRwMount !== undefined) next.juicefsVolumeAllowRwMount = change.patch.juicefsVolumeAllowRwMount;
+  }
+  if (change.grant !== undefined) next.juicefsVolumes = change.grant;
+  // Do not leave an empty phantom org override after a reset. A disabled grant
+  // is intentionally material: it is an explicit revocation and remains.
+  const nextMap = { ...current };
+  if (Object.keys(next).length) nextMap[orgId] = next;
+  else delete nextMap[orgId];
+  return nextMap;
+}
+
+function publicJuicefsConfigMap(source: unknown): Record<string, unknown> {
+  const inMap = source && typeof source === 'object' && !Array.isArray(source) ? source as Record<string, unknown> : {};
+  const out: Record<string, unknown> = {};
+  for (const [id, raw] of Object.entries(inMap)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const row = raw as Record<string, unknown>;
+    const safe: Record<string, unknown> = {};
+    for (const field of JUICEFS_LIMIT_FIELDS) if (typeof row[field] === 'number') safe[field] = row[field];
+    if (typeof row.juicefsVolumeAllowRwMount === 'boolean') safe.juicefsVolumeAllowRwMount = row.juicefsVolumeAllowRwMount;
+    if (typeof row.juicefsVolumes === 'boolean') safe.juicefsVolumes = row.juicefsVolumes;
+    if (Object.keys(safe).length) out[id] = safe;
+  }
+  return out;
+}
+
+const JuicefsFlagsBody = z.object({
+  juicefsVolumesEnabled: z.boolean().optional(),
+  juicefsMultiRwEnabled: z.boolean().optional(),
+  juicefsSnapshotsEnabled: z.boolean().optional(),
+  juicefsGitWorkspacesEnabled: z.boolean().optional(),
+  juicefsBillingEvidenceEnabled: z.boolean().optional(),
+}).strict().refine((value) => Object.keys(value).length > 0, 'at least one flag is required');
+const JuicefsOrgBody = z.object({
+  grant: z.boolean().optional(),
+  limits: JuicefsLimitPatchBody.optional(),
+  resetLimits: z.boolean().optional(),
+}).strict().refine((value) => value.grant !== undefined || value.limits !== undefined || value.resetLimits === true, 'grant, limits, or resetLimits is required');
+
+// This is intentionally an Admin-only verification lookup, not a billing API.
+// It proves that one already-verified host operation produced one durable
+// observe-only sample/outbox entry without disclosing measured values, project
+// names, volume names, paths, storage coordinates, or a future delivery URL.
+const JuicefsEvidenceQuery = z.object({
+  kind: z.enum(['volume', 'git']),
+  org_id: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  source_operation_id: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+}).strict();
+
+export function redactedJuicefsEvidence(
+  kind: 'volume' | 'git',
+  sampleCountValue: unknown,
+  outboxStateValue: unknown,
+): { kind: 'volume' | 'git'; present: boolean; sample_count: number; outbox_state: 'pending' | 'delivering' | 'delivered' | null; delivered: boolean } {
+  const count = Number(sampleCountValue);
+  // Source operation IDs are unique in each stream. Keep the response bounded
+  // while preserving a duplicate/corruption signal as count=2 rather than
+  // accidentally presenting it as one valid fixture receipt.
+  const sampleCount = Number.isSafeInteger(count) ? Math.max(0, Math.min(2, count)) : 0;
+  const outboxState = typeof outboxStateValue === 'string' && ['pending', 'delivering', 'delivered'].includes(outboxStateValue)
+    ? outboxStateValue as 'pending' | 'delivering' | 'delivered' : null;
+  return {
+    kind,
+    present: sampleCount === 1,
+    sample_count: sampleCount,
+    outbox_state: outboxState,
+    delivered: outboxState === 'delivered',
+  };
+}
+
 // Business-key charset for admin credit adjustments (POST /orgs/:id/credits) —
 // restricted so it stays greppable in the ledger. Shared between the body
 // field (validated by zod at the route) and the `Idempotency-Key` header
@@ -227,6 +358,330 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+
+  // Development-only JuiceFS operator projection. This endpoint intentionally
+  // has no metadata URL, database role/credentials, object storage coordinate,
+  // host filesystem root, cache directory or tenant file/path. The browser
+  // receives only admission state and bounded aggregate health.
+  .get('/juicefs.json', async (c) => {
+    if (!juicefsDevelopmentEnvironment()) {
+      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' });
+    }
+    const [bootstrap] = await db.select({
+      state: juicefsFilesystemBootstraps.state,
+      filesystemName: juicefsFilesystemBootstraps.filesystemName,
+      filesystemUuid: juicefsFilesystemBootstraps.filesystemUuid,
+      bootstrapConfigFingerprint: juicefsFilesystemBootstraps.bootstrapConfigFingerprint,
+      storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
+      bootstrapOwnerHostId: juicefsFilesystemBootstraps.bootstrapOwnerHostId,
+      leaseExpiresAt: juicefsFilesystemBootstraps.leaseExpiresAt,
+      updatedAt: juicefsFilesystemBootstraps.updatedAt,
+      completedAt: juicefsFilesystemBootstraps.completedAt,
+    }).from(juicefsFilesystemBootstraps)
+      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+    const expectedFingerprint = await readyJuicefsConfigFingerprint();
+    const expectedBootstrapFingerprint = juicefsBootstrapConfigFingerprint();
+    const expectedStorageIdentityHash = bootstrap?.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap.storageIdentityHash)
+      ? bootstrap.storageIdentityHash : null;
+    const rawHosts: any = await db.execute(sql`
+      SELECT id, state, last_heartbeat, juicefs_volume_v, juicefs_config_fingerprint,
+             juicefs_bootstrap_v, juicefs_bootstrap_config_fingerprint,
+             juicefs_storage_identity_hash,
+             juicefs_git_v, juicefs_snapshot_v, metadata
+        FROM hosts
+       WHERE state <> 'gone'
+       ORDER BY id
+       LIMIT 200`);
+    const now = Date.now();
+    const projectMetric = (raw: any) => {
+      // Metadata is not an authority boundary.  Validate the whole strict v1
+      // payload again before projecting any field from an older/corrupt row;
+      // a partial counter set is unavailable, not a misleading row of zeroes.
+      const parsed = JuicefsHeartbeatMetrics.safeParse(raw);
+      if (!parsed.success) return null;
+      const metrics = parsed.data;
+      return {
+        wire_version: metrics.version,
+        mount_healthy: metrics.mountHealthy, cache_pressure: metrics.cachePressure, cache_free_bytes: metrics.cacheFreeBytes,
+        active_attachments: metrics.activeAttachments,
+        commands: metrics.commands, command_errors: metrics.commandErrors,
+        command_latency_micros: metrics.commandLatencyMicros,
+        metadata_ops: metrics.metadataOps, metadata_errors: metrics.metadataErrors,
+        metadata_latency_micros: metrics.metadataLatencyMicros, object_store_errors: metrics.objectStoreErrors,
+        quota_reconciliations: metrics.quotaReconciliations, quota_drift: metrics.quotaDrift,
+        attach_ops: metrics.attachOps, detach_ops: metrics.detachOps, snapshot_ops: metrics.snapshotOps,
+        git_ops: metrics.gitOps, recovery_failures: metrics.recoveryFailures,
+        active_clients: metrics.version === 2 ? metrics.activeClients : null,
+        cache_used_bytes: metrics.version === 2 ? metrics.cacheUsedBytes : null,
+        cache_configured_bytes: metrics.version === 2 ? metrics.cacheConfiguredBytes : null,
+        metadata_db_healthy: metrics.version === 2 ? metrics.metadataDbHealthy : null,
+        metadata_db_age_ms: metrics.version === 2 ? metrics.metadataDbAgeMillis : null,
+        object_store_healthy: metrics.version === 2 ? metrics.objectStoreHealthy : null,
+        object_store_age_ms: metrics.version === 2 ? metrics.objectStoreAgeMillis : null,
+        mount_recovery_attempts: metrics.version === 2 ? metrics.mountRecoveryAttempts : null,
+        mount_recovery_successes: metrics.version === 2 ? metrics.mountRecoverySuccesses : null,
+        attach_latency_micros: metrics.version === 2 ? metrics.attachLatencyMicros : null,
+        attach_failures: metrics.version === 2 ? metrics.attachFailures : null,
+        detach_latency_micros: metrics.version === 2 ? metrics.detachLatencyMicros : null,
+        detach_failures: metrics.version === 2 ? metrics.detachFailures : null,
+        snapshot_latency_micros: metrics.version === 2 ? metrics.snapshotLatencyMicros : null,
+        snapshot_failures: metrics.version === 2 ? metrics.snapshotFailures : null,
+        git_latency_micros: metrics.version === 2 ? metrics.gitLatencyMicros : null,
+        git_failures: metrics.version === 2 ? metrics.gitFailures : null,
+      };
+    };
+    const hostProjection = (rawHosts as any[]).map((host) => {
+      const heartbeatMs = host.last_heartbeat ? new Date(host.last_heartbeat).getTime() : NaN;
+      const heartbeatAgeS = Number.isFinite(heartbeatMs) ? Math.max(0, Math.floor((now - heartbeatMs) / 1000)) : null;
+      const sampleAt = typeof host.metadata?.juicefsMetricsAt === 'string' ? Date.parse(host.metadata.juicefsMetricsAt) : NaN;
+      const metricsAgeS = Number.isFinite(sampleAt) ? Math.max(0, Math.floor((now - sampleAt) / 1000)) : null;
+      const metrics = projectMetric(host.metadata?.juicefsMetrics);
+      const fresh = heartbeatAgeS !== null && heartbeatAgeS <= 60;
+      const sampleFresh = metricsAgeS !== null && metricsAgeS <= 60;
+      const storageIdentityHash = typeof host.juicefs_storage_identity_hash === 'string' && /^[0-9a-f]{64}$/.test(host.juicefs_storage_identity_hash)
+        ? host.juicefs_storage_identity_hash : null;
+      let compatibility = 'unavailable';
+      if (!expectedFingerprint) compatibility = 'unavailable';
+      else if (!fresh) compatibility = 'stale';
+      else if (host.juicefs_volume_v !== JUICEFS_VOLUME_WIRE_VERSION) compatibility = 'incompatible';
+      else if (host.juicefs_config_fingerprint !== expectedFingerprint) compatibility = 'mismatched';
+      // The full mount fingerprint already protects scheduling, but this
+      // separate audit projection must not call a host compatible until its
+      // heartbeat also proves the exact bootstrap storage namespace hash.
+      else if (!expectedStorageIdentityHash || !storageIdentityHash) compatibility = 'unavailable';
+      else if (storageIdentityHash !== expectedStorageIdentityHash) compatibility = 'storage_mismatched';
+      else if (!sampleFresh || !metrics) compatibility = 'unavailable';
+      else if (!metrics.mount_healthy || metrics.cache_pressure) compatibility = 'degraded';
+      else compatibility = 'compatible';
+      return {
+        id: host.id, state: host.state, heartbeat_age_s: heartbeatAgeS,
+        juicefs_bootstrap_v: host.juicefs_bootstrap_v ?? 0,
+        bootstrap_carrier: !expectedBootstrapFingerprint ? 'unavailable'
+          : !fresh ? 'stale'
+            : host.juicefs_bootstrap_v !== 1 ? 'incompatible'
+              : host.juicefs_bootstrap_config_fingerprint !== expectedBootstrapFingerprint ? 'mismatched'
+                : 'compatible',
+        juicefs_volume_v: host.juicefs_volume_v ?? 0,
+        juicefs_git_v: host.juicefs_git_v ?? 0, juicefs_snapshot_v: host.juicefs_snapshot_v ?? 0,
+        // Hash only. The host derives this from its root-only carrier; no
+        // storage endpoint, bucket, physical prefix, project ID, or secret is
+        // read by or returned from the control plane.
+        storage_identity_hash: storageIdentityHash,
+        compatibility, metrics_age_s: metricsAgeS, metrics,
+      };
+    });
+    // A heartbeat and its metrics are independent observations.  Do not let a
+    // stale V2 sample turn an old dependency result into either "healthy" or
+    // "degraded" in the admin rail.  A host that has not supplied a fresh
+    // probe is simply unavailable until its next bounded heartbeat.
+    const freshV2Metrics = freshJuicefsV2Metrics(hostProjection.map((host) => ({
+      heartbeatAgeS: host.heartbeat_age_s,
+      metricsAgeS: host.metrics_age_s,
+      metrics: host.metrics ? {
+        version: host.metrics.wire_version,
+        commands: host.metrics.commands, commandErrors: host.metrics.command_errors, commandLatencyMicros: host.metrics.command_latency_micros,
+        metadataOps: host.metrics.metadata_ops, metadataErrors: host.metrics.metadata_errors, metadataLatencyMicros: host.metrics.metadata_latency_micros,
+        objectStoreErrors: host.metrics.object_store_errors, quotaReconciliations: host.metrics.quota_reconciliations, quotaDrift: host.metrics.quota_drift,
+        attachOps: host.metrics.attach_ops, detachOps: host.metrics.detach_ops, snapshotOps: host.metrics.snapshot_ops, gitOps: host.metrics.git_ops,
+        recoveryFailures: host.metrics.recovery_failures, activeAttachments: host.metrics.active_attachments, cacheFreeBytes: host.metrics.cache_free_bytes,
+        cachePressure: host.metrics.cache_pressure, mountHealthy: host.metrics.mount_healthy,
+        ...(host.metrics.wire_version === 2 ? {
+          cacheUsedBytes: host.metrics.cache_used_bytes, cacheConfiguredBytes: host.metrics.cache_configured_bytes,
+          metadataDbHealthy: host.metrics.metadata_db_healthy, metadataDbAgeMillis: host.metrics.metadata_db_age_ms,
+          objectStoreHealthy: host.metrics.object_store_healthy, objectStoreAgeMillis: host.metrics.object_store_age_ms,
+          activeClients: host.metrics.active_clients, mountRecoveryAttempts: host.metrics.mount_recovery_attempts,
+          mountRecoverySuccesses: host.metrics.mount_recovery_successes, attachLatencyMicros: host.metrics.attach_latency_micros,
+          attachFailures: host.metrics.attach_failures, detachLatencyMicros: host.metrics.detach_latency_micros,
+          detachFailures: host.metrics.detach_failures, snapshotLatencyMicros: host.metrics.snapshot_latency_micros,
+          snapshotFailures: host.metrics.snapshot_failures, gitLatencyMicros: host.metrics.git_latency_micros, gitFailures: host.metrics.git_failures,
+        } : {}),
+      } as any : null,
+    })));
+    const aggregateProbe = (field: 'metadata_db_healthy' | 'object_store_healthy', age: 'metadata_db_age_ms' | 'object_store_age_ms') => {
+      return aggregateJuicefsDependencyProbe(freshV2Metrics,
+        field === 'metadata_db_healthy' ? 'metadataDbHealthy' : 'objectStoreHealthy',
+        age === 'metadata_db_age_ms' ? 'metadataDbAgeMillis' : 'objectStoreAgeMillis');
+    };
+    const summaryRows: any = await db.execute(sql`
+      SELECT
+        (SELECT count(*)::int FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS volume_count,
+        (SELECT count(*)::int FROM volume_attachments WHERE driver = 'juicefs' AND state IN ('pending', 'attached', 'detaching')) AS active_attachments,
+        (SELECT count(*)::int FROM volume_attachments WHERE driver = 'juicefs' AND state = 'attached' AND mode = 'rw') AS active_rw_attachments,
+        -- Do not call the emergency lock converged until every pre-existing
+        -- RW export has a positive quiesce/detach receipt. Stale/uncertain
+        -- hosts intentionally remain in this observable outstanding count.
+        (SELECT count(*)::int FROM volume_attachments WHERE driver = 'juicefs' AND mode = 'rw' AND detached_at IS NULL AND state IN ('attached', 'detaching')) AS emergency_rw_outstanding,
+        (SELECT count(*)::int FROM juicefs_volume_operations WHERE kind = 'quiesce' AND state IN ('pending', 'dispatched')) AS emergency_quiescing,
+        (SELECT count(*)::int FROM juicefs_volume_operations WHERE kind = 'quiesce' AND state = 'uncertain') AS emergency_quiesce_uncertain,
+        (SELECT COALESCE(sum(usage_bytes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS logical_bytes,
+        (SELECT COALESCE(sum(usage_inodes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS logical_inodes,
+        (SELECT COALESCE(sum(usage_drift_bytes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS usage_drift_bytes,
+        (SELECT COALESCE(sum(usage_drift_inodes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS usage_drift_inodes,
+        (SELECT COALESCE(sum(quota_drift_bytes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS quota_drift_bytes,
+        (SELECT COALESCE(sum(quota_drift_inodes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS quota_drift_inodes,
+        (SELECT count(*)::int FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS ready_snapshots,
+        (SELECT COALESCE(sum(logical_bytes), 0)::bigint FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS snapshot_logical_bytes,
+        (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain') AS uncertain_operations,
+        (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain' AND manual_required_at IS NOT NULL) AS manual_required_operations,
+        (SELECT count(*)::int FROM juicefs_host_enrollments WHERE state = 'uncertain') AS uncertain_enrollments,
+        (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state <> 'deleted') AS git_workspaces,
+        (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state IN ('retained', 'deleting')) AS git_retained_workspaces,
+        (SELECT min(retention_until) FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND retention_until IS NOT NULL) AS git_next_retention_until,
+        (SELECT count(*)::int FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_projects,
+        (SELECT COALESCE(sum(quota_bytes), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_quota_bytes,
+        (SELECT COALESCE(sum(inode_quota), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_inode_quota,
+        -- These remain NULL until a host returns the strict project quota/status
+        -- receipt. Project bare usage is never inferred from a volume sample.
+        (SELECT sum(logical_bytes)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted' AND logical_bytes IS NOT NULL) AS git_logical_bytes,
+        (SELECT sum(logical_inodes)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted' AND logical_inodes IS NOT NULL) AS git_logical_inodes,
+        (SELECT COALESCE(sum(usage_drift_bytes), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_usage_drift_bytes,
+        (SELECT COALESCE(sum(usage_drift_inodes), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_usage_drift_inodes,
+        (SELECT max(usage_reconciled_at) FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_usage_reconciled_at,
+        (SELECT count(*)::int FROM juicefs_usage_evidence_samples) AS billing_evidence_samples,
+        (SELECT count(*)::int FROM juicefs_usage_evidence_outbox WHERE state = 'pending') AS billing_evidence_outbox_pending,
+        (SELECT count(*)::int FROM juicefs_usage_evidence_outbox WHERE state = 'delivering') AS billing_evidence_outbox_delivering,
+        (SELECT count(*)::int FROM juicefs_usage_evidence_outbox WHERE state = 'delivered') AS billing_evidence_outbox_delivered,
+        (SELECT max(observed_at) FROM juicefs_usage_evidence_samples) AS billing_evidence_last_observed_at,
+        (SELECT count(*)::int FROM juicefs_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS billing_evidence_cleanup_confirmed,
+        -- Canonical bare repositories have their own observe-only stream. Do
+        -- not add these samples to a volume total: a project has no volume
+        -- owner and worktree bytes are already accounted by /live usage.
+        (SELECT count(*)::int FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_samples,
+        (SELECT count(*)::int FROM juicefs_git_usage_evidence_outbox WHERE state = 'pending') AS git_billing_evidence_outbox_pending,
+        (SELECT count(*)::int FROM juicefs_git_usage_evidence_outbox WHERE state = 'delivered') AS git_billing_evidence_outbox_delivered,
+        (SELECT max(observed_at) FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_last_observed_at,
+        (SELECT count(*)::int FROM juicefs_git_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS git_billing_evidence_cleanup_confirmed`);
+    const summary = summaryRows?.[0] ?? {};
+    const uncertain: any = await db.execute(sql`
+      SELECT id, kind, state, volume_id, target_volume_id, attachment_id, snapshot_id,
+             host_id, attempt, manual_required_at, manual_resolution, created_at, updated_at
+        FROM juicefs_volume_operations
+       WHERE state = 'uncertain'
+       ORDER BY updated_at DESC
+       LIMIT 50`);
+    return c.json({
+      development_only: true,
+      flags: {
+        juicefs_volumes_enabled: cfgBool(K.JUICEFS_VOLUMES_ENABLED),
+        juicefs_multi_rw_enabled: cfgBool(K.JUICEFS_MULTI_RW_ENABLED),
+        juicefs_snapshots_enabled: cfgBool(K.JUICEFS_SNAPSHOTS_ENABLED),
+        juicefs_git_workspaces_enabled: cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED),
+        // Observe-only: not wallet settlement, pricing, physical S3 usage, or
+        // sandbox-rootfs billing. The count below is safe aggregate health.
+        juicefs_billing_evidence_enabled: cfgBool(K.JUICEFS_BILLING_EVIDENCE_ENABLED),
+        emergency_write_lock: cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK),
+      },
+      tiers: publicJuicefsConfigMap(cfgJson(K.TIERS)),
+      org_overrides: publicJuicefsConfigMap(cfgJson(K.ORG_OVERRIDES)),
+      bootstrap: bootstrap ? {
+        state: bootstrap.state, filesystem_name: bootstrap.filesystemName,
+        uuid_recorded: Boolean(bootstrap.filesystemUuid), owner_host_id: bootstrap.bootstrapOwnerHostId,
+        storage_identity_hash: bootstrap.storageIdentityHash ?? null,
+        lease_expires_at: bootstrap.leaseExpiresAt, updated_at: bootstrap.updatedAt, completed_at: bootstrap.completedAt,
+      } : { state: 'uninitialized', uuid_recorded: false },
+      // V1 hosts do not prove dependency probes. V2 reports only bounded
+      // host-global health/age—not a URL, database role, bucket or endpoint.
+      metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
+      object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
+      expected_fingerprint_recorded: Boolean(expectedFingerprint),
+      hosts: hostProjection,
+      summary,
+      uncertain_operations: uncertain,
+    });
+  })
+
+  // Exact fixture proof for the Development acceptance verifier. The source
+  // operation is an opaque stable ID; this response never returns its raw
+  // payload/result, any logical-byte value, or an outbox delivery destination.
+  .get('/juicefs/evidence.json', async (c) => {
+    if (!juicefsDevelopmentEnvironment()) {
+      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' }, 404);
+    }
+    const parsed = JuicefsEvidenceQuery.safeParse(c.req.query());
+    if (!parsed.success) return c.json({ error: zodMessage(parsed.error), code: 'bad_request' }, 400);
+    const input = parsed.data;
+    const rows: any = input.kind === 'volume'
+      ? await db.execute(sql`
+          SELECT count(s.id)::int AS sample_count, max(o.state) AS outbox_state
+            FROM juicefs_usage_evidence_samples s
+            LEFT JOIN juicefs_usage_evidence_outbox o ON o.sample_id = s.id
+           WHERE s.org_id = ${input.org_id} AND s.source_operation_id = ${input.source_operation_id}`)
+      : await db.execute(sql`
+          SELECT count(s.id)::int AS sample_count, max(o.state) AS outbox_state
+            FROM juicefs_git_usage_evidence_samples s
+            LEFT JOIN juicefs_git_usage_evidence_outbox o ON o.sample_id = s.id
+           WHERE s.org_id = ${input.org_id} AND s.source_operation_id = ${input.source_operation_id}`);
+    const row = rows?.[0] ?? {};
+    return c.json({
+      org_id: input.org_id,
+      source_operation_id: input.source_operation_id,
+      evidence: redactedJuicefsEvidence(input.kind, row.sample_count, row.outbox_state),
+    });
+  })
+
+  .put('/juicefs/flags', async (c) => {
+    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    let body: z.infer<typeof JuicefsFlagsBody>;
+    try { body = JuicefsFlagsBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const auth = c.get('auth'); const actor = auth?.apiKeyId ?? auth?.role ?? 'admin';
+    const candidates: Array<[string, boolean | undefined]> = [
+      [K.JUICEFS_VOLUMES_ENABLED, body.juicefsVolumesEnabled],
+      [K.JUICEFS_MULTI_RW_ENABLED, body.juicefsMultiRwEnabled],
+      [K.JUICEFS_SNAPSHOTS_ENABLED, body.juicefsSnapshotsEnabled],
+      [K.JUICEFS_GIT_WORKSPACES_ENABLED, body.juicefsGitWorkspacesEnabled],
+      [K.JUICEFS_BILLING_EVIDENCE_ENABLED, body.juicefsBillingEvidenceEnabled],
+    ];
+    const writes: Array<[string, boolean]> = candidates.filter((pair): pair is [string, boolean] => typeof pair[1] === 'boolean');
+    try {
+      for (const [key, value] of writes) await setConfig(key, value, actor);
+      await audit(c, 'juicefs.admin_flags_updated', { resourceType: 'config', resourceId: 'juicefs', metadata: { keys: writes.map(([key]) => key) } });
+      return c.json({ ok: true });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update flags' }, 400); }
+  })
+
+  .put('/juicefs/emergency-write-lock', async (c) => {
+    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    let body: { enabled: boolean };
+    try { body = z.object({ enabled: z.boolean() }).strict().parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const auth = c.get('auth');
+    try {
+      await setConfig(K.JUICEFS_EMERGENCY_WRITE_LOCK, body.enabled, auth?.apiKeyId ?? auth?.role ?? 'admin');
+      await audit(c, 'juicefs.admin_emergency_write_lock', { resourceType: 'config', resourceId: K.JUICEFS_EMERGENCY_WRITE_LOCK, metadata: { enabled: body.enabled } });
+      return c.json({ ok: true, enabled: body.enabled });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update write lock' }, 400); }
+  })
+
+  .put('/juicefs/tiers/:tier', async (c) => {
+    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    const tier = c.req.param('tier');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tier)) return c.json({ error: 'invalid tier' }, 400);
+    let patch: JuicefsLimitPatch;
+    try { patch = JuicefsLimitPatchBody.parse(await c.req.json()) as JuicefsLimitPatch; } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const auth = c.get('auth');
+    try {
+      const { value } = await mergeJsonConfig(K.TIERS, auth?.apiKeyId ?? auth?.role ?? 'admin', (current) => mergeJuicefsTierConfig(current, tier, patch));
+      await audit(c, 'juicefs.admin_tier_limits_updated', { resourceType: 'config', resourceId: `juicefs-tier:${tier}`, metadata: { fields: Object.keys(patch) } });
+      return c.json({ ok: true, tier, limits: publicJuicefsConfigMap(value)[tier] ?? {} });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update tier limits' }, 400); }
+  })
+
+  .put('/juicefs/orgs/:orgId', async (c) => {
+    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    const orgId = c.req.param('orgId');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid organization id' }, 400);
+    let body: z.infer<typeof JuicefsOrgBody>;
+    try { body = JuicefsOrgBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const [org] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization).where(eq(bauthOrganization.id, orgId)).limit(1);
+    if (!org) return c.json({ error: 'organization not found' }, 404);
+    const auth = c.get('auth');
+    try {
+      const { value } = await mergeJsonConfig(K.ORG_OVERRIDES, auth?.apiKeyId ?? auth?.role ?? 'admin', (current) =>
+        mergeJuicefsOrgOverride(current, orgId, { grant: body.grant, patch: body.limits as JuicefsLimitPatch | undefined, reset: body.resetLimits === true }),
+      );
+      await audit(c, 'juicefs.admin_org_override_updated', { resourceType: 'organization', resourceId: orgId, metadata: { grant: body.grant ?? null, reset_limits: body.resetLimits === true, fields: Object.keys(body.limits ?? {}) } });
+      return c.json({ ok: true, org_id: orgId, override: publicJuicefsConfigMap(value)[orgId] ?? {} });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update organization override' }, 400); }
+  })
 
   // Trigger a warm-capture for a capture='stateful' template (boot → wait for
   // captureCondition → snapshot the running VM). Synchronous: returns once the

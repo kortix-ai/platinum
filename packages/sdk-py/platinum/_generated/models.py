@@ -186,6 +186,13 @@ class Mode1(Enum):
     ro = 'ro'
 
 
+class Driver(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+    juicefs = 'juicefs'
+    NoneType_None = None
+
+
 class State1(Enum):
     pending = 'pending'
     attached = 'attached'
@@ -202,6 +209,7 @@ class VolumeAttachment(BaseModel):
     mount_path: str
     subpath: str
     mode: Mode1
+    driver: Driver | None = None
     state: State1
     error: str | None = None
     attached_at: str | None = None
@@ -215,6 +223,12 @@ class Type1(Enum):
     shared = 'shared'
 
 
+class Driver1(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+    juicefs = 'juicefs'
+
+
 class SandboxVolumeAttachment(BaseModel):
     """
     Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
@@ -224,6 +238,7 @@ class SandboxVolumeAttachment(BaseModel):
     )
     volume_id: str
     type: Type1
+    driver: Driver1 | None = None
     mount_path: str
     subpath: str
     mode: Mode1
@@ -267,13 +282,21 @@ class Volume(BaseModel):
     id: str
     name: str
     type: Type1
+    driver: Driver1 | None = None
     size_gb: conint(ge=1, le=500)
     state: str
     host_id: str | None = None
     mount_path: str | None = None
     attachment_count: conint(ge=0) | None = None
     attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a rollout soft quota, not billing-grade metering.')
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.')
+    inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
+    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count.')
+    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift.')
+    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift.')
+    usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
+    generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
+    write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
     object_count: conint(ge=0) | None = None
     usage_updated_at: str | None = None
     created_at: str | None = None
@@ -281,6 +304,47 @@ class Volume(BaseModel):
     deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
     deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
     deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
+
+
+class Local(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class Shared(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class Juicefs(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class VolumeAvailability(BaseModel):
+    """
+    Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    local: Local
+    shared: Shared
+    juicefs: Juicefs
+
+
+class Driver3(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
 
 
 class VolumeCreateResponse(BaseModel):
@@ -293,6 +357,7 @@ class VolumeCreateResponse(BaseModel):
     id: str
     name: str
     type: Type1
+    driver: Driver3 | None = None
     size_gb: int
     state: str
     mount_path: str | None = None
@@ -352,6 +417,12 @@ class VolumeRenameResponse(BaseModel):
     type: Type1
 
 
+class Driver4(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+    juicefs = 'juicefs'
+
+
 class State5(Enum):
     creating = 'creating'
     ready = 'ready'
@@ -369,16 +440,348 @@ class VolumeSnapshot(BaseModel):
     id: str
     volume_id: str
     type: Type1 | None = None
+    driver: Driver4 | None = None
     state: State5
     manifest_key: str | None = None
     object_count: conint(ge=0) | None = None
     size_bytes: conint(ge=0) | None = None
+    logical_bytes: conint(ge=0) | None = Field(None, description='Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.')
+    inode_count: conint(ge=0) | None = Field(None, description='Logical checkpoint inode count.')
     error: str | None = None
+    source_generation: int | None = None
+    restore_volume_id: str | None = None
+    retention_until: str | None = None
     created_at: str | None = None
     completed_at: str | None = None
 
 
+class Kind(Enum):
+    bootstrap = 'bootstrap'
+    create = 'create'
+    resize = 'resize'
+    usage = 'usage'
+    checkpoint = 'checkpoint'
+    snapshot_delete = 'snapshot_delete'
+    restore = 'restore'
+    delete = 'delete'
+    attach = 'attach'
+    detach = 'detach'
+    git_workspace_create = 'git_workspace_create'
+    git_checkpoint = 'git_checkpoint'
+    git_restore = 'git_restore'
+    git_workspace_delete = 'git_workspace_delete'
+    git_merge = 'git_merge'
+    git_project_usage = 'git_project_usage'
+    git_project_delete = 'git_project_delete'
+
+
+class State6(Enum):
+    pending = 'pending'
+    dispatched = 'dispatched'
+    running = 'running'
+    succeeded = 'succeeded'
+    failed = 'failed'
+    uncertain = 'uncertain'
+    cancelled = 'cancelled'
+
+
+class ManualResolution(Enum):
+    bootstrap_identity = 'bootstrap_identity'
+    attachment_transport = 'attachment_transport'
+    namespace_mutation = 'namespace_mutation'
+    git_workspace = 'git_workspace'
+    usage_evidence = 'usage_evidence'
+    NoneType_None = None
+
+
+class JuicefsVolumeOperation(BaseModel):
+    """
+    Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    operation_id: str
+    kind: Kind
+    state: State6
+    volume_id: str | None = None
+    target_volume_id: str | None = None
+    attachment_id: str | None = None
+    snapshot_id: str | None = None
+    error: str | None = None
+    manual_required: bool | None = Field(None, description='True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation.')
+    manual_resolution: ManualResolution | None = None
+    created_at: str
+    completed_at: str | None = None
+    poll_after_ms: conint(ge=0) | None = Field(None, description='Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay.')
+
+
 class Type6(Enum):
+    shared = 'shared'
+
+
+class Driver5(Enum):
+    juicefs = 'juicefs'
+
+
+class State7(Enum):
+    pending = 'pending'
+
+
+class JuicefsVolumeCreateResponse(BaseModel):
+    """
+    Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type6
+    driver: Driver5
+    size_gb: conint(ge=1)
+    inode_quota: conint(ge=1)
+    state: State7
+    operation_id: str
+
+
+class JuicefsCheckpointResponse(BaseModel):
+    """
+    Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    volume_id: str
+    driver: Driver5
+    operation: JuicefsVolumeOperation
+
+
+class JuicefsRestoreForkResponse(BaseModel):
+    """
+    Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    operation: JuicefsVolumeOperation
+    target_volume_id: str
+    source_volume_id: str
+    snapshot_id: str
+
+
+class State8(Enum):
+    pending = 'pending'
+    dispatched = 'dispatched'
+    running = 'running'
+    succeeded = 'succeeded'
+    failed = 'failed'
+    uncertain = 'uncertain'
+    cancelled = 'cancelled'
+
+
+class Kind1(Enum):
+    git_workspace_create = 'git_workspace_create'
+    git_checkpoint = 'git_checkpoint'
+    git_restore = 'git_restore'
+    git_workspace_delete = 'git_workspace_delete'
+    git_merge = 'git_merge'
+    git_project_usage = 'git_project_usage'
+    git_project_delete = 'git_project_delete'
+
+
+class JuicefsGitOperation(BaseModel):
+    """
+    Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    state: State8
+    kind: Kind1
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    manual_required: bool
+    manual_resolution: ManualResolution | None
+    created_at: str
+    updated_at: str
+
+
+class State9(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    conflicted = 'conflicted'
+    failed = 'failed'
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class JuicefsGitProject(BaseModel):
+    """
+    Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    default_branch: str
+    default_commit: str | None = None
+    quota_bytes: conint(ge=1)
+    inode_quota: conint(ge=1)
+    logical_bytes: conint(ge=0) | None
+    logical_inodes: conint(ge=0) | None
+    usage_reconciled_at: str | None
+    state: State9
+    created_at: str
+    updated_at: str
+
+
+class State10(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    checkpointing = 'checkpointing'
+    restoring = 'restoring'
+    deleting = 'deleting'
+    retained = 'retained'
+    conflicted = 'conflicted'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class JuicefsGitWorkspace(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    project_id: str
+    volume_id: str
+    sandbox_id: str
+    attachment_id: str
+    branch: str
+    base_commit: str | None
+    head_commit: str | None
+    head_tree: str | None
+    state: State10
+    generation: conint(ge=1)
+    retention_until: str | None
+    last_checkpoint_at: str | None
+    created_at: str
+    updated_at: str
+
+
+class State11(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class JuicefsGitCheckpoint(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    branch: str
+    commit: str | None
+    tree: str | None
+    message: str
+    state: State11
+    created_at: str
+    completed_at: str | None
+    restored_at: str | None
+
+
+class State12(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    conflicted = 'conflicted'
+    failed = 'failed'
+
+
+class JuicefsGitMerge(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    source_branch: str
+    target_branch: str
+    commit: str | None
+    tree: str | None
+    state: State12
+    conflict_code: str | None
+    created_at: str
+    completed_at: str | None
+
+
+class JuicefsGitWorkspaceCreateResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    workspace_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitCheckpointCreateResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    checkpoint_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitRestoreResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    checkpoint_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitWorkspaceDeleteResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitMergeResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    merge_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitProjectUsageResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    project_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitProjectDeleteResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    project_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitRead(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    status: str | None = None
+    diff: str | None = None
+    log: str | None = None
+    branches: str | None = None
+
+
+class Type7(Enum):
     file = 'file'
     directory = 'directory'
 
@@ -386,7 +789,7 @@ class Type6(Enum):
 class SharedVolumeFileEntry(BaseModel):
     path: str
     name: str
-    type: Type6
+    type: Type7
     size_bytes: conint(ge=0) | None = None
     etag: str | None = None
     last_modified: str | None = None
@@ -437,7 +840,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State6(Enum):
+class State13(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -456,10 +859,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State6 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State13 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State7(Enum):
+class State14(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -492,7 +895,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State7 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State14 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

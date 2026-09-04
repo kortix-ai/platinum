@@ -89,10 +89,15 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeWriteGatewayConstraint: boolean;
       sharedVolumeGatewayLedgerTables: number;
       sharedVolumeGatewayReservationColumns: number;
-      sharedVolumeOneLiveRwIndex: boolean;
+      sharedVolumeLegacyOneLiveRwIndex: boolean;
       sharedVolumeGatewayDeleteFence: boolean;
       sharedVolumeGatewayRateAction: boolean;
       sharedVolumeGatewayHashKeyVersion: boolean;
+      juicefsGitProjects: boolean;
+      juicefsGitProjectDeleteKind: boolean;
+      juicefsIdentityBindingFences: number;
+      juicefsStorageIdentityAuditColumns: number;
+      juicefsRecoveryEpochWithoutBootstrap: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -184,15 +189,51 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and column_name in ('durable', 'attachment_id', 'capability_generation',
                                 'operation_key', 'state')) as "sharedVolumeGatewayReservationColumns",
         exists(select 1 from pg_indexes
-          where schemaname = 'public' and indexname = 'volume_attachments_one_live_rw_per_volume_uq') as "sharedVolumeOneLiveRwIndex",
+          where schemaname = 'public' and indexname = 'volume_attachments_one_live_rw_per_legacy_volume_uq') as "sharedVolumeLegacyOneLiveRwIndex",
         exists(select 1 from pg_trigger
           where tgname = 'shared_volume_gateway_reservation_delete_fence' and not tgisinternal) as "sharedVolumeGatewayDeleteFence",
         exists(select 1 from pg_constraint
           where conname = 'shared_volume_rate_events_action_ck'
             and pg_get_constraintdef(oid) like '%gateway_mutation%') as "sharedVolumeGatewayRateAction",
         exists(select 1 from information_schema.columns
-          where table_schema = 'public' and table_name = 'shared_volume_rw_capabilities'
-            and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion"`;
+                where table_schema = 'public' and table_name = 'shared_volume_rw_capabilities'
+                  and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion",
+        -- Canonical 0066: a fresh graph carries opaque Git project metadata and
+        -- the final project-purge operation is admitted by the DB constraint.
+        to_regclass('public.juicefs_git_projects') is not null as "juicefsGitProjects",
+        exists(select 1 from pg_constraint
+                where conname = 'juicefs_volume_operations_kind_ck'
+                  and conrelid = 'juicefs_volume_operations'::regclass
+                  and pg_get_constraintdef(oid) like '%git_project_delete%') as "juicefsGitProjectDeleteKind",
+        -- Canonical 0066: every durable JuiceFS graph edge is write-once after the
+        -- documented initial bind, rather than merely tenant-scoped.
+        (select count(*)::int from pg_trigger
+          where tgname in (
+            'juicefs_volume_attachment_identity_immutable_fence',
+            'juicefs_snapshot_identity_immutable_fence',
+            'juicefs_git_project_identity_immutable_fence',
+            'juicefs_git_workspace_identity_immutable_fence',
+            'juicefs_git_checkpoint_identity_immutable_fence',
+            'juicefs_git_merge_identity_immutable_fence',
+            'juicefs_operation_identity_binding_immutable_fence'
+          ) and not tgisinternal) as "juicefsIdentityBindingFences",
+        -- Canonical 0066: the control plane records only a redacted storage identity
+        -- hash, never host-only storage coordinates or credentials.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and (table_name, column_name) in (
+              ('hosts', 'juicefs_storage_identity_hash'),
+              ('juicefs_filesystem_bootstraps', 'storage_identity_hash')
+            )) as "juicefsStorageIdentityAuditColumns",
+        -- Canonical 0067: a recovery epoch is a fence ON a filesystem, so one
+        -- must not survive the chain for a namespace with no ready bootstrap.
+        -- Such a row fences the very bootstrap that would create the filesystem
+        -- and is unrecoverable from any surface that exists today.
+        (select count(*)::int from juicefs_filesystem_recovery_epochs e
+          where e.state = 'manual_required'
+            and not exists (select 1 from juicefs_filesystem_bootstraps b
+                             where b.namespace = e.namespace
+                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -217,10 +258,15 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeWriteGatewayConstraint: true,
       sharedVolumeGatewayLedgerTables: 5,
       sharedVolumeGatewayReservationColumns: 5,
-      sharedVolumeOneLiveRwIndex: true,
+      sharedVolumeLegacyOneLiveRwIndex: true,
       sharedVolumeGatewayDeleteFence: true,
       sharedVolumeGatewayRateAction: true,
       sharedVolumeGatewayHashKeyVersion: true,
+      juicefsGitProjects: true,
+      juicefsGitProjectDeleteKind: true,
+      juicefsIdentityBindingFences: 7,
+      juicefsStorageIdentityAuditColumns: 2,
+      juicefsRecoveryEpochWithoutBootstrap: 0,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -251,7 +297,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787896800000);
+  expect(finalMigration.folderMillis).toBe(1788069600000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -289,6 +335,112 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
     for (const name of names) {
       await admin.unsafe(`drop database if exists "${name}" with (force)`).catch(() => {});
     }
+    await admin.end();
+  }
+}, 120_000);
+
+
+test.skipIf(!DB_READY)('canonical JuiceFS migration keeps fork edges per-operation while allowing one checkpoint to produce multiple targets', async () => {
+  const name = `pt_juicefs_identity_${process.pid}_${Date.now()}`;
+  if (!/^pt_juicefs_identity_[0-9]+_[0-9]+$/.test(name)) throw new Error('unsafe scratch database name');
+  const admin = postgres(baseUrl, { max: 1, prepare: false });
+  try {
+    await admin.unsafe(`create database "${name}"`);
+    const scratchUrl = databaseUrl(name);
+    await runMigrator(scratchUrl);
+    const scratch = postgres(scratchUrl, { max: 1, prepare: false, onnotice: () => {} });
+    try {
+      const org = 'org_juicefs_identity';
+      const source = 'vol_juicefs_identity_source';
+      const targetOne = 'vol_juicefs_identity_target_one';
+      const targetTwo = 'vol_juicefs_identity_target_two';
+      const snapshot = 'snap_juicefs_identity';
+      const operation = 'jfop_juicefs_identity_one';
+      const operationTwo = 'jfop_juicefs_identity_two';
+      await scratch`INSERT INTO bauth_organization (id, name, slug)
+                    VALUES (${org}, 'identity', 'juicefs-identity')`;
+      for (const [id, volumeName] of [[source, 'source'], [targetOne, 'target-one'], [targetTwo, 'target-two']] as const) {
+        await scratch`INSERT INTO volumes
+          (id, org_id, name, type, driver, size_gb, inode_quota, state, backing_type)
+          VALUES (${id}, ${org}, ${volumeName}, 'shared', 'juicefs', 1, 1000, 'available', 'juicefs')`;
+      }
+      await scratch`INSERT INTO volume_snapshots
+        (id, volume_id, org_id, type, driver, state, source_generation)
+        VALUES (${snapshot}, ${source}, ${org}, 'shared', 'juicefs', 'ready', 1)`;
+
+      // The user-visible scalar is a latest-restore projection. A second
+      // distinct fork may advance it without retargeting either restore op.
+      await scratch`UPDATE volume_snapshots SET restore_volume_id = ${targetOne} WHERE id = ${snapshot}`;
+      await scratch`UPDATE volume_snapshots SET restore_volume_id = ${targetTwo} WHERE id = ${snapshot}`;
+      const [projection] = await scratch<{ restoreVolumeId: string }[]>`
+        SELECT restore_volume_id AS "restoreVolumeId" FROM volume_snapshots WHERE id = ${snapshot}`;
+      expect(projection?.restoreVolumeId).toBe(targetTwo);
+
+      // The restore route inserts the complete immutable graph in one write.
+      // This executes against the migrated 0087 trigger rather than merely
+      // source-matching the route: a later target/snapshot/expected UPDATE
+      // would be rejected after a host create may already have run.
+      await scratch`INSERT INTO juicefs_volume_operations
+        (id, org_id, volume_id, target_volume_id, snapshot_id, kind, idempotency_key, request_hash, expected)
+        VALUES (
+          ${operation}, ${org}, ${source}, ${targetOne}, ${snapshot}, 'restore',
+          'restore-identity-key-one', ${'a'.repeat(64)},
+          ${JSON.stringify({ sourceVolumeId: source, targetVolumeId: targetOne, snapshotId: snapshot, sourceGeneration: 1, targetGeneration: 1, volumeGeneration: 1 })}
+        )`;
+      // A second caller key is a distinct immutable fork edge, not a mutation
+      // of the first operation or the checkpoint's source identity.
+      await scratch`INSERT INTO juicefs_volume_operations
+        (id, org_id, volume_id, target_volume_id, snapshot_id, kind, idempotency_key, request_hash, expected)
+        VALUES (
+          ${operationTwo}, ${org}, ${source}, ${targetTwo}, ${snapshot}, 'restore',
+          'restore-identity-key-two', ${'b'.repeat(64)},
+          ${JSON.stringify({ sourceVolumeId: source, targetVolumeId: targetTwo, snapshotId: snapshot, sourceGeneration: 1, targetGeneration: 1, volumeGeneration: 1 })}
+        )`;
+      const [restoreEdges] = await scratch<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM juicefs_volume_operations
+        WHERE id IN (${operation}, ${operationTwo})
+          AND volume_id = ${source} AND snapshot_id = ${snapshot}`;
+      expect(restoreEdges?.count).toBe(2);
+      let retargetError: unknown;
+      try {
+        await scratch`UPDATE juicefs_volume_operations
+          SET target_volume_id = ${targetTwo} WHERE id = ${operation}`;
+      } catch (error) {
+        retargetError = error;
+      }
+      expect(String(retargetError)).toContain('juicefs operation restore target binding is immutable');
+      let sourceError: unknown;
+      try {
+        await scratch`UPDATE volume_snapshots
+          SET volume_id = ${targetOne} WHERE id = ${snapshot}`;
+      } catch (error) {
+        sourceError = error;
+      }
+      expect(String(sourceError)).toContain('juicefs snapshot source identity is immutable');
+
+      // Attribution IDs are immutable application data except for the FK's
+      // deliberate ON DELETE SET NULL anonymization path. This must not turn a
+      // normal user/account cleanup into a history-retention outage.
+      const actor = 'usr_juicefs_identity';
+      const project = 'jfgp_juicefs_identity';
+      const merge = 'jfgm_juicefs_identity';
+      await scratch`INSERT INTO bauth_user (id, email)
+        VALUES (${actor}, 'juicefs-identity@example.invalid')`;
+      await scratch`INSERT INTO juicefs_git_projects
+        (id, org_id, project_key, quota_bytes, inode_quota, state)
+        VALUES (${project}, ${org}, 'identity-project', 1073741824, 100000, 'ready')`;
+      await scratch`INSERT INTO juicefs_git_merges
+        (id, org_id, project_id, operation_id, source_branch, target_branch, actor_user_id, actor_type)
+        VALUES (${merge}, ${org}, ${project}, 'jfop_git_identity', 'feature', 'main', ${actor}, 'user')`;
+      await scratch`DELETE FROM bauth_user WHERE id = ${actor}`;
+      const [anonymized] = await scratch<{ actorUserId: string | null }[]>`
+        SELECT actor_user_id AS "actorUserId" FROM juicefs_git_merges WHERE id = ${merge}`;
+      expect(anonymized?.actorUserId).toBeNull();
+    } finally {
+      await scratch.end();
+    }
+  } finally {
+    await admin.unsafe(`drop database if exists "${name}" with (force)`).catch(() => {});
     await admin.end();
   }
 }, 120_000);

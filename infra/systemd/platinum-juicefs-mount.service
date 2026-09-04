@@ -1,0 +1,45 @@
+[Unit]
+Description=Platinum Development host-only JuiceFS mount
+After=network-online.target platinum-juicefs-bootstrap.service
+Requires=platinum-juicefs-bootstrap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/platinum/juicefs.env
+ExecStart=/opt/platinum/infra/scripts/juicefs-mount.sh
+ExecStop=/opt/platinum/infra/scripts/juicefs-umount.sh
+TimeoutStartSec=60s
+TimeoutStopSec=45s
+# Never let systemd hide an unresolved JuiceFS umount/flush by SIGKILLing the
+# mount client after its bounded stop hook. It remains failed for reconciliation
+# and operator evidence instead.
+SendSIGKILL=no
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+NoNewPrivileges=yes
+# THIS UNIT MUST RUN IN THE HOST MOUNT NAMESPACE — do not reintroduce
+# PrivateTmp=, ProtectSystem=, ProtectHome=, ProtectProc= or ReadWritePaths=.
+#
+# Its whole purpose is to publish a host-wide FUSE mount, and systemd gives a
+# unit its own mount namespace as soon as ANY of those is set, propagated
+# MS_SLAVE. The mount then succeeds and is invisible to everyone else.
+# Measured on a live host with the previous settings: inside the unit's
+# namespace `stat -f` reported `fuseblk` and the tree was readable and
+# writable; in PID 1's namespace the very same path was an empty `ext2/ext3`
+# directory. The unit reported `active` throughout, so the host agent,
+# virtiofsd and every sandbox would have seen an empty local directory
+# instead of the shared filesystem — the feature was inert while looking
+# healthy. `MountFlags=shared` does not rescue it: systemd 259 parses the
+# directive and ignores it.
+#
+# NoNewPrivileges= and UMask= are kept; neither creates a namespace. The
+# bootstrap and health units keep their full sandboxing — only the publisher
+# has to give it up.
+
+[Install]
+WantedBy=multi-user.target

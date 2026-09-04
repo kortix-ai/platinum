@@ -62,6 +62,16 @@ need_root
 REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
+# JuiceFS is an additive Development rig only. A normal Staging/Production
+# installer must not download a client, install units, or enable a timer merely
+# because this repository contains the feature.
+JUICEFS_DEVELOPMENT_ENABLED="${PT_JUICEFS_VOLUMES_ENABLED:-0}"
+case "$JUICEFS_DEVELOPMENT_ENABLED" in 0|1) ;; *) echo "FATAL: PT_JUICEFS_VOLUMES_ENABLED must be 0 or 1" >&2; exit 1;; esac
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
+  echo "FATAL: JuiceFS may be enabled only with PT_JUICEFS_ENVIRONMENT=development" >&2
+  exit 1
+fi
+
 log "1/7 apt deps (go, virtiofsd, fuse3, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -192,6 +202,27 @@ mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
 # rclone/FUSE/AppArmor contract required for Shared Volume eligibility.
 PT_REPO="$REPO_DIR" DATA_ROOT="${DATA_ROOT:-/var/platinum/data}" \
   bash "$REPO_DIR/infra/scripts/reconcile-shared-volume-runtime.sh"
+
+# JuiceFS is intentionally pinned separately from the existing object-FUSE
+# Shared Volume client. `install-juicefs.sh` is the sole canonical installer:
+# it uses the immutable release URL and committed per-architecture checksum.
+# Do not replace this with the convenience curl installer, which resolves a
+# mutable release.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  "$REPO_DIR/infra/scripts/install-juicefs.sh"
+  /usr/local/bin/juicefs version | sed -n '1p'
+fi
+
+# Ubuntu 24.04 confines fusermount3. Reconcile its supported local include on
+# both fresh installation and existing-host rolls; the helper adds the JuiceFS
+# rule only for an explicitly enabled Development carrier. This must run AFTER
+# reconcile-shared-volume-runtime.sh: both own the same managed block in
+# /etc/apparmor.d/local/fusermount3, and only this helper emits the JuiceFS
+# host-mount rule, so it has to write the superset last.
+DATA_ROOT="${DATA_ROOT:-/var/platinum/data}"
+PT_JUICEFS_VOLUMES_ENABLED="$JUICEFS_DEVELOPMENT_ENABLED" \
+  PT_JUICEFS_ENVIRONMENT="${PT_JUICEFS_ENVIRONMENT:-}" \
+  DATA_ROOT="$DATA_ROOT" "$REPO_DIR/infra/scripts/configure-fusermount-apparmor.sh"
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
 mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
@@ -316,6 +347,52 @@ if [ "$volume_s3_set" -gt 0 ]; then
     esac
     printf '%s=%s\n' "$key" "$value" >> /etc/platinum/host.env
   done
+fi
+
+# JuiceFS is an additive Development-only backend.  Do not create, rewrite,
+# remove, disable, or otherwise touch a JuiceFS file in a non-Development
+# install: a staging/production rollout must leave this Development-only plane
+# entirely absent.  A Development carrier which is default-off is likewise
+# absent and therefore advertises capability v0 without a partial namespace.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  JUICEFS_KEYS=(
+    PT_JUICEFS_META_URL PT_JUICEFS_META_TLS_CA_BASE64 PT_JUICEFS_META_TLS_CA_SHA256 PT_JUICEFS_S3_ENDPOINT PT_JUICEFS_S3_REGION PT_JUICEFS_S3_PROJECT_ID
+    PT_JUICEFS_S3_BUCKET PT_JUICEFS_S3_PREFIX PT_JUICEFS_S3_ACCESS_KEY
+    PT_JUICEFS_S3_SECRET_KEY PT_JUICEFS_MOUNT_ROOT PT_JUICEFS_CACHE_DIR
+    PT_JUICEFS_CACHE_SIZE_MIB PT_JUICEFS_FREE_SPACE_RATIO PT_JUICEFS_LOG_DIR
+    PT_JUICEFS_FILESYSTEM_NAME PT_JUICEFS_BOOTSTRAP_OWNER
+  )
+  juicefs_set=0
+  for key in "${JUICEFS_KEYS[@]}"; do [ -n "${!key:-}" ] && juicefs_set=$((juicefs_set + 1)); done
+  if [ "$juicefs_set" -ne "${#JUICEFS_KEYS[@]}" ] || [ -z "${PT_JUICEFS_META_PASSWORD:-}" ] || [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
+    echo "FATAL: enabling JuiceFS requires its complete Development-only configuration and metadata password" >&2; exit 1
+  fi
+  if [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 0 ] && [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 1 ]; then
+    echo "FATAL: PT_JUICEFS_BOOTSTRAP_OWNER must be explicitly 0 or 1" >&2; exit 1
+  fi
+  # Fresh provisioning and an existing-host roll must have identical carrier
+  # parsing. Do not hand-write systemd EnvironmentFile syntax here: credentials
+  # containing quotes, substitutions or backslashes would otherwise be
+  # interpreted differently on the two paths. The shared helper moves only the
+  # metadata password into its root-only password file.
+  juicefs_carrier=$(mktemp /tmp/platinum-juicefs-carrier.XXXXXX)
+  chmod 0600 "$juicefs_carrier"
+  cleanup_juicefs_carrier() { rm -f -- "$juicefs_carrier"; }
+  trap cleanup_juicefs_carrier EXIT
+  {
+    printf 'PT_JUICEFS_VOLUMES_ENABLED=1\n'
+    printf 'PT_JUICEFS_ENVIRONMENT=development\n'
+    printf 'PT_JUICEFS_META_PASSWORD=%s\n' "$PT_JUICEFS_META_PASSWORD"
+    for key in "${JUICEFS_KEYS[@]}"; do
+      value="${!key}"
+      printf '%s=%s\n' "$key" "$value"
+    done
+    [ -z "${PT_JUICEFS_FILESYSTEM_UUID:-}" ] || printf 'PT_JUICEFS_FILESYSTEM_UUID=%s\n' "$PT_JUICEFS_FILESYSTEM_UUID"
+    [ -z "${PT_JUICEFS_GIT_WORKSPACES_ENABLED:-}" ] || printf 'PT_JUICEFS_GIT_WORKSPACES_ENABLED=%s\n' "$PT_JUICEFS_GIT_WORKSPACES_ENABLED"
+  } >"$juicefs_carrier"
+  "$REPO_DIR/infra/scripts/apply-host-juicefs-env.sh" "$juicefs_carrier" /etc/platinum/juicefs.env
+  rm -f -- "$juicefs_carrier"
+  trap - EXIT
 fi
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -461,6 +538,11 @@ log "6b/7 systemd unit + start (registers this host — LAST, so a broken instal
 install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
 systemctl daemon-reload
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  install -m 0644 infra/systemd/platinum-juicefs-bootstrap.service infra/systemd/platinum-juicefs-mount.service infra/systemd/platinum-juicefs-health.service infra/systemd/platinum-juicefs-health.timer /etc/systemd/system/
+  install -m 0644 infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
+  install -m 0755 infra/scripts/juicefs-bootstrap.sh infra/scripts/juicefs-identity.sh infra/scripts/juicefs-mount.sh infra/scripts/juicefs-umount.sh infra/scripts/juicefs-health.sh infra/scripts/juicefs-safe-log.sh infra/scripts/juicefs-with-meta-password.sh /opt/platinum/infra/scripts/
+fi
 # OnFailure alert unit (oneshot). Referenced by platinum-host-agent.service's
 # OnFailure=; must be present or the failed-state alert silently does nothing.
 # No-op unless PT_ONFAILURE_URL is in host.env.
@@ -473,6 +555,25 @@ EnvironmentFile=/etc/platinum/host.env
 OVR
 systemctl daemon-reload
 systemctl enable platinum-host-agent
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  systemctl enable platinum-juicefs-mount
+  systemctl enable platinum-juicefs-health.timer
+fi
+# A freshly provisioned enabled Development host must prove the root-only
+# JuiceFS mount before it registers and can advertise v1. Disabled carriers
+# remain inert and do not touch a metadata/object namespace.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  if [ -s /var/lib/platinum/juicefs/bootstrap.json ]; then
+    systemctl start platinum-juicefs-mount
+    systemctl is-active --quiet platinum-juicefs-mount || { echo 'FATAL: JuiceFS mount did not become active before host registration' >&2; exit 1; }
+    systemctl start platinum-juicefs-health.timer
+  else
+    # The first host still needs to register at v0 so the CP can deliver its
+    # one-shot bootstrap lease. No sandbox can be placed until that command
+    # formats, starts and proves the mount.
+    echo 'JuiceFS bootstrap pending: registering host at capability v0 for CP lease delivery'
+  fi
+fi
 # restart, NOT `enable --now`: --now only START-if-stopped, so an idempotent re-run
 # (new binary built in step 4, rewritten host.env) would leave the OLD agent running
 # with stale code/env. restart always applies the fresh build. KillMode=process keeps

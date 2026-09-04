@@ -12,7 +12,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +50,23 @@ import (
 // each startup) so hosts.agent_version reflects the ACTUAL running build after a
 // rolling upgrade — the only CP-side signal of what code a host is running.
 var agentVersion = "dev"
+
+// agentInstanceID is regenerated for every host-agent process. Version alone
+// cannot prove a requested roll restarted an already-current binary; the
+// Development acceptance verifier fences a workflow run against this value.
+// It carries no host coordinate, credential, or tenant information.
+var agentInstanceID = newAgentInstanceID()
+
+func newAgentInstanceID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return hex.EncodeToString(raw[:])
+	}
+	// crypto/rand failure is already a host-fatal class elsewhere. This fallback
+	// retains a process-unique, bounded identifier so the host stays observable
+	// rather than silently reusing a prior restart generation.
+	return fmt.Sprintf("boot-%d-%d", os.Getpid(), time.Now().UnixNano())
+}
 
 const (
 	chBinary              = "/usr/local/bin/cloud-hypervisor"
@@ -902,26 +921,11 @@ func main() {
 	// self-disables whenever a bridge port is unaccounted for, so it can never
 	// blackhole a VM recovery could not reach. See l2iso.go.
 	ensureAntispoof()
-	// Cell storage credentials are in memory and die with the process, while the
-	// guests holding them do not. Without this, a restart leaves every running
-	// cell on the host 403ing every storage request forever — replication stops
-	// while the cell keeps serving reads and reporting healthy. AFTER
-	// recoverRunningVMs, because it reads the recovered vms map.
-	recoverCellS3Identities()
 	go func() {
 		defer guard("ensureAntispoof")
 		t := time.NewTicker(60 * time.Second)
 		for range t.C {
 			ensureAntispoof()
-			// Peer allowlist backstop (infra/celld/PEERING.md). Grants normally
-			// land within a beat, from the heartbeat below; revocations are
-			// immediate, in releaseTapBindings. This is what catches everything
-			// neither of those saw — a failed nft apply, an element written by a
-			// previous agent build, a group that changed while the CP was
-			// unreachable. Deliberately NOT inside ensureAntispoof: that
-			// function returns early whenever coverage is incomplete, and a
-			// disarmed anti-spoof chain must not also freeze the peer sets.
-			reconcilePeerSets()
 		}
 	}()
 	// 1.53. Org-secrets: prove the process is safe to hold plaintext in, publish
@@ -1191,6 +1195,16 @@ func main() {
 	}
 
 	// 4. Heartbeat loop
+	// The host-only JuiceFS client can restart beneath still-mounted bind
+	// exports. Observe the kernel generation before advertising capabilities so
+	// an old FUSE superblock is never reused by a guest transport.
+	//
+	// This synchronous disk fence is deliberately before the heartbeat
+	// goroutine. A prior process may have persisted a quota repair that is
+	// strict-repaired but not yet CP-acknowledged; starting heartbeat first
+	// would create a one-beat v2/RW scheduling bypass after agent restart.
+	juicefsInitializeRootRecoveryFence()
+	go func() { defer guard("juicefsMountSupervisor"); juicefsMountSupervisorLoop(ctx) }()
 	go func() { defer guard("heartbeat"); heartbeatLoop(ctx) }()
 
 	// Reserve persisted Shared attachment IDs synchronously before pollLoop can
@@ -1203,6 +1217,11 @@ func main() {
 		defer guard("sharedVolumeRecovery")
 		recoverSharedVolumes(sharedVolumeRecoveryReservations)
 	}()
+	// JuiceFS attachment records are separately persisted desired state.  The
+	// replay path first proves any inherited vhost-user transport is gone, then
+	// recreates the exact attachment; it never assumes an agent restart detached
+	// a guest device.
+	go func() { defer guard("juicefsVolumeRecovery"); recoverJuiceFSVolumes() }()
 	go func() { defer guard("sharedVolumeCleanupDebt"); sharedVolumeCleanupDebtLoop(ctx) }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
@@ -1349,17 +1368,18 @@ func register() (string, error) {
 	cpu, ram, disk := hostCapacity()
 	gpuPCIs := detectGPUs()
 	body := map[string]any{
-		"id":           hostID,
-		"region":       region,
-		"zone":         zone,
-		"publicIp":     publicIP,
-		"internalIp":   internalIP,
-		"cpuTotal":     cpu,
-		"ramTotalMb":   ram,
-		"diskTotalGb":  disk,
-		"gpuTotal":     len(gpuPCIs),
-		"agentVersion": agentVersion,
-		"family":       hostFamily,
+		"id":              hostID,
+		"region":          region,
+		"zone":            zone,
+		"publicIp":        publicIP,
+		"internalIp":      internalIP,
+		"cpuTotal":        cpu,
+		"ramTotalMb":      ram,
+		"diskTotalGb":     disk,
+		"gpuTotal":        len(gpuPCIs),
+		"agentVersion":    agentVersion,
+		"agentInstanceId": agentInstanceID,
+		"family":          hostFamily,
 		// Org-secret DELIVERY wire version — see secretsWireVersion in
 		// secretlease.go for why this is separate from netPolicyV below, and
 		// why it is 0 here on a cold boot (register runs before
@@ -1395,6 +1415,10 @@ func register() (string, error) {
 		},
 	}
 	sharedCapabilityReason := addSharedVolumeCapability(body)
+	// JuiceFS has an independent fail-closed capability. Its fingerprint is a
+	// digest only: neither the metadata URL nor object-store coordinates cross
+	// this host heartbeat.
+	addJuiceFSVolumeCapability(body)
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
 	// which case the CP just stores empty strings and the host shows up as
@@ -1470,6 +1494,25 @@ func republishVsockCert() {
 	}
 }
 
+// heartbeatFailureState rate-limits the heartbeat-failure log: one line when
+// the failure starts, then at most one a minute while it persists.
+var heartbeatFailureState struct {
+	sync.Mutex
+	reason string
+	last   time.Time
+}
+
+func noteHeartbeatPostFailure(err error) {
+	reason := err.Error()
+	heartbeatFailureState.Lock()
+	defer heartbeatFailureState.Unlock()
+	if reason == heartbeatFailureState.reason && time.Since(heartbeatFailureState.last) < time.Minute {
+		return
+	}
+	heartbeatFailureState.reason, heartbeatFailureState.last = reason, time.Now()
+	log.Printf("[host-agent] heartbeat POST failed (the control plane will age this host out to `lost`): %v", err)
+}
+
 func heartbeatLoop(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -1506,13 +1549,15 @@ func heartbeatLoop(ctx context.Context) {
 				owned = append(owned, id)
 				inMap[id] = struct{}{}
 			}
-			body := map[string]any{"ownedSandboxes": owned}
+			body := map[string]any{"ownedSandboxes": owned, "agentInstanceId": agentInstanceID}
 			// A successful heartbeat is the CP's authoritative receipt for an
 			// in-place agent roll. Register only runs on process bootstrap, so
 			// without this the database could keep reporting an older candidate
 			// even while the new binary is serving mounts.
 			body["agentVersion"] = agentVersion
 			sharedCapabilityReason := addSharedVolumeCapability(body)
+			addJuiceFSVolumeCapability(body)
+			body["juicefsMetrics"] = juicefsHeartbeatMetricSnapshot()
 			// Aggregate, non-secret Shared Volume gateway telemetry. This is sent
 			// on every beat, including when no RW attachment is mounted, so a
 			// rollback or disabled gateway cannot leave stale activity/capacity
@@ -1589,12 +1634,6 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
-			// Which executors this host can run, for the CP's placement gate.
-			// Unconditional, same discipline as secretsV and casTrashV above: a
-			// field that is sometimes present would make "absent" ambiguous
-			// between "old agent" and "this beat omitted it", and the CP reads
-			// absent as "microVM", so the ambiguity would be silent.
-			body["runnerKinds"] = advertisedRunnerKinds()
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the
@@ -1844,18 +1883,20 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
-				// Sandbox groups the CP authorises to talk to each other on the
-				// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
-				// unlike SecretsEpochs two fields up where absent means "no
-				// opinion": this drives an ALLOWLIST, so the only safe reading of
-				// silence is "authorise nothing", and an old CP that never sends
-				// the field therefore keeps guest-to-guest traffic dropped —
-				// which is exactly today's behaviour.
-				PeerGroups []peerGroupWire `json:"peerGroups"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+				// A silently dropped heartbeat is indistinguishable from a
+				// healthy agent: the loop keeps ticking, the process keeps
+				// logging everything else, and the only symptom is the host
+				// ageing out to `lost` on the control plane while every other
+				// route from the same process still works. Say it out loud,
+				// rate-limited so a CP outage cannot flood the journal.
+				noteHeartbeatPostFailure(err)
 				continue
 			}
+			heartbeatFailureState.Lock()
+			heartbeatFailureState.reason = ""
+			heartbeatFailureState.Unlock()
 			noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 			noteAcceptedSecretsCapability(advertisedSecretsV)
 			if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {
@@ -1867,13 +1908,6 @@ func heartbeatLoop(ctx context.Context) {
 				}
 			}
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
-			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
-			// to re-form is the expensive failure mode here (PEERING.md), so the
-			// steady state must be zero nft transactions, not "cheap" ones —
-			// this runs every 5 s forever, on every host.
-			if setPeerGroups(resp.PeerGroups) {
-				reconcilePeerSets()
-			}
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
 			// so a single fieldless response can't blank a good keep-set.
@@ -2366,10 +2400,33 @@ func handle(ctx context.Context, c hostCommand) {
 		defer removeInflightMarker(c)
 	}
 	var (
-		result      any
-		errMsg      string
-		stateUpdate map[string]any
+		result                  any
+		errMsg                  string
+		stateUpdate             map[string]any
+		juicefsOperationErr     error
+		juicefsReceiptUncertain bool
 	)
+	juicefsReplayed := false
+	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" {
+		if replay, handled, replayErr := juicefsRecoverReceiptReplay(c.Op, c.Payload); handled {
+			// A durable started/manual receipt is itself a replay answer.  Never
+			// fall through to the mutating switch after a restart: recovery either
+			// reconstructed and promoted the exact receipt or returns retryable so
+			// CP keeps the original lifecycle fence and asks status.
+			juicefsReplayed = true
+			if replayErr != nil {
+				juicefsOperationErr = replayErr
+				errMsg = replayErr.Error()
+			} else {
+				result = replay
+			}
+			goto commandCompletion
+		}
+		if err := juicefsPersistOperationIntent(c.Op, c.Payload); err != nil {
+			errMsg = "JuiceFS operation intent was not durably recorded"
+			goto commandCompletion
+		}
+	}
 	switch c.Op {
 	case "sandbox.create":
 		var p struct {
@@ -2406,12 +2463,6 @@ func handle(ctx context.Context, c hostCommand) {
 			// with a locked-down policy never had a route out — not even for
 			// the duration of its own boot.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
-			// Execution backend, and the org whose storage prefix this sandbox
-			// belongs to. Both absent on a CP that predates them, which reads as
-			// "microvm" and no host-managed storage — today's behaviour for every
-			// row. See cell_s3_gateway.go.
-			Runtime string `json:"runtime,omitempty"`
-			OrgID   string `json:"orgId,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2440,34 +2491,9 @@ func handle(ctx context.Context, c hostCommand) {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
-		//
-		// A host-managed-storage runtime has its storage settings applied HERE,
-		// on top of whatever the caller sent, and the order is the point: the
-		// runner reads its configuration from the environment, so a caller-set
-		// AWS_* or CELLD_ENDPOINT is an instruction to ignore the gateway that
-		// scopes it to its org's prefix. The CP refuses those keys with a 400
-		// (src/cellStorage.ts) so the caller is told rather than surprised — but
-		// this agent must not DEPEND on that, because a CP too old to refuse is
-		// exactly the rollout window where it would matter.
-		env := p.EnvVars
-		if cellRuntimeManagesStorage(p.Runtime) {
-			managed, err := prepareCellStorage(p.SandboxID, p.OrgID)
-			if err != nil {
-				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
-				break
-			}
-			if env == nil {
-				env = map[string]string{}
-			} else {
-				env = cloneStringMap(env)
-			}
-			for k, v := range managed {
-				env[k] = v
-			}
-		}
-		if env != nil {
+		if p.EnvVars != nil {
 			envVarsMu.Lock()
-			pendingEnvVars[p.SandboxID] = env
+			pendingEnvVars[p.SandboxID] = p.EnvVars
 			envVarsMu.Unlock()
 		}
 		// Warm-pool snapshot builders set skipVirtiofs=true. CH snapshot/restore
@@ -2618,13 +2644,6 @@ func handle(ctx context.Context, c hostCommand) {
 				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
 			break
 		}
-		// Revoke this sandbox's storage credential before anything else, and
-		// unconditionally: it costs nothing when there is none, and a credential
-		// that outlives its sandbox is one waiting to be inherited by whatever
-		// reuses the guest address — the same hazard the peer allowlist has at
-		// L2 (see l2iso.go). Placed above the refusal-free part of the teardown
-		// so a later failure cannot leave it behind.
-		releaseCellS3Identity(p.SandboxID)
 		stopVM(p.SandboxID)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
@@ -3723,7 +3742,6 @@ func handle(ctx context.Context, c hostCommand) {
 				// auto-stop of a drifted deleted-but-'stopped' row) must not spam
 				// cmd_failed + 'not running on this host' host_events.
 				log.Printf("[host-agent] sandbox.stop %s: not running here — no-op (already stopped)", p.SandboxID)
-				releaseCellS3Identity(p.SandboxID)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
 			} else if errors.Is(err, errStopSuperseded) {
 				// A newer boot owns this id.  Finalize the stale command without a
@@ -3736,21 +3754,6 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
 			}
 		} else {
-			// A stop RELEASES THE GUEST ADDRESS back into the allocator (see
-			// pause_ipreclaim_test.go), so the identity's source binding now names
-			// an address allocIP can hand to a different sandbox in a different
-			// org. releaseCellS3Identity's own rule applies: "guest addresses are
-			// recycled, so anything keyed to one has to die with it." Without this
-			// a leaked credential keeps working — from whoever inherits the
-			// address, which is exactly the containment the binding exists for.
-			//
-			// AFTER the stop succeeds, not before, and this is the opposite call
-			// from zeroizeSandbox above. Zeroize fails closed early because a
-			// still-running box gets its lease back on the next reconcile tick.
-			// This has no such backstop: prepareCellStorage re-mints on
-			// sandbox.start and nowhere else, so releasing before a stop that then
-			// FAILED would leave a running cell with no storage identity at all.
-			releaseCellS3Identity(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
 		}
 
@@ -3758,13 +3761,6 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string    `json:"sandboxId"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
-			// Which backend, and whose storage prefix. Present for the same
-			// reason sandbox.create carries them, and load-bearing on exactly
-			// the path the comment below already names: a host that never held
-			// this sandbox has no identity for it and no marker to recover one
-			// from. Absent on an older CP, which reads as "not a cell".
-			Runtime string `json:"runtime,omitempty"`
-			OrgID   string `json:"orgId,omitempty"`
 			// The sandbox's stored policy, replayed by the control plane.
 			// teardownTAP deleted the nft chain when it stopped, so a start
 			// with no policy in the payload means a locked-down sandbox comes
@@ -3773,31 +3769,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		// Cell storage on the RESUME path, and it matters most when this host has
-		// never seen the sandbox before — the cross-host case the comment below
-		// already handles for the disk bytes but not for the credential.
-		//
-		// Credentials are derived per HOST, so the one baked into a stop-snap
-		// belongs to the host that took it. Resumed anywhere else it resolves to
-		// nothing and the gateway answers 403 to every storage request, for the
-		// life of the sandbox. Staging the managed env here means a cold-boot
-		// resume (which re-clones the overlay and rewrites /etc/pt-env) comes up
-		// with this host's credential instead.
-		//
-		// A MEMORY-snapshot resume cannot be helped this way — the process is
-		// already running with the old environment — so a cell that must move
-		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
-		// says so.
-		if cellRuntimeManagesStorage(p.Runtime) {
-			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID); err != nil {
-				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
-				break
-			} else {
-				envVarsMu.Lock()
-				pendingEnvVars[p.SandboxID] = managed
-				envVarsMu.Unlock()
-			}
-		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
 		// fetch the bytes from S3 first using the snap_refs the CP
@@ -3834,6 +3805,10 @@ func handle(ctx context.Context, c hostCommand) {
 				// session or silently omitting user storage.
 				stopVMKeepDisk(p.SandboxID)
 				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			} else if recoveryErr := recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil {
+				stopVMKeepDisk(p.SandboxID)
+				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
@@ -4548,13 +4523,539 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"detached": true}
 		}
 
+	case "volume.juicefs_create":
+		var p juicefsVolumeRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS create payload"
+			break
+		}
+		if err := p.validated(true); err != nil {
+			errMsg = err.Error()
+			break
+		}
+		m, err := juicefsCreateVolume(p.VolumeID, p.OrganizationID, p.QuotaBytes, p.InodeQuota, p.NamespaceFingerprint, p.OperationID)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"volumeId": m.VolumeID, "organizationId": m.OrganizationID, "quotaBytes": m.QuotaBytes, "inodeQuota": m.InodeQuota, "volumeGeneration": p.VolumeGeneration, "namespaceFingerprint": m.NamespaceFingerprint}
+		}
+
+	case "volume.juicefs_bootstrap":
+		var p struct {
+			OperationID          string `json:"operationId"`
+			LeaseID              string `json:"leaseId"`
+			BootstrapFingerprint string `json:"bootstrapFingerprint"`
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS bootstrap payload"
+			break
+		}
+		r, err := bootstrapJuiceFS(p.OperationID, p.LeaseID, p.BootstrapFingerprint)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_join":
+		var p struct {
+			OperationID, FilesystemUUID, BootstrapFingerprint, ConfigFingerprint string
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS join payload"
+			break
+		}
+		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_resize":
+		var p juicefsResizeRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS resize payload"
+			break
+		}
+		if err := p.validated(); err != nil {
+			errMsg = err.Error()
+			break
+		}
+		m, err := juicefsResizeVolume(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"volumeId": m.VolumeID, "organizationId": m.OrganizationID, "quotaBytes": m.QuotaBytes, "inodeQuota": m.InodeQuota, "volumeGeneration": p.VolumeGeneration, "namespaceFingerprint": m.NamespaceFingerprint}
+		}
+
+	case "volume.juicefs_quota_repair":
+		var p juicefsQuotaRepairRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS quota repair payload"
+			break
+		}
+		r, err := repairJuiceFSVolumeQuota(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_quota_repair_ack":
+		var p juicefsQuotaRepairRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS quota repair acknowledgement payload"
+			break
+		}
+		r, err := acknowledgeJuiceFSVolumeQuota(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_root_recovery_ack":
+		var p juicefsRootRecoveryAckRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS root recovery acknowledgement payload"
+			break
+		}
+		r, err := acknowledgeJuiceFSRootRecovery(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_root_recovery_incident_ack":
+		var p juicefsRootRecoveryIncidentAckRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS root recovery incident acknowledgement payload"
+			break
+		}
+		r, err := acknowledgeJuiceFSRootRecoveryIncident(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_root_recovery_conservative_init":
+		var p juicefsRootRecoveryConservativeInitRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS conservative recovery payload"
+			break
+		}
+		r, err := initializeJuiceFSRootRecoveryConservatively(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_project_quota_repair":
+		var p juicefsGitProjectQuotaRepairRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git project quota repair payload"
+			break
+		}
+		r, err := repairJuiceFSGitProjectQuota(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_project_quota_repair_ack":
+		var p juicefsGitProjectQuotaRepairRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git project quota repair acknowledgement payload"
+			break
+		}
+		r, err := acknowledgeJuiceFSGitProjectQuotaRepair(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_attach":
+		var p juicefsAttachmentMeta
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS attach payload"
+			break
+		}
+		m, err := attachJuiceFSVolume(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"attachmentId": m.meta.AttachmentID, "volumeId": m.meta.VolumeID, "organizationId": m.meta.OrganizationID, "volumeGeneration": m.meta.VolumeGeneration, "attachEpoch": m.meta.AttachEpoch, "guestVerified": true}
+		}
+
+	case "volume.juicefs_root_recovery_attach":
+		var p juicefsRootRecoveryAttachRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS recovery-owned attach payload"
+			break
+		}
+		r, err := attachJuiceFSRootRecoveryAttachment(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_recovery_attach":
+		var p juicefsRootRecoveryAttachRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS peer recovery attach payload"
+			break
+		}
+		r, err := attachJuiceFSPeerRecoveryAttachment(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_detach":
+		var p juicefsDetachRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS detach payload"
+			break
+		}
+		volumeID, err := detachJuiceFSVolume(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"attachmentId": p.AttachmentID, "volumeId": volumeID, "volumeGeneration": p.VolumeGeneration, "attachEpoch": p.AttachEpoch, "detached": true}
+		}
+
+	case "volume.juicefs_checkpoint_quiesce":
+		var p juicefsCheckpointQuiesceRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS checkpoint quiesce payload"
+			break
+		}
+		r, err := checkpointQuiesceJuiceFSAttachment(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_checkpoint_resume":
+		var p juicefsCheckpointQuiesceRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS checkpoint resume payload"
+			break
+		}
+		r, err := checkpointResumeJuiceFSAttachment(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_quiesce":
+		// Emergency write lock is deliberately a bounded, proven detach rather
+		// than a live RW->RO remount. A remount can leave a guest with an old RW
+		// superblock; a verified detach fences writes before CP reports lock-on.
+		var p juicefsDetachRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS quiesce payload"
+			break
+		}
+		if err := p.validated(); err != nil {
+			errMsg = err.Error()
+			break
+		}
+		volumeID, err := detachJuiceFSVolume(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"attachmentId": p.AttachmentID, "volumeId": volumeID, "volumeGeneration": p.VolumeGeneration, "attachEpoch": p.AttachEpoch, "detached": true, "quiesced": true}
+		}
+
+	case "volume.juicefs_usage":
+		var p juicefsVolumeRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS usage payload"
+			break
+		}
+		r, err := juicefsUsage(p)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_status":
+		var p struct {
+			OperationID string `json:"operationId"`
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS status payload"
+			break
+		}
+		result, errMsg = func() (map[string]any, string) {
+			r, err := juicefsOperationStatus(p.OperationID)
+			if err != nil {
+				return nil, "JuiceFS operation receipt is unavailable"
+			}
+			return r, ""
+		}()
+
+	case "volume.juicefs_git_workspace_create":
+		var p juicefsGitRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git workspace payload"
+			break
+		}
+		state, err := createJuiceFSGitWorkspace(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = juicefsGitWorkspaceResult(state)
+		}
+
+	case "volume.juicefs_git_project_usage":
+		var p juicefsGitRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git project usage payload"
+			break
+		}
+		r, err := juicefsGitProjectUsage(p)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_project_delete":
+		var p juicefsGitRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git project delete payload"
+			break
+		}
+		r, err := juicefsGitProjectDelete(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_status", "volume.juicefs_git_diff", "volume.juicefs_git_log", "volume.juicefs_git_branches":
+		var p juicefsGitRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git workspace payload"
+			break
+		}
+		mode := strings.TrimPrefix(c.Op, "volume.juicefs_git_")
+		result, errMsg = func() (map[string]any, string) {
+			r, err := juicefsGitReadOnly(p, mode)
+			if err != nil {
+				return nil, err.Error()
+			}
+			return r, ""
+		}()
+
+	case "volume.juicefs_git_checkpoint":
+		var p juicefsGitRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git checkpoint payload"
+			break
+		}
+		r, err := juicefsGitCheckpoint(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_merge":
+		var p struct {
+			juicefsGitRequest
+			SourceBranch, TargetBranch, ExpectedTarget string
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git merge payload"
+			break
+		}
+		r, err := juicefsGitMerge(p.juicefsGitRequest, p.SourceBranch, p.TargetBranch, p.ExpectedTarget)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_restore":
+		var p struct {
+			juicefsGitRequest
+			Commit string
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git restore payload"
+			break
+		}
+		r, err := juicefsGitRestore(p.juicefsGitRequest, p.Commit)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_git_workspace_delete":
+		var p struct {
+			juicefsGitRequest
+			RetainUntil time.Time `json:"retainUntil"`
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS Git delete payload"
+			break
+		}
+		if r, err := juicefsGitDelete(p.juicefsGitRequest, p.RetainUntil); err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_snapshot":
+		var p juicefsSnapshotRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS snapshot payload"
+			break
+		}
+		if err := snapshotJuiceFSVolume(p.juicefsVolumeRequest, p.SnapshotID, p.SourceGeneration); err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			state, stateErr := juicefsSnapshotCompletionEvidence(p, p.SnapshotID, p.SourceGeneration)
+			if stateErr != nil {
+				juicefsOperationErr = juicefsPostEffectUncertain("checkpoint completion evidence", stateErr)
+				errMsg = juicefsOperationErr.Error()
+				break
+			}
+			result = map[string]any{"volumeId": p.VolumeID, "snapshotId": p.SnapshotID, "sourceGeneration": p.SourceGeneration, "volumeGeneration": p.VolumeGeneration, "logicalBytes": state.LogicalBytes, "inodes": state.Inodes, "published": true}
+		}
+
+	case "volume.juicefs_snapshot_delete":
+		var p juicefsSnapshotDeleteRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS snapshot delete payload"
+			break
+		}
+		if err := deleteJuiceFSSnapshot(p.juicefsVolumeRequest, p.SnapshotID); err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"volumeId": p.VolumeID, "snapshotId": p.SnapshotID, "volumeGeneration": p.VolumeGeneration, "deleted": true}
+		}
+
+	case "volume.juicefs_restore":
+		var p juicefsRestoreRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS restore payload"
+			break
+		}
+		if p.SourceVolumeID != "" && p.SourceVolumeID != p.VolumeID {
+			errMsg = "JuiceFS restore source identity conflicts with request"
+			break
+		}
+		if err := restoreJuiceFSVolume(p); err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"sourceVolumeId": p.VolumeID, "targetVolumeId": p.TargetVolumeID, "snapshotId": p.SnapshotID, "volumeGeneration": p.VolumeGeneration, "targetGeneration": p.TargetGeneration, "verified": true}
+		}
+
+	case "volume.juicefs_delete":
+		var p juicefsVolumeRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS delete payload"
+			break
+		}
+		if err := juicefsDeleteVolume(p); err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"volumeId": p.VolumeID, "volumeGeneration": p.VolumeGeneration, "deleted": true}
+		}
+
 	default:
 		errMsg = "unknown op: " + c.Op
+	}
+
+commandCompletion:
+	if juicefsIsPostEffectUncertain(juicefsOperationErr) {
+		// The operation's started intent and operation-specific durable markers
+		// are intentionally retained. CP treats this as non-terminal and asks
+		// status/replays the exact request; it must never compensate a possibly
+		// completed quota, delete, publish, attachment, or Git ref update.
+		juicefsReceiptUncertain = true
+	}
+	// Do this before error tracking, log capture, and the completion POST. A
+	// lower-level filesystem/command error can contain the root mount path,
+	// metadata URL, endpoint, bucket, or credential-like material; none is a
+	// valid control-plane error surface for any JuiceFS command.
+	if strings.HasPrefix(c.Op, "volume.juicefs_") && errMsg != "" {
+		// The redacted string is all the control plane may see, but it is also
+		// all anybody saw anywhere: a failing attach/detach/quiesce reported
+		// only "JuiceFS command failed", with no way to learn the real cause
+		// on the host either. Keep the raw error in the root-only agent
+		// journal, which already carries mount paths and command lines, so an
+		// operator has one place to look before the CP boundary erases it.
+		log.Printf("[juicefs] %s failed on this host: %v", c.Op, juicefsOperationErr)
+		errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
+	}
+	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" && !juicefsReplayed && errMsg == "" {
+		if err := juicefsPersistCompletionReceipt(c.Op, c.Payload, result); err != nil {
+			// A receipt is the recovery authority for mutations. The durable
+			// started intent remains on disk, but a post-side-effect receipt I/O
+			// failure must never terminalize as `failed`: CP would roll back a
+			// resource that may already be attached/deleted/pushed. Return an
+			// explicit non-terminal response and require status/replay of this
+			// exact operation identity instead.
+			errMsg = "JuiceFS operation completion receipt is uncertain; query status or replay the same operation"
+			result = nil
+			juicefsReceiptUncertain = true
+		}
+	}
+	if strings.HasPrefix(c.Op, "volume.juicefs_") {
+		recordJuiceFSCommandMetric(c.Op, errMsg == "", time.Since(t0))
 	}
 
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
+		if juicefsReceiptUncertain {
+			status = "retryable"
+		}
 		// Surface command failures in error tracking (Better Stack). Until now a
 		// failed command only set errMsg (returned to the CP + logged locally), so
 		// real infra failures — s3.upload deadline-exceeded, podman build errors,
@@ -4592,12 +5093,19 @@ func handle(ctx context.Context, c hostCommand) {
 		// signature still pages immediately, and every suppressed occurrence is still
 		// written to the journal.
 		//
+		// AND the guest-address refusal, on the same mirror argument as the tenant
+		// build fault: the CP files it warn (start_replace_needed) and re-places the
+		// box on a host where the address is free, so a page here can only tell
+		// on-call about work the next start already does. See
+		// isGuestIPConflictRefusal.
+		//
 		// Evaluated LAST, and only via &&'s short-circuit, so the window is opened
 		// only for a refusal that would genuinely have paged: recording a page that
 		// another predicate then silenced would start a 6h silence nobody was told
 		// about.
-		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
-			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) {
+		if !juicefsReceiptUncertain && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
+			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
+			!isGuestIPConflictRefusal(errMsg) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {
@@ -4941,12 +5449,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
-	// Pin this sandbox's storage credential to the address it just got. Minted
-	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
-	// before cloud-hypervisor launches, so the unbound window never overlaps a
-	// running guest. A no-op for every sandbox that has no cell identity, which
-	// is all of them today.
-	bindCellS3IdentityIP(sandboxID, ip)
 	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
 	// launched. Doing it here rather than after the boot is the whole point: a
 	// policy installed once the guest is running has already lost, because the
@@ -6263,6 +6765,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// terminate each attachment's dedicated virtiofsd + host S3-FUSE mount: a
 	// surviving VMM may still issue writes, and killing rclone first would turn
 	// those acknowledged writes into EIO.
+	deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID)
 	cleanupSharedVolumesForTeardown(v)
 	if v.tapName != "" {
 		teardownTAP(v.tapName)
