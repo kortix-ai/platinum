@@ -56,6 +56,10 @@ afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM sandboxes WHERE id LIKE ${'sbx_int_' + uid + '%'}`;
   for (const o of [orgPaired, orgLone, orgFresh]) await cleanupOrg(pg, o);
+  // The two hosts were never deleted: measured, this file left 2 rows behind
+  // per run while passing, and the int DB had 64 of them by the time anyone
+  // counted. cleanupOrg does not touch hosts, because hosts belong to no org.
+  await pg`DELETE FROM hosts WHERE id IN (${hostA}, ${hostB})`;
   await pg.end();
 });
 

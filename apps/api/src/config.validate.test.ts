@@ -288,6 +288,8 @@ describe('the validation hook itself', () => {
       'limits.tiers',
       'pricing.cpu_second_micros',
       'pricing.ram_gib_second_micros',
+      // per request, not per second — the unit a runtime billed by traffic uses
+      'pricing.requests_micros',
       'pricing.storage_gb_hour_micros',
     ]);
   });
