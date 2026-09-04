@@ -20,7 +20,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=39
+// EXPECTED_PASSES=40
 
 import { PlatinumStore } from "../platinum-store.js";
 import { bindingsFor, withPlatinumBindings } from "../runtime.js";
@@ -121,7 +121,7 @@ const qs = bindingsFor({
   [MANIFEST_VAR]: JSON.stringify({
     queues: {
       producers: [{ binding: "JOBS", queue: "jobs" }],
-      consumers: [{ queue: "other", maxBatchSize: 99, maxRetries: 99 }, { queue: "jobs", maxBatchSize: 7, maxRetries: 2 }],
+      consumers: [{ queue: "other", maxBatchSize: 99, maxRetries: 99, retryDelaySeconds: 99 }, { queue: "jobs", maxBatchSize: 7, maxRetries: 2, retryDelaySeconds: 45 }],
     },
   }),
   [STORE_BINDING]: spyNs,
@@ -129,6 +129,11 @@ const qs = bindingsFor({
 await qs.JOBS.send("x");
 check("a producer is configured by the consumer whose queue MATCHES, not the first one listed",
   sentConfig?.maxBatchSize === 7 && sentConfig?.maxRetries === 2, JSON.stringify(sentConfig));
+// The third leg of retry_delay's path. The translator keeps the key and the
+// store honours it (queue-logic); this is the line in between, which the guard
+// runner's mutants of those two never touched.
+check("and the consumer's retry_delay travels with it — a translated key the store never receives is a key that does nothing",
+  sentConfig?.retryDelaySeconds === 45, JSON.stringify(sentConfig));
 const orphan = bindingsFor(envWith({ queues: { producers: [{ binding: "SOLO", queue: "solo" }] } }));
 check("and a producer with no consumer at all still builds", typeof orphan.SOLO?.send === "function");
 
