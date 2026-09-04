@@ -55,6 +55,16 @@ echo "$DRY" | grep -q "Current Version ID" \
 
 echo "== 3. it runs on a real node =="
 deploy "" >/dev/null
+# START FROM NOTHING. /processed is a KV key in the shop DO's SQLite, replicated
+# to cells/shop — so across direct runs it ACCUMULATES, and a claim that greps
+# it for "attempts":1 was satisfied by last week's entry. Measured: attempts off
+# by one and a wrong queue name in the batch both SURVIVED this suite. The DO
+# state is wiped here (the deployment under cells/shop/deploy is kept — the
+# node loads it at startup); the guard runner did this already, which is why
+# it and a bare ./test/e2e-wrangler.sh could disagree.
+docker run --rm --network host --entrypoint sh quay.io/minio/mc -c \
+  "mc alias set m http://127.0.0.1:${MINIO_PORT} ${MINIO_ACCESS} ${SECRET} >/dev/null 2>&1
+   mc rm --recursive --force m/cells/shop/cells >/dev/null 2>&1; true" >/dev/null 2>&1
 docker rm -f pt-shop-node >/dev/null 2>&1
 docker run -d --name pt-shop-node --platform linux/amd64 --memory 512m \
   -e AWS_ACCESS_KEY_ID=celldev -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \
@@ -108,9 +118,17 @@ done
 [ "$DELIVERED" = "1" ] \
   && pass "a message sent from fetch() reached queue() — via an alarm and a service binding" \
   || fail "the message was never delivered (${BEFORE} -> ${AFTER:-?})"
-get /processed | grep -q '"attempts":1' \
-  && pass "and arrived with attempts=1 and its queue name, as Cloudflare delivers it" \
-  || fail "batch shape wrong: $(get /processed)"
+# THIS run's message, not any message: the store was empty at the start, so the
+# last entry is the one fetch() just enqueued. Both fields are checked by value;
+# the old grep for "attempts":1 matched history and never looked at the queue.
+SHAPE=$(get /processed | python3 -c '
+import json,sys
+p=json.load(sys.stdin)["processed"]
+last=p[-1] if p else {}
+print("%d %s %s" % (len(p), last.get("attempts"), last.get("queue")))' 2>/dev/null)
+[ "$SHAPE" = "1 1 orders" ] \
+  && pass "and arrived with attempts=1 and its queue name, as Cloudflare delivers it (exactly one entry: attempts=1 queue=orders)" \
+  || fail "batch shape wrong — want '1 1 orders' (count attempts queue), got '${SHAPE}': $(get /processed)"
 
 echo "== 7. the Cache API, which celld does not have at all =="
 # A key this run has never used: the cell's SQLite outlives the test, so a
