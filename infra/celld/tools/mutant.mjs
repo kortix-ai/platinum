@@ -22,6 +22,8 @@
 //
 //   anchor    the mutation was never applied (mutate.mjs exits 2). Proves
 //             nothing about the guard.
+//   skipped   the suite declined to run — a precondition was missing, not a
+//             claim that failed to notice. Satisfy it and run again.
 //   silent    the command ran and produced NO claims at all. Proves nothing
 //             either — and looks exactly like a pass to anything counting
 //             failures.
@@ -116,6 +118,21 @@ export function verdict({ code, output }) {
     const nothing = /Test filter .* had no matches|Tests need "\.test"|no test files found/i.exec(clean);
     if (nothing) {
       return { outcome: "silent", detail: `the runner matched no tests: ${nothing[0].slice(0, 120)}`, claims, failed };
+    }
+    // A SUITE THAT SKIPPED IS NOT A SUITE THAT PROVED NOTHING.
+    //
+    // It cost another round. Ten Docker entries reported SILENT and the summary
+    // said NOT PROVEN, which reads as "these claims cannot fail" — the most
+    // alarming thing this tool can say. The truth was that no celld node was
+    // running, so every suite printed one SKIP line and exited 0. The suites
+    // were right, the runner had the reason in its hands, and the verdict threw
+    // it away exactly as the zsh case above did.
+    //
+    // Separated because the two demand opposite responses: a silent run is a
+    // broken command to debug, a skipped one is a precondition to satisfy.
+    const skip = /^\s*(?:SKIP|SKIPPED)\b[:.]?\s*(.*)$/mi.exec(clean);
+    if (skip) {
+      return { outcome: "skipped", detail: `the suite SKIPPED: ${(skip[1] || "no reason given").slice(0, 140)}`, claims, failed };
     }
     return { outcome: "silent", detail: `the command produced no claims (exit ${code})`, claims, failed };
   }

@@ -67,9 +67,17 @@ docker run -d --name pt-shop-node --platform linux/amd64 --memory 512m \
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:${NODE_PORT}/)" = "200" ] && break; sleep 0.25; done
 get() { curl -s -m 10 "http://127.0.0.1:${NODE_PORT}$1"; }
 
-get / | grep -q '"shop":"platinum-shop"' \
-  && pass "the Worker serves, and its own vars survived the translation" \
-  || fail "root returned: $(get /)"
+# TWO CLAIMS, NOT ONE. This was a single check whose failure said only
+# "root returned: ...", so a Worker that did not serve and a Worker that served
+# with its vars deleted produced the same message — and the mutation that
+# deletes them could not be told from a broken node.
+ROOT=$(get /)
+echo "$ROOT" | grep -q '{' \
+  && pass "the Worker serves from a real isolate on a real node" \
+  || fail "the Worker did not serve; root returned: ${ROOT:-nothing}"
+echo "$ROOT" | grep -q '"shop":"platinum-shop"' \
+  && pass "and its own vars survived the translation" \
+  || fail "the Worker's vars did not survive the translation; root returned: ${ROOT:-nothing}"
 
 echo "== 4. KV, in a real isolate =="
 S=$(get /session)
@@ -125,7 +133,7 @@ echo
 # was missing is anything comparing that tally to what the suite is supposed to
 # run. A run that aborts after three claims prints "3 claims" in a sentence that
 # reads exactly like success.
-EXPECTED_PASSES=11
+EXPECTED_PASSES=12
 if [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
   printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
 fi

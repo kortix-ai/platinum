@@ -62,6 +62,24 @@ const CHECKS = [
     file: "queue-store.js",
     from: '      if (body.config) this.setCfg("config", body.config);\n      await this.rearm();',
     to: '      if (body.config) this.setCfg("config", body.config);' },
+  // THE USER'S OWN VARS, WHICH NOTHING PINNED.
+  //
+  // Eight of the sixteen headline claims in these two suites had no entry, and
+  // this is the one that matters most: the translator merges the manifest into
+  // `vars`, and dropping the spread keeps every binding working while silently
+  // deleting every var the Worker's own config declared. Bindings resolve, the
+  // Worker serves, and `env.SHOP` is undefined — in a real isolate, on a real
+  // node, with the whole suite otherwise green.
+  // MUTATED IN THE RUNTIME, NOT THE TRANSLATOR. Dropping the spread in
+  // wrangler.js is caught first by the static "generated config is wrong"
+  // claim, which never deploys anything — so it pins the translator and says
+  // nothing about what the Worker actually receives. bindingsFor's `{ ...env }`
+  // is the runtime end of the same wire: the generated config stays correct,
+  // celld starts, the Worker serves, and env holds the bindings but none of the
+  // user's own vars.
+  { claim: "a Worker's own vars reach it at runtime", expect: new RegExp("vars did not survive"),
+    suite: "e2e-wrangler.sh", file: "runtime.js",
+    from: "  const out = { ...env };", to: "  const out = { [MANIFEST_VAR]: env[MANIFEST_VAR], [STORE_BINDING]: env[STORE_BINDING] };" },
 ];
 
 /**
@@ -86,6 +104,26 @@ async function resetFixtureStore() {
 }
 
 const bad = [];
+// THE PRECONDITION THIS SET HAS ALWAYS HAD, now stated.
+//
+// e2e-wrangler.sh and e2e-durability.sh both exit 0 with a single SKIP line when
+// no celld node is running. Every entry then reports "no claims" and the summary
+// says NOT PROVEN — which reads as "these claims cannot fail" when the truth is
+// that nothing ran. A full set reported that once, and the entries had passed
+// individually minutes earlier only because an agent sweep had left a node up.
+//
+// Checked once, up front, and refused loudly rather than discovered ten Docker
+// runs later.
+{
+  const node = await run("docker", ["ps", "--filter", "name=pt-cell", "--format", "{{.Names}}"])
+    .then((r) => r.stdout.trim()).catch(() => "");
+  if (!node) {
+    console.error("  no celld node is running, so every suite here would SKIP and prove nothing.");
+    console.error("  start one first:  node ../agent/celldctl.mjs up");
+    process.exit(2);
+  }
+}
+
 for (const c of CHECKS) {
   await resetFixtureStore();
   process.stdout.write(`  ${c.claim.padEnd(56)} `);

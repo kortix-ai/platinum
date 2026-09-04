@@ -37,7 +37,7 @@
 // Exit code is the command's, so `mutate ... && echo caught-nothing` reads the
 // way you expect: a mutant that changes nothing exits 0.
 import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -53,6 +53,32 @@ if (!opts.file || opts.from === undefined || opts.to === undefined || cmd.length
 }
 
 const original = readFileSync(opts.file, "utf8");
+
+// WRITTEN BY RENAME, AND RESTORED ON A SIGNAL.
+//
+// writeFileSync truncates and then writes. A process killed inside that window
+// leaves the source at ZERO BYTES, and this tool had no handler for it: a guard
+// run was interrupted and bindings/r2.js — 20476 bytes of R2 client — was found
+// empty afterwards, with the next run reporting its two entries as "anchor not
+// found" rather than "the file is gone". Nothing was committed, because git had
+// the file, but the diagnosis cost a round.
+//
+// rename(2) is atomic within a filesystem, so a reader sees the old file or the
+// new one and never a half-written one. The signal handlers are the other half:
+// the agent's auditors grew them after being killed mid-mutation, and the tool
+// they all call did not have them.
+const TMP = `${opts.file}.mutate-tmp`;
+const put = (content) => { writeFileSync(TMP, content); renameSync(TMP, opts.file); };
+let restored = false;
+const putBack = () => {
+  if (restored) return;
+  restored = true;
+  try { put(original); } catch { /* best effort, the message below still prints */ }
+  try { unlinkSync(TMP); } catch { /* already renamed away */ }
+};
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => { putBack(); process.exit(130); });
+}
 
 function apply() {
   if (opts.line !== undefined) {
@@ -73,7 +99,7 @@ function apply() {
 let code = 0;
 try {
   const mutated = apply();               // throws if the anchor is wrong — before anything runs
-  writeFileSync(opts.file, mutated);
+  put(mutated);
   if (opts.build) {
     try { await run("sh", ["-c", opts.build], { maxBuffer: 32 * 1024 * 1024 }); }
     catch (e) { throw new Error(`--build failed, so the command would have tested stale output: ${String(e.stderr ?? e.message).slice(0, 200)}`); }
@@ -91,7 +117,7 @@ try {
   console.error(`mutate: ${e.message}`);
   code = 2;
 } finally {
-  writeFileSync(opts.file, original);
+  putBack();
   // Verified, not assumed. A restore that silently failed is how a mutation
   // ends up committed.
   // Rebuild from the restored source as well: a clean tree with a mutated
