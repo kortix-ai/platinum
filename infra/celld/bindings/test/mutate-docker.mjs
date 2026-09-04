@@ -80,6 +80,18 @@ const CHECKS = [
   { claim: "a Worker's own vars reach it at runtime", expect: new RegExp("vars did not survive"),
     suite: "e2e-wrangler.sh", file: "runtime.js",
     from: "  const out = { ...env };", to: "  const out = { [MANIFEST_VAR]: env[MANIFEST_VAR], [STORE_BINDING]: env[STORE_BINDING] };" },
+  // CLOUDFLARE'S DELIVERY SHAPE, BY VALUE. The e2e claim used to grep
+  // /processed for "attempts":1 — and /processed is a KV key in the shop DO,
+  // replicated to cells/shop, so across direct runs it accumulated and the grep
+  // matched history: attempts off by one AND a wrong queue name both survived
+  // it. The suite now wipes the DO state at the start and checks this run's
+  // single entry by value; these two entries keep it that way.
+  { claim: "a delivered message carries attempts=1, not one more", expect: new RegExp("batch shape wrong"),
+    suite: "e2e-wrangler.sh", file: "queue-store.js",
+    from: "        attempts: m.attempts + 1,", to: "        attempts: m.attempts + 2," },
+  { claim: "and the queue name Cloudflare hands a consumer", expect: new RegExp("batch shape wrong"),
+    suite: "e2e-wrangler.sh", file: "queue-store.js",
+    from: "      queue: name,", to: '      queue: "not-the-queue",' },
 ];
 
 /**
