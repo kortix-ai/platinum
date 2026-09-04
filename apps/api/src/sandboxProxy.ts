@@ -972,3 +972,15 @@ function indexOfCRLF(buf: Uint8Array): number {
   }
   return -1;
 }
+
+/**
+ * Does a preview hostname name a sandbox that exists? For Caddy's on-demand
+ * TLS permission endpoint (src/tlsAsk.ts): the route cache and the same lookup
+ * the proxy itself uses, so the answer cannot drift from what would be served.
+ */
+export async function sandboxHostServable(hostHeader: string): Promise<boolean> {
+  const m = matchSandboxHost(hostHeader);
+  if (!m) return false;
+  const row = await lookupRoute(m.shortId);
+  return !!row;
+}

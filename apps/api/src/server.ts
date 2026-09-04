@@ -90,6 +90,7 @@ import {
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { tlsAsk } from './tlsAsk';
 
 type Variables = { auth: AuthCtx };
 
@@ -1058,6 +1059,11 @@ fi
 // endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
 let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
 const HEALTH_TTL_MS = 500;
+// Caddy's on-demand TLS asks here before issuing a certificate for a preview
+// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
+// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+app.get('/internal/tls-ask', tlsAsk);
+
 app.get('/health', async (c) => {
   const now = Date.now();
   if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
