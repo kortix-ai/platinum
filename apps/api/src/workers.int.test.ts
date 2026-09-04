@@ -1,0 +1,130 @@
+import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+
+// THE DEPLOY API WRITES CELLD'S LAYOUT, and only inside the caller's org.
+// Against a real S3 (MinIO): PT_INT_S3_* names it — the CI job provides one,
+// locally the celld bindings' MinIO does. Without it the suite SKIPs by name.
+const S3 = process.env.PT_INT_S3_ENDPOINT ?? '';
+if (S3) {
+  process.env.PT_S3_ENDPOINT = S3;
+  process.env.PT_S3_BUCKET = process.env.PT_INT_S3_BUCKET ?? 'pt-int';
+  process.env.PT_S3_ACCESS_KEY = process.env.PT_INT_S3_ACCESS_KEY ?? '';
+  process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
+  process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
+}
+const { workersRoute } = await import('./api/workers');
+const { s3Cfg, makeClient } = await import('./s3');
+const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
+
+let pg: ReturnType<typeof postgres> | null = null;
+let orgId = '', otherOrg = '', templateId = '', cellId = '';
+const appFor = (org: () => string) => {
+  const app = new Hono();
+  app.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org(), apiKeyId: null, role: 'org' }); await next(); });
+  app.route('/', workersRoute);
+  return app;
+};
+const app = appFor(() => orgId), other = appFor(() => otherOrg);
+const bundle = new TextEncoder().encode('export default { fetch() { return new Response("hi") } }\n');
+const manifest = { script_name: 'ptagent', main_module: 'index.js', do_classes: ['AgentCell'], sqlite_classes: ['AgentCell'],
+  raw_metadata: { bindings: [{ name: 'AGENT', type: 'durable_object_namespace', class_name: 'AgentCell' }], compatibility_date: '2025-01-01', main_module: 'index.js', migrations: [{ tag: 'v1', new_sqlite_classes: ['AgentCell'] }] } };
+const upload = async (a: Hono, name: string, m: any = manifest, bytes: Uint8Array = bundle) => {
+  const fd = new FormData();
+  fd.append('bundle', new Blob([bytes], { type: 'application/javascript' }), 'index.js');
+  fd.append('manifest', JSON.stringify(m));
+  return a.request(`/${name}/versions`, { method: 'POST', body: fd });
+};
+const key = (name: string, rest: string) => `orgs/${orgId}/workers/${name}/${rest}`;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  orgId = await makeOrg(pg); otherOrg = await makeOrg(pg);
+  templateId = await makeTemplate(pg);
+  cellId = await makeSandbox(pg, { orgId, templateId }, { runtime: 'cell', state: 'running' });
+  await pg`UPDATE sandboxes SET worker = 'pi-agent' WHERE id = ${cellId}`;
+});
+afterAll(async () => {
+  if (!pg) return;
+  if (S3) { const c = makeClient(s3Cfg()!); for (const org of [orgId, otherOrg]) { const l = await c.list({ prefix: `orgs/${org}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); } }
+  await pg`DELETE FROM sandboxes WHERE org_id IN (${orgId}, ${otherOrg})`;
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await cleanupOrg(pg, orgId); await cleanupOrg(pg, otherOrg);
+  await pg.end();
+});
+
+let version = '';
+s3Test('a version upload writes the bundle and celld\'s manifest under deploy/<script>/<version>/ in the org\'s worker folder', async () => {
+  const res = await upload(app, 'pi-agent');
+  expect(res.status).toBe(201);
+  const body = await res.json() as any;
+  version = body.version;
+  expect(version).toMatch(/^[0-9a-f]{16}$/);
+  const digest = new Bun.CryptoHasher('sha256').update(bundle).digest('hex').slice(0, 16);
+  expect(version).toBe(digest);                                   // content-addressed, celld's rule
+  const c = makeClient(s3Cfg()!);
+  expect(await c.file(key('pi-agent', `deploy/ptagent/${version}/index.js`)).text()).toBe(new TextDecoder().decode(bundle));
+  const m = JSON.parse(await c.file(key('pi-agent', `deploy/ptagent/${version}/manifest.json`)).text());
+  expect(m).toMatchObject({ schema_version: 1, version, script_name: 'ptagent', main_module: 'index.js', do_classes: ['AgentCell'], sqlite_classes: ['AgentCell'] });
+  expect(m.modules).toEqual([{ name: 'index.js', bytes: bundle.byteLength, sha256: digest }]);
+  expect(m.raw_metadata.bindings[0].class_name).toBe('AgentCell');
+});
+
+s3Test('the same bundle is the same version; a different bundle is a different one', async () => {
+  expect((await (await upload(app, 'pi-agent')).json() as any).version).toBe(version);
+  const v2 = (await (await upload(app, 'pi-agent', manifest, new TextEncoder().encode('export default {}\n'))).json() as any).version;
+  expect(v2).not.toBe(version);
+});
+
+s3Test('activate writes both pointers in celld\'s shape and names the cells to restart', async () => {
+  const res = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) });
+  expect(res.status).toBe(200);
+  const body = await res.json() as any;
+  expect(body.restart_required).toBe(true);
+  expect(body.cells.map((s: any) => s.id)).toEqual([cellId]);
+  const c = makeClient(s3Cfg()!);
+  const want = { script_name: 'ptagent', version, prefix: `deploy/ptagent/${version}`, rollout: { percent: 100 } };
+  expect(JSON.parse(await c.file(key('pi-agent', 'deploy/current.json')).text())).toEqual(want);
+  expect(JSON.parse(await c.file(key('pi-agent', 'deploy/ptagent/current.json')).text())).toEqual(want);
+});
+
+s3Test('GET lists the worker with its active version and cell count; GET /:name shows the cells', async () => {
+  const list = await (await app.request('/')).json() as any;
+  expect(list.workers).toEqual([{ name: 'pi-agent', script_name: 'ptagent', version, cells: 1 }]);
+  const one = await (await app.request('/pi-agent')).json() as any;
+  expect(one.version).toBe(version);
+  expect(one.cells[0].id).toBe(cellId);
+});
+
+s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
+  expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
+  expect((await other.request('/pi-agent')).status).toBe(404);
+  expect((await other.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) })).status).toBe(404);
+});
+
+s3Test('activate follows the script recorded at upload — two scripts in one worker keep their own pointers', async () => {
+  const shop = { ...manifest, script_name: 'shop-api' };
+  const vShop = (await (await upload(app, 'pi-agent', shop, new TextEncoder().encode('export default { fetch() { return new Response("shop") } }\n'))).json() as any).version;
+  const res = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: vShop }) });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).script_name).toBe('shop-api');
+  const c = makeClient(s3Cfg()!);
+  expect(JSON.parse(await c.file(key('pi-agent', 'deploy/current.json')).text())).toMatchObject({ script_name: 'shop-api', version: vShop, prefix: `deploy/shop-api/${vShop}` });
+  expect(await c.file(key('pi-agent', 'deploy/shop-api/current.json')).exists()).toBe(true);
+  // back to the first script, so the list/GET claims above are not order-dependent
+  await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) });
+});
+
+s3Test('refusals by name: a bad worker name, a manifest that is not celld\'s, a version that does not exist', async () => {
+  // A traversal survives only when encoded: the URL layer folds a literal `..` away before any handler sees it.
+  expect((await upload(app, '%2e%2e%2fpi')).status).toBe(400);
+  expect((await upload(app, 'Pi')).status).toBe(400);
+  const bad = await upload(app, 'pi-agent', { script_name: 'ptagent' });
+  expect(bad.status).toBe(400);
+  expect(JSON.stringify(await bad.json())).toMatch(/main_module/);
+  const missing = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: '0000000000000000' }) });
+  expect(missing.status).toBe(404);
+});

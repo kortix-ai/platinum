@@ -91,6 +91,7 @@ import {
   touchActivity,
 } from './sandboxProxy';
 import { tlsAsk } from './tlsAsk';
+import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
@@ -1709,6 +1710,7 @@ app.route('/v1/sandboxes', sandboxesRoute);
 // apps is off. The rest of /v1/templates stays open. MUST precede the route.
 app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
+app.route('/v1/workers', workersRoute);
 // Persistent volumes (flags.volumes_enabled). When the master flag is OFF the
 // whole namespace 404s — invisible, not fingerprintable, no volumes code runs.
 // The gate MUST precede the route registration so it wins.
