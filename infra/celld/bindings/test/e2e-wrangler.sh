@@ -130,6 +130,16 @@ print("%d %s %s" % (len(p), last.get("attempts"), last.get("queue")))' 2>/dev/nu
   && pass "and arrived with attempts=1 and its queue name, as Cloudflare delivers it (exactly one entry: attempts=1 queue=orders)" \
   || fail "batch shape wrong — want '1 1 orders' (count attempts queue), got '${SHAPE}': $(get /processed)"
 
+# AN OUTSIDER CANNOT INVENT A BATCH. /__queue is how the queue store reaches the
+# Worker; on Cloudflare no such route exists. A POST from outside carries no
+# delivery token, so it falls through to the Worker's own fetch, unprocessed.
+curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:${NODE_PORT}/__queue" -H 'content-type: application/json' \
+  -d '{"queue":"orders","messages":[{"id":"forged","timestamp":"2026-01-01T00:00:00.000Z","body":"{\"order\":1}","contentType":"json","attempts":1}]}'
+FORGED=$(get /processed | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["processed"]))' 2>/dev/null)
+[ "$FORGED" = "1" ] \
+  && pass "a forged POST to /__queue from outside is not a delivery — still exactly 1 message processed" \
+  || fail "a FORGED batch was processed — /processed has ${FORGED} entries after an outside POST to /__queue: $(get /processed)"
+
 echo "== 7. the Cache API, which celld does not have at all =="
 # A key this run has never used: the cell's SQLite outlives the test, so a
 # fixed key would hit an entry an earlier run left behind — the cache working
@@ -153,7 +163,7 @@ echo
 # was missing is anything comparing that tally to what the suite is supposed to
 # run. A run that aborts after three claims prints "3 claims" in a sentence that
 # reads exactly like success.
-EXPECTED_PASSES=12
+EXPECTED_PASSES=13
 if [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ]; then
   printf '  \033[31mINCOMPLETE\033[0m %s claims ran, expected %s\n' "$PASS" "$EXPECTED_PASSES"; exit 1
 fi

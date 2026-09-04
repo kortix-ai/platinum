@@ -60,7 +60,10 @@ export const KEY_SETS = { PASSTHROUGH, TRANSLATED, UNSUPPORTED };
 export function translate(input, options = {}) {
   const src = { ...input };
   const warnings = [];
-  const manifest = { kv: [], r2: [], queues: { producers: [], consumers: [] } };
+  // The token is how a queue delivery proves it came from the store and not
+  // from a client that found the /__queue route. New per translation; only the
+  // deployment's own env ever holds it.
+  const manifest = { kv: [], r2: [], queues: { producers: [], consumers: [] }, token: crypto.randomUUID() };
 
   const config = {};
   for (const [k, v] of Object.entries(src)) {

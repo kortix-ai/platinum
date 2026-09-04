@@ -103,6 +103,9 @@ const CHECKS = [
   { claim: "and the lease ENDS — a hung consumer's batch is redelivered as attempt 2", expect: new RegExp("lease expires"),
     suite: "queue-logic.mjs", file: "queue-store.js",
     from: "now + 60_000, m.id", to: "now + 6e9, m.id" },
+  { claim: "a forged POST to /__queue from outside is not a delivery", expect: new RegExp("FORGED batch was processed"),
+    suite: "e2e-wrangler.sh", file: "queue.js",
+    from: "  if (!token || req.headers.get(DELIVERY_HEADER) !== token) return null;", to: "  if (false) return null;" },
 ];
 
 /**

@@ -10,6 +10,8 @@
 // separate, durable wake-up. If the node dies between the two, the row is still
 // there and the next alarm picks it up — which is the property that makes a
 // queue a queue rather than a slower function call.
+import { DELIVERY_HEADER, deliveryToken } from "./queue.js";
+
 const TABLE = `CREATE TABLE IF NOT EXISTS q (
   id           TEXT PRIMARY KEY,
   body         TEXT,
@@ -138,7 +140,7 @@ export class QueueStore {
     let outcome;
     try {
       const res = await this.self().fetch("http://queue/__queue", {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(batch),
+        method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: deliveryToken(this.env) ?? "" }, body: JSON.stringify(batch),
       });
       outcome = res.ok ? await res.json() : { threw: `consumer returned ${res.status}` };
     } catch (e) {

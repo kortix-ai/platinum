@@ -15,9 +15,10 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=59
+// EXPECTED_PASSES=60
 
-import { handleQueueDelivery, queueProducer } from "../queue.js";
+import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
+import { MANIFEST_VAR } from "../wrangler.js";
 import { QueueStore } from "../queue-store.js";
 import { makeNamespace } from "./do-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
@@ -30,7 +31,7 @@ const threw = async (fn) => { try { await fn(); return null; } catch (e) { retur
 // exactly as a service binding would.
 let consumer = async () => {};
 let seen = [];
-const env = {};
+const env = { [MANIFEST_VAR]: JSON.stringify({ token: "unit-token" }) };
 const self = {
   fetch: async (url, init) =>
     (await handleQueueDelivery(new Request(url, init), (batch, e, c) => consumer(batch, e, c), env, {}))
@@ -38,7 +39,7 @@ const self = {
 };
 // The store reaches its consumer through env.SELF, so the namespace is built
 // with the Worker in that slot.
-const nsWithSelf = makeNamespace(QueueStore, { SELF: self });
+const nsWithSelf = makeNamespace(QueueStore, { SELF: self, ...env });
 const Q = queueProducer(nsWithSelf, "jobs", { maxBatchSize: 10, maxRetries: 3 });
 const store = () => nsWithSelf.get(nsWithSelf.idFromName("queue:jobs"));
 const peek = async () => await (await store().fetch("http://queue/peek", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
@@ -247,11 +248,17 @@ check('an unknown contentType is rejected', /Unsupported contentType/.test(await
   try { notDelivery = await handleQueueDelivery(new Request("http://w/anything-else"), () => {}, {}, {}); }
   catch (e) { notDelivery = `THREW ${String(e?.message ?? e)}`; }
   check("handleQueueDelivery ignores a request that is not a delivery", notDelivery === null, String(notDelivery));
-  const isDelivery = await handleQueueDelivery(
+  const forged = await handleQueueDelivery(
     new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ queue: "q", messages: [] }) }),
-    () => {}, {}, {});
-  check("and answers one that is", isDelivery instanceof Response, String(isDelivery?.constructor?.name));
+    () => {}, env, {});
+  check("a POST at /__queue WITHOUT the delivery token is not a delivery — an outsider cannot invent a batch",
+    forged === null, String(forged?.constructor?.name ?? forged));
+  const isDelivery = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "unit-token" },
+      body: JSON.stringify({ queue: "q", messages: [] }) }),
+    () => {}, env, {});
+  check("and answers one that carries it", isDelivery instanceof Response, String(isDelivery?.constructor?.name));
 }
 
 // ── the alarm is what makes it durable ──────────────────────────────────────
@@ -310,7 +317,7 @@ check("leaving the queue empty", (await peek()).depth === 0);
       super({ ...state, storage: { ...state.storage, setAlarm: async (at) => { armed.push(at); return state.storage.setAlarm(at); } } }, env);
     }
   }
-  const idle = makeNamespace(Watched, { SELF: self });
+  const idle = makeNamespace(Watched, { SELF: self, ...env });
   const obj = idle.get(idle.idFromName("queue:idle"));
   const post = (path, b = {}) => obj.fetch(`http://queue${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
   const send = (id, delaySeconds) => post("/send", { messages: [{ id, body: "m", contentType: "text", delaySeconds }], config: { name: "idle" } });

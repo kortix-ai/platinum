@@ -20,13 +20,14 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=36
+// EXPECTED_PASSES=37
 
 import { PlatinumStore } from "../platinum-store.js";
 import { bindingsFor, withPlatinumBindings } from "../runtime.js";
 import { MANIFEST_VAR, STORE_BINDING } from "../wrangler.js";
 import { makeNamespace } from "./do-harness.mjs";
 import { watchClaims } from "../../tools/crash-reporter.mjs";
+import { DELIVERY_HEADER } from "../queue.js";
 
 let bad = 0, claims = 0;
 const check = watchClaims((n, c, d = "") => { claims++; if (c) console.log(`  ok    ${n}`); else { console.log(`  FAIL  ${n}${d ? `\n          ${d}` : ""}`); bad++; } });
@@ -40,7 +41,7 @@ const bare = { SOME_VAR: "x" };
 check("a Worker with no manifest gets its env back UNCHANGED, not a copy",
   bindingsFor(bare) === bare);
 
-const kvManifest = { kv: [{ binding: "SESSIONS", namespace: "sessions" }] };
+const kvManifest = { kv: [{ binding: "SESSIONS", namespace: "sessions" }], token: "unit-token" };
 const srcEnv = envWith(kvManifest);
 const bound = bindingsFor(srcEnv);
 check("the manifest builds the binding its config named",
@@ -139,21 +140,29 @@ const noFetch = await withPlatinumBindings({}).fetch(new Request("https://w/"), 
 check("a Worker with no fetch handler answers 404 rather than throwing",
   noFetch.status === 404 && (await noFetch.text()).includes("no fetch handler"));
 
-// The delivery route is internal. A Worker on Cloudflare never sees a request
-// at /__queue and must not start seeing one here.
+// A delivery proves its origin with the manifest's token. A Worker on Cloudflare
+// never receives a batch it did not originate — and /__queue is not a route
+// there, so a client's POST to it is an ordinary request for the Worker's fetch.
 let userSaw = null;
 const batch = JSON.stringify({ messages: [{ id: "1", timestamp: Date.now(), body: "b", contentType: "text", attempts: 1 }] });
 let delivered = null;
 await call(
   { async fetch(req) { userSaw = new URL(req.url).pathname; return new Response("user"); },
     async queue(b) { delivered = b.messages.length; } },
-  "https://w/__queue", { method: "POST", headers: { "content-type": "application/json" }, body: batch },
+  "https://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "unit-token" }, body: batch },
 );
 check("a delivery goes to the queue handler and NEVER reaches the user's fetch",
   delivered === 1 && userSaw === null, `queue=${delivered} fetch=${userSaw}`);
 userSaw = null;
 await call({ async fetch(req) { userSaw = new URL(req.url).pathname; return new Response("user"); }, async queue() {} }, "https://w/normal");
 check("while an ordinary request still reaches it, even though the Worker has a queue handler", userSaw === "/normal");
+userSaw = null; delivered = null;
+await call(
+  { async fetch(req) { userSaw = new URL(req.url).pathname; return new Response("user"); }, async queue(b) { delivered = b.messages.length; } },
+  "https://w/__queue", { method: "POST", headers: { "content-type": "application/json" }, body: batch },
+);
+check("a POST at /__queue WITHOUT the token reaches the user's fetch like any other path — an outsider cannot invent a batch",
+  delivered === null && userSaw === "/__queue", `queue=${delivered} fetch=${userSaw}`);
 
 const wrapped = withPlatinumBindings({ async fetch() { return new Response(""); } });
 check("a Worker with no queue handler is not given one", !("queue" in wrapped));

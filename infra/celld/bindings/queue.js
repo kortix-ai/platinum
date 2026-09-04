@@ -16,6 +16,8 @@
 //
 // Getting the first two backwards turns a crashing consumer into silent data
 // loss, which is the single worst thing a queue can do.
+import { MANIFEST_VAR } from "./wrangler.js";
+
 const MAX_MESSAGE_BYTES = 128 * 1024;
 const MAX_BATCH_MESSAGES = 100;
 const MAX_DELAY_SECONDS = 43_200; // 12 hours
@@ -120,9 +122,24 @@ export function queueProducer(ns, name = "default", config = {}) {
  * Returns null for any request that is not a delivery, so a Worker can pass
  * everything through it without a route check of its own.
  */
+export const DELIVERY_HEADER = "x-pt-delivery";
+
+/** The token the translator wrote into the manifest; null when there is none. */
+export function deliveryToken(env) {
+  const raw = env?.[MANIFEST_VAR];
+  if (!raw) return null;
+  try { return (typeof raw === "string" ? JSON.parse(raw) : raw).token ?? null; } catch { return null; }
+}
+
 export async function handleQueueDelivery(req, handler, env, ctx) {
   const url = new URL(req.url);
   if (url.pathname !== "/__queue") return null;
+  // A DELIVERY PROVES ITS ORIGIN. Only the queue store holds the manifest's
+  // token; a request from outside falls through to the Worker's own fetch, the
+  // way any path does on Cloudflare — where /__queue is not a route at all and
+  // a client must never be able to invent a batch.
+  const token = deliveryToken(env);
+  if (!token || req.headers.get(DELIVERY_HEADER) !== token) return null;
   const raw = await req.json();
 
   const acked = new Set();
