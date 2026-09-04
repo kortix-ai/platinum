@@ -24,6 +24,19 @@
 //
 // Verdicts come from tools/mutant.mjs, because the four times I classified a
 // mutation by hand in a shell wrapper, I got it wrong four times.
+//
+// ONE ENTRY WAS REMOVED RATHER THAN LEFT FLAKY. The daemon's ledger replay used
+// to be checked here through crash.sh, and it reported NOT PROVEN about half the
+// time: that branch is only reached when the SIGKILL lands after the command
+// finished, and the suite deliberately does not control that race.
+//
+// The branch is not uncovered. Measured, twice: removing it fails
+// daemon-persist, daemon-safety and ledger-parity, all deterministically. So
+// what the entry added was a NOT PROVEN section that is usually noise — and a
+// report with standing noise in it is one people stop reading, which is the
+// same failure as a guard that fires when nothing is wrong.
+//
+// What belongs here is a claim whose ONLY proof is the Docker suite.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { verdict } from "../../tools/mutant.mjs";
@@ -60,10 +73,6 @@ const CHECKS = [
     file: "src/worker.js",
     from: '      "INSERT INTO meter(k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = n + ?",',
     to: '      "SELECT ? AS k, ? AS n, ? AS m",' },
-  { claim: "a retry after a crash does not re-execute the command", suite: "crash.sh",
-    file: "daemon/server.js",
-    from: 'if (prior?.status === "done") return json(res, 200, { ...prior.result, replayed: true });', to: ";",
-    flaky: "the daemon's replay is only reached when the kill landed AFTER the command finished, and this suite does not control that race" },
 ];
 
 /**
@@ -108,7 +117,6 @@ if (bad.length === 0) {
   console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
   for (const b of bad) {
     console.log(`    ${b.suite}: ${b.claim}\n      ${b.v.outcome}: ${b.v.detail}`);
-    if (b.flaky) console.log(`      known to be intermittent: ${b.flaky}`);
   }
 }
-process.exit(bad.some((b) => !b.flaky) ? 1 : 0);
+process.exit(bad.length ? 1 : 0);
