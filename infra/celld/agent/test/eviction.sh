@@ -250,9 +250,19 @@ echo "== 4e. the METER survives a real eviction, not just a harness one =="
 # The risk that only exists here is a write that is evicted before it is
 # replicated. /meter is an unbilled path, so reading it cannot perturb what it
 # reports.
+# The CONVERSE of e2e's idempotence claim, and it costs nothing extra because
+# this restart is happening anyway: a node started with a DIFFERENT node var
+# must carry a different pt.config label, which is what stops the next `up`
+# skipping a restart that is needed. The fingerprint is claimed as a hash in
+# celldctl-logic; this is the end of the wire it comes out of.
+CFG_BEFORE=$(docker inspect "$CELL" --format '{{index .Config.Labels "pt.config"}}' 2>/dev/null)
 node celldctl.mjs down >/dev/null 2>&1
 if CELLD_MAX_RESIDENT_CELLS=1 node celldctl.mjs up >/dev/null 2>&1; then
   CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+  CFG_AFTER=$(docker inspect "$CELL" --format '{{index .Config.Labels "pt.config"}}' 2>/dev/null)
+  [ -n "$CFG_BEFORE" ] && [ -n "$CFG_AFTER" ] && [ "$CFG_BEFORE" != "$CFG_AFTER" ] \
+    && pass "a node started with a different var carries a different config fingerprint (${CFG_BEFORE:0:8} -> ${CFG_AFTER:0:8})" \
+    || fail "the fingerprint did not move with the config: ${CFG_BEFORE:-none} -> ${CFG_AFTER:-none}"
   MS="meter-$RANDOM"
   # Taken AFTER the restart above, so it describes this container's log.
   B3=$(scopes)

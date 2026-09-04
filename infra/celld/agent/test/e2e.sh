@@ -101,6 +101,26 @@ echo "== 1. the cell serves the agent bundle =="
 start_cell || fail "cell never became healthy"
 cell /health | grep -q 'pi-in-a-cell' && pass "agent worker is live inside celld" || fail "wrong worker served"
 
+# A SECOND `up` MUST NOT RESTART THE NODE.
+#
+# Restarts are the operation this machine's Docker VM keeps dying under, and
+# every suite calls `up`. The skip is claimed as a pure function in
+# celldctl-logic — five terms, seven ways it must NOT skip — but nothing checked
+# that the whole thing actually leaves the container alone, which is the only
+# form of the claim that protects the VM.
+#
+# Free to test: the node is already up, and this adds no restart.
+STARTED_BEFORE=$(docker inspect -f '{{.State.StartedAt}}' "$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)" 2>/dev/null)
+SKIP_SAID=$(node celldctl.mjs up 2>&1 | tail -1)
+STARTED_AFTER=$(docker inspect -f '{{.State.StartedAt}}' "$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)" 2>/dev/null)
+[ -n "$STARTED_BEFORE" ] && [ "$STARTED_BEFORE" = "$STARTED_AFTER" ] \
+  && pass "a second up left the node running (started ${STARTED_BEFORE#*T})" \
+  || fail "up restarted a node that was already serving this bundle: ${STARTED_BEFORE} -> ${STARTED_AFTER}"
+case "$SKIP_SAID" in
+  *"not restarting"*) pass "and said why, rather than restarting silently" ;;
+  *) fail "up did not report the skip: ${SKIP_SAID}" ;;
+esac
+
 echo "== 2. a prompt reaches a real shell =="
 cell "/prompt?c=${SESSION}" -X POST -H 'content-type: application/json' -d '{"text":"go"}' >/dev/null
 PROOF=$(cat "/tmp/agent-cell-work/${SESSION}/proof.txt" 2>/dev/null || echo "")
@@ -296,7 +316,7 @@ TAIL1=$(cell "/history?c=${KS}" | pyjson "print(d['messages'][1]['role'] if len(
 
 # A count, not a closing sentence. The suite once aborted mid-claim and still
 # printed a clean-looking tail; this makes a short run impossible to miss.
-EXPECTED_PASSES=12
+EXPECTED_PASSES=14
 echo
 if [ "$PASSED" -eq "$EXPECTED_PASSES" ]; then
   echo "all nine claims hold (${PASSED} assertions)."
