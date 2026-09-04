@@ -7,6 +7,29 @@ cd "$(dirname "$0")/.."
 FAILED=0
 RESULTS=()
 
+
+# WHAT TREE WAS THIS RESULT ABOUT?
+#
+# Twice in one session I started a sweep in the background and then edited a
+# test file while it ran. Both times a suite reported a failure that had nothing
+# to do with the code — it had been rewritten underneath the run — and both
+# times I worked that out afterwards, from the shape of the error.
+#
+# A result is only meaningful about the tree it ran against. This hashes the
+# sources and suites at the start and again at the end: if they differ the run
+# is NOT ATTRIBUTABLE and says so, rather than leaving a green or red summary
+# that means nothing.
+#
+# Deliberately not everything. wrangler.json is rewritten by the suites
+# themselves, dist/ is rebuilt, agent.config.json is written and restored by
+# celldctl-logic — hashing those would report drift on every clean run.
+tree_hash() {
+  find . -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.sh' -o -name '*.py' \) \
+    -not -path './node_modules/*' -not -path './dist/*' -not -path './.platinum-build/*' 2>/dev/null \
+    | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1
+}
+TREE_BEFORE=$(tree_hash)
+
 run() {
   local name="$1"; shift
   local log="/tmp/binding-${name}.log"
@@ -89,6 +112,14 @@ echo
 # clock skew reads as a clean run of everything, and the one suite that did not
 # run is the one most likely to be hiding something.
 SKIPPED=$(printf '%s\n' "${RESULTS[@]}" | grep -c 'SKIPPED' || true)
+TREE_AFTER=$(tree_hash)
+if [ "$TREE_BEFORE" != "$TREE_AFTER" ]; then
+  printf '\n  \033[31mNOT ATTRIBUTABLE\033[0m the sources or suites changed while this ran\n'
+  printf '  %s -> %s\n' "$(echo "$TREE_BEFORE" | cut -c1-12)" "$(echo "$TREE_AFTER" | cut -c1-12)"
+  printf '  Whatever it says above is about no particular version of this code.\n'
+  exit 1
+fi
+
 if [ "$FAILED" -ne 0 ]; then
   echo "  ${FAILED} suite(s) failed"
 elif [ "$SKIPPED" -ne 0 ]; then
