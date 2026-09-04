@@ -125,6 +125,7 @@ export function livePrices(): SamplePrices {
     cpu: Math.round(cfgNumber(K.CPU_PRICE)),
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
+    requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
   };
 }
 

@@ -7,7 +7,7 @@ import { test, expect, describe } from 'bun:test';
 import { computeSampleSecs, buildSampleRows, MAX_SAMPLE_SECS, type SampleCandidate } from './billing';
 
 const NOW = Date.UTC(2026, 6, 22, 12, 0, 0);
-const PRICES = { cpu: 10, ram: 3, storage: 90 };
+const PRICES = { cpu: 10, ram: 3, storage: 90, requests: 0 };
 
 const cand = (o: Partial<SampleCandidate> = {}): SampleCandidate => ({
   id: 'sbx_1', orgId: 'org_1', userId: 'usr_1', state: 'running',

@@ -537,6 +537,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
   'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
   'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
+  // Per REQUEST, not per second — the unit a cell runtime is billed in. A
+  // hibernated cell burns no CPU and no RAM, so cpu/ram/storage all meter it at
+  // zero while it serves traffic; this is the only unit that charges for what it
+  // actually does. Default 0 so enabling the path bills NOTHING until an
+  // operator sets a price deliberately: a default that silently started charging
+  // every org on deploy is not a default, it is an incident.
+  'pricing.requests_micros':         { type: 'number', default: 0,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per request served by a cell runtime (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per request') },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
   // NOT change live billing — they drive the read-only pricing/margin view.
   // Reference rates seeded from a representative market competitor (2026):
@@ -987,6 +994,7 @@ export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
+  REQUESTS_PRICE:   'pricing.requests_micros',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
