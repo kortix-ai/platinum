@@ -66,6 +66,20 @@ const CHECKS = [
     flaky: "the daemon's replay is only reached when the kill landed AFTER the command finished, and this suite does not control that race" },
 ];
 
+/**
+ * Prune the cells this run creates.
+ *
+ * Nine entries, each a full e2e or eviction run, each making its own cells and
+ * leaving them. The bindings version of this file has to reset its store for
+ * CORRECTNESS — its fixture uses a fixed name, and a mutant poisoned it. Here
+ * every suite names its cell with $$ or $RANDOM, so nothing is poisoned and the
+ * cost is only growth: measured 48 MiB and 37,723 objects of test residue on
+ * this machine before the first prune.
+ *
+ * Deployments are untouched. They are what a node loads at startup.
+ */
+const prune = async () => { await run(process.execPath, [`${HERE}clean-store.mjs`], { cwd: HERE }).catch(() => {}); };
+
 const bad = [];
 for (const c of CHECKS) {
   process.stdout.write(`  ${c.claim.padEnd(58)} `);
@@ -84,6 +98,8 @@ for (const c of CHECKS) {
   console.log(`${v.outcome.toUpperCase().padEnd(9)} ${c.suite}`);
   if (v.outcome !== "caught") bad.push({ ...c, v });
 }
+
+await prune();
 
 console.log("");
 if (bad.length === 0) {

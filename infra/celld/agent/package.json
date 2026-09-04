@@ -34,7 +34,8 @@
     "execenv-platinum": "node test/execenv-platinum.mjs",
     "guards": "node test/mutate-guards.mjs",
     "tools": "node test/tools-logic.mjs",
-    "docker-guards": "node test/mutate-docker.mjs"
+    "docker-guards": "node test/mutate-docker.mjs",
+    "clean-store": "node clean-store.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.84.4",
