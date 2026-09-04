@@ -15,7 +15,7 @@ import { BACKENDS } from './backends';
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', templateId = '', hostId = '', piId = '', shopId = '', vmId = '';
 const app = new Hono();
-app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org' }); await next(); });
+app.use('*', async (c: any, next: any) => { c.set('auth', { orgId, apiKeyId: null, role: 'org' }); await next(); });
 // The product maps a body-shape failure to 400 in server.ts; a bare route needs the same.
 app.onError((e, c) => e instanceof ZodError ? c.json({ error: 'invalid body', issues: e.issues }, 400) : c.json({ error: String(e) }, 500));
 app.route('/', sandboxesRoute);
