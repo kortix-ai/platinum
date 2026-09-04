@@ -27,6 +27,7 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
   // /internal/). If a call is added there without being added here it 403s in
   // production, which is the intended failure direction.
   const ALLOWED: [string, string][] = [
+    ['POST', '/v1/sandboxes/sbx_01ABC/resume'],   // the host edge's auto-resume (handler pins it to the host's own sandboxes)
     ['POST', '/internal/hosts/register'],
     ['POST', '/internal/hosts/host_1/vsock-cert'],
     ['POST', '/internal/hosts/host_1/state'],
