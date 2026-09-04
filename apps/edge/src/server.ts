@@ -8,6 +8,7 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
+import { edgeVerdict } from './verdict';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -295,15 +296,12 @@ function parseHost(host: string): { port: number; shortId: string } | null {
 }
 
 async function notFound(reason: string): Promise<Response> {
-  return new Response(`<!doctype html><meta charset=utf-8><title>404</title>
+  return edgeVerdict(`<!doctype html><meta charset=utf-8><title>404</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
   <h1 style="color:#fff">404</h1>
   <p>This sandbox URL is not active.</p>
   <p style="color:#666;font-size:12px">${reason}</p>
-</body>`, {
-    status: 404,
-    headers: { 'content-type': 'text/html; charset=utf-8' },
-  });
+</body>`, 404, reason, { 'content-type': 'text/html; charset=utf-8' });
 }
 
 // Upgrade-data shape attached when the proxy accepts a WebSocket from the client.
@@ -550,7 +548,7 @@ async function forwardViaRawSocket(opts: {
           if (headerBuf.length > EDGE_MAX_HEADER_BYTES) {
             if (!resolved) {
               resolved = true;
-              resolve(new Response(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, { status: 502 }));
+              resolve(edgeVerdict(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, 502, 'upstream-headers-too-large'));
             }
             try { sock?.end?.(); } catch {}
             return;
@@ -561,14 +559,14 @@ async function forwardViaRawSocket(opts: {
           if (bodyController) try { bodyController.close(); } catch {}
           else if (!resolved) {
             resolved = true;
-            resolve(new Response('upstream-closed-before-headers', { status: 502 }));
+            resolve(edgeVerdict('upstream-closed-before-headers', 502, 'upstream-closed-before-headers'));
           }
         },
         error(_s, e) {
           if (bodyController) try { bodyController.error(e); } catch {}
           else if (!resolved) {
             resolved = true;
-            resolve(new Response(`upstream-error: ${e?.message ?? e}`, { status: 502 }));
+            resolve(edgeVerdict(`upstream-error: ${e?.message ?? e}`, 502, 'upstream-error'));
           }
         },
       },
@@ -577,7 +575,7 @@ async function forwardViaRawSocket(opts: {
       // crashing the process. Resolve a 502 so the request fails cleanly.
       if (!resolved) {
         resolved = true;
-        resolve(new Response(`upstream-unreachable: ${(e as any)?.message ?? e}`, { status: 502 }));
+        resolve(edgeVerdict(`upstream-unreachable: ${(e as any)?.message ?? e}`, 502, 'upstream-unreachable'));
       }
     });
   });
@@ -712,7 +710,7 @@ const server = Bun.serve<WSData>({
       return resp;
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
-      return new Response(`Upstream error: ${e?.message ?? e}`, { status: 502 });
+      return edgeVerdict(`Upstream error: ${e?.message ?? e}`, 502, 'upstream-error');
     }
   },
 

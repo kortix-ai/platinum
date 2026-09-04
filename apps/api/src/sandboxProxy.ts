@@ -63,6 +63,8 @@ export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
 const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
+// Set by the host edge on every response it generates itself (apps/edge/src/verdict.ts).
+export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
@@ -616,9 +618,11 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // never fires for one of those, so bail here rather than opening a fresh
   // upstream socket for a caller that is gone.
   if (signal?.aborted)    return notFound('client-aborted', 499);
-  // Counted here, before forwarding: a request the sandbox then fails is still a
-  // request it was asked to serve (src/requestMeter.ts).
-  bumpRequests(route.sbxId);
+  // NOT counted here. The meter moves once the edge has answered and only when
+  // the edge did not turn the request away itself — see EDGE_VERDICT_HEADER
+  // below. Counting before the dial billed customers for traffic that never
+  // reached their sandbox: CT-log scanners probe a new preview hostname within
+  // seconds of certificate issuance (56 rejected probes in 75 s on dev).
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
 
@@ -694,6 +698,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   return forwardOverTcp({
     hostname: route.publicIp!,
     port: EDGE_PORT,
+    onServed: () => bumpRequests(route.sbxId),
     reqBytes,
     reqBodyBytes,
     signal,
@@ -715,6 +720,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
  * host CPU load: the timer itself was the slop. Do not re-add one.
  */
 export function forwardOverTcp(opts: {
+  /** Called once the upstream answered WITHOUT an edge verdict — i.e. the sandbox itself served the request. */
+  onServed?: () => void;
   hostname: string;
   port: number;
   reqBytes: Uint8Array;
@@ -843,6 +850,10 @@ export function forwardOverTcp(opts: {
       });
       headersDone = true;
       resolved = true;
+      // The edge answered. Its own verdicts (no such sandbox, token required,
+      // upstream unreachable, …) are marked; anything else came from the
+      // sandbox — including a 404 or 500 the customer's app chose to send.
+      if (!respHeaders.has(EDGE_VERDICT_HEADER)) opts.onServed?.();
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {
