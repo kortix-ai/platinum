@@ -115,12 +115,19 @@ async function resetFixtureStore() {
   ]).catch(() => {});
 }
 
+// An optional substring filter, as the agent's runner has: one entry re-verifies
+// in one Docker run rather than twelve. Measured before this existed: two
+// "filtered" invocations each ran the whole set — 24 entries for two answers.
+const ONLY = process.argv.slice(2).filter((a) => !a.startsWith("-")).join(" ").toLowerCase();
+const SELECTED = ONLY ? CHECKS.filter((c) => c.claim.toLowerCase().includes(ONLY)) : CHECKS;
+if (ONLY && SELECTED.length === 0) { console.error(`no entry matches ${JSON.stringify(ONLY)}`); process.exit(2); }
+
 const bad = [];
 // The two suites here boot their own celld node from CELLD_IMAGE (test/env.sh)
 // and SKIP — with a claim-less exit the verdict reports as `skipped` — when the
 // image is not built. Nothing external has to be running first.
 
-for (const c of CHECKS) {
+for (const c of SELECTED) {
   await resetFixtureStore();
   process.stdout.write(`  ${c.claim.padEnd(56)} `);
   let out = "", code = 0;
@@ -145,7 +152,7 @@ for (const c of CHECKS) {
 await resetFixtureStore();
 
 console.log("");
-if (bad.length === 0) console.log(`  every one of the ${CHECKS.length} headline claims noticed its mutation.`);
+if (bad.length === 0) console.log(`  every one of the ${SELECTED.length} headline claims noticed its mutation.`);
 else {
   console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
   for (const b of bad) {
