@@ -277,3 +277,12 @@ export PLATINUM_API_KEY=pt_live_…
 pt sandbox list --state running -o json | jq -r '.[].id'
 pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ```
+
+## Workers
+
+```
+pt worker deploy [dir] [--name <worker>] [--bundle <built file>] [--no-activate]
+pt worker list · pt worker get <name> · pt worker activate <name> <version>
+```
+
+`deploy` reads `wrangler.json[c]` in `dir` and the module it already built (`main`), derives celld's manifest, uploads it (`POST /v1/workers/<name>/versions`, version = first 16 hex of sha256) and activates it. No storage credentials and no celld binary; on celld 0.3.0 the cells it names must be restarted to load the version.

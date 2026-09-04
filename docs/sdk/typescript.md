@@ -309,3 +309,12 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
+## Workers
+
+```ts
+await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
+const { workers } = await pt.workers.list();            // name, script_name, version, cells
+await pt.workers.activate('pi-agent', version);         // { cells, restart_required }
+```
+
+`manifestFromWrangler(config)` is what `deploy` sends: celld's manifest fields, pinned against one celld wrote.

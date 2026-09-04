@@ -1,3 +1,4 @@
+import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } from './workers.js';
 // @platinum-dev/sdk — typed TypeScript client.
 //
 // Pre-built template:
@@ -1160,7 +1161,7 @@ export class Platinum {
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
+    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
@@ -1280,6 +1281,29 @@ export class Platinum {
   }
 
   // ──────────── high-level: sandboxes ────────────
+  /** Workers: deploy a built module to the folder cells created with `worker: <name>` boot from. No storage credentials. */
+  readonly workers = {
+    /** GET /v1/workers — every worker in the org with its active version and cell count. */
+    list: async (): Promise<{ workers: Worker[] }> => this.request('GET', '/v1/workers'),
+    /** GET /v1/workers/:name — the active version and the cells serving it. */
+    get: async (name: string): Promise<Worker> => this.request('GET', `/v1/workers/${encodeURIComponent(name)}`),
+    /** POST /v1/workers/:name/versions — upload a built module + manifest; the version is content-addressed. */
+    deployVersion: async (name: string, input: { bundle: Uint8Array | Blob; manifest: WorkerManifestInput }): Promise<WorkerVersion> => {
+      const fd = new FormData();
+      fd.append('bundle', input.bundle instanceof Blob ? input.bundle : new Blob([input.bundle as any], { type: 'application/javascript' }), 'index.js');
+      fd.append('manifest', JSON.stringify(input.manifest));
+      return this.request('POST', `/v1/workers/${encodeURIComponent(name)}/versions`, undefined, { rawBody: fd });
+    },
+    /** POST /v1/workers/:name/activate — point the worker at a version; cells named in the reply need a restart on celld 0.3.0. */
+    activate: async (name: string, version: string): Promise<WorkerActivation> =>
+      this.request('POST', `/v1/workers/${encodeURIComponent(name)}/activate`, { version }),
+    /** Build the manifest from wrangler config, upload, activate. */
+    deploy: async (name: string, input: { wrangler: WranglerConfig; bundle: Uint8Array | Blob }): Promise<WorkerActivation> => {
+      const v = await this.workers.deployVersion(name, { bundle: input.bundle, manifest: manifestFromWrangler(input.wrangler) });
+      return this.workers.activate(name, v.version);
+    },
+  };
+
   readonly sandboxes = {
     /**
      * Create a sandbox. Pass `template` (pre-built name/id) or `image`
@@ -2345,3 +2369,9 @@ export type { BuildStep, BuildOpts, BuildResult } from './template.js';
 // `bun run gen`). Import these for exact request/response shapes straight off
 // the spec — e.g. `Schemas['SandboxState']`, `Schemas['ExecResult']`.
 export type { components as Schemas, paths as ApiPaths, operations as ApiOperations } from './generated/schema.js';
+
+export { manifestFromWrangler, parseJsonc } from './workers.js';
+export type { WranglerConfig, WorkerManifestInput } from './workers.js';
+export type Worker = { name: string; script_name: string | null; version: string | null; prefix?: string | null; cells: number | Array<{ id: string; state: string }> };
+export type WorkerVersion = { name: string; script_name: string; version: string; prefix: string; bytes: number };
+export type WorkerActivation = { name: string; script_name: string; version: string; cells: Array<{ id: string; state: string }>; restart_required: boolean };
