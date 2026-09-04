@@ -280,6 +280,23 @@ const SRC = "const a = 1;\nconst b = 2;\nconst a2 = 1;\n";
   check("a run whose tree changed underneath it is UNATTRIBUTABLE, not survived and not caught",
     moved.outcome === "unattributable", JSON.stringify(moved));
 
+  // A RUNNER THAT REPORTS A TALLY INSTEAD OF LINES.
+  //
+  // bun prints "34 pass / 0 fail" and no per-test line, so this tool called a
+  // real result "silent: produced no claims" and refused to judge it. Right
+  // answer for a command that produced nothing; wrong for one that produced a
+  // summary — and it meant the billing rails in apps/api, which are what stop
+  // the standing request-counting gap being closed by accident, could not be
+  // checked at all.
+  const bunGreen = verdict({ code: 0, output: "bun test v1.3.9\n\n 34 pass\n 0 fail\n 122 expect() calls\n" });
+  check("a runner that reports a tally is read, not called silent",
+    bunGreen.outcome === "survived" && bunGreen.claims === 34, JSON.stringify(bunGreen));
+  const bunRed = verdict({ code: 1, output: "bun test v1.3.9\n\nerror: expect(received).toEqual(expected)\n\n 33 pass\n 1 fail\n" });
+  check("and a failing tally is CAUGHT, with the runner's own first line",
+    bunRed.outcome === "caught" && bunRed.failed === 1 && /toEqual/.test(bunRed.detail), JSON.stringify(bunRed));
+  check("per-claim lines still win when a suite prints them",
+    verdict({ code: 0, output: "  ok    one\n\n 99 pass\n 0 fail\n" }).claims === 1);
+
   // 4. The colour codes. A counter that does not strip them sees no claims,
   //    which lands back on SILENT and reads as "proved nothing".
   const coloured = verdict({ code: 1, output: `  ${colour("FAIL")}  a coloured claim\n` });

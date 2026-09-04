@@ -42,10 +42,29 @@ const strip = (s) => String(s ?? "").replace(ANSI, "");
 
 /** Claim lines look like `  ok  name` or `  PASS name`, in either package's style. */
 export const countClaims = (output) => {
-  const lines = strip(output).split("\n");
+  const clean = strip(output);
+  const lines = clean.split("\n");
   const claims = lines.filter((l) => /^\s{1,4}(ok|PASS|FAIL)\s/.test(l));
-  const failed = claims.filter((l) => /^\s{1,4}FAIL\s/.test(l));
-  return { claims: claims.length, failed: failed.length, first: (failed[0] ?? "").trim() };
+  if (claims.length) {
+    const failed = claims.filter((l) => /^\s{1,4}FAIL\s/.test(l));
+    return { claims: claims.length, failed: failed.length, first: (failed[0] ?? "").trim() };
+  }
+  // A RUNNER THAT REPORTS A TALLY INSTEAD OF LINES.
+  //
+  // bun prints "34 pass / 0 fail" and no per-test line, so this file called a
+  // real result "silent: the command produced no claims" and refused to judge
+  // it. That is the right answer for a command that produced nothing; it is the
+  // wrong answer for one that produced a summary. The billing rails that guard
+  // the standing request-counting gap live in apps/api and run under bun, so
+  // "cannot read this runner" meant "cannot check those rails at all".
+  const pass = /^\s*(\d+)\s+pass\b/m.exec(clean);
+  const fail = /^\s*(\d+)\s+fail\b/m.exec(clean);
+  if (pass || fail) {
+    const p = Number(pass?.[1] ?? 0), f = Number(fail?.[1] ?? 0);
+    const named = lines.find((l) => /^\s*\(fail\)/.test(l) || /^error:/.test(l));
+    return { claims: p + f, failed: f, first: (named ?? `${f} of ${p + f} failed`).trim() };
+  }
+  return { claims: 0, failed: 0, first: "" };
 };
 
 /**
