@@ -41,9 +41,28 @@ echo "== a cell that dies mid-command =="
 # whose completion is OBSERVABLE from outside the cell: it writes a file on the
 # daemon's filesystem after the sleep.
 MARK="/tmp/agent-cell-work/${S}/finished.txt"
+# A DURABLE COUNT OF EXECUTIONS, appended BEFORE the sleep.
+#
+# The re-execution claim below used to compare the daemon's own /_ops counter
+# either side of the retry — and that counter lives in memory, in the daemon
+# this test SIGKILLs. Both readings were 0 every run, so `0 = 0` passed whatever
+# the code did. Verified by removing the daemon's ledger replay: THIS suite
+# stayed green.
+#
+# The branch itself is covered — daemon-persist, daemon-safety and
+# ledger-parity all fail without it. What was missing was this suite testing
+# what its own line says, in the one file whose entire subject is crash
+# recovery.
+#
+# This file is on the daemon's filesystem, so it survives the kill, and it is
+# written before the sleep — one line per EXECUTION, whether or not that
+# execution ever finished. That is the distinction the claim needs: the race
+# decides whether the command COMPLETED, and a retry must not start it again
+# either way.
+RAN="/tmp/agent-cell-work/${S}/ran.txt"
 cell "/prompt?c=${S}" -X POST -H 'content-type: application/json' -d "{
   \"text\":\"long\",
-  \"script\":[{\"tool\":\"bash\",\"id\":\"${OPID}\",\"args\":{\"command\":\"sleep 6; echo COMPLETED > finished.txt\"}},{\"text\":\"done\"}]
+  \"script\":[{\"tool\":\"bash\",\"id\":\"${OPID}\",\"args\":{\"command\":\"echo RAN >> ran.txt; sleep 6; echo COMPLETED > finished.txt\"}},{\"text\":\"done\"}]
 }" >/dev/null 2>&1 &
 PROMPT_PID=$!
 
@@ -93,15 +112,18 @@ TRANSCRIPT=$(cell "/history?c=${S}" | pyjson "print(','.join(m['role'] for m in 
 echo "== and the command is not run twice =="
 # Whether the sleep finished before the kill or not, a retry carrying the SAME
 # toolCallId must not execute it again.
-RUNS_BEFORE=$(daemon /_ops | pyjson "print(sum(o['runs'] for o in d['ops'] if o['id']=='${OPID}'))")
+EXECS_BEFORE=$(wc -l < "$RAN" 2>/dev/null | tr -d ' '); EXECS_BEFORE=${EXECS_BEFORE:-0}
+[ "$EXECS_BEFORE" = "1" ] \
+  && pass "the command executed exactly once before the retry (ran.txt has 1 line)" \
+  || fail "expected exactly one execution before the retry, ran.txt has ${EXECS_BEFORE}"
 cell "/prompt?c=${S}" -X POST -H 'content-type: application/json' -d "{
   \"text\":\"retry\",
-  \"script\":[{\"tool\":\"bash\",\"id\":\"${OPID}\",\"args\":{\"command\":\"sleep 6; echo COMPLETED > finished.txt\"}},{\"text\":\"done\"}]
+  \"script\":[{\"tool\":\"bash\",\"id\":\"${OPID}\",\"args\":{\"command\":\"echo RAN >> ran.txt; sleep 6; echo COMPLETED > finished.txt\"}},{\"text\":\"done\"}]
 }" >/dev/null
-RUNS_AFTER=$(daemon /_ops | pyjson "print(sum(o['runs'] for o in d['ops'] if o['id']=='${OPID}'))")
-[ "$RUNS_BEFORE" = "$RUNS_AFTER" ] \
-  && pass "the retry did not re-execute the command (runs stayed ${RUNS_AFTER})" \
-  || fail "the command ran again: ${RUNS_BEFORE} -> ${RUNS_AFTER}"
+EXECS_AFTER=$(wc -l < "$RAN" 2>/dev/null | tr -d ' '); EXECS_AFTER=${EXECS_AFTER:-0}
+[ "$EXECS_AFTER" = "1" ] \
+  && pass "AND THE RETRY DID NOT EXECUTE IT AGAIN — still 1 execution, proved by a file the kill could not reset" \
+  || fail "the command ran again: ${EXECS_BEFORE} -> ${EXECS_AFTER} executions"
 
 FINAL=$(cell "/ops?c=${S}" | pyjson "print(','.join(f\"{o['id']}:{o['status']}\" for o in d['ops']))")
 # RESOLVED, not necessarily 'done'. Which of the two legitimate outcomes this
