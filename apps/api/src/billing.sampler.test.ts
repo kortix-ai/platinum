@@ -163,6 +163,8 @@ describe('cells are billed like any other sandbox', () => {
     }
     // 'requests' is celld-native metering and does NOT exist. The registry must
     // not claim it, or an invoice promises a line nothing computes.
-    expect(RUNTIMES.cell.resources.billed).not.toContain('requests');
+    // requests are metered at the sandbox proxy now (src/requestMeter.ts): the cell claims them, the microVM does not.
+  expect(RUNTIMES.cell.resources.billed).toContain('requests');
+  expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
   });
 });

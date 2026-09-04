@@ -1,3 +1,4 @@
+import { flushRequestUsage } from './requestMeter';
 // Billing — emits events on lifecycle transitions + periodic uptime sampling.
 //
 // Pricing model (v1, $0.000NN per unit-second; tunable):
@@ -117,6 +118,7 @@ export function startBillingSampler(): void {
       const metering = billingSinks().metering;
       if (metering) {
         try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
+        try { await flushRequestUsage(); } catch (e: any) { console.warn(`[billing] request flush err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Auto top-up runs immediately after this cycle's debits and BEFORE the
@@ -849,8 +851,9 @@ export type SandboxUsage = {
   cpu_hours: number;       // vCPU-hours
   ram_gb_hours: number;    // GB-hours
   storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
+  requests: number;         // external requests through the sandbox proxy (src/requestMeter.ts)
   cost_usd: number;
-  cost_breakdown_usd: { cpu: number; ram: number; storage: number };
+  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number };
 };
 
 // Single-sandbox roll-up. Caller MUST org-scope the sandbox first (so a leaked
@@ -865,11 +868,11 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
       FROM ${billingEvents}
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
-       AND event_type = 'sandbox.uptime'
+       AND event_type IN ('sandbox.uptime', 'sandbox.requests')
        AND ts >= ${since.toISOString()}::timestamptz
      GROUP BY size_class
   `);
-  let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0;
+  let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0, requests = 0, reqMicros = 0;
   for (const r of (rows as any[])) {
     if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
     // RAM: accumulate both the legacy MB-second rows (×10) and the new
@@ -878,6 +881,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     if (r.size_class === 'ram_gib') { ramMbSec += Number(r.units) * 1024; ramMicros += Number(r.micros); }
     // storage: quantity is GiB-seconds, price is per GiB-HOUR → micros is ×3600.
     if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros) / 3600; }
+    if (r.size_class === 'requests') { requests = Number(r.units); reqMicros = Number(r.micros); }
   }
   return {
     since: since.toISOString(),
@@ -886,11 +890,13 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     cpu_hours: +(cpuSec / 3600).toFixed(4),
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
+    requests,
     cost_usd: +((cpuMicros + ramMicros + storMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
       cpu: +(cpuMicros / 1_000_000).toFixed(6),
       ram: +(ramMicros / 1_000_000).toFixed(6),
       storage: +(storMicros / 1_000_000).toFixed(6),
+      requests: +(reqMicros / 1_000_000).toFixed(6),
     },
   };
 }
@@ -910,6 +916,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
+           COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
@@ -918,7 +925,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
-       AND be.event_type = 'sandbox.uptime'
+       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
        AND be.ts >= ${since.toISOString()}::timestamptz
      GROUP BY be.sandbox_id, s.name
      ORDER BY micros DESC
@@ -930,6 +937,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       sandbox_id: r.sandbox_id,
       sandbox_name: r.sandbox_name ?? null,
       cpu_seconds: Number(r.cpu_seconds),
+      requests: Number(r.requests ?? 0),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),

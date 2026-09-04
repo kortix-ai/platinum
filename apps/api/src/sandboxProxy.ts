@@ -1,3 +1,4 @@
+import { bumpRequests } from './requestMeter';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -615,6 +616,9 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // never fires for one of those, so bail here rather than opening a fresh
   // upstream socket for a caller that is gone.
   if (signal?.aborted)    return notFound('client-aborted', 499);
+  // Counted here, before forwarding: a request the sandbox then fails is still a
+  // request it was asked to serve (src/requestMeter.ts).
+  bumpRequests(route.sbxId);
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
 
