@@ -2698,7 +2698,7 @@ const BillingView = ({ token }) => {
   // whole day's GROUP BY 120 times an hour. The server also caches and
   // single-flights it now (analyticsCache.ts); this halves the work again.
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
@@ -2710,13 +2710,14 @@ const BillingView = ({ token }) => {
           <div class="table-scroll">
           <table class="w-full text-xs data-table">
             <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>usd</th>
+              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>requests</th><th>usd</th>
             </tr></thead>
             <tbody class="divide-y divide-zinc-900">${rows.map((b, i) => html`
               <tr key=${i}>
                 <td class="text-zinc-300 font-mono">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.cpuSeconds || b.cpu_seconds || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.ramMbSeconds || b.ram_mb_seconds || 0).toLocaleString()}</td>
+                <td class="tabular-nums text-zinc-300">${Number(b.requests || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
               </tr>`)}</tbody></table></div>`}
     </div>`;

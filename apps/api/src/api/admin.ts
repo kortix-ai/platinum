@@ -830,6 +830,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
+             SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
              SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                       ELSE quantity * unit_price_micros END)::bigint AS micros_total
       FROM billing_events
