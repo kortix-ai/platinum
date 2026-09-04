@@ -157,12 +157,23 @@ const CHECKS = [
     suite: "eviction.sh", file: "src/worker.js",
     from: "    this.sql.exec(`CREATE TABLE IF NOT EXISTS meter (",
     to: '    this.sql.exec("DROP TABLE IF EXISTS meter"); this.sql.exec(`CREATE TABLE IF NOT EXISTS meter (' },
+  // SCALE TO ZERO, PINNED BY REMOVING THE CAUSE FROM ITS OWN SECTION.
+  //
+  // A state mutation, not a code one: the anchor reaches into 4f's `up` and not
+  // 4d's, which is written identically. That matters — a mutation that killed
+  // both would be caught by 4d and say nothing about whether the four-cell
+  // claim can fail at all. Measured: 4d still passes and only 4f fails.
+  { claim: "residency reaches zero when nothing is asking",
+    expect: new RegExp("of 4 idle cells were evicted"),
+    suite: "eviction.sh", file: "test/eviction.sh",
+    from: "if CELLD_IDLE_EVICT_S=3 node celldctl.mjs up >/dev/null 2>&1; then\n  CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)\n  ID_BEFORE=",
+    to: "if node celldctl.mjs up >/dev/null 2>&1; then\n  CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)\n  ID_BEFORE=" },
 ];
 
 /**
  * Prune the cells this run creates.
  *
- * Thirteen entries, each a full e2e or eviction run, each making its own cells and
+ * Fourteen entries, each a full e2e or eviction run, each making its own cells and
  * leaving them. The bindings version of this file has to reset its store for
  * CORRECTNESS — its fixture uses a fixed name, and a mutant poisoned it. Here
  * every suite names its cell with $$ or $RANDOM, so nothing is poisoned and the

@@ -319,7 +319,57 @@ N=$(curl -s -m 10 "http://127.0.0.1:${PORT}/history?c=${S}" | python3 -c 'import
 #
 # This suite reported 12 claims one sweep and 13 the next. Both were correct at
 # the time; nothing said so.
-EXPECTED_PASSES=14
+echo "== 4f. SCALE TO ZERO: every idle cell goes, not just enough to fit a cap =="
+# 4d proves idleness evicts A cell while a warm control survives. That is not
+# scale-to-zero. A runtime that keeps the last cell resident to dodge a cold
+# start, or that only evicts under a resident cap, passes 4d and fails this.
+#
+# So: no cap at all, FOUR cells, and no traffic whatsoever during the window —
+# not even the warm control 4d needs. Every one of the four must come back cold.
+# The node is checked to be the SAME container afterwards, because a node that
+# died and restarted would return four cold cells for a reason that has nothing
+# to do with idleness.
+node celldctl.mjs down >/dev/null 2>&1
+if CELLD_IDLE_EVICT_S=3 node celldctl.mjs up >/dev/null 2>&1; then
+  CELL=$(docker ps --filter name=pt-cell --format '{{.Names}}' | head -1)
+  ID_BEFORE=$(docker inspect "$CELL" --format '{{.Id}}' 2>/dev/null)
+  # NAME AND SCOPE TOGETHER. The scope hash is what the log is keyed by, but the
+  # rebuild has to be triggered BY NAME — and `fresh=` is only written when a
+  # cell is actually rebuilt, so touching the wrong name reads as "never
+  # evicted". That is exactly how this section failed the first time it ran:
+  # 0 of 4, with the runtime behaving correctly the whole time.
+  Z_PAIRS=""
+  for i in 1 2 3 4; do
+    ZN="zero-$i-$RANDOM"
+    ZB=$(scopes); prompt "$ZN" "x"; ZH=$(new_scope "$ZB")
+    Z_PAIRS="$Z_PAIRS ${ZN}:${ZH}"
+  done
+  # 12 seconds against a 3-second threshold, and NOTHING is touched.
+  sleep 12
+  ID_AFTER=$(docker inspect "$CELL" --format '{{.Id}}' 2>/dev/null)
+  [ -n "$ID_BEFORE" ] && [ "$ID_BEFORE" = "$ID_AFTER" ] \
+    && pass "the node itself stayed up across the idle window (${ID_BEFORE:0:12}) — the cells went, not the process" \
+    || fail "the node restarted, so four cold cells would prove nothing: ${ID_BEFORE:0:12} -> ${ID_AFTER:0:12}"
+  COLD=0; WARM_LEFT=""
+  for ZP in $Z_PAIRS; do
+    ZN="${ZP%%:*}"; ZH="${ZP#*:}"
+    [ -z "$ZH" ] && continue
+    curl -s -o /dev/null -m 10 "http://127.0.0.1:${PORT}/history?c=${ZN}" >/dev/null 2>&1
+    ZF=$(docker logs "$CELL" 2>&1 | grep "$ZH" | grep -oE 'fresh=(true|false)' | tr '\n' ' ')
+    case "$ZF" in
+      *"fresh=false"*) COLD=$((COLD+1)) ;;
+      *) WARM_LEFT="$WARM_LEFT ${ZH:0:8}=${ZF:-none}" ;;
+    esac
+  done
+  [ "$COLD" -eq 4 ] \
+    && pass "RESIDENCY REACHED ZERO: all 4 idle cells were rebuilt from object storage, with no cap forcing it" \
+    || fail "only ${COLD} of 4 idle cells were evicted — something keeps cells resident:${WARM_LEFT}"
+else
+  echo "  SKIP: could not start a node for the scale-to-zero window"
+  SKIPPED=$((SKIPPED+2))
+fi
+
+EXPECTED_PASSES=16
 echo
 if [ "$FAIL" -eq 0 ] && [ $((PASS+SKIPPED)) -ne "$EXPECTED_PASSES" ]; then
   printf '  \033[31mINCOMPLETE\033[0m %s claims ran and %s were skipped, expected %s in total\n' \
