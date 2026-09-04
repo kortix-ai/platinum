@@ -39,33 +39,33 @@ const SUITES = [
 ];
 
 const RAILS = [
-  { rail: "the operator flag defaults OFF", file: "apps/api/src/config.ts",
+  { rail: "the operator flag defaults OFF", expect: /OFF by default/, file: "apps/api/src/config.ts",
     from: "'flags.cell_runtime_enabled': { type: 'boolean', default: false,",
     to: "'flags.cell_runtime_enabled': { type: 'boolean', default: true," },
-  { rail: "a planned runtime is never bootable", file: "apps/api/src/runtimes.ts",
+  { rail: "a planned runtime is never bootable", expect: /PLANNED|bootability/, file: "apps/api/src/runtimes.ts",
     from: "export const runtimeAvailable = (k: string): boolean => RUNTIMES[k]?.status === 'available';",
     to: "export const runtimeAvailable = (k: string): boolean => knownRuntime(k);" },
-  { rail: "no host runs an isolate until it says so", file: "apps/api/src/runtimes.ts",
+  { rail: "no host runs an isolate until it says so", expect: /microVM-everywhere|lands on no host/, file: "apps/api/src/runtimes.ts",
     from: "export const DEFAULT_RUNNER_KINDS: ReadonlyArray<RunnerKind> = ['microvm'];",
     to: "export const DEFAULT_RUNNER_KINDS: ReadonlyArray<RunnerKind> = ['microvm', 'isolate'];" },
-  { rail: "an unregistered runtime lands nowhere", file: "apps/api/src/scheduler.ts",
+  { rail: "an unregistered runtime lands nowhere", expect: /unknown runtime belongs on no host/, file: "apps/api/src/scheduler.ts",
     from: "  if (!kind) return sql`false`;", to: "  if (!kind) return sql`true`;" },
-  { rail: "a cell is tenant-exclusive", file: "apps/api/src/runtimes.ts",
+  { rail: "a cell is tenant-exclusive", expect: /EXCLUSIVE/, file: "apps/api/src/runtimes.ts",
     from: "RUNTIMES[runtimeKey]?.tenantBoundary === 'runner';", to: "false;" },
-  { rail: "a cell declares the weaker isolation it has", file: "apps/api/src/runtimes.ts",
+  { rail: "a cell declares the weaker isolation it has", expect: /weaker than the microVM boundary/, file: "apps/api/src/runtimes.ts",
     from: "    isolation: 'v8-isolate',", to: "    isolation: 'microvm'," },
-  { rail: "a cell manages its own storage", file: "apps/api/src/runtimes.ts",
+  { rail: "a cell manages its own storage", expect: /terminated, because LTX/, file: "apps/api/src/runtimes.ts",
     from: "RUNTIMES[runtimeKey]?.statePersistence === 'replicated';", to: "false;" },
-  { rail: "backup eligibility is derived from snapshot", file: "apps/api/src/runtimes.ts",
+  { rail: "backup eligibility is derived from snapshot", expect: /BACKUP_ELIGIBLE_RUNTIMES/, file: "apps/api/src/runtimes.ts",
     from: "Object.values(RUNTIMES).filter(r => r.capabilities.snapshot).map(r => r.key);",
     to: "Object.values(RUNTIMES).map(r => r.key);" },
-  { rail: "scale-to-zero is derived from persistence", file: "apps/api/src/runtimes.ts",
+  { rail: "scale-to-zero is derived from persistence", expect: /scale-to-zero is derived/, file: "apps/api/src/runtimes.ts",
     from: "Object.values(RUNTIMES).filter(r => r.statePersistence === 'replicated').map(r => r.key);",
     to: "Object.values(RUNTIMES).map(r => r.key);" },
-  { rail: "no runtime claims a billed unit nothing meters", file: "apps/api/src/runtimes.ts",
+  { rail: "no runtime claims a billed unit nothing meters", expect: /billed unit the platform cannot meter|BILLED as a microVM/, file: "apps/api/src/runtimes.ts",
     line: 247,
     from: "billed: ['cpu', 'ram', 'storage'] },", to: "billed: ['cpu', 'ram', 'requests'] }," },
-  { rail: "billing stays runtime-blind", file: "apps/api/src/billing.ts",
+  { rail: "billing stays runtime-blind", expect: /FENCE/, file: "apps/api/src/billing.ts",
     from: "export async function emitCreate(",
     to: "export function billedFor(runtime) { return runtime; }\nexport async function emitCreate(" },
 
@@ -73,16 +73,16 @@ const RAILS = [
   // are the refusals the API returns. A registry entry that other code is meant
   // to branch on, which nothing branches on, is the failure both halves exist to
   // prevent — and it has already happened here twice, with gpu and customImage.
-  { rail: "a capability refusal is actually returned", file: "apps/api/src/runtimeGate.ts",
+  { rail: "a capability refusal is actually returned", expect: /refused exactly what it does not declare/, file: "apps/api/src/runtimeGate.ts",
     from: "  if (def.capabilities[gate.cap]) return null;", to: "  return null;" },
-  { rail: "the refusal reads the path it was given", file: "apps/api/src/runtimeGate.ts",
+  { rail: "the refusal reads the path it was given", expect: /refused exactly what it does not declare/, file: "apps/api/src/runtimeGate.ts",
     from: "  const gate = requiredCapability(path);", to: '  const gate = requiredCapability("/nothing");' },
-  { rail: "an unknown runtime does not slip past the gate", file: "apps/api/src/runtimeGate.ts",
+  { rail: "an unknown runtime does not slip past the gate", expect: /refused exactly what it does not declare/, file: "apps/api/src/runtimeGate.ts",
     from: "  const def = RUNTIMES[runtime];\n  if (!def) return null;",
     to: "  const def = RUNTIMES[runtime];\n  if (true) return null;" },
-  { rail: "no GPU is attached to a runtime with no GPU path", file: "apps/api/src/runtimeGate.ts",
+  { rail: "no GPU is attached to a runtime with no GPU path", expect: /GPU it has no path to/, file: "apps/api/src/runtimeGate.ts",
     from: "'gpu'", to: "'pauseResume'" },
-  { rail: "an inline image is refused before the build runs", file: "apps/api/src/runtimeGate.ts",
+  { rail: "an inline image is refused before the build runs", expect: /inline image BEFORE the build/, file: "apps/api/src/runtimeGate.ts",
     from: "'customImage'", to: "'pauseResume'" },
 ];
 
@@ -100,14 +100,29 @@ for (const r of RAILS) {
     code = typeof e.code === "number" ? e.code : 1;
   }
   const v = verdict({ code, output: out });
-  console.log(v.outcome.toUpperCase());
-  if (v.outcome !== "caught") bad.push({ ...r, v });
+  // WHICH test failed, not merely that one did.
+  //
+  // "Caught" only means something broke. A mutation that fails to compile, or
+  // that trips an unrelated assertion, reports exactly the same word — and then
+  // the rail it names has been proved by nothing. Each entry says which test
+  // ought to notice it, and a catch by anything else is NOT a proof.
+  const named = out.replace(new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"), "")
+    .split("\n").filter((l) => /^\(fail\)/.test(l)).map((l) => l.replace(/^\(fail\)\s*/, "").trim());
+  const right = v.outcome === "caught" && named.some((n) => r.expect.test(n));
+  const label = right ? "CAUGHT" : v.outcome === "caught" ? "WRONG-TEST" : v.outcome.toUpperCase();
+  console.log(`${label.padEnd(11)} ${named[0] ?? v.detail}`);
+  if (!right) bad.push({ ...r, v, named });
 }
 
 console.log("");
 if (bad.length === 0) console.log(`  all ${RAILS.length} control-plane rails hold when crossed.`);
 else {
   console.log("  NOT PROVEN — crossing these broke no test:\n");
-  for (const b of bad) console.log(`    ${b.rail}\n      ${b.v.outcome}: ${b.v.detail}`);
+  for (const b of bad) {
+    const why = b.v.outcome !== "caught"
+      ? `${b.v.outcome}: ${b.v.detail}`
+      : `something broke, but not the test this rail is about.\n      expected a failure matching ${b.expect}\n      got: ${(b.named ?? []).join(" | ") || "no named failure"}`;
+    console.log(`    ${b.rail}\n      ${why}`);
+  }
 }
 process.exit(bad.length ? 1 : 0);
