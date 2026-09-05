@@ -99,6 +99,15 @@ class ProcLogs(BaseModel):
     timed_out: bool | None = None
 
 
+class SandboxLogs(BaseModel):
+    source: str = Field(..., description='The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app.')
+    path: str = Field(..., description='Where that log lives inside the guest.')
+    sources: list[str] = Field(..., description="Every source this sandbox's runtime offers, so a client can build its tabs from one call.")
+    exists: bool = Field(..., description='false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty.')
+    lines: list[str] = Field(..., description='The last ?tail= lines (default 200, max 2000), oldest first, without line terminators.')
+    truncated: bool = Field(..., description='The file has more lines than were returned.')
+
+
 class State(Enum):
     pending = 'pending'
     provisioning = 'provisioning'

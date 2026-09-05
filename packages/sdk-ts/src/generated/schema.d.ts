@@ -436,6 +436,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes": {
         parameters: {
             query?: never;
@@ -1230,6 +1246,20 @@ export interface components {
             drained?: boolean;
             exit_code: number;
             timed_out?: boolean;
+        };
+        SandboxLogs: {
+            /** @description The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app. */
+            source: string;
+            /** @description Where that log lives inside the guest. */
+            path: string;
+            /** @description Every source this sandbox's runtime offers, so a client can build its tabs from one call. */
+            sources: string[];
+            /** @description false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty. */
+            exists: boolean;
+            /** @description The last ?tail= lines (default 200, max 2000), oldest first, without line terminators. */
+            lines: string[];
+            /** @description The file has more lines than were returned. */
+            truncated: boolean;
         };
         SandboxState: {
             id: string;
@@ -3223,6 +3253,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdLogs: {
+        parameters: {
+            query?: {
+                source?: string;
+                tail?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxLogs"];
+                };
             };
             /** @description Unauthorized */
             401: {

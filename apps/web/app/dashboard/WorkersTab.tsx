@@ -1,9 +1,12 @@
 'use client';
 // WORKERS — the folder a cell boots from, deployed through the API. The SAME
-// shape as the Sandboxes page: header, sortable table, empty state, and a row
-// click that opens the shared Drawer with the full picture — every uploaded
-// version (activate with one click), and the cells serving the worker with
-// their state and actions. Nothing here asks anyone to type a version.
+// chrome as the Sandboxes list, built from the SAME primitives (passed in via
+// `ui` from page.tsx so nothing here invents a style): search box, framed
+// data-table with the grayscale header, badge pills, skeleton rows, empty
+// state, pager, and a row click that opens the shared Drawer with the full
+// picture — every uploaded version (activate with one click), and the cells
+// serving the worker with their state and actions. Nothing here asks anyone
+// to type a version.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 const h = React.createElement as any;
 
@@ -20,15 +23,37 @@ export function activationHint(name: string, r: any): string {
   return `${name} → ${r?.version}`;
 }
 
+/**
+ * The search box's decision, the way the Sandboxes list narrows its page:
+ * case-insensitive, whitespace-trimmed. A worker matches when the query is a
+ * substring of its name or script, or a PREFIX of its active version (versions
+ * are hashes — someone types the first few characters they see in a deploy log).
+ * An empty query keeps every row.
+ */
+export function filterWorkers(rows: any[], query: string): any[] {
+  const list = Array.isArray(rows) ? rows : [];
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return list;
+  return list.filter((w) =>
+    String(w?.name ?? '').toLowerCase().includes(q) ||
+    String(w?.script_name ?? '').toLowerCase().includes(q) ||
+    String(w?.version ?? '').toLowerCase().startsWith(q));
+}
+
 const fmtBytes = (n: any) => (typeof n !== 'number' ? '—' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 
 export function WorkersTab({ api, ui }: { api: any; ui: any }) {
-  const { SortTh, useSorted, EmptyState, EaArt, IconBtn, Drawer, toast, confirm, fmtDate } = ui;
+  const { SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, EaArt, IconBtn, Drawer, toast, confirm, fmtDate, stateColour } = ui;
   const [workers, setWorkers] = useState<any[] | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [query, setQuery] = useState('');
   const [open, setOpen] = useState<string | null>(null);
   const [err, setErr] = useState('');
-  const { sorted, sort, onSort } = useSorted(workers || [], 'name', 'asc');
+  const visible = useMemo(() => filterWorkers(workers || [], query), [workers, query]);
+  const { sorted, sort, onSort } = useSorted(visible, 'name', 'asc');
+  const pg = usePaged(sorted, 25, `${sort.key}:${sort.dir}:${query}`);
+  if (workers) remRows('wrk', workers.length);   // so the next load's skeleton matches this row count
 
   const load = useCallback(async () => {
     setRefreshing(true);
@@ -38,42 +63,75 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
   }, [api]);
   useEffect(() => { load(); }, [load]);
 
-  const dot = (w: any) => h('span', {
-    className: `inline-block w-2 h-2 rounded-full mr-2 ${w.version ? 'bg-emerald-400' : 'bg-zinc-600'}`,
-    title: w.version ? 'a version is active' : 'never activated',
-  });
-  const skeleton = h('tbody', null, [0, 1, 2].map((i) => h('tr', { key: i, className: 'animate-pulse' },
-    [180, 120, 160, 40].map((w, j) => h('td', { key: j, className: 'py-2 pr-3' }, h('div', { className: 'h-3 rounded bg-zinc-800', style: { width: w } }))))));
+  return h(React.Fragment, null,
+    // Toolbar — the Sandboxes row: full-width search, then the controls. There is
+    // no "+ New worker": a worker is created by `pt worker deploy`, so that hint
+    // sits where the primary button would.
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      h('div', { className: 'flex-1 min-w-[260px]' },
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search workers…' }),
+      ),
+      h('span', { className: 'text-[12px] text-zinc-500 whitespace-nowrap hidden sm:inline' }, 'deploy with `pt worker deploy` — no storage credentials'),
+      h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
+    ),
 
-  return h('div', { className: 'space-y-4' },
-    h('div', { className: 'flex items-center justify-between' },
-      h('div', { className: 'flex items-baseline gap-3' },
-        h('h2', { className: 'text-[15px] font-medium text-zinc-100' }, 'Workers'),
-        workers ? h('span', { className: 'text-[12px] text-zinc-500 tabular-nums' }, `${workers.length} total`) : null),
-      h('div', { className: 'flex items-center gap-3' },
-        h('span', { className: 'text-[12px] text-zinc-500' }, 'deploy with `pt worker deploy` — no storage credentials'),
-        h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }))),
-    err ? h('div', { className: 'text-[12px] text-red-400' }, err) : null,
-    workers && workers.length === 0
-      ? h(EmptyState, { art: EaArt.radar(), title: 'No workers yet.',
-          hint: '`pt worker deploy` in a wrangler project creates the first one; a cell created with `worker: <name>` boots from it.' })
-      : h('div', { className: 'table-scroll' }, h('table', { className: 'w-full text-[13px] data-table' },
-        h('thead', { className: 'text-zinc-500' }, h('tr', { className: 'text-left' },
-          h(SortTh, { sort, onSort, k: 'name',        label: 'worker' }),
-          h(SortTh, { sort, onSort, k: 'script_name', label: 'script' }),
-          h(SortTh, { sort, onSort, k: 'version',     label: 'version' }),
-          h(SortTh, { sort, onSort, k: 'cells',       label: 'cells', align: 'right' }))),
-        workers === null ? skeleton : h('tbody', { className: 'divide-y divide-zinc-900' }, sorted.map((w: any) =>
-          h('tr', { key: w.name, className: 'cursor-pointer hover:bg-zinc-900/40', onClick: () => setOpen(w.name) },
-            h('td', { className: 'py-2 pr-3 text-zinc-100 font-mono' }, dot(w), w.name),
-            h('td', { className: 'py-2 pr-3 text-zinc-400 font-mono' }, w.script_name || '—'),
-            h('td', { className: 'py-2 pr-3 text-zinc-300 font-mono' }, w.version || h('span', { className: 'text-zinc-600' }, 'never activated')),
-            h('td', { className: 'py-2 pr-3 text-right tabular-nums text-zinc-400' }, String(w.cells ?? 0))))))),
-    open ? h(WorkerDetail, { api, name: open, Drawer, toast, confirm, fmtDate, onClose: () => setOpen(null), onChanged: load }) : null,
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h(SortTh, { sort, onSort, k: 'name',        label: 'worker' }),
+            h(SortTh, { sort, onSort, k: 'script_name', label: 'script' }),
+            h(SortTh, { sort, onSort, k: 'version',     label: 'version' }),
+            h(SortTh, { sort, onSort, k: 'cells',       label: 'cells', align: 'right' }),
+          ),
+        ),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          workers === null
+            ? SkelRows([{ w: 180 }, { w: 140 }, { w: 150 }, { type: 'badge', w: 56, cls: 'text-right' }], rowMemo('wrk'))
+            : sorted.length === 0
+              ? h('tr', null, h('td', { colSpan: 4, className: 'py-10 text-center' },
+                  workers.length === 0
+                    ? h(EmptyState, {
+                        art: EaArt.radar(),
+                        title: 'No workers yet.',
+                        hint: '`pt worker deploy` in a wrangler project creates the first one; a cell created with `worker: <name>` boots from it.',
+                      })
+                    : h('span', { className: 'text-zinc-500' }, 'no matches'),
+                ))
+              : pg.slice.map((w: any) => {
+                const cells = Number(w.cells ?? 0);
+                return h('tr', {
+                  key: w.name,
+                  onClick: () => setOpen(w.name),
+                  className: 'cursor-pointer hover:bg-zinc-900/40',
+                },
+                  h('td', { className: 'text-[13px] max-w-[300px]' },
+                    h('div', { className: 'truncate text-zinc-100 font-mono', title: w.name }, w.name)),
+                  h('td', { className: 'text-zinc-400 text-[13px] font-mono max-w-[190px]' },
+                    h('div', { className: 'truncate', title: w.script_name || '' }, w.script_name || '—')),
+                  h('td', { className: 'text-zinc-300 text-[13px] font-mono whitespace-nowrap' },
+                    w.version
+                      ? h('span', { title: 'active version' }, w.version)
+                      : h('span', { className: 'badge ' + stateColour('stopped'), title: 'no version has been activated yet' }, 'never activated')),
+                  h('td', { className: 'text-right whitespace-nowrap' },
+                    h('span', { className: 'badge ' + (cells > 0 ? stateColour('running') : stateColour('stopped')), title: 'cells booting from this worker (any state)' },
+                      plural(cells, 'cell'))),
+                );
+              }),
+        ),
+      ),
+    ),
+    // Hidden by TablePager itself when everything fits on one page.
+    workers && workers.length > 0 && h(TablePager, { ...pg, noun: 'worker', nounPlural: 'workers' }),
+
+    open ? h(WorkerDetail, { api, name: open, ui, onClose: () => setOpen(null), onChanged: load }) : null,
   );
 }
 
-function WorkerDetail({ api, name, Drawer, toast, confirm, fmtDate, onClose, onChanged }: any) {
+function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
+  const { Drawer, IconBtn, SkelRows, toast, confirm, fmtDate, stateColour } = ui;
   const [detail, setDetail] = useState<any | null>(null);
   const [versions, setVersions] = useState<any[] | null>(null);
   const [cells, setCells] = useState<any[] | null>(null);
@@ -109,53 +167,77 @@ function WorkerDetail({ api, name, Drawer, toast, confirm, fmtDate, onClose, onC
   };
 
   const ordered = useMemo(() => orderVersions(versions || []), [versions]);
-  const kv = (label: string, val: any) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
-    h('span', { className: 'text-zinc-500 shrink-0' }, label),
-    h('span', { className: 'text-zinc-200 font-mono truncate' }, val ?? h('span', { className: 'text-zinc-600' }, '—')));
-  const section = (title: string, body: any) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-4' },
-    h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-2' }, title), body);
-  const badge = (text: string, cls: string) => h('span', { className: `inline-flex items-center border px-2 py-0.5 text-[11px] ${cls}` }, text);
-  const stateCls = (s: string) => s === 'running' ? 'border-emerald-900 text-emerald-300' : s === 'stopped' ? 'border-zinc-700 text-zinc-300' : 'border-amber-900 text-amber-300';
-  const pulse = (w: number) => h('div', { className: 'h-3 rounded bg-zinc-800 animate-pulse', style: { width: w } });
+  const running = (cells || []).filter((c: any) => c.state === 'running').length;
+  const total = cells ? cells.length : (detail?.cells || []).length;
 
-  const body = h('div', { className: 'p-5 overflow-y-auto' },
-    err ? h('div', { className: 'text-[12px] text-red-400 mb-3' }, err) : null,
-    detail === null ? h('div', { className: 'space-y-2' }, pulse(260), pulse(200), pulse(180)) : h(React.Fragment, null,
-      kv('worker', name),
-      kv('script', detail?.script_name),
-      kv('active version', detail?.version),
-      kv('folder', detail?.prefix),
-      kv('cells', String((detail?.cells || []).length))),
-    section('versions', versions === null ? pulse(320) : ordered.length === 0
-      ? h('div', { className: 'text-[12px] text-zinc-500' }, 'nothing uploaded yet — `pt worker deploy` in the project uploads and activates the first version')
-      : h('table', { className: 'w-full text-[12.5px] data-table' },
-          h('thead', { className: 'text-zinc-500' }, h('tr', { className: 'text-left' },
-            h('th', { className: 'py-1 pr-3 font-normal' }, 'version'), h('th', { className: 'py-1 pr-3 font-normal' }, 'script'),
-            h('th', { className: 'py-1 pr-3 font-normal' }, 'size'), h('th', { className: 'py-1 pr-3 font-normal' }, 'uploaded'), h('th', { className: 'py-1 pr-3 font-normal text-right' }, ''))),
-          h('tbody', { className: 'divide-y divide-zinc-900' }, ordered.map((v: any) => h('tr', { key: v.version },
-            h('td', { className: 'py-1.5 pr-3 font-mono text-zinc-200' }, v.version),
-            h('td', { className: 'py-1.5 pr-3 font-mono text-zinc-400' }, v.script_name || '—'),
-            h('td', { className: 'py-1.5 pr-3 tabular-nums text-zinc-400' }, fmtBytes(v.bytes)),
-            h('td', { className: 'py-1.5 pr-3 text-zinc-400 whitespace-nowrap' }, v.uploaded_at ? (fmtDate ? fmtDate(v.uploaded_at) : v.uploaded_at) : '—'),
-            h('td', { className: 'py-1.5 pr-3 text-right' }, v.active
-              ? badge('active', 'border-emerald-900 text-emerald-300')
-              : h('button', { className: 'btn text-[12px]', disabled: !!busy, onClick: () => activate(v.version) }, busy === `activate:${v.version}` ? 'activating…' : 'activate'))))))),
-    section('cells', cells === null ? pulse(280) : cells.length === 0
-      ? h('div', { className: 'text-[12px] text-zinc-500' }, 'no cells — `POST /v1/sandboxes {"runtime":"cell","worker":"' + name + '"}` boots one from the active version')
-      : h('table', { className: 'w-full text-[12.5px] data-table' },
-          h('thead', { className: 'text-zinc-500' }, h('tr', { className: 'text-left' },
-            h('th', { className: 'py-1 pr-3 font-normal' }, 'cell'), h('th', { className: 'py-1 pr-3 font-normal' }, 'state'),
-            h('th', { className: 'py-1 pr-3 font-normal' }, 'created'), h('th', { className: 'py-1 pr-3 font-normal text-right' }, ''))),
-          h('tbody', { className: 'divide-y divide-zinc-900' }, cells.map((c: any) => h('tr', { key: c.id },
-            h('td', { className: 'py-1.5 pr-3 font-mono text-zinc-200' }, c.name ? h(React.Fragment, null, c.name, h('span', { className: 'text-zinc-600 ml-2 text-[11px]' }, c.id)) : c.id),
-            h('td', { className: 'py-1.5 pr-3' }, badge(c.state || '—', stateCls(c.state))),
-            h('td', { className: 'py-1.5 pr-3 text-zinc-400 whitespace-nowrap' }, c.created_at || c.createdAt ? (fmtDate ? fmtDate(c.created_at || c.createdAt) : (c.created_at || c.createdAt)) : '—'),
-            h('td', { className: 'py-1.5 pr-3 text-right whitespace-nowrap' },
-              c.state === 'running'
-                ? h('button', { className: 'btn text-[12px] mr-2', disabled: !!busy, onClick: () => cellAction(c, 'stop') }, busy === `stop:${c.id}` ? 'stopping…' : 'stop')
-                : h('button', { className: 'btn text-[12px] mr-2', disabled: !!busy || !['stopped', 'archived'].includes(c.state), onClick: () => cellAction(c, 'start') }, busy === `start:${c.id}` ? 'starting…' : 'start'),
-              h('button', { className: 'btn text-[12px] text-red-300', disabled: !!busy, onClick: () => cellAction(c, 'delete') }, busy === `delete:${c.id}` ? 'deleting…' : 'delete'))))))),
-    detail?.version && (cells || []).some((c: any) => c.state === 'running')
+  // The SandboxDetail drawer's own building blocks — same classes, same rhythm.
+  const kv = (label: string, val: any, opts?: { mono?: boolean }) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
+    h('span', { className: 'text-zinc-500 shrink-0' }, label),
+    h('span', { className: 'flex items-center min-w-0 justify-end ' + (opts?.mono ? 'font-mono text-zinc-300 text-[12px]' : 'text-zinc-200') },
+      h('span', { className: 'truncate' }, val ?? h('span', { className: 'text-zinc-600' }, '—'))));
+  const section = (title: string | null, body: any) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
+    title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
+  const skelLine = (w: number) => h('span', { className: 'skeleton skel-line', style: { width: w + 'px' } });
+  const table = (head: any[], body: any) => h('div', { className: 'frame overflow-x-auto' },
+    h('table', { className: 'w-full data-table' },
+      h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...head)),
+      h('tbody', { className: 'divide-y divide-zinc-900' }, body)));
+  const th = (label: string, right = false) => h('th', { key: label || '·', className: right ? 'text-right' : 'text-left' }, label);
+  const emptyRow = (cols: number, text: string) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
+
+  const body = h('div', null,
+    err ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err) : null,
+    detail === null
+      ? h('div', { className: 'space-y-3 py-1' }, skelLine(260), skelLine(200), skelLine(180), skelLine(220))
+      : h('div', null,
+          kv('worker', name, { mono: true }),
+          kv('script', detail?.script_name, { mono: true }),
+          kv('active version', detail?.version, { mono: true }),
+          kv('folder', detail?.prefix, { mono: true }),
+          kv('cells', h('span', { className: 'inline-flex items-center gap-1' },
+            h('span', { className: 'badge ' + (running > 0 ? stateColour('running') : stateColour('stopped')) }, `${running} running`),
+            h('span', { className: 'badge ' + stateColour('stopped') }, `${total} total`)))),
+
+    section('versions', table(
+      [th('version'), th('script'), th('size'), th('uploaded'), th('', true)],
+      versions === null
+        ? SkelRows([{ w: 150 }, { w: 120 }, { w: 60 }, { w: 130 }, { type: 'btns', n: 1, cls: 'text-right' }], 3)
+        : ordered.length === 0
+          ? emptyRow(5, 'nothing uploaded yet — `pt worker deploy` in the project uploads and activates the first version')
+          : ordered.map((v: any) => h('tr', { key: v.version },
+              h('td', { className: 'font-mono text-zinc-200 text-[13px]' }, v.version),
+              h('td', { className: 'font-mono text-zinc-400 text-[13px]' }, v.script_name || '—'),
+              h('td', { className: 'tabular-nums text-zinc-400 text-[13px] whitespace-nowrap' }, fmtBytes(v.bytes)),
+              h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap' }, v.uploaded_at ? (fmtDate ? fmtDate(v.uploaded_at) : v.uploaded_at) : h('span', { className: 'text-zinc-600' }, '—')),
+              h('td', { className: 'text-right whitespace-nowrap' }, v.active
+                ? h('span', { className: 'badge ' + stateColour('running') }, 'active')
+                : h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: () => activate(v.version) },
+                    busy === `activate:${v.version}` ? 'activating…' : 'activate')))))),
+
+    section('cells', table(
+      [th('cell'), th('state'), th('created'), th('actions', true)],
+      cells === null
+        ? SkelRows([{ w: 200 }, { type: 'badge' }, { w: 130 }, { type: 'btns', n: 2, cls: 'text-right' }], Math.max(1, Math.min(6, total || 2)))
+        : cells.length === 0
+          ? emptyRow(4, 'no cells — `POST /v1/sandboxes {"runtime":"cell","worker":"' + name + '"}` boots one from the active version')
+          : cells.map((c: any) => {
+              const isRunning = c.state === 'running';
+              const created = c.created_at || c.createdAt;
+              return h('tr', { key: c.id },
+                h('td', { className: 'text-[13px] max-w-[300px]' },
+                  h('div', { title: (c.name ? c.name + '  ·  ' : '') + c.id, className: 'truncate ' + (c.name ? 'text-zinc-100' : 'text-zinc-400 font-mono text-[12px]') }, c.name || c.id)),
+                h('td', null, h('span', { className: 'badge ' + stateColour(c.state) }, c.state || '?')),
+                h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, created ? (fmtDate ? fmtDate(created) : created) : h('span', { className: 'text-zinc-600' }, '—')),
+                // Start/stop toggle on EVERY row so the column never shifts, then
+                // delete — the Sandboxes list's action column, minus the terminal.
+                h('td', { className: 'text-right whitespace-nowrap' },
+                  isRunning
+                    ? h(IconBtn, { icon: 'pause',  label: busy === `stop:${c.id}` ? 'stopping…' : 'stop',  disabled: !!busy, onClick: () => cellAction(c, 'stop') })
+                    : h(IconBtn, { icon: 'resume', label: busy === `start:${c.id}` ? 'starting…' : (['stopped', 'archived'].includes(c.state) ? 'start' : `cannot start while ${c.state || 'in transition'}`), disabled: !!busy || !['stopped', 'archived'].includes(c.state), onClick: () => cellAction(c, 'start') }),
+                  h(IconBtn, { icon: 'trash', label: busy === `delete:${c.id}` ? 'deleting…' : 'delete', danger: true, disabled: !!busy, onClick: () => cellAction(c, 'delete') })));
+            }))),
+
+    detail?.version && running > 0
       ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'celld 0.3.0 reads the active version when a cell boots: after activating a new version, stop and start the cells above to load it.')
       : null,
   );

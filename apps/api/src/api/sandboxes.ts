@@ -41,6 +41,7 @@ import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpe
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
+import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
@@ -2111,8 +2112,10 @@ function assertAttachSetPlaceable(
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
-  // /exec on a cell, which has no shell and no vsock agent, would otherwise hang
-  // on a call into a guest that cannot answer it. See src/runtimeGate.ts.
+  // /exec on a cell, which is not a shell, would otherwise run an arbitrary
+  // command inside a guest whose only tenant-facing surface is HTTP. (The guest
+  // does run invm-agent — every rootfs gets one — which is what lets /:id/logs
+  // below read a fixed file without being /exec.) See src/runtimeGate.ts.
   //
   // ONE middleware rather than fifteen route edits, because the route that gets
   // forgotten is the one that hangs. It costs no extra database read: it goes
@@ -3864,6 +3867,66 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
     await audit(auth, 'sandbox.exec', id, c);
     return c.json({ result: cmd.result, error: cmd.errorMessage });
+  })
+
+  // ── guest logs ─────────────────────────────────────────────────────────
+  //
+  //   GET /:id/logs?source=<name>&tail=N
+  //
+  // Tails a log file the PLATFORM knows about inside the guest — the table is
+  // src/sandboxLogs.ts, keyed by runtime. For a cell that is celld's own log
+  // (`celld`, the file the Worker's runtime writes) and the boot supervisor's
+  // (`boot`); for a microVM it is pt-app's (`app`).
+  //
+  // This is not /exec with a fixed command, and it is deliberately NOT gated on
+  // the exec capability: a cell declares exec:false because "a cell is not a
+  // shell", yet the one time a cell was `running` and answering 502 for 95
+  // minutes (dev, 2026-09-05) the only explanation was in its guest log, which
+  // nothing could read without stopping it and loop-mounting the rootfs on the
+  // host. The caller names a source; the path, the command and the ceiling are
+  // ours. Every guest runs invm-agent whatever its runtime (template-from-docker
+  // injects it into every rootfs), so the transport is the vsock exec the files
+  // routes already use.
+  //
+  // Not bumpActivity: reading a log is observation, and a dashboard polling this
+  // must not keep an idle cell awake.
+  .get('/:id/logs', async (c) => {
+    const { sbx, auth, id } = await loadSbxCached(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const resolved = resolveLogSource(sbx.runtime, c.req.query('source'));
+    if (!resolved.ok) {
+      if (resolved.reason === 'unsupported_runtime') {
+        return err(c, 501, 'runtime_capability_unsupported',
+          `runtime '${resolved.runtime}' has no guest log this route knows how to read`,
+          { runtime: resolved.runtime, capability: 'logs', sources: [] });
+      }
+      return err(c, 400, 'bad_request',
+        `unknown log source for runtime '${resolved.runtime}'; one of: ${resolved.sources.join(', ')}`,
+        { sources: resolved.sources });
+    }
+    const tail = parseTailQuery(c.req.query('tail'));
+    if (tail === null) return err(c, 400, 'bad_request', `tail must be an integer between 1 and ${MAX_TAIL}`);
+    // A stopped sandbox's log is on its disk and nothing in the guest can read
+    // it. For a cell, start is a cold boot of ~2 s and both files are opened for
+    // APPEND by celld-boot.sh, so the history survives the restart.
+    if (sbx.state !== 'running') {
+      return err(c, 409, 'sandbox_not_running', 'sandbox not running — start it to read its guest logs', { state: sbx.state });
+    }
+    if (execFlood(id, auth)) return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox');
+
+    let r: Awaited<ReturnType<typeof execInvm>>;
+    try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
+    catch (e: any) { return guestTransportError(c, e); }
+    const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
+    if (r.exit_code === LOG_MISSING_EXIT) {
+      return c.json({ ...base, exists: false, lines: [], truncated: false });
+    }
+    if (!r.ok || (r.exit_code ?? 0) !== 0) {
+      return err(c, 502, 'guest_command_failed',
+        `could not read ${resolved.path} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr ?? r.error ?? '').trim().slice(0, 300)}`);
+    }
+    const { lines, truncated } = parseLogTail(r.stdout ?? '', tail);
+    return c.json({ ...base, exists: true, lines, truncated });
   })
 
   // ── managed processes ──────────────────────────────────────────────────

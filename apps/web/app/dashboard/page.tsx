@@ -10701,7 +10701,10 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, EmptyState, EaArt, IconBtn, Drawer } });
+    // The Sandboxes list's own primitives, handed over so the two lists cannot
+    // drift apart: search box, skeleton rows + remembered row count, the badge
+    // tone map, the client-side pager, and the shared Drawer.
+    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer } });
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled

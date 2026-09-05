@@ -128,6 +128,18 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['stdout', 'stderr', 'stdout_offset', 'stderr_offset', 'stdout_dropped', 'stderr_dropped', 'running', 'exit_code'],
   },
+  SandboxLogs: {
+    type: 'object',
+    properties: {
+      source: { type: 'string', description: 'The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app.' },
+      path: { type: 'string', description: 'Where that log lives inside the guest.' },
+      sources: { type: 'array', items: { type: 'string' }, description: "Every source this sandbox's runtime offers, so a client can build its tabs from one call." },
+      exists: { type: 'boolean', description: 'false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty.' },
+      lines: { type: 'array', items: { type: 'string' }, description: 'The last ?tail= lines (default 200, max 2000), oldest first, without line terminators.' },
+      truncated: { type: 'boolean', description: 'The file has more lines than were returned.' },
+    },
+    required: ['source', 'path', 'sources', 'exists', 'lines', 'truncated'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -1063,6 +1075,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
+  'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {
       type: 'object',
@@ -1262,6 +1275,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/sandboxes/{id}/files/mkdir': [q('path', 'string', true), q('mode')],
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
+  'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),
