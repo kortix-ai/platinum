@@ -18,6 +18,25 @@ export type ClientSocket = {
   close(code?: number, reason?: string): unknown;
 };
 
+/**
+ * What a proxy sends the client when its upstream closed with `code`.
+ *
+ * RFC 6455 §7.4.1 has codes a socket can REPORT but no frame may CARRY: 1005
+ * (no status present) and 1006 (abnormal closure). Relaying them verbatim looks
+ * like it works — Bun raises nothing — but the client receives a plain 1000
+ * with an empty reason (measured 2026-09-05: `ws.close(1006, 'Connection
+ * ended')` arrives as code 1000, reason ""). So a guest that DIED looked to its
+ * client exactly like a guest that hung up politely, and a client that
+ * reconnects only on abnormal closes did not reconnect. Made explicit instead:
+ * an abnormal loss is 1011 and a no-status close is 1001, both naming the
+ * original code, so the truth survives the hop.
+ */
+export function relayedClose(code: number | undefined, reason: string | undefined, fallbackReason: string): { code: number; reason: string } {
+  if (code === 1006) return { code: 1011, reason: `upstream connection lost (1006${reason ? ': ' + reason : ''})` };
+  if (code === 1005 || !code) return { code: 1001, reason: 'upstream closed without a status (1005)' };
+  return { code, reason: reason || fallbackReason };
+}
+
 export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (line: string) => void }) {
   const log = opts.log ?? ((l: string) => console.log(l));
   return {
@@ -51,8 +70,11 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
       });
       upstream.addEventListener('close', (ev: CloseEvent) => {
         // The guest's close reaches the client with ITS code, so a client can
-        // tell a normal close from a restart from a policy close.
-        try { ws.close(ev.code || 1000, ev.reason || 'upstream closed'); } catch {}
+        // tell a normal close from a restart from a policy close — except the
+        // codes no frame may carry, which relayedClose() makes explicit.
+        const c = relayedClose(ev.code, ev.reason, 'upstream closed');
+        log(`[edge-ws] upstream closed ${ev.code} ${ev.reason} → client ${c.code}`);
+        try { ws.close(c.code, c.reason); } catch {}
       });
       upstream.addEventListener('error', (ev: any) => {
         log(`[edge-ws] upstream err: ${ev?.message ?? 'unknown'}`);

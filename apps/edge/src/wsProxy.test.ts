@@ -1,6 +1,6 @@
 // The edge's WebSocket proxy against a fake upstream that counts its sockets.
 import { test, expect } from 'bun:test';
-import { makeWsProxyHandlers, type ClientSocket, type WsProxyData } from './wsProxy';
+import { makeWsProxyHandlers, relayedClose, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
 const upstream = Bun.serve<{ path: string }>({
@@ -11,7 +11,11 @@ const upstream = Bun.serve<{ path: string }>({
     return srv.upgrade(req, { data: { path: p } }) ? undefined : new Response('no upgrade', { status: 500 });
   },
   websocket: {
-    open(ws) { seen.open++; if (ws.data.path === '/close-4001') ws.close(4001, 'policy'); },
+    open(ws) {
+      seen.open++;
+      if (ws.data.path === '/close-4001') ws.close(4001, 'policy');
+      if (ws.data.path === '/drop') setTimeout(() => ws.terminate(), 50);   // the guest dies: no close frame at all
+    },
     message(ws, m) { seen.messages.push(String(m)); ws.send(`echo:${m}`); },
     close(_ws, code) { seen.closed++; seen.closeCodes.push(code); },
   },
@@ -67,4 +71,17 @@ test('a client that floods before the upstream opens is closed with 1009 and its
   expect(ws.closed?.[0]).toBe(1009);
   await settle();
   expect(seen.open - before.open).toBe(seen.closed - before.closed);
+});
+
+test('an upstream that dies without a close frame reaches the client as 1011 naming 1006 — not as a polite 1000', async () => {
+  const ws = client('/drop'); h.open(ws); await settle();
+  expect(ws.closed?.[0]).toBe(1011);
+  expect(ws.closed?.[1]).toContain('1006');
+});
+
+test('relayedClose: 1005 becomes 1001 with the original named; sendable codes pass through with their reason', () => {
+  expect(relayedClose(1005, '', 'x')).toEqual({ code: 1001, reason: 'upstream closed without a status (1005)' });
+  expect(relayedClose(undefined, undefined, 'x').code).toBe(1001);
+  expect(relayedClose(1012, 'server restarting', 'x')).toEqual({ code: 1012, reason: 'server restarting' });
+  expect(relayedClose(1000, '', 'upstream closed')).toEqual({ code: 1000, reason: 'upstream closed' });
 });

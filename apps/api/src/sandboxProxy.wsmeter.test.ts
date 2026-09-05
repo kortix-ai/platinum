@@ -7,13 +7,18 @@
 // listens first.
 import { test, expect } from 'bun:test';
 
-const edge = Bun.serve({
+const edge = Bun.serve<{ drop?: boolean }>({
   port: 0, hostname: '127.0.0.1',
   fetch(req, srv) {
-    if (new URL(req.url).pathname === '/ws-ok') return srv.upgrade(req) ? undefined : new Response('no upgrade', { status: 500 });
+    if (new URL(req.url).pathname === '/ws-ok') return srv.upgrade(req, { data: {} }) ? undefined : new Response('no upgrade', { status: 500 });
+    if (new URL(req.url).pathname === '/ws-drop') return srv.upgrade(req, { data: { drop: true } }) ? undefined : new Response('no upgrade', { status: 500 });
     return new Response('token-required', { status: 404, headers: { 'x-pt-edge-verdict': 'token-required' } });
   },
-  websocket: { message() {}, open() { edgeSockets.open++; }, close() { edgeSockets.closed++; } },
+  websocket: {
+    message() {},
+    open(ws) { edgeSockets.open++; if (ws.data?.drop) setTimeout(() => ws.terminate(), 50); },   // the edge dies mid-connection: no close frame
+    close() { edgeSockets.closed++; },
+  },
 });
 const edgeSockets = { open: 0, closed: 0 };   // what the host edge sees: one upstream per client, closed when the client goes
 process.env.PT_EDGE_PORT = String(edge.port);
@@ -68,4 +73,12 @@ test('…and a client that leaves while the upstream is still connecting leaves 
   await settle();
   expect(edgeSockets.open - before.open).toBe(edgeSockets.closed - before.closed);   // whatever opened, closed
   expect([WebSocket.CLOSING, WebSocket.CLOSED]).toContain(ws.data.upstream?.readyState);
+});
+
+test('an edge-side socket that dies without a close frame reaches the client as 1011 naming 1006 — not as a polite 1000', async () => {
+  const ws = fakeClientWs('/ws-drop', 'sbx_WSMETER_DROP');
+  openSandboxProxyUpstream(ws);
+  await settle();
+  expect(ws.closed?.[0]).toBe(1011);
+  expect(ws.closed?.[1]).toContain('1006');
 });
