@@ -685,7 +685,8 @@ func main() {
 		log.Printf("[secrets] process hardening incomplete: %v — org secrets will not be armed on this host", err)
 	}
 	if publicIP == "" {
-		publicIP = detectPublicIP()
+		// Tried three times, then the last known address — see publicip.go.
+		publicIP = resolvePublicIP(detectPublicIP, filepath.Join(dataRoot, "public-ip"), 3, 2*time.Second)
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s family=%q", agentVersion, hostID, region, zone, publicIP, hostFamily)
 

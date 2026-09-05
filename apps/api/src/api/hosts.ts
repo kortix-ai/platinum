@@ -1196,7 +1196,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
-        publicIp: body.publicIp, internalIp: body.internalIp,
+        // An EMPTY address never overwrites a known one. A host that could not
+        // learn its public IP at boot (PUBLIC_IP unset, one failed 5 s detection
+        // call) registers with '' — and used to blank the address the row
+        // already had, after which its vsock cert failed (SAN not within the
+        // registered IPs) and the fleet deploy's read-back gate found 0 rows
+        // for the host. Measured on the dev fleet 2026-09-05 12:30Z.
+        publicIp: sql`CASE WHEN ${body.publicIp ?? ''}::text = '' THEN ${hosts.publicIp} ELSE ${body.publicIp ?? ''}::text END`,
+        internalIp: sql`CASE WHEN ${body.internalIp ?? ''}::text = '' THEN ${hosts.internalIp} ELSE ${body.internalIp ?? ''}::text END`,
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
         // Transition installing → verifying when host-agent finally
