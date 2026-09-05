@@ -15,3 +15,14 @@ export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 export function edgeVerdict(body: string, status: number, reason: string, headers: Record<string, string> = {}): Response {
   return new Response(body, { status, headers: { ...headers, [EDGE_VERDICT_HEADER]: reason } });
 }
+
+/**
+ * A header the sandbox's own response may not carry through the edge. The
+ * verdict header means "the edge answered this itself"; an app that set it on
+ * its 200s would make every one of its requests free at the control plane's
+ * meter. It is the edge's to set, so it is stripped from anything the sandbox
+ * sends back.
+ */
+export function isEdgeOnlyResponseHeader(lowerName: string): boolean {
+  return lowerName === EDGE_VERDICT_HEADER;
+}
