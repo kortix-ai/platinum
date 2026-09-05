@@ -83,20 +83,89 @@ func setVMs(t *testing.T, entries ...*vmEntry) {
 	})
 }
 
+// A healthy host as the CURRENT install script leaves it: peer set, peer accept
+// ahead of the drop, then the drop.
 const bridgeTableJSON = `{"nftables":[
  {"table":{"family":"bridge","name":"pt_l2_v1"}},
  {"set":{"family":"bridge","name":"tap_ip","table":"pt_l2_v1","type":["ifname","ipv4_addr"],"elem":[]}},
+ {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],"elem":[]}},
+ {"set":{"family":"bridge","name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]}},
+ {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300}},
+ {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200}},
+ {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[{"match":{"op":"==","left":{"concat":[{"meta":{"key":"iifname"}},{"meta":{"key":"oifname"}}]},"right":"@peer_pairs"}},{"counter":"c_peer"},{"accept":null}]}},
+ {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[{"counter":"c_xtenant"},{"drop":null}]}}
+]}`
+
+const filterTableJSON = `{"nftables":[
+ {"table":{"family":"inet","name":"platinum_filter"}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
+ {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"concat":[{"payload":{"protocol":"ip","field":"saddr"}},{"payload":{"protocol":"ip","field":"daddr"}}]},"right":"@peer_ips"}},{"counter":"c_peer_routed"},{"accept":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
+]}`
+
+// The same tables as a host installed BEFORE peering has them: tap sets, the
+// chains, the drop — and no peer set, no peer accept. dev looked like this on
+// 2026-09-04 while every check passed and every `add element … peer_pairs`
+// failed with "No such file or directory".
+const prePeeringBridgeJSON = `{"nftables":[
+ {"table":{"family":"bridge","name":"pt_l2_v1"}},
+ {"set":{"family":"bridge","name":"tap_ip","table":"pt_l2_v1","type":["ifname","ipv4_addr"],"elem":[{"concat":["pt-tap-1","10.42.0.5"]}]}},
  {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],"elem":[]}},
  {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300}},
  {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200}},
  {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[{"counter":"c_xtenant"},{"drop":null}]}}
 ]}`
 
-const filterTableJSON = `{"nftables":[
+const prePeeringFilterJSON = `{"nftables":[
  {"table":{"family":"inet","name":"platinum_filter"}},
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
  {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
 ]}`
+
+// A host whose ruleset predates peering must get BOTH install scripts
+// re-applied — by script (which flushes the chain and re-adds accept-then-drop),
+// never by deleting the table, which would throw away every tap_ip/tap_mac
+// element and disarm anti-spoof for nothing. The readback after each apply is
+// the current healthy shape, and the whole thing must then verify.
+func TestEnsureL2IsolationReappliesOnPrePeeringRuleset(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = prePeeringBridgeJSON
+	r.tables["inet platinum_filter"] = prePeeringFilterJSON
+	runNftScript = func(script string) ([]byte, error) {
+		r.scripts = append(r.scripts, script)
+		// nft applied the script: the readback now shows the current shape.
+		if strings.Contains(script, "add table bridge pt_l2_v1") {
+			r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+		}
+		if strings.Contains(script, "add table inet platinum_filter") {
+			r.tables["inet platinum_filter"] = filterTableJSON
+		}
+		return nil, nil
+	}
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatalf("pre-peering host must converge in one pass, got %v (scripts=%d cmds=%v)", err, len(r.scripts), r.cmds)
+	}
+	all := r.allScripts()
+	for _, want := range []string{
+		"add set bridge pt_l2_v1 peer_pairs { type ifname . ifname ; }",
+		"flush chain bridge pt_l2_v1 xtenant",
+		"add set inet platinum_filter peer_ips { type ipv4_addr . ipv4_addr ; }",
+		"flush chain inet platinum_filter pt_xtenant",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("re-apply must include %q, scripts:\n%s", want, all)
+		}
+	}
+	joined := strings.Join(r.cmds, "|")
+	if strings.Contains(joined, "delete table bridge pt_l2_v1") || strings.Contains(joined, "delete chain inet platinum_filter pt_xtenant") {
+		t.Fatalf("a missing peer set is not schema drift; nothing may be deleted, cmds=%v", r.cmds)
+	}
+	if len(r.scripts) != 2 {
+		t.Fatalf("want exactly one L2 and one L3 apply, got %d", len(r.scripts))
+	}
+}
 
 // Healthy host: verify-first means no transaction at all. This runs every 30s
 // on every host forever, so a churning re-apply would be a real cost.
