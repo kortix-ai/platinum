@@ -36,7 +36,13 @@ const create = (template: string) => app.request('/v1/sandboxes', {
   body: JSON.stringify({ template, cpu: 1, ram_mb: 512, disk_gb: 2 }),
 });
 const hostOf = async (id: string) => (await pg!`SELECT host_id FROM sandboxes WHERE id = ${id}`)[0]?.host_id as string | null;
-const setAllocated = (host: string, ramMb: number) => pg!`UPDATE hosts SET ram_allocated_mb = ${ramMb} WHERE id = ${host}`;
+// Fullness is expressed through ram_total_mb against the LIVE boxes this file
+// creates, never by writing the allocation counter: scheduleOnHost now
+// recomputes a refused host's counter from its live rows before it gives up
+// (sandboxes.pinned-recompute.int.test.ts), so a counter that says "full" with
+// no boxes behind it is exactly the leak it repairs — and this test would then
+// be asserting the bug it used to simulate.
+const setTotal = (host: string, ramMb: number) => pg!`UPDATE hosts SET ram_total_mb = ${ramMb} WHERE id = ${host}`;
 const readyHost = async (id: string) => {
   await pg!`UPDATE hosts SET cpu_total = 40, ram_total_mb = ${RAM_TOTAL}, disk_total_gb = 500, ram_allocated_mb = 0, cpu_allocated = 0, disk_allocated_gb = 0,
                              metadata = ${pg!.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })}
@@ -76,20 +82,25 @@ dbTest('six creates from a PINNED template all land on its host while an identic
 });
 
 dbTest('a PINNED template is still placed on its host above the new-placement RAM reserve — the pin takes the raw ceiling, not the 0.8 line', async () => {
-  await setAllocated(A, Math.floor(RAM_TOTAL * 0.8) + 1);   // schedule() would now exclude A; only B is free for NEW placement
+  // Six live 512 MB boxes hold 3072 MB. Shrink A to 3600 MB: 3072 > 0.8 × 3600 = 2880,
+  // so schedule() excludes A for NEW placement; 3600 − 3072 = 528 ≥ 512, so the
+  // pinned path's raw ceiling still admits one more.
+  await setTotal(A, 3600);
   const res = await create(PINNED);
   expect(res.status, await res.clone().text()).toBe(201);
   expect(await hostOf((await res.json() as any).id)).toBe(A);
 });
 
-dbTest('an UPLOADED template (manifest set) is free: with its builder above the reserve it is placed on the other host', async () => {
+dbTest('an UPLOADED template (manifest set) is free: with A above the reserve (3584 of 3600 MB live) it is placed on the other host', async () => {
   const res = await create(UPLOADED);
   expect(res.status, await res.clone().text()).toBe(201);
   expect(await hostOf((await res.json() as any).id)).toBe(B);
 });
 
 dbTest('a PINNED template whose host is FULL is refused with pinned_host, never placed on the host that has room', async () => {
-  await setAllocated(A, RAM_TOTAL);
+  // Seven live boxes now hold 3584 of A's 3600 MB: 16 MB free, and every one of
+  // them is a real row, so the recompute answers 3584 again.
+  expect(Number((await pg!`SELECT ram_allocated_mb FROM hosts WHERE id = ${A}`)[0].ram_allocated_mb)).toBe(3584);
   const res = await create(PINNED);
   expect(res.status, await res.clone().text()).toBe(503);
   const body = await res.json() as any;

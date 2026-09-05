@@ -724,6 +724,9 @@ export async function scheduleOnHost(
     requiredVsockCid?: number | null;
     // See schedule().runtime. Omitted = 'microvm'.
     runtime?: string | null;
+    // See schedule(): the row being (re)placed is excluded from the inline
+    // capacity recompute so its own stale allocation cannot be counted twice.
+    capacityReconcileExcludeSandboxId?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -732,7 +735,7 @@ export async function scheduleOnHost(
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
   const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
-  const upd = await dbOrTx.execute(sql`
+  const attempt = () => dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
            ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
@@ -779,6 +782,21 @@ export async function scheduleOnHost(
        )` : sql`true`}
      RETURNING id
   `);
+  let upd = await attempt();
+  if (!(upd as any[])[0]) {
+    // The same zero-recovery-window rule schedule() applies: a refusal may be a
+    // LEAKED allocation (a delete whose completion never arrived, a burst whose
+    // release had not landed), not a full host. Recompute the counters from the
+    // live rows, then run the SAME attempt once more. Measured 2026-09-05 in
+    // sandboxes.delete-releases-capacity.int.test.ts: with the release disabled
+    // a FREE template's next create fit (schedule() recomputes) while a PINNED
+    // template's stayed 503 until the 10 s reconciler — two recovery windows
+    // for one leak. A live box's allocation is not touched by the recompute, so
+    // a genuinely full host is still refused (claimed in
+    // sandboxes.pinned-recompute.int.test.ts).
+    await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
+    upd = await attempt();
+  }
   if (!(upd as any[])[0]) return null;
   const vsockCid = req.requiredVsockCid ?? await allocVsockCid(hostId, tx);
   return { hostId, vsockCid };
