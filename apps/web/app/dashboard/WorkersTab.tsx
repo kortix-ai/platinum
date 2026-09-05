@@ -42,6 +42,8 @@ export function filterWorkers(rows: any[], query: string): any[] {
 
 const fmtBytes = (n: any) => (typeof n !== 'number' ? '—' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+/** A command or literal inside a sentence — the dashboard's inline code, never backticks in prose. */
+const code = (s: string) => h('code', { className: 'font-mono text-[12px] text-zinc-300 bg-zinc-900 px-1 py-0.5' }, s);
 
 // ── cell logs — GET /v1/sandboxes/{id}/logs ──────────────────────────────
 // The route's own bounds (apps/api/src/sandboxLogs.ts: DEFAULT_TAIL, MAX_TAIL).
@@ -66,6 +68,27 @@ export function logsQuery(source?: string | null, tail?: number | string | null)
   const n = Number.isFinite(raw) ? Math.min(LOG_TAIL_MAX, Math.max(1, Math.floor(raw))) : LOG_TAIL_DEFAULT;
   return (src ? `?source=${encodeURIComponent(src)}&` : '?') + `tail=${n}`;
 }
+
+/**
+ * The sandbox drawer's workspace tabs, by what the box can do. A cell (runtime
+ * 'cell') has no terminal, files, volumes or snapshots — the runtime gate answers
+ * 501 for those routes — so it gets Logs where Terminal would be and nothing
+ * that would 501. Mobile prepends Overview (the details column becomes a tab).
+ */
+export function detailTabs(o: { isCell: boolean; mobile: boolean; volumesEnabled: boolean }): { id: string; label: string }[] {
+  return [
+    o.mobile ? { id: 'overview', label: 'Overview' } : null,
+    ...(o.isCell
+      ? [{ id: 'logs', label: 'Logs' }]
+      : [{ id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' }]),
+    o.volumesEnabled && !o.isCell ? { id: 'volumes', label: 'Volumes' } : null,
+    { id: 'ports', label: 'Network' },
+    o.isCell ? null : { id: 'snapshots', label: 'Snapshots' },
+    { id: 'settings', label: 'Settings' },
+  ].filter(Boolean) as { id: string; label: string }[];
+}
+/** The tab a freshly opened drawer shows: the details on a phone, else the thing the box is for. */
+export const defaultDetailTab = (o: { isCell: boolean; mobile: boolean }): string => (o.mobile ? 'overview' : o.isCell ? 'logs' : 'terminal');
 
 /** Whether a 409's `state` is one the start action can act on. */
 export const canStartFrom = (state: any) => ['stopped', 'archived'].includes(String(state ?? 'stopped'));
@@ -131,13 +154,12 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
 
   return h(React.Fragment, null,
     // Toolbar — the Sandboxes row: full-width search, then the controls. There is
-    // no "+ New worker": a worker is created by `pt worker deploy`, so that hint
-    // sits where the primary button would.
+    // no "+ New worker": a worker is created by deploying a project (the empty
+    // state below shows the command); nothing else sits where the button would.
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-[260px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search workers…' }),
       ),
-      h('span', { className: 'text-[12px] text-zinc-500 whitespace-nowrap hidden sm:inline' }, 'deploy with `pt worker deploy` — no storage credentials'),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
     ),
 
@@ -162,7 +184,11 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
                     ? h(EmptyState, {
                         art: EaArt.radar(),
                         title: 'No workers yet.',
-                        hint: '`pt worker deploy` in a wrangler project creates the first one; a cell created with `worker: <name>` boots from it.',
+                        // Commands are <code>, never backticks in prose: the old hint rendered
+                        // the backticks literally.
+                        hint: h(React.Fragment, null,
+                          'Run ', code('pt worker deploy'), ' in a wrangler project. It uploads the bundle through the API and activates it.',
+                          h('br'), 'A cell created with ', code('worker: <name>'), ' boots from that worker.'),
                       })
                     : h('span', { className: 'text-zinc-500' }, 'no matches'),
                 ))
@@ -252,7 +278,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
       h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...head)),
       h('tbody', { className: 'divide-y divide-zinc-900' }, body)));
   const th = (label: string, right = false) => h('th', { key: label || '·', className: right ? 'text-right' : 'text-left' }, label);
-  const emptyRow = (cols: number, text: string) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
+  const emptyRow = (cols: number, text: any) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
 
   const body = h('div', null,
     err ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err) : null,
@@ -272,7 +298,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
       versions === null
         ? SkelRows([{ w: 150 }, { w: 120 }, { w: 60 }, { w: 130 }, { type: 'btns', n: 1, cls: 'text-right' }], 3)
         : ordered.length === 0
-          ? emptyRow(5, 'nothing uploaded yet — `pt worker deploy` in the project uploads and activates the first version')
+          ? emptyRow(5, h(React.Fragment, null, 'nothing uploaded yet — ', code('pt worker deploy'), ' in the project uploads and activates the first version'))
           : ordered.map((v: any) => h('tr', { key: v.version },
               h('td', { className: 'font-mono text-zinc-200 text-[13px]' }, v.version),
               h('td', { className: 'font-mono text-zinc-400 text-[13px]' }, v.script_name || '—'),
@@ -288,7 +314,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
       cells === null
         ? SkelRows([{ w: 200 }, { type: 'badge' }, { w: 130 }, { type: 'btns', n: 3, cls: 'text-right' }], Math.max(1, Math.min(6, total || 2)))
         : cells.length === 0
-          ? emptyRow(4, 'no cells — `POST /v1/sandboxes {"runtime":"cell","worker":"' + name + '"}` boots one from the active version')
+          ? emptyRow(4, h(React.Fragment, null, 'no cells — ', code(`POST /v1/sandboxes {"runtime":"cell","worker":"${name}"}`), ' boots one from the active version'))
           : cells.map((c: any) => {
               const isRunning = c.state === 'running';
               const created = c.created_at || c.createdAt;
@@ -302,7 +328,12 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
                 // log read where its terminal sits. Logs stays enabled on a stopped
                 // cell: the panel says so and offers the start.
                 h('td', { className: 'text-right whitespace-nowrap' },
-                  h(IconBtn, { icon: 'scroll', label: logsFor === c.id ? 'logs (open below)' : 'logs', onClick: () => setLogsFor(c.id) }),
+                  // A labelled button, not an icon: the log read is the one thing an
+                  // operator opens a cell for (a cell has no terminal), so it is named.
+                  h('button', {
+                    type: 'button', className: 'btn-secondary text-[12px] mr-1', 'aria-pressed': logsFor === c.id,
+                    title: 'read this cell\'s celld and boot logs below', onClick: () => setLogsFor(logsFor === c.id ? null : c.id),
+                  }, logsFor === c.id ? 'logs ▾' : 'logs'),
                   isRunning
                     ? h(IconBtn, { icon: 'pause',  label: busy === `stop:${c.id}` ? 'stopping…' : 'stop',  disabled: !!busy, onClick: () => cellAction(c, 'stop') })
                     : h(IconBtn, { icon: 'resume', label: busy === `start:${c.id}` ? 'starting…' : (['stopped', 'archived'].includes(c.state) ? 'start' : `cannot start while ${c.state || 'in transition'}`), disabled: !!busy || !['stopped', 'archived'].includes(c.state), onClick: () => cellAction(c, 'start') }),
@@ -331,7 +362,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
 // bottom. Source tabs and the tail are the shared Segmented; refresh is a
 // click, auto-refresh (5 s) is off by default — reading a log does not keep an
 // idle cell awake, so nothing here polls unless asked to.
-function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
+export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
   const { Segmented, IconBtn } = ui;
   const [source, setSource] = useState<string | null>(null);   // null → the server's default (celld for a cell)
   const [tail, setTail] = useState<number>(LOG_TAIL_DEFAULT);

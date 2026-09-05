@@ -5,7 +5,76 @@
 // on `bun:test`).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { orderVersions, activationHint, filterWorkers } from '../app/dashboard/WorkersTab';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { orderVersions, activationHint, filterWorkers, detailTabs, defaultDetailTab } from '../app/dashboard/WorkersTab';
+
+// THE DRAWER DOES NOT OFFER A CELL WHAT ANSWERS 501. A cell has no terminal,
+// files, volumes or snapshots (runtimeGate.int.test.ts pins the 501s); until
+// 2026-09-05 the sandbox drawer opened every cell on a Terminal tab that could
+// only fail, and its logs — the one thing an operator opens a cell for — were
+// reachable from the Workers tab alone (owner: "i told you if we have some
+// access like logs or console for the cell thing").
+test('a cell\'s drawer opens on Logs and lists nothing that 501s; a microVM keeps Terminal/Files/Snapshots', () => {
+  const ids = (o: Parameters<typeof detailTabs>[0]) => detailTabs(o).map((t) => t.id);
+  assert.deepEqual(ids({ isCell: true, mobile: false, volumesEnabled: true }), ['logs', 'ports', 'settings']);
+  assert.deepEqual(ids({ isCell: false, mobile: false, volumesEnabled: true }), ['terminal', 'files', 'volumes', 'ports', 'snapshots', 'settings']);
+  assert.deepEqual(ids({ isCell: false, mobile: false, volumesEnabled: false }), ['terminal', 'files', 'ports', 'snapshots', 'settings']);
+  assert.deepEqual(ids({ isCell: true, mobile: true, volumesEnabled: true }), ['overview', 'logs', 'ports', 'settings']);
+  assert.equal(defaultDetailTab({ isCell: true, mobile: false }), 'logs');
+  assert.equal(defaultDetailTab({ isCell: false, mobile: false }), 'terminal');
+  assert.equal(defaultDetailTab({ isCell: true, mobile: true }), 'overview');
+});
+
+// COPY IS NOT MARKDOWN. The tab once wrote 'deploy with `pt worker deploy` — no
+// storage credentials' into a <span>, so the dashboard showed the backticks
+// (owner, 2026-09-05: "wtf is this ass text"). A command inside a sentence is a
+// <code> element (the `code()` helper); a backtick inside a quoted string
+// literal is the bug reintroduced. Template literals are not quoted strings
+// and are untouched by this.
+/** Every '…' / "…" string literal in a TS source, with its line — template literals (and the
+ *  quotes inside their `${…}`) and `//` comments are skipped, so only real quoted prose is judged. */
+export function quotedLiterals(src: string): { line: number; text: string }[] {
+  const out: { line: number; text: string }[] = [];
+  let i = 0, line = 1;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '\n') { line++; i++; continue; }
+    if (c === '/' && src[i + 1] === '/') { while (i < src.length && src[i] !== '\n') i++; continue; }
+    if (c === '/' && src[i + 1] === '*') { const e = src.indexOf('*/', i + 2); const chunk = src.slice(i, e < 0 ? src.length : e + 2); line += chunk.split('\n').length - 1; i += chunk.length; continue; }
+    if (c === '`') {                       // template literal: skip it, including nested `${ … }` expressions
+      i++; let depth = 0;
+      while (i < src.length) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === '\n') line++;
+        if (depth === 0 && src[i] === '`') { i++; break; }
+        if (src[i] === '$' && src[i + 1] === '{') { depth++; i += 2; continue; }
+        if (depth > 0 && src[i] === '}') { depth--; i++; continue; }
+        i++;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      const start = line; let j = i + 1, text = '';
+      while (j < src.length && src[j] !== c && src[j] !== '\n') { if (src[j] === '\\') { text += src[j + 1] ?? ''; j += 2; continue; } text += src[j++]; }
+      out.push({ line: start, text }); i = j + 1; continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+test('no user-facing string in WorkersTab carries a backtick — commands render as <code>', () => {
+  const src = readFileSync(resolve(import.meta.dirname, '../app/dashboard/WorkersTab.tsx'), 'utf8');
+  const offenders = quotedLiterals(src).filter((s) => s.text.includes('`')).map((s) => `${s.line}: ${s.text.slice(0, 90)}`);
+  assert.deepEqual(offenders, [], `backticks inside quoted prose:\n${offenders.join('\n')}`);
+  assert.ok(src.includes("h('code', {"), 'the <code> helper is how a command is rendered');
+});
+
+test('quotedLiterals judges quoted strings only — template literals and comments are not prose', () => {
+  const sample = "const a = 'x `y` z';\n// 'commented `tick`'\nconst t = `tpl ${plural(n, 'line')} \\`esc\\``;\nconst b = \"ok\";";
+  assert.deepEqual(quotedLiterals(sample), [{ line: 1, text: 'x `y` z' }, { line: 4, text: 'ok' }]);
+});
 
 test('versions list newest first; on equal timestamps the active version comes first', () => {
   const out = orderVersions([
