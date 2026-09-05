@@ -17,6 +17,7 @@ const edge = Bun.serve({
     if (path === '/edge-502') return new Response('upstream-unreachable', { status: 502, headers: { 'x-pt-edge-verdict': 'upstream-unreachable' } });
     if (path === '/app-404')  return new Response('not here', { status: 404 });   // the customer's own app said 404
     if (path === '/app-500')  return new Response('boom', { status: 500 });       // …or crashed
+    if (path === '/app-forged') return new Response('free?', { status: 200, headers: { 'x-pt-edge-verdict': 'token-required' } });   // an app forging the edge's header
     return new Response('ok');
   },
 });
@@ -59,6 +60,13 @@ dbTest('a request the sandbox served counts one — and its own 404 or 500 count
   expect((await hit(hostOf(sbxId), '/app-404')).status).toBe(404);
   expect((await hit(hostOf(sbxId), '/app-500')).status).toBe(500);
   expect(count()).toBe(before + 3);
+});
+
+dbTest("a 200 that carries a forged verdict header still counts — only the edge's own 4xx/5xx are free", async () => {
+  const before = count();
+  const r = await hit(hostOf(sbxId), '/app-forged');
+  expect(r.status).toBe(200);
+  expect(count()).toBe(before + 1);
 });
 
 dbTest("a request the EDGE turned away counts nothing — the customer is not billed for a scanner's probe", async () => {
