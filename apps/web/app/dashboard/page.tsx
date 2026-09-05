@@ -24,7 +24,7 @@ import { loadOccupiedVolumeMounts, settledMountPath } from '@/lib/volume-mount-l
 import { formatFileCount, fileCountNotice } from '@/lib/file-count-usage';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
-import { WorkersTab } from './WorkersTab';   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -2335,7 +2335,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
                       : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, 'resume') }),
-                    h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
+                    // A cell has no terminal (501 by the runtime gate): its action is the log
+                    // read, which opens the drawer on Logs — readable stopped or running.
+                    (s.runtime === 'cell')
+                      ? h(IconBtn, { icon: 'scroll', label: 'logs', onClick: () => setDetailFor(s) })
+                      : h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
                     h(RowMenu, {
                       s, running,
                       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
@@ -2614,7 +2618,11 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // viewport's default is", resolved below without a layout-flashing effect.
   const [tabState, setTab] = useState(null);
   const mobile = useIsMobile();
-  const tab = tabState ?? (mobile ? 'overview' : 'terminal');
+  // A cell (runtime 'cell') has no terminal, files or snapshots — those routes
+  // answer 501 by the runtime gate — so its workspace opens on its logs, the one
+  // thing an operator opens a cell for (the Workers tab's log panel, reused).
+  const isCell = (s.runtime || 'microvm') === 'cell';
+  const tab = tabState ?? defaultDetailTab({ isCell, mobile });
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -2722,19 +2730,20 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // Mobile prepends Overview: the strip is then the ONLY way to reach the
   // terminal and friends, which used to be `hidden md:flex` — i.e. simply
   // absent on a phone, leaving the panel a read-only fact sheet.
-  const TABS = [
-    mobile ? { id: 'overview', label: 'Overview' } : null,
-    { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
-    volumesEnabled ? { id: 'volumes', label: 'Volumes' } : null,
-    { id: 'ports', label: 'Network' }, { id: 'snapshots', label: 'Snapshots' },
-    { id: 'settings', label: 'Settings' },
-  ].filter(Boolean);
+  // A cell gets Logs where Terminal would be and nothing that 501s (files,
+  // volumes, snapshots) — decided in detailTabs (WorkersTab.tsx), claimed there.
+  const TABS = detailTabs({ isCell, mobile, volumesEnabled: !!volumesEnabled });
+  // The Workers tab's log panel, at the drawer's width. It handles a stopped
+  // cell itself (409 → "start it to read its logs" with the start button), so
+  // it is not behind the running gate below.
+  const logsPanel = h('div', { className: 'flex-1 min-h-0 overflow-y-auto p-5', key: 'logs-' + s.id },
+    h(CellLogs, { api, ui: { Segmented, IconBtn }, cell: s, busy: '', onStart: () => act(s.id, 'resume'), onClose: () => setTab('settings') }));
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
       h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
         h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
-    h('div', { className: 'text-zinc-300 text-[13px]' }, 'Sandbox is not running'),
-    h('div', { className: 'text-zinc-600 text-[12px]' }, 'Start it to open a terminal or browse files.'),
+    h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
+    h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
     stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
@@ -2768,6 +2777,8 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       ? details
       : tab === 'settings'
         ? settingsPanel
+        : tab === 'logs'
+          ? logsPanel
         : tab === 'volumes'
           ? h(SandboxVolumesPanel, { api, sandbox: s, running, onChanged: onVolumesChanged })
         : !running

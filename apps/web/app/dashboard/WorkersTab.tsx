@@ -69,6 +69,27 @@ export function logsQuery(source?: string | null, tail?: number | string | null)
   return (src ? `?source=${encodeURIComponent(src)}&` : '?') + `tail=${n}`;
 }
 
+/**
+ * The sandbox drawer's workspace tabs, by what the box can do. A cell (runtime
+ * 'cell') has no terminal, files, volumes or snapshots — the runtime gate answers
+ * 501 for those routes — so it gets Logs where Terminal would be and nothing
+ * that would 501. Mobile prepends Overview (the details column becomes a tab).
+ */
+export function detailTabs(o: { isCell: boolean; mobile: boolean; volumesEnabled: boolean }): { id: string; label: string }[] {
+  return [
+    o.mobile ? { id: 'overview', label: 'Overview' } : null,
+    ...(o.isCell
+      ? [{ id: 'logs', label: 'Logs' }]
+      : [{ id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' }]),
+    o.volumesEnabled && !o.isCell ? { id: 'volumes', label: 'Volumes' } : null,
+    { id: 'ports', label: 'Network' },
+    o.isCell ? null : { id: 'snapshots', label: 'Snapshots' },
+    { id: 'settings', label: 'Settings' },
+  ].filter(Boolean) as { id: string; label: string }[];
+}
+/** The tab a freshly opened drawer shows: the details on a phone, else the thing the box is for. */
+export const defaultDetailTab = (o: { isCell: boolean; mobile: boolean }): string => (o.mobile ? 'overview' : o.isCell ? 'logs' : 'terminal');
+
 /** Whether a 409's `state` is one the start action can act on. */
 export const canStartFrom = (state: any) => ['stopped', 'archived'].includes(String(state ?? 'stopped'));
 
@@ -341,7 +362,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
 // bottom. Source tabs and the tail are the shared Segmented; refresh is a
 // click, auto-refresh (5 s) is off by default — reading a log does not keep an
 // idle cell awake, so nothing here polls unless asked to.
-function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
+export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
   const { Segmented, IconBtn } = ui;
   const [source, setSource] = useState<string | null>(null);   // null → the server's default (celld for a cell)
   const [tail, setTail] = useState<number>(LOG_TAIL_DEFAULT);
