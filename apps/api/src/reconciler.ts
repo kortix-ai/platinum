@@ -30,6 +30,7 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
+import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsGitProjects, juicefsGitWorkspaces, juicefsGitCheckpoints, juicefsGitMerges } from './db/schema';
 import { sql, eq, and, or, inArray, isNull, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -1238,10 +1239,15 @@ export function juicefsCompletionEvidence(row: {
   target_volume_id: string | null; attachment_id: string | null; snapshot_id: string | null;
   git_workspace_id?: string | null; git_project_id?: string | null;
   expected: Record<string, unknown> | null; payload?: Record<string, unknown> | null; command_op: string; command_status: string;
-  result: Record<string, unknown> | null;
+  result: Record<string, unknown> | null; error_message?: string | null;
 }): JuicefsCompletionEvidence {
   if (row.command_op !== 'volume.juicefs_status') {
-    return { done: row.command_status === 'done', ambiguous: row.command_status !== 'done' && row.command_status !== 'failed', manualRequired: false, manualResolution: null, result: row.result, commandOp: row.command_op };
+    // Older control planes represented an expired visibility lease as failed.
+    // That is queue evidence only: the agent may already have detached or
+    // cloned. Keep it ambiguous even while rolling between CP versions.
+    const expiredLease = row.command_status === 'failed'
+      && row.error_message?.includes('[reconcile: in_progress past visibility_timeout, host-agent crash?]');
+    return { done: row.command_status === 'done', ambiguous: Boolean(expiredLease) || (row.command_status !== 'done' && row.command_status !== 'failed'), manualRequired: false, manualResolution: null, result: row.result, commandOp: row.command_op };
   }
   const receipt = row.result ?? {};
   // A staged restore has a stable public parent operation, but distinct host
@@ -1323,9 +1329,13 @@ export function juicefsCompletionEvidence(row: {
       ? { done: true, ambiguous: false, manualRequired: false, manualResolution: null, result: nested as Record<string, unknown>, commandOp }
       : { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp };
   }
-  // An explicit host-side failure is terminal evidence. Any non-terminal or
-  // unknown receipt keeps the original volume/attachment fence intact.
-  if (receipt.state === 'failed') return { done: false, ambiguous: false, manualRequired: false, manualResolution: null, result: null, commandOp: commandOp || row.command_op };
+  // Failure also changes lifecycle projections (for example detaching back
+  // to attached). It therefore needs the same exact receipt identity as a
+  // success, and cannot contain contradictory post-effect result evidence.
+  if (receipt.state === 'failed') {
+    const valid = juicefsReceiptCommandOps.has(commandOp) && receiptMatchesOperation() && receipt.result === undefined;
+    return { done: false, ambiguous: !valid, manualRequired: false, manualResolution: null, result: null, commandOp: commandOp || row.command_op };
+  }
   return { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp: commandOp || row.command_op };
 }
 
@@ -2394,15 +2404,25 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
  * the next fence, never a speculative resource operation. */
 export async function replayUncertainJuicefsOperations(): Promise<void> {
   const rows = await db.execute(sql`
-    SELECT o.id, o.kind, o.attachment_id, o.host_id, o.command_id, c.op, c.payload, c.sandbox_id
+    SELECT o.id, o.org_id, o.volume_id, o.target_volume_id, o.kind, o.attachment_id, o.host_id, o.command_id, c.op, c.payload, c.sandbox_id
       FROM ${juicefsVolumeOperations} o JOIN ${hostCommands} c ON c.id = o.command_id
      WHERE o.state = 'uncertain' AND o.manual_required_at IS NULL
        AND o.updated_at < NOW() - INTERVAL '15 seconds'
      ORDER BY o.updated_at LIMIT 25
-  `) as Array<{ id: string; kind: string; attachment_id: string | null; host_id: string | null; command_id: string; op: string; payload: Record<string, unknown>; sandbox_id: string | null }>;
+  `) as Array<{ id: string; org_id: string; volume_id: string | null; target_volume_id: string | null; kind: string; attachment_id: string | null; host_id: string | null; command_id: string; op: string; payload: Record<string, unknown>; sandbox_id: string | null }>;
   for (const row of rows) if (row.host_id) await db.transaction(async (tx) => {
+    // Recovery competes with admission/completion for the same durable
+    // resources. Take their org -> volume -> attachment -> operation order;
+    // holding the operation while waiting for its attachment deadlocks a
+    // completion holding the attachment while waiting for this operation.
+    await lockJuicefsVolumeOrgInTransaction(tx, row.org_id);
+    const volumeIds = [...new Set([row.volume_id, row.target_volume_id].filter((id): id is string => Boolean(id)))].sort();
+    if (volumeIds.length) await tx.select({ id: volumes.id }).from(volumes)
+      .where(inArray(volumes.id, volumeIds)).orderBy(sql`${volumes.id} ASC`).for('update');
+    if (row.attachment_id) await tx.select({ id: volumeAttachments.id }).from(volumeAttachments)
+      .where(eq(volumeAttachments.id, row.attachment_id)).for('update');
     const [op] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
-    if (!op || op.state !== 'uncertain' || op.commandId !== row.command_id) return;
+    if (!op || op.state !== 'uncertain' || op.manualRequiredAt || op.commandId !== row.command_id || op.hostId !== row.host_id) return;
     let attachmentEpoch: number | null = null;
     // A checkpoint writer barrier never detaches: dispatch requires an
     // `attached` attachment and both stages leave it attached. Restricting the
@@ -4110,29 +4130,10 @@ async function cycle(): Promise<void> {
   // interactive ops (sandbox.exec → 60s) fail-loud at minute 1 instead of
   // waiting the global 30-min default. Re-enqueue if attempts < max_attempts
   // (transient agent-crash retries); else mark failed.
-  const stuckRetry = await db.execute(sql`
-    UPDATE ${hostCommands}
-       SET status     = 'pending',
-           picked_at  = NULL,
-           attempts   = attempts + 1
-     WHERE status = 'in_progress'
-       AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
-       AND attempts + 1 < max_attempts
-     RETURNING id
-  `);
+  const { retried: stuckRetry, expired: stuckCmds } = await reapExpiredHostCommands();
   if ((stuckRetry as any[]).length) {
     console.log(`[reconciler] re-enqueued ${(stuckRetry as any[]).length} stuck in_progress commands for retry`);
   }
-  const stuckCmds = await db.execute(sql`
-    UPDATE ${hostCommands}
-       SET status        = 'failed',
-           error_message = COALESCE(error_message, '') || ' [reconcile: in_progress past visibility_timeout, host-agent crash?]',
-           finished_at   = NOW(),
-           attempts      = attempts + 1
-     WHERE status = 'in_progress'
-       AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
-     RETURNING id, op, sandbox_id
-  `);
   if ((stuckCmds as any[]).length) {
     console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
   }
