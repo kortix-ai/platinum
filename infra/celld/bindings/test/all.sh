@@ -113,6 +113,12 @@ fi
 # Skipped rather than failed when there is no celld to deploy to.
 # The Docker suites boot their own celld node from CELLD_IMAGE (test/env.sh); the
 # gate is the image, not a node somebody else left running.
+# The entrypoint's supervisor runs in a plain alpine container (needs docker, not the image).
+if docker info >/dev/null 2>&1; then
+  run boot ./test/boot-supervise.sh
+else
+  RESULTS+=("  boot  SKIPPED (docker not running)")
+fi
 if docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1; then
   run e2e ./test/e2e-wrangler.sh
   run durability ./test/e2e-durability.sh

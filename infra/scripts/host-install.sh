@@ -586,7 +586,12 @@ systemctl restart platinum-host-agent
 # separately, swap it after first /register so the agent uses the long-lived
 # token from then on. (When the caller passes ADMIN_TOKEN already, this is
 # a no-op — the file already had the right value.)
-if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ]; then
+# …and ONLY when the file does not already carry it. Every deploy used to take
+# this branch and restart the agent a SECOND time 3 s after the first: two
+# S3-gateway blinks per deploy (dev, 2026-09-05: 22 restarts for 11 deploys),
+# and each blink can fence every running cell on the host.
+if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ] \
+   && ! grep -qxF "ADMIN_TOKEN=$PT_ADMIN_TOKEN" /etc/platinum/host.env; then
   sleep 3
   sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/platinum/host.env
   systemctl restart platinum-host-agent

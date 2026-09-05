@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# THE CELL'S ENTRYPOINT SUPERVISES ITS NODE — a celld that exits is started again.
+#
+# dev, 2026-09-05: a cell's celld self-fenced (rc=3) after a ~2 s S3-gateway blink
+# during a host-agent deploy; celld-boot.sh exited "so the platform sees a dead
+# cell", the platform saw nothing, and the sandbox stayed `running` for 95
+# minutes answering 502. Every claim here runs the REAL celld-boot.sh in a Linux
+# container with a fake `celld` that exits 3 twice and then lives.
+#
+# EXPECTED_PASSES=6
+set -u
+cd "$(dirname "$0")/../.."   # infra/celld
+PASS=0; FAIL=0
+pass() { echo "  PASS $1"; PASS=$((PASS+1)); }
+fail() { echo "  FAIL $1"; FAIL=$((FAIL+1)); }
+command -v docker >/dev/null || { echo "  FAIL docker is required (the entrypoint uses setsid/ip; macOS has neither)"; exit 1; }
+OUT=$(docker run --rm -v "$PWD/celld-boot.sh:/celld-boot.sh:ro" alpine:3.20 sh -c '
+set -u
+mkdir -p /w/bin /w/log /w/sys /w/state
+cat > /w/bin/celld <<"EOF"
+#!/bin/sh
+# The node: records every start and its args; exits 3 (SELF-FENCE) on runs 1-2, lives from run 3.
+n=$(cat /w/state/runs 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > /w/state/runs
+echo "$*" > "/w/state/args.$n"
+if [ "$n" -le 2 ]; then sleep 0.3; exit 3; fi
+exec sleep 3600
+EOF
+chmod +x /w/bin/celld
+export PATH=/w/bin:$PATH CELLD_LOG_DIR=/w/log CELLD_NET_SYSFS=/w/sys CELLD_BUCKET=b AWS_ACCESS_KEY_ID=k CELLD_CROSS_VM=0
+sh /celld-boot.sh & BOOT=$!
+sleep 16
+echo "runs=$(cat /w/state/runs)"
+echo "boot_alive=$(kill -0 $BOOT 2>/dev/null && echo yes || echo no)"
+echo "same_args=$(cmp -s /w/state/args.1 /w/state/args.3 && echo yes || echo no)"
+echo "args1=$(cat /w/state/args.1)"
+echo "--- log"; cat /w/log/celld-boot.log
+kill $BOOT 2>/dev/null; pkill -f "sleep 3600" 2>/dev/null; true
+' 2>&1)
+echo "$OUT" | sed 's/^/    | /' | head -40
+runs=$(echo "$OUT" | sed -n 's/^runs=//p'); alive=$(echo "$OUT" | sed -n 's/^boot_alive=//p'); same=$(echo "$OUT" | sed -n 's/^same_args=//p')
+[ "$runs" = "3" ] && pass "the node was started 3 times in 16 s: boot, restart after rc=3, restart after rc=3 again" || fail "runs=$runs (want 3)"
+[ "$alive" = "yes" ] && pass "the entrypoint is still alive — it supervises instead of exiting 1 into a sandbox that stays running" || fail "the entrypoint exited"
+echo "$OUT" | grep -q "EXITED rc=3 — restarting in 1s" && pass "the first exit is logged with its code and a 1 s backoff" || fail "no 'EXITED rc=3 — restarting in 1s' line"
+echo "$OUT" | grep -q "restarting in 2s" && pass "the second exit doubles the backoff (2 s)" || fail "no 'restarting in 2s' line"
+[ "$same" = "yes" ] && pass "a restarted node gets exactly the arguments the first one had (same listen/internal/advertise)" || fail "args differ between run 1 and run 3"
+echo "$OUT" | grep -q -- "--listen 0.0.0.0:8080 --internal-listen 127.0.0.1:8090" && pass "and those are the real celld flags (listen :8080, internal :8090)" || fail "unexpected celld args: $(echo "$OUT" | sed -n 's/^args1=//p')"
+echo; echo "  celld-boot supervise: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
