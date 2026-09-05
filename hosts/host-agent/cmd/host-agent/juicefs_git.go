@@ -819,6 +819,17 @@ func juicefsGitProjectDelete(p juicefsGitRequest) (map[string]any, error) {
 	if err := juicefsGitVerifyProjectQuota(c, p); err != nil {
 		return nil, err
 	}
+	// The quota must be cleared and verified while the bare repository
+	// directory it is scoped to still resolves -- as in deleteJuiceFSVolume,
+	// a check issued after rmr can never succeed. The preflight and quota
+	// verification above have already proven there is no live workspace to
+	// race against this project's namespace.
+	if err := juicefsDeleteQuotaPath(c, internalPath); err != nil {
+		return nil, err
+	}
+	if err := juicefsQuotaPathRemoved(c, internalPath); err != nil {
+		return nil, err
+	}
 	// This is the host-side flush boundary before a destructive `rmr`. The
 	// target is derived solely from the validated project ID and root-owned
 	// mount configuration; the following rmr still reopens it by descriptor so
@@ -827,9 +838,6 @@ func juicefsGitProjectDelete(p juicefsGitRequest) (map[string]any, error) {
 		return nil, err
 	}
 	if err := juicefsRmrSkipTrashRelative(c, parts); err != nil {
-		return nil, err
-	}
-	if err := juicefsQuotaPathRemoved(c, internalPath); err != nil {
 		return nil, err
 	}
 	return map[string]any{"projectId": p.ProjectID, "deleted": true, "quotaReleased": true}, nil

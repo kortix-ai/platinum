@@ -625,19 +625,28 @@ func TestJuiceFSVolumeDeleteQuotaRemovalFenceIsTypedAndDoesNotLeakPath(t *testin
 	if err := juicefsQuotaRemovalOutputProven([]byte("no matching quota"), canonicalPath, "JuiceFS quota remains after volume directory deletion"); err != nil {
 		t.Fatalf("absent deleted-volume quota did not pass readback: %v", err)
 	}
-	deleteBody := funcBody(t, srcOf(t, "juicefs_volumes.go"), "func deleteJuiceFSVolume(")
-	absent := strings.Index(deleteBody, "juicefsCanonicalVolumeAbsent")
-	quota := strings.Index(deleteBody, "juicefsVolumeQuotaRemoved")
-	stateRemoval := strings.Index(deleteBody, "os.Remove(juicefsStatePath")
-	if absent < 0 || quota < absent || stateRemoval < quota {
-		t.Fatal("volume delete can remove durable state before canonical absence and quota removal are proven")
+	deleteSource := srcOf(t, "juicefs_delete_recovery.go")
+	deleteBody := funcBody(t, deleteSource, "func juicefsRunVolumeDelete(")
+	quotaDelete := strings.Index(deleteBody, "deleteErr := runtime.quotaDelete")
+	quotaVerify := strings.Index(deleteBody, "if err := runtime.quotaRemoved(c, p); err != nil")
+	rmrIdx := strings.Index(deleteBody, "removeErr := runtime.remove")
+	absent := strings.Index(deleteBody, "absent, err = runtime.absent")
+	stateRemoval := strings.Index(deleteBody, "juicefsForgetDeletedVolumeCache")
+	if quotaDelete < 0 || quotaVerify < quotaDelete || rmrIdx < quotaVerify || absent < rmrIdx || stateRemoval < absent {
+		// Clear and prove the quota absent while its directory still resolves,
+		// before rmr. The final post-rmr check accepts only proven absence or
+		// the narrowly typed unresolvable-path result, never arbitrary errors.
+		t.Fatal("volume delete does not clear the quota while its directory still resolves, before rmr and absence proof")
 	}
 	// The local attachment checks cannot see a sibling host's writer, so the
 	// shared-filesystem fence has to be consulted before anything is removed.
-	fence := strings.Index(deleteBody, "juicefsVolumeHasRWAttachmentMarker")
-	rmr := strings.Index(deleteBody, "juicefsRmrSkipTrash")
+	fence := strings.Index(deleteBody, "runtime.fences")
+	rmr := strings.Index(deleteBody, "runtime.remove")
 	if fence < 0 || rmr < 0 || fence > rmr {
 		t.Fatal("volume delete can destroy a volume before the cross-host read-write attachment fence is proven")
+	}
+	if !strings.Contains(deleteSource, "juicefsVolumeHasRWAttachmentMarker(c, p.OrganizationID, p.VolumeID, hostID, true)") {
+		t.Fatal("delete runtime does not check the shared writer marker")
 	}
 	attachBody := funcBody(t, srcOf(t, "juicefs_volumes.go"), "func attachJuiceFSVolumeWithRootRecovery(")
 	publish := strings.Index(attachBody, "juicefsWriteRWAttachmentMarker")
@@ -723,6 +732,51 @@ func TestJuiceFSSandboxDeleteRetainsRetryIdentityUntilFenceRemoved(t *testing.T)
 	// A sandbox with no matching attachments must be a clean no-op.
 	if err := removeJuiceFSVolumeMetadataForSandbox("sbx_unrelated"); err != nil {
 		t.Fatalf("cleanup for a sandbox with no attachments was not a no-op: %v", err)
+	}
+}
+
+// TestJuiceFSCommandFailureClassificationIsBoundedAndUnlogged proves the
+// juicefsCommand classification fix: an unresolvable-path failure must be
+// distinguishable from every other command failure, while the classified
+// error string stays fixed and small -- it never repeats the raw CLI output
+// (which can carry a canonical path or, in principle, other command detail).
+func TestJuiceFSCommandFailureClassificationIsBoundedAndUnlogged(t *testing.T) {
+	for _, out := range []string{
+		"resolve dir: no such file or directory",
+		"open /orgs/org_x/volumes/vol_x/live: no such file",
+		"path not found",
+		"target does not exist",
+	} {
+		if juicefsClassifyCommandFailure([]byte(out)) != juicefsCommandFailureNotFound {
+			t.Fatalf("failure output %q was not classified as an unresolvable path", out)
+		}
+	}
+	for _, out := range []string{"connection refused", "context deadline exceeded", "permission denied", ""} {
+		if juicefsClassifyCommandFailure([]byte(out)) == juicefsCommandFailureNotFound {
+			t.Fatalf("failure output %q was wrongly classified as an unresolvable path", out)
+		}
+	}
+	notFound := &juicefsCommandError{class: juicefsCommandFailureNotFound}
+	if !juicefsCommandFailureIsNotFound(notFound) {
+		t.Fatal("a not-found classified command error was not recognized")
+	}
+	if !juicefsCommandFailureIsNotFound(fmt.Errorf("wrapped: %w", notFound)) {
+		t.Fatal("juicefsCommandFailureIsNotFound lost the classification through fmt.Errorf wrapping")
+	}
+	unknown := &juicefsCommandError{class: juicefsCommandFailureUnknown}
+	if juicefsCommandFailureIsNotFound(unknown) {
+		t.Fatal("an unknown-classified command error was misreported as not-found")
+	}
+	if juicefsCommandFailureIsNotFound(errors.New("plain error")) {
+		t.Fatal("an untyped error was misreported as not-found")
+	}
+	for _, secret := range []string{"postgres://", "password", "bucket.example", "access_key", "/orgs/org_x"} {
+		if strings.Contains(notFound.Error(), secret) || strings.Contains(unknown.Error(), secret) {
+			t.Fatalf("classified command error leaked %q", secret)
+		}
+	}
+	if !strings.Contains(funcBody(t, srcOf(t, "juicefs_volumes.go"), "func juicefsQuotaPathRemovedWithInvariant("), "juicefsCommandFailureIsNotFound(err)") {
+		t.Fatal("skip-trash quota readback does not accept an unresolvable path as proof of absence")
 	}
 }
 
@@ -1654,7 +1708,7 @@ func TestJuiceFSRootMountGenerationAndPositiveMetadataProbeFenceCapability(t *te
 }
 
 func TestJuiceFSDetachAndDeleteRequireHostFlushAndExactCleanupProof(t *testing.T) {
-	src := srcOf(t, "juicefs_volumes.go")
+	src := srcOf(t, "juicefs_volumes.go") + srcOf(t, "juicefs_delete_recovery.go")
 	for _, required := range []string{
 		"juicefsSyncFS(m.export)",
 		"juicefsMarkRecovery(m, \"flush_uncertain\"",
