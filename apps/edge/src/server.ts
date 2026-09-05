@@ -13,6 +13,7 @@ import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { makeWsProxyHandlers } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
+import { createBackpressuredWriter } from './socketWrite';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -357,6 +358,9 @@ async function forwardViaRawSocket(opts: {
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
 
+  // Preamble + body, drained across `drain` events so a body larger than the
+  // socket send buffer is not silently truncated (see socketWrite.ts).
+  const writer = createBackpressuredWriter([reqBytes, reqBodyBytes]);
   return await new Promise<Response>((resolve, _reject) => {
     let headerBuf = new Uint8Array(0);
     let headersDone = false;
@@ -472,13 +476,21 @@ async function forwardViaRawSocket(opts: {
       socket: {
         open(s) {
           sock = s;
-          s.write(reqBytes);
-          if (reqBodyBytes) s.write(reqBodyBytes);
+          // Bun's socket.write() SHORT-WRITES once the kernel send buffer fills
+          // and drops the rest silently. A single write() truncated every body
+          // past the send buffer (~64 KiB–1 MiB per net.ipv4.tcp_wmem), so the
+          // upstream hung on the missing Content-Length bytes and the request
+          // 502'd — every file upload above that size. Drain the request across
+          // `drain` events instead. See socketWrite.ts (mirror of the CP fix).
+          writer.pump((b) => s.write(b));
           // If the client (browser / curl) gives up while we're still
           // waiting on the upstream, propagate by closing the socket.
           // No app-level timer — the client's own deadline is the only
           // honest one.
           opts.signal?.addEventListener('abort', () => { try { s.end(); } catch {} });
+        },
+        drain(s) {
+          try { writer.pump((b) => s.write(b)); } catch {}
         },
         data(_s, chunk) {
           if (headersDone) { feedBody(new Uint8Array(chunk)); return; }

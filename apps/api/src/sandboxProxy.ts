@@ -1,4 +1,5 @@
 import { bumpRequests } from './requestMeter';
+import { createBackpressuredWriter } from './socketWrite';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -756,6 +757,9 @@ export function forwardOverTcp(opts: {
   // Already-aborted signals never fire an `abort` event, so check before we
   // dial rather than opening a socket nobody will ever close.
   if (signal?.aborted) return Promise.resolve(notFound('client-aborted', 499));
+  // Preamble + body, drained across `drain` events so a body larger than the
+  // socket send buffer is not silently truncated (see socketWrite.ts).
+  const writer = createBackpressuredWriter([reqBytes, reqBodyBytes]);
   return new Promise<Response>((resolve) => {
     let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let headerBuf = new Uint8Array(0);
@@ -916,8 +920,17 @@ export function forwardOverTcp(opts: {
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
           if (dead) { try { s.end(); } catch {} return; }
-          s.write(reqBytes);
-          if (reqBodyBytes) s.write(reqBodyBytes);
+          // Bun's socket.write() SHORT-WRITES once the kernel send buffer fills
+          // and drops the rest silently. A single write() truncated every body
+          // past the send buffer (~64 KiB–1 MiB per net.ipv4.tcp_wmem), so the
+          // upstream hung on the missing Content-Length bytes and the request
+          // 502'd at the proxy budget — every file upload above that size. Drain
+          // the request across `drain` events instead. See socketWrite.ts.
+          writer.pump((b) => s.write(b));
+        },
+        drain(s) {
+          if (dead) return;
+          writer.pump((b) => s.write(b));
         },
         data(_s, chunk) {
           // Post-teardown packet. Enqueuing into a dead controller would throw
