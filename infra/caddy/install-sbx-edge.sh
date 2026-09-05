@@ -51,7 +51,14 @@ restore() { cp "$BACKUP" "$MAIN"; rm -f "$CONF/sbx.caddy"; }
 # `acme_dns <provider>` in the global block provides; with it the site block
 # gets ONE certificate for *.<region>.<domain> and no per-request issuance.
 # Without a DNS provider on-demand stays: it is the only way to issue then.
-if grep -qE "^\s*acme_dns\s+\S+" "$MAIN"; then MODE=wildcard; else MODE=on-demand; fi
+# A provider is configured either globally (`acme_dns cloudflare …`, applies to
+# every policy) or per site (`tls { dns cloudflare … }`, applies to that site
+# only — Development's Caddyfile does it this way). In the per-site form the
+# sandbox block must carry the same `dns …` line itself.
+DNS_LINE=$({ grep -E "^\s*dns\s+\S+" "$MAIN" || true; } | head -1 | sed -E 's/^[[:space:]]+//')   # no match is not an error under pipefail
+if grep -qE "^\s*acme_dns\s+\S+" "$MAIN"; then MODE=wildcard; TLS_STANZA=""
+elif [ -n "$DNS_LINE" ]; then MODE=wildcard; TLS_STANZA=$(printf '\ttls {\n\t\t%s\n\t}\n' "$DNS_LINE")
+else MODE=on-demand; TLS_STANZA=$(printf '\ttls {\n\t\ton_demand\n\t}\n'); fi
 if [ "$MODE" = on-demand ] && ! grep -qE "^\s*on_demand_tls" "$MAIN"; then
   awk -v ask="$ASK" '
     BEGIN { done = 0 }
@@ -72,7 +79,7 @@ mkdir -p "$CONF"
   # first deploy of this installer measured exactly that — "File to import not
   # found" — and restored the file. Nothing here imports from the main file.
   # on-demand mode issues per hostname and needs the stanza; wildcard mode (acme_dns) issues *.<region>.<domain> once and must NOT have it.
-  [ "$MODE" = on-demand ] && printf '\ttls {\n\t\ton_demand\n\t}\n'
+  [ -n "$TLS_STANZA" ] && printf '%s\n' "$TLS_STANZA"
   cat <<'BLK'
 	encode zstd gzip
 	header {

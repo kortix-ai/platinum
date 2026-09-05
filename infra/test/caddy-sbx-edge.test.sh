@@ -59,6 +59,13 @@ OUT=$(CADDY=true bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Cadd
 [ $RC -eq 0 ] && ! grep -q 'on_demand' "$T/conf.d/sbx.caddy" && echo "$OUT" | grep -q 'wildcard' \
   && pass "with acme_dns in the main file the site block takes NO on_demand — one wildcard certificate per region ($(echo "$OUT" | tail -1 | cut -c1-60))" || fail "wildcard mode: exit $RC, on_demand=$(grep -c on_demand "$T/conf.d/sbx.caddy" 2>/dev/null): $OUT"
 ! grep -q 'on_demand_tls' "$T/Caddyfile" && pass "and the global block gets no on_demand_tls ask — nothing per-hostname is left" || fail "on_demand_tls was added in wildcard mode"
-EXPECTED_PASSES=12
+# The per-site form: the provider lives in another site's tls block (Development's
+# Caddyfile). The sandbox block must then carry the SAME dns line, or the wildcard
+# cannot be issued for it.
+main; printf 'api-dev.example {\n\ttls {\n\t\tdns cloudflare {env.CF_API_TOKEN}\n\t}\n\treverse_proxy 127.0.0.1:3000\n}\n' > "$T/Caddyfile"; rm -rf "$T/conf.d"
+OUT=$(CADDY=true bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -q 'dns cloudflare {env.CF_API_TOKEN}' "$T/conf.d/sbx.caddy" && ! grep -q 'on_demand' "$T/conf.d/sbx.caddy" \
+  && pass "a per-site dns provider in the main file is copied into the sandbox block — wildcard mode with its own tls { dns … }" || fail "per-site dns: exit $RC $(grep -E 'dns|on_demand' "$T/conf.d/sbx.caddy" 2>/dev/null | tr '\n' ' ') $OUT"
+EXPECTED_PASSES=13
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
