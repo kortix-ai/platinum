@@ -185,6 +185,16 @@ s3Test('GET /:name/versions lists every upload newest first with the active one 
   expect((await other.request('/pi-agent/versions')).status).toBe(404);   // another org: not found, not empty
 });
 
+s3Test('a worker with cells but no upload answers an EMPTY versions list (200), not 404 — the drawer shows "nothing uploaded yet"', async () => {
+  const lone = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'running' });
+  await pg!`UPDATE sandboxes SET worker = 'cells-only-v' WHERE id = ${lone}`;
+  const r = await app.request('/cells-only-v/versions');
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(await r.json()).toEqual({ name: 'cells-only-v', active: null, versions: [] });
+  await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${lone}`;
+  expect((await app.request('/cells-only-v/versions')).status).toBe(404);   // nothing deployed, no cells left: no such worker
+});
+
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
   expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
   expect((await other.request('/pi-agent')).status).toBe(404);
