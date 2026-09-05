@@ -112,6 +112,22 @@ dbTest('ungated routes on a cell still reach their own route', async () => {
   expect((await res.json() as any).id).toBe(cellId);
 });
 
+dbTest('a cell without a worker is refused as malformed (400 worker_required) before any environment gate', async () => {
+  // Without a worker the cell would live at the org ROOT and share state with
+  // every other worker-less cell in the org (the pre-#825 layout).
+  const create = (body: unknown) => app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const bare = await create({ template: tplId, runtime: 'cell' });
+  expect(bare.status, await bare.clone().text()).toBe(400);
+  expect(((await bare.json()) as any).code).toBe('worker_required');
+  // With a worker the request is well-formed: whatever happens next is the
+  // environment's answer (501 if the cell runtime is off here), never this code.
+  const named = await create({ template: tplId, runtime: 'cell', worker: 'shop' });
+  expect(((await named.clone().json().catch(() => ({}))) as any).code).not.toBe('worker_required');
+  // A microVM never needs one.
+  const vm = await create({ template: tplId, runtime: 'microvm' });
+  expect(((await vm.clone().json().catch(() => ({}))) as any).code).not.toBe('worker_required');
+});
+
 dbTest('an unknown sandbox is the ROUTE\'s 404, not the gate\'s 501', async () => {
   // The gate only speaks about runtimes. Answering for a missing row would take
   // over an error message that belongs to the route, and would leak that the
@@ -170,7 +186,7 @@ dbTest('a cell create is REFUSED while the operator flag is off (the default)', 
   const res = await app.request('/v1/sandboxes', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ runtime: 'cell', template: 'pt-celld', cpu: 1, ram_mb: 512, disk_gb: 2 }),
+    body: JSON.stringify({ runtime: 'cell', template: 'pt-celld', cpu: 1, ram_mb: 512, disk_gb: 2, worker: 'shop' }),
   });
   expect(res.status).toBe(501);
   const body = await res.json() as any;
@@ -188,7 +204,7 @@ dbTest('the gate fires BEFORE the template is looked up', async () => {
   const res = await app.request('/v1/sandboxes', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ runtime: 'cell', template: 'no-such-template-here', cpu: 1, ram_mb: 512, disk_gb: 2 }),
+    body: JSON.stringify({ runtime: 'cell', template: 'no-such-template-here', cpu: 1, ram_mb: 512, disk_gb: 2, worker: 'shop' }),
   });
   expect(res.status).toBe(501);
   expect((await res.json() as any).code).toBe('runtime_not_enabled');
@@ -209,7 +225,7 @@ dbTest('a cell create with a GPU is refused through the real route', async () =>
   const res = await app.request('/v1/sandboxes', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ runtime: 'cell', template: 'pt-celld', cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 2 }),
+    body: JSON.stringify({ runtime: 'cell', template: 'pt-celld', cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 2, worker: 'shop' }),
   });
   // The operator flag fires first — it is deliberately the outermost gate — so
   // assert on what a caller actually gets rather than on which gate spoke.

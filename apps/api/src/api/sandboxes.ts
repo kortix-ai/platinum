@@ -2381,6 +2381,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!runtimeAvailable(runtime)) {
       return c.json({ error: `runtime '${runtime}' is registered but not yet supported`, code: 'runtime_not_implemented' }, 501);
     }
+    // A CELL BELONGS TO A WORKER. Its storage is the worker's folder under the
+    // org prefix (#825); without one it lands at the org ROOT and shares
+    // deploy/current.json and every Durable Object with any other worker-less
+    // cell in the org — the pre-#825 world, and a cell the Workers page cannot
+    // even list. Malformed regardless of environment, so refused before the
+    // operator gate below (found 2026-09-05: `worker` was optional).
+    if (storageIsHostManaged(runtime) && typeof raw.worker !== 'string') {
+      return c.json({ error: `runtime '${runtime}' needs a worker: pass "worker" — the folder its state lives in, 1-63 of [a-z0-9-]`, code: 'worker_required', runtime }, 400);
+    }
     // OPERATOR GATE, default OFF, and it is what makes a deploy of this runtime
     // inert rather than live.
     //
