@@ -76,6 +76,17 @@ dbTest('monotonic totals ride along and are stored verbatim; an older agent with
   expect((await heartbeat(negative)).status).not.toBe(200);
 });
 
+dbTest("a heartbeat WITHOUT a peering block leaves the last peering metadata in place — an agent's first beats after a restart carry none", async () => {
+  const stamped = { ...counters, at: '2026-09-05T00:10:00Z', totals: { reconciles: 3, pairsAdded: 2, pairsDeleted: 2, ipsAdded: 2, ipsDeleted: 2, failures: 0 } };
+  expect((await heartbeat(stamped)).status).toBe(200);
+  // A REAL beat without peering: it carries the usual load fields, so the
+  // metadata update runs — only the peering guard keeps the old block.
+  const bare = await app.request(`/h/${HOST}/heartbeat`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ vms: [], cpuUsedPct: 1 }) });
+  expect(bare.status).toBe(200);
+  expect((await metadata()).peering).toEqual(stamped);            // still the last real reconcile, totals included
+});
+
 dbTest('negative, fractional, incomplete, and unsafe counters reject the whole heartbeat', async () => {
   const lastGood = (await metadata()).peering;
   for (const invalid of [
