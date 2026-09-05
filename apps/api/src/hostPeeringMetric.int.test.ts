@@ -55,7 +55,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('heartbeat persists the host's peer reconciliation counters without clobbering operator metadata', async () => {
+dbTest("heartbeat persists the host's peer reconciliation counters without clobbering operator metadata", async () => {
   const before = Date.now();
   expect((await heartbeat(counters)).status).toBe(200);
   const md = await metadata();
