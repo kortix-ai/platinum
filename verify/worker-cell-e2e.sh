@@ -75,6 +75,14 @@ for i in $(seq 1 45); do api "$API/v1/workers" | python3 -c "import json,sys; ws
 [ "$i" -lt 45 ] && pass "…and it leaves the list once its only cell's delete completes ($(( $(python3 -c 'import time; print(int(time.time()))') - T_DEL )) s after DELETE → $DC)" \
   || fail "$W-cellsonly still listed 90 s after DELETE ($DC); sandbox $LONE is $(api "$API/v1/sandboxes/$LONE" | j 'd.get("state") or d.get("code")')"
 
+# 3c. the versions list the Workers page activates from: the version this run
+# deployed is there, marked active, newest first (GET /v1/workers/<name>/versions, #886).
+VL=$(api "$API/v1/workers/$W/versions" | python3 -c "
+import json,sys; d=json.load(sys.stdin); vs=d.get('versions',[]); act=[v for v in vs if v.get('active')]
+ok = d.get('active')=='$VER' and len(act)==1 and act[0]['version']=='$VER' and all(isinstance(v.get('bytes'),int) and v.get('uploaded_at') for v in vs) and [v['uploaded_at'] for v in vs]==sorted([v['uploaded_at'] for v in vs], reverse=True)
+print(('ok' if ok else 'bad')+' '+str(len(vs))+' versions, active='+str(d.get('active')))")
+case "$VL" in ok*) pass "GET /v1/workers/$W/versions lists this deploy as the active version, newest first (${VL#ok })" ;; *) fail "versions list: $VL" ;; esac
+
 # 4. every request through the edge is BILLED — requests are the unit the cell
 # runtime claims (runtimes.ts BILLED_UNITS_IMPLEMENTED). The meter is read from
 # the billing sampler's flushed rows (60 s cycle): settle before, wait after.
@@ -83,6 +91,6 @@ sleep 60; RB=$(api "$API/v1/sandboxes/$CELL/usage" | j 'd.get("requests",0)')
 for r in / /session-read /cached /env-keys /twostores; do g "$r" >/dev/null; done
 sleep 75; RA=$(api "$API/v1/sandboxes/$CELL/usage" | j 'd.get("requests",0)')
 [ $((RA-RB)) -eq 5 ] && pass "the request meter counted exactly the 5 requests sent to the cell (before $RB, after $RA)" || fail "cell meter moved by $((RA-RB)) for 5 requests (before $RB, after $RA)"
-EXPECTED_PASSES=15
+EXPECTED_PASSES=16
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  a Worker in a cell on %s: %s passed, %s failed\n' "$API" "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
