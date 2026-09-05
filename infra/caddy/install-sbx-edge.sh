@@ -42,7 +42,17 @@ restore() { cp "$BACKUP" "$MAIN"; rm -f "$CONF/sbx.caddy"; }
 #    global configuration, and if used, it must be first"). So: the first line
 #    that is neither blank nor a comment decides. `{` → add inside it. Anything
 #    else → a new global block goes right before it, after the comments.
-if ! grep -qE "^\s*on_demand_tls" "$MAIN"; then
+# ONE WILDCARD CERTIFICATE WHEN THE MAIN FILE HAS A DNS PROVIDER (acme_dns).
+# Per-hostname on-demand certificates cost the first request 2-4 s of issuance,
+# publish every sandbox's hostname to the CT logs (which is where the scanner
+# traffic that hit the request meter came from), and count against Let's
+# Encrypt's per-registered-domain rate limit — a limit a busy day of sandboxes
+# reaches. A wildcard needs the DNS-01 challenge, which is exactly what
+# `acme_dns <provider>` in the global block provides; with it the site block
+# gets ONE certificate for *.<region>.<domain> and no per-request issuance.
+# Without a DNS provider on-demand stays: it is the only way to issue then.
+if grep -qE "^\s*acme_dns\s+\S+" "$MAIN"; then MODE=wildcard; else MODE=on-demand; fi
+if [ "$MODE" = on-demand ] && ! grep -qE "^\s*on_demand_tls" "$MAIN"; then
   awk -v ask="$ASK" '
     BEGIN { done = 0 }
     !done && ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) { print; next }
@@ -61,10 +71,9 @@ mkdir -p "$CONF"
   # the repo's (security_headers_frameable)/(proxy_to_bun) snippets, and the
   # first deploy of this installer measured exactly that — "File to import not
   # found" — and restored the file. Nothing here imports from the main file.
+  # on-demand mode issues per hostname and needs the stanza; wildcard mode (acme_dns) issues *.<region>.<domain> once and must NOT have it.
+  [ "$MODE" = on-demand ] && printf '\ttls {\n\t\ton_demand\n\t}\n'
   cat <<'BLK'
-	tls {
-		on_demand
-	}
 	encode zstd gzip
 	header {
 		-Server
@@ -115,5 +124,5 @@ if ! validate >/dev/null 2>&1; then
   restore; rm -f "$BACKUP"; exit 1
 fi
 rm -f "$BACKUP"
-if [ "${NO_RELOAD:-0}" = "1" ]; then echo "install-sbx-edge: installed *.$DOM (validated; reload skipped)"; exit 0; fi
-systemctl reload caddy && echo "install-sbx-edge: *.$DOM is served — on-demand TLS, asking $ASK"
+if [ "${NO_RELOAD:-0}" = "1" ]; then echo "install-sbx-edge: installed *.$DOM ($MODE certificates; validated; reload skipped)"; exit 0; fi
+systemctl reload caddy && echo "install-sbx-edge: *.$DOM is served — $MODE TLS${MODE:+ }$( [ "$MODE" = on-demand ] && echo "(asking $ASK)" || echo "(one certificate per region wildcard, DNS-01)" )"

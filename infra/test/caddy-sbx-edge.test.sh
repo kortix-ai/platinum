@@ -50,6 +50,15 @@ OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/
 printf 'SBX_TEST_CA=https://acme.example/directory\n' > "$T/caddy.env"
 OUT=$(CADDY="docker run --rm -e SBX_TEST_CA -v $T:$T caddy:2 caddy" CADDY_ENVFILES="$T/caddy.env" bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
 [ $RC -eq 0 ] && [ -f "$T/conf.d/sbx.caddy" ] && pass "and validates once the installer reads the service's environment file — the running caddy's view, not a bare shell's" || fail "exit $RC with the env file: $OUT"
-EXPECTED_PASSES=10
+# WILDCARD MODE. A main file with a DNS provider (acme_dns) can issue *.<region>.<domain>
+# through DNS-01, so the site block takes no on_demand and the global block no ask:
+# one certificate, no per-request issuance, no per-sandbox CT-log entry. Stock caddy has
+# no DNS provider module, so this mode is checked textually (CADDY=true skips validate).
+main; sed -i.bak 's/\tauto_https disable_redirects/\tauto_https disable_redirects\n\tacme_dns cloudflare {env.CF_API_TOKEN}/' "$T/Caddyfile"; rm -f "$T/Caddyfile.bak"; rm -rf "$T/conf.d"
+OUT=$(CADDY=true bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west 2>&1); RC=$?
+[ $RC -eq 0 ] && ! grep -q 'on_demand' "$T/conf.d/sbx.caddy" && echo "$OUT" | grep -q 'wildcard' \
+  && pass "with acme_dns in the main file the site block takes NO on_demand — one wildcard certificate per region ($(echo "$OUT" | tail -1 | cut -c1-60))" || fail "wildcard mode: exit $RC, on_demand=$(grep -c on_demand "$T/conf.d/sbx.caddy" 2>/dev/null): $OUT"
+! grep -q 'on_demand_tls' "$T/Caddyfile" && pass "and the global block gets no on_demand_tls ask — nothing per-hostname is left" || fail "on_demand_tls was added in wildcard mode"
+EXPECTED_PASSES=12
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
