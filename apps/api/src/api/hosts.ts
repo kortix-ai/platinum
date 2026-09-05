@@ -568,6 +568,13 @@ const HeartbeatBody = z.object({
   // Aggregate regional-cache client counters. These are intentionally
   // bounded numbers only: no endpoint, grant, object key, tenant, or hash is
   // accepted into host metadata.
+  // The host's last peer-group reconciliation (l2iso): bounded counters and a
+  // timestamp, so "why can't cell B reach cell A" is answerable from here.
+  peering: z.object({
+    groupsWanted: HeartbeatCounter, groupsResolved: HeartbeatCounter, membersSkipped: HeartbeatCounter,
+    pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter, ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter,
+    failures: HeartbeatCounter, at: z.string().max(40).optional(),
+  }).optional(),
   regionalCache: z.object({
     hits:          HeartbeatCounter,
     misses:        HeartbeatCounter,
@@ -1594,6 +1601,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.regionalCache !== undefined) {
         md.regionalCache = body.regionalCache;
         md.regionalCacheAt = new Date().toISOString();
+      }
+      if (body.peering !== undefined) {
+        md.peering = body.peering;
+        md.peeringAt = new Date().toISOString();
       }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
       // Per-VM cgroup isolation. Recorded always; enforced only when
