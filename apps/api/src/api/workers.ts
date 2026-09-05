@@ -19,7 +19,7 @@
 // gateway roots cells there, not under PT_S3_PREFIX).
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
@@ -68,14 +68,26 @@ function listWorkers(client: any, orgId: string): Promise<any[]> {
     const l = await client.list({ prefix: `orgs/${orgId}/workers/`, delimiter: '/' });
     const names = ((l.commonPrefixes ?? []) as { prefix: string }[])
       .map((p) => p.prefix.slice(`orgs/${orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
+    // ONLY what the bucket says is cached. The cell count comes from the DB on
+    // every request (one grouped query, below): a cell created or deleted through
+    // /v1/sandboxes never passes through this file, so it can invalidate
+    // nothing — with the count inside the cache the Workers page showed the old
+    // number for up to 30 s after its own create (proved by the int test).
     return Promise.all(names.map(async (name) => {
-      const [cur, cells] = await Promise.all([readJson(client, root(orgId, name) + 'deploy/current.json'), cellsOf(orgId, name)]);
-      return { name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, cells: cells.length };
+      const cur = await readJson(client, root(orgId, name) + 'deploy/current.json');
+      return { name, script_name: cur?.script_name ?? null, version: cur?.version ?? null };
     }));
   })();
   listCache.set(orgId, { at: Date.now(), workers });
   workers.catch(() => listCache.delete(orgId));   // a failed listing is not worth remembering
   return workers;
+}
+/** Live cells per worker for one org — one query, never cached. */
+async function cellCounts(orgId: string): Promise<Map<string, number>> {
+  const rows = await db.select({ worker: sandboxes.worker, n: sql<number>`count(*)::int` }).from(sandboxes)
+    .where(and(eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt), sql`${sandboxes.worker} is not null`))
+    .groupBy(sandboxes.worker);
+  return new Map(rows.map((r) => [r.worker as string, Number(r.n)]));
 }
 async function cellsOf(orgId: string, name: string) {
   const rows = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
@@ -88,7 +100,8 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const client = store();
     if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
-    return c.json({ workers: await listWorkers(client, auth.orgId) });
+    const [base, counts] = await Promise.all([listWorkers(client, auth.orgId), cellCounts(auth.orgId)]);
+    return c.json({ workers: base.map((w) => ({ ...w, cells: counts.get(w.name) ?? 0 })) });
   })
   .get('/:name', async (c) => {
     const auth = c.get('auth');

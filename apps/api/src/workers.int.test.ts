@@ -125,6 +125,18 @@ s3Test('the list answers from a per-org cache, and a write through the API drops
   expect((await (await app.request('/')).json() as any).workers[0].version).toBe(before);
 });
 
+s3Test("the list's cell count is never stale — a cell created through /v1/sandboxes shows up at once, inside the 30 s list TTL", async () => {
+  // The list is cached per org for 30 s and only this file's routes drop it.
+  // A cell is created (and deleted) through the sandboxes API, which cannot
+  // invalidate anything here — so the count must not live in the cache.
+  const c0 = ((await (await app.request('/')).json()) as any).workers.find((w: any) => w.name === 'pi-agent').cells;   // warms the cache
+  const extra = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'running' });
+  await pg!`UPDATE sandboxes SET worker = 'pi-agent' WHERE id = ${extra}`;
+  expect(((await (await app.request('/')).json()) as any).workers.find((w: any) => w.name === 'pi-agent').cells).toBe(c0 + 1);
+  await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${extra}`;
+  expect(((await (await app.request('/')).json()) as any).workers.find((w: any) => w.name === 'pi-agent').cells).toBe(c0);
+});
+
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
   expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
   expect((await other.request('/pi-agent')).status).toBe(404);
