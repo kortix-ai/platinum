@@ -643,6 +643,12 @@ func juicefsWriteRWAttachmentMarker(c juicefsConfig, hostID string, meta juicefs
 	if err := unix.Close(fd); err != nil {
 		return errors.New("JuiceFS attachment fence cannot be closed")
 	}
+	if err := unix.Fsync(dirFD); err != nil {
+		return errors.New("JuiceFS attachment fence directory fsync failed")
+	}
+	if err := unix.Fsync(volumeFD); err != nil {
+		return errors.New("JuiceFS attachment fence parent fsync failed")
+	}
 	return nil
 }
 
@@ -671,6 +677,9 @@ func juicefsRemoveRWAttachmentMarker(c juicefsConfig, orgID, volumeID, attachmen
 	if err := unix.Unlinkat(dirFD, attachmentID, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return errors.New("JuiceFS attachment fence cannot be retracted")
 	}
+	if err := unix.Fsync(dirFD); err != nil {
+		return errors.New("JuiceFS attachment fence retraction fsync failed")
+	}
 	return nil
 }
 
@@ -681,9 +690,10 @@ func juicefsRemoveRWAttachmentMarker(c juicefsConfig, orgID, volumeID, attachmen
 // selfReclaimable bounds the one leak this fence can otherwise create. A host
 // that dies between publishing a marker and completing its detach would fence
 // the volume forever. The caller passes true only once it has proven that this
-// host holds neither an in-memory nor a durable attachment for the volume, so
-// a marker carrying this host's own ID is then provably stale and is removed
-// in place. A marker written by any other host is never reclaimed here.
+// host holds neither an in-memory nor a durable attachment for the volume.
+// That is necessary but not sufficient after older crash windows: each exact
+// marker must additionally prove every transport absent under its attachment
+// lock before its fence is retracted. Foreign markers are never reclaimed.
 func juicefsVolumeHasRWAttachmentMarker(c juicefsConfig, orgID, volumeID, selfHostID string, selfReclaimable bool) (bool, error) {
 	volumeFD, err := juicefsOpenVolumeDir(c, orgID, volumeID)
 	if errors.Is(err, unix.ENOENT) {
@@ -726,23 +736,35 @@ func juicefsVolumeHasRWAttachmentMarker(c juicefsConfig, orgID, volumeID, selfHo
 	}
 	defer unix.Close(reclaimFD)
 	for _, name := range names {
+		if validateSharedID("attachment_id", name) != nil {
+			return false, errors.New("JuiceFS attachment deletion fence has an unsafe identity")
+		}
+		unlock := juicefsAttachmentLock(name)
 		owned, err := juicefsRWAttachmentMarkerOwnedBy(reclaimFD, name, selfHostID)
 		if err != nil {
+			unlock()
 			return false, err
 		}
 		if !owned {
+			unlock()
 			return true, nil
 		}
 		if err := unix.Unlinkat(reclaimFD, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			unlock()
 			return false, errors.New("JuiceFS stale attachment fence cannot be retracted")
 		}
+		if err := unix.Fsync(reclaimFD); err != nil {
+			unlock()
+			return false, errors.New("JuiceFS stale attachment fence retraction was not durable")
+		}
+		unlock()
 	}
 	return false, nil
 }
 
-// juicefsRWAttachmentMarkerOwnedBy reads one marker from a pinned descriptor.
-// An entry that is not a small regular file, or that does not decode, is never
-// treated as owned: uncertainty keeps the fence up.
+// juicefsRWAttachmentMarkerOwnedBy reads one marker from a pinned descriptor
+// under its attachment lock. Host identity is not absence proof: retained
+// scopes/devices/exports must be gone even when legacy JSON was already lost.
 func juicefsRWAttachmentMarkerOwnedBy(dirFD int, name, selfHostID string) (bool, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return false, errors.New("JuiceFS attachment deletion fence has an unsafe entry")
@@ -775,7 +797,16 @@ func juicefsRWAttachmentMarkerOwnedBy(dirFD int, name, selfHostID string) (bool,
 	if err := json.Unmarshal(raw, &marker); err != nil || marker.HostID == "" {
 		return false, nil
 	}
-	return marker.HostID == selfHostID, nil
+	if marker.HostID != selfHostID {
+		return false, nil
+	}
+	if marker.AttachmentID != name || marker.AttachEpoch < 1 || validateSharedID("attachment_id", marker.AttachmentID) != nil || validateSharedID("sandbox_id", marker.SandboxID) != nil {
+		return false, errors.New("JuiceFS stale attachment fence identity is incomplete")
+	}
+	if err := juicefsProveRWMarkerTransportAbsent(marker); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // juicefsVolumeHasWorkspaceMarker is a final host-side deletion fence. The

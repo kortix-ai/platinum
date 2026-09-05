@@ -3113,6 +3113,7 @@ func (p juicefsCheckpointQuiesceRequest) validated() error {
 }
 
 type juicefsCheckpointQuiesceState struct {
+	GuestDeleted         bool      `json:"guestDeleted,omitempty"`
 	OperationID          string    `json:"operationId"`
 	ResumeOperationID    string    `json:"resumeOperationId,omitempty"`
 	CheckpointLeaseID    string    `json:"checkpointLeaseId"`
@@ -3348,6 +3349,7 @@ func juicefsAttachmentLock(id string) func() {
 }
 
 func juicefsStatePath(root, id string) string { return filepath.Join(root, id+".json") }
+
 // writeJuiceFSJSON writes atomically via a unique per-call temp file, never a
 // fixed path+".tmp" name. Some callers (e.g. the per-VOLUME cache at
 // juicefsVolumeStateRoot/<id>.json) write the same target path from
@@ -3992,6 +3994,9 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		// envelope. It is required to prove the old guest mount is absent.
 		if p.MountPath == "" {
 			return nil, errors.New("detach reconstruction lacks a safe mount identity")
+		}
+		if err := juicefsResumeInterruptedDetach(p); err != nil {
+			return nil, err
 		}
 		if err := juicefsProveAttachmentAbsent(p); err != nil {
 			return nil, err
@@ -5734,7 +5739,10 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, errors.Join(err, juicefsRemoveAttachmentBase(base, export), removeAttachmentFence())
 	}
 	rollbackExport := func() error {
-		return errors.Join(juicefsRemoveAttachmentBase(base, export), removeAttachmentFence())
+		if err := juicefsRemoveAttachmentBase(base, export); err != nil {
+			return err
+		}
+		return removeAttachmentFence()
 	}
 	m := &juicefsVolumeMount{meta: meta, export: export, socket: socket, epoch: epoch, generation: uint64(time.Now().UnixNano()), rootMountGeneration: rootMountGeneration, done: make(chan struct{})}
 	if err := writeJuiceFSAttachmentState(m, "attaching", ""); err != nil {
@@ -5744,7 +5752,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, err
 	}
 	if err := startJuiceFSVirtiofsd(m, cpu, ram); err != nil {
-		cleanupErr := errors.Join(juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, false)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment transport rollback", errors.Join(err, cleanupErr))
@@ -5759,7 +5767,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		time.Sleep(20 * time.Millisecond)
 	}
 	if _, e := os.Stat(socket); e != nil {
-		cleanupErr := errors.Join(juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, false)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment transport rollback", cleanupErr)
@@ -5767,7 +5775,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, juicefsPostEffectUncertain("attachment transport initialization", errors.New("JuiceFS virtiofsd socket did not become ready"))
 	}
 	if _, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", sharedVolumeTag(meta.AttachmentID), sharedVolumeTag(meta.AttachmentID), socket)); err != nil {
-		cleanupErr := errors.Join(juicefsRemoveStaleCHDevice(apiSock, meta.AttachmentID), juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment device rollback", cleanupErr)
@@ -5775,7 +5783,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, juicefsPostEffectUncertain("attachment device publication", errors.New("JuiceFS add-fs failed"))
 	}
 	if err := mountSharedVolumeInGuest(meta.SandboxID, meta.MountPath, sharedVolumeTag(meta.AttachmentID), meta.Mode); err != nil {
-		cleanupErr := errors.Join(juicefsEnsureGuestUnmounted(meta.SandboxID, meta.MountPath), juicefsRemoveStaleCHDevice(apiSock, meta.AttachmentID), juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, true, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment guest rollback", errors.Join(err, cleanupErr))
@@ -5787,12 +5795,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		// Do not return an attach failure while an untracked RW guest mount is
 		// still live. The earlier "attaching" record is durable; either fully
 		// roll the guest/device/export back or mark that record replay-required.
-		cleanupErr := errors.Join(
-			juicefsEnsureGuestUnmounted(meta.SandboxID, meta.MountPath),
-			juicefsRemoveStaleCHDevice(apiSock, meta.AttachmentID),
-			juicefsStopVirtiofsd(m),
-			rollbackExport(),
-		)
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, true, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment publication rollback", errors.Join(err, cleanupErr))
@@ -5976,11 +5979,49 @@ func juicefsEnsureGuestUnmounted(sandboxID, mountPath string) error {
 var juicefsAttachmentExportMountState = sharedVolumeMountState
 var juicefsAttachmentExportUnmount = unmountJuiceFSExport
 var juicefsAttachmentScopeGone = sharedVolumeScopeGone
+var juicefsAttachmentScopes = juicefsListAttachmentScopes
+
+// An attachment can have multiple daemon generations. Generating a fresh unit
+// name cannot prove that any of those existing processes has stopped.
+func juicefsListAttachmentScopes(attachmentID string) ([]string, error) {
+	prefix := "pt-svjfs-" + sharedVolumeTag(attachmentID) + "-"
+	ctx, cancel := context.WithTimeout(context.Background(), sharedVolumeSystemctlTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", prefix+"*.scope").Output()
+	if err != nil {
+		return nil, errors.New("JuiceFS attachment scope inventory is unavailable")
+	}
+	var scopes []string
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		scope := strings.TrimSuffix(fields[0], ".scope")
+		if !strings.HasPrefix(scope, prefix) || !strings.HasSuffix(fields[0], ".scope") || !validSharedVolumeProcessScope(scope, "jfs") {
+			return nil, errors.New("JuiceFS attachment scope inventory is invalid")
+		}
+		scopes = append(scopes, scope)
+	}
+	return scopes, nil
+}
 
 func juicefsProveAttachmentScopeAbsent(attachmentID string) error {
-	gone, _, err := juicefsAttachmentScopeGone(sharedVolumeProcessScope("jfs", attachmentID))
-	if err != nil || !gone {
-		return errors.New("JuiceFS virtiofsd scope absence is not proven")
+	scopes, err := juicefsAttachmentScopes(attachmentID)
+	if err != nil {
+		return err
+	}
+	state, stateErr := readJuiceFSAttachmentState(attachmentID)
+	if stateErr == nil && state.VirtiofsScope != "" {
+		scopes = append(scopes, state.VirtiofsScope)
+	} else if stateErr != nil && !os.IsNotExist(stateErr) {
+		return errors.New("JuiceFS attachment scope identity is unavailable")
+	}
+	for _, scope := range scopes {
+		gone, _, err := juicefsAttachmentScopeGone(scope)
+		if err != nil || !gone {
+			return errors.New("JuiceFS virtiofsd scope absence is not proven")
+		}
 	}
 	return nil
 }
@@ -6441,9 +6482,31 @@ func juicefsVolumeCheckpointRWAttachmentsQuiesced(volumeID, checkpointLeaseID st
 var juicefsCHInfo = func(api string) ([]byte, error) {
 	return chRemoteCtx(api, 15*time.Second, "info")
 }
-var juicefsCHRemoveDevice = func(api, attachmentID string) error {
-	_, err := chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
-	return err
+var juicefsCHRemoveDevice = func(api, attachmentID string) ([]byte, error) {
+	return chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
+}
+
+// juicefsCHConfiguredFSTags parses only the running config's fs[].tag list
+// out of a `ch-remote info` reply. Matching against the parsed tag list
+// (rather than substring-matching the entire info blob) is deliberate: the
+// attachment tag can otherwise appear inside unrelated fields -- a serial, a
+// device-tree string -- and read as a live device that was never attached.
+func juicefsCHConfiguredFSTags(info []byte) ([]string, error) {
+	var payload struct {
+		Config struct {
+			Fs []struct {
+				Tag string `json:"tag"`
+			} `json:"fs"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(info, &payload); err != nil {
+		return nil, err
+	}
+	tags := make([]string, 0, len(payload.Config.Fs))
+	for _, fs := range payload.Config.Fs {
+		tags = append(tags, fs.Tag)
+	}
+	return tags, nil
 }
 
 func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
@@ -6451,17 +6514,41 @@ func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(info), sharedVolumeTag(attachmentID)), nil
+	tags, err := juicefsCHConfiguredFSTags(info)
+	if err != nil {
+		return false, err
+	}
+	want := sharedVolumeTag(attachmentID)
+	for _, tag := range tags {
+		if tag == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
+
+// juicefsCHDeviceAbsencePollInterval/Deadline bound how long
+// juicefsRemoveStaleCHDevice waits for Cloud Hypervisor to retire a device
+// after an accepted remove-device. CH PCI hot-unplug is asynchronous -- CH
+// accepts the API call, then the guest ACPI-ejects the device a moment
+// later -- so the device can still be advertised for a short window after a
+// successful call returns. An instant readback races that window and is not
+// evidence of failure: proven live, a sandbox with 4 wedged "detaching"
+// attachments reported `fs entries: 0` on inspection once given time.
+// Overridable by tests.
+var (
+	juicefsCHDeviceAbsencePollInterval = 200 * time.Millisecond
+	juicefsCHDeviceAbsencePollDeadline = 15 * time.Second
+)
 
 // juicefsRemoveStaleCHDevice proves the inventory before and after removal.
 // A fresh guest after a normal sandbox stop has neither mount nor device; that
 // is safe. A readable guest with a leftover vhost-user device is also safe to
 // detach, but an unreadable CH inventory always fences recovery instead.
-// The three failure modes below are deliberately reported as three distinct
-// log lines. They have different operator responses -- an unreachable CH API,
-// a rejected remove-device, and a device CH still advertises after a
-// successful removal -- and collapsing them into the single caller-visible
+// The failure modes below are deliberately reported as distinct log lines.
+// They have different operator responses -- an unreachable CH API, a
+// rejected remove-device, and a device CH still advertises after the bounded
+// post-removal poll -- and collapsing them into the single caller-visible
 // "device cleanup is uncertain" left the actual cause undiagnosable.
 func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	present, err := juicefsCHDevicePresent(api, attachmentID)
@@ -6472,20 +6559,34 @@ func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	if !present {
 		return nil
 	}
-	if err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
-		return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+	if out, err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
+		// CH can reply to remove-device after the device has already left the
+		// running config -- a retry racing an earlier accepted removal, or a
+		// guest-triggered eject that beat this call. The object_fuse
+		// shared-volume detach path (chRemoveSharedFS) tolerates the identical
+		// class of reply as success; do the same rather than fencing recovery
+		// on a device that is already gone.
+		if !sharedVolumeFSDeviceAlreadyAbsent(string(out)) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
+			return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+		}
 	}
-	present, err = juicefsCHDevicePresent(api, attachmentID)
-	if err != nil {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+	deadline := time.Now().Add(juicefsCHDeviceAbsencePollDeadline)
+	for {
+		present, err = juicefsCHDevicePresent(api, attachmentID)
+		if err != nil {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
+		if !present {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
+		time.Sleep(juicefsCHDeviceAbsencePollInterval)
 	}
-	if present {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
-	}
-	return nil
 }
 
 // juicefsProveAttachmentTransportAbsent checks the I/O-capable parts of an
@@ -6501,18 +6602,21 @@ func juicefsProveAttachmentTransportAbsent(p juicefsDetachRequest) error {
 	}
 	vmsMu.Unlock()
 	if api == "" {
-		return errors.New("JuiceFS guest/device absence cannot be proven without its running sandbox")
-	}
-	present, err := juicefsGuestMountPresent(p.SandboxID, p.MountPath)
-	if err != nil || present {
-		return errors.New("JuiceFS guest mount absence is not proven")
-	}
-	devicePresent, err := juicefsCHDevicePresent(api, p.AttachmentID)
-	if err != nil || devicePresent {
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		if !juicefsDetachSandboxAbsent(p.SandboxID) {
+			return errors.New("JuiceFS guest/device absence cannot be proven without its running sandbox")
+		}
+	} else {
+		present, err := juicefsGuestMountPresent(p.SandboxID, p.MountPath)
+		if err != nil || present {
+			return errors.New("JuiceFS guest mount absence is not proven")
+		}
+		devicePresent, err := juicefsCHDevicePresent(api, p.AttachmentID)
+		if err != nil || devicePresent {
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
 	}
 	export := filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export")
-	if _, _, mounted, err := sharedVolumeMountState(export); err != nil || mounted {
+	if _, _, mounted, err := juicefsAttachmentExportMountState(export); err != nil || mounted {
 		return errors.New("JuiceFS bind export absence is not proven")
 	}
 	if err := juicefsProveAttachmentScopeAbsent(p.AttachmentID); err != nil {
@@ -6541,34 +6645,25 @@ func juicefsFinalizeDetachedAttachment(p juicefsDetachRequest) error {
 	if err != nil && !os.IsNotExist(err) {
 		return errors.New("JuiceFS attachment state cannot be inspected")
 	}
-	if err := juicefsProveAttachmentTransportAbsent(p); err != nil {
+	if err := juicefsDetachTransportAbsent(p); err != nil {
 		return err
 	}
 	export := filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export")
 	if err := juicefsRemoveAttachmentBase(filepath.Dir(export), export); err != nil {
 		return err
 	}
-	if err == nil {
-		if removeErr := os.Remove(juicefsAttachmentStatePath(p.AttachmentID)); removeErr != nil && !os.IsNotExist(removeErr) {
-			return removeErr
-		}
-	}
-	if err := juicefsProveAttachmentAbsent(p); err != nil {
+	if err := juicefsRecordDetachedCheckpointAbsence(p); err != nil {
 		return err
 	}
-	// The cross-host fence is retracted last and only once every local record
-	// is provably gone. Retracting it earlier would open a window where this
-	// host still holds transport while a sibling host sees an unfenced volume.
-	// A failure here is a real detach failure: the exact-op replay re-runs it,
-	// and reporting success would leave the volume permanently undeletable.
-	c, cfgErr := juicefsConfigFromEnv()
-	if cfgErr != nil {
-		return errors.New("JuiceFS attachment fence cannot be retracted without host configuration")
-	}
-	if err := juicefsRemoveRWAttachmentMarker(c, p.OrganizationID, p.VolumeID, p.AttachmentID); err != nil {
+	// Transport is gone, but the durable identity must remain discoverable
+	// until the shared marker is retracted through the same healthy namespace.
+	if err := juicefsDetachRemoveMarker(p); err != nil {
 		return err
 	}
-	return nil
+	if err := juicefsRemoveAttachmentState(p.AttachmentID); err != nil {
+		return err
+	}
+	return juicefsProveAttachmentAbsent(p)
 }
 
 // Prove the negative before accepting a detach retry whose in-memory and
@@ -6582,7 +6677,7 @@ func juicefsProveAttachmentAbsent(p juicefsDetachRequest) error {
 	} else if !os.IsNotExist(err) {
 		return errors.New("JuiceFS attachment state cannot be inspected")
 	}
-	if err := juicefsProveAttachmentTransportAbsent(p); err != nil {
+	if err := juicefsDetachTransportAbsent(p); err != nil {
 		return err
 	}
 	export := filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export")
@@ -6753,6 +6848,117 @@ func juicefsRecordAdoptedTransportLoss(m *juicefsVolumeMount) {
 		juicefsRootMountState.Unlock()
 	}
 }
+
+// juicefsMountMatchesDetachRequest is the identity guard the resume path
+// uses before touching a live *juicefsVolumeMount entry from a read/replay
+// call. It mirrors the identity check detachJuiceFSVolume performs on its
+// own request; quota fields are deliberately excluded for the same
+// online-resize reason juicefsAttachmentIdentityMatches documents.
+func juicefsMountMatchesDetachRequest(m *juicefsVolumeMount, p juicefsDetachRequest) bool {
+	if m == nil {
+		return false
+	}
+	meta := m.meta
+	return meta.AttachmentID == p.AttachmentID && meta.VolumeID == p.VolumeID && meta.OrganizationID == p.OrganizationID &&
+		meta.SandboxID == p.SandboxID && meta.MountPath == p.MountPath && meta.NamespaceFingerprint == p.NamespaceFingerprint &&
+		meta.VolumeGeneration == p.VolumeGeneration && meta.AttachEpoch == p.AttachEpoch
+}
+
+// juicefsResumeInterruptedDetach re-runs the idempotent tail of a detach that
+// already flushed the guest but left device/transport/export cleanup
+// uncertain. The durable evidence gating it is a persisted replay_required
+// recovery state under the SAME attachment identity being reconstructed --
+// exactly what detachJuiceFSVolume leaves behind when juicefsRemoveStaleCHDevice,
+// juicefsStopVirtiofsd or juicefsRemoveAttachmentBase fails after the guest
+// has already been unmounted and flushed. Without this, that interrupted
+// detach could only ever be answered "started" until the manual-recovery
+// grace period promoted it to manual_required -- permanently, since nothing
+// else ever retries the mutation.
+//
+// This is the one place juicefsReconstructStartedOperation performs a side
+// effect instead of only proving one. It is safe to do here because every
+// step it calls -- juicefsRemoveStaleCHDevice, juicefsStopVirtiofsd,
+// juicefsRemoveAttachmentBase, juicefsFinalizeDetachedAttachment -- is
+// independently identity-checked and idempotent: detachJuiceFSVolume itself
+// runs the exact same sequence on a first attempt, so replaying it under the
+// same operation id can only converge to the same durable outcome a fresh
+// detach would have produced, never diverge from it.
+func juicefsResumeInterruptedDetach(p juicefsDetachRequest) error {
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
+	v, ok := juicefsVolumes.Load(p.AttachmentID)
+	var m *juicefsVolumeMount
+	if ok {
+		m = v.(*juicefsVolumeMount)
+	}
+	if m != nil && !juicefsMountMatchesDetachRequest(m, p) {
+		return errors.New("JuiceFS detach reconstruction identity conflicts with active attachment")
+	}
+	state, err := readJuiceFSAttachmentState(p.AttachmentID)
+	if os.IsNotExist(err) && m == nil {
+		// The previous attempt may have removed local state and then failed
+		// to retract the shared marker. Re-run that final fence too.
+		return juicefsFinalizeDetachedAttachment(p)
+	}
+	if err != nil || !juicefsDetachStateMatchesRequest(state, p) {
+		// No durable evidence the risky tail was ever entered for this exact
+		// identity. Never touch a live/active attachment from a read path.
+		return nil
+	}
+	if state.RecoveryState != "replay_required" {
+		// A crash can happen before the first unmount or before persisting
+		// replay_required. Only the exact durable started operation authorizes
+		// finishing that transition from an otherwise active attachment.
+		var receipt juicefsOperationReceipt
+		if p.OperationID == "" || readJuiceFSJSON(juicefsOperationReceiptPath(p.OperationID), &receipt) != nil || receipt.OperationID != p.OperationID || (receipt.State != "started" && receipt.State != "manual_required") || (receipt.CommandOp != "volume.juicefs_detach" && receipt.CommandOp != "volume.juicefs_quiesce") || receipt.AttachmentID != p.AttachmentID || receipt.AttachEpoch != p.AttachEpoch || receipt.VolumeID != p.VolumeID || receipt.OrganizationID != p.OrganizationID || receipt.SandboxID != p.SandboxID || receipt.MountPath != p.MountPath || receipt.NamespaceFingerprint != p.NamespaceFingerprint || receipt.VolumeGeneration != p.VolumeGeneration {
+			return nil
+		}
+		if state.RecoveryState != "active" && state.RecoveryState != "flush_uncertain" {
+			return errors.New("JuiceFS attachment recovery is owned by another transition")
+		}
+	}
+	if m == nil {
+		// Agent restart loses the map, not the durable process identity.
+		m = &juicefsVolumeMount{meta: state.Meta, export: filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export"), pid: state.VirtiofsPID, start: state.VirtiofsStart, scope: state.VirtiofsScope, generation: state.Generation, rootMountGeneration: state.RootMountGeneration}
+	}
+	if err := juicefsDetachTransportAbsent(p); err == nil {
+		juicefsVolumes.Delete(p.AttachmentID)
+		return juicefsFinalizeDetachedAttachment(p)
+	}
+	vmsMu.Lock()
+	vm := vms[p.SandboxID]
+	api := ""
+	if vm != nil {
+		api = vm.apiSock
+	}
+	vmsMu.Unlock()
+	if api == "" {
+		return juicefsDetachAfterGuestAbsence(m, p)
+	}
+	if _, err := juicefsDetachGuestUnmount(p.SandboxID, p.MountPath); err != nil {
+		return err
+	}
+	if err := juicefsFlushExportForCleanup(m.export); err != nil {
+		return juicefsPostEffectUncertain("detach reconstruction host flush", err)
+	}
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
+	if err := juicefsRemoveStaleCHDevice(api, p.AttachmentID); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	if err := juicefsStopVirtiofsd(m); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	if err := juicefsRemoveAttachmentBase(filepath.Dir(m.export), m.export); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	juicefsVolumes.Delete(p.AttachmentID)
+	return juicefsFinalizeDetachedAttachment(p)
+}
 func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	if err := p.validated(); err != nil {
 		return "", err
@@ -6761,14 +6967,28 @@ func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	defer unlock()
 	v, ok := juicefsVolumes.Load(p.AttachmentID)
 	if !ok {
-		if err := juicefsFinalizeDetachedAttachment(p); err != nil {
-			return "", err
+		state, err := readJuiceFSAttachmentState(p.AttachmentID)
+		if os.IsNotExist(err) {
+			if err := juicefsFinalizeDetachedAttachment(p); err != nil {
+				return "", err
+			}
+			return p.VolumeID, nil
 		}
-		return p.VolumeID, nil
+		if err != nil || !juicefsDetachStateMatchesRequest(state, p) {
+			return "", errors.New("JuiceFS detach identity conflicts with durable attachment")
+		}
+		v = &juicefsVolumeMount{meta: state.Meta, export: filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export"), pid: state.VirtiofsPID, start: state.VirtiofsStart, scope: state.VirtiofsScope, generation: state.Generation, rootMountGeneration: state.RootMountGeneration}
 	}
 	m := v.(*juicefsVolumeMount)
 	if m.meta.AttachmentID != p.AttachmentID || m.meta.VolumeID != p.VolumeID || m.meta.OrganizationID != p.OrganizationID || m.meta.SandboxID != p.SandboxID || m.meta.MountPath != p.MountPath || m.meta.NamespaceFingerprint != p.NamespaceFingerprint || m.meta.VolumeGeneration != p.VolumeGeneration || m.meta.AttachEpoch != p.AttachEpoch {
 		return "", errors.New("JuiceFS detach identity conflicts with active attachment")
+	}
+	if err := juicefsDetachTransportAbsent(p); err == nil {
+		juicefsVolumes.Delete(p.AttachmentID)
+		if err := juicefsFinalizeDetachedAttachment(p); err != nil {
+			return "", juicefsPostEffectUncertain("attachment detach durable evidence", err)
+		}
+		return p.VolumeID, nil
 	}
 	vmsMu.Lock()
 	vm := vms[p.SandboxID]
@@ -6778,19 +6998,25 @@ func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	}
 	vmsMu.Unlock()
 	if api == "" {
-		return "", errors.New("sandbox is not running; preserve JuiceFS attachment for recovery")
+		if err := juicefsDetachAfterGuestAbsence(m, p); err != nil {
+			return "", juicefsPostEffectUncertain("attachment detach after guest exit", err)
+		}
+		return p.VolumeID, nil
 	}
-	_, err := juicefsUnmountGuestIfMounted(p.SandboxID, p.MountPath)
+	_, err := juicefsDetachGuestUnmount(p.SandboxID, p.MountPath)
 	if err != nil {
 		return "", errors.New("JuiceFS guest flush/unmount failed; attachment preserved")
 	}
 	// A guest sync/unmount alone is insufficient for a JuiceFS client. Flush
 	// the host's pinned bind export before the device/daemon is removed. A
 	// failed or ambiguous sync preserves the durable attachment for recovery.
-	if err := juicefsSyncFS(m.export); err != nil {
+	if err := juicefsFlushExportForCleanup(m.export); err != nil {
 		juicefsMarkRecovery(m, "flush_uncertain", err)
 		return "", juicefsPostEffectUncertain("attachment detach host flush", err)
 	}
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
 	if err := juicefsRemoveStaleCHDevice(api, p.AttachmentID); err != nil {
 		juicefsMarkRecovery(m, "replay_required", err)
 		return "", juicefsPostEffectUncertain("attachment detach device removal", err)
@@ -6910,6 +7136,116 @@ func juicefsAttachmentStatesForSandbox(sandboxID string) ([]juicefsSandboxAttach
 	return states, nil
 }
 
+// removeJuiceFSVolumeMetadataForSandbox is the sandbox.delete-only JuiceFS
+// counterpart to removeSharedVolumeMetadataForSandbox: it forgets every
+// attachment this sandbox ever held, including the cross-host RW fence.
+//
+// It must run ONLY on sandbox delete, never on stop/start.
+// deactivateJuiceFSVolumesForSandboxAfterGuestDeath (the stop/guest-death
+// path) deliberately keeps the attachment state file and RW marker so a
+// restarted sandbox reattaches at the same epoch; calling this from that
+// path would break every stop/start cycle. Delete has no restart to
+// reattach for, so those records must go here instead -- without this, a
+// deleted sandbox left behind an attachment directory, state file and RW
+// marker with zero control-plane attachment rows, which permanently refused
+// every future JuiceFS volume delete for it ("has active attachment"
+// locally, "live read-write attachment on another host" everywhere else).
+func removeJuiceFSVolumeMetadataForSandbox(sandboxID string) error {
+	states, err := juicefsAttachmentStatesForSandbox(sandboxID)
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	for _, persisted := range states {
+		state := persisted.state
+		if err := removeJuiceFSAttachmentForSandboxDelete(state.Meta); err != nil {
+			log.Printf("[host-agent] sandbox.delete %s: JuiceFS attachment %s cleanup pending: %v", sandboxID, state.Meta.AttachmentID, err)
+			cleanupErr = fmt.Errorf("JuiceFS attachment %s cleanup pending: %w", state.Meta.AttachmentID, err)
+		}
+	}
+	return cleanupErr
+}
+
+// removeJuiceFSAttachmentForSandboxDelete tears down exactly one attachment:
+// stop virtiofsd (if a live in-memory mount is still tracked), remove the
+// export/base via the same idempotent helper juicefsRemoveAttachmentBase
+// uses on every other cleanup path, then retract the cross-host RW fence.
+// Keep the durable identity until retraction succeeds: sandbox.delete retries
+// discover their work from these records. Removing the record first loses the
+// only retry identity if the metadata service is temporarily unavailable.
+// Transport must be gone before retraction, but a JSON record cannot write data.
+func removeJuiceFSAttachmentForSandboxDelete(meta juicefsAttachmentMeta) error {
+	unlock := juicefsAttachmentLock(meta.AttachmentID)
+	defer unlock()
+	state, err := readJuiceFSAttachmentState(meta.AttachmentID)
+	if err != nil || !juicefsAttachmentIdentityMatches(state.Meta, meta) {
+		return errors.New("sandbox-delete attachment identity cannot be reproven")
+	}
+	export := filepath.Join(juicefsAttachmentRoot, meta.AttachmentID, "export")
+	if err := juicefsFlushExportForCleanup(export); err != nil {
+		return fmt.Errorf("host export flush: %w", err)
+	}
+	if v, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
+		if m, ok := v.(*juicefsVolumeMount); ok {
+			if !juicefsAttachmentIdentityMatches(m.meta, meta) {
+				return errors.New("sandbox-delete attachment identity conflicts with live transport")
+			}
+			if err := juicefsStopVirtiofsd(m); err != nil {
+				return fmt.Errorf("virtiofsd stop: %w", err)
+			}
+		} else {
+			return errors.New("sandbox-delete attachment transport is invalid")
+		}
+	} else {
+		if err := stopRecordedSharedVolumeProcess(state.VirtiofsPID, state.VirtiofsStart, state.VirtiofsScope); err != nil {
+			return fmt.Errorf("inherited virtiofsd stop: %w", err)
+		}
+	}
+	if err := juicefsProveAttachmentScopeAbsent(meta.AttachmentID); err != nil {
+		return err
+	}
+	if err := juicefsRemoveAttachmentBase(filepath.Dir(export), export); err != nil {
+		return fmt.Errorf("export/base removal: %w", err)
+	}
+	juicefsVolumes.Delete(meta.AttachmentID)
+	if err := juicefsDetachRemoveMarker(juicefsDetachRequestForMeta(meta)); err != nil {
+		return fmt.Errorf("fence retraction: %w", err)
+	}
+	if err := juicefsRemoveAttachmentState(meta.AttachmentID); err != nil {
+		return fmt.Errorf("state removal: %w", err)
+	}
+	return nil
+}
+
+// A started detach owns the attachment's next transition across agent restart.
+// Generic adoption must not remount it before same-operation status recovery.
+func juicefsAttachmentHasStartedDetach(state juicefsAttachmentState) (bool, error) {
+	entries, err := os.ReadDir(juicefsOperationStateRoot)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		var r juicefsOperationReceipt
+		if readJuiceFSJSON(filepath.Join(juicefsOperationStateRoot, entry.Name()), &r) != nil {
+			continue
+		}
+		if (r.State != "started" && r.State != "manual_required") || (r.CommandOp != "volume.juicefs_detach" && r.CommandOp != "volume.juicefs_quiesce") {
+			continue
+		}
+		p := juicefsDetachRequest{juicefsVolumeRequest: juicefsVolumeRequest{VolumeID: r.VolumeID, OrganizationID: r.OrganizationID, NamespaceFingerprint: r.NamespaceFingerprint, VolumeGeneration: r.VolumeGeneration}, AttachmentID: r.AttachmentID, SandboxID: r.SandboxID, MountPath: r.MountPath, AttachEpoch: r.AttachEpoch}
+		if juicefsDetachStateMatchesRequest(state, p) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // recoverJuiceFSVolumesForSandbox is used both after host-agent adoption of a
 // running Cloud Hypervisor and after a normal sandbox start. It tears down any
 // exact persisted transport identity before rebuilding it; replay never guesses
@@ -6955,6 +7291,13 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 	currentRootGeneration, generationErr := juicefsMountGenerationProbe(c)
 	for _, persisted := range states {
 		attachmentID, state := persisted.attachmentID, persisted.state
+		pendingDetach, err := juicefsAttachmentHasStartedDetach(state)
+		if err != nil {
+			return errors.New("JuiceFS pending detach inventory is unavailable")
+		}
+		if pendingDetach {
+			continue
+		}
 		// A durable checkpoint barrier is a distinct lifecycle.  Generic
 		// attachment recovery below deliberately unmounts and rebuilds stale
 		// transports, which is correct for normal attach replay but would expose
