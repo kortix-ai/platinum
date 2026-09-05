@@ -102,9 +102,16 @@ export const cellBackend: SandboxBackend = {
   },
 
   async stop(ref: SandboxRef): Promise<void> {
-    // pauseResume is TRUE for a cell: celld hibernates a cell and wakes it in
-    // 69.8 ms p50, and the node's own state is in the bucket, so stopping keeps
-    // everything that matters.
+    // pauseResume is TRUE for a cell, but a cell's stop is DISK-ONLY on the
+    // host (pause.go: "state is in the bucket and the Worker version is read
+    // at boot; memory snap skipped") — so /start is a cold boot, not a
+    // resume. Measured on dev 2026-09-05 from the host agent's own
+    // timestamps: command received +0.15 s, VM started +0.20 s, guest kernel
+    // + in-VM agent up +1.45 s, API says running +1.5 s, celld listening
+    // ≈ +2.9 s. The "69.8 ms hibernate → wake" figure that used to sit here is
+    // celld's Durable Object hibernation INSIDE a running node, a different
+    // thing. Stopping still keeps everything that matters: the node's state is
+    // in the bucket.
     await enqueueHostCommand({
       hostId: hostOf(ref),
       sandboxId: ref.id,

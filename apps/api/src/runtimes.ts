@@ -218,7 +218,12 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
   // host until one explicitly advertises that runner.
   //
   // Capabilities measured against celld v0.3.0, 2026-08-27:
-  //   pauseResume  hibernate → wake, 0.99 ms warm read
+  //   pauseResume  /stop keeps the disk, /start COLD-BOOTS: the host skips the
+  //                memory image for a cell (state is in the bucket, the Worker
+  //                version is read at boot). Measured on dev 2026-09-05: API
+  //                says running 1.5 s after /start, celld listening ≈ 2.9 s;
+  //                the "0.99 ms warm read" is celld's DO hibernation inside a
+  //                running node, not this transition.
   //   snapshot     FALSE on purpose — LTX replication already IS a continuous
   //                snapshot; a second VM-level one would be a stale duplicate
   //   exec/pty     a cell is not a shell
