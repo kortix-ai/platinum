@@ -101,7 +101,14 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const client = store();
     if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     const [base, counts] = await Promise.all([listWorkers(client, auth.orgId), cellCounts(auth.orgId)]);
-    return c.json({ workers: base.map((w) => ({ ...w, cells: counts.get(w.name) ?? 0 })) });
+    // A worker the bucket has never heard of — a cell created before any
+    // version was deployed — is still a worker: it shows with no version and
+    // its cell count, the way GET /:name already answers for it. Without this
+    // the list was empty while the cell ran (found 2026-09-05).
+    const known = new Set(base.map((w) => w.name));
+    const cellsOnly = [...counts.keys()].filter((n) => !known.has(n) && NAME.test(n)).sort()
+      .map((name) => ({ name, script_name: null, version: null }));
+    return c.json({ workers: [...base, ...cellsOnly].map((w) => ({ ...w, cells: counts.get(w.name) ?? 0 })) });
   })
   .get('/:name', async (c) => {
     const auth = c.get('auth');

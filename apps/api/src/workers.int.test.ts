@@ -137,6 +137,17 @@ s3Test("the list's cell count is never stale — a cell created through /v1/sand
   expect(((await (await app.request('/')).json()) as any).workers.find((w: any) => w.name === 'pi-agent').cells).toBe(c0);
 });
 
+s3Test('a worker that exists only through its cells (nothing deployed yet) is in the list — no version, its cell count', async () => {
+  // POST /v1/sandboxes with worker=… before any `pt worker deploy`: the bucket
+  // has no folder, GET /:name answers (it counts cells), and the list must too.
+  const lone = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'running' });
+  await pg!`UPDATE sandboxes SET worker = 'cells-only' WHERE id = ${lone}`;
+  const row = ((await (await app.request('/')).json()) as any).workers.find((w: any) => w.name === 'cells-only');
+  expect(row).toMatchObject({ name: 'cells-only', version: null, script_name: null, cells: 1 });
+  await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${lone}`;
+  expect(((await (await app.request('/')).json()) as any).workers.some((w: any) => w.name === 'cells-only')).toBe(false);
+});
+
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
   expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
   expect((await other.request('/pi-agent')).status).toBe(404);
