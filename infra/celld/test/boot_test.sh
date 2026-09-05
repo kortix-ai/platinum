@@ -45,13 +45,38 @@ CELLDEOF
 #!/bin/sh
 exit 0
 TAILEOF
-  chmod +x "$dir/bin/ip" "$dir/bin/celld" "$dir/bin/tail"
+  # The script launches each node under `setsid`; macOS has none, so without a
+  # stub the node never starts and every claim below fails for the wrong reason.
+  cat > "$dir/bin/setsid" <<'SETSIDEOF'
+#!/bin/sh
+exec "$@"
+SETSIDEOF
+  chmod +x "$dir/bin/ip" "$dir/bin/celld" "$dir/bin/tail" "$dir/bin/setsid"
 
   ( cd "$dir"
     export PATH="$dir/bin:$PATH"
     for kv in "$@"; do export "${kv?}"; done
     # The script logs under CELLD_LOG_DIR, which exists for exactly this.
-    CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" sh "$SCRIPT" >/dev/null 2>&1 || true
+    # The script SUPERVISES now (a node that exits is restarted with a backoff),
+    # so it never returns on its own: run it in the background, wait for the
+    # stub node's argv to land in celld-0.log, then stop the supervisor. The
+    # decisions under test are all made before the first node starts.
+    CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" sh "$SCRIPT" >/dev/null 2>&1 &
+    # Wait for every node of the boot to have been started ("node(s) started"),
+    # or — when a case sets RUN_BOOT_WAIT_PIDS=N — for N node-start lines, which
+    # is how a case observes a RESTART. A script that refused to start (no
+    # bucket) is gone at once; do not sit out the timeout for it.
+    local boot=$! i=0
+    while [ "$i" -lt 150 ] && kill -0 "$boot" 2>/dev/null; do
+      if [ -n "${RUN_BOOT_WAIT_PIDS:-}" ]; then
+        [ "$(grep -c 'pid=' "$dir/var/log/celld-boot.log" 2>/dev/null)" -ge "$RUN_BOOT_WAIT_PIDS" ] && break
+      else
+        grep -q "node(s) started" "$dir/var/log/celld-boot.log" 2>/dev/null && break
+      fi
+      sleep 0.1; i=$((i + 1))
+    done
+    sleep 0.3   # let the last-started stub node write its argv before the supervisor is stopped
+    kill "$boot" 2>/dev/null; wait "$boot" 2>/dev/null || true
     cat "$dir/var/log/celld-boot.log" "$dir"/var/log/celld-*.log 2>/dev/null
   )
   rm -rf "$dir"
@@ -221,10 +246,19 @@ case "$(grep -c '^[[:space:]]*tail -f /dev/null' "$SCRIPT" || true)" in
   *) fail "entrypoint supervision" "still ends in tail -f /dev/null; a dead celld would be invisible" ;;
 esac
 
-out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+# The stub node exits at once. The old contract took the entrypoint down "so
+# the platform sees a dead cell" — and on dev (2026-09-05) the platform saw a
+# `running` sandbox answering 502 for 95 minutes. The node is RESTARTED now.
+out=$(RUN_BOOT_WAIT_PIDS=2 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
 case "$out" in
-  *"EXITED — failing the entrypoint"*) pass "a node that exits takes the entrypoint down with it" ;;
-  *) fail "dead node detection" "$(echo "$out" | tail -2 | tr '\n' ' ')" ;;
+  *"EXITED rc=0 — restarting in 1s"*) pass "a node that exits is logged with its exit code and restarted after the first backoff" ;;
+  *) fail "dead node restart" "$(echo "$out" | grep -E 'EXITED|restart' | tail -2 | tr '\n' ' ')" ;;
+esac
+n=$(echo "$out" | grep -c "CELLD_ARGV:")
+[ "$n" -ge 2 ] && pass "…and the restarted node ran with the same argv (${n} starts observed)" || fail "restarted node ran" "starts: $n"
+case "$out" in
+  *"failing the entrypoint"*) fail "entrypoint stays up" "the entrypoint still exits on a node death" ;;
+  *) pass "the entrypoint never exits on a node death — a sandbox is not left running with nothing on :8080" ;;
 esac
 
 exit $FAILED
