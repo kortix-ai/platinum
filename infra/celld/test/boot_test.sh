@@ -40,6 +40,7 @@ IPEOF
 #!/bin/sh
 echo "CELLD_ARGV: $*"
 echo "CELLD_NODE_ENV: ${CELLD_NODE:-<unset>}"
+echo "CELLD_IDLE_EVICT_S: ${CELLD_IDLE_EVICT_S:-<unset>}"
 CELLDEOF
   cat > "$dir/bin/tail" <<'TAILEOF'
 #!/bin/sh
@@ -259,6 +260,22 @@ n=$(echo "$out" | grep -c "CELLD_ARGV:")
 case "$out" in
   *"failing the entrypoint"*) fail "entrypoint stays up" "the entrypoint still exits on a node death" ;;
   *) pass "the entrypoint never exits on a node death — a sandbox is not left running with nothing on :8080" ;;
+esac
+
+# SCALE-TO-ZERO RIDES ON ONE ENV VAR REACHING celld. The template sets
+# CELLD_IDLE_EVICT_S (300 on the platform, #872); the entrypoint must hand it to
+# the node untouched — and must not invent one when the template sets none.
+# Measured live on dev 2026-09-05 (330 s idle → rebuilt); this is the repo's
+# claim that the path between the template and the node stays open.
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_IDLE_EVICT_S=300)
+case "$out" in
+  *"CELLD_IDLE_EVICT_S: 300"*) pass "the template's CELLD_IDLE_EVICT_S reaches celld unchanged — idle eviction is the template's decision" ;;
+  *) fail "idle-evict env passthrough" "$(echo "$out" | grep IDLE_EVICT | head -1)" ;;
+esac
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+case "$out" in
+  *"CELLD_IDLE_EVICT_S: <unset>"*) pass "and without one the entrypoint sets none of its own (celld's default: never evict idle)" ;;
+  *) fail "no invented idle policy" "$(echo "$out" | grep IDLE_EVICT | head -1)" ;;
 esac
 
 exit $FAILED
