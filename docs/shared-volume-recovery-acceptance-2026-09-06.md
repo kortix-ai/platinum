@@ -109,5 +109,24 @@ f78c3e13ba82dc925e9b3582ad5d03864b1b6702c785ba558001f8b4fbc93e39
 - Linux host-agent race suite and vet were run on candidate iterations; final
   branch CI must still validate the exact published revision.
 
+## Final readback
+
+- The final host code passed `go test -race -count=1 ./...`, `go vet ./...`,
+  and a Linux build. The host-agent package race run completed in 85.217 seconds.
+- Both test hosts run the same final binary SHA-256:
+  `5f174a35772ecab6045b4e0a70492cfc1804abe1442828ae88e92bad3ccc49f8`.
+- Both host-agent and JuiceFS mount services are active. This is **not** full
+  recovery: one host advertises JuiceFS volume/snapshot capability `0/0`; the
+  other advertises `3/1`. The control plane reports filesystem recovery active.
+- All three test sandbox rows are deleted and the local placement volume is
+  deleted. Four Shared Volume rows remain: three available and one failed
+  isolated create/delete probe. Two checkpoint rows remain `creating`.
+- Shared deletes return dependency conflicts; deleting the failed probe returns
+  a filesystem-recovery fence. Checkpoint deletion returns not-found for these
+  incomplete checkpoints. No database fence or receipt was manually cleared.
+- The original disabled checkpoint feature flag was restored. Recovery of the
+  remaining storage state is still required; this report does not claim quotas,
+  cross-host markers, snapshots, or Shared Volume data have all been removed.
+
 These are targeted checks, not a claim to have exhaustively tested every API,
 CLI, SDK, quota boundary, outage duration, or concurrent ordering.
