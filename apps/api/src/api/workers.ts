@@ -67,7 +67,7 @@ async function readJson(client: any, key: string): Promise<any | null> {
 const LIST_TTL_MS = 30_000;
 const listCache = new Map<string, { at: number; workers: Promise<any[]> }>();
 export function forgetWorkerList(orgId: string): void { listCache.delete(orgId); }
-function listWorkers(client: any, orgId: string): Promise<any[]> {
+export function listWorkers(client: any, orgId: string): Promise<any[]> {
   const hit = listCache.get(orgId);
   if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.workers;
   const workers = (async () => {
