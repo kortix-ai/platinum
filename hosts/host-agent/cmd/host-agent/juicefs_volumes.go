@@ -4050,15 +4050,7 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		return map[string]any{"volumeId": r.VolumeID, "snapshotId": r.SnapshotID, "sourceGeneration": state.SourceGeneration, "volumeGeneration": r.VolumeGeneration, "logicalBytes": state.LogicalBytes, "inodes": state.Inodes, "published": true}, nil
 
 	case "volume.juicefs_snapshot_delete":
-		c, err := juicefsConfigFromEnv()
-		if err != nil || juicefsReady(c, r.NamespaceFingerprint) != nil {
-			return nil, errors.New("snapshot delete reconstruction cannot verify namespace")
-		}
-		state, err := readJuiceFSSnapshotState(c, r.OrganizationID, r.VolumeID, r.SnapshotID)
-		if err != nil || state.State != "deleted" || state.OperationID != r.OperationID {
-			return nil, errors.New("snapshot delete reconstruction evidence is not ready")
-		}
-		return map[string]any{"volumeId": r.VolumeID, "snapshotId": r.SnapshotID, "volumeGeneration": r.VolumeGeneration, "deleted": true}, nil
+		return juicefsReconstructSnapshotDelete(r)
 
 	case "volume.juicefs_restore":
 		c, err := juicefsConfigFromEnv()
@@ -7597,6 +7589,9 @@ func juicefsVolumeHasPersistedRW(volumeID string) bool {
 }
 
 type juicefsSnapshotState struct {
+	// Older deletion records pin the original operation and lease but predate
+	// this additional generation fence. New deletion progress always sets it.
+	DeleteVolumeGeneration                                                  string `json:"deleteVolumeGeneration,omitempty"`
 	VolumeID, OrganizationID, SnapshotID, OperationID, NamespaceFingerprint string
 	CheckpointLeaseID                                                       string
 	QuotaBytes, InodeQuota, SourceGeneration                                int64
@@ -7897,80 +7892,7 @@ func juicefsSnapshotCompletionEvidence(p juicefsSnapshotRequest, snapshotID stri
 	return state, nil
 }
 func deleteJuiceFSSnapshot(p juicefsVolumeRequest, snapshotID string) error {
-	if err := p.validated(true); err != nil {
-		return err
-	}
-	if err := validateJuiceFSIDs(map[string]string{"snapshot_id": snapshotID}); err != nil {
-		return err
-	}
-	if p.CheckpointLeaseID == "" || validateSharedID("checkpoint_lease_id", p.CheckpointLeaseID) != nil {
-		return errors.New("JuiceFS snapshot delete requires a valid exclusive checkpoint lease")
-	}
-	c, err := juicefsConfigFromEnv()
-	if err != nil {
-		return err
-	}
-	m, err := hydrateJuiceFSVolumeForRequest(c, p, true)
-	if err != nil {
-		return err
-	}
-	prior, priorErr := readJuiceFSSnapshotState(c, p.OrganizationID, p.VolumeID, snapshotID)
-	if priorErr == nil {
-		if prior.VolumeID != p.VolumeID || prior.OrganizationID != p.OrganizationID || prior.SnapshotID != snapshotID || prior.NamespaceFingerprint != p.NamespaceFingerprint {
-			return errors.New("JuiceFS snapshot evidence conflicts with delete request")
-		}
-		// A failed/interrupted clone is deliberately removable through the same
-		// stable snapshot id. Its operation-scoped stage is never publishable
-		// without the ready evidence checked above, so deletion cannot expose a
-		// partial checkpoint as a success.
-		if prior.State != "ready" && prior.State != "cloning" && prior.State != "publishing" && prior.State != "deleted" && prior.State != "deleting" {
-			return errors.New("JuiceFS snapshot state is not safely removable")
-		}
-	} else if !os.IsNotExist(priorErr) {
-		return errors.New("JuiceFS snapshot evidence is unreadable")
-	}
-	target := juicefsVersionDir(c, m.OrganizationID, p.VolumeID, snapshotID)
-	if os.IsNotExist(priorErr) {
-		if _, err := os.Lstat(target); err == nil {
-			return errors.New("JuiceFS published snapshot lacks canonical completion evidence")
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-	}
-	if _, err := os.Lstat(target); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	deleting := juicefsSnapshotState{VolumeID: p.VolumeID, OrganizationID: p.OrganizationID, SnapshotID: snapshotID, OperationID: p.OperationID, NamespaceFingerprint: p.NamespaceFingerprint, CheckpointLeaseID: p.CheckpointLeaseID, QuotaBytes: p.QuotaBytes, InodeQuota: p.InodeQuota, SourceGeneration: prior.SourceGeneration, State: "deleting", UpdatedAt: time.Now().UTC()}
-	if err := writeJuiceFSSnapshotState(c, deleting); err != nil {
-		return err
-	}
-	if err := juicefsRmrSkipTrash(c, target); err != nil {
-		return err
-	}
-	if err := juicefsQuotaPathRemoved(c, juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, snapshotID)); err != nil {
-		return err
-	}
-	parent := filepath.Dir(target)
-	entries, err := os.ReadDir(parent)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	stagePrefix := ".staging-" + snapshotID + "-"
-	for _, entry := range entries {
-		if entry.IsDir() && strings.HasPrefix(entry.Name(), stagePrefix) {
-			if err := juicefsRmrSkipTrash(c, filepath.Join(parent, entry.Name())); err != nil {
-				return err
-			}
-			if err := juicefsQuotaPathRemoved(c, juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, entry.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	deleting.State, deleting.UpdatedAt = "deleted", time.Now().UTC()
-	if err := writeJuiceFSSnapshotState(c, deleting); err != nil {
-		return juicefsPostEffectUncertain("snapshot delete durable evidence", err)
-	}
-	return nil
+	return juicefsRunSnapshotDelete(p, snapshotID, false)
 }
 func juicefsSetAndVerifyLiveQuota(c juicefsConfig, organizationID, volumeID string, quotaBytes, inodeQuota int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)

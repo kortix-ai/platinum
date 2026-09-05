@@ -780,6 +780,33 @@ func TestJuiceFSCommandFailureClassificationIsBoundedAndUnlogged(t *testing.T) {
 	}
 }
 
+// TestJuiceFSDeleteQuotaRunsBeforeSkipTrashEverywhere proves the Fix 3
+// reordering landed on every skip-trash delete path, not just the volume
+// delete covered above: the actual `quota delete` (juicefsDeleteQuotaPath /
+// juicefsVolumeQuotaDelete) and its verification must both run while the
+// target directory still resolves, strictly before the rmr that removes it.
+func TestJuiceFSDeleteQuotaRunsBeforeSkipTrashEverywhere(t *testing.T) {
+	snapshotSource := srcOf(t, "juicefs_snapshot_delete_recovery.go")
+	snapshotBody := funcBody(t, snapshotSource, "func juicefsRemoveSnapshotDeletePath(")
+	deleteCall := strings.Index(snapshotBody, "deleteErr := ops.quotaDelete")
+	verifyCall := strings.Index(snapshotBody, "if err := ops.quotaRemoved")
+	rmrCall := strings.Index(snapshotBody, "removeErr := ops.remove")
+	if deleteCall < 0 || verifyCall < deleteCall || rmrCall < verifyCall {
+		t.Fatal("snapshot path cleanup does not prove quota removal before rmr")
+	}
+	if !strings.Contains(snapshotSource, "quotaDelete: juicefsDeleteQuotaPath") || !strings.Contains(snapshotSource, "remove: juicefsRmrSkipTrash") {
+		t.Fatal("snapshot path runtime does not use confined quota removal and skip-trash cleanup")
+	}
+
+	git := srcOf(t, "juicefs_git.go")
+	projectBody := funcBody(t, git, "func juicefsGitProjectDelete(")
+	deleteIdx := strings.Index(projectBody, "juicefsDeleteQuotaPath(c, internalPath)")
+	rmrIdx := strings.Index(projectBody, "juicefsRmrSkipTrashRelative(c, parts)")
+	if deleteIdx < 0 || rmrIdx < 0 || deleteIdx > rmrIdx {
+		t.Fatal("Git project delete does not clear the quota before its skip-trash rmr")
+	}
+}
+
 // TestJuiceFSSandboxDeleteResidueFixIsWiredAndScopedToDelete is a structural
 // guard: the new cleanup must be reachable from sandbox.delete
 // (removeSandboxLocalArtifacts), must retract the fence only after local
