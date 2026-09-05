@@ -56,6 +56,7 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
+import { flushRequestUsage } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
@@ -3199,6 +3200,12 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Flush the REQUEST METER too. It lives in memory and the billing sampler
+  // writes it every 60 s; without this every blue-green swap threw away up to
+  // a minute of billable requests — on a day with a dozen deploys (2026-09-05)
+  // that is a dozen silent gaps in sandbox.requests. Same place as the audit
+  // flush: after the drain, before the pool closes.
+  try { await flushRequestUsage(); } catch {}
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}
