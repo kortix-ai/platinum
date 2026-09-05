@@ -6,7 +6,7 @@ import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, type ResumeRoute } fr
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
 
-function harness(script: { resume: number; poll: Array<number | { running: true }> }, resumeMs = 30_000) {
+function harness(script: { resume: number; poll: Array<number | { running: true } | { deleted: true }> }, resumeMs = 30_000) {
   const calls: string[] = []; const logs: string[] = []; let t = 0; let pollIdx = 0;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     const u = String(url);
@@ -14,6 +14,7 @@ function harness(script: { resume: number; poll: Array<number | { running: true 
     calls.push('GET state');
     const step = script.poll[Math.min(pollIdx++, script.poll.length - 1)];
     if (typeof step === 'number') return new Response('{}', { status: step });
+    if ('deleted' in step) return Response.json({ id: 'sbx_A', state: 'stopped', internal_ip: null, exposed_ports: [8080], org_id: 'org', metadata: {}, deleted_at: '2026-09-05T13:00:00Z' });
     return Response.json({ id: 'sbx_A', state: 'running', internal_ip: '10.42.1.9', exposed_ports: [8080], org_id: 'org', metadata: {} });
   }) as unknown as typeof fetch;
   const woke: string[] = [];
@@ -98,4 +99,17 @@ test('AUTO_RESUME_MS: a typo means the default, never NaN — a NaN deadline wou
   const ok = harness({ resume: 200, poll: [403] }, parseResumeMs('30s'));
   await ok.ar.wakeIfNeeded('a', stopped);
   expect(ok.calls.filter((c) => c === 'GET state').length).toBeGreaterThanOrEqual(59);
+});
+
+test('a sandbox deleted while its wake is in flight ends the wake on the first poll that says so — not 60 ticks later', async () => {
+  // The control plane soft-deletes: the row answers 200 with deleted_at set.
+  // Without the early return the poll runs to the 30 s deadline for a box that
+  // will never come back, holding the client's request the whole time.
+  const h = harness({ resume: 200, poll: [403, { deleted: true }] });
+  const r = await h.ar.wakeIfNeeded('a', stopped);
+  expect(r?.deleted).toBe(true);
+  expect(h.calls.filter((c) => c === 'GET state').length).toBe(2);   // one refused tick, then the deleted row — and stop
+  expect(h.clock()).toBeLessThan(2_000);
+  expect(h.logs.some((l) => l.includes('did not reach running'))).toBe(false);
+  expect(h.woke).toEqual([]);                                         // nothing to drop from a cache: it never ran
 });
