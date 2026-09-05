@@ -22,4 +22,18 @@ print("  PASS and it is installed executable (0755) at the spec's entrypoint pat
 if spec.get('entrypoint') != '/usr/local/bin/celld-boot':
     print(f"  FAIL entrypoint is {spec.get('entrypoint')}"); sys.exit(1)
 print("  PASS the spec's entrypoint is that path")
+# celld DISABLES idle eviction by default and keeps every cell resident until
+# memory pressure. The template must say otherwise, or a cell on the platform
+# never hibernates (dev, 2026-09-05: the probe cell's log had 0 evictions over
+# a night — only process restarts rebuilt anything) and its celld grows until
+# the microVM runs out of memory.
+env = {x['key']: x['value'] for x in spec['steps'] if x.get('op') == 'env'}
+idle = env.get('CELLD_IDLE_EVICT_S')
+if not (idle and idle.isdigit() and 30 <= int(idle) <= 3600):
+    print(f"  FAIL CELLD_IDLE_EVICT_S must be set to 30..3600 seconds in the template, got {idle!r} — cells never scale to zero without it"); sys.exit(1)
+print(f"  PASS the template enables idle eviction: CELLD_IDLE_EVICT_S={idle}")
+rss = env.get('CELLD_MAX_RSS_MB'); ram = int(spec.get('default_ram_mb') or 0)
+if not (rss and rss.isdigit() and 0 < int(rss) < ram):
+    print(f"  FAIL CELLD_MAX_RSS_MB must be set below default_ram_mb={ram}, got {rss!r} — celld must shed before the VM OOMs"); sys.exit(1)
+print(f"  PASS and caps celld's RSS below the VM: CELLD_MAX_RSS_MB={rss} < default_ram_mb={ram}")
 PY
