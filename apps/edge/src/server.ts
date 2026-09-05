@@ -11,6 +11,7 @@ import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { makeWsProxyHandlers } from './wsProxy';
+import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -573,10 +574,12 @@ const server = Bun.serve<WSData>({
     // Auto-resume: if the sandbox is stopped/archived but a port is exposed,
     // wake it up on the first inbound HTTP and let the request through. E2B
     // calls this "auto-resume on tunneled port". Bounded by AUTO_RESUME_MS.
+    let justWoke = false;
     if (route.state !== 'running' || !route.internalIp) {
       const woke = await wakeIfNeeded(parsed.shortId, route);
       if (woke && woke.state === 'running' && woke.internalIp) {
         route = woke;
+        justWoke = true;
       } else {
         return notFound('not-running');
       }
@@ -635,15 +638,19 @@ const server = Bun.serve<WSData>({
     );
 
     try {
-      const resp = await forwardViaRawSocket({
+      // The request that woke the sandbox may arrive before the guest listens
+      // (a resume is a cold boot): wakeRetry.ts retries connect-level failures
+      // for GET/HEAD for a few seconds. Every other request forwards once.
+      const upstream = route;
+      const resp = await forwardWithWakeRetry(() => forwardViaRawSocket({
         method:    req.method,
-        hostname:  route.internalIp,
+        hostname:  upstream.internalIp!,
         port:      parsed.port,
         pathAndQs,
         headers:   fwHeaders,
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
         signal:    req.signal,
-      });
+      }), { justWoke, method: req.method, log: (l) => console.log(l) });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
       return resp;
