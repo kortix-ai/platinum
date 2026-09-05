@@ -133,6 +133,29 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     return c.json({ name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, prefix: cur?.prefix ?? null, cells });
   })
+  // GET /:name/versions — every uploaded version, newest first, with the active
+  // one marked. The Workers page activates from this list; until it existed the
+  // page asked for 16 hex characters typed by hand.
+  .get('/:name/versions', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const [cur, l, cells] = await Promise.all([
+      readJson(client, root(auth.orgId, name) + 'deploy/current.json'),
+      client.list({ prefix: root(auth.orgId, name) + 'versions/' }),
+      cellsOf(auth.orgId, name),
+    ]);
+    const keys = ((l.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    if (keys.length === 0 && !cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    const versions = (await Promise.all(keys.map(async (k) => {
+      const version = k.slice(-21, -5);
+      const idx = await readJson(client, k);
+      return { version, script_name: idx?.script_name ?? null, bytes: idx?.bytes ?? null, uploaded_at: idx?.uploaded_at ?? null, active: cur?.version === version };
+    }))).sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
+    return c.json({ name, active: cur?.version ?? null, versions });
+  })
   .post('/:name/versions', async (c) => {
     const auth = c.get('auth');
     const name = c.req.param('name');

@@ -1994,14 +1994,19 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // Client-side narrows the current PAGE by query — for full-corpus search
       // we'd need a server-side filter; the user dashboard list is small enough
       // that this is fine.
+      // CELLS ARE NOT SANDBOXES ON THIS PAGE. A cell belongs to a Worker and is
+      // shown there with its versions; under "all runtimes" it would read as a
+      // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
+      // runtime explicitly in the filter to see them here anyway.
+      const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
       const q = (debouncedQuery || '').trim().toLowerCase();
-      const visible = q ? r.rows.filter(s =>
+      const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
         (s.name || '').toLowerCase().includes(q) ||
         (s.templateName || s.template_name || s.template || '').toLowerCase().includes(q) ||
         (s.internalIp || '').toLowerCase().includes(q) ||
-        JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : r.rows;
-      setData({ rows: visible, total: r.total, has_more: r.has_more });
+        JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : rows;
+      setData({ rows: visible, total: r.total - (r.rows.length - rows.length), has_more: r.has_more });
       setErr('');
     } catch (e) {
       setErr(String(e?.message || e));
@@ -2203,7 +2208,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
       },
-        h('option', { value: 'all' }, 'all runtimes'),
+        h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
         runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
       ) : null,
       h('button', {
@@ -10696,7 +10701,7 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, EmptyState, EaArt, IconBtn } });
+    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, EmptyState, EaArt, IconBtn, Drawer } });
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled

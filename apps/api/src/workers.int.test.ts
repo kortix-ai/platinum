@@ -165,6 +165,26 @@ s3Test('a main_module named manifest.json (or "." / "..") is refused — the man
   }
 });
 
+s3Test('GET /:name/versions lists every upload newest first with the active one marked — the page activates from this, not from typed hex', async () => {
+  const r = await app.request('/pi-agent/versions');
+  expect(r.status).toBe(200);
+  const body = (await r.json()) as any;
+  expect(body.name).toBe('pi-agent');
+  expect(body.versions.length).toBeGreaterThanOrEqual(2);           // the first upload and at least one more from the tests above
+  // Plain checks: bun's toMatchObject with asymmetric matchers rewrites the received object's fields (seen 2026-09-05).
+  for (const v of body.versions) {
+    expect(v.version).toMatch(/^[0-9a-f]{16}$/);
+    expect(typeof v.script_name).toBe('string');
+    expect(typeof v.bytes).toBe('number');
+    expect(typeof v.uploaded_at).toBe('string');
+  }
+  const stamps = body.versions.map((v: any) => v.uploaded_at);
+  expect([...stamps].sort().reverse()).toEqual(stamps);              // newest first
+  expect(body.versions.filter((v: any) => v.active).length).toBe(1);
+  expect(body.versions.find((v: any) => v.active).version).toBe(body.active);
+  expect((await other.request('/pi-agent/versions')).status).toBe(404);   // another org: not found, not empty
+});
+
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
   expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
   expect((await other.request('/pi-agent')).status).toBe(404);
