@@ -10,6 +10,7 @@ import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
+import { makeWsProxyHandlers } from './wsProxy';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -652,86 +653,8 @@ const server = Bun.serve<WSData>({
     }
   },
 
-  websocket: {
-    open(ws) {
-      const data = ws.data;
-      console.log(`[edge-ws] open → ${data.upstreamUrl}`);
-      // Open client WebSocket to upstream. WS constructors can throw
-      // synchronously for malformed URLs / DNS / refused TCP — without this
-      // try/catch a bad upstreamUrl would crash the whole edge proxy.
-      let upstream: WebSocket;
-      try {
-        upstream = new WebSocket(data.upstreamUrl, {
-          // @ts-ignore — Bun-specific extension
-          headers: data.upstreamHeaders,
-        });
-      } catch (e: any) {
-        console.log(`[edge-ws] upstream ctor failed: ${e?.message ?? e}`);
-        try { ws.close(1011, 'upstream unavailable'); } catch {}
-        return;
-      }
-      data.upstream = upstream;
-      upstream.binaryType = 'arraybuffer';
-
-      // No wall-clock dial timer. The bot's WS upstream is reached over a
-      // local bridge — TCP RTO retries cap the worst-case connect wait at
-      // ~75 s, and the client's own deadline closes our `close` handler
-      // sooner if they give up. An arbitrary 10-30 s app-level timer
-      // would just bias against legit slow connects during host CPU
-      // saturation (the false-negative pattern the user reported).
-      upstream.addEventListener('open', () => {
-        // Drain any pending client messages that arrived before upstream connected.
-        for (const m of data.pendingFromClient) {
-          try { upstream.send(m as any); }
-          catch (e: any) { console.log(`[edge-ws] drain err: ${e.message}`); }
-        }
-        data.pendingFromClient = [];
-        data.pendingBytes = 0;
-      });
-      upstream.addEventListener('message', (ev) => {
-        try {
-          if (typeof ev.data === 'string') ws.send(ev.data);
-          else ws.send(new Uint8Array(ev.data as ArrayBuffer));
-        } catch (e: any) { console.log(`[edge-ws] client send err: ${e.message}`); }
-      });
-      upstream.addEventListener('close', (ev) => {
-        try { ws.close(ev.code || 1000, ev.reason || 'upstream closed'); } catch {}
-      });
-      upstream.addEventListener('error', (ev: any) => {
-        console.log(`[edge-ws] upstream err: ${ev?.message ?? 'unknown'}`);
-        try { ws.close(1011, 'upstream error'); } catch {}
-      });
-    },
-    message(ws, message) {
-      const u = ws.data.upstream;
-      if (u && u.readyState === WebSocket.OPEN) {
-        try {
-          if (typeof message === 'string') u.send(message);
-          else u.send(message);
-        } catch (e: any) { console.log(`[edge-ws] upstream send err: ${e.message}`); }
-        return;
-      }
-      // Upstream not open yet — buffer briefly. Cap memory so a chatty
-      // client can't OOM the edge by sending megabytes during the connect
-      // window.
-      const size = typeof message === 'string' ? message.length : message.byteLength;
-      if (ws.data.pendingBytes + size > PENDING_BUFFER_BYTES) {
-        console.log(`[edge-ws] pre-open buffer cap reached (${ws.data.pendingBytes} + ${size} > ${PENDING_BUFFER_BYTES}) — closing`);
-        try { ws.close(1009, 'pre-open buffer overflow'); } catch {}
-        try { u?.close(); } catch {}
-        return;
-      }
-      ws.data.pendingFromClient.push(message);
-      ws.data.pendingBytes += size;
-    },
-    close(ws, code, reason) {
-      const u = ws.data.upstream;
-      if (u && u.readyState <= WebSocket.OPEN) {
-        try { u.close(code || 1000, reason || 'client closed'); } catch {}
-      }
-      console.log(`[edge-ws] close ${code} ${reason}`);
-    },
-  },
+  // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
+  websocket: makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }),
 });
 
 console.log(`[edge-proxy] listening on :${server.port}`);

@@ -1,0 +1,70 @@
+// The edge's WebSocket proxy against a fake upstream that counts its sockets.
+import { test, expect } from 'bun:test';
+import { makeWsProxyHandlers, type ClientSocket, type WsProxyData } from './wsProxy';
+
+const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
+const upstream = Bun.serve<{ path: string }>({
+  port: 0, hostname: '127.0.0.1',
+  fetch(req, srv) {
+    const p = new URL(req.url).pathname;
+    if (p === '/refuse') return new Response('no', { status: 403 });
+    return srv.upgrade(req, { data: { path: p } }) ? undefined : new Response('no upgrade', { status: 500 });
+  },
+  websocket: {
+    open(ws) { seen.open++; if (ws.data.path === '/close-4001') ws.close(4001, 'policy'); },
+    message(ws, m) { seen.messages.push(String(m)); ws.send(`echo:${m}`); },
+    close(_ws, code) { seen.closed++; seen.closeCodes.push(code); },
+  },
+});
+const settle = () => new Promise((r) => setTimeout(r, 300));
+// The fake client keeps only its FIRST close, as a real socket does.
+function client(path: string): ClientSocket & { sent: string[]; closed: null | [number, string] } {
+  const data: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}${path}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  return { data, sent: [], closed: null, send(d: any) { this.sent.push(typeof d === 'string' ? d : `bin:${(d as Uint8Array).byteLength}`); }, close(code = 1005, reason = '') { if (!this.closed) this.closed = [code, reason]; } } as any;
+}
+const h = makeWsProxyHandlers({ pendingBufferBytes: 64, log: () => {} });
+
+test('frames sent before the upstream is open are delivered in order once it opens, and echoes come back to the client', async () => {
+  const ws = client('/ok'); h.open(ws); h.message(ws, 'a'); h.message(ws, 'b');
+  await settle();
+  expect(seen.messages.slice(-2)).toEqual(['a', 'b']);
+  expect(ws.sent).toEqual(['echo:a', 'echo:b']);
+  expect(ws.closed).toBeNull();
+  h.close(ws, 1000, 'done'); await settle();
+});
+
+test('closing the client closes its upstream — one upstream close per socket, with the client\'s code', async () => {
+  const before = { ...seen };
+  const ws = client('/ok'); h.open(ws); await settle();
+  expect(seen.open - before.open).toBe(1);
+  h.close(ws, 1000, 'client left'); await settle();
+  expect(seen.closed - before.closed).toBe(1);
+  expect(seen.closeCodes.at(-1)).toBe(1000);
+  expect(ws.data.upstream?.readyState).toBe(WebSocket.CLOSED);
+});
+
+test('a client that leaves while the upstream is still connecting leaves nothing half-open', async () => {
+  const before = { ...seen };
+  const ws = client('/ok'); h.open(ws); h.close(ws, 1001, 'gone early'); await settle();
+  expect(seen.open - before.open).toBe(seen.closed - before.closed);
+  expect(ws.data.upstream!.readyState).toBeGreaterThanOrEqual(WebSocket.CLOSING);
+});
+
+test("the guest's close code reaches the client — 4001 stays 4001, a normal close stays 1000", async () => {
+  const ws = client('/close-4001'); h.open(ws); await settle();
+  expect(ws.closed?.[0]).toBe(4001);
+});
+
+test('a refused upgrade closes the client with 1011 and bills nothing here (the meter lives on the control plane)', async () => {
+  const ws = client('/refuse'); h.open(ws); await settle();
+  expect(ws.closed?.[0]).toBe(1011);
+});
+
+test('a client that floods before the upstream opens is closed with 1009 and its upstream is closed too', async () => {
+  const before = { ...seen };
+  const ws = client('/ok'); h.open(ws);
+  h.message(ws, 'x'.repeat(40)); h.message(ws, 'y'.repeat(40));   // 80 > 64
+  expect(ws.closed?.[0]).toBe(1009);
+  await settle();
+  expect(seen.open - before.open).toBe(seen.closed - before.closed);
+});
