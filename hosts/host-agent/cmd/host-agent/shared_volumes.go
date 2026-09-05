@@ -1603,8 +1603,8 @@ func sharedVolumeRecordedProcessAlive(pid int, wantStart uint64) bool {
 	if pid <= 0 || wantStart == 0 {
 		return false
 	}
-	got, err := sharedVolumeProcStartTicks(pid)
-	return err == nil && got == wantStart
+	state, err := sharedVolumeProcState(pid)
+	return err == nil && state.start == wantStart && !state.exited()
 }
 
 func sharedVolumeRecordedProcessConfirmedDead(pid int, wantStart uint64) (bool, error) {
@@ -1808,7 +1808,7 @@ func sharedVolumeProcessGroupAbsent(pid int) (bool, error) {
 }
 
 func validAnySharedVolumeProcessScope(scope string) bool {
-	return validSharedVolumeProcessScope(scope, "fuse") || validSharedVolumeProcessScope(scope, "virtiofs")
+	return validSharedVolumeProcessScope(scope, "fuse") || validSharedVolumeProcessScope(scope, "virtiofs") || validSharedVolumeProcessScope(scope, "jfs")
 }
 
 type sharedVolumeSystemdScopeState struct {
@@ -2164,6 +2164,23 @@ func stopRecordedSharedVolumeProcess(pid int, start uint64, scope string) error 
 		// Do this before clearing metadata so an inherited stale PID cannot
 		// short-circuit cleanup of a surviving rclone/virtiofsd child.
 		return stopRecordedSharedVolumeScope(scope)
+	}
+	// kill(0) and start ticks both continue to succeed for a zombie. It has no
+	// executable I/O left and SIGKILL cannot reap it; only its parent can Wait.
+	// Still prove the exact scope/registrar is gone and that no live process
+	// remains in its group before allowing inherited cleanup to converge.
+	if state, stateErr := sharedVolumeProcState(pid); stateErr == nil && state.start == start && state.exited() && scope != "" {
+		if err := stopPendingSharedVolumeScope(scope); err != nil {
+			return err
+		}
+		live, err := sharedVolumeProcessGroupHasLiveMembers(pid)
+		if err != nil {
+			return err
+		}
+		if !live {
+			return nil
+		}
+		return fmt.Errorf("shared-volume exited wrapper pid=%d still has a live process group; preserving recovery metadata", pid)
 	}
 	if !sharedVolumeRecordedProcessAlive(pid, start) {
 		if scope != "" {

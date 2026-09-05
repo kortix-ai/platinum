@@ -1279,6 +1279,15 @@ func TestJuiceFSFreshGuestAndStaleDeviceCleanupAreDistinguished(t *testing.T) {
 	}
 }
 
+func juicefsResumeDetachTestMeta(attachmentID string) juicefsAttachmentMeta {
+	return juicefsAttachmentMeta{
+		AttachmentID: attachmentID, VolumeID: "vol_resume", OrganizationID: "org_resume",
+		SandboxID: "sbx_resume", MountPath: "/data", Subpath: "workspaces/resume", Mode: "rw",
+		NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "3", AttachEpoch: 2,
+		OperationID: "op_resume_detach",
+	}
+}
+
 func TestJuiceFSHeartbeatMetricsAreVersionedAndBounded(t *testing.T) {
 	if juicefsMetricCounter(juicefsMetricsMaxCounter+1) != int64(juicefsMetricsMaxCounter) {
 		t.Fatal("heartbeat counter is not JSON-safe bounded")

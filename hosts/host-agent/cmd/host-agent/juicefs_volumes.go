@@ -3282,9 +3282,12 @@ type juicefsVolumeMount struct {
 	pid                 int
 	start               uint64
 	scope               string
-	done                chan struct{}
-	stopping            bool
-	mu                  sync.Mutex
+	// Each spawned generation owns its own Wait completion. done below is
+	// only the supervisor lifetime and must never gate attach rollback.
+	process  *juicefsVirtiofsProcess
+	done     chan struct{}
+	stopping bool
+	mu       sync.Mutex
 }
 
 // juicefsAttachmentState is host-local desired state, not a control-plane
@@ -5816,8 +5819,21 @@ func startJuiceFSVirtiofsd(m *juicefsVolumeMount, cpu, ram int) error {
 		return errors.New("JuiceFS virtiofsd scoped runtime is unavailable")
 	}
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return errors.New("JuiceFS attachment transport is stopping")
+	}
+	if previous := m.process; previous != nil {
+		select {
+		case <-previous.done:
+		default:
+			m.mu.Unlock()
+			return errors.New("JuiceFS previous transport generation is still running")
+		}
+	}
 	m.generation++
 	m.scope = sharedVolumeProcessScope("jfs", m.meta.AttachmentID)
+	m.process, m.cmd = nil, nil
 	m.pid, m.start = 0, 0
 	m.mu.Unlock()
 	if err := writeJuiceFSAttachmentState(m, "starting_transport", ""); err != nil {
@@ -5834,28 +5850,32 @@ func startJuiceFSVirtiofsd(m *juicefsVolumeMount, cpu, ram int) error {
 	if err := startSharedVolumeLoggedCommand(cmd, lg); err != nil {
 		return fmt.Errorf("JuiceFS virtiofsd start: %w", err)
 	}
-	pid, start, err := verifiedSharedVolumeVirtiofsIdentity(cmd)
-	if err != nil {
-		return err
+	// Own Wait before identity persistence, socket readiness, add-fs, or guest
+	// mount can fail. Rollback must not depend on a supervisor that only starts
+	// after successful publication, or wait on its own recovery goroutine.
+	process := adoptJuiceFSVirtiofsProcess(m, cmd)
+	if process.start == 0 {
+		return errors.Join(errors.New("JuiceFS virtiofsd process identity is unavailable"), juicefsStopVirtiofsd(m))
 	}
-	m.mu.Lock()
-	m.cmd, m.pid, m.start = cmd, pid, start
-	m.mu.Unlock()
 	if err := writeJuiceFSAttachmentState(m, "transport_ready", ""); err != nil {
-		if stopErr := stopUnsupervisedSharedVirtiofsd(cmd); stopErr != nil {
+		if stopErr := juicefsStopVirtiofsd(m); stopErr != nil {
 			return fmt.Errorf("persist JuiceFS virtiofsd identity: %v; child cleanup failed: %w", err, stopErr)
 		}
 		return fmt.Errorf("persist JuiceFS virtiofsd identity: %w", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case <-process.done:
+			return errors.Join(errors.New("JuiceFS virtiofsd exited before socket readiness"), juicefsStopVirtiofsd(m))
+		default:
+		}
 		if _, err := os.Stat(m.socket); err == nil {
 			return nil
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	_ = stopUnsupervisedSharedVirtiofsd(cmd)
-	return errors.New("JuiceFS virtiofsd socket did not become ready")
+	return errors.Join(errors.New("JuiceFS virtiofsd socket did not become ready"), juicefsStopVirtiofsd(m))
 }
 
 func juicefsMountStillLive(m *juicefsVolumeMount) (string, bool) {
@@ -6580,28 +6600,12 @@ func juicefsStopVirtiofsd(m *juicefsVolumeMount) error {
 	}
 	m.mu.Lock()
 	m.stopping = true
-	cmd, pid, start, scope, done := m.cmd, m.pid, m.start, m.scope, m.done
+	process, pid, start, scope := m.process, m.pid, m.start, m.scope
 	m.mu.Unlock()
-	if cmd == nil || cmd.Process == nil {
+	if process == nil {
 		return stopRecordedSharedVolumeProcess(pid, start, scope)
 	}
-	if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM) {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-	}
-	select {
-	case <-done:
-		return nil
-	case <-time.After(2 * time.Second):
-		if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL) {
-			_ = cmd.Process.Signal(syscall.SIGKILL)
-		}
-		select {
-		case <-done:
-			return nil
-		case <-time.After(3 * time.Second):
-			return errors.New("JuiceFS virtiofsd did not reap after bounded stop")
-		}
-	}
+	return stopJuiceFSVirtiofsProcess(process)
 }
 
 func juicefsMarkRecovery(m *juicefsVolumeMount, state string, err error) {
@@ -6647,29 +6651,44 @@ func juicefsSuperviseVirtiofs(m *juicefsVolumeMount, cpu, ram int) {
 	const maxRespawns = 3
 	for attempt := 0; ; attempt++ {
 		m.mu.Lock()
-		cmd, pid, start, scope, stopping := m.cmd, m.pid, m.start, m.scope, m.stopping
+		process := m.process
 		m.mu.Unlock()
-		if cmd == nil || cmd.Process == nil {
+		if process == nil {
 			return
 		}
-		_ = cmd.Wait() // sole Wait owner
-		if err := stopRecordedSharedVolumeProcess(pid, start, scope); err != nil {
+		<-process.done
+		// Reaping never needs this lock. Recovery does: a device disconnect can
+		// arrive while detach holds it, before detach has requested daemon stop.
+		// Recheck the exact generation and stop intent only after that operation
+		// has finished, so a stale supervisor cannot remount or rewrite its state.
+		unlock := juicefsAttachmentLock(m.meta.AttachmentID)
+		m.mu.Lock()
+		stopping := m.stopping
+		current := m.process == process && m.generation == process.generation
+		m.mu.Unlock()
+		active, ok := juicefsVolumes.Load(m.meta.AttachmentID)
+		if stopping || !current || !ok || active != m {
+			unlock()
+			return
+		}
+		if err := stopRecordedSharedVolumeProcess(process.pid, process.start, process.scope); err != nil {
 			juicefsMarkRecovery(m, "replay_required", err)
-			return
-		}
-		if stopping {
+			unlock()
 			return
 		}
 		if attempt >= maxRespawns {
 			juicefsMarkRecovery(m, "replay_required", errors.New("bounded transport recovery exhausted"))
+			unlock()
 			return
 		}
 		juicefsMarkRecovery(m, "recovering", nil)
 		if err := juicefsRecoverTransport(m, cpu, ram); err != nil {
 			juicefsMetricCounters.recovery.Add(1)
 			juicefsMarkRecovery(m, "replay_required", err)
+			unlock()
 			return
 		}
+		unlock()
 	}
 }
 
