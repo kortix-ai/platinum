@@ -17,9 +17,11 @@ import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
 import { templatesRoute } from './templates';
 
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', HOST = '', PARENT = '', CHILD = '';
+let ORG = '', HOST = '', PARENT = '', CHILD = '', PARENT2 = '', CHILD2 = '';
 const DIR = `org_shared_dir_int__kortix-base-${process.pid}`;
 const ROOTFS = `/var/platinum/data/templates/${DIR}/rootfs.ext4`;
+const DIR2 = `${DIR}-2`;
+const ROOTFS2 = `/var/platinum/data/templates/${DIR2}/rootfs.ext4`;
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -28,9 +30,9 @@ app.use('*', async (c, next) => {
 });
 app.route('/v1/templates', templatesRoute);
 const del = (id: string) => app.request(`/v1/templates/${id}`, { method: 'DELETE' });
-const evictsFor = async (): Promise<number> => {
+const evictsFor = async (dir = DIR): Promise<number> => {
   const rows = await pg!`SELECT count(*)::int AS n FROM host_commands
-                         WHERE host_id = ${HOST} AND op = 'template.evict' AND payload->>'name' = ${DIR}`;
+                         WHERE host_id = ${HOST} AND op = 'template.evict' AND payload->>'name' = ${dir}`;
   return Number(rows[0]?.n ?? 0);
 };
 
@@ -44,11 +46,16 @@ beforeAll(async () => {
   await pg`UPDATE templates SET org_id = ${ORG}, rootfs_path = ${ROOTFS} WHERE id = ${PARENT}`;
   await pg`UPDATE templates SET org_id = ${ORG}, rootfs_path = ${ROOTFS},
                                 build_spec = ${pg.json({ derived_from: PARENT })} WHERE id = ${CHILD}`;
+  PARENT2 = await makeTemplate(pg, { state: 'ready' });
+  CHILD2 = await makeTemplate(pg, { state: 'ready' });
+  await pg`UPDATE templates SET org_id = ${ORG}, rootfs_path = ${ROOTFS2} WHERE id = ${PARENT2}`;
+  await pg`UPDATE templates SET org_id = ${ORG}, rootfs_path = ${ROOTFS2},
+                                build_spec = ${pg.json({ derived_from: PARENT2 })} WHERE id = ${CHILD2}`;
 });
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
-  await pg`DELETE FROM templates WHERE id IN (${PARENT}, ${CHILD})`.catch(() => {});
+  await pg`DELETE FROM templates WHERE id IN (${PARENT}, ${CHILD}, ${PARENT2}, ${CHILD2})`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
@@ -68,4 +75,17 @@ dbTest('deleting the PARENT afterwards, when nothing live shares the dir, evicts
   const res = await del(PARENT);
   expect(res.status).toBe(200);
   expect(await evictsFor()).toBe(1);
+});
+
+dbTest('deleting a PARENT deprecates its still-ready derived child with it, and evicts the dir exactly once', async () => {
+  // The other direction of the same relationship (pinned 2026-06-11 by hand,
+  // never by a test): a child left ready after its parent is gone is an
+  // unbakeable zombie whose builders fail-start forever.
+  const res = await del(PARENT2);
+  expect(res.status).toBe(200);
+  expect((await res.json() as any).derived_deprecated).toBe(1);
+  const [child] = await pg!`SELECT state, name FROM templates WHERE id = ${CHILD2}`;
+  expect(child.state).toBe('deprecated');
+  expect(child.name).toContain('__parent_deleted_');
+  expect(await evictsFor(DIR2)).toBe(1);
 });
