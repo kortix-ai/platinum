@@ -7,7 +7,7 @@
 // picture — every uploaded version (activate with one click), and the cells
 // serving the worker with their state and actions. Nothing here asks anyone
 // to type a version.
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 const h = React.createElement as any;
 
 /** Newest first; the active version wins a tie so it is never buried. */
@@ -42,6 +42,72 @@ export function filterWorkers(rows: any[], query: string): any[] {
 
 const fmtBytes = (n: any) => (typeof n !== 'number' ? '—' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+// ── cell logs — GET /v1/sandboxes/{id}/logs ──────────────────────────────
+// The route's own bounds (apps/api/src/sandboxLogs.ts: DEFAULT_TAIL, MAX_TAIL).
+// The client clamps so a request never earns a 400 for its tail.
+export const LOG_TAIL_DEFAULT = 200;
+export const LOG_TAIL_MAX = 2000;
+export const LOG_TAILS = [200, 1000, 2000];
+/** What a cell has before the first answer names its files; the answer's `sources` replaces it. */
+export const CELL_LOG_SOURCES = ['celld', 'boot'];
+
+export type LogsResponse = { source: string; path: string; sources: string[]; exists: boolean; lines: string[]; truncated: boolean };
+
+/**
+ * The query string for a log read. No source → the server picks (celld for a
+ * cell), so the key is omitted rather than sent empty. The tail is always
+ * explicit, an integer in [1, LOG_TAIL_MAX]; anything unusable (NaN, null,
+ * '') means the default.
+ */
+export function logsQuery(source?: string | null, tail?: number | string | null): string {
+  const src = String(source ?? '').trim();
+  const raw = tail === null || tail === undefined || tail === '' ? NaN : Number(tail);
+  const n = Number.isFinite(raw) ? Math.min(LOG_TAIL_MAX, Math.max(1, Math.floor(raw))) : LOG_TAIL_DEFAULT;
+  return (src ? `?source=${encodeURIComponent(src)}&` : '?') + `tail=${n}`;
+}
+
+/** Whether a 409's `state` is one the start action can act on. */
+export const canStartFrom = (state: any) => ['stopped', 'archived'].includes(String(state ?? 'stopped'));
+
+/**
+ * The line under an empty log block when the read failed — by status, in the
+ * operator's words. 409 is not an error: the files are append-only, so the
+ * history is there once the cell runs again.
+ */
+export function describeLogsError(status: number | undefined, body: any): string {
+  const b = body && typeof body === 'object' ? body : {};
+  switch (status) {
+    case 409: {
+      const state = String(b.state ?? 'stopped');
+      return canStartFrom(state)
+        ? `cell is ${state} — start it to read its logs`
+        : `cell is ${state} — its logs are readable once it is running`;
+    }
+    case 400:
+      return Array.isArray(b.sources) && b.sources.length
+        ? `unknown log source — this cell has: ${b.sources.join(', ')}`
+        : `bad request${b.error ? ` — ${b.error}` : ''}`;
+    case 404: return 'cell not found — it may have been deleted';
+    case 501: return "this cell's host cannot read logs yet (runtime_capability_unsupported)";
+    case 429: return 'rate limited — wait a moment, then refresh';
+    case 502: return 'the cell could not run the log read — refresh to try again';
+    case 504: return 'the cell took too long to answer — refresh to try again';
+    default:
+      return typeof b.error === 'string' && b.error ? b.error : typeof body === 'string' && body ? body : status ? `HTTP ${status}` : 'request failed';
+  }
+}
+
+/** The heading over the block: which file, how many lines, whether older lines were cut. */
+export function logsTitle(res: Partial<LogsResponse> | null | undefined): string {
+  if (!res) return '';
+  const src = res.source || 'log';
+  const where = res.path ? ` · ${res.path}` : '';
+  if (res.exists === false) return `${src}${where} · no log file yet`;
+  const n = Array.isArray(res.lines) ? res.lines.length : 0;
+  if (n === 0) return `${src}${where} · empty`;
+  return `${src}${where} · ${res.truncated ? `last ${plural(n, 'line')} — older lines cut` : plural(n, 'line')}`;
+}
 
 export function WorkersTab({ api, ui }: { api: any; ui: any }) {
   const { SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, EaArt, IconBtn, Drawer, toast, confirm, fmtDate, stateColour } = ui;
@@ -137,6 +203,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const [cells, setCells] = useState<any[] | null>(null);
   const [busy, setBusy] = useState<string>('');
   const [err, setErr] = useState('');
+  const [logsFor, setLogsFor] = useState<string | null>(null);   // the cell whose logs panel is open below the table
 
   const load = useCallback(async () => {
     setErr('');
@@ -169,6 +236,8 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const ordered = useMemo(() => orderVersions(versions || []), [versions]);
   const running = (cells || []).filter((c: any) => c.state === 'running').length;
   const total = cells ? cells.length : (detail?.cells || []).length;
+  // Resolved against the CURRENT rows, so a deleted cell's panel goes with its row.
+  const logCell = logsFor ? (cells || []).find((c: any) => c.id === logsFor) : null;
 
   // The SandboxDetail drawer's own building blocks — same classes, same rhythm.
   const kv = (label: string, val: any, opts?: { mono?: boolean }) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
@@ -217,29 +286,154 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
     section('cells', table(
       [th('cell'), th('state'), th('created'), th('actions', true)],
       cells === null
-        ? SkelRows([{ w: 200 }, { type: 'badge' }, { w: 130 }, { type: 'btns', n: 2, cls: 'text-right' }], Math.max(1, Math.min(6, total || 2)))
+        ? SkelRows([{ w: 200 }, { type: 'badge' }, { w: 130 }, { type: 'btns', n: 3, cls: 'text-right' }], Math.max(1, Math.min(6, total || 2)))
         : cells.length === 0
           ? emptyRow(4, 'no cells — `POST /v1/sandboxes {"runtime":"cell","worker":"' + name + '"}` boots one from the active version')
           : cells.map((c: any) => {
               const isRunning = c.state === 'running';
               const created = c.created_at || c.createdAt;
-              return h('tr', { key: c.id },
+              return h('tr', { key: c.id, className: logsFor === c.id ? 'bg-zinc-900/40' : undefined },
                 h('td', { className: 'text-[13px] max-w-[300px]' },
                   h('div', { title: (c.name ? c.name + '  ·  ' : '') + c.id, className: 'truncate ' + (c.name ? 'text-zinc-100' : 'text-zinc-400 font-mono text-[12px]') }, c.name || c.id)),
                 h('td', null, h('span', { className: 'badge ' + stateColour(c.state) }, c.state || '?')),
                 h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, created ? (fmtDate ? fmtDate(created) : created) : h('span', { className: 'text-zinc-600' }, '—')),
-                // Start/stop toggle on EVERY row so the column never shifts, then
-                // delete — the Sandboxes list's action column, minus the terminal.
+                // Logs, then the start/stop toggle, on EVERY row so the column never
+                // shifts, then delete — the Sandboxes list's action column, with the
+                // log read where its terminal sits. Logs stays enabled on a stopped
+                // cell: the panel says so and offers the start.
                 h('td', { className: 'text-right whitespace-nowrap' },
+                  h(IconBtn, { icon: 'scroll', label: logsFor === c.id ? 'logs (open below)' : 'logs', onClick: () => setLogsFor(c.id) }),
                   isRunning
                     ? h(IconBtn, { icon: 'pause',  label: busy === `stop:${c.id}` ? 'stopping…' : 'stop',  disabled: !!busy, onClick: () => cellAction(c, 'stop') })
                     : h(IconBtn, { icon: 'resume', label: busy === `start:${c.id}` ? 'starting…' : (['stopped', 'archived'].includes(c.state) ? 'start' : `cannot start while ${c.state || 'in transition'}`), disabled: !!busy || !['stopped', 'archived'].includes(c.state), onClick: () => cellAction(c, 'start') }),
                   h(IconBtn, { icon: 'trash', label: busy === `delete:${c.id}` ? 'deleting…' : 'delete', danger: true, disabled: !!busy, onClick: () => cellAction(c, 'delete') })));
             }))),
 
+    // One cell's logs, under the table that named it. Keyed on the cell so
+    // picking another row starts the panel over (its own source and tail).
+    logCell
+      ? section('logs', h(CellLogs, {
+          key: logCell.id, api, ui, cell: logCell, busy,
+          onStart: () => cellAction(logCell, 'start'),
+          onClose: () => setLogsFor(null),
+        }))
+      : null,
+
     detail?.version && running > 0
       ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'celld 0.3.0 reads the active version when a cell boots: after activating a new version, stop and start the cells above to load it.')
       : null,
   );
   return h(Drawer, { title: 'Worker details', subtitle: name, onClose, width: 'min(980px, 92vw)' }, body);
+}
+
+// The per-cell log panel — GET /v1/sandboxes/{id}/logs rendered the way the
+// onboarding CodeBlock renders code: a black framed <pre>, newest line at the
+// bottom. Source tabs and the tail are the shared Segmented; refresh is a
+// click, auto-refresh (5 s) is off by default — reading a log does not keep an
+// idle cell awake, so nothing here polls unless asked to.
+function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
+  const { Segmented, IconBtn } = ui;
+  const [source, setSource] = useState<string | null>(null);   // null → the server's default (celld for a cell)
+  const [tail, setTail] = useState<number>(LOG_TAIL_DEFAULT);
+  const [auto, setAuto] = useState(false);
+  const [res, setRes] = useState<LogsResponse | null>(null);
+  const [fail, setFail] = useState<{ status?: number; body?: any } | null>(null);
+  const [sources, setSources] = useState<string[]>(CELL_LOG_SOURCES);   // replaced by the first answer's list
+  const [loading, setLoading] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const stick = useRef(true);        // follow the newest line until the operator scrolls up to read
+  const inflight = useRef(false);    // the 5 s tick skips a beat rather than stacking reads
+  const seq = useRef(0);             // a tab/tail change supersedes the read in flight
+
+  const load = useCallback(async () => {
+    const my = ++seq.current;
+    inflight.current = true; setLoading(true);
+    try {
+      // quiet: the panel renders the failure itself — the API helper's toast would double it.
+      const r = await api.get(`/v1/sandboxes/${encodeURIComponent(cell.id)}/logs${logsQuery(source, tail)}`, { quiet: true });
+      if (my !== seq.current) return;
+      setRes(r); setFail(null);
+      if (Array.isArray(r?.sources) && r.sources.length) setSources(r.sources);
+    } catch (e: any) {
+      if (my !== seq.current) return;
+      setFail({ status: e?.status, body: e?.body });
+      if (Array.isArray(e?.body?.sources) && e.body.sources.length) setSources(e.body.sources);   // a 400 names the real ones
+    } finally {
+      if (my === seq.current) { inflight.current = false; setLoading(false); }
+    }
+  }, [api, cell.id, source, tail]);
+
+  // A new file or a new tail is a new read: drop what is shown, follow the tail again.
+  useEffect(() => { stick.current = true; setRes(null); setFail(null); load(); }, [load]);
+  // The cell came up (its row reloaded after a start): the 409 panel is stale.
+  useEffect(() => { if (cell.state === 'running' && fail?.status === 409) load(); }, [cell.state]);
+  useEffect(() => {
+    if (!auto) return;
+    const t = setInterval(() => { if (!inflight.current) load(); }, 5000);
+    return () => clearInterval(t);
+  }, [auto, load]);
+  useEffect(() => { rootRef.current?.scrollIntoView?.({ block: 'nearest' }); }, [cell.id]);
+  useEffect(() => {
+    const el = preRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [res]);
+  const onScroll = () => {
+    const el = preRef.current;
+    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
+
+  const stopped = fail?.status === 409;
+  const lines = res?.lines || [];
+  // One segment's look, for the on/off control beside the Segmented strips.
+  const segBtn = 'frame px-3 py-1 leading-5 text-[12px] whitespace-nowrap transition-colors ';
+  const skelLine = (w: number, k: number) => h('span', { key: k, className: 'skeleton skel-line', style: { width: w + 'px' } });
+
+  return h('div', { ref: rootRef },
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-2' },
+      h('span', { className: 'font-mono text-[12px] text-zinc-300 truncate max-w-[240px]', title: cell.id }, cell.name || cell.id),
+      res?.source ? h('span', { className: 'badge b-arch' }, res.source) : null,
+      h('span', { className: 'flex-1' }),
+      h(Segmented, { ariaLabel: 'log file', options: sources.map((s) => ({ key: s, label: s })), value: source ?? res?.source ?? sources[0], onChange: setSource }),
+      h(Segmented, { ariaLabel: 'lines', options: LOG_TAILS.map((n) => ({ key: n, label: String(n) })), value: tail, onChange: setTail }),
+      h('button', {
+        type: 'button', 'aria-pressed': auto, onClick: () => setAuto(!auto), title: auto ? 'auto-refresh is on — every 5 s' : 'refresh every 5 s while on',
+        className: segBtn + (auto ? 'seg-on font-medium' : 'text-zinc-400 hover:text-zinc-100'),
+      }, auto ? 'auto · 5 s' : 'auto'),
+      h(IconBtn, { icon: 'refresh', label: loading ? 'refreshing…' : 'refresh', onClick: load, disabled: loading }),
+      h(IconBtn, { icon: 'close', label: 'close logs', onClick: onClose }),
+    ),
+
+    stopped
+      // Not an error: the files are append-only, so the history is there once it runs again.
+      ? h('div', { className: 'frame bg-black px-4 py-6 text-center' },
+          h('div', { className: 'text-zinc-300 text-[13px]' }, describeLogsError(409, fail?.body)),
+          h('div', { className: 'text-zinc-600 text-[11px] mt-1' }, 'the log files are append-only — what was written is still there once it runs'),
+          canStartFrom(fail?.body?.state)
+            ? h('button', {
+                className: 'btn-primary text-[12px] mt-3', disabled: !!busy,
+                onClick: async () => { await onStart?.(); load(); },
+              }, busy === `start:${cell.id}` ? 'starting…' : 'start cell')
+            : null)
+      : h(React.Fragment, null,
+          fail ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-2' }, describeLogsError(fail.status, fail.body)) : null,
+          res === null
+            ? (fail ? null : h('div', { className: 'frame bg-black px-3 py-3 space-y-3' }, skelLine(320, 0), skelLine(260, 1), skelLine(410, 2), skelLine(180, 3)))
+            : h(React.Fragment, null,
+                h('div', { className: 'flex items-center justify-between gap-3 text-[11px] text-zinc-500 font-mono mb-1' },
+                  h('span', { className: 'truncate' }, logsTitle(res)),
+                  res.truncated
+                    ? h('span', { className: 'text-zinc-600 shrink-0' }, tail < LOG_TAIL_MAX ? 'older lines cut — raise the tail to see more' : `older lines cut — ${LOG_TAIL_MAX} is the most one read returns`)
+                    : null),
+                h('pre', {
+                  ref: preRef, onScroll,
+                  className: 'frame bg-black font-mono text-[12px] leading-5 text-zinc-200 px-3 py-2 overflow-auto whitespace-pre',
+                  style: { maxHeight: 380, minHeight: 120 },
+                },
+                  res.exists === false
+                    ? h('span', { className: 'text-zinc-600' }, 'no log file yet — the cell has not written to this one')
+                    : lines.length === 0
+                      ? h('span', { className: 'text-zinc-600' }, 'the file is empty')
+                      : lines.join('\n')))),
+  );
 }

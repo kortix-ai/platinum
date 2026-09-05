@@ -57,3 +57,80 @@ test('search also matches the script name; no match at all returns []', () => {
   assert.deepEqual(filterWorkers(rows, 'nothing-here'), []);
   assert.deepEqual(filterWorkers([], 'shop'), []);
 });
+
+// ── cell logs: GET /v1/sandboxes/{id}/logs ─────────────────────────────────
+// The query the panel sends, the sentence it shows when the read fails, and the
+// heading over the block — the parts that do not need a browser.
+import { logsQuery, describeLogsError, logsTitle, canStartFrom, LOG_TAIL_DEFAULT, LOG_TAIL_MAX, LOG_TAILS, CELL_LOG_SOURCES } from '../app/dashboard/WorkersTab';
+
+test('logsQuery: no source → the key is omitted (the server picks celld); the tail is always explicit', () => {
+  assert.equal(logsQuery(), '?tail=200');
+  assert.equal(logsQuery(null, null), '?tail=200');
+  assert.equal(logsQuery('', undefined), '?tail=200');
+  assert.equal(logsQuery('   ', 1000), '?tail=1000');
+  assert.equal(LOG_TAIL_DEFAULT, 200);
+});
+
+test('logsQuery: source first, then tail; the source is trimmed and URL-encoded', () => {
+  assert.equal(logsQuery('boot', 1000), '?source=boot&tail=1000');
+  assert.equal(logsQuery(' celld ', '2000'), '?source=celld&tail=2000');
+  assert.equal(logsQuery('a b&c', 200), '?source=a%20b%26c&tail=200');
+});
+
+test('logsQuery: the tail is clamped to the route\'s 1..2000 so the request never earns a 400 for it', () => {
+  assert.equal(LOG_TAIL_MAX, 2000);
+  assert.equal(logsQuery('celld', 5000), '?source=celld&tail=2000');
+  assert.equal(logsQuery('celld', 2001), '?source=celld&tail=2000');
+  assert.equal(logsQuery('celld', 0), '?source=celld&tail=1');
+  assert.equal(logsQuery('celld', -7), '?source=celld&tail=1');
+  assert.equal(logsQuery('celld', 999.9), '?source=celld&tail=999');   // an integer, floored
+  assert.equal(logsQuery('celld', NaN), '?source=celld&tail=200');     // unusable → the default, not 1
+  assert.equal(logsQuery('celld', 'lots'), '?source=celld&tail=200');
+  assert.equal(logsQuery('celld', Infinity), '?source=celld&tail=200');
+  for (const n of LOG_TAILS) assert.ok(n >= 1 && n <= LOG_TAIL_MAX, `selector option ${n} is within the route's bounds`);
+});
+
+test('409 is the stopped cell, worded as an invitation to start it — unless the state cannot be started from', () => {
+  assert.equal(describeLogsError(409, { error: 'sandbox not running', code: 'sandbox_not_running', state: 'stopped' }),
+    'cell is stopped — start it to read its logs');
+  assert.equal(describeLogsError(409, { state: 'archived' }), 'cell is archived — start it to read its logs');
+  assert.equal(describeLogsError(409, {}), 'cell is stopped — start it to read its logs');   // no state → assume stopped
+  assert.equal(describeLogsError(409, { state: 'starting' }), 'cell is starting — its logs are readable once it is running');
+  assert.equal(canStartFrom('stopped'), true);
+  assert.equal(canStartFrom('archived'), true);
+  assert.equal(canStartFrom(undefined), true);
+  assert.equal(canStartFrom('starting'), false);
+  assert.equal(canStartFrom('running'), false);
+});
+
+test('400 names the files the cell really has; the other statuses each get their own sentence', () => {
+  assert.equal(describeLogsError(400, { error: 'unknown_source', sources: ['celld', 'boot'] }), 'unknown log source — this cell has: celld, boot');
+  assert.equal(describeLogsError(400, { error: 'tail must be an integer in [1, 2000]' }), 'bad request — tail must be an integer in [1, 2000]');
+  assert.equal(describeLogsError(400, null), 'bad request');
+  assert.equal(describeLogsError(404, { error: 'not found' }), 'cell not found — it may have been deleted');
+  assert.match(describeLogsError(501, { error: 'runtime_capability_unsupported' }), /cannot read logs/);
+  assert.match(describeLogsError(429, {}), /rate limited/);
+  assert.match(describeLogsError(502, { error: 'guest_command_failed' }), /could not run the log read/);
+  assert.match(describeLogsError(504, { error: 'guest_timeout' }), /took too long/);
+  // Not the generic sentence for any of the mapped statuses.
+  for (const s of [400, 404, 409, 429, 501, 502, 504]) assert.notEqual(describeLogsError(s, {}), `HTTP ${s}`);
+});
+
+test('an unmapped failure shows the server\'s own error, else the status, else a plain "request failed"', () => {
+  assert.equal(describeLogsError(500, { error: 'boom' }), 'boom');
+  assert.equal(describeLogsError(500, 'plain text body'), 'plain text body');
+  assert.equal(describeLogsError(500, {}), 'HTTP 500');
+  assert.equal(describeLogsError(undefined, null), 'request failed');
+});
+
+test('logsTitle: the file, the count, and whether older lines were cut; a missing file says so', () => {
+  const base = { source: 'celld', path: '/var/log/celld-0.log', sources: ['celld', 'boot'], exists: true, truncated: false };
+  assert.equal(logsTitle({ ...base, lines: ['a', 'b', 'c'] }), 'celld · /var/log/celld-0.log · 3 lines');
+  assert.equal(logsTitle({ ...base, lines: ['a'] }), 'celld · /var/log/celld-0.log · 1 line');
+  assert.equal(logsTitle({ ...base, lines: ['a', 'b'], truncated: true }), 'celld · /var/log/celld-0.log · last 2 lines — older lines cut');
+  assert.equal(logsTitle({ ...base, lines: [] }), 'celld · /var/log/celld-0.log · empty');
+  assert.equal(logsTitle({ ...base, exists: false, lines: [] }), 'celld · /var/log/celld-0.log · no log file yet');
+  assert.equal(logsTitle({ source: 'boot', lines: ['x'] }), 'boot · 1 line');   // no path → no separator for it
+  assert.equal(logsTitle(null), '');
+  assert.deepEqual(CELL_LOG_SOURCES, ['celld', 'boot']);   // the strip before the first answer names the real ones
+});
