@@ -63,12 +63,13 @@ async function juicefsAttachment(volumeId: string, sandboxId: string, hostId: st
   return attachmentId;
 }
 
-async function manualDetachOp(orgId: string, volumeId: string, attachmentId: string, hostId: string): Promise<string> {
+async function manualDetachOp(orgId: string, volumeId: string, attachmentId: string, hostId: string, quotaLease?: string): Promise<string> {
   const opId = uniq('jfop_resolve');
   const [attachment] = await pg`SELECT sandbox_id, mount_path, attach_epoch FROM volume_attachments WHERE id = ${attachmentId}`;
   await pg`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, attachment_id, host_id, kind, idempotency_key, request_hash, state, manual_required_at, expected)
-           VALUES (${opId}, ${orgId}, ${volumeId}, ${attachmentId}, ${hostId}, 'detach', ${uniq('idem')}, ${'a'.repeat(64)}, 'uncertain', now(),
-             ${pg.json({ attachmentId, sandboxId: attachment.sandbox_id, mountPath: attachment.mount_path, volumeGeneration: 1, attachEpoch: attachment.attach_epoch, reason: 'sandbox_deleted_without_detach' })})`;
+           VALUES (${opId}, ${orgId}, ${volumeId}, ${attachmentId}, ${hostId}, ${quotaLease ? 'quiesce' : 'detach'}, ${uniq('idem')}, ${'a'.repeat(64)}, 'uncertain', now(),
+             ${pg.json({ attachmentId, sandboxId: attachment.sandbox_id, mountPath: attachment.mount_path, volumeGeneration: 1, attachEpoch: attachment.attach_epoch,
+               ...(quotaLease ? { quotaRepairLeaseId: quotaLease } : { reason: 'sandbox_deleted_without_detach' }) })})`;
   return opId;
 }
 
@@ -195,13 +196,13 @@ describe('POST /v1/admin/juicefs/operations/:id/resolve', () => {
   });
 });
 
-async function detachFixture() {
+async function detachFixture(quotaLease?: string) {
   const orgId = await org(), hostId = await host();
   const templateId = await makeTemplate(pg, { hostId }); made.tpls.push(templateId);
   const sandboxId = await makeSandbox(pg, { orgId, templateId, hostId }); made.sandboxes.push(sandboxId);
   await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${sandboxId}`;
   const volumeId = await juicefsVolume(orgId), attachmentId = await juicefsAttachment(volumeId, sandboxId, hostId);
-  const operationId = await manualDetachOp(orgId, volumeId, attachmentId, hostId);
+  const operationId = await manualDetachOp(orgId, volumeId, attachmentId, hostId, quotaLease);
   return { orgId, hostId, sandboxId, volumeId, attachmentId, operationId };
 }
 
@@ -329,4 +330,38 @@ dbTest('operator recovery can reconstruct a legacy expired detach that the old C
   expect(attachment.state).toBe('detaching');
   const [command] = await pg`SELECT op, payload FROM host_commands WHERE id = ${attachment.operation_command_id}`;
   expect(command).toMatchObject({ op: 'volume.juicefs_status', payload: { operationId: f.operationId, resumeManual: true } });
+});
+
+for (const changed of ['none', 'host failure', 'wrong receipt', 'new lease', 'new epoch']) dbTest(`original quota quiesce recovery checks ${changed}`, async () => {
+  const lease = uniq('jfq'), f = await detachFixture(lease), commandId = uniq('cmd_old_quota');
+  await pg`UPDATE sandboxes SET state = 'failed-start', deleted_at = NULL WHERE id = ${f.sandboxId}`;
+  await pg`UPDATE volumes SET write_locked = true, juicefs_quota_recovery_incident_id = 'prior_incident',
+    juicefs_quota_recovery_lease_id = ${lease}, juicefs_quota_recovery_state = 'manual_required',
+    juicefs_quota_recovery_host_id = ${f.hostId}, juicefs_quota_recovery_operation_id = ${f.operationId},
+    juicefs_quota_recovery_started_at = now() WHERE id = ${f.volumeId}`;
+  const receipt = { state: changed === 'host failure' ? 'failed' : 'manual_required', operationId: changed === 'wrong receipt' ? 'jfop_other' : f.operationId,
+    organizationId: f.orgId, volumeId: f.volumeId, attachmentId: f.attachmentId, volumeGeneration: '1',
+    namespaceFingerprint: '0'.repeat(64), kind: 'quiesce', commandOp: 'volume.juicefs_quiesce' };
+  await pg`INSERT INTO host_commands (id,host_id,op,payload,status,result) VALUES
+    (${commandId},${f.hostId},'volume.juicefs_status',${pg.json({ operationId: f.operationId })},'done',${pg.json(receipt)})`;
+  await pg`UPDATE juicefs_volume_operations SET state='failed',command_id=${commandId},manual_required_at=NULL WHERE id=${f.operationId}`;
+  await pg`UPDATE volume_attachments SET quota_repair_lease_id=${changed === 'new lease' ? 'jfq_other' : lease},
+    operation_command_id=${commandId},attach_epoch=${changed === 'new epoch' ? 2 : 1} WHERE id=${f.attachmentId}`;
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } });
+  expect(response.status).toBe(changed === 'none' ? 202 : 409);
+  if (changed !== 'none') return;
+  const [a] = await pg`SELECT state,operation_command_id,quota_repair_lease_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(a).toMatchObject({ state: 'detaching', quota_repair_lease_id: lease });
+  const [command] = await pg`SELECT payload FROM host_commands WHERE id=${a.operation_command_id}`;
+  expect(command.payload).toMatchObject({ operationId: f.operationId,kind:'quiesce',resumeManual:true,quotaRepairLeaseId:lease,attachEpoch:1 });
+  const [volume] = await pg`SELECT write_locked,juicefs_quota_recovery_lease_id FROM volumes WHERE id=${f.volumeId}`;
+  expect(volume).toMatchObject({ write_locked:true,juicefs_quota_recovery_lease_id:lease });
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ ...receipt, state:'succeeded',
+    result:{ volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,attachEpoch:1,detached:true,quiesced:true },
+  })} WHERE id=${a.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [completed] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  expect(completed.state).toBe('succeeded');
+  const [after] = await pg`SELECT state,quota_repair_lease_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(after).toMatchObject({ state:'detached',quota_repair_lease_id:lease });
 });

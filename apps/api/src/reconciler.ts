@@ -2653,7 +2653,10 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   // Default-off gates suppress all background mount enrollment. Existing
   // desired state is preserved for a later explicit re-enable, but no host is
   // mutated merely because the control plane restarted.
-  if (!juicefsVolumeEnabledOrgIds().length) return;
+  const grantsEnabled = juicefsVolumeEnabledOrgIds().length > 0;
+  const [recoveryAtStart] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+  if (!grantsEnabled && (!recoveryAtStart || recoveryAtStart.state === 'completed')) return;
 
   const [bootstrap] = await db.select({
     state: juicefsFilesystemBootstraps.state,
@@ -2689,6 +2692,12 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
 
   for (const host of candidates) {
     await db.transaction(async (tx) => {
+      // Membership and mount availability are separate facts. A root incident
+      // deliberately retracts v3 capability, but still needs the previously
+      // proved membership to dispatch cleanup and repair to that exact host.
+      const [recovery] = await tx.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('share');
+      const recovering = recovery && recovery.state !== 'completed';
       const mounted = hostSupportsJuicefs(host, schedulerFingerprint);
       const carrier = hostSupportsJuicefsBootstrap(host, bootstrap.bootstrapConfigFingerprint);
       if (!mounted && !carrier) return;
@@ -2698,6 +2707,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
       )).limit(1).for('update');
       let enrollment = existing[0];
       if (!enrollment) {
+        if (recovering && !mounted) return;
         const [inserted] = await tx.insert(juicefsHostEnrollments).values({
           namespace: 'development', hostId: host.id, operationId: `jfenroll_${ulid()}`,
           state: 'pending', attempt: 0,
@@ -2722,11 +2732,48 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
           }).where(and(
             eq(juicefsHostEnrollments.namespace, 'development'),
             eq(juicefsHostEnrollments.hostId, host.id),
-            inArray(juicefsHostEnrollments.state, ['pending', 'failed', 'uncertain']),
+            inArray(juicefsHostEnrollments.state, ['pending', 'dispatched', 'failed', 'uncertain']),
           ));
         }
         return;
       }
+
+      if (recovering) {
+        if (enrollment.state === 'succeeded') return;
+        // Rolling repair for older CPs that reset succeeded -> pending on v0
+        // and overwrote their current join command. Recover only a previously
+        // authenticated exact receipt; the carrier alone proves no membership.
+        const history = await tx.select({ id: hostCommands.id, op: hostCommands.op,
+          status: hostCommands.status, result: hostCommands.result, finishedAt: hostCommands.finishedAt })
+          .from(hostCommands).where(and(eq(hostCommands.hostId, host.id), eq(hostCommands.status, 'done'),
+            inArray(hostCommands.op, ['volume.juicefs_join', 'volume.juicefs_status']),
+            sql`(${hostCommands.op} = 'volume.juicefs_join' OR ${hostCommands.result}->>'state' = 'succeeded')`,
+            sql`${hostCommands.payload}->>'operationId' = ${enrollment.operationId}`))
+          .orderBy(sql`${hostCommands.createdAt} DESC`).limit(100);
+        const verified = history.find(command => {
+          const completion = juicefsJoinCompletion(command.op, command.status, command.result as Record<string, unknown> | null, enrollment.operationId);
+          return completion.kind === 'succeeded' && safeJuicefsJoinResult(completion.result,
+            bootstrap.filesystemUuid!, bootstrap.bootstrapConfigFingerprint, bootstrap.configFingerprint!, bootstrap.storageIdentityHash!);
+        });
+        // The original formatter may have been enrolled from its matching
+        // heartbeat without ever receiving a join command. Its validated
+        // durable bootstrap result is equally strong historical membership.
+        const [formatter] = verified ? [] : await tx.select({ completedAt: juicefsVolumeOperations.completedAt }).from(juicefsVolumeOperations)
+          .where(and(eq(juicefsVolumeOperations.hostId, host.id), eq(juicefsVolumeOperations.kind, 'bootstrap'),
+            eq(juicefsVolumeOperations.state, 'succeeded'),
+            sql`${juicefsVolumeOperations.result}->>'filesystemUuid' = ${bootstrap.filesystemUuid}`,
+            sql`${juicefsVolumeOperations.result}->>'bootstrapConfigFingerprint' = ${bootstrap.bootstrapConfigFingerprint}`,
+            sql`${juicefsVolumeOperations.result}->>'configFingerprint' = ${bootstrap.configFingerprint}`,
+            sql`${juicefsVolumeOperations.result}->>'storageIdentityHash' = ${bootstrap.storageIdentityHash}`)).limit(1);
+        if (verified || formatter) {
+          await tx.update(juicefsHostEnrollments).set({ state: 'succeeded', commandId: verified?.id ?? null,
+            error: null, completedAt: verified?.finishedAt ?? formatter?.completedAt ?? new Date(), updatedAt: new Date() })
+            .where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, host.id),
+              eq(juicefsHostEnrollments.operationId, enrollment.operationId), eq(juicefsHostEnrollments.state, enrollment.state)));
+        }
+        return;
+      }
+      if (!grantsEnabled) return;
 
       // A host agent restart may intentionally clear its capability. The
       // successful desired enrollment remains reusable: rerun the same opaque

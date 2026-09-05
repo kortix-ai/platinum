@@ -17,7 +17,10 @@ export async function resumeJuicefsOperation(operationId: string) {
   const [candidate] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, operationId)).limit(1);
   const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
   if (!candidate) return refuse('juicefs_operation_not_found', 'operation not found');
-  if (!['detach', 'delete', 'snapshot_delete'].includes(candidate.kind)) {
+  const quotaQuiesce = candidate.kind === 'quiesce'
+    && (candidate.expected as Record<string, unknown> | null)?.checkpointStage !== 'resume'
+    && typeof (candidate.expected as Record<string, unknown> | null)?.quotaRepairLeaseId === 'string';
+  if (!['detach', 'delete', 'snapshot_delete'].includes(candidate.kind) && !quotaQuiesce) {
     return refuse('juicefs_operation_kind_unsupported', 'this operation requires its specific recovery protocol');
   }
   if (candidate.state !== 'uncertain' && candidate.state !== 'failed' && candidate.state !== 'dispatched') {
@@ -49,7 +52,18 @@ export async function resumeJuicefsOperation(operationId: string) {
     // be re-opened; an ordinary host failure is still terminal.
     const legacyExpired = operation.state === 'failed' && command?.status === 'failed'
       && command.errorMessage?.includes('[reconcile: in_progress past visibility_timeout, host-agent crash?]');
-    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired) {
+    const receipt = (command?.result ?? {}) as Record<string, unknown>;
+    // A historical CP/operator projection may say failed while the last
+    // authenticated same-operation status still says the effect is uncertain.
+    // Only quota-quiesce cleanup can use this proof; never reopen an ordinary
+    // failed mutation or infer authority from an error-message substring.
+    const legacyManualQuota = quotaQuiesce && operation.state === 'failed' && command?.status === 'done'
+      && command.op === 'volume.juicefs_status' && receipt.state === 'manual_required'
+      && receipt.kind === 'quiesce' && receipt.commandOp === 'volume.juicefs_quiesce'
+      && receipt.operationId === operation.id && receipt.organizationId === operation.orgId
+      && receipt.volumeId === operation.volumeId && receipt.attachmentId === operation.attachmentId
+      && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
+    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota) {
       return refuse('juicefs_operation_not_manual', 'operation is not awaiting manual recovery');
     }
     if (!volume || volume.driver !== 'juicefs' || volume.deletedAt || volume.orgId !== operation.orgId
@@ -73,7 +87,20 @@ export async function resumeJuicefsOperation(operationId: string) {
     // while its already-admitted detach receipt remained uncertain. Retrying
     // that exact host receipt is cleanup, not authority to revive the row.
     const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt);
-    if (operation.kind === 'detach') {
+    if (quotaQuiesce) {
+      if (!command || !attachment || attachment.volumeId !== volume.id || attachment.driver !== 'juicefs'
+        || attachment.detachedAt || !['attached', 'detaching'].includes(attachment.state)
+        || attachment.hostId !== host.id || attachment.operationCommandId !== command.id
+        || attachment.attachEpoch !== expected.attachEpoch || attachment.id !== expected.attachmentId
+        || attachment.sandboxId !== expected.sandboxId || attachment.mountPath !== expected.mountPath
+        || !expected.quotaRepairLeaseId || attachment.quotaRepairLeaseId !== expected.quotaRepairLeaseId
+        || volume.juicefsQuotaRecoveryLeaseId !== expected.quotaRepairLeaseId || !volume.juicefsQuotaRecoveryIncidentId
+        || !volume.writeLocked || attachment.checkpointLeaseId || volume.snapshottingAt) {
+        return refuse('juicefs_operation_fence_changed', 'the original quota quiesce lease no longer matches');
+      }
+      Object.assign(statusPayload, { attachmentId: attachment.id, attachEpoch: attachment.attachEpoch,
+        quotaRepairLeaseId: expected.quotaRepairLeaseId });
+    } else if (operation.kind === 'detach') {
       const [deletedGuest] = deletedDetach && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
       if (!attachment || attachment.volumeId !== volume.id || attachment.driver !== 'juicefs'

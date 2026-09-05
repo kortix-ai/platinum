@@ -86,3 +86,42 @@ func TestJuiceFSManualStatusKeepsUnknownOutcomeFenced(t *testing.T) {
 		t.Fatal("manual recovery leaked its physical error")
 	}
 }
+
+func TestJuiceFSManualQuotaQuiesceRetainsOriginalRepairLease(t *testing.T) {
+	oldRoot, oldReconstructor := juicefsOperationStateRoot, juicefsStartedReceiptReconstructor
+	juicefsOperationStateRoot = t.TempDir()
+	t.Cleanup(func() { juicefsOperationStateRoot, juicefsStartedReceiptReconstructor = oldRoot, oldReconstructor })
+	r := juicefsOperationReceipt{
+		OperationID: "op_original_quota_quiesce", Kind: "quiesce", CommandOp: "volume.juicefs_quiesce", State: "manual_required", Resolution: "attachment_transport",
+		OrganizationID: "org_quota", VolumeID: "vol_quota", VolumeGeneration: "1", NamespaceFingerprint: strings.Repeat("a", 64),
+		AttachmentID: "att_quota", AttachEpoch: 1, QuotaRepairLeaseID: "lease_original_quota",
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	proofs := 0
+	juicefsStartedReceiptReconstructor = func(got juicefsOperationReceipt) (map[string]any, error) {
+		proofs++
+		if got.OperationID != r.OperationID || got.QuotaRepairLeaseID != r.QuotaRepairLeaseID || got.AttachEpoch != r.AttachEpoch {
+			t.Fatal("quiesce recovery replaced its original lease or attachment epoch")
+		}
+		return map[string]any{"attachmentId": r.AttachmentID, "volumeId": r.VolumeID, "volumeGeneration": r.VolumeGeneration, "attachEpoch": r.AttachEpoch, "quiesced": true, "detached": true}, nil
+	}
+	p := juicefsOperationStatusRequest{OperationID: r.OperationID, Kind: r.Kind, ResumeManual: true, OrganizationID: r.OrganizationID,
+		VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`1`), NamespaceFingerprint: r.NamespaceFingerprint, AttachmentID: r.AttachmentID, AttachEpoch: r.AttachEpoch}
+	for _, lease := range []string{"", "lease_new_global_epoch"} {
+		p.QuotaRepairLeaseID = lease
+		if _, err := juicefsOperationStatusWithResume(p); err == nil || proofs != 0 {
+			t.Fatal("missing or replacement quota lease authorized old quiesce cleanup")
+		}
+	}
+	p.QuotaRepairLeaseID = r.QuotaRepairLeaseID
+	status, err := juicefsOperationStatusWithResume(p)
+	if err != nil || status["state"] != "succeeded" || proofs != 1 {
+		t.Fatalf("exact original quota quiesce did not converge: %+v %v", status, err)
+	}
+	completed, err := juicefsReadOperationReplayReceipt(r.OperationID)
+	if err != nil || completed.QuotaRepairLeaseID != r.QuotaRepairLeaseID || completed.AttachEpoch != r.AttachEpoch {
+		t.Fatal("quiesce completion transferred the original quota lease")
+	}
+}

@@ -1755,6 +1755,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         upd.metadata = expr;
       }
     }
+    // Recovery admission needs a fresh authenticated observation, including an
+    // explicit no-incident report. Omission is unknown, not healthy. Commit it
+    // with this heartbeat's capability before intake takes the epoch lock.
+    const rootObservation = {
+      observedAt: new Date().toISOString(),
+      reported: body.juicefsRootRecoveryIncident !== undefined,
+      incident: body.juicefsRootRecoveryIncident ?? null,
+    };
+    upd.metadata = sql`${upd.metadata ?? sql`COALESCE(${hosts.metadata}, '{}'::jsonb)`}
+      || ${JSON.stringify({ juicefsRootRecoveryObservation: rootObservation })}::jsonb`;
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Persist only the strict per-volume incident tuple. This runs after the
     // heartbeat itself commits its v0 capability, so the CP can never schedule

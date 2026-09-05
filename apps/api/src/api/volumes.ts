@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsGitWorkspaces } from '../db/schema';
+import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsGitWorkspaces } from '../db/schema';
 import { audit as writeAudit } from '../audit';
 import { eq, and, or, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -385,7 +385,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (juicefsEnabled) {
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
-      if (namespaceFingerprint) {
+      const [recovery] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+      // A healthy peer cannot admit new volumes while another host's root
+      // incident has fenced the shared filesystem globally.
+      if (namespaceFingerprint && (!recovery || recovery.state === 'completed')) {
         const [host] = await db.select({
           juicefsVolumeV: hosts.juicefsVolumeV,
           juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
