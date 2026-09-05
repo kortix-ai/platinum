@@ -761,7 +761,7 @@ func TestJuiceFSDeleteQuotaRunsBeforeSkipTrashEverywhere(t *testing.T) {
 // run (no host configuration here) -- the fence retraction failing must
 // never re-strand the local records it would otherwise have cleaned up, and
 // must still surface as a retryable error rather than being swallowed.
-func TestJuiceFSSandboxDeleteForgetsAttachmentLocalStateEvenWithoutFence(t *testing.T) {
+func TestJuiceFSSandboxDeleteRetainsRetryIdentityUntilFenceRemoved(t *testing.T) {
 	oldRoot := juicefsAttachmentRoot
 	juicefsAttachmentRoot = t.TempDir()
 	t.Cleanup(func() { juicefsAttachmentRoot = oldRoot })
@@ -792,8 +792,8 @@ func TestJuiceFSSandboxDeleteForgetsAttachmentLocalStateEvenWithoutFence(t *test
 	if _, statErr := os.Stat(m.export); !os.IsNotExist(statErr) {
 		t.Fatalf("attachment export was not removed despite the later fence failure: err=%v", statErr)
 	}
-	if _, statErr := os.Stat(juicefsAttachmentStatePath(meta.AttachmentID)); !os.IsNotExist(statErr) {
-		t.Fatalf("attachment state file was not removed despite the later fence failure: err=%v", statErr)
+	if _, statErr := os.Stat(juicefsAttachmentStatePath(meta.AttachmentID)); statErr != nil {
+		t.Fatalf("attachment retry identity was lost after fence failure: err=%v", statErr)
 	}
 	if _, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
 		t.Fatal("attachment was not forgotten from the in-memory table")
@@ -819,8 +819,8 @@ func TestJuiceFSSandboxDeleteResidueFixIsWiredAndScopedToDelete(t *testing.T) {
 	base := strings.Index(cleanupBody, "juicefsRemoveAttachmentBase(")
 	stateRemoval := strings.Index(cleanupBody, "os.Remove(juicefsAttachmentStatePath(meta.AttachmentID))")
 	fence := strings.Index(cleanupBody, "juicefsRemoveRWAttachmentMarker(")
-	if base < 0 || stateRemoval < base || fence < stateRemoval {
-		t.Fatal("sandbox-delete JuiceFS cleanup does not retract the cross-host fence last, after local state is gone")
+	if base < 0 || fence < base || stateRemoval < fence {
+		t.Fatal("sandbox-delete must remove transport before the marker and retain retry identity until marker cleanup succeeds")
 	}
 	deathBody := funcBody(t, srcOf(t, "juicefs_volumes.go"), "func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(")
 	for _, forbidden := range []string{"removeJuiceFSVolumeMetadataForSandbox", "removeJuiceFSAttachmentForSandboxDelete", "juicefsRemoveRWAttachmentMarker"} {
@@ -1272,6 +1272,10 @@ func TestJuiceFSCompletionErrorsNeverReflectCoordinatesOrSecrets(t *testing.T) {
 }
 
 func TestJuiceFSAttachmentScopeQueryFailureIsNotAbsenceProof(t *testing.T) {
+	withAttachmentRoot(t, t.TempDir())
+	oldScopes := juicefsAttachmentScopes
+	juicefsAttachmentScopes = func(string) ([]string, error) { return []string{"pt-svjfs-ptsv-test-1"}, nil }
+	t.Cleanup(func() { juicefsAttachmentScopes = oldScopes })
 	old := juicefsAttachmentScopeGone
 	juicefsAttachmentScopeGone = func(string) (bool, sharedVolumeSystemdScopeState, error) {
 		return false, sharedVolumeSystemdScopeState{}, errors.New("injected systemd query failure")
@@ -1577,11 +1581,12 @@ func TestJuiceFSResumeInterruptedDetachIsNoOpWithoutDurableEvidence(t *testing.T
 	juicefsAttachmentRoot = t.TempDir()
 	t.Cleanup(func() { juicefsAttachmentRoot = oldRoot })
 
-	// No in-memory entry at all: nothing to resume.
+	// Missing local identity still requires negative transport proof before
+	// the shared writer marker can be retracted.
 	meta := juicefsResumeDetachTestMeta("att_resume_missing")
 	p := juicefsResumeDetachTestRequest(meta)
-	if err := juicefsResumeInterruptedDetach(p); err != nil {
-		t.Fatalf("resume with no in-memory attachment was not a safe no-op: %v", err)
+	if err := juicefsResumeInterruptedDetach(p); err == nil {
+		t.Fatal("resume without a running guest silently skipped final transport and marker proof")
 	}
 
 	// In-memory entry present but its identity conflicts with the request.

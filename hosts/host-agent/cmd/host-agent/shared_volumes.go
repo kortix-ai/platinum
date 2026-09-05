@@ -1808,7 +1808,7 @@ func sharedVolumeProcessGroupAbsent(pid int) (bool, error) {
 }
 
 func validAnySharedVolumeProcessScope(scope string) bool {
-	return validSharedVolumeProcessScope(scope, "fuse") || validSharedVolumeProcessScope(scope, "virtiofs")
+	return validSharedVolumeProcessScope(scope, "fuse") || validSharedVolumeProcessScope(scope, "virtiofs") || validSharedVolumeProcessScope(scope, "jfs")
 }
 
 type sharedVolumeSystemdScopeState struct {
