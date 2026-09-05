@@ -30,6 +30,11 @@ async function mintHostKey(hostId: string | null, tag: string): Promise<string> 
 const resume = (token: string, id: string) => fetch(`http://127.0.0.1:${srv!.port}/v1/sandboxes/${id}/resume`, {
   method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
 });
+// The edge's post-wake state poll (apps/edge routeViaCP): GET the sandbox until
+// state=running with an internal_ip. Same key, same pin.
+const getSbx = (token: string, id: string) => fetch(`http://127.0.0.1:${srv!.port}/v1/sandboxes/${id}`, {
+  headers: { authorization: `Bearer ${token}` },
+});
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -77,4 +82,30 @@ dbTest("the host's own bound key wakes its stopped sandbox through auth, confine
   const cmds = await pg!`SELECT host_id FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.start'`;
   expect(cmds.length).toBe(1);
   expect(cmds[0].host_id).toBe(HOST_A);
+});
+
+// dev, 2026-09-05 01:18:31Z: resume → 200, the VM resumed from its stop snapshot
+// in 778 ms, and the edge served a 404 thirty seconds later — its state poll
+// was refused (GET /v1/sandboxes/:id was outside the host allowlist), so the
+// wake was fired and never observed. The poll must pass the same four layers
+// the resume does, and be pinned the same way.
+dbTest("the host's own bound key reads its sandbox: 200 with the state and the internal ip field the edge polls for", async () => {
+  const r = await getSbx(KEY_A, SBX);
+  expect(r.status, await r.clone().text()).toBe(200);
+  const body: any = await r.json();
+  expect(body.id).toBe(SBX);
+  expect(typeof body.state).toBe('string');
+  // The edge reads `internalIp ?? internal_ip`; the field has to be THERE
+  // (null while stopped is fine) or a running sandbox never satisfies it.
+  expect('internalIp' in body || 'internal_ip' in body).toBe(true);
+});
+
+dbTest("another host's bound key reading the sandbox gets 404 — not its to observe either", async () => {
+  const r = await getSbx(KEY_B, SBX);
+  expect(r.status, await r.text()).toBe(404);
+});
+
+dbTest('a legacy host key with no binding reads nothing', async () => {
+  const r = await getSbx(KEY_LEGACY, SBX);
+  expect([403, 404]).toContain(r.status);
 });

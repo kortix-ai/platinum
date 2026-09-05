@@ -147,6 +147,7 @@ const CP_BASE   = process.env.CONTROL_PLANE_URL ?? 'http://127.0.0.1:3000';
 const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
 const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent wakeups
+const lastPollStatus = new Map<string, number>();            // last non-OK CP status per wake, so the log says it once
 
 // Post-wake state poll. Sandbox hosts are firewalled away from Postgres
 // (only the CP can reach it), so polling MUST go through the CP API — the
@@ -157,7 +158,18 @@ async function routeViaCP(fullId: string): Promise<Route | null> {
     const r = await fetch(`${CP_BASE}/v1/sandboxes/${fullId}`, {
       headers: { 'Authorization': 'Bearer ' + CP_TOKEN },
     });
-    if (!r.ok) return null;
+    // A refused poll must be SAID, not swallowed: a 403 here (the host key
+    // outside its allowlist) spent 30 s polling and then served a 404 that
+    // looked like a slow VM — dev, 2026-09-05, resume → 200 and the VM up in
+    // 778 ms. One line per status change, not per 500 ms tick.
+    if (!r.ok) {
+      if (lastPollStatus.get(fullId) !== r.status) {
+        lastPollStatus.set(fullId, r.status);
+        console.log(`[auto-resume] ${fullId} state poll → ${r.status}`);
+      }
+      return null;
+    }
+    lastPollStatus.delete(fullId);
     const d: any = await r.json();
     return {
       fullId: d.id,

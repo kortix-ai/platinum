@@ -28,6 +28,7 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
   // production, which is the intended failure direction.
   const ALLOWED: [string, string][] = [
     ['POST', '/v1/sandboxes/sbx_01ABC/resume'],   // the host edge's auto-resume (handler pins it to the host's own sandboxes)
+    ['GET',  '/v1/sandboxes/sbx_01ABC'],          // the same edge's post-wake state poll (handler pins it the same way)
     ['POST', '/internal/hosts/register'],
     ['POST', '/internal/hosts/host_1/vsock-cert'],
     ['POST', '/internal/hosts/host_1/state'],
@@ -85,7 +86,9 @@ describe('confinement — the surfaces that made a host key a super-admin', () =
   // Each of these was reachable with a host key before the fix.
   const DENIED: [string, string][] = [
     ['POST', '/v1/sandboxes/sbx_victim/exec'],         // exec into any tenant's VM
-    ['GET',  '/v1/sandboxes/sbx_victim'],              // read any tenant's env_vars
+    // GET /v1/sandboxes/:id is allowed here and pinned in the handler to the
+    // host's own sandboxes (sandboxes.resume-by-host.full.int.test.ts proves
+    // another host's key reads 404) — a stranger's env_vars stay unreadable.
     ['GET',  '/v1/sandboxes'],                         // fleet-wide sandbox list
     ['DELETE', '/v1/sandboxes/sbx_victim'],
     ['POST', '/v1/admin/hosts/bootstrap-tokens'],      // mint a replacement credential

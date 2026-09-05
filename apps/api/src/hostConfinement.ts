@@ -64,6 +64,11 @@ const ALLOWED: Route[] = [
   // for a sandbox placed on that very host (see /:id/resume). Measured on dev
   // 2026-09-05: without it every auto-resume died after a 30 s poll as a 404.
   'POST /v1/sandboxes/:id/resume',
+  // The same edge, polling the sandbox it just woke until state=running and an
+  // internal_ip is present (apps/edge routeViaCP). Handler-pinned to the
+  // host's own sandboxes; without this the wake was fired and never observed
+  // (dev 2026-09-05: resume → 200, VM resumed in 778 ms, edge 404 at 30 s).
+  'GET /v1/sandboxes/:id',
   'POST /internal/hosts/:hostId/secrets/lease',
   // Restart recovery: the canonical egress policy for the sandboxes this host
   // just recovered from disk. Omitting this line 403s the recovery call, which

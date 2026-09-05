@@ -42,5 +42,26 @@ AFTER=$(api "$API/v1/sandboxes/$SBX/usage" | j 'd.get("requests",0)')
 [ $((AFTER-BEFORE)) -eq "$N" ] && pass "the request meter counted exactly the $N requests sent (before $BEFORE, after $AFTER)" \
   || fail "sent $N requests, meter moved by $((AFTER-BEFORE)) (before $BEFORE, after $AFTER)"
 EXPECTED_PASSES=7
+# ── scale to zero (S2Z=1): a box that stops itself when idle, woken by the next request ──
+# Its own sandbox, created with auto_stop_minutes=1 (the field is create-time), so the
+# request-count window above is never raced by an idle stop. The reconciler sweeps every
+# 10 s; the edge waits up to 30 s for the resume. Measured on dev 2026-09-05: idle stop in
+# 70-130 s; the wake needed the edge to hold a control-plane URL and the host's key.
+if [ "${S2Z:-0}" = "1" ]; then
+  Z=$(T=120 api -X POST "$API/v1/sandboxes?wait_for_state=running" -d "{\"template\":\"$TPL\",\"cpu\":1,\"ram_mb\":512,\"name\":\"edge-s2z-$$-$RANDOM\",\"auto_stop_minutes\":1}" | j 'd.get("id","")')
+  [ -n "$Z" ] && pass "a sandbox with auto_stop_minutes=1 is running: $Z" || fail "s2z sandbox create failed"
+  ZMARK="s2z-$RANDOM"
+  api -X POST "$API/v1/sandboxes/$Z/exec" -d "$(python3 -c 'import json,sys; print(json.dumps({"cmd": sys.argv[1], "timeout_ms": 20000}))' "mkdir -p /srv/z && echo $ZMARK > /srv/z/index.html && cd /srv/z && (nohup setsid python3 -m http.server 8080 --bind 0.0.0.0 >/tmp/hz.log 2>&1 </dev/null &); sleep 1")" >/dev/null
+  ZURL=$(api -X POST "$API/v1/sandboxes/$Z/expose" -d '{"port":8080}' | j 'd.get("url","")')
+  curl -s -m 40 -o /dev/null "$ZURL"                                   # one request while running, then silence
+  # Wait for STOPPED, not merely not-running: a stop-in-progress (`stopping`) is
+  # neither served nor wakeable — a run that woke a stopping box read 404 at 30 s.
+  for i in $(seq 1 36); do S=$(api "$API/v1/sandboxes/$Z" | j 'd.get("state")'); [ "$S" = "stopped" ] && break; sleep 10; done
+  [ "$S" = "stopped" ] && pass "an idle sandbox stops itself (auto_stop_minutes=1, stopped after ${i}0 s)" || fail "state after ${i}0 s idle: $S"
+  T0=$(python3 -c 'import time; print(int(time.time()*1000))'); CODE=$(curl -s -m 90 -o /tmp/edge-e2e-wake.txt -w '%{http_code}' "$ZURL"); T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+  grep -q "$ZMARK" /tmp/edge-e2e-wake.txt 2>/dev/null && pass "a request to the stopped sandbox's URL wakes it and is served ($((T1-T0)) ms, HTTP $CODE)" || fail "wake: HTTP $CODE after $((T1-T0)) ms — $(head -c 80 /tmp/edge-e2e-wake.txt)"
+  api -X DELETE "$API/v1/sandboxes/$Z" >/dev/null
+  EXPECTED_PASSES=10
+fi
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge on %s with %s: %s passed, %s failed\n' "$API" "$TPL" "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

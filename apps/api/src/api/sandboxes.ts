@@ -3689,7 +3689,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // statement, and an ordinary user delete stays invisible here just as it stays
   // unrestorable there. loadSbx is org-scoped, so this never crosses a tenant.
   .get('/:id', async (c) => {
-    const { sbx } = await loadSbx(c);
+    // THE HOST EDGE MAY READ WHAT IT HOSTS — the counterpart of /resume below.
+    // After firing a wake it polls this route until state=running with an
+    // internal_ip; a host key sees exactly the sandboxes placed on its own
+    // host (the ones whose requests reach that edge) and nothing else.
+    const hostAuth = c.get('auth');
+    const { sbx } = hostAuth?.role === 'host'
+      ? { sbx: (await db.select().from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
+      : await loadSbx(c);
     if (sbx?.deletedAt) {
       if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
         return err(c, 404, 'sandbox_not_found', 'sandbox not found');
