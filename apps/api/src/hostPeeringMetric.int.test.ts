@@ -79,7 +79,7 @@ dbTest('negative, fractional, incomplete, and unsafe counters reject the whole h
 });
 
 dbTest('the reconciliation timestamp is carried, and stays optional so a host that has not reconciled yet still beats', async () => {
-  const stamped = { ...counters, at: '2026-09-05T00:00:00Z' };
+  const stamped = { ...counters, at: '2026-09-05T00:00:00Z', lastError: 'pair pt-a . pt-b: exit status 1: Error: No such file or directory' };
   expect((await heartbeat(stamped)).status).toBe(200);
   expect((await metadata()).peering).toEqual(stamped);
   expect((await heartbeat(counters)).status).toBe(200);

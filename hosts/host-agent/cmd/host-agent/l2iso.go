@@ -87,6 +87,19 @@ type peerReconcileStats struct {
 	IPsDeleted     int    `json:"ipsDeleted"`
 	Failures       int    `json:"failures"`
 	At             string `json:"at,omitempty"`
+	// LastError is the first nft failure of the last reconciliation, verbatim
+	// but bounded: on dev every one of 12 element adds failed each beat and
+	// nothing outside the host's journal said why (measured 2026-09-05).
+	LastError string `json:"lastError,omitempty"`
+}
+
+// boundedErr keeps an nft failure short enough for a heartbeat.
+func boundedErr(err error, out []byte) string {
+	msg := err.Error() + ": " + string(bytes.TrimSpace(out))
+	if len(msg) > 240 {
+		msg = msg[:240]
+	}
+	return msg
 }
 
 // peerStatsSnapshot is safe to call from the heartbeat goroutine.
@@ -637,6 +650,9 @@ func reconcilePeerSets() {
 	run := func(args []string, what string) {
 		if out, err := runNft(args...); err != nil {
 			fail++
+			if peerStats.LastError == "" {
+				peerStats.LastError = what + ": " + boundedErr(err, out)
+			}
 			log.Printf("[host-agent] WARN l2iso: %s: %v: %s", what, err, bytes.TrimSpace(out))
 		}
 	}

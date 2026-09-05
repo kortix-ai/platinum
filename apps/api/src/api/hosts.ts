@@ -574,6 +574,7 @@ const HeartbeatBody = z.object({
     groupsWanted: HeartbeatCounter, groupsResolved: HeartbeatCounter, membersSkipped: HeartbeatCounter,
     pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter, ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter,
     failures: HeartbeatCounter, at: z.string().max(40).optional(),
+    lastError: z.string().max(300).optional(),   // the first nft failure, bounded on the host
   }).optional(),
   regionalCache: z.object({
     hits:          HeartbeatCounter,

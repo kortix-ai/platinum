@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 // The heartbeat reports what peer reconciliation could and could not do, so a
 // cell that cannot reach its neighbour is diagnosable from the control plane:
@@ -30,5 +34,18 @@ func TestPeerStatsCountSkippedMembersAndResolvedGroups(t *testing.T) {
 	}
 	if len(groups) != 1 || len(groups[0].Members) != 2 {
 		t.Fatalf("resolved group should hold exactly sbx_a and sbx_b: %+v", groups)
+	}
+}
+
+// The first nft failure travels in the heartbeat, bounded — the only way to read
+// "why did the pair not land" from the control plane.
+func TestPeerStatsCarryTheFirstNftFailureBounded(t *testing.T) {
+	long := strings.Repeat("x", 500)
+	got := boundedErr(errors.New("exit status 1"), []byte(long))
+	if len(got) != 240 || !strings.HasPrefix(got, "exit status 1: xxx") {
+		t.Fatalf("bounded error = %d chars %q", len(got), got[:40])
+	}
+	if boundedErr(errors.New("exit status 1"), []byte("Error: Could not process rule: No such file or directory\n")) != "exit status 1: Error: Could not process rule: No such file or directory" {
+		t.Fatal("a short nft error is carried verbatim, trimmed")
 	}
 }
