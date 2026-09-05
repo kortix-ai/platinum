@@ -568,6 +568,13 @@ const HeartbeatBody = z.object({
   // Aggregate regional-cache client counters. These are intentionally
   // bounded numbers only: no endpoint, grant, object key, tenant, or hash is
   // accepted into host metadata.
+  // The host's last peer-group reconciliation (l2iso): bounded counters and a
+  // timestamp, so "why can't cell B reach cell A" is answerable from here.
+  peering: z.object({
+    groupsWanted: HeartbeatCounter, groupsResolved: HeartbeatCounter, membersSkipped: HeartbeatCounter,
+    pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter, ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter,
+    failures: HeartbeatCounter, at: z.string().max(40).optional(),
+  }).optional(),
   regionalCache: z.object({
     hits:          HeartbeatCounter,
     misses:        HeartbeatCounter,
@@ -1570,7 +1577,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined || body.juicefsMetrics !== undefined || body.agentInstanceId !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined || body.juicefsMetrics !== undefined || body.agentInstanceId !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1594,6 +1601,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.regionalCache !== undefined) {
         md.regionalCache = body.regionalCache;
         md.regionalCacheAt = new Date().toISOString();
+      }
+      if (body.peering !== undefined) {
+        md.peering = body.peering;
+        md.peeringAt = new Date().toISOString();
       }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
       // Per-VM cgroup isolation. Recorded always; enforced only when
