@@ -54,6 +54,15 @@ S0=$(python3 -c 'import time; print(int(time.time()))'); T=240 api -X POST "$API
 for i in 1 2 3 4 5 6 8; do R=$(g /); echo "$R" | grep -q '\[200\]' && break; sleep 10; done
 g /session-read | grep -q '"cart":3' && pass "KV state survived a real stop/start ($((S1-S0)) s to running)" || fail "after restart: $(g /session-read)"
 g /processed | grep -q '"order":42' && pass "and so did the processed queue batch — the queue store's state lives in the bucket" || fail "processed after restart: $(g /processed)"
-EXPECTED_PASSES=11
+
+# 4. every request through the edge is BILLED — requests are the unit the cell
+# runtime claims (runtimes.ts BILLED_UNITS_IMPLEMENTED). The meter is read from
+# the billing sampler's flushed rows (60 s cycle): settle before, wait after.
+# A read 3 s after the requests shows 0 and proves nothing — measured 2026-09-05.
+sleep 60; RB=$(api "$API/v1/sandboxes/$CELL/usage" | j 'd.get("requests",0)')
+for r in / /session-read /cached /env-keys /twostores; do g "$r" >/dev/null; done
+sleep 75; RA=$(api "$API/v1/sandboxes/$CELL/usage" | j 'd.get("requests",0)')
+[ $((RA-RB)) -eq 5 ] && pass "the request meter counted exactly the 5 requests sent to the cell (before $RB, after $RA)" || fail "cell meter moved by $((RA-RB)) for 5 requests (before $RB, after $RA)"
+EXPECTED_PASSES=12
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  a Worker in a cell on %s: %s passed, %s failed\n' "$API" "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
