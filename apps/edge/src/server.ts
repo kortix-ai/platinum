@@ -9,7 +9,7 @@ import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
-import { makeAutoResume, type ResumeRoute } from './autoResume';
+import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -146,7 +146,7 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
 // pause-resume cycle.
 const CP_BASE   = process.env.CONTROL_PLANE_URL ?? 'http://127.0.0.1:3000';
 const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
-const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
+const AUTO_RESUME_MS = parseResumeMs(process.env.AUTO_RESUME_MS);
 const autoResume = makeAutoResume({
   cpBase: CP_BASE, cpToken: CP_TOKEN, resumeMs: AUTO_RESUME_MS,
   onRunning: (shortId) => { cache.delete(shortId); },

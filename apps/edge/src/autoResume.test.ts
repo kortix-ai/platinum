@@ -2,11 +2,11 @@
 // clock. Both claims below were only comments (and later source pins) while
 // they failed live on dev, 2026-09-05.
 import { test, expect } from 'bun:test';
-import { makeAutoResume, type ResumeRoute } from './autoResume';
+import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, type ResumeRoute } from './autoResume';
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
 
-function harness(script: { resume: number; poll: Array<number | { running: true }> }) {
+function harness(script: { resume: number; poll: Array<number | { running: true }> }, resumeMs = 30_000) {
   const calls: string[] = []; const logs: string[] = []; let t = 0; let pollIdx = 0;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     const u = String(url);
@@ -18,7 +18,7 @@ function harness(script: { resume: number; poll: Array<number | { running: true 
   }) as unknown as typeof fetch;
   const woke: string[] = [];
   const ar = makeAutoResume({
-    cpBase: 'http://cp', cpToken: 't', resumeMs: 30_000, pollMs: 500, fetchImpl,
+    cpBase: 'http://cp', cpToken: 't', resumeMs, pollMs: 500, fetchImpl,
     now: () => t, sleep: async (ms) => { t += ms; }, log: (l) => logs.push(l), onRunning: (id) => woke.push(id),
   });
   return { ar, calls, logs, woke, clock: () => t };
@@ -83,4 +83,19 @@ test('a running route needs no wake; provisioning/failed are not resumed; concur
   const [x, y] = await Promise.all([h.ar.wakeIfNeeded('a', stopped), h.ar.wakeIfNeeded('a', stopped)]);
   expect(x?.state).toBe('running'); expect(y?.state).toBe('running');
   expect(h.calls.filter((c) => c === 'POST resume').length).toBe(1);
+});
+
+test('AUTO_RESUME_MS: a typo means the default, never NaN — a NaN deadline would end every wake after zero polls', async () => {
+  expect(parseResumeMs(undefined)).toBe(DEFAULT_RESUME_MS);
+  for (const bad of ['', ' ', '30s', 'abc', '-5', '0', 'NaN']) expect(parseResumeMs(bad), bad).toBe(DEFAULT_RESUME_MS);
+  expect(parseResumeMs('45000')).toBe(45_000);
+  expect(parseResumeMs('1500.9')).toBe(1500);
+  // The hazard, shown: a NaN deadline (what parseInt of a typo gives) polls ZERO times.
+  const nan = harness({ resume: 200, poll: [403] }, NaN);
+  await nan.ar.wakeIfNeeded('a', stopped);
+  expect(nan.calls.filter((c) => c === 'GET state').length).toBe(0);
+  // With the parsed value of the same typo the wake polls to the 30 s deadline.
+  const ok = harness({ resume: 200, poll: [403] }, parseResumeMs('30s'));
+  await ok.ar.wakeIfNeeded('a', stopped);
+  expect(ok.calls.filter((c) => c === 'GET state').length).toBeGreaterThanOrEqual(59);
 });

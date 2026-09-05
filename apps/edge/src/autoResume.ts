@@ -30,6 +30,18 @@ export type AutoResumeDeps = {
   onRunning?: (shortId: string) => void;  // the caller drops its route cache
 };
 
+/**
+ * AUTO_RESUME_MS from the environment. `parseInt` of a typo ("30s", "") is
+ * NaN, and `now() < now() + NaN` is false — the wake would fire the resume and
+ * then give up without a single poll, on every host with the typo, silently.
+ * Anything that is not a positive number means the default.
+ */
+export const DEFAULT_RESUME_MS = 30_000;
+export function parseResumeMs(raw: string | undefined): number {
+  const n = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_RESUME_MS;
+}
+
 /** The refusal statuses that end a wake at once. */
 export const REFUSED = [402, 403, 404] as const;
 
