@@ -7,7 +7,7 @@
 # minutes answering 502. Every claim here runs the REAL celld-boot.sh in a Linux
 # container with a fake `celld` that exits 3 twice and then lives.
 #
-# EXPECTED_PASSES=8
+# EXPECTED_PASSES=10
 set -u
 cd "$(dirname "$0")/../.."   # infra/celld
 PASS=0; FAIL=0
@@ -70,6 +70,28 @@ echo "$OUT2" | sed 's/^/    | /' | head -12
 runs2=$(echo "$OUT2" | sed -n 's/^runs=//p')
 [ "$runs2" = "3" ] && pass "crash, 65 s of uptime, crash: the node was started 3 times" || fail "runs=$runs2 (want 3)"
 echo "$OUT2" | grep -E "restart #2" | grep -q "restarting in 1s" && pass "the second crash, after a minute of uptime, waits 1 s again — the backoff reset (a crash loop would have earned 2 s)" || fail "backoff did not reset: $(echo "$OUT2" | grep -E 'restart #2' | cut -c1-120)"
+
+# THE BACKOFF CAPS AT 30 s. A node that never comes up must keep being retried
+# (the bucket may be back any second) but not faster than every 30 s, and not
+# ever slower: 1, 2, 4, 8, 16, then 30 — never 32. A crash loop is loud in the
+# log, never hot, and never asleep for minutes.
+OUT3=$(docker run --rm -v "$PWD/celld-boot.sh:/celld-boot.sh:ro" alpine:3.20 sh -c '
+set -u
+mkdir -p /w/bin /w/log /w/sys /w/state
+printf "#!/bin/sh\nn=\$(cat /w/state/runs 2>/dev/null || echo 0); echo \$((n+1)) > /w/state/runs; exit 3\n" > /w/bin/celld
+chmod +x /w/bin/celld
+export PATH=/w/bin:$PATH CELLD_LOG_DIR=/w/log CELLD_NET_SYSFS=/w/sys CELLD_BUCKET=b AWS_ACCESS_KEY_ID=k CELLD_CROSS_VM=0
+sh /celld-boot.sh & BOOT=$!
+for i in $(seq 1 90); do grep -q "restarting in 30s" /w/log/celld-boot.log 2>/dev/null && break; sleep 1; done
+sleep 1
+echo "runs=$(cat /w/state/runs)"
+echo "backoffs=$(grep -oE "restarting in [0-9]+s" /w/log/celld-boot.log | grep -oE "[0-9]+" | tr "\n" " ")"
+kill $BOOT 2>/dev/null; true
+' 2>&1)
+echo "$OUT3" | sed 's/^/    | /' | tail -3
+seq3=$(echo "$OUT3" | sed -n 's/^backoffs=//p' | sed 's/ *$//')
+case "$seq3" in "1 2 4 8 16 30"*) pass "a node that never comes up is retried after 1, 2, 4, 8, 16 and then 30 s (measured: $seq3)" ;; *) fail "backoff sequence was '$seq3', want 1 2 4 8 16 30 …" ;; esac
+echo "$seq3" | grep -qE "(^| )32( |$)" && fail "the backoff passed 30 s (saw 32 s) — the cap is gone" || pass "…and never 32 s: the cap holds"
 
 echo; echo "  celld-boot supervise: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
