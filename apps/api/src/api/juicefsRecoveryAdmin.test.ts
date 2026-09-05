@@ -16,7 +16,7 @@ function app(role?: string) {
 test('recovery read and resume are super-admin only, even for org owners', async () => {
   process.env.PT_JUICEFS_ENVIRONMENT = 'development';
   for (const role of [undefined, 'owner', 'member']) {
-    for (const suffix of ['', '/resume']) {
+    for (const suffix of ['', '/resume', '/verify-ack']) {
       const response = await app(role).request('/v1/admin/juicefs/filesystem-recovery' + suffix,
         { method: suffix ? 'POST' : 'GET' });
       expect(response.status).toBe(403);
@@ -27,14 +27,17 @@ test('recovery endpoints do not exist outside Development', async () => {
   process.env.PT_JUICEFS_ENVIRONMENT = 'production';
   expect((await app('admin').request('/v1/admin/juicefs/filesystem-recovery')).status).toBe(404);
   expect((await app('admin').request('/v1/admin/juicefs/filesystem-recovery/resume', { method: 'POST' })).status).toBe(404);
+  expect((await app('admin').request('/v1/admin/juicefs/filesystem-recovery/verify-ack', { method: 'POST' })).status).toBe(404);
 });
 test('resume rejects missing identity, unknown override and unsafe fields before touching state', async () => {
   process.env.PT_JUICEFS_ENVIRONMENT = 'development';
   for (const body of [{}, { incident_id: 'incident', source_host_id: 'host' },
     { incident_id: 'incident', source_host_id: 'host', lease_id: 'lease', force: true },
     { incident_id: '../incident', source_host_id: 'host', lease_id: 'lease' }]) {
-    const response = await app('admin').request('/v1/admin/juicefs/filesystem-recovery/resume',
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    expect(response.status).toBe(400);
+    for (const suffix of ['/resume', '/verify-ack']) {
+      const response = await app('admin').request('/v1/admin/juicefs/filesystem-recovery' + suffix,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      expect(response.status).toBe(400);
+    }
   }
 });

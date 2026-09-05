@@ -6,19 +6,36 @@ import (
 )
 
 type juicefsOperationStatusRequest struct {
-	OperationID          string          `json:"operationId"`
-	ResumeManual         bool            `json:"resumeManual"`
-	Kind                 string          `json:"kind"`
-	OrganizationID       string          `json:"organizationId"`
-	VolumeID             string          `json:"volumeId"`
-	VolumeGeneration     json.RawMessage `json:"volumeGeneration"`
-	NamespaceFingerprint string          `json:"namespaceFingerprint"`
-	AttachmentID         string          `json:"attachmentId"`
-	AttachEpoch          int64           `json:"attachEpoch"`
-	CheckpointLeaseID    string          `json:"checkpointLeaseId"`
-	SnapshotID           string          `json:"snapshotId"`
-	DeleteLeaseID        string          `json:"deleteLeaseId"`
-	QuotaRepairLeaseID   string          `json:"quotaRepairLeaseId"`
+	CancelUnmaterialized                  bool            `json:"cancelUnmaterialized"`
+	FilesystemRecoveryIncidentID          string          `json:"filesystemRecoveryIncidentId"`
+	FilesystemRecoveryLeaseID             string          `json:"filesystemRecoveryLeaseId"`
+	OperationID                           string          `json:"operationId"`
+	ResumeManual                          bool            `json:"resumeManual"`
+	Kind                                  string          `json:"kind"`
+	OrganizationID                        string          `json:"organizationId"`
+	VolumeID                              string          `json:"volumeId"`
+	VolumeGeneration                      json.RawMessage `json:"volumeGeneration"`
+	NamespaceFingerprint                  string          `json:"namespaceFingerprint"`
+	AttachmentID                          string          `json:"attachmentId"`
+	AttachEpoch                           int64           `json:"attachEpoch"`
+	CheckpointLeaseID                     string          `json:"checkpointLeaseId"`
+	QuiesceOperationID                    string          `json:"quiesceOperationId"`
+	SnapshotID                            string          `json:"snapshotId"`
+	DeleteLeaseID                         string          `json:"deleteLeaseId"`
+	QuotaRepairLeaseID                    string          `json:"quotaRepairLeaseId"`
+	IncidentID                            string          `json:"incidentId"`
+	PreviousRootGeneration                string          `json:"previousRootGeneration"`
+	RootGeneration                        string          `json:"rootGeneration"`
+	AgentGeneration                       string          `json:"agentGeneration"`
+	QuotaRecoveryManifestComplete         *bool           `json:"quotaRecoveryManifestComplete"`
+	RootTransportRecoveryManifestComplete *bool           `json:"rootTransportRecoveryManifestComplete"`
+	GitQuotaRecoveryManifestComplete      *bool           `json:"gitQuotaRecoveryManifestComplete"`
+	QuotaRecoveryCount                    *int64          `json:"quotaRecoveryCount"`
+	RootTransportRecoveryCount            *int64          `json:"rootTransportRecoveryCount"`
+	GitQuotaRecoveryCount                 *int64          `json:"gitQuotaRecoveryCount"`
+	QuotaRecoveryDigest                   string          `json:"quotaRecoveryDigest"`
+	RootTransportRecoveryDigest           string          `json:"rootTransportRecoveryDigest"`
+	GitQuotaRecoveryDigest                string          `json:"gitQuotaRecoveryDigest"`
 }
 
 // Regular status never reopens a manual operation. An explicit CP recovery
@@ -28,6 +45,9 @@ type juicefsOperationStatusRequest struct {
 func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[string]any, error) {
 	if !p.ResumeManual {
 		return juicefsOperationStatus(p.OperationID)
+	}
+	if p.Kind == "root_recovery_incident_ack" {
+		return juicefsManualRootIncidentAckStatus(p)
 	}
 	if err := validateSharedID("operation_id", p.OperationID); err != nil {
 		return nil, err

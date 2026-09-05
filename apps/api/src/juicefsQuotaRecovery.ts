@@ -9,7 +9,7 @@
 // desired exports at new attachment epochs. Every unknown/stale edge remains
 // a manual fence; no DB lock is held while a host command executes.
 
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
 import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsGitProjects, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumes } from './db/schema';
@@ -23,6 +23,7 @@ import {
   readyJuicefsConfigFingerprint,
 } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
+import { JUICEFS_INCIDENT_ACK_RECEIPT_FENCE, juicefsFilesystemAckCommandMatches, queueJuicefsFilesystemAckStatus, verifiedJuicefsFilesystemAckResult } from './juicefsFilesystemAckRecovery';
 import { retireDeletedQuotaRecoveryAttachmentIntents } from './juicefsRecoveryDeletedGuest';
 
 const ID = /^[A-Za-z0-9_-]{1,200}$/;
@@ -1123,9 +1124,11 @@ export async function advanceJuicefsFilesystemRecoveryReattach(): Promise<number
 /** Clear the global admission fence only after every recovered volume has
  * reattached at its new epoch and every hidden Git project is ACKed. */
 export async function finalizeJuicefsFilesystemRecoveryEpoch(): Promise<boolean> {
-  return db.transaction(async (tx) => {
+  let wakeHostId: string | null = null;
+  const finalized = await db.transaction(async (tx) => {
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(and(
-      eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.state, 'reattaching'),
+      eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), or(eq(juicefsFilesystemRecoveryEpochs.state, 'reattaching'),
+        and(eq(juicefsFilesystemRecoveryEpochs.state, 'manual_required'), eq(juicefsFilesystemRecoveryEpochs.manualResolution, JUICEFS_INCIDENT_ACK_RECEIPT_FENCE))),
     )).limit(1).for('update');
     if (!epoch || !epoch.rootsFencedAt) return false;
     // A root-client restart tears down RO transports too. Unlike quota roots,
@@ -1179,28 +1182,26 @@ export async function finalizeJuicefsFilesystemRecoveryEpoch(): Promise<boolean>
     // durably handled. Its command has a stable host operation identity and is
     // never blindly retried after a lost response.
     if (!epoch.incidentAckCommandId) return false;
-    const [ack] = await tx.select({ status: hostCommands.status, result: hostCommands.result, payload: hostCommands.payload })
+    const [ack] = await tx.select()
       .from(hostCommands).where(eq(hostCommands.id, epoch.incidentAckCommandId)).limit(1).for('update');
     if (!ack) { await markFilesystemEpochManual(tx, epoch.incidentId); return false; }
-    const result = (ack.result ?? {}) as Record<string, unknown>;
-    const rootEnvelopeMatches = ack.status === 'done'
-      && result.incidentId === epoch.incidentId && result.acknowledged === true
-      && String(result.previousRootGeneration) === String(epoch.previousRootGeneration)
-      && String(result.rootGeneration) === String(epoch.rootGeneration)
-      && String(result.agentGeneration) === String(epoch.agentGeneration)
-      && result.quotaRecoveryManifestComplete === epoch.quotaRecoveryManifestComplete
-      && result.rootTransportRecoveryManifestComplete === epoch.rootTransportRecoveryManifestComplete
-      && result.gitQuotaRecoveryManifestComplete === epoch.gitQuotaRecoveryManifestComplete
-      && Number(result.quotaRecoveryCount) === epoch.quotaRecoveryCount
-      && Number(result.rootTransportRecoveryCount) === epoch.rootTransportRecoveryCount
-      && Number(result.gitQuotaRecoveryCount) === epoch.gitQuotaRecoveryCount
-      && result.quotaRecoveryDigest === epoch.quotaRecoveryDigest
-      && result.rootTransportRecoveryDigest === epoch.rootTransportRecoveryDigest
-      && result.gitQuotaRecoveryDigest === epoch.gitQuotaRecoveryDigest;
-    if (!rootEnvelopeMatches) {
-      if (ack.status === 'failed' || ack.status === 'timeout' || ack.status === 'cancelled' || ack.status === 'retryable') {
-        await markFilesystemEpochManual(tx, epoch.incidentId);
+    if (!juicefsFilesystemAckCommandMatches(epoch, ack)) {
+      // Changed command ownership or manifest is not mere receipt loss.
+      // Never admit this through the bounded ACK-only recovery path.
+      if (epoch.state === 'reattaching') await markFilesystemEpochManual(tx, epoch.incidentId);
+      return false;
+    }
+    if (!verifiedJuicefsFilesystemAckResult(epoch, ack)) {
+      if (epoch.state === 'reattaching') {
+        const status = await queueJuicefsFilesystemAckStatus(tx, epoch, ack);
+        if (status === 'queued') wakeHostId = epoch.sourceHostId;
+        if (status === 'manual') await tx.update(juicefsFilesystemRecoveryEpochs).set({
+          state: 'manual_required', manualRequiredAt: new Date(), manualResolution: JUICEFS_INCIDENT_ACK_RECEIPT_FENCE, updatedAt: new Date(),
+        }).where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, epoch.namespace),
+          eq(juicefsFilesystemRecoveryEpochs.incidentId, epoch.incidentId), eq(juicefsFilesystemRecoveryEpochs.state, 'reattaching'),
+          eq(juicefsFilesystemRecoveryEpochs.incidentAckCommandId, ack.id)));
       }
+      // Explicit manual lookups never restart themselves indefinitely.
       return false;
     }
     // This is the sole global host-unfence point. Every exact v0 recovery
@@ -1212,7 +1213,7 @@ export async function finalizeJuicefsFilesystemRecoveryEpoch(): Promise<boolean>
         .where(and(
           eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'),
           eq(juicefsFilesystemRecoveryEpochs.incidentId, epoch.incidentId),
-          eq(juicefsFilesystemRecoveryEpochs.state, 'reattaching'),
+          eq(juicefsFilesystemRecoveryEpochs.state, epoch.state),
           eq(juicefsFilesystemRecoveryEpochs.incidentAckCommandId, epoch.incidentAckCommandId),
           isNull(juicefsFilesystemRecoveryEpochs.incidentAcknowledgedAt),
         )).returning({ namespace: juicefsFilesystemRecoveryEpochs.namespace });
@@ -1255,11 +1256,13 @@ export async function finalizeJuicefsFilesystemRecoveryEpoch(): Promise<boolean>
         )).returning({ id: juicefsVolumeOperations.id });
       if (finished.length !== 1) throw new Error('filesystem recovery Git project parent completion fence changed');
     }
-    const completed = await tx.update(juicefsFilesystemRecoveryEpochs).set({ state: 'completed', completedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, epoch.incidentId), eq(juicefsFilesystemRecoveryEpochs.state, 'reattaching')))
+    const completed = await tx.update(juicefsFilesystemRecoveryEpochs).set({ state: 'completed', completedAt: new Date(), updatedAt: new Date(), manualRequiredAt: null, manualResolution: null })
+      .where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, epoch.incidentId), eq(juicefsFilesystemRecoveryEpochs.state, epoch.state)))
       .returning({ namespace: juicefsFilesystemRecoveryEpochs.namespace });
     return completed.length === 1;
   });
+  if (wakeHostId) wakeHost(wakeHostId);
+  return finalized;
 }
 
 /** Queue the final source-host acknowledgement only after all volume desired
