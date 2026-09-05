@@ -22,6 +22,11 @@ printf 'OTHER=1\n' > "$T/bad.env"; cp "$T/edge-proxy.env" "$T/before"
 OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/bad.env" "$T/edge-proxy.env" 2>&1); RC=$?
 [ $RC -ne 0 ] && cmp -s "$T/before" "$T/edge-proxy.env" && echo "$OUT" | grep -q "CONTROL_PLANE_URL" \
   && pass "a host.env without a control plane is refused and the edge env is left untouched (exit $RC)" || fail "accepted a host.env that cannot wake anything: $OUT"
-EXPECTED_PASSES=6
+# The script only matters if a change to it actually reaches the hosts: the roll
+# runs it, so the roll's path filter must name it (the volume-env script had the
+# same rule and the same pin).
+grep -qE "^\s+- 'infra/scripts/render-edge-env.sh'" "$HERE/../.github/workflows/deploy-hosts.yml" \
+  && pass "a change to render-edge-env.sh triggers a host roll (deploy-hosts.yml path filter)" || fail "deploy-hosts.yml does not list infra/scripts/render-edge-env.sh"
+EXPECTED_PASSES=7
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  render-edge-env: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
