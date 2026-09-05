@@ -3720,6 +3720,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // for global S3) can spawn it. Clearing hostId is what flips the
         // scheduler from "must place on builder host" to "place anywhere".
         updateSet.hostId         = null;
+      } else if (isDone) {
+        // NO MANIFEST CAME BACK: the chunk upload failed or S3 is not
+        // configured, and the only copy of this rootfs is on the host that
+        // just completed. The comment above promised such a template "keeps
+        // working via the hostId pin" — but the build path never wrote a pin,
+        // so the row was ready, unpinned and placeable anywhere. Measured on
+        // dev 2026-09-05: kortix-ci-v11-…-base completed with every chunk PUT
+        // cancelled, host_id stayed NULL, and the template later vanished with
+        // a "rootfs missing on this host (not built here)" that nothing could
+        // have foreseen from the row. The completing host is the pin: the
+        // scheduler places on it while manifest_s3_key is NULL (sandboxes.ts).
+        updateSet.hostId = hostId;
       }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the
