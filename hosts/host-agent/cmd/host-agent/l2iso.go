@@ -91,7 +91,24 @@ type peerReconcileStats struct {
 	// but bounded: on dev every one of 12 element adds failed each beat and
 	// nothing outside the host's journal said why (measured 2026-09-05).
 	LastError string `json:"lastError,omitempty"`
+	// Totals are MONOTONIC since the agent started. Everything above is what the
+	// LAST reconciliation did, which on a quiet beat is zeros — so a grant and a
+	// withdrawal that both happened between two heartbeats showed as nothing on
+	// dev (2026-09-05: pairs granted in ≤10 s, withdrawn in 1 s, heartbeat
+	// "pairsAdded 0 pairsDeleted 0"). Totals cannot un-happen.
+	Totals *peerTotals `json:"totals,omitempty"`
 }
+
+type peerTotals struct {
+	Reconciles   int `json:"reconciles"`
+	PairsAdded   int `json:"pairsAdded"`
+	PairsDeleted int `json:"pairsDeleted"`
+	IPsAdded     int `json:"ipsAdded"`
+	IPsDeleted   int `json:"ipsDeleted"`
+	Failures     int `json:"failures"`
+}
+
+var peerTotalsAcc peerTotals
 
 // boundedErr keeps an nft failure short enough for a heartbeat.
 func boundedErr(err error, out []byte) string {
@@ -106,7 +123,10 @@ func boundedErr(err error, out []byte) string {
 func peerStatsSnapshot() peerReconcileStats {
 	l2Mu.Lock()
 	defer l2Mu.Unlock()
-	return peerStats
+	snap := peerStats
+	tot := peerTotalsAcc
+	snap.Totals = &tot
+	return snap
 }
 
 // peerGroupWire is the heartbeat's peerGroups element. ID is opaque (the CP
@@ -643,6 +663,7 @@ func reconcilePeerSets() {
 	plan := l2iso.ReconcilePeers(groups,
 		bdoc.PeerElements(l2iso.SetPeerPairs),
 		fdoc.PeerElements(l2iso.SetPeerIPs))
+	peerTotalsAcc.Reconciles++
 	if plan.Empty() {
 		return
 	}
@@ -670,6 +691,11 @@ func reconcilePeerSets() {
 	}
 	peerStats.PairsAdded, peerStats.PairsDeleted = len(plan.AddPairs), len(plan.DelPairs)
 	peerStats.IPsAdded, peerStats.IPsDeleted, peerStats.Failures = len(plan.AddIPs), len(plan.DelIPs), fail
+	peerTotalsAcc.PairsAdded += len(plan.AddPairs)
+	peerTotalsAcc.PairsDeleted += len(plan.DelPairs)
+	peerTotalsAcc.IPsAdded += len(plan.AddIPs)
+	peerTotalsAcc.IPsDeleted += len(plan.DelIPs)
+	peerTotalsAcc.Failures += fail
 	log.Printf("[host-agent] l2iso: peers reconciled over %d group(s) (+%d/-%d pairs, +%d/-%d ips, %d failure(s))",
 		len(groups), len(plan.AddPairs), len(plan.DelPairs), len(plan.AddIPs), len(plan.DelIPs), fail)
 }

@@ -64,6 +64,18 @@ dbTest("heartbeat persists the host's peer reconciliation counters without clobb
   expect(Date.parse(md.peeringAt)).toBeGreaterThanOrEqual(before);
 });
 
+dbTest('monotonic totals ride along and are stored verbatim; an older agent without them still beats', async () => {
+  const withTotals = { groupsWanted: 1, groupsResolved: 1, membersSkipped: 0, pairsAdded: 0, pairsDeleted: 0, ipsAdded: 0, ipsDeleted: 0, failures: 0,
+    at: '2026-09-05T06:25:00Z', totals: { reconciles: 41, pairsAdded: 6, pairsDeleted: 6, ipsAdded: 6, ipsDeleted: 6, failures: 0 } };
+  expect((await heartbeat(withTotals)).status).toBe(200);
+  expect((await metadata()).peering.totals).toEqual(withTotals.totals);   // a quiet beat, and the history still shows in the totals
+  const older = { ...withTotals, totals: undefined };
+  expect((await heartbeat(older)).status).toBe(200);
+  expect((await metadata()).peering.totals).toBeUndefined();
+  const negative = { ...withTotals, totals: { ...withTotals.totals, pairsAdded: -1 } };
+  expect((await heartbeat(negative)).status).not.toBe(200);
+});
+
 dbTest('negative, fractional, incomplete, and unsafe counters reject the whole heartbeat', async () => {
   const lastGood = (await metadata()).peering;
   for (const invalid of [

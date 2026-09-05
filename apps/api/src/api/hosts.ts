@@ -575,6 +575,13 @@ const HeartbeatBody = z.object({
     pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter, ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter,
     failures: HeartbeatCounter, at: z.string().max(40).optional(),
     lastError: z.string().max(300).optional(),   // the first nft failure, bounded on the host
+    // Monotonic since the agent started. The fields above are the LAST cycle's,
+    // zeros on a quiet beat — a grant and a withdrawal between two beats read
+    // as nothing on dev (2026-09-05). Optional: an older agent sends none.
+    totals: z.object({
+      reconciles: HeartbeatCounter, pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter,
+      ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter, failures: HeartbeatCounter,
+    }).optional(),
   }).optional(),
   regionalCache: z.object({
     hits:          HeartbeatCounter,

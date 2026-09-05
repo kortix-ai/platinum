@@ -49,3 +49,54 @@ func TestPeerStatsCarryTheFirstNftFailureBounded(t *testing.T) {
 		t.Fatal("a short nft error is carried verbatim, trimmed")
 	}
 }
+
+// The heartbeat carries what the LAST reconciliation did, so a grant in one
+// cycle reads as zeros on the next beat. Totals since start must add up across
+// cycles while the per-cycle fields keep describing only the last one.
+func TestPeerTotalsAccumulateAcrossReconciles(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON      // peer sets present and EMPTY
+	r.tables["inet platinum_filter"] = filterTableJSON // so every cycle plans the same pairs again
+	l2Mu.Lock()
+	prevVMs, prevGroups, prevStats, prevTotals := vms, peerGroups, peerStats, peerTotalsAcc
+	vms = map[string]*vmEntry{
+		"sbx_a": {tapName: "pt-a", ip: "10.42.1.1", mac: "02:00:00:00:01:01"},
+		"sbx_b": {tapName: "pt-b", ip: "10.42.1.2", mac: "02:00:00:00:01:02"},
+	}
+	peerGroups = []peerGroupWire{{ID: "org_1", Sandboxes: []string{"sbx_a", "sbx_b"}}}
+	peerTotalsAcc = peerTotals{}
+	l2Mu.Unlock()
+	t.Cleanup(func() {
+		l2Mu.Lock()
+		vms, peerGroups, peerStats, peerTotalsAcc = prevVMs, prevGroups, prevStats, prevTotals
+		l2Mu.Unlock()
+	})
+
+	reconcilePeerSets()
+	first := peerStatsSnapshot()
+	reconcilePeerSets()
+	second := peerStatsSnapshot()
+	if first.PairsAdded != 2 || first.IPsAdded != 2 {
+		t.Fatalf("one reconcile of a two-member group must add 2 pairs and 2 ip pairs, got +%d/+%d", first.PairsAdded, first.IPsAdded)
+	}
+	if second.PairsAdded != 2 {
+		t.Fatalf("the per-cycle field must describe only the LAST cycle (2), got %d", second.PairsAdded)
+	}
+	if second.Totals == nil || second.Totals.Reconciles != 2 || second.Totals.PairsAdded != 4 || second.Totals.IPsAdded != 4 {
+		t.Fatalf("totals must accumulate across cycles: want reconciles 2, pairs 4, ips 4; got %+v", second.Totals)
+	}
+	if first.Totals.PairsAdded != 2 {
+		t.Fatalf("a snapshot is a copy: the first snapshot's totals must still read 2, got %d", first.Totals.PairsAdded)
+	}
+	// A quiet cycle (both sets already hold the pairs) counts as a reconcile and moves no counter.
+	r.tables["bridge pt_l2_v1"] = strings.Replace(bridgeTableJSON, `"name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]}`,
+		`"name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"],"elem":[{"concat":["pt-a","pt-b"]},{"concat":["pt-b","pt-a"]}]}`, 1)
+	r.tables["inet platinum_filter"] = strings.Replace(filterTableJSON, `"name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}`,
+		`"name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"],"elem":[{"concat":["10.42.1.1","10.42.1.2"]},{"concat":["10.42.1.2","10.42.1.1"]}]}`, 1)
+	reconcilePeerSets()
+	third := peerStatsSnapshot()
+	if third.PairsAdded != 0 || third.Totals.Reconciles != 3 || third.Totals.PairsAdded != 4 {
+		t.Fatalf("a quiet cycle: per-cycle 0, reconciles 3, totals unchanged at 4; got +%d, %+v", third.PairsAdded, third.Totals)
+	}
+}
