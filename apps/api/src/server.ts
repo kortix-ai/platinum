@@ -1590,6 +1590,13 @@ app.use('/v1/*', async (c: any, next: any) => {
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
+  // to. Its allowlist is hostConfinement (above): a /v1 route that reached
+  // this point with a host credential is one confinement admitted — today only
+  // the host edge's auto-resume — so the resource-scope check does not apply.
+  // Measured on dev 2026-09-05: with the route allowlisted, the edge's wake
+  // was still 403'd here and every request to a stopped sandbox ended 404.
+  if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
   // Refuse a path this gate and Hono's router could read differently, BEFORE
