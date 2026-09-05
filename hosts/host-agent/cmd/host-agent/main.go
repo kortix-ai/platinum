@@ -4946,15 +4946,13 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "volume.juicefs_status":
-		var p struct {
-			OperationID string `json:"operationId"`
-		}
+		var p juicefsOperationStatusRequest
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid JuiceFS status payload"
 			break
 		}
 		result, errMsg = func() (map[string]any, string) {
-			r, err := juicefsOperationStatus(p.OperationID)
+			r, err := juicefsOperationStatusWithResume(p)
 			if err != nil {
 				return nil, "JuiceFS operation receipt is unavailable"
 			}

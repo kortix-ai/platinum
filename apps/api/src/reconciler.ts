@@ -31,6 +31,7 @@
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
 import { reapExpiredHostCommands } from './hostCommandReaper';
+import { dispatchDeletedSandboxJuicefsDetaches } from './juicefsOperationRecovery';
 import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsGitProjects, juicefsGitWorkspaces, juicefsGitCheckpoints, juicefsGitMerges } from './db/schema';
 import { sql, eq, and, or, inArray, isNull, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -2020,9 +2021,30 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           return;
         }
         if (done) {
+          const deletedDetachCleanup = row.command_op === 'volume.juicefs_status' && row.payload?.deletedDetachCleanup === true;
           const applied = await tx.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() })
-            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`)).returning({ id: volumeAttachments.id });
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id),
+              eq(volumeAttachments.attachEpoch, expectedAttachEpoch),
+              deletedDetachCleanup ? and(eq(volumeAttachments.state, 'detached'), sql`${volumeAttachments.detachedAt} IS NOT NULL`,
+                eq(volumeAttachments.hostId, row.host_id!), isNull(volumeAttachments.checkpointLeaseId), isNull(volumeAttachments.quotaRepairLeaseId),
+                sql`EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = ${volumeAttachments.sandboxId} AND s.deleted_at IS NOT NULL)`)
+                : and(eq(volumeAttachments.state, 'detaching'), sql`${volumeAttachments.detachedAt} IS NULL`))).returning({ id: volumeAttachments.id });
           if (!applied.length) { await fenceLifecycleCompletion('detach completion no longer matches its attachment fence'); return; }
+          // A sandbox-delete completion may have recorded the same cleanup
+          // dependency while this detach was in flight. The exact host receipt
+          // now proves that dependency too; do not leave its synthetic manual
+          // record blocking filesystem recovery after the attachment is gone.
+          await tx.update(juicefsVolumeOperations).set({ state: 'cancelled', manualRequiredAt: null,
+            manualResolution: null, error: null, completedAt: new Date(), updatedAt: new Date(),
+            result: { resolvedByOperationId: row.id } }).where(and(
+            eq(juicefsVolumeOperations.orgId, row.org_id), eq(juicefsVolumeOperations.volumeId, row.volume_id!),
+            eq(juicefsVolumeOperations.attachmentId, row.attachment_id), eq(juicefsVolumeOperations.hostId, row.host_id!),
+            eq(juicefsVolumeOperations.kind, 'detach'), eq(juicefsVolumeOperations.state, 'uncertain'),
+            isNull(juicefsVolumeOperations.commandId),
+            sql`${juicefsVolumeOperations.expected}->>'reason' = 'sandbox_deleted_without_detach'`,
+            sql`${juicefsVolumeOperations.expected}->>'attachEpoch' = ${String(expectedAttachEpoch)}`,
+            sql`${juicefsVolumeOperations.expected}->>'volumeGeneration' = ${String(row.expected?.volumeGeneration)}`,
+          ));
         } else {
           const applied = await tx.update(volumeAttachments).set({ state: 'attached', error: failure, updatedAt: new Date() })
             .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`)).returning({ id: volumeAttachments.id });
@@ -2424,6 +2446,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     const [op] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
     if (!op || op.state !== 'uncertain' || op.manualRequiredAt || op.commandId !== row.command_id || op.hostId !== row.host_id) return;
     let attachmentEpoch: number | null = null;
+    let deletedDetachCleanup = false;
     // A checkpoint writer barrier never detaches: dispatch requires an
     // `attached` attachment and both stages leave it attached. Restricting the
     // replay to pending/detaching therefore skipped every retryable quiesce or
@@ -2434,7 +2457,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     // stages widens nothing beyond the child that was already stranded.
     const checkpointStage = (op.expected as { checkpointStage?: unknown } | null)?.checkpointStage;
     const checkpointBarrier = op.kind === 'quiesce' && (checkpointStage === 'quiesce' || checkpointStage === 'resume');
-    const replayableStates: Array<'pending' | 'detaching' | 'attached'> = checkpointBarrier
+    const replayableStates: Array<'pending' | 'detaching' | 'attached' | 'detached'> = checkpointBarrier
       ? ['pending', 'detaching', 'attached'] : ['pending', 'detaching'];
     if (row.attachment_id) {
       attachmentEpoch = Number((op.expected as { attachEpoch?: unknown } | null)?.attachEpoch);
@@ -2445,14 +2468,24 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
         attachEpoch: volumeAttachments.attachEpoch,
         state: volumeAttachments.state,
         detachedAt: volumeAttachments.detachedAt,
+        checkpointLeaseId: volumeAttachments.checkpointLeaseId,
+        quotaRepairLeaseId: volumeAttachments.quotaRepairLeaseId,
+        sandboxId: volumeAttachments.sandboxId,
       }).from(volumeAttachments).where(eq(volumeAttachments.id, row.attachment_id)).limit(1).for('update');
+      if (op.kind === 'detach' && attachment?.detachedAt && attachment.state === 'detached'
+        && !attachment.checkpointLeaseId && !attachment.quotaRepairLeaseId) {
+        const [guest] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(eq(sandboxes.id, attachment.sandboxId),
+          eq(sandboxes.orgId, op.orgId), sql`${sandboxes.deletedAt} IS NOT NULL`)).limit(1);
+        deletedDetachCleanup = Boolean(guest);
+        if (deletedDetachCleanup) replayableStates.push('detached');
+      }
       // The status command is allowed to resolve only the exact prior export.
       // A late epoch-N receipt cannot move an epoch-N+1 relocation/checkpoint
       // generation merely because both share the durable attachment ID.
       if (!attachment || attachment.hostId !== row.host_id
         || attachment.operationCommandId !== row.command_id
         || attachment.attachEpoch !== attachmentEpoch
-        || attachment.detachedAt
+        || (deletedDetachCleanup ? !attachment.detachedAt : attachment.detachedAt)
         || !(replayableStates as string[]).includes(attachment.state)) return;
     }
     // Never reissue create/attach/detach/delete/clone after a lost response.
@@ -2460,7 +2493,10 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     // replay command and can prove absence for detach/delete without reviving
     // an attachment or volume from ambiguous evidence.
     const hostOperationId = typeof row.payload?.operationId === 'string' ? row.payload.operationId : row.id;
-    const commandId = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: 'volume.juicefs_status', payload: { operationId: hostOperationId, kind: row.kind } }, tx);
+    const commandId = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: 'volume.juicefs_status', payload: {
+      operationId: hostOperationId, kind: row.kind,
+      ...(deletedDetachCleanup ? { deletedDetachCleanup: true } : {}),
+    } }, tx);
     const transitioned = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: op.attempt + 1, error: null, updatedAt: new Date() })
       .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.state, 'uncertain'), eq(juicefsVolumeOperations.commandId, row.command_id))).returning({ id: juicefsVolumeOperations.id });
     if (!transitioned.length) return;
@@ -2471,7 +2507,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
           eq(volumeAttachments.hostId, row.host_id!),
           eq(volumeAttachments.operationCommandId, row.command_id),
           eq(volumeAttachments.attachEpoch, attachmentEpoch!),
-          isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, replayableStates),
+          deletedDetachCleanup ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, replayableStates),
         ));
     }
     wakeHost(row.host_id!);
@@ -4270,6 +4306,7 @@ async function cycle(): Promise<void> {
   await reconcileSharedVolumeAttachments();
   await reconcileJuicefsVolumeOperations();
   await replayUncertainJuicefsOperations();
+  await dispatchDeletedSandboxJuicefsDetaches();
   await reconcileJuicefsHostEnrollments();
   await reconcileJuicefsSnapshotRetention();
   await reconcileJuicefsEmergencyWriteLock();

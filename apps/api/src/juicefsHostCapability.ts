@@ -8,7 +8,7 @@
 // config fingerprint; every scheduler decision thereafter compares that hash.
 
 import { eq, sql } from 'drizzle-orm';
-import { hosts, juicefsFilesystemBootstraps } from './db/schema';
+import { hosts, juicefsFilesystemBootstraps, juicefsHostEnrollments } from './db/schema';
 import { db } from './db/client';
 
 export const JUICEFS_VOLUME_WIRE_VERSION = 3;
@@ -104,6 +104,21 @@ export function juicefsHostSqlGate(fingerprint: string | null) {
   if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
   return sql`${hosts.juicefsVolumeV} = ${JUICEFS_VOLUME_WIRE_VERSION}
     AND ${hosts.juicefsConfigFingerprint} = ${fingerprint}`;
+}
+
+/** Receipt verification and exact lease unwind must still reach an enrolled
+ * host after an incident retracts its normal mount capability. This gate does
+ * not authorize new mounts/clones or move recovery to another host. */
+export function juicefsRecoveryHostSqlGate(fingerprint: string | null) {
+  if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
+  return sql`(${juicefsHostSqlGate(fingerprint)} OR EXISTS (
+    SELECT 1 FROM ${juicefsHostEnrollments} AS recovery_member
+    JOIN ${juicefsFilesystemBootstraps} AS recovery_filesystem
+      ON recovery_filesystem.namespace = recovery_member.namespace
+    WHERE recovery_member.host_id = ${hosts.id} AND recovery_member.state = 'succeeded'
+      AND recovery_filesystem.namespace = 'development' AND recovery_filesystem.state = 'ready'
+      AND recovery_filesystem.config_fingerprint = ${fingerprint}
+  ))`;
 }
 
 /** Carrier-only SQL gate used by the first formatter selector. It must never

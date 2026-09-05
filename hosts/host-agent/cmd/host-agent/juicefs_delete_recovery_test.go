@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -225,5 +226,20 @@ func TestJuiceFSDeleteRejectsCorruptProgressAndNoLease(t *testing.T) {
 	}
 	if err := deleteJuiceFSVolume(f.request); err == nil || f.preconditions != 0 || f.deletes != 0 {
 		t.Fatal("corrupt progress was overwritten by a fresh delete")
+	}
+}
+
+func TestJuiceFSManualDeleteStatusUsesOriginalLeaseAndReceipt(t *testing.T) {
+	f := newJuiceFSDeleteFixture(t)
+	f.quota = false
+	r := f.receipt()
+	r.State = "manual_required"
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsOperationStatusRequest{OperationID: r.OperationID, ResumeManual: true, Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`3`), NamespaceFingerprint: r.NamespaceFingerprint, DeleteLeaseID: r.OperationID}
+	status, err := juicefsOperationStatusWithResume(p)
+	if err != nil || status["state"] != "succeeded" || status["operationId"] != r.OperationID || f.removals != 1 {
+		t.Fatalf("manual status did not finish its original delete: %+v %v", status, err)
 	}
 }

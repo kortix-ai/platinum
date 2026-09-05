@@ -1,0 +1,88 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestJuiceFSManualStatusRequiresExplicitExactRecoveryIdentity(t *testing.T) {
+	oldRoot, oldReconstructor := juicefsOperationStateRoot, juicefsStartedReceiptReconstructor
+	juicefsOperationStateRoot = t.TempDir()
+	t.Cleanup(func() { juicefsOperationStateRoot, juicefsStartedReceiptReconstructor = oldRoot, oldReconstructor })
+	r := juicefsOperationReceipt{
+		OperationID: "op_manual_detach", Kind: "detach", CommandOp: "volume.juicefs_detach", State: "manual_required",
+		OrganizationID: "org_manual", VolumeID: "vol_manual", VolumeGeneration: "7", NamespaceFingerprint: strings.Repeat("a", 64),
+		AttachmentID: "att_manual", AttachEpoch: 3,
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	juicefsStartedReceiptReconstructor = func(got juicefsOperationReceipt) (map[string]any, error) {
+		attempts++
+		if got.OperationID != r.OperationID || got.State != "manual_required" || got.AttachEpoch != r.AttachEpoch {
+			t.Fatal("manual recovery replaced or reset the original receipt")
+		}
+		return map[string]any{"volumeId": r.VolumeID, "attachmentId": r.AttachmentID, "detached": true}, nil
+	}
+	if status, err := juicefsOperationStatusWithResume(juicefsOperationStatusRequest{OperationID: r.OperationID}); err != nil || status["state"] != "manual_required" || attempts != 0 {
+		t.Fatalf("ordinary status reopened manual operation: %v %v", status, err)
+	}
+	p := juicefsOperationStatusRequest{
+		OperationID: r.OperationID, ResumeManual: true, Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID,
+		VolumeGeneration: json.RawMessage(`7`), NamespaceFingerprint: r.NamespaceFingerprint, AttachmentID: r.AttachmentID, AttachEpoch: r.AttachEpoch,
+	}
+	for name, mutate := range map[string]func(*juicefsOperationStatusRequest){
+		"kind":         func(p *juicefsOperationStatusRequest) { p.Kind = "delete" },
+		"organization": func(p *juicefsOperationStatusRequest) { p.OrganizationID = "org_other" },
+		"volume":       func(p *juicefsOperationStatusRequest) { p.VolumeID = "vol_other" },
+		"generation":   func(p *juicefsOperationStatusRequest) { p.VolumeGeneration = json.RawMessage(`8`) },
+		"namespace":    func(p *juicefsOperationStatusRequest) { p.NamespaceFingerprint = strings.Repeat("b", 64) },
+		"attachment":   func(p *juicefsOperationStatusRequest) { p.AttachmentID = "att_other" },
+		"epoch":        func(p *juicefsOperationStatusRequest) { p.AttachEpoch++ },
+		"lease":        func(p *juicefsOperationStatusRequest) { p.CheckpointLeaseID = "lease_other" },
+		"snapshot":     func(p *juicefsOperationStatusRequest) { p.SnapshotID = "snapshot_other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mismatched := p
+			mutate(&mismatched)
+			if _, err := juicefsOperationStatusWithResume(mismatched); err == nil || attempts != 0 {
+				t.Fatal("mismatched admin recovery crossed the receipt guard")
+			}
+		})
+	}
+	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || status["operationId"] != r.OperationID || attempts != 1 {
+		t.Fatalf("exact manual recovery did not converge: %v %v attempts=%d", status, err, attempts)
+	}
+	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || attempts != 1 {
+		t.Fatalf("successful recovery was mutated again: %v %v attempts=%d", status, err, attempts)
+	}
+}
+
+func TestJuiceFSManualStatusKeepsUnknownOutcomeFenced(t *testing.T) {
+	oldRoot, oldReconstructor := juicefsOperationStateRoot, juicefsStartedReceiptReconstructor
+	juicefsOperationStateRoot = t.TempDir()
+	t.Cleanup(func() { juicefsOperationStateRoot, juicefsStartedReceiptReconstructor = oldRoot, oldReconstructor })
+	r := juicefsOperationReceipt{
+		OperationID: "op_manual_delete", Kind: "delete", CommandOp: "volume.juicefs_delete", State: "manual_required",
+		OrganizationID: "org_manual", VolumeID: "vol_manual", VolumeGeneration: "2", NamespaceFingerprint: strings.Repeat("a", 64),
+		Resolution: "namespace_mutation",
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	juicefsStartedReceiptReconstructor = func(juicefsOperationReceipt) (map[string]any, error) {
+		return nil, errors.New("provider credential and path must remain private")
+	}
+	p := juicefsOperationStatusRequest{OperationID: r.OperationID, ResumeManual: true, Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`"2"`), NamespaceFingerprint: r.NamespaceFingerprint}
+	status, err := juicefsOperationStatusWithResume(p)
+	if err != nil || status["state"] != "manual_required" || status["resolution"] != "namespace_mutation" {
+		t.Fatalf("unknown cleanup effect lost its fence: %v %v", status, err)
+	}
+	encoded, _ := json.Marshal(status)
+	if strings.Contains(string(encoded), "credential") || strings.Contains(string(encoded), "provider") {
+		t.Fatal("manual recovery leaked its physical error")
+	}
+}

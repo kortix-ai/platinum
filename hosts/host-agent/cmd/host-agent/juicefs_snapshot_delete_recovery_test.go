@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -226,5 +227,21 @@ func TestJuiceFSSnapshotDeleteUnknownStageInventoryIsNotEmpty(t *testing.T) {
 	}
 	if err := deleteJuiceFSSnapshot(f.p, f.snapshotID); err == nil || f.deletes != 0 {
 		t.Fatal("ambiguous stage inventory was treated as safe for deletion")
+	}
+}
+
+func TestJuiceFSManualSnapshotDeleteUsesExactCanonicalIntent(t *testing.T) {
+	f := newJuiceFSSnapshotDeleteFixture(t)
+	f.failRemove = true
+	_ = deleteJuiceFSSnapshot(f.p, f.snapshotID)
+	f.failRemove, f.fenced = false, true
+	r := f.receipt()
+	r.State = "manual_required"
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsOperationStatusRequest{OperationID: r.OperationID, ResumeManual: true, Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`5`), NamespaceFingerprint: r.NamespaceFingerprint, CheckpointLeaseID: r.CheckpointLeaseID, SnapshotID: r.SnapshotID}
+	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || status["operationId"] != r.OperationID {
+		t.Fatalf("same-op manual snapshot cleanup did not converge: %v %v", status, err)
 	}
 }
