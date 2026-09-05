@@ -24,9 +24,15 @@ docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1 || { echo "  SKIP: celld ima
 IMG="$CELLD_IMAGE"
 # celld deploy runs in a throwaway container of the same image, with the fixture
 # mounted — no long-lived node is borrowed for it.
-deploy() { docker run --rm --platform linux/amd64 --add-host=host.docker.internal:host-gateway \
+deploy_once() { docker run --rm --platform linux/amd64 --add-host=host.docker.internal:host-gateway \
   -v "$(pwd)/test/fixture-app:/shop" -e AWS_ACCESS_KEY_ID="$MINIO_ACCESS" -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \
   --entrypoint sh "$IMG" -c "cd /shop/.platinum-build && celld deploy --bucket s3://cells/shop --endpoint http://host.docker.internal:${MINIO_PORT} --region us-east-1 $1" 2>&1; }
+# The fixture's .platinum-build is deleted and rebuilt seconds before this mount.
+# On macOS a fresh container can still see the OLD, empty directory for a moment
+# ("no wrangler.jsonc or wrangler.json in .") — seen once in 18 sweeps on
+# 2026-09-05 while every later step passed. One retry after a second absorbs the
+# stale mount; a real missing config fails twice and is still reported.
+deploy() { local out; out=$(deploy_once "$1"); case "$out" in *"no wrangler.jsonc or wrangler.json"*) sleep 1; out=$(deploy_once "$1") ;; esac; printf '%s\n' "$out"; }
 
 echo "== 1. a stock Cloudflare config builds =="
 rm -rf test/fixture-app/.platinum-build
