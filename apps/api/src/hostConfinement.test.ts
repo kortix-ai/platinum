@@ -197,3 +197,17 @@ describe('the gates a host credential used to satisfy now fail closed', () => {
     expect(terminalScopeAllowed({ role: 'org', scopes: ['sandboxes:read'] })).toBe(false);
   });
 });
+
+// The /v1 scope middleware sits AFTER confinement. A host key's scopes are
+// ['host:*'] — no resource — so without this line every confined-allowed /v1
+// route (the edge's auto-resume) is 403'd one middleware later. Pinned in
+// source: the check must be the role, before the resource-scope lookup.
+import { readFileSync } from 'node:fs';
+test("the /v1 scope middleware lets a host credential through — confinement is its allowlist", () => {
+  const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  const mw = src.slice(src.indexOf("app.use('/v1/*', async (c: any, next: any) => {"));
+  const roleGate = mw.indexOf("if (auth.role === 'host') return next();");
+  const scopeLookup = mw.indexOf('requiredScope(method, path)');
+  expect(roleGate).toBeGreaterThan(0);
+  expect(roleGate).toBeLessThan(scopeLookup);
+});
