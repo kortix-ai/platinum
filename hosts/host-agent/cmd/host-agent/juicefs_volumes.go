@@ -3345,39 +3345,54 @@ func juicefsAttachmentLock(id string) func() {
 }
 
 func juicefsStatePath(root, id string) string { return filepath.Join(root, id+".json") }
+// writeJuiceFSJSON writes atomically via a unique per-call temp file, never a
+// fixed path+".tmp" name. Some callers (e.g. the per-VOLUME cache at
+// juicefsVolumeStateRoot/<id>.json) write the same target path from
+// concurrent attaches of the same volume while holding only a per-attachment
+// lock -- there is no per-volume lock serializing them. A fixed temp name let
+// two concurrent writers race one file: the loser's rename failed with "no
+// such file or directory" once the winner had already renamed it away
+// (observed: 3 of 8 parallel attaches failed). os.CreateTemp gives every
+// writer its own file until the final atomic rename, which removes the race
+// without requiring a new lock.
 func writeJuiceFSJSON(path string, v any) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	dirF, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	return dir.Sync()
+	defer dirF.Close()
+	return dirF.Sync()
 }
 func readJuiceFSJSON(path string, v any) error {
 	b, e := os.ReadFile(path)

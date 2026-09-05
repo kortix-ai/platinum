@@ -9,9 +9,54 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// TestJuiceFSWriteJSONConcurrentWritersToOnePathDoNotRace proves the fix for
+// the shared fixed-name temp file: concurrent writers of the SAME target path
+// (e.g. two attaches of one volume racing juicefsVolumeStateRoot/<id>.json,
+// each holding only its own per-attachment lock) must never fail with a
+// "rename ...tmp: no such file or directory" from one writer's temp file
+// being stolen by another's rename. Every writer must succeed, and the file
+// left behind must be one complete, valid write -- never truncated or
+// interleaved bytes from two writers.
+func TestJuiceFSWriteJSONConcurrentWritersToOnePathDoNotRace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vol_concurrent.json")
+	const writers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = writeJuiceFSJSON(path, map[string]int{"writer": i})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("writer %d failed: %v", i, err)
+		}
+	}
+	var got map[string]int
+	if err := readJuiceFSJSON(path, &got); err != nil {
+		t.Fatalf("final file is not valid JSON: %v", err)
+	}
+	if _, ok := got["writer"]; !ok {
+		t.Fatalf("final file does not contain a complete write: %#v", got)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("a temp file was left behind: %s", entry.Name())
+		}
+	}
+}
 
 func TestJuiceFSFingerprintExcludesSecrets(t *testing.T) {
 	a := juicefsConfig{MetaURL: "postgres://juicefs@db.example.test:5432/juicefs_dev?sslmode=verify-full&sslrootcert=/etc/platinum/juicefs-meta-ca.pem&max_open_conns=4&max_idle_conns=1&max_life_time=3600", MetaTLSCAHash: strings.Repeat("a", 64), Endpoint: "https://s3.fr-par.scw.cloud", Region: "fr-par", Bucket: "dev-shared", Prefix: "juicefs-dev", MountRoot: "/var/lib/platinum/juicefs/dev", CacheSizeMiB: 4096, FreeSpaceRatio: "0.1", FilesystemName: "platinum-dev", FilesystemUUID: "550e8400-e29b-41d4-a716-446655440000"}
