@@ -3804,8 +3804,10 @@ func handle(ctx context.Context, c hostCommand) {
 	case "sandbox.stop":
 		var p struct {
 			SandboxID string `json:"sandboxId"`
+			Runtime   string `json:"runtime,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteStopRuntime(p.SandboxID, p.Runtime)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,

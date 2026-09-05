@@ -32,13 +32,18 @@ export async function claimAndEnqueueSandboxStop(
     const claimed = await tx.update(sandboxes)
       .set({ state: 'stopping' })
       .where(and(...conditions))
-      .returning({ id: sandboxes.id });
+      .returning({ id: sandboxes.id, runtime: sandboxes.runtime });
     if (!claimed.length) return null;
     return enqueueHostCommand({
       hostId: args.hostId,
       sandboxId: args.sandboxId,
       op: 'sandbox.stop',
-      payload: { sandboxId: args.sandboxId },
+      // The runtime rides along so the host can decide the stop's shape even
+      // when its own memory of the sandbox is gone: a cell stops disk-only
+      // (state is in the bucket) and cold-boots the activated Worker; the host
+      // recognised cells by an in-memory storage identity that a host-agent
+      // restart forgets.
+      payload: { sandboxId: args.sandboxId, runtime: claimed[0].runtime ?? undefined },
     }, tx);
   });
   if (commandId) wakeHost(args.hostId);

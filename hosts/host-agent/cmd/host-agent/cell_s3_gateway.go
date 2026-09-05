@@ -125,6 +125,41 @@ func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, erro
 // addresses are recycled, so anything keyed to one has to die with it.
 // isCellSandbox reports whether this host minted a cell storage identity for the
 // sandbox — i.e. it runs the cell runtime and its state lives in the bucket.
+// stopRuntimeHints remembers the runtime the control plane named in the last
+// sandbox.stop for a sandbox. The identity map below is this process's memory
+// and a host-agent restart empties it while the cells keep running; without the
+// hint, the next stop of such a cell would take a memory image again and the
+// activated Worker version would never load (the bug #850 fixed, back after
+// every agent restart).
+var (
+	stopRuntimeMu    sync.Mutex
+	stopRuntimeHints = map[string]string{}
+)
+
+func noteStopRuntime(sandboxID, runtime string) {
+	if sandboxID == "" {
+		return
+	}
+	stopRuntimeMu.Lock()
+	defer stopRuntimeMu.Unlock()
+	if runtime == "" {
+		delete(stopRuntimeHints, sandboxID)
+		return
+	}
+	stopRuntimeHints[sandboxID] = runtime
+}
+
+// stopsDiskOnly reports whether this sandbox is a cell — by the storage identity
+// this host minted, or by the runtime the control plane named in the stop.
+func stopsDiskOnly(sandboxID string) bool {
+	if isCellSandbox(sandboxID) {
+		return true
+	}
+	stopRuntimeMu.Lock()
+	defer stopRuntimeMu.Unlock()
+	return cellRuntimeManagesStorage(stopRuntimeHints[sandboxID])
+}
+
 func isCellSandbox(sandboxID string) bool {
 	cellS3Mu.Lock()
 	defer cellS3Mu.Unlock()

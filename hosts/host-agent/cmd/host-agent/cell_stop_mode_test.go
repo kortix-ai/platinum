@@ -28,3 +28,24 @@ func TestCellIsRecognisedByItsStorageIdentity(t *testing.T) {
 		t.Fatal("after release it is no longer a cell on this host")
 	}
 }
+
+// After a host-agent restart the identity map is empty but the cells still run;
+// the runtime named in the control plane's stop command is what keeps their
+// stop disk-only.
+func TestStopRuntimeHintKeepsACellDiskOnlyWithoutAnIdentity(t *testing.T) {
+	if stopsDiskOnly("sbx_HINT_NONE") {
+		t.Fatal("no identity, no hint: not a cell")
+	}
+	noteStopRuntime("sbx_HINT_CELL", "cell")
+	if !stopsDiskOnly("sbx_HINT_CELL") {
+		t.Fatal("the control plane said runtime=cell: the stop must be disk-only even with no identity on this host")
+	}
+	noteStopRuntime("sbx_HINT_VM", "microvm")
+	if stopsDiskOnly("sbx_HINT_VM") {
+		t.Fatal("a microVM keeps its memory snapshot")
+	}
+	noteStopRuntime("sbx_HINT_CELL", "")
+	if stopsDiskOnly("sbx_HINT_CELL") {
+		t.Fatal("a stop without a runtime clears the hint")
+	}
+}
