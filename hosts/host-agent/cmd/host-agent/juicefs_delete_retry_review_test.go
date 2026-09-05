@@ -127,7 +127,7 @@ func TestJuiceFSStartedDetachOwnsOnlyItsExactAttachmentEpoch(t *testing.T) {
 
 func TestJuiceFSSupervisorReadsStopIntentAfterWait(t *testing.T) {
 	body := funcBody(t, srcOf(t, "juicefs_volumes.go"), "func juicefsSuperviseVirtiofs(")
-	wait := strings.Index(body, "cmd.Wait()")
+	wait := strings.Index(body, "<-process.done")
 	stop := strings.Index(body, "stopping := m.stopping")
 	if wait < 0 || stop <= wait {
 		t.Fatal("supervisor must re-read intentional stop after child exit")

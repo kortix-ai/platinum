@@ -43,6 +43,7 @@ func TestJuiceFSManualStatusRequiresExplicitExactRecoveryIdentity(t *testing.T) 
 		"attachment":   func(p *juicefsOperationStatusRequest) { p.AttachmentID = "att_other" },
 		"epoch":        func(p *juicefsOperationStatusRequest) { p.AttachEpoch++ },
 		"lease":        func(p *juicefsOperationStatusRequest) { p.CheckpointLeaseID = "lease_other" },
+		"quiesce":      func(p *juicefsOperationStatusRequest) { p.QuiesceOperationID = "op_other" },
 		"snapshot":     func(p *juicefsOperationStatusRequest) { p.SnapshotID = "snapshot_other" },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -58,6 +59,43 @@ func TestJuiceFSManualStatusRequiresExplicitExactRecoveryIdentity(t *testing.T) 
 	}
 	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || attempts != 1 {
 		t.Fatalf("successful recovery was mutated again: %v %v attempts=%d", status, err, attempts)
+	}
+}
+
+func TestJuiceFSManualCheckpointResumeBindsOriginalQuiesceOperation(t *testing.T) {
+	oldRoot, oldReconstructor := juicefsOperationStateRoot, juicefsStartedReceiptReconstructor
+	juicefsOperationStateRoot = t.TempDir()
+	t.Cleanup(func() { juicefsOperationStateRoot, juicefsStartedReceiptReconstructor = oldRoot, oldReconstructor })
+	r := juicefsOperationReceipt{
+		OperationID: "op_manual_checkpoint_resume", Kind: "checkpoint_resume", CommandOp: "volume.juicefs_checkpoint_resume", State: "manual_required",
+		OrganizationID: "org_manual", VolumeID: "vol_manual", VolumeGeneration: "7", NamespaceFingerprint: strings.Repeat("a", 64),
+		AttachmentID: "att_manual", AttachEpoch: 3, CheckpointLeaseID: "lease_manual", QuiesceOperationID: "op_original_quiesce",
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	juicefsStartedReceiptReconstructor = func(got juicefsOperationReceipt) (map[string]any, error) {
+		attempts++
+		if got.OperationID != r.OperationID || got.QuiesceOperationID != r.QuiesceOperationID || got.CheckpointLeaseID != r.CheckpointLeaseID {
+			t.Fatal("checkpoint cleanup no longer owns its original quiesce operation")
+		}
+		return map[string]any{"resumed": true}, nil
+	}
+	p := juicefsOperationStatusRequest{
+		OperationID: r.OperationID, ResumeManual: true, Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID,
+		VolumeGeneration: json.RawMessage(`7`), NamespaceFingerprint: r.NamespaceFingerprint, AttachmentID: r.AttachmentID,
+		AttachEpoch: r.AttachEpoch, CheckpointLeaseID: r.CheckpointLeaseID,
+	}
+	for _, quiesceOperationID := range []string{"", "op_wrong_quiesce"} {
+		p.QuiesceOperationID = quiesceOperationID
+		if _, err := juicefsOperationStatusWithResume(p); err == nil || attempts != 0 {
+			t.Fatal("missing or mismatched original quiesce operation crossed the manual recovery guard")
+		}
+	}
+	p.QuiesceOperationID = r.QuiesceOperationID
+	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || attempts != 1 {
+		t.Fatalf("exact checkpoint resume failed: %v %v attempts=%d", status, err, attempts)
 	}
 }
 

@@ -1101,10 +1101,13 @@ export function safeJuicefsCompletionResult(row: {
   if (row.kind === 'quiesce' && row.commandOp === 'volume.juicefs_checkpoint_resume'
     && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id
     && r.resumed === true && checkpointLeaseMatches(r.checkpointLeaseId)
+    && ((p.checkpointDeletedAttachment !== true && row.payload?.checkpointDeletedAttachment !== true) || r.attachmentAbsent === true)
     && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) {
-    return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, checkpointLeaseId: r.checkpointLeaseId, resumed: true };
+    return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, checkpointLeaseId: r.checkpointLeaseId, resumed: true,
+      ...(r.attachmentAbsent === true ? { attachmentAbsent: true } : {}) };
   }
-  if (row.kind === 'quiesce' && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id && r.detached === true && r.quiesced === true && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, detached: true, quiesced: true };
+  if (row.kind === 'quiesce' && !['volume.juicefs_checkpoint_quiesce', 'volume.juicefs_checkpoint_resume'].includes(row.commandOp ?? '')
+    && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id && r.detached === true && r.quiesced === true && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, detached: true, quiesced: true };
   if (row.kind === 'checkpoint' && r.volumeId === row.volume_id && r.snapshotId === row.snapshot_id && r.published === true && nonNegativeInt(r.sourceGeneration) && r.sourceGeneration === p.sourceGeneration && nonNegativeInt(r.logicalBytes) && nonNegativeInt(r.inodes) && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, snapshotId: r.snapshotId, sourceGeneration: r.sourceGeneration, logicalBytes: r.logicalBytes, inodes: r.inodes, published: true };
   if (row.kind === 'snapshot_delete' && r.volumeId === row.volume_id && r.snapshotId === row.snapshot_id && r.deleted === true && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, snapshotId: r.snapshotId, deleted: true };
   if (row.kind === 'delete' && r.volumeId === row.volume_id && r.deleted === true && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, deleted: true };
@@ -2062,6 +2065,8 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         const checkpointStage = typeof row.expected?.checkpointStage === 'string' ? row.expected.checkpointStage : null;
         const checkpointLeaseId = typeof row.expected?.checkpointLeaseId === 'string' ? row.expected.checkpointLeaseId : null;
         if (checkpointStage === 'quiesce' || checkpointStage === 'resume') {
+          const deletedCheckpointWriter = checkpointStage === 'resume'
+            && (row.expected?.checkpointDeletedAttachment === true || row.payload?.checkpointDeletedAttachment === true);
           const expectedCommand = checkpointStage === 'quiesce'
             ? 'volume.juicefs_checkpoint_quiesce' : 'volume.juicefs_checkpoint_resume';
           if (!checkpointLeaseId || commandOp !== expectedCommand) {
@@ -2074,15 +2079,18 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           // command fence.  Any ambiguous/manual outcome is handled above and
           // intentionally leaves both the guest and checkpoint parent fenced.
           const applied = await tx.update(volumeAttachments).set({
-            state: 'attached', operationCommandId: null,
+            state: deletedCheckpointWriter ? 'detached' : 'attached', operationCommandId: null,
             error: done ? null : failure, updatedAt: new Date(),
           }).where(and(
             eq(volumeAttachments.id, row.attachment_id),
             eq(volumeAttachments.operationCommandId, row.command_id),
-            eq(volumeAttachments.state, 'attached'),
+            eq(volumeAttachments.state, deletedCheckpointWriter ? 'detached' : 'attached'),
             eq(volumeAttachments.checkpointLeaseId, checkpointLeaseId),
             eq(volumeAttachments.attachEpoch, expectedAttachEpoch),
-            sql`${volumeAttachments.detachedAt} IS NULL`,
+            deletedCheckpointWriter ? sql`${volumeAttachments.detachedAt} IS NOT NULL AND EXISTS (
+              SELECT 1 FROM ${sandboxes} AS checkpoint_guest WHERE checkpoint_guest.id = ${volumeAttachments.sandboxId}
+                AND checkpoint_guest.org_id = ${row.org_id} AND checkpoint_guest.deleted_at IS NOT NULL
+            )` : sql`${volumeAttachments.detachedAt} IS NULL`,
           )).returning({ id: volumeAttachments.id });
           if (applied.length !== 1) {
             await fenceLifecycleCompletion('checkpoint writer barrier completion no longer matches its attachment fence');
@@ -2457,8 +2465,10 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     // stages widens nothing beyond the child that was already stranded.
     const checkpointStage = (op.expected as { checkpointStage?: unknown } | null)?.checkpointStage;
     const checkpointBarrier = op.kind === 'quiesce' && (checkpointStage === 'quiesce' || checkpointStage === 'resume');
-    const replayableStates: Array<'pending' | 'detaching' | 'attached' | 'detached'> = checkpointBarrier
-      ? ['pending', 'detaching', 'attached'] : ['pending', 'detaching'];
+    const deletedCheckpointWriter = checkpointBarrier && checkpointStage === 'resume'
+      && ((op.expected as Record<string, unknown> | null)?.checkpointDeletedAttachment === true || row.payload?.checkpointDeletedAttachment === true);
+    const replayableStates: Array<'pending' | 'detaching' | 'attached' | 'detached'> = deletedCheckpointWriter
+      ? ['detached'] : checkpointBarrier ? ['pending', 'detaching', 'attached'] : ['pending', 'detaching'];
     if (row.attachment_id) {
       attachmentEpoch = Number((op.expected as { attachEpoch?: unknown } | null)?.attachEpoch);
       if (!Number.isSafeInteger(attachmentEpoch) || attachmentEpoch <= 0) return;
@@ -2485,8 +2495,13 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
       if (!attachment || attachment.hostId !== row.host_id
         || attachment.operationCommandId !== row.command_id
         || attachment.attachEpoch !== attachmentEpoch
-        || (deletedDetachCleanup ? !attachment.detachedAt : attachment.detachedAt)
+        || (deletedCheckpointWriter || deletedDetachCleanup ? !attachment.detachedAt : attachment.detachedAt)
         || !(replayableStates as string[]).includes(attachment.state)) return;
+      if (deletedCheckpointWriter) {
+        const [guest] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(eq(sandboxes.id, attachment.sandboxId),
+          eq(sandboxes.orgId, op.orgId), sql`${sandboxes.deletedAt} IS NOT NULL`)).limit(1);
+        if (!guest || !attachment.checkpointLeaseId || attachment.checkpointLeaseId !== (op.expected as Record<string, unknown>)?.checkpointLeaseId) return;
+      }
     }
     // Never reissue create/attach/detach/delete/clone after a lost response.
     // The host persists a per-operation receipt/tombstone; status is the only
@@ -2494,7 +2509,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     // an attachment or volume from ambiguous evidence.
     const hostOperationId = typeof row.payload?.operationId === 'string' ? row.payload.operationId : row.id;
     const commandId = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: 'volume.juicefs_status', payload: {
-      operationId: hostOperationId, kind: row.kind,
+      operationId: hostOperationId, kind: row.kind, ...(deletedCheckpointWriter ? { checkpointDeletedAttachment: true } : {}),
       ...(deletedDetachCleanup ? { deletedDetachCleanup: true } : {}),
     } }, tx);
     const transitioned = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: op.attempt + 1, error: null, updatedAt: new Date() })
@@ -2507,7 +2522,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
           eq(volumeAttachments.hostId, row.host_id!),
           eq(volumeAttachments.operationCommandId, row.command_id),
           eq(volumeAttachments.attachEpoch, attachmentEpoch!),
-          deletedDetachCleanup ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, replayableStates),
+          deletedCheckpointWriter || deletedDetachCleanup ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, replayableStates),
         ));
     }
     wakeHost(row.host_id!);

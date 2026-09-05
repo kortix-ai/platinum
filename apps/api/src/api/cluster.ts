@@ -22,7 +22,8 @@ import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
 import { wakeHost } from '../commandWake';
 import { publicJuicefsOperation } from './volumes';
-import { JuicefsOperationRecoveryError, resumeJuicefsOperation } from '../juicefsOperationRecovery';
+import { JuicefsOperationRecoveryError, resumeJuicefsOperation, resumeManualCheckpointCancellation } from '../juicefsOperationRecovery';
+import { dispatchPendingJuicefsCheckpoints, JuicefsCheckpointCancellationError, requestJuicefsCheckpointCancellation } from '../juicefsCheckpointDispatch';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -654,17 +655,33 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // Operator recovery retains the original host receipt and resource fences.
-  // No action may discard a lease using only the control plane's sandbox tombstone.
+  // Checkpoint cancellation unwinds its writer children; no action is allowed
+  // to discard a lease using only the control plane's sandbox tombstone.
   .post('/juicefs/operations/:id/resolve', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const opId = c.req.param('id');
-    const Body = z.object({ action: z.enum(['resume', 'abandon']).default('resume') });
+    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume') });
     let body: z.infer<typeof Body>;
     try { body = Body.parse(await c.req.json().catch(() => ({}))); }
     catch (e: any) { return c.json({ error: e?.message ?? 'invalid body', code: 'bad_request' }, 400); }
 
     const [op] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, opId)).limit(1);
     if (!op) return c.json({ error: 'operation not found' }, 404);
+    if (body.action === 'cancel') {
+      try {
+        const operation = await requestJuicefsCheckpointCancellation(opId);
+        await resumeManualCheckpointCancellation(opId);
+        await audit(c, 'juicefs.admin_checkpoint_cancel_requested', {
+          orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
+          metadata: { volume_id: op.volumeId, snapshot_id: op.snapshotId }, sync: true,
+        });
+        await dispatchPendingJuicefsCheckpoints();
+        return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(operation) }, operation.state === 'failed' ? 200 : 202);
+      } catch (error) {
+        if (error instanceof JuicefsCheckpointCancellationError || error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
+        throw error;
+      }
+    }
     if (body.action === 'abandon') {
       return c.json({
         error: 'resume the exact host cleanup operation; attachment absence must be verified before releasing its lease',

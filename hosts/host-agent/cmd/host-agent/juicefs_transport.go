@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 	"time"
@@ -17,6 +18,24 @@ type juicefsVirtiofsProcess struct {
 	scope      string
 	generation uint64
 	done       chan struct{}
+}
+
+// Callers hold the attachment lock. A checkpoint lease owns the transport,
+// including uncertain freeze/resume windows; generic recovery must not kill
+// remaining scope members, unplug the guest, or start a replacement. Unknown
+// or unreadable barriers are ownership uncertainty, not an absent lease.
+func juicefsCheckpointAllowsTransportRecovery(attachmentID string) error {
+	if err := validateSharedID("attachment_id", attachmentID); err != nil {
+		return errors.New("JuiceFS transport recovery lacks attachment identity")
+	}
+	barrier, err := readJuiceFSCheckpointQuiesceState(attachmentID)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !juicefsCheckpointTerminal(barrier) {
+		return errors.New("JuiceFS transport is held by an active or uncertain checkpoint barrier")
+	}
+	return nil
 }
 
 func adoptJuiceFSVirtiofsProcess(m *juicefsVolumeMount, cmd *exec.Cmd) *juicefsVirtiofsProcess {

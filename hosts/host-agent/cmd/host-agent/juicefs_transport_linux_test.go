@@ -3,12 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -206,5 +208,95 @@ func TestJuiceFSChildHasOneWaitOwnerOnEveryStart(t *testing.T) {
 	persist := strings.Index(start, `writeJuiceFSAttachmentState(m, "transport_ready"`)
 	if own < 0 || persist <= own || strings.Contains(start, "stopUnsupervisedSharedVirtiofsd") {
 		t.Fatal("a post-spawn failure can bypass generation ownership")
+	}
+}
+
+func TestJuiceFSTransportRecoveryRequiresReleasedCheckpointBarrier(t *testing.T) {
+	oldRoot := juicefsCheckpointQuiesceStateRoot
+	juicefsCheckpointQuiesceStateRoot = t.TempDir()
+	t.Cleanup(func() { juicefsCheckpointQuiesceStateRoot = oldRoot })
+	meta := juicefsResumeDetachTestMeta("att_transport_checkpoint_guard")
+	if err := juicefsCheckpointAllowsTransportRecovery(meta.AttachmentID); err != nil {
+		t.Fatalf("absent checkpoint blocked ordinary transport: %v", err)
+	}
+	for _, phase := range []string{"freezing", "frozen", "host_readonly", "quiesced", "resuming", "unknown", "resumed", "aborted"} {
+		barrier := juicefsCheckpointQuiesceState{AttachmentID: meta.AttachmentID, OperationID: "op_checkpoint", CheckpointLeaseID: "lease_checkpoint", State: phase}
+		if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(meta.AttachmentID), barrier); err != nil {
+			t.Fatal(err)
+		}
+		allowed := phase == "resumed" || phase == "aborted"
+		if err := juicefsCheckpointAllowsTransportRecovery(meta.AttachmentID); (err == nil) != allowed {
+			t.Fatalf("checkpoint phase %q has wrong recovery admission: %v", phase, err)
+		}
+		if !allowed {
+			if err := juicefsRecoverTransport(&juicefsVolumeMount{meta: meta}, 1, 1024); err == nil || !strings.Contains(err.Error(), "checkpoint barrier") {
+				t.Fatalf("direct recovery touched the VM before its checkpoint guard: %v", err)
+			}
+		}
+	}
+	if err := os.WriteFile(juicefsCheckpointQuiesceStatePath(meta.AttachmentID), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsCheckpointAllowsTransportRecovery(meta.AttachmentID); err == nil {
+		t.Fatal("corrupt checkpoint ownership was treated as no lease")
+	}
+}
+
+func TestJuiceFSCheckpointDaemonDeathCannotKillScopeOrReplaceTransport(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		t.Run(map[bool]string{false: "active barrier", true: "corrupt barrier"}[corrupt], func(t *testing.T) {
+			withAttachmentRoot(t, t.TempDir())
+			oldRoot := juicefsCheckpointQuiesceStateRoot
+			juicefsCheckpointQuiesceStateRoot = t.TempDir()
+			t.Cleanup(func() { juicefsCheckpointQuiesceStateRoot = oldRoot })
+			meta := juicefsResumeDetachTestMeta("att_checkpoint_daemon_death")
+			m := &juicefsVolumeMount{meta: meta, generation: 1, scope: sharedVolumeProcessScope("jfs", meta.AttachmentID), done: make(chan struct{})}
+			juicefsTransportTestScope(t, m.scope)
+			process := juicefsOwnedTestChild(t, m)
+			juicefsVolumes.Store(meta.AttachmentID, m)
+			t.Cleanup(func() { juicefsVolumes.Delete(meta.AttachmentID) })
+			if err := writeJuiceFSAttachmentState(m, "active", ""); err != nil {
+				t.Fatal(err)
+			}
+			barrier := juicefsCheckpointQuiesceState{AttachmentID: meta.AttachmentID, OperationID: "op_checkpoint", CheckpointLeaseID: "lease_checkpoint", State: "quiesced"}
+			path := juicefsCheckpointQuiesceStatePath(meta.AttachmentID)
+			if err := writeJuiceFSJSON(path, barrier); err != nil {
+				t.Fatal(err)
+			}
+			if corrupt {
+				if err := os.WriteFile(path, []byte("corrupt barrier"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := os.ReadFile(path)
+			var scopeActions atomic.Int32
+			sharedVolumeScopeStateForStop = func(string) (sharedVolumeSystemdScopeState, error) {
+				scopeActions.Add(1)
+				return sharedVolumeSystemdScopeState{LoadState: "not-found"}, nil
+			}
+			go juicefsSuperviseVirtiofs(m, 1, 1024)
+			if err := process.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-m.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("checkpoint-held supervisor did not retire after child reaping")
+			}
+			if scopeActions.Load() != 0 {
+				t.Fatal("checkpoint daemon death entered generic scope cleanup")
+			}
+			state, err := readJuiceFSAttachmentState(meta.AttachmentID)
+			if err != nil || state.RecoveryState != "checkpoint_manual_required" || state.Generation != 1 || state.VirtiofsPID != process.pid || state.VirtiofsStart != process.start {
+				t.Fatalf("checkpoint death replaced exact transport evidence: %+v %v", state, err)
+			}
+			after, _ := os.ReadFile(path)
+			if !bytes.Equal(before, after) {
+				t.Fatal("generic supervisor rewrote the checkpoint lease")
+			}
+			if m.process != process || m.generation != 1 || m.stopping {
+				t.Fatal("generic supervisor started or stopped checkpoint-owned transport")
+			}
+		})
 	}
 }

@@ -2760,6 +2760,10 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 		}
+		if err := juicefsRecordCheckpointSandboxDeletion(c.ID, p.SandboxID); err != nil {
+			errMsg = fmt.Sprintf("sandbox.delete completion evidence deferred: %v", err)
+			break
+		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
 	case "sandbox.snapshot":

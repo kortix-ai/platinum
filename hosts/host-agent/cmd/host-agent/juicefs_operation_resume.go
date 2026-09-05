@@ -57,7 +57,7 @@ func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[stri
 		return nil, errors.New("JuiceFS manual recovery receipt is unavailable")
 	}
 	generation, err := juicefsCanonicalDecimal(p.VolumeGeneration)
-	if err != nil || p.OperationID != r.OperationID || p.Kind == "" || p.Kind != r.Kind || p.OrganizationID == "" || p.OrganizationID != r.OrganizationID || p.VolumeID == "" || p.VolumeID != r.VolumeID || p.NamespaceFingerprint == "" || p.NamespaceFingerprint != r.NamespaceFingerprint || generation != r.VolumeGeneration || p.AttachmentID != r.AttachmentID || p.AttachEpoch != r.AttachEpoch || p.CheckpointLeaseID != r.CheckpointLeaseID || p.QuotaRepairLeaseID != r.QuotaRepairLeaseID || p.SnapshotID != r.SnapshotID {
+	if err != nil || p.OperationID != r.OperationID || p.Kind == "" || p.Kind != r.Kind || p.OrganizationID == "" || p.OrganizationID != r.OrganizationID || p.VolumeID == "" || p.VolumeID != r.VolumeID || p.NamespaceFingerprint == "" || p.NamespaceFingerprint != r.NamespaceFingerprint || generation != r.VolumeGeneration || p.AttachmentID != r.AttachmentID || p.AttachEpoch != r.AttachEpoch || p.CheckpointLeaseID != r.CheckpointLeaseID || p.QuiesceOperationID != r.QuiesceOperationID || p.QuotaRepairLeaseID != r.QuotaRepairLeaseID || p.SnapshotID != r.SnapshotID {
 		return nil, errors.New("JuiceFS manual recovery identity does not match its receipt")
 	}
 	if r.State != "manual_required" {

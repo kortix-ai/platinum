@@ -17,10 +17,11 @@ export async function resumeJuicefsOperation(operationId: string) {
   const [candidate] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, operationId)).limit(1);
   const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
   if (!candidate) return refuse('juicefs_operation_not_found', 'operation not found');
-  const quotaQuiesce = candidate.kind === 'quiesce'
-    && (candidate.expected as Record<string, unknown> | null)?.checkpointStage !== 'resume'
+  const checkpointResume = candidate.kind === 'quiesce'
+    && (candidate.expected as Record<string, unknown> | null)?.checkpointStage === 'resume';
+  const quotaQuiesce = candidate.kind === 'quiesce' && !checkpointResume
     && typeof (candidate.expected as Record<string, unknown> | null)?.quotaRepairLeaseId === 'string';
-  if (!['detach', 'delete', 'snapshot_delete'].includes(candidate.kind) && !quotaQuiesce) {
+  if (!['detach', 'delete', 'snapshot_delete'].includes(candidate.kind) && !checkpointResume && !quotaQuiesce) {
     return refuse('juicefs_operation_kind_unsupported', 'this operation requires its specific recovery protocol');
   }
   if (candidate.state !== 'uncertain' && candidate.state !== 'failed' && candidate.state !== 'dispatched') {
@@ -83,6 +84,7 @@ export async function resumeJuicefsOperation(operationId: string) {
     };
     let commandOp = 'volume.juicefs_status';
     let recoveryPayload = statusPayload;
+    const deletedCheckpointWriter = checkpointResume && Boolean(attachment?.detachedAt);
     // Older sandbox.delete completion prematurely tombstoned the attachment
     // while its already-admitted detach receipt remained uncertain. Retrying
     // that exact host receipt is cleanup, not authority to revive the row.
@@ -100,6 +102,24 @@ export async function resumeJuicefsOperation(operationId: string) {
       }
       Object.assign(statusPayload, { attachmentId: attachment.id, attachEpoch: attachment.attachEpoch,
         quotaRepairLeaseId: expected.quotaRepairLeaseId });
+    } else if (checkpointResume) {
+      const [deletedGuest] = deletedCheckpointWriter && attachment ? await tx.select({ id: sandboxes.id }).from(sandboxes)
+        .where(and(eq(sandboxes.id, attachment.sandboxId), eq(sandboxes.orgId, operation.orgId), sql`${sandboxes.deletedAt} IS NOT NULL`)).limit(1) : [];
+      if (operation.kind !== 'quiesce' || expected.checkpointStage !== 'resume'
+        || !command || !attachment || attachment.volumeId !== volume.id || attachment.driver !== 'juicefs'
+        || (expected.checkpointDeletedAttachment === true && !deletedCheckpointWriter)
+        || (deletedCheckpointWriter ? (!deletedGuest || !attachment.detachedAt || attachment.state !== 'detached')
+          : (attachment.detachedAt || attachment.state !== 'attached')) || attachment.hostId !== host.id
+        || attachment.operationCommandId !== command.id || attachment.attachEpoch !== expected.attachEpoch
+        || expected.attachmentId !== attachment.id || typeof expected.checkpointLeaseId !== 'string'
+        || typeof expected.quiesceOperationId !== 'string' || !expected.quiesceOperationId
+        || attachment.checkpointLeaseId !== expected.checkpointLeaseId || volume.snapshotOperationRunId !== expected.checkpointLeaseId
+        || !volume.writeLocked || !volume.snapshottingAt) {
+        return refuse('juicefs_operation_fence_changed', 'the original checkpoint resume lease no longer matches');
+      }
+      Object.assign(statusPayload, { kind: 'checkpoint_resume', attachmentId: attachment.id, attachEpoch: attachment.attachEpoch,
+        checkpointLeaseId: expected.checkpointLeaseId, quiesceOperationId: expected.quiesceOperationId,
+        ...(deletedCheckpointWriter ? { checkpointDeletedAttachment: true } : {}) });
     } else if (operation.kind === 'detach') {
       const [deletedGuest] = deletedDetach && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
@@ -155,13 +175,37 @@ export async function resumeJuicefsOperation(operationId: string) {
       .where(and(eq(juicefsVolumeOperations.id, operation.id), eq(juicefsVolumeOperations.state, operation.state))).returning();
     if (!updated) return refuse('juicefs_operation_fence_changed', 'operation changed during recovery admission');
     if (attachment) {
-      const applied = await tx.update(volumeAttachments).set({ state: deletedDetach ? 'detached' : 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() })
+      const applied = await tx.update(volumeAttachments).set({ state: deletedCheckpointWriter || deletedDetach ? 'detached' : checkpointResume ? 'attached' : 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() })
         .where(and(eq(volumeAttachments.id, attachment.id), eq(volumeAttachments.attachEpoch, attachment.attachEpoch),
-          eq(volumeAttachments.hostId, host.id), deletedDetach ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
+          eq(volumeAttachments.hostId, host.id), deletedCheckpointWriter || deletedDetach ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
       if (applied.length !== 1) return refuse('juicefs_operation_fence_changed', 'attachment changed during recovery admission');
+    }
+    if (checkpointResume) {
+      await tx.update(juicefsVolumeOperations).set({ state: 'pending', manualRequiredAt: null,
+        manualResolution: null, error: null, updatedAt: new Date() }).where(and(
+        eq(juicefsVolumeOperations.id, expected.checkpointLeaseId as string), eq(juicefsVolumeOperations.kind, 'checkpoint'),
+        eq(juicefsVolumeOperations.orgId, operation.orgId), eq(juicefsVolumeOperations.volumeId, volume.id),
+        eq(juicefsVolumeOperations.state, 'uncertain'), isNull(juicefsVolumeOperations.commandId),
+        sql`${juicefsVolumeOperations.result}->>'checkpointCloneOutcome' IN ('failed', 'succeeded')`,
+      ));
     }
     return { operation: updated, hostId: host.id, replayed: false };
   });
+}
+
+/** An explicit repeated cancellation also resumes its own interrupted resume
+ * children, retaining their host-side ResumeOperationID. Never mint a second
+ * resume mutation against a checkpoint barrier already owned by the first. */
+export async function resumeManualCheckpointCancellation(checkpointId: string): Promise<void> {
+  const children = await db.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations)
+    .where(and(eq(juicefsVolumeOperations.kind, 'quiesce'), eq(juicefsVolumeOperations.state, 'uncertain'),
+      sql`${juicefsVolumeOperations.manualRequiredAt} IS NOT NULL`,
+      sql`${juicefsVolumeOperations.expected}->>'checkpointStage' = 'resume'`,
+      sql`${juicefsVolumeOperations.expected}->>'checkpointLeaseId' = ${checkpointId}`)).limit(50);
+  for (const child of children) {
+    const recovered = await resumeJuicefsOperation(child.id);
+    if (!recovered.replayed) wakeHost(recovered.hostId);
+  }
 }
 
 /** Sandbox deletion already requested host cleanup. Continue only synthetic

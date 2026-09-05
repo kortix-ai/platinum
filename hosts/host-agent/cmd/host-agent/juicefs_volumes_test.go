@@ -682,59 +682,6 @@ func TestJuiceFSVolumeDeleteQuotaRemovalFenceIsTypedAndDoesNotLeakPath(t *testin
 	}
 }
 
-// TestJuiceFSSandboxDeleteForgetsAttachmentLocalStateEvenWithoutFence proves
-// the sandbox.delete residue fix: local attachment state (export/base
-// directory and the durable state JSON) is forgotten for the deleted
-// sandbox's attachments even when the cross-host fence step itself cannot
-// run (no host configuration here) -- the fence retraction failing must
-// never re-strand the local records it would otherwise have cleaned up, and
-// must still surface as a retryable error rather than being swallowed.
-func TestJuiceFSSandboxDeleteRetainsRetryIdentityUntilFenceRemoved(t *testing.T) {
-	oldScopes := juicefsAttachmentScopes
-	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
-	t.Cleanup(func() { juicefsAttachmentScopes = oldScopes })
-	oldRoot := juicefsAttachmentRoot
-	juicefsAttachmentRoot = t.TempDir()
-	t.Cleanup(func() { juicefsAttachmentRoot = oldRoot })
-	t.Setenv("PT_JUICEFS_ENVIRONMENT", "") // deterministic: config unavailable
-
-	meta := juicefsAttachmentMeta{
-		AttachmentID: "att_sbx_delete", VolumeID: "vol_sbx_delete", OrganizationID: "org_sbx_delete",
-		SandboxID: "sbx_delete_me", MountPath: "/data", Subpath: "workspaces/x", Mode: "rw",
-		NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "1", AttachEpoch: 1,
-	}
-	m := &juicefsVolumeMount{meta: meta, export: filepath.Join(juicefsAttachmentRoot, meta.AttachmentID, "export"), done: make(chan struct{})}
-	if err := os.MkdirAll(m.export, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeJuiceFSAttachmentState(m, "replay_required", "transport recovery failed; replay required"); err != nil {
-		t.Fatal(err)
-	}
-	// No in-memory juicefsVolumes entry: this mirrors the common case where
-	// the sandbox was already stopped (deactivateJuiceFSVolumesForSandboxAfterGuestDeath
-	// already ran) before delete was ever dispatched.
-	err := removeJuiceFSVolumeMetadataForSandbox(meta.SandboxID)
-	if err == nil {
-		t.Fatal("cleanup without host configuration silently dropped the RW fence retraction")
-	}
-	if !strings.Contains(err.Error(), meta.AttachmentID) {
-		t.Fatalf("cleanup failure did not identify the attachment: %v", err)
-	}
-	if _, statErr := os.Stat(m.export); !os.IsNotExist(statErr) {
-		t.Fatalf("attachment export was not removed despite the later fence failure: err=%v", statErr)
-	}
-	if _, statErr := os.Stat(juicefsAttachmentStatePath(meta.AttachmentID)); statErr != nil {
-		t.Fatalf("attachment retry identity was lost after fence failure: err=%v", statErr)
-	}
-	if _, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
-		t.Fatal("attachment was not forgotten from the in-memory table")
-	}
-	// A sandbox with no matching attachments must be a clean no-op.
-	if err := removeJuiceFSVolumeMetadataForSandbox("sbx_unrelated"); err != nil {
-		t.Fatalf("cleanup for a sandbox with no attachments was not a no-op: %v", err)
-	}
-}
-
 // TestJuiceFSCommandFailureClassificationIsBoundedAndUnlogged proves the
 // juicefsCommand classification fix: an unresolvable-path failure must be
 // distinguishable from every other command failure, while the classified
@@ -804,6 +751,59 @@ func TestJuiceFSDeleteQuotaRunsBeforeSkipTrashEverywhere(t *testing.T) {
 	rmrIdx := strings.Index(projectBody, "juicefsRmrSkipTrashRelative(c, parts)")
 	if deleteIdx < 0 || rmrIdx < 0 || deleteIdx > rmrIdx {
 		t.Fatal("Git project delete does not clear the quota before its skip-trash rmr")
+	}
+}
+
+// TestJuiceFSSandboxDeleteForgetsAttachmentLocalStateEvenWithoutFence proves
+// the sandbox.delete residue fix: local attachment state (export/base
+// directory and the durable state JSON) is forgotten for the deleted
+// sandbox's attachments even when the cross-host fence step itself cannot
+// run (no host configuration here) -- the fence retraction failing must
+// never re-strand the local records it would otherwise have cleaned up, and
+// must still surface as a retryable error rather than being swallowed.
+func TestJuiceFSSandboxDeleteRetainsRetryIdentityUntilFenceRemoved(t *testing.T) {
+	oldScopes := juicefsAttachmentScopes
+	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
+	t.Cleanup(func() { juicefsAttachmentScopes = oldScopes })
+	oldRoot := juicefsAttachmentRoot
+	juicefsAttachmentRoot = t.TempDir()
+	t.Cleanup(func() { juicefsAttachmentRoot = oldRoot })
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "") // deterministic: config unavailable
+
+	meta := juicefsAttachmentMeta{
+		AttachmentID: "att_sbx_delete", VolumeID: "vol_sbx_delete", OrganizationID: "org_sbx_delete",
+		SandboxID: "sbx_delete_me", MountPath: "/data", Subpath: "workspaces/x", Mode: "rw",
+		NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "1", AttachEpoch: 1,
+	}
+	m := &juicefsVolumeMount{meta: meta, export: filepath.Join(juicefsAttachmentRoot, meta.AttachmentID, "export"), done: make(chan struct{})}
+	if err := os.MkdirAll(m.export, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSAttachmentState(m, "replay_required", "transport recovery failed; replay required"); err != nil {
+		t.Fatal(err)
+	}
+	// No in-memory juicefsVolumes entry: this mirrors the common case where
+	// the sandbox was already stopped (deactivateJuiceFSVolumesForSandboxAfterGuestDeath
+	// already ran) before delete was ever dispatched.
+	err := removeJuiceFSVolumeMetadataForSandbox(meta.SandboxID)
+	if err == nil {
+		t.Fatal("cleanup without host configuration silently dropped the RW fence retraction")
+	}
+	if !strings.Contains(err.Error(), meta.AttachmentID) {
+		t.Fatalf("cleanup failure did not identify the attachment: %v", err)
+	}
+	if _, statErr := os.Stat(m.export); !os.IsNotExist(statErr) {
+		t.Fatalf("attachment export was not removed despite the later fence failure: err=%v", statErr)
+	}
+	if _, statErr := os.Stat(juicefsAttachmentStatePath(meta.AttachmentID)); statErr != nil {
+		t.Fatalf("attachment retry identity was lost after fence failure: err=%v", statErr)
+	}
+	if _, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
+		t.Fatal("attachment was not forgotten from the in-memory table")
+	}
+	// A sandbox with no matching attachments must be a clean no-op.
+	if err := removeJuiceFSVolumeMetadataForSandbox("sbx_unrelated"); err != nil {
+		t.Fatalf("cleanup for a sandbox with no attachments was not a no-op: %v", err)
 	}
 }
 
@@ -1106,15 +1106,16 @@ func TestJuiceFSCheckpointBarrierKeepsGuestMountAndRequiresExactFreezeIdentity(t
 	if strings.Contains(quiesce, "juicefsUnmountGuestIfMounted") || strings.Contains(quiesce, "detachJuiceFSVolume") {
 		t.Fatal("checkpoint quiesce falls back to guest unmount/detach")
 	}
-	resume := funcBody(t, src, "func checkpointResumeJuiceFSAttachment(")
-	if strings.Contains(resume, "juicefsUnmountGuestIfMounted") || !strings.Contains(resume, "remountJuiceFSExportReadOnly(m.export, false)") || !strings.Contains(resume, "juicefsGuestCheckpointFreeze(p.SandboxID, p.MountPath, false)") {
+	recoverySrc := srcOf(t, "juicefs_checkpoint_recovery.go")
+	resume := funcBody(t, recoverySrc, "func checkpointResumeJuiceFSAttachmentWith(")
+	if strings.Contains(resume, "juicefsUnmountGuestIfMounted") || !strings.Contains(resume, "ops.remount(export, false)") || !strings.Contains(resume, "ops.thaw(p)") || strings.Index(resume, "ops.remount(export, false)") > strings.Index(resume, "ops.thaw(p)") {
 		t.Fatal("checkpoint resume does not preserve the mounted guest filesystem")
 	}
 	for _, required := range []string{
-		"juicefsCheckpointResumeTransportLive(m, true)",
-		"juicefsCheckpointResumeTransportLive(m, false)",
-		`juicefsMarkRecovery(m, "checkpoint_manual_required"`,
-		"checkpoint resume inherited transport post-thaw",
+		"ops.transport(attachment, ro)",
+		"ops.transport(attachment, false)",
+		"ops.writesAllowed(p, attachment)",
+		"checkpoint resume final transport",
 	} {
 		if !strings.Contains(resume, required) {
 			t.Fatalf("checkpoint resume lacks synchronous adopted-transport proof %q", required)
@@ -1129,14 +1130,15 @@ func TestJuiceFSCheckpointBarrierKeepsGuestMountAndRequiresExactFreezeIdentity(t
 			t.Fatalf("checkpoint resume liveness proof lacks %q", required)
 		}
 	}
-	if !strings.Contains(resume, "go juicefsSuperviseAdoptedVirtiofs(m)") {
+	supervision := funcBody(t, recoverySrc, "func juicefsCheckpointRestoreSupervision(")
+	if !strings.Contains(resume, "juicefsCheckpointRestoreSupervision(p.AttachmentID)") || !strings.Contains(supervision, "go juicefsSuperviseAdoptedVirtiofs(m)") || !strings.Contains(supervision, "!m.adoptedWatching") {
 		t.Fatal("checkpoint resume does not restore liveness supervision for an adopted virtiofsd")
 	}
-	if !strings.Contains(resume, `state.State == "resumed"`) || !strings.Contains(resume, "checkpoint resume replay readback") {
+	if !strings.Contains(resume, "juicefsCheckpointTerminal(state)") || strings.Index(resume, "ops.transport(attachment, ro)") > strings.Index(resume, "needThaw :=") {
 		t.Fatal("same-operation checkpoint resume replay bypasses positive transport proof")
 	}
 	reconstruct := funcBody(t, src, "func juicefsReconstructStartedOperation(")
-	for _, required := range []string{"juicefsProvePersistedAttachmentTransport(attachment, false", "juicefsProvePersistedAttachmentTransport(state, r.Mode == \"ro\""} {
+	for _, required := range []string{"checkpointResumeJuiceFSAttachment(p)", "QuiesceOperationID: r.QuiesceOperationID", "juicefsProvePersistedAttachmentTransport(state, r.Mode == \"ro\""} {
 		if !strings.Contains(reconstruct, required) {
 			t.Fatalf("lost-response reconstruction bypasses shared transport proof %q", required)
 		}
@@ -1166,7 +1168,7 @@ func TestJuiceFSCheckpointBarrierKeepsGuestMountAndRequiresExactFreezeIdentity(t
 	}
 }
 
-func TestJuiceFSCheckpointBarrierPrecedesGenericRecoveryAndOnlyAdoptsProvenFrozenTransport(t *testing.T) {
+func TestJuiceFSCheckpointBarrierPrecedesGenericRecoveryAndOnlyAdoptsProvenTransport(t *testing.T) {
 	src := srcOf(t, "juicefs_volumes.go")
 	recover := funcBody(t, src, "func recoverJuiceFSVolumesForSandbox(")
 	barrier := strings.Index(recover, "readJuiceFSCheckpointQuiesceState(attachmentID)")
@@ -1175,7 +1177,7 @@ func TestJuiceFSCheckpointBarrierPrecedesGenericRecoveryAndOnlyAdoptsProvenFroze
 		t.Fatal("generic attachment recovery can unmount before checking the checkpoint barrier")
 	}
 	for _, required := range []string{
-		`barrier.State != "quiesced"`,
+		"!juicefsCheckpointRecoverablePhase(barrier)",
 		`"checkpoint_manual_required"`,
 		"generationChanged",
 		"juicefsAdoptCheckpointQuiescedAttachment(state, barrier",
