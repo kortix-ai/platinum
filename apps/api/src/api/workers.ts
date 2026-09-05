@@ -139,6 +139,20 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       raw_metadata: m.raw_metadata,
     };
     const base = root(auth.orgId, name) + `deploy/${m.script_name}/${version}/`;
+    // A VERSION IS CONTENT-ADDRESSED BY ITS BUNDLE, and celld caches by version.
+    // Re-uploading the same bundle with a DIFFERENT manifest (a binding added,
+    // a var changed) used to overwrite manifest.json under the same version id:
+    // a cell already pinned to it would boot with the old one, and nothing
+    // said so (this happened on dev 2026-09-05 while adding the queue's service
+    // binding). The same bundle with the same manifest is an idempotent
+    // re-deploy and stays 201; a different manifest must be a different bundle.
+    const existing = await readJson(client, base + 'manifest.json');
+    if (existing) {
+      const pick = (x: any) => JSON.stringify({ script_name: x.script_name, main_module: x.main_module, do_classes: x.do_classes, sqlite_classes: x.sqlite_classes, raw_metadata: x.raw_metadata });
+      if (pick(existing) !== pick(manifest)) {
+        return c.json({ error: `version ${version} already exists with a different manifest — a version is its bundle; change the bundle (a comment will do) to deploy a new manifest`, code: 'version_manifest_conflict', version }, 409);
+      }
+    }
     await client.write(base + m.main_module, bytes);
     await client.write(base + 'manifest.json', JSON.stringify(manifest, null, 2) + '\n');
     await client.write(root(auth.orgId, name) + `versions/${version}.json`,

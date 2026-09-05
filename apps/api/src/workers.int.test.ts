@@ -99,6 +99,20 @@ s3Test('GET lists the worker with its active version and cell count; GET /:name 
   expect(one.cells[0].id).toBe(cellId);
 });
 
+s3Test('the same bundle with a DIFFERENT manifest is refused — a version is its bundle, and a cell pinned to it must not boot a manifest it never saw', async () => {
+  const bytes = new TextEncoder().encode('export default { fetch() { return new Response("pinned") } }\n');
+  const v1 = (await (await upload(app, 'pi-agent', manifest, bytes)).json() as any).version;
+  const again = await upload(app, 'pi-agent', manifest, bytes);
+  expect(again.status, 'the same bundle + the same manifest is an idempotent re-deploy').toBe(201);
+  const changed = { ...manifest, raw_metadata: { ...manifest.raw_metadata, bindings: [...(manifest.raw_metadata.bindings ?? []), { name: 'EXTRA', text: '1', type: 'plain_text' }] } };
+  const res = await upload(app, 'pi-agent', changed, bytes);
+  expect(res.status).toBe(409);
+  expect(((await res.json()) as any).code).toBe('version_manifest_conflict');
+  const c = makeClient(s3Cfg()!);
+  const stored = JSON.parse(await c.file(key('pi-agent', `deploy/${manifest.script_name}/${v1}/manifest.json`)).text());
+  expect((stored.raw_metadata.bindings ?? []).some((b: any) => b.name === 'EXTRA')).toBe(false);   // the stored manifest is untouched
+});
+
 s3Test('the list answers from a per-org cache, and a write through the API drops it — the page never shows a stale version after its own deploy', async () => {
   const before = (await (await app.request('/')).json() as any).workers[0].version;
   // A new version, activated, then the list read at once: within the 30 s TTL
