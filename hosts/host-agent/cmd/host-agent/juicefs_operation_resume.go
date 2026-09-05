@@ -43,6 +43,9 @@ type juicefsOperationStatusRequest struct {
 // host, namespace, volume generation, attachment epoch and checkpoint lease.
 // The durable receipt is never reset or replaced by a new operation ID.
 func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[string]any, error) {
+	if p.CancelUnmaterialized {
+		return juicefsCancelUnmaterializedCreate(p)
+	}
 	if !p.ResumeManual {
 		return juicefsOperationStatus(p.OperationID)
 	}

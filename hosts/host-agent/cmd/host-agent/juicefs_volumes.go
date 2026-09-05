@@ -3716,6 +3716,10 @@ func juicefsReadOperationReplayReceipt(operationID string) (juicefsOperationRece
 		if receipt.Result != nil || receipt.Resolution == "" {
 			return juicefsOperationReceipt{}, errors.New("invalid JuiceFS manual recovery receipt")
 		}
+	case "cancelled":
+		if !juicefsCancelledCreateReceiptValid(receipt) {
+			return juicefsOperationReceipt{}, errors.New("invalid JuiceFS create cancellation receipt")
+		}
 	default:
 		return juicefsOperationReceipt{}, errors.New("invalid JuiceFS operation receipt state")
 	}
@@ -3807,7 +3811,7 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 		}
 	}
 	status := map[string]any{"operationId": r.OperationID, "kind": r.Kind, "state": r.State, "commandOp": r.CommandOp, "volumeId": r.VolumeID, "organizationId": r.OrganizationID}
-	if r.State == "succeeded" && r.Result != nil {
+	if (r.State == "succeeded" || (r.State == "cancelled" && juicefsCancelledCreateReceiptValid(r))) && r.Result != nil {
 		status["result"] = r.Result
 	}
 	if r.AttachmentID != "" {
@@ -4262,6 +4266,9 @@ func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map
 			return nil, false, nil
 		}
 		return nil, true, juicefsPostEffectUncertain("durable operation receipt recovery", err)
+	}
+	if receipt.State == "cancelled" {
+		return nil, true, errJuiceFSCreateCancelled
 	}
 	startedOrManual := receipt.State == "started" || receipt.State == "manual_required"
 	if receipt.CommandOp != commandOp {
@@ -5559,6 +5566,9 @@ func createJuiceFSVolume(volumeID, orgID string, quotaBytes, inodeQuota int64, f
 	}
 	if quotaBytes < 1<<30 || quotaBytes%(1<<30) != 0 || inodeQuota < 1 {
 		return juicefsVolumeMeta{}, errors.New("JuiceFS quota must be whole GiB and inode quota positive")
+	}
+	if err := juicefsCreateAdmissionNotCancelled(operationID); err != nil {
+		return juicefsVolumeMeta{}, err
 	}
 	c, err := juicefsConfigFromEnv()
 	if err != nil {

@@ -2445,6 +2445,9 @@ func handle(ctx context.Context, c hostCommand) {
 		juicefsReceiptUncertain bool
 	)
 	juicefsReplayed := false
+	// This exclusion covers intent, side effects, and completion together, so
+	// explicit no-effect cancellation cannot race the original create executor.
+	defer juicefsCreateCommandExecutionLock(c.Op, c.Payload)()
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" {
 		if replay, handled, replayErr := juicefsRecoverReceiptReplay(c.Op, c.Payload); handled {
 			// A durable started/manual receipt is itself a replay answer.  Never
@@ -4958,6 +4961,7 @@ func handle(ctx context.Context, c hostCommand) {
 		result, errMsg = func() (map[string]any, string) {
 			r, err := juicefsOperationStatusWithResume(p)
 			if err != nil {
+				juicefsOperationErr = err
 				return nil, "JuiceFS operation receipt is unavailable"
 			}
 			return r, ""

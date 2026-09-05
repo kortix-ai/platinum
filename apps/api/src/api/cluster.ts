@@ -23,6 +23,7 @@ import { audit } from '../audit';
 import { wakeHost } from '../commandWake';
 import { publicJuicefsOperation } from './volumes';
 import { JuicefsOperationRecoveryError, resumeJuicefsOperation, resumeManualCheckpointCancellation } from '../juicefsOperationRecovery';
+import { cancelUnmaterializedJuicefsCreate } from '../juicefsUnmaterializedCreate';
 import { dispatchPendingJuicefsCheckpoints, JuicefsCheckpointCancellationError, requestJuicefsCheckpointCancellation } from '../juicefsCheckpointDispatch';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
@@ -660,7 +661,9 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/juicefs/operations/:id/resolve', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const opId = c.req.param('id');
-    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume') });
+    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume'),
+      incident_id: z.string().min(1).max(200).optional(), source_host_id: z.string().min(1).max(200).optional(),
+      lease_id: z.string().min(1).max(200).optional() });
     let body: z.infer<typeof Body>;
     try { body = Body.parse(await c.req.json().catch(() => ({}))); }
     catch (e: any) { return c.json({ error: e?.message ?? 'invalid body', code: 'bad_request' }, 400); }
@@ -669,6 +672,20 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!op) return c.json({ error: 'operation not found' }, 404);
     if (body.action === 'cancel') {
       try {
+        if (op.kind === 'create') {
+          if (!body.incident_id || !body.source_host_id || !body.lease_id) {
+            return c.json({ error: 'failed-create cancellation requires the exact current filesystem recovery tuple', code: 'juicefs_recovery_identity_required' }, 409);
+          }
+          const recovered = await cancelUnmaterializedJuicefsCreate(opId, {
+            incidentId: body.incident_id, sourceHostId: body.source_host_id, leaseId: body.lease_id,
+          });
+          if (!recovered.replayed) wakeHost(recovered.hostId);
+          await audit(c, 'juicefs.admin_unmaterialized_create_cancel_requested', {
+            orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
+            metadata: { volume_id: op.volumeId, incident_id: body.incident_id }, sync: true,
+          });
+          return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(recovered.operation) }, recovered.operation.state === 'cancelled' ? 200 : 202);
+        }
         const operation = await requestJuicefsCheckpointCancellation(opId);
         await resumeManualCheckpointCancellation(opId);
         await audit(c, 'juicefs.admin_checkpoint_cancel_requested', {
