@@ -43,7 +43,21 @@ run() {
   # The suite's own file, so the count it declares can be read back.
   local SUITE_FILE=""
   for a in "$@"; do case "$a" in *test/*.sh|*test/*.mjs) SUITE_FILE="$a" ;; esac; done
-  if "$@" >"$log" 2>&1; then
+  # BOUNDED. A suite that hangs used to hang the whole sweep — measured
+  # 2026-09-05: a queue-store mutant that recorded an attempt only after the
+  # consumer returned made queue-logic's in-flight consumer hold two batches,
+  # the suite never printed its tail, and nothing here would ever have said so.
+  # SIGALRM ends it (exit 142) and that is a FAILED line, not a wait.
+  local rc=0
+  perl -e 'alarm shift; exec @ARGV' "${SUITE_TIMEOUT:-900}" "$@" >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 142 ]; then
+    kept="/tmp/celld-failures/binding-${name}-$(date +%Y%m%d-%H%M%S).log"
+    mkdir -p /tmp/celld-failures && cp "$log" "$kept" 2>/dev/null
+    RESULTS+=("  ${name}  TIMED OUT after ${SUITE_TIMEOUT:-900}s — $(grep -cE '^  ok|PASS' "$log") claims ran, then nothing  [kept: ${kept}]")
+    FAILED=$((FAILED + 1))
+    return
+  fi
+  if [ "$rc" -eq 0 ]; then
     # THE COUNT THE SUITE ITSELF DECLARES.
     #
     # A suite's own tail check catches a section that ran and produced nothing.

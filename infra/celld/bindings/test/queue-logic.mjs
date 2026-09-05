@@ -163,12 +163,18 @@ consumer = async (batch) => {
 const t2 = Date.now() + 2e6;
 await Q.send({ n: "slow" });
 const first = deliver(t2);                     // still inside the consumer
-const second = await deliver(t2 + 1);
+// RACED, NOT AWAITED BARE. Without the lease, the second delivery hands the
+// same batch to the consumer that is still hanging on attempt 1, and this
+// await never returns — the suite hangs instead of failing (measured under
+// exactly that mutant, 2026-09-05: 27 claims, then silence). A delivery that
+// has not answered in 5 s is the failure, stated as one.
+const bounded = (p, ms = 5000) => Promise.race([p, new Promise((r) => setTimeout(() => r({ timedOut: ms }), ms))]);
+const second = await bounded(deliver(t2 + 1));
 check("a batch still in the consumer's hands is not handed out again",
-  second.delivered === 0 && seen.length === 1, JSON.stringify({ second, seen }));
-const third = await deliver(t2 + 60_001);
+  !second.timedOut && second.delivered === 0 && seen.length === 1, JSON.stringify({ second, seen }));
+const third = await bounded(deliver(t2 + 60_001));
 check("and IS handed out again once its lease expires, as attempt 2 — a hung consumer is a crash, not a hold",
-  third.delivered === 1 && seen.length === 2 && seen[1][0] === 2, JSON.stringify({ third, seen }));
+  !third.timedOut && third.delivered === 1 && seen.length === 2 && seen[1][0] === 2, JSON.stringify({ third, seen }));
 release(); await first;
 check("the late ack from attempt 1 neither duplicates nor resurrects the message",
   (await peek()).depth === 0 && seen.length === 2, JSON.stringify(await peek()));
