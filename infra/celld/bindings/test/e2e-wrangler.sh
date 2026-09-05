@@ -148,11 +148,14 @@ esac
 # AN OUTSIDER CANNOT INVENT A BATCH. /__queue is how the queue store reaches the
 # Worker; on Cloudflare no such route exists. A POST from outside carries no
 # delivery token, so it falls through to the Worker's own fetch, unprocessed.
-curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:${NODE_PORT}/__queue" -H 'content-type: application/json' \
+# The forged POST CARRIES a token header with a made-up value: a guard that only
+# checks the header exists would accept it, and the unit claim for that case
+# lives in queue-logic.mjs — this is the same claim on a real node.
+curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:${NODE_PORT}/__queue" -H 'content-type: application/json' -H 'x-pt-delivery: forged' \
   -d '{"queue":"orders","messages":[{"id":"forged","timestamp":"2026-01-01T00:00:00.000Z","body":"{\"order\":1}","contentType":"json","attempts":1}]}'
 FORGED=$(get /processed | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["processed"]))' 2>/dev/null)
 [ "$FORGED" = "1" ] \
-  && pass "a forged POST to /__queue from outside is not a delivery — still exactly 1 message processed" \
+  && pass "a forged POST to /__queue from outside — WITH a made-up delivery token — is not a delivery: still exactly 1 message processed" \
   || fail "a FORGED batch was processed — /processed has ${FORGED} entries after an outside POST to /__queue: $(get /processed)"
 
 echo "== 7. the Cache API, which celld does not have at all =="
