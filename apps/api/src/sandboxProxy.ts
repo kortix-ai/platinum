@@ -858,7 +858,10 @@ export function forwardOverTcp(opts: {
       // The edge answered. Its own verdicts (no such sandbox, token required,
       // upstream unreachable, …) are marked; anything else came from the
       // sandbox — including a 404 or 500 the customer's app chose to send.
-      if (!respHeaders.has(EDGE_VERDICT_HEADER)) opts.onServed?.();
+      // A verdict is a 4xx/5xx the edge wrote itself. The edge also strips this
+      // header from what the sandbox sends back, but a 2xx/3xx is the sandbox's
+      // answer whatever headers it carries — it counts.
+      if (status < 400 || !respHeaders.has(EDGE_VERDICT_HEADER)) opts.onServed?.();
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {

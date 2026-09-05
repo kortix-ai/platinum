@@ -8,7 +8,7 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { edgeVerdict } from './verdict';
+import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -499,6 +499,7 @@ async function forwardViaRawSocket(opts: {
           if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
         }
         if (EDGE_HOP_BY_HOP.has(k)) continue;
+        if (isEdgeOnlyResponseHeader(k)) continue;   // the app cannot vote itself free at the meter
         respHeaders.append(k, v);
       }
       chunked = upstreamChunked;

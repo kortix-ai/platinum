@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { EDGE_VERDICT_HEADER, edgeVerdict } from './verdict';
+import { EDGE_VERDICT_HEADER, edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
 import { readFileSync } from 'node:fs';
 
 test('an edge verdict carries the reason in the contract header, with the status and headers it was given', async () => {
@@ -16,4 +16,14 @@ test('every response server.ts generates itself is a verdict — a bare `new Res
   // upgrade failure are the only bare constructions allowed.
   const bare = src.split('\n').filter((l) => /new Response\(/.test(l) && !/status, headers: respHeaders|upgrade failed/.test(l));
   expect(bare, bare.join('\n')).toEqual([]);
+});
+
+test('the verdict header is the edge\'s alone — a sandbox response carrying it is stripped, so an app cannot make its requests free', () => {
+  expect(isEdgeOnlyResponseHeader(EDGE_VERDICT_HEADER)).toBe(true);
+  expect(isEdgeOnlyResponseHeader('content-type')).toBe(false);
+  const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  // The strip must sit in the upstream-response header copy, before append.
+  const i = src.indexOf('isEdgeOnlyResponseHeader(k)'); const j = src.indexOf('respHeaders.append(k, v)');
+  expect(i).toBeGreaterThan(0);
+  expect(i).toBeLessThan(j);
 });
