@@ -79,9 +79,29 @@ test('an upstream that dies without a close frame reaches the client as 1011 nam
   expect(ws.closed?.[1]).toContain('1006');
 });
 
-test('relayedClose: 1005 becomes 1001 with the original named; sendable codes pass through with their reason', () => {
-  expect(relayedClose(1005, '', 'x')).toEqual({ code: 1001, reason: 'upstream closed without a status (1005)' });
-  expect(relayedClose(undefined, undefined, 'x').code).toBe(1001);
+test('relayedClose: 1005 and 1001 become codes that survive, with the original named; sendable codes pass through with their reason', () => {
+  expect(relayedClose(1005, '', 'x')).toEqual({ code: 1011, reason: 'upstream closed without a status (1005)' });
+  expect(relayedClose(undefined, undefined, 'x').code).toBe(1011);
+  expect(relayedClose(1001, '', 'x')).toEqual({ code: 1012, reason: 'upstream going away (1001)' });
   expect(relayedClose(1012, 'server restarting', 'x')).toEqual({ code: 1012, reason: 'server restarting' });
   expect(relayedClose(1000, '', 'upstream closed')).toEqual({ code: 1000, reason: 'upstream closed' });
+});
+
+test('every code relayedClose can emit survives a real Bun server→client hop unchanged', async () => {
+  // The claim that would have caught 1001: Bun delivers a server-side
+  // close(1001, r) to the client as 1000. So each relayed code is sent by a
+  // real Bun server and read back by a real client, not looked up in a table.
+  for (const original of [1000, 1001, 1005, 1006, 1008, 1011, 1012, 4001]) {
+    const relayed = relayedClose(original, 'r', 'f');
+    const seen = await new Promise<{ code: number; reason: string }>((resolve) => {
+      const srv = Bun.serve({
+        port: 0, hostname: '127.0.0.1',
+        fetch(req, s) { return s.upgrade(req) ? undefined : new Response('no'); },
+        websocket: { message() {}, open(ws) { setTimeout(() => ws.close(relayed.code, relayed.reason), 20); } },
+      });
+      const c = new WebSocket(`ws://127.0.0.1:${srv.port}/`);
+      c.onclose = (e) => { resolve({ code: e.code, reason: e.reason }); srv.stop(true); };
+    });
+    expect({ original, seen }).toEqual({ original, seen: relayed });
+  }
 });

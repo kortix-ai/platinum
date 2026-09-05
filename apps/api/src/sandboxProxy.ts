@@ -575,15 +575,18 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
 /**
  * What the proxy sends the client when the edge-side socket closed with `code`.
  *
- * 1005 (no status) and 1006 (abnormal closure) can be REPORTED by a socket but
- * no close frame may CARRY them; Bun relays such a close as a plain 1000 with no
- * reason (measured 2026-09-05), so a guest or edge that DIED looked to the
- * client like a normal hang-up. Made explicit: 1006 → 1011, 1005 → 1001, both
- * naming the original. Mirrors apps/edge/src/wsProxy.ts relayedClose().
+ * 1005/1006 may not be carried by a frame, and a Bun server's close(1001)
+ * reaches the client as 1000 (measured 2026-09-05) — so a guest that died, or
+ * a Durable Object that went away (celld closes its sockets with 1001), looked
+ * to the client like a normal hang-up. Relayed as codes that survive the hop:
+ * 1006 → 1011, 1005 → 1011, 1001 → 1012, each naming the original. Mirrors
+ * apps/edge/src/wsProxy.ts relayedClose(); sandboxProxy.relay.test.ts holds
+ * the two tables together.
  */
 export function relayedClose(code: number | undefined, reason: string | undefined): { code: number; reason: string } {
   if (code === 1006) return { code: 1011, reason: `upstream connection lost (1006${reason ? ': ' + reason : ''})` };
-  if (code === 1005 || !code) return { code: 1001, reason: 'upstream closed without a status (1005)' };
+  if (code === 1005 || !code) return { code: 1011, reason: 'upstream closed without a status (1005)' };
+  if (code === 1001) return { code: 1012, reason: `upstream going away (1001${reason ? ': ' + reason : ''})` };
   return { code, reason: reason || '' };
 }
 

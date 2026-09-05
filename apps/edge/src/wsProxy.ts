@@ -21,19 +21,22 @@ export type ClientSocket = {
 /**
  * What a proxy sends the client when its upstream closed with `code`.
  *
- * RFC 6455 §7.4.1 has codes a socket can REPORT but no frame may CARRY: 1005
- * (no status present) and 1006 (abnormal closure). Relaying them verbatim looks
- * like it works — Bun raises nothing — but the client receives a plain 1000
- * with an empty reason (measured 2026-09-05: `ws.close(1006, 'Connection
- * ended')` arrives as code 1000, reason ""). So a guest that DIED looked to its
- * client exactly like a guest that hung up politely, and a client that
- * reconnects only on abnormal closes did not reconnect. Made explicit instead:
- * an abnormal loss is 1011 and a no-status close is 1001, both naming the
- * original code, so the truth survives the hop.
+ * Not every code a socket can REPORT can be SENT — and, measured 2026-09-05,
+ * not every code that can be sent survives a Bun hop:
+ *   1005 (no status) / 1006 (abnormal): may not be carried by a frame (RFC
+ *        6455 §7.4.1); Bun relays them as a plain 1000 with an empty reason.
+ *   1001 (going away): sendable, but a Bun server's close(1001, r) arrives at
+ *        the client as 1000 with reason r. celld closes a Durable Object's
+ *        sockets with 1001 when the object goes away — measured on dev — so a
+ *        guest eviction reached clients as a polite 1000 and nobody reconnected.
+ * Relayed as codes that DO survive (wsProxy.test.ts proves each through a real
+ * Bun server→client hop): 1006 → 1011, 1005 → 1011, 1001 → 1012 (service
+ * restart: the guest is going away, come back), each naming the original.
  */
 export function relayedClose(code: number | undefined, reason: string | undefined, fallbackReason: string): { code: number; reason: string } {
   if (code === 1006) return { code: 1011, reason: `upstream connection lost (1006${reason ? ': ' + reason : ''})` };
-  if (code === 1005 || !code) return { code: 1001, reason: 'upstream closed without a status (1005)' };
+  if (code === 1005 || !code) return { code: 1011, reason: 'upstream closed without a status (1005)' };
+  if (code === 1001) return { code: 1012, reason: `upstream going away (1001${reason ? ': ' + reason : ''})` };
   return { code, reason: reason || fallbackReason };
 }
 

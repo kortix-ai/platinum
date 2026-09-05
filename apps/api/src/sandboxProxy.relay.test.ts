@@ -17,7 +17,8 @@ test('control plane and edge relay every close code to the same code', () => {
 test('the unsendable codes become explicit, named ones — the same on both hops', () => {
   for (const relay of [(c: number | undefined, r: string) => cpRelay(c, r), (c: number | undefined, r: string) => edgeRelay(c, r, 'fallback')]) {
     expect(relay(1006, 'Connection ended')).toEqual({ code: 1011, reason: 'upstream connection lost (1006: Connection ended)' });
-    expect(relay(1005, '')).toEqual({ code: 1001, reason: 'upstream closed without a status (1005)' });
+    expect(relay(1005, '')).toEqual({ code: 1011, reason: 'upstream closed without a status (1005)' });
+    expect(relay(1001, 'going')).toEqual({ code: 1012, reason: 'upstream going away (1001: going)' });
     // Sendable codes and their reasons pass through untouched.
     expect(relay(1012, 'server restarting')).toEqual({ code: 1012, reason: 'server restarting' });
     expect(relay(4001, 'policy')).toEqual({ code: 4001, reason: 'policy' });
