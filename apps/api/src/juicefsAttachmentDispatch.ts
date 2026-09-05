@@ -173,6 +173,17 @@ export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<num
       // Reversing these two row locks deadlocks a busy desired-state replay
       // against a clone barrier.
       await lockJuicefsVolumeOrgInTransaction(tx, row.volume.orgId);
+      // The candidate scan is not admission authority. A public delete, stop,
+      // or relocation may have won while this dispatcher waited for the org.
+      // Pin the current guest before its storage rows, matching sandbox
+      // lifecycle's org -> sandbox -> volume/attachment lock order. The share
+      // lock also prevents a tombstone from committing between this read and
+      // publishing a new host command.
+      const [guest] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+        eq(sandboxes.id, row.sandbox.id), eq(sandboxes.orgId, row.volume.orgId), eq(sandboxes.state, 'running'),
+        isNull(sandboxes.deletedAt), eq(sandboxes.hostId, row.host.id),
+      )).limit(1).for('share');
+      if (!guest) return false;
       const [v] = await tx.select().from(volumes).where(eq(volumes.id, row.volume.id)).limit(1).for('update');
       const [a] = await tx.select().from(volumeAttachments).where(eq(volumeAttachments.id, row.attachment.id)).limit(1).for('update');
       // Do not lock the epoch after org/resource locks: normal public
@@ -217,7 +228,7 @@ export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<num
       const recoveryAttachCommand = sourceRecoveryHost
         ? 'volume.juicefs_root_recovery_attach'
         : 'volume.juicefs_recovery_attach';
-      if (!a || !v || a.state !== 'pending' || a.operationCommandId || a.hostId !== row.host.id || a.detachedAt
+      if (!a || !v || a.sandboxId !== guest.id || a.state !== 'pending' || a.operationCommandId || a.hostId !== row.host.id || a.detachedAt
         || a.driver !== 'juicefs' || v.driver !== 'juicefs' || v.deletedAt || v.state !== 'available'
         || (!recoveryReattach && v.writeLocked) || v.snapshottingAt || v.generation !== row.volume.generation
         || v.storageConfigFingerprint !== fingerprint) return false;
