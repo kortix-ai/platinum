@@ -31,9 +31,15 @@ const VERSION = /^[0-9a-f]{16}$/;
 const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 
+const RESERVED_MODULE_NAMES = new Set(['manifest.json', '.', '..']);
 const Manifest = z.object({
   script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
-  main_module: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/),
+  // The bundle's file name INSIDE the version folder. Two names in that folder
+  // are not the bundle: manifest.json is written right after the bundle under
+  // the same key (a manifest.json module boots its own manifest as code), and
+  // '.'/'..' are not files. Refused by name (found 2026-09-05).
+  main_module: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/)
+    .refine((v) => !RESERVED_MODULE_NAMES.has(v), { message: 'main_module cannot be manifest.json, "." or ".." — those are not the bundle' }),
   do_classes: z.array(z.string()).default([]),
   sqlite_classes: z.array(z.string()).default([]),
   raw_metadata: z.record(z.unknown()).default({}),

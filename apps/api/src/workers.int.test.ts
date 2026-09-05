@@ -155,6 +155,16 @@ s3Test('a worker that exists only through its cells (nothing deployed yet) is in
   expect((await app.request('/cells-only')).status).toBe(404);   // by name too: no deploy, no cells
 });
 
+s3Test('a main_module named manifest.json (or "." / "..") is refused — the manifest is written under that key one line after the bundle', async () => {
+  // Accepted, the version's "module" would be its own manifest: celld boots
+  // JSON as code and the failure looks like anything but the upload.
+  for (const bad of ['manifest.json', '.', '..']) {
+    const r = await upload(app, 'pi-agent', { ...manifest, main_module: bad }, new TextEncoder().encode(`export default { fetch() { return new Response("${bad}") } }\n`));
+    expect(r.status, bad).toBe(400);
+    expect(((await r.json()) as any).error, bad).toContain('main_module');
+  }
+});
+
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {
   expect(((await (await other.request('/')).json()) as any).workers).toEqual([]);
   expect((await other.request('/pi-agent')).status).toBe(404);
