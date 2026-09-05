@@ -4622,6 +4622,52 @@ func juicefsSummaryRow(c juicefsConfig, path string) ([]string, error) {
 	return rows[1][1:], nil
 }
 
+// juicefsSummaryRootInodes/juicefsSummaryRootBytes are the accounting
+// `juicefs summary --depth 0 <path>` always attributes to <path> itself, not
+// its contents: one directory inode, and that inode's own (fixed 4 KiB)
+// entry. Every caller that turns a summary row into a "logical usage"
+// number the control plane can see -- volume usage, a Git project's usage,
+// a repaired quota's logical usage, a checkpoint's logical usage -- must
+// subtract these, and must all subtract the SAME constants: reported usage
+// disagreeing by exactly one directory between two of these surfaces would
+// be strictly worse than the uniform one-directory overcount every one of
+// them has always had.
+const (
+	juicefsSummaryRootInodes = 1
+	juicefsSummaryRootBytes  = int64(4096)
+)
+
+// juicefsSummaryLogicalUsage turns a raw summary row (bytes, dirs, files)
+// into the logical usage attributable to a directory's CONTENTS, per
+// juicefsSummaryRootInodes/juicefsSummaryRootBytes above. Floored at zero so
+// a genuinely empty directory can never report negative usage.
+func juicefsSummaryLogicalUsage(row []string) (logicalBytes, inodes int64, err error) {
+	if len(row) != 3 {
+		return 0, 0, errors.New("invalid JuiceFS summary row")
+	}
+	rawBytes, e := strconv.ParseInt(row[0], 10, 64)
+	if e != nil || rawBytes < 0 {
+		return 0, 0, errors.New("JuiceFS usage bytes are invalid")
+	}
+	dirs, e := strconv.ParseInt(row[1], 10, 64)
+	if e != nil || dirs < 0 {
+		return 0, 0, errors.New("JuiceFS usage directories are invalid")
+	}
+	files, e := strconv.ParseInt(row[2], 10, 64)
+	if e != nil || files < 0 || dirs > int64(^uint64(0)>>1)-files {
+		return 0, 0, errors.New("JuiceFS usage files are invalid")
+	}
+	logicalBytes = rawBytes - juicefsSummaryRootBytes
+	if logicalBytes < 0 {
+		logicalBytes = 0
+	}
+	inodes = dirs + files - juicefsSummaryRootInodes
+	if inodes < 0 {
+		inodes = 0
+	}
+	return logicalBytes, inodes, nil
+}
+
 func validateJuiceFSIDs(values map[string]string) error {
 	for label, v := range values {
 		if err := validateSharedID(label, v); err != nil {
@@ -5121,19 +5167,13 @@ func juicefsQuotaRepairStrict(c juicefsConfig, canonicalPath string, quotaBytes,
 	if err != nil {
 		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", err)
 	}
-	bytes, err := strconv.ParseInt(row[0], 10, 64)
-	if err != nil || bytes < 0 {
-		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", errors.New("invalid strict logical bytes"))
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a repaired volume's reported
+	// logical usage (juicefsQuotaRepairResult) agrees with juicefsUsage's.
+	bytes, inodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", err)
 	}
-	dirs, err := strconv.ParseInt(row[1], 10, 64)
-	if err != nil || dirs < 0 {
-		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", errors.New("invalid strict logical directories"))
-	}
-	files, err := strconv.ParseInt(row[2], 10, 64)
-	if err != nil || files < 0 || dirs > int64(^uint64(0)>>1)-files {
-		return juicefsQuotaObservation{}, 0, 0, juicefsPostEffectUncertain("quota repair strict summary", errors.New("invalid strict logical files"))
-	}
-	inodes := dirs + files
 	if bytes > quotaBytes || inodes > inodeQuota || observation.UsedBytes > quotaBytes || observation.UsedInodes > inodeQuota {
 		juicefsMetricCounters.quotaDrift.Add(1)
 		return juicefsQuotaObservation{}, 0, 0, errors.New("JuiceFS repaired quota still exceeds its hard limit")
@@ -7070,23 +7110,15 @@ func juicefsUsage(p juicefsVolumeRequest) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	bytes, e := strconv.ParseInt(row[0], 10, 64)
-	if e != nil {
-		return nil, errors.New("JuiceFS usage bytes are invalid")
-	}
-	dirs, e := strconv.ParseInt(row[1], 10, 64)
-	if e != nil {
-		return nil, errors.New("JuiceFS usage directories are invalid")
-	}
-	files, e := strconv.ParseInt(row[2], 10, 64)
-	if e != nil {
-		return nil, errors.New("JuiceFS usage files are invalid")
+	logicalBytes, inodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return nil, err
 	}
 	quota, err := juicefsQuotaObservationFor(c, p.OrganizationID, p.VolumeID)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"volumeId": p.VolumeID, "organizationId": p.OrganizationID, "volumeGeneration": p.VolumeGeneration, "logicalBytes": bytes, "inodes": dirs + files, "quotaBytes": quota.QuotaBytes, "inodeQuota": quota.InodeQuota}, nil
+	return map[string]any{"volumeId": p.VolumeID, "organizationId": p.OrganizationID, "volumeGeneration": p.VolumeGeneration, "logicalBytes": logicalBytes, "inodes": inodes, "quotaBytes": quota.QuotaBytes, "inodeQuota": quota.InodeQuota}, nil
 }
 
 func juicefsVolumeHasRW(volumeID string) bool {
@@ -7319,10 +7351,8 @@ func snapshotJuiceFSVolume(p juicefsVolumeRequest, snapshotID string, sourceGene
 				if summaryErr != nil || len(row) < 3 {
 					return juicefsPostEffectUncertain("checkpoint published summary reconstruction", errors.New("JuiceFS checkpoint published summary is unavailable"))
 				}
-				bytes, bytesErr := strconv.ParseInt(row[0], 10, 64)
-				dirs, dirsErr := strconv.ParseInt(row[1], 10, 64)
-				files, filesErr := strconv.ParseInt(row[2], 10, 64)
-				if bytesErr != nil || dirsErr != nil || filesErr != nil || bytes != state.LogicalBytes || dirs < 0 || files < 0 || dirs > int64(^uint64(0)>>1)-files || dirs+files != state.Inodes {
+				logicalBytes, inodes, usageErr := juicefsSummaryLogicalUsage(row)
+				if usageErr != nil || logicalBytes != state.LogicalBytes || inodes != state.Inodes {
 					return juicefsPostEffectUncertain("checkpoint published summary reconstruction", errors.New("JuiceFS checkpoint published summary conflicts with durable state"))
 				}
 				state.State, state.UpdatedAt = "ready", time.Now().UTC()
@@ -7378,16 +7408,13 @@ func snapshotJuiceFSVolume(p juicefsVolumeRequest, snapshotID string, sourceGene
 	if strings.Join(sourceSummary, "\x00") != strings.Join(stageSummary, "\x00") {
 		return errors.New("JuiceFS checkpoint staging verification differs from source")
 	}
-	state.LogicalBytes, err = strconv.ParseInt(sourceSummary[0], 10, 64)
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a checkpoint's reported logical
+	// usage agrees with the live volume's.
+	state.LogicalBytes, state.Inodes, err = juicefsSummaryLogicalUsage(sourceSummary)
 	if err != nil {
-		return errors.New("JuiceFS checkpoint source logical bytes are invalid")
+		return errors.New("JuiceFS checkpoint source accounting is invalid")
 	}
-	dirs, dirsErr := strconv.ParseInt(sourceSummary[1], 10, 64)
-	files, filesErr := strconv.ParseInt(sourceSummary[2], 10, 64)
-	if dirsErr != nil || filesErr != nil {
-		return errors.New("JuiceFS checkpoint source inode count is invalid")
-	}
-	state.Inodes = dirs + files
 	state.State, state.UpdatedAt = "publishing", time.Now().UTC()
 	if err := writeJuiceFSSnapshotState(c, state); err != nil {
 		return err

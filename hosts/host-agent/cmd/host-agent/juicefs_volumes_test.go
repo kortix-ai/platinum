@@ -58,6 +58,58 @@ func TestJuiceFSWriteJSONConcurrentWritersToOnePathDoNotRace(t *testing.T) {
 	}
 }
 
+// TestJuiceFSSummaryLogicalUsageSubtractsTheDirectoryItself proves the usage
+// off-by-root fix: `juicefs summary --depth 0 <path>` always counts <path>'s
+// own directory inode and its (fixed 4 KiB) entry, so a directory with no
+// contents at all must report zero, not "1 inode, 4096 bytes".
+func TestJuiceFSSummaryLogicalUsageSubtractsTheDirectoryItself(t *testing.T) {
+	logicalBytes, inodes, err := juicefsSummaryLogicalUsage([]string{"4096", "1", "0"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logicalBytes != 0 || inodes != 0 {
+		t.Fatalf("an empty directory did not report zero usage: bytes=%d inodes=%d", logicalBytes, inodes)
+	}
+	logicalBytes, inodes, err = juicefsSummaryLogicalUsage([]string{"1052672", "3", "5"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logicalBytes != 1052672-4096 || inodes != 3+5-1 {
+		t.Fatalf("usage was not corrected for the target directory itself: bytes=%d inodes=%d", logicalBytes, inodes)
+	}
+	// A summary smaller than the fixed root accounting (should not happen in
+	// practice) must floor at zero rather than go negative.
+	if logicalBytes, inodes, err = juicefsSummaryLogicalUsage([]string{"100", "1", "0"}); err != nil || logicalBytes != 0 || inodes != 0 {
+		t.Fatalf("undersized summary was not floored at zero: bytes=%d inodes=%d err=%v", logicalBytes, inodes, err)
+	}
+	for _, bad := range [][]string{{"x", "1", "0"}, {"100", "x", "0"}, {"100", "1", "x"}, {"100"}, nil} {
+		if _, _, err := juicefsSummaryLogicalUsage(bad); err == nil {
+			t.Fatalf("invalid summary row %#v was accepted", bad)
+		}
+	}
+}
+
+// TestJuiceFSLogicalUsageIsComputedTheSameWayEverywhere is a structural
+// guard against exactly the failure mode the fix warns about: two
+// CP-visible usage/logical-accounting surfaces disagreeing by one directory.
+// Every place a raw juicefsSummaryRow becomes a reported logicalBytes/inodes
+// number must go through the one shared, root-subtracting helper.
+func TestJuiceFSLogicalUsageIsComputedTheSameWayEverywhere(t *testing.T) {
+	volumes := srcOf(t, "juicefs_volumes.go")
+	git := srcOf(t, "juicefs_git.go")
+	for _, fn := range []struct{ src, name string }{
+		{volumes, "func juicefsUsage("},
+		{volumes, "func snapshotJuiceFSVolume("},
+		{volumes, "func juicefsQuotaRepairStrict("},
+		{git, "func juicefsGitProjectEvidence("},
+	} {
+		body := funcBody(t, fn.src, fn.name)
+		if !strings.Contains(body, "juicefsSummaryLogicalUsage(") {
+			t.Fatalf("%s does not use the shared root-subtracting usage helper", fn.name)
+		}
+	}
+}
+
 func TestJuiceFSFingerprintExcludesSecrets(t *testing.T) {
 	a := juicefsConfig{MetaURL: "postgres://juicefs@db.example.test:5432/juicefs_dev?sslmode=verify-full&sslrootcert=/etc/platinum/juicefs-meta-ca.pem&max_open_conns=4&max_idle_conns=1&max_life_time=3600", MetaTLSCAHash: strings.Repeat("a", 64), Endpoint: "https://s3.fr-par.scw.cloud", Region: "fr-par", Bucket: "dev-shared", Prefix: "juicefs-dev", MountRoot: "/var/lib/platinum/juicefs/dev", CacheSizeMiB: 4096, FreeSpaceRatio: "0.1", FilesystemName: "platinum-dev", FilesystemUUID: "550e8400-e29b-41d4-a716-446655440000"}
 	b := a
@@ -1002,8 +1054,9 @@ func TestJuiceFSCheckpointPublishCrashHasExactReadbackRecovery(t *testing.T) {
 		"checkpoint published quota reconstruction",
 		"checkpoint published summary reconstruction",
 		"verifyJuiceFSQuotaPath(c, juicefsVersionInternalPath",
-		"bytes != state.LogicalBytes",
-		"dirs+files != state.Inodes",
+		"juicefsSummaryLogicalUsage(row)",
+		"logicalBytes != state.LogicalBytes",
+		"inodes != state.Inodes",
 		`state.State, state.UpdatedAt = "ready"`,
 	} {
 		if !strings.Contains(body, required) {
