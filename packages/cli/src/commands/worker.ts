@@ -9,7 +9,7 @@ import { parseJsonc } from '@platinum-dev/sdk';
 // WORKERS: the folder a cell boots from, deployed through the API — no
 // storage credentials, no celld binary. `deploy` reads the project's wrangler
 // config and the module it already built; the SDK derives celld's manifest.
-const COLS: Column[] = [
+export const COLS: Column[] = [
   { key: 'name' },
   { key: 'version', get: (r) => r.version || paint.dim('-') },
   { key: 'script', get: (r) => r.script_name || paint.dim('-') },
