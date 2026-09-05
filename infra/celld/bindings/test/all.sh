@@ -156,9 +156,19 @@ fi
 
 if [ "$FAILED" -ne 0 ]; then
   echo "  ${FAILED} suite(s) failed"
+  exit "$FAILED"
 elif [ "$SKIPPED" -ne 0 ]; then
+  # The sentence above already says a skip is not a pass; the EXIT CODE now says
+  # it too. On 2026-09-05 OrbStack restarted mid-sweep, docker was gone for a
+  # minute, r2/boot/e2e were skipped, and this exited 0 in one second — a
+  # caller reading the code (a heartbeat loop, a CI step) saw a clean run of
+  # everything. Exit 2 unless the caller says skips are expected here
+  # (BINDINGS_ALLOW_SKIPS=1: a laptop with no docker, a CI lane without MinIO).
   echo "  every binding suite that RAN passed — ${SKIPPED} skipped, see above"
+  if [ "${BINDINGS_ALLOW_SKIPS:-0}" = "1" ]; then exit 0; fi
+  echo "  a skip is not a pass: exit 2 (set BINDINGS_ALLOW_SKIPS=1 if skips are expected here)"
+  exit 2
 else
   echo "  every binding suite passed."
 fi
-exit "$FAILED"
+exit 0
