@@ -732,19 +732,29 @@ for H in "${HOSTS[@]}"; do
     if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       # Source IP identifies the tenant at the egress proxy. The helper refuses
       # any missing or non-zero spoof counter before it enables enforcement.
-      sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh
-
+      promote_out=\$(sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh)
+      printf '%s\n' \"\$promote_out\"
       carrier_pre_ch=\$post_ch
-      carrier_restart_epoch=\$(date +%s)
-      sudo systemctl restart platinum-host-agent
-      for i in \$(seq 1 20); do
-        sudo systemctl is-active --quiet platinum-host-agent && break
-        sleep 1
-      done
-      if ! sudo systemctl is-active --quiet platinum-host-agent; then
-        echo \"    GATE FAIL: host-agent not active after secret-carrier restart\"; exit 17
+      if printf '%s\n' \"\$promote_out\" | grep -q 'already enforcing'; then
+        # Nothing changed, so nothing to restart for. Every agent restart takes
+        # the cell S3 gateway down with it (it lives in the agent process) and a
+        # running cell's celld self-fences on the blink — dev, 2026-09-05: two
+        # restarts per deploy, 22 for 11 deploys. The gates below still run,
+        # reading the journal since the ONE restart this roll did.
+        echo \"    secret carrier already enforcing - no second restart\"
+        carrier_restart_epoch=\$restart_epoch
+      else
+        carrier_restart_epoch=\$(date +%s)
+        sudo systemctl restart platinum-host-agent
+        for i in \$(seq 1 20); do
+          sudo systemctl is-active --quiet platinum-host-agent && break
+          sleep 1
+        done
+        if ! sudo systemctl is-active --quiet platinum-host-agent; then
+          echo \"    GATE FAIL: host-agent not active after secret-carrier restart\"; exit 17
+        fi
+        sleep 4
       fi
-      sleep 4
       carrier_post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
