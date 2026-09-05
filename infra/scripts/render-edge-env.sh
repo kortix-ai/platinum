@@ -14,9 +14,16 @@
 set -euo pipefail
 HOST_ENV="${1:-/etc/platinum/host.env}"
 EDGE_ENV="${2:-/etc/platinum/edge-proxy.env}"
+# THE HOST'S REAL BEARER. In secure mode host.env's ADMIN_TOKEN is the SINGLE-USE
+# bootstrap token, consumed by /register; the control plane then mints a per-host
+# key which the agent adopts and persists here (HOST_API_KEY_FILE in the agent).
+# An edge given the consumed token 401s on every wake and the request ends 404
+# after the 30 s poll — measured on dev 2026-09-05 after the first render.
+HOST_KEY_FILE="${3:-${HOST_API_KEY_FILE:-/var/lib/platinum/host-api-key}}"
 [ -r "$HOST_ENV" ] || { echo "render-edge-env: $HOST_ENV is not readable" >&2; exit 2; }
 val() { sed -n "s/^$1=//p" "$HOST_ENV" | tail -1; }
-CP=$(val CONTROL_PLANE_URL); TOK=$(val ADMIN_TOKEN)
+CP=$(val CONTROL_PLANE_URL); TOK=$(val ADMIN_TOKEN); SRC="host.env ADMIN_TOKEN"
+if [ -s "$HOST_KEY_FILE" ]; then TOK=$(tr -d '[:space:]' < "$HOST_KEY_FILE"); SRC="the adopted per-host key ($HOST_KEY_FILE)"; fi
 [ -n "$CP" ] || { echo "render-edge-env: host.env has no CONTROL_PLANE_URL — the edge could not wake anything" >&2; exit 3; }
 [ -n "$TOK" ] || { echo "render-edge-env: host.env has no ADMIN_TOKEN — the edge could not authenticate a wake" >&2; exit 3; }
 TMP="$EDGE_ENV.new"
@@ -25,4 +32,4 @@ TMP="$EDGE_ENV.new"
   echo "CONTROL_PLANE_URL=$CP"
   echo "ADMIN_TOKEN=$TOK"; } > "$TMP"
 chmod 0600 "$TMP" && mv "$TMP" "$EDGE_ENV"
-echo "render-edge-env: $EDGE_ENV → control plane $CP, $(grep -cE '^[A-Z_]+=' "$EDGE_ENV") keys"
+echo "render-edge-env: $EDGE_ENV → control plane $CP, bearer from $SRC, $(grep -cE '^[A-Z_]+=' "$EDGE_ENV") keys"

@@ -27,6 +27,14 @@ OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/bad.env" "$T/edge-proxy.env" 2
 # same rule and the same pin).
 grep -qE "^\s+- 'infra/scripts/render-edge-env.sh'" "$HERE/../.github/workflows/deploy-hosts.yml" \
   && pass "a change to render-edge-env.sh triggers a host roll (deploy-hosts.yml path filter)" || fail "deploy-hosts.yml does not list infra/scripts/render-edge-env.sh"
-EXPECTED_PASSES=7
+# The adopted per-host key wins over host.env's ADMIN_TOKEN: in secure mode the latter
+# is the consumed bootstrap token, and an edge holding it cannot wake anything.
+printf 'pt_live_adoptedhostkey_0123456789\n' > "$T/host-api-key"
+OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -qx 'ADMIN_TOKEN=pt_live_adoptedhostkey_0123456789' "$T/edge-proxy.env" && echo "$OUT" | grep -q 'adopted per-host key' \
+  && pass "the adopted per-host key (host-api-key) is the bearer the edge gets, not host.env's consumed bootstrap token" || fail "adopted key ignored: exit $RC $OUT / $(grep ADMIN_TOKEN "$T/edge-proxy.env")"
+OUT=$(bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" "$T/does-not-exist" 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -qx 'ADMIN_TOKEN=pt_live_hostkey_test' "$T/edge-proxy.env" && pass "without an adopted key the render falls back to host.env's ADMIN_TOKEN (legacy shared-token fleets)" || fail "fallback broken: $OUT"
+EXPECTED_PASSES=9
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  render-edge-env: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
