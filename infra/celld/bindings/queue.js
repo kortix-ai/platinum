@@ -124,8 +124,20 @@ export function queueProducer(ns, name = "default", config = {}) {
  */
 export const DELIVERY_HEADER = "x-pt-delivery";
 
-/** The token the translator wrote into the manifest; null when there is none. */
-export function deliveryToken(env) {
+/**
+ * The delivery token. DERIVED from the deployment's storage secret when the
+ * cell has one (PT_S3_SECRET_ACCESS_KEY, handed to the cell by the platform and
+ * stripped from user code's env in runtime.js): per deployment, in no manifest,
+ * unchanged by a rebuild. Else the manifest's own `token` (a node without a
+ * platform secret, or a test), else null — and null means no delivery is ever
+ * accepted, the same as before.
+ */
+export async function deliveryToken(env) {
+  const secret = env?.PT_S3_SECRET_ACCESS_KEY;
+  if (typeof secret === "string" && secret) {
+    const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`pt-delivery:${secret}`));
+    return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
   const raw = env?.[MANIFEST_VAR];
   if (!raw) return null;
   try { return (typeof raw === "string" ? JSON.parse(raw) : raw).token ?? null; } catch { return null; }
@@ -138,7 +150,7 @@ export async function handleQueueDelivery(req, handler, env, ctx) {
   // token; a request from outside falls through to the Worker's own fetch, the
   // way any path does on Cloudflare — where /__queue is not a route at all and
   // a client must never be able to invent a batch.
-  const token = deliveryToken(env);
+  const token = await deliveryToken(env);
   if (!token || req.headers.get(DELIVERY_HEADER) !== token) return null;
   const raw = await req.json();
 

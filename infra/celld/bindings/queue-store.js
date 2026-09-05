@@ -143,7 +143,7 @@ export class QueueStore {
     let outcome;
     try {
       const res = await this.self().fetch("http://queue/__queue", {
-        method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: deliveryToken(this.env) ?? "" }, body: JSON.stringify(batch),
+        method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: (await deliveryToken(this.env)) ?? "" }, body: JSON.stringify(batch),
       });
       outcome = res.ok ? await res.json() : { threw: `consumer returned ${res.status}` };
     } catch (e) {

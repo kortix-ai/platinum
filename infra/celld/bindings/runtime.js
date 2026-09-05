@@ -117,7 +117,9 @@ export function withPlatinumBindings(worker) {
         try { Object.defineProperty(globalThis, "HTMLRewriter", { value: HTMLRewriter, configurable: true }); } catch { /* frozen realm */ }
       }
       if (worker.queue) {
-        const delivered = await handleQueueDelivery(request, (batch) => worker.queue(batch, bound, ctx), bound, ctx);
+        // The RAW env: the token is derived from PT_S3_SECRET_ACCESS_KEY, which
+        // bindingsFor strips from the copy user code (and `bound`) receives.
+        const delivered = await handleQueueDelivery(request, (batch) => worker.queue(batch, bound, ctx), env, ctx);
         if (delivered) return delivered;
       }
       if (!worker.fetch) return new Response("no fetch handler", { status: 404 });

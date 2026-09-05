@@ -30,7 +30,7 @@ DEPLOY=$(cd "$ROOT" && PT_TOKEN="$PT_TOKEN" API="$API" W="$W" FIX="$FIX" bun -e 
   const v = await fetch(`${API}/v1/workers/${W}/versions`, { method: "POST", headers: { authorization: `Bearer ${PT_TOKEN}` }, body: fd }); const vj: any = await v.json();
   const a = await fetch(`${API}/v1/workers/${W}/activate`, { method: "POST", headers: { authorization: `Bearer ${PT_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ version: vj.version }) });
   console.log(`${v.status} ${a.status} ${vj.version ?? ""} ${(manifest.raw_metadata as any).bindings.some((b: any) => b.type === "service") ? "service-binding" : "NO-SERVICE-BINDING"}`);' 2>&1 | tail -1)
-set -- $DEPLOY; [ "${1:-}" = "201" ] && [ "${2:-}" = "200" ] && [ "${4:-}" = "service-binding" ] && pass "deployed as Worker $W, version ${3:-?}, manifest carries the queue's service binding" || fail "deploy: $DEPLOY"
+set -- $DEPLOY; VER="${3:-}"; { [ "${1:-}" = "201" ] || [ "${1:-}" = "200" ]; } && [ "${2:-}" = "200" ] && [ "${4:-}" = "service-binding" ] && pass "deployed as Worker $W (${1} — 201 new, 200 the same bundle+manifest again: a redeploy of unchanged code is idempotent), version ${3:-?}, manifest carries the queue's service binding" || fail "deploy: $DEPLOY"
 VERSION=${3:-}
 
 # 2. a cell that boots the Worker, behind the edge
@@ -55,6 +55,26 @@ for i in 1 2 3 4 5 6 8; do R=$(g /); echo "$R" | grep -q '\[200\]' && break; sle
 g /session-read | grep -q '"cart":3' && pass "KV state survived a real stop/start ($((S1-S0)) s to running)" || fail "after restart: $(g /session-read)"
 g /processed | grep -q '"order":42' && pass "and so did the processed queue batch — the queue store's state lives in the bucket" || fail "processed after restart: $(g /processed)"
 
+# 3b. the Workers LIST tells the truth about this cell — and about a worker that
+# exists only through a cell (nothing deployed for it yet). Both were wrong on
+# 2026-09-05: the cell count was cached for 30 s (#871) and a cells-only worker
+# was invisible (#873). GET /v1/workers is what the Workers page renders.
+LROW=$(api "$API/v1/workers" | python3 -c "import json,sys; ws=json.load(sys.stdin)['workers']; r=[w for w in ws if w['name']=='$W']; print(json.dumps(r[0]) if r else '{}')")
+echo "$LROW" | python3 -c "import json,sys; r=json.load(sys.stdin); ok=r.get('cells',0)>=1 and r.get('version')=='$VER'; sys.exit(0 if ok else 1)" \
+  && pass "the Workers list shows $W with its active version and cells>=1 ($(echo "$LROW" | cut -c1-90))" || fail "list row for $W: $LROW (want version=$VER, cells>=1)"
+LONE=$(T=300 api -X POST "$API/v1/sandboxes?wait_for_state=running&wait_timeout_ms=240000" -d "{\"template\":\"pt-celld\",\"runtime\":\"cell\",\"worker\":\"$W-cellsonly\",\"name\":\"worker-e2e-lone-$$\",\"ram_mb\":4096}" | j 'd.get("id","")')
+LROW2=$(api "$API/v1/workers" | python3 -c "import json,sys; ws=json.load(sys.stdin)['workers']; r=[w for w in ws if w['name']=='$W-cellsonly']; print(json.dumps(r[0]) if r else '{}')")
+echo "$LROW2" | python3 -c "import json,sys; r=json.load(sys.stdin); sys.exit(0 if (r.get('cells')==1 and r.get('version') is None) else 1)" \
+  && pass "a worker with a cell but no deploy is listed too: version null, cells 1 ($W-cellsonly)" || fail "cells-only worker row: $LROW2"
+DC=$([ -n "$LONE" ] && api -X DELETE "$API/v1/sandboxes/$LONE" -o /dev/null -w '%{http_code}')
+# The row leaves the list when its delete COMPLETES (deleted_at is set by the
+# host's completion, not by the DELETE): 2 s on an idle host, longer on a busy
+# one — measured 2026-09-05: one run took >20 s. Wait up to 90 s and say how long.
+T_DEL=$(python3 -c 'import time; print(int(time.time()))')
+for i in $(seq 1 45); do api "$API/v1/workers" | python3 -c "import json,sys; ws=json.load(sys.stdin)['workers']; sys.exit(1 if any(w['name']=='$W-cellsonly' for w in ws) else 0)" && break; sleep 2; done
+[ "$i" -lt 45 ] && pass "…and it leaves the list once its only cell's delete completes ($(( $(python3 -c 'import time; print(int(time.time()))') - T_DEL )) s after DELETE → $DC)" \
+  || fail "$W-cellsonly still listed 90 s after DELETE ($DC); sandbox $LONE is $(api "$API/v1/sandboxes/$LONE" | j 'd.get("state") or d.get("code")')"
+
 # 4. every request through the edge is BILLED — requests are the unit the cell
 # runtime claims (runtimes.ts BILLED_UNITS_IMPLEMENTED). The meter is read from
 # the billing sampler's flushed rows (60 s cycle): settle before, wait after.
@@ -63,6 +83,6 @@ sleep 60; RB=$(api "$API/v1/sandboxes/$CELL/usage" | j 'd.get("requests",0)')
 for r in / /session-read /cached /env-keys /twostores; do g "$r" >/dev/null; done
 sleep 75; RA=$(api "$API/v1/sandboxes/$CELL/usage" | j 'd.get("requests",0)')
 [ $((RA-RB)) -eq 5 ] && pass "the request meter counted exactly the 5 requests sent to the cell (before $RB, after $RA)" || fail "cell meter moved by $((RA-RB)) for 5 requests (before $RB, after $RA)"
-EXPECTED_PASSES=12
+EXPECTED_PASSES=15
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  a Worker in a cell on %s: %s passed, %s failed\n' "$API" "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

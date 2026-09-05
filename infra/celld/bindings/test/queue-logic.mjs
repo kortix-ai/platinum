@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=66
+// EXPECTED_PASSES=70
 
 import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
 import { MANIFEST_VAR } from "../wrangler.js";
@@ -259,6 +259,25 @@ check('an unknown contentType is rejected', /Unsupported contentType/.test(await
       body: JSON.stringify({ queue: "q", messages: [] }) }),
     () => {}, env, {});
   check("and answers one that carries it", isDelivery instanceof Response, String(isDelivery?.constructor?.name));
+
+  // ON THE PLATFORM the token is DERIVED from the storage secret the cell was
+  // handed, not read from the manifest: a rebuild cannot change it, and no
+  // manifest — which any version of the bundle can read — carries it.
+  const { deliveryToken } = await import("../queue.js");
+  const secretEnv = { PT_S3_SECRET_ACCESS_KEY: "s3cret-of-this-deployment", [MANIFEST_VAR]: JSON.stringify({ token: "unit-token" }) };
+  const derived = await deliveryToken(secretEnv);
+  check("with a platform secret in the env the token is derived from it — 64 hex, not the manifest's",
+    /^[0-9a-f]{64}$/.test(derived ?? "") && derived !== "unit-token", String(derived));
+  check("and it is a pure function of the secret (a rebuild, a new manifest, cannot move it)",
+    derived === await deliveryToken({ PT_S3_SECRET_ACCESS_KEY: "s3cret-of-this-deployment" }));
+  const withManifestToken = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "unit-token" },
+      body: JSON.stringify({ queue: "q", messages: [] }) }), () => {}, secretEnv, {});
+  check("a delivery signed with the manifest's token is NOT accepted once a secret is present", withManifestToken === null);
+  const withDerived = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: derived },
+      body: JSON.stringify({ queue: "q", messages: [] }) }), () => {}, secretEnv, {});
+  check("and one signed with the derived token is", withDerived instanceof Response);
 }
 
 // ── the alarm is what makes it durable ──────────────────────────────────────

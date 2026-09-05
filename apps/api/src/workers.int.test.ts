@@ -15,7 +15,7 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { workersRoute } = await import('./api/workers');
+const { workersRoute, forgetWorkerList } = await import('./api/workers');
 const { s3Cfg, makeClient } = await import('./s3');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
@@ -142,10 +142,17 @@ s3Test('a worker that exists only through its cells (nothing deployed yet) is in
   // has no folder, GET /:name answers (it counts cells), and the list must too.
   const lone = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'running' });
   await pg!`UPDATE sandboxes SET worker = 'cells-only' WHERE id = ${lone}`;
+  // celld leaves fleet/ and nodes/ under the worker's folder from the cell's
+  // first boot. Written BEFORE the list is read (and the cache dropped, so the
+  // bucket is really scanned): once the cell is gone that residue must not keep
+  // a deploy-less ghost in the list — it did on dev: version null, cells 0, forever.
+  await makeClient(s3Cfg()!).write(key('cells-only', 'fleet/node-1.json'), '{"residue":true}');
+  forgetWorkerList(orgId);
   const row = ((await (await app.request('/')).json()) as any).workers.find((w: any) => w.name === 'cells-only');
   expect(row).toMatchObject({ name: 'cells-only', version: null, script_name: null, cells: 1 });
   await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${lone}`;
   expect(((await (await app.request('/')).json()) as any).workers.some((w: any) => w.name === 'cells-only')).toBe(false);
+  expect((await app.request('/cells-only')).status).toBe(404);   // by name too: no deploy, no cells
 });
 
 s3Test('another org sees nothing of it — not in its list, not by name, and cannot activate it', async () => {

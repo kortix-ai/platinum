@@ -73,10 +73,17 @@ function listWorkers(client: any, orgId: string): Promise<any[]> {
     // /v1/sandboxes never passes through this file, so it can invalidate
     // nothing — with the count inside the cache the Workers page showed the old
     // number for up to 30 s after its own create (proved by the int test).
-    return Promise.all(names.map(async (name) => {
+    // A folder is a worker only if something was DEPLOYED to it. A cell's celld
+    // writes fleet/ and nodes/ under its worker's folder from the first boot, so
+    // a cell created for a name nobody deployed leaves a folder behind when it
+    // is deleted — and that ghost stayed in the list (version null, cells 0)
+    // forever (dev, 2026-09-05: shop-e2e-cellsonly). Live cells re-add a
+    // deploy-less name below, for as long as they live.
+    const rows = await Promise.all(names.map(async (name) => {
       const cur = await readJson(client, root(orgId, name) + 'deploy/current.json');
-      return { name, script_name: cur?.script_name ?? null, version: cur?.version ?? null };
+      return cur ? { name, script_name: cur.script_name ?? null, version: cur.version ?? null } : null;
     }));
+    return rows.filter((r): r is { name: string; script_name: any; version: any } => r !== null);
   })();
   listCache.set(orgId, { at: Date.now(), workers });
   workers.catch(() => listCache.delete(orgId));   // a failed listing is not worth remembering
