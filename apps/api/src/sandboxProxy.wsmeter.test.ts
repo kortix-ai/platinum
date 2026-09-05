@@ -13,10 +13,11 @@ const edge = Bun.serve({
     if (new URL(req.url).pathname === '/ws-ok') return srv.upgrade(req) ? undefined : new Response('no upgrade', { status: 500 });
     return new Response('token-required', { status: 404, headers: { 'x-pt-edge-verdict': 'token-required' } });
   },
-  websocket: { message() {}, open() {}, close() {} },
+  websocket: { message() {}, open() { edgeSockets.open++; }, close() { edgeSockets.closed++; } },
 });
+const edgeSockets = { open: 0, closed: 0 };   // what the host edge sees: one upstream per client, closed when the client goes
 process.env.PT_EDGE_PORT = String(edge.port);
-const { openSandboxProxyUpstream } = await import('./sandboxProxy');
+const { openSandboxProxyUpstream, closeSandboxProxyUpstream } = await import('./sandboxProxy');
 const { pendingRequests } = await import('./requestMeter');
 
 function fakeClientWs(path: string, sbxId: string) {
@@ -40,4 +41,31 @@ test('an upgrade the edge refuses counts nothing — and the client is closed, n
   await settle();
   expect(pendingRequests().get('sbx_WSMETER_NO')).toBeUndefined();
   expect(ws.closed?.[0]).toBeGreaterThanOrEqual(1000);   // Bun surfaces the refused handshake as 1002; the point is the client is not left open
+});
+
+// THE UPSTREAM DIES WITH THE CLIENT. A reconnecting client (a control-plane
+// swap closes every live socket with 1012; the client comes back) opens a new
+// upstream each time. If the old upstream outlived the client the control
+// plane would hold one host-edge socket per reconnect — 1806 in one seven-minute
+// probe on 2026-09-05 — with nothing in a test to say so.
+test("closing the client closes its upstream — the host edge sees one close per socket, nothing leaks", async () => {
+  const before = { ...edgeSockets };
+  const ws = fakeClientWs('/ws-ok', 'sbx_WSLEAK_OPEN');
+  openSandboxProxyUpstream(ws);
+  await settle();
+  expect(edgeSockets.open - before.open).toBe(1);
+  closeSandboxProxyUpstream(ws, 1000, 'client went away');
+  await settle();
+  expect(edgeSockets.closed - before.closed).toBe(1);
+  expect(ws.data.upstream?.readyState).toBe(WebSocket.CLOSED);
+});
+
+test('…and a client that leaves while the upstream is still connecting leaves no half-open upstream behind', async () => {
+  const before = { ...edgeSockets };
+  const ws = fakeClientWs('/ws-ok', 'sbx_WSLEAK_EARLY');
+  openSandboxProxyUpstream(ws);
+  closeSandboxProxyUpstream(ws, 1001, 'gone before open');   // no settle: the upstream is CONNECTING
+  await settle();
+  expect(edgeSockets.open - before.open).toBe(edgeSockets.closed - before.closed);   // whatever opened, closed
+  expect([WebSocket.CLOSING, WebSocket.CLOSED]).toContain(ws.data.upstream?.readyState);
 });
