@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=70
+// EXPECTED_PASSES=71   // +1 on 2026-09-05: a WRONG delivery token is not a delivery (the count guard caught the drift first — INCOMPLETE: 71 of 70)
 
 import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
 import { MANIFEST_VAR } from "../wrangler.js";
