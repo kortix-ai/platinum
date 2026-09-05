@@ -292,6 +292,11 @@ func releaseTapBindings(tap string) {
 // delPeerElems withdraws every peer element that mentions a TAP, on both
 // layers. Caller holds l2Mu. Best effort in the same sense as the rest of this
 // file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+//
+// It COUNTS into the heartbeat totals: this is the path a cell's delete takes
+// (the withdrawal lands in ~1 s, long before the next reconcile), and totals
+// that only saw reconcile-driven deletes read pairsDeleted 0 forever on dev
+// (2026-09-05 09:02Z, measured right after the totals shipped).
 func delPeerElems(tap string) {
 	if tap == "" {
 		return
@@ -309,7 +314,10 @@ func delPeerElems(tap string) {
 			continue
 		}
 		if out, err := runNft(l2iso.DelPeerPairArgs(e)...); err != nil {
+			peerTotalsAcc.Failures++
 			log.Printf("[host-agent] WARN l2iso: unpair %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
+		} else {
+			peerTotalsAcc.PairsDeleted++
 		}
 	}
 	if len(ips) == 0 {
@@ -322,7 +330,10 @@ func delPeerElems(tap string) {
 			}
 		}
 		if out, err := runNft(l2iso.DelPeerIPArgs(e)...); err != nil {
+			peerTotalsAcc.Failures++
 			log.Printf("[host-agent] WARN l2iso: unpair ip %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
+		} else {
+			peerTotalsAcc.IPsDeleted++
 		}
 	}
 }
