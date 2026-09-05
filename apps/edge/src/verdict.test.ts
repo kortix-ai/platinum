@@ -32,7 +32,8 @@ test('a refused post-wake state poll is logged, not swallowed — the 30 s wait 
   // dev 2026-09-05: resume → 200, VM up in 778 ms, edge 404 at 30 s; the poll
   // was 403'd on every tick and `if (!r.ok) return null` said nothing.
   const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-  const poll = src.slice(src.indexOf('async function routeViaCP'), src.indexOf('async function wakeIfNeeded'));
+  const mod = readFileSync(new URL('./autoResume.ts', import.meta.url), 'utf8');
+  const poll = mod.slice(mod.indexOf('async function routeViaCP'), mod.indexOf('async function wakeIfNeeded'));
   expect(poll).toContain('state poll → ${r.status}');
   expect(poll).not.toContain('if (!r.ok) return null;');
 });

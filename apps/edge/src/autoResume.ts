@@ -1,0 +1,114 @@
+// AUTO-RESUME ON INBOUND HTTP — E2B parity. A sandbox with an exposed port
+// that is stopped or archived gets a /resume against the control plane, then a
+// state poll until it is running, and the request carries on. Everything the
+// edge needs from the outside world is injected, so the two failure modes that
+// bit dev on 2026-09-05 are CLAIMS (autoResume.test.ts), not comments:
+//   • a resume the control plane REFUSED (402/403/404) must not spend the
+//     whole poll budget — ~60 GETs — on a box that will not come up;
+//   • a poll the control plane refuses must be SAID once per status change, not
+//     swallowed: a 403 (host key outside its allowlist) polled for 30 s and
+//     then served a 404 that looked like a slow VM.
+export type ResumeRoute = {
+  fullId: string;
+  internalIp: string | null;
+  ports: number[];
+  orgId: string;
+  state: string;
+  deleted: boolean;
+  exposures: Record<string, { public: boolean; has_token: boolean }>;
+};
+
+export type AutoResumeDeps = {
+  cpBase: string;
+  cpToken: string;
+  resumeMs: number;                       // total wait for state=running
+  pollMs?: number;                        // between state polls (500 ms)
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+  onRunning?: (shortId: string) => void;  // the caller drops its route cache
+};
+
+/** The refusal statuses that end a wake at once. */
+export const REFUSED = [402, 403, 404] as const;
+
+export function makeAutoResume(deps: AutoResumeDeps) {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const now = deps.now ?? (() => Date.now());
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const log = deps.log ?? ((l: string) => console.log(l));
+  const pollMs = deps.pollMs ?? 500;
+  const wakingNow = new Map<string, Promise<ResumeRoute | null>>();   // dedup concurrent wakeups
+  const lastPollStatus = new Map<string, number>();                    // last non-OK CP status per wake
+
+  // Post-wake state poll. Sandbox hosts are firewalled away from Postgres (only
+  // the CP can reach it), so polling MUST go through the CP API — a direct-DB
+  // poll threw CONNECT_TIMEOUT on every host and silently killed auto-resume
+  // fleet-wide (caught live 2026-06-10).
+  async function routeViaCP(fullId: string): Promise<ResumeRoute | null> {
+    try {
+      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken } });
+      if (!r.ok) {
+        if (lastPollStatus.get(fullId) !== r.status) {
+          lastPollStatus.set(fullId, r.status);
+          log(`[auto-resume] ${fullId} state poll → ${r.status}`);
+        }
+        return null;
+      }
+      lastPollStatus.delete(fullId);
+      const d: any = await r.json();
+      return {
+        fullId: d.id,
+        internalIp: d.internalIp ?? d.internal_ip ?? null,
+        ports: d.exposedPorts ?? d.exposed_ports ?? [],
+        orgId: d.orgId ?? d.org_id,
+        state: d.state,
+        deleted: !!(d.deletedAt ?? d.deleted_at),
+        exposures: d.metadata?.exposures ?? {},
+      };
+    } catch { return null; }
+  }
+
+  async function wakeIfNeeded(shortId: string, route: ResumeRoute): Promise<ResumeRoute | null> {
+    if (route.state === 'running' && route.internalIp) return route;
+    // Only from explicitly-stopped states: failed-start / provisioning do not resume.
+    if (!['stopped', 'archived'].includes(route.state)) return route;
+    if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
+    const p = (async () => {
+      const t0 = now();
+      try {
+        const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume`, {
+          method: 'POST', headers: { 'Authorization': 'Bearer ' + deps.cpToken, 'Content-Type': 'application/json' },
+        });
+        log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
+        // Definitive refusal — 402 = out of credits (the box will NOT come up
+        // until they top up), 403/404 = not this edge's to wake. Fail fast; a
+        // repeat hit fails fast again until /resume starts succeeding.
+        if ((REFUSED as readonly number[]).includes(r.status)) {
+          log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
+          return null;
+        }
+      } catch (e: any) {
+        log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
+      }
+      const deadline = now() + deps.resumeMs;
+      while (now() < deadline) {
+        const r = await routeViaCP(route.fullId);
+        if (r && r.state === 'running' && r.internalIp) {
+          log(`[auto-resume] ${route.fullId} running after ${now() - t0}ms`);
+          deps.onRunning?.(shortId);
+          return r;
+        }
+        if (r && r.deleted) return r;
+        await sleep(pollMs);
+      }
+      log(`[auto-resume] ${route.fullId} did not reach running within ${deps.resumeMs}ms`);
+      return null;
+    })().finally(() => wakingNow.delete(shortId));
+    wakingNow.set(shortId, p);
+    return p;
+  }
+
+  return { wakeIfNeeded, routeViaCP };
+}

@@ -9,6 +9,7 @@ import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
+import { makeAutoResume, type ResumeRoute } from './autoResume';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -139,95 +140,19 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   return route;
 }
 
-// Auto-resume on inbound HTTP — E2B parity. If a sandbox has an exposed port
-// but is stopped or archived, fire a /resume against the control plane, poll
-// until it's running, then carry on. The request waits up to AUTO_RESUME_MS;
-// 30 s is generous for archive-rehydrate, fine for a normal pause-resume cycle.
+// Auto-resume on inbound HTTP — E2B parity: apps/edge/src/autoResume.ts, with
+// its two failure modes claimed in autoResume.test.ts. The request waits up to
+// AUTO_RESUME_MS; 30 s is generous for archive-rehydrate, fine for a normal
+// pause-resume cycle.
 const CP_BASE   = process.env.CONTROL_PLANE_URL ?? 'http://127.0.0.1:3000';
 const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
-const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent wakeups
-const lastPollStatus = new Map<string, number>();            // last non-OK CP status per wake, so the log says it once
-
-// Post-wake state poll. Sandbox hosts are firewalled away from Postgres
-// (only the CP can reach it), so polling MUST go through the CP API — the
-// previous direct-DB poll threw CONNECT_TIMEOUT on every host and silently
-// killed auto-resume fleet-wide (caught live 2026-06-10).
-async function routeViaCP(fullId: string): Promise<Route | null> {
-  try {
-    const r = await fetch(`${CP_BASE}/v1/sandboxes/${fullId}`, {
-      headers: { 'Authorization': 'Bearer ' + CP_TOKEN },
-    });
-    // A refused poll must be SAID, not swallowed: a 403 here (the host key
-    // outside its allowlist) spent 30 s polling and then served a 404 that
-    // looked like a slow VM — dev, 2026-09-05, resume → 200 and the VM up in
-    // 778 ms. One line per status change, not per 500 ms tick.
-    if (!r.ok) {
-      if (lastPollStatus.get(fullId) !== r.status) {
-        lastPollStatus.set(fullId, r.status);
-        console.log(`[auto-resume] ${fullId} state poll → ${r.status}`);
-      }
-      return null;
-    }
-    lastPollStatus.delete(fullId);
-    const d: any = await r.json();
-    return {
-      fullId: d.id,
-      internalIp: d.internalIp ?? d.internal_ip ?? null,
-      ports: d.exposedPorts ?? d.exposed_ports ?? [],
-      orgId: d.orgId ?? d.org_id,
-      state: d.state,
-      deleted: !!(d.deletedAt ?? d.deleted_at),
-      exposures: d.metadata?.exposures ?? {},
-    } as Route;
-  } catch { return null; }
-}
-
-async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null> {
-  if (route.state === 'running' && route.internalIp) return route;
-  // Only auto-resume from explicitly-stopped states. failed-start / provisioning
-  // shouldn't trigger a resume.
-  if (!['stopped', 'archived'].includes(route.state)) return route;
-
-  if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
-  const p = (async () => {
-    const t0 = Date.now();
-    try {
-      const r = await fetch(`${CP_BASE}/v1/sandboxes/${route.fullId}/resume`, {
-        method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
-      });
-      console.log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
-      // Definitive refusal — don't burn the 30s poll loop (~60 CP GETs) on a
-      // resume the CP just refused. 402 = org out of credits (billing gate):
-      // the box will NOT come up until they top up, so fail fast; every
-      // repeat hit fails fast again until /resume starts succeeding. Same
-      // short-circuit for 409 in-progress races' terminal cousins 403/404.
-      if ([402, 403, 404].includes(r.status)) {
-        console.log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
-        return null;
-      }
-    } catch (e: any) {
-      console.log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
-    }
-    // Poll fresh state every 500 ms via the CP API.
-    const deadline = Date.now() + AUTO_RESUME_MS;
-    while (Date.now() < deadline) {
-      const r = await routeViaCP(route.fullId);
-      if (r && r.state === 'running' && r.internalIp) {
-        console.log(`[auto-resume] ${route.fullId} running after ${Date.now() - t0}ms`);
-        cache.delete(shortId);
-        return r;
-      }
-      if (r && r.deleted) return r;
-      await new Promise(res => setTimeout(res, 500));
-    }
-    console.log(`[auto-resume] ${route.fullId} did not reach running within ${AUTO_RESUME_MS}ms`);
-    return null;
-  })().finally(() => wakingNow.delete(shortId));
-  wakingNow.set(shortId, p);
-  return p;
-}
+const autoResume = makeAutoResume({
+  cpBase: CP_BASE, cpToken: CP_TOKEN, resumeMs: AUTO_RESUME_MS,
+  onRunning: (shortId) => { cache.delete(shortId); },
+});
+const wakeIfNeeded = (shortId: string, route: Route): Promise<Route | null> =>
+  autoResume.wakeIfNeeded(shortId, route as ResumeRoute) as Promise<Route | null>;
 
 const DEFAULT_HMAC_SECRET = 'dev-hmac-secret-change-in-production-please';
 const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_HMAC_SECRET;

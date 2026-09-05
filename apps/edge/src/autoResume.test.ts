@@ -1,0 +1,86 @@
+// The edge's auto-resume, driven against a fake control plane with a fake
+// clock. Both claims below were only comments (and later source pins) while
+// they failed live on dev, 2026-09-05.
+import { test, expect } from 'bun:test';
+import { makeAutoResume, type ResumeRoute } from './autoResume';
+
+const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
+
+function harness(script: { resume: number; poll: Array<number | { running: true }> }) {
+  const calls: string[] = []; const logs: string[] = []; let t = 0; let pollIdx = 0;
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    const u = String(url);
+    if (u.endsWith('/resume')) { calls.push('POST resume'); return new Response(null, { status: script.resume }); }
+    calls.push('GET state');
+    const step = script.poll[Math.min(pollIdx++, script.poll.length - 1)];
+    if (typeof step === 'number') return new Response('{}', { status: step });
+    return Response.json({ id: 'sbx_A', state: 'running', internal_ip: '10.42.1.9', exposed_ports: [8080], org_id: 'org', metadata: {} });
+  }) as unknown as typeof fetch;
+  const woke: string[] = [];
+  const ar = makeAutoResume({
+    cpBase: 'http://cp', cpToken: 't', resumeMs: 30_000, pollMs: 500, fetchImpl,
+    now: () => t, sleep: async (ms) => { t += ms; }, log: (l) => logs.push(l), onRunning: (id) => woke.push(id),
+  });
+  return { ar, calls, logs, woke, clock: () => t };
+}
+
+test('a REFUSED resume (403) ends the wake at once — no state polls, no 30 s wait', async () => {
+  const h = harness({ resume: 403, poll: [200] });
+  const r = await h.ar.wakeIfNeeded('a', stopped);
+  expect(r).toBeNull();
+  expect(h.calls).toEqual(['POST resume']);
+  expect(h.clock()).toBe(0);
+  expect(h.logs.some((l) => l.includes('refused (403)'))).toBe(true);
+});
+
+test('402 (out of credits) and 404 are refusals too; 409 and 500 are not — the poll still runs for them', async () => {
+  for (const status of [402, 404]) {
+    const h = harness({ resume: status, poll: [200] });
+    await h.ar.wakeIfNeeded('a', stopped);
+    expect(h.calls, String(status)).toEqual(['POST resume']);
+  }
+  for (const status of [409, 500]) {
+    const h = harness({ resume: status, poll: [{ running: true }] });
+    const r = await h.ar.wakeIfNeeded('a', stopped);
+    expect(r?.state, String(status)).toBe('running');
+  }
+});
+
+test('a poll the control plane REFUSES is logged once per status, not once per tick, and the wake gives up at the deadline', async () => {
+  const h = harness({ resume: 200, poll: [403] });
+  const r = await h.ar.wakeIfNeeded('a', stopped);
+  expect(r).toBeNull();
+  const polls = h.calls.filter((c) => c === 'GET state').length;
+  expect(polls).toBeGreaterThanOrEqual(59);            // 30 s / 500 ms
+  const pollLogs = h.logs.filter((l) => l.includes('state poll → 403'));
+  expect(pollLogs.length).toBe(1);                      // said ONCE for 60 refused ticks
+  expect(h.logs.some((l) => l.includes('did not reach running within 30000ms'))).toBe(true);
+  expect(h.clock()).toBeGreaterThanOrEqual(30_000);
+});
+
+test('a status CHANGE is logged again (403 then 500 → two lines), and a 200 clears the memory', async () => {
+  const h = harness({ resume: 200, poll: [403, 403, 500, 500, { running: true }] });
+  const r = await h.ar.wakeIfNeeded('a', stopped);
+  expect(r?.internalIp).toBe('10.42.1.9');
+  expect(h.logs.filter((l) => l.includes('state poll → 403')).length).toBe(1);
+  expect(h.logs.filter((l) => l.includes('state poll → 500')).length).toBe(1);
+});
+
+test('the wake returns the running route as soon as the poll sees running + an internal ip, and tells the caller to drop its cache', async () => {
+  const h = harness({ resume: 200, poll: [404, 404, { running: true }] });
+  const r = await h.ar.wakeIfNeeded('short', stopped);
+  expect(r?.state).toBe('running');
+  expect(r?.internalIp).toBe('10.42.1.9');
+  expect(h.woke).toEqual(['short']);
+  expect(h.clock()).toBe(1000);                          // two refused ticks, then running
+});
+
+test('a running route needs no wake; provisioning/failed are not resumed; concurrent wakes of one sandbox share one resume', async () => {
+  const h = harness({ resume: 200, poll: [{ running: true }] });
+  expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: 'running', internalIp: '10.0.0.1' })).toMatchObject({ state: 'running' });
+  expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: 'provisioning' })).toMatchObject({ state: 'provisioning' });
+  expect(h.calls).toEqual([]);
+  const [x, y] = await Promise.all([h.ar.wakeIfNeeded('a', stopped), h.ar.wakeIfNeeded('a', stopped)]);
+  expect(x?.state).toBe('running'); expect(y?.state).toBe('running');
+  expect(h.calls.filter((c) => c === 'POST resume').length).toBe(1);
+});
