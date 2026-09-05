@@ -32,8 +32,13 @@ idle = env.get('CELLD_IDLE_EVICT_S')
 if not (idle and idle.isdigit() and 30 <= int(idle) <= 3600):
     print(f"  FAIL CELLD_IDLE_EVICT_S must be set to 30..3600 seconds in the template, got {idle!r} — cells never scale to zero without it"); sys.exit(1)
 print(f"  PASS the template enables idle eviction: CELLD_IDLE_EVICT_S={idle}")
-rss = env.get('CELLD_MAX_RSS_MB'); ram = int(spec.get('default_ram_mb') or 0)
-if not (rss and rss.isdigit() and 0 < int(rss) < ram):
-    print(f"  FAIL CELLD_MAX_RSS_MB must be set below default_ram_mb={ram}, got {rss!r} — celld must shed before the VM OOMs"); sys.exit(1)
-print(f"  PASS and caps celld's RSS below the VM: CELLD_MAX_RSS_MB={rss} < default_ram_mb={ram}")
+# NO RSS CAP. Measured 2026-09-05 on celld 0.3.0 (local node, CELLD_MAX_RSS_MB=110,
+# 40 sessions): one `shedding reason="memory"` and the node was WEDGED — /health
+# 200 in 3 ms, every cell request hanging (500 after 15 s), for 12+ minutes,
+# RSS still above the cap. An OOM-killed celld is restarted by the entrypoint
+# in seconds with its state in the bucket; a shed wedge is never noticed. So the
+# template must not set the cap until celld sheds without wedging.
+if 'CELLD_MAX_RSS_MB' in env:
+    print(f"  FAIL CELLD_MAX_RSS_MB={env['CELLD_MAX_RSS_MB']} is set — on celld 0.3.0 a memory shed wedges the node (measured 2026-09-05); an OOM restart recovers, a wedge does not"); sys.exit(1)
+print("  PASS and sets no CELLD_MAX_RSS_MB — a memory shed wedges celld 0.3.0; the OOM restart path recovers")
 PY
