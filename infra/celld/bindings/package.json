@@ -1,0 +1,23 @@
+{
+  "name": "@platinum/celld-bindings",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker bindings celld does not ship, built on the Durable Object primitive it does",
+  "scripts": {
+    "test": "./test/all.sh",
+    "kv": "node test/kv-logic.mjs",
+    "queue": "node test/queue-logic.mjs",
+    "r2": "node test/r2-logic.mjs",
+    "cache": "node test/cache-logic.mjs",
+    "html": "node test/html-logic.mjs",
+    "wrangler": "node test/wrangler-logic.mjs",
+    "guards": "node test/mutate-guards.mjs",
+    "conditions": "node test/mutate-conditions.mjs",
+    "e2e": "./test/e2e-wrangler.sh",
+    "durability": "./test/e2e-durability.sh",
+    "build": "node build.mjs",
+    "runtime": "node test/runtime-logic.mjs",
+    "docker-guards": "node test/mutate-docker.mjs",
+    "bounds": "node test/mutate-bounds.mjs"
+  }
+}

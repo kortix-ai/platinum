@@ -56,6 +56,7 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
+import { flushRequestUsage } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
@@ -74,6 +75,7 @@ import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -89,6 +91,8 @@ import {
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { tlsAsk } from './tlsAsk';
+import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
@@ -1057,6 +1061,11 @@ fi
 // endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
 let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
 const HEALTH_TTL_MS = 500;
+// Caddy's on-demand TLS asks here before issuing a certificate for a preview
+// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
+// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+app.get('/internal/tls-ask', tlsAsk);
+
 app.get('/health', async (c) => {
   const now = Date.now();
   if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
@@ -1582,6 +1591,13 @@ app.use('/v1/*', async (c: any, next: any) => {
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
+  // to. Its allowlist is hostConfinement (above): a /v1 route that reached
+  // this point with a host credential is one confinement admitted — today only
+  // the host edge's auto-resume — so the resource-scope check does not apply.
+  // Measured on dev 2026-09-05: with the route allowlisted, the edge's wake
+  // was still 403'd here and every request to a stopped sandbox ended 404.
+  if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
   // Refuse a path this gate and Hono's router could read differently, BEFORE
@@ -1702,6 +1718,7 @@ app.route('/v1/sandboxes', sandboxesRoute);
 // apps is off. The rest of /v1/templates stays open. MUST precede the route.
 app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
+app.route('/v1/workers', workersRoute);
 // Persistent volumes (flags.volumes_enabled). When the master flag is OFF the
 // whole namespace 404s — invisible, not fingerprintable, no volumes code runs.
 // The gate MUST precede the route registration so it wins.
@@ -1969,6 +1986,31 @@ app.get('/metrics', async (c) => {
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'stopped' AND deleted_at IS NULL) AS sandboxes_stopped,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed,
+      -- Cells, separately. aec_sandboxes counts every runtime together, so a
+      -- fleet could go from zero cells to hundreds without a single series
+      -- moving — there is nothing to build a dashboard on.
+      (SELECT count(*)::int FROM ${sbxT}
+        WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL) AS cells_running,
+      -- The durability one. An org with exactly ONE running cell on a host has
+      -- no peer, so its durable writes ride the BUCKET (~90 ms, surviving only
+      -- object storage) instead of the fleet (~4 ms, surviving a lost microVM).
+      -- Same predicate as peerGroups.ts, which drops these groups, and as
+      -- cellPairingWatch.ts, which alerts on them: the alert says WHEN, this
+      -- says HOW MANY, and a dashboard needs the second.
+      (SELECT COALESCE(count(*)::int, 0) FROM (
+         SELECT 1 FROM ${sbxT}
+          WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL
+            AND host_id IS NOT NULL AND org_id IS NOT NULL
+            -- The SAME ten-minute grace cellPairingWatch applies. Without it
+            -- the gauge counts a cell whose partner is still provisioning, so
+            -- it spikes on every pair creation and disagrees with the alert
+            -- about the same fleet at the same instant. Verified against a
+            -- seeded database: a 2-minute-old lone cell made this read 3 while
+            -- the alert reported 2.
+            AND started_at IS NOT NULL
+            AND started_at < NOW() - INTERVAL '10 minutes'
+          GROUP BY host_id, org_id HAVING count(*) = 1
+       ) unpaired) AS cells_unpaired,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
@@ -2230,6 +2272,12 @@ app.get('/metrics', async (c) => {
     `aec_sandboxes{state="stopped"} ${m.sandboxes_stopped ?? 0}`,
     `aec_sandboxes{state="archived"} ${m.sandboxes_archived ?? 0}`,
     `aec_sandboxes{state="failed-start"} ${m.sandboxes_failed ?? 0}`,
+    `# HELP aec_cells_running Running sandboxes on the cell runtime`,
+    `# TYPE aec_cells_running gauge`,
+    `aec_cells_running ${m.cells_running ?? 0}`,
+    `# HELP aec_cells_unpaired Running cells with no peer on their host — their durable writes ride the bucket (~90ms) instead of the fleet (~4ms), surviving object storage only`,
+    `# TYPE aec_cells_unpaired gauge`,
+    `aec_cells_unpaired ${m.cells_unpaired ?? 0}`,
     `# HELP aec_commands Host commands by status`,
     `# TYPE aec_commands gauge`,
     `aec_commands{status="pending"} ${m.commands_pending ?? 0}`,
@@ -2619,6 +2667,10 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
+// only the bucket — and nothing else says so: the sandbox is running, its
+// health check passes, and requests are served. See cellPairingWatch.ts.
+startCellPairingWatch(() => globalLeader.isLeader());
 
 const server = Bun.serve({
   port,
@@ -2896,6 +2948,28 @@ const server = Bun.serve({
         if (authRole !== 'admin' && sbx.orgId !== authOrgId) {
           ws.close(1008, 'forbidden'); return;
         }
+        // CAPABILITY GATE, for the same short-circuit reason as the auth, host
+        // confinement and scope checks above: the upgrade is handled before
+        // app.fetch(), so the runtimeGate middleware in api/sandboxes.ts never
+        // sees it.
+        //
+        // Without this a runtime that declares `pty: false` still gets a root
+        // PTY. Measured on a dev cell: /exec, /files, /snapshots, /fork,
+        // /resize and /volumes all answered 501
+        // runtime_capability_unsupported, and this WebSocket handed over
+        //   root@aec-sandbox:/# echo PTYPROOF_$((6*7))
+        //   PTYPROOF_42
+        // A shell is the most powerful thing this API grants; a runtime that
+        // says it has no terminal must not be the exception that gives one.
+        //
+        // Fails OPEN on an unknown runtime, exactly as runtimeRefusal() does —
+        // a row written by a newer control plane must not lose its terminal.
+        const { runtimeCapabilities } = await import('./runtimes');
+        const caps = runtimeCapabilities(sbx.runtime ?? 'microvm');
+        if (caps && !caps.pty) {
+          ws.close(1008, `runtime '${sbx.runtime}' does not support an interactive terminal`);
+          return;
+        }
         // The CP can't reach the in-VM agent directly — it lives on AF_VSOCK
         // inside Cloud Hypervisor on a sandbox host. So we tunnel through the
         // host-agent's vsock-rpc proxy, using a custom HTTP Upgrade ("aec-pty")
@@ -3126,6 +3200,12 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Flush the REQUEST METER too. It lives in memory and the billing sampler
+  // writes it every 60 s; without this every blue-green swap threw away up to
+  // a minute of billable requests — on a day with a dozen deploys (2026-09-05)
+  // that is a dozen silent gaps in sandbox.requests. Same place as the audit
+  // flush: after the drain, before the pool closes.
+  try { await flushRequestUsage(); } catch {}
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}

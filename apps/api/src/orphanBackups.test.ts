@@ -6,6 +6,7 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
+  backupPrefixesFor,
   classifyBackupObjects, sandboxIdFromBackupKey, selectReapable,
   specFromSizeClasses, ORPHAN_RETENTION_DAYS,
 } from './orphanBackups';
@@ -120,4 +121,19 @@ test('GUARD: adopt proves the org and never takes one from the caller', () => {
   // purge that orphaned the object in the first place.
   expect(/'failed-start'/.test(adopt), "adopt writes a row the failed-start purge will destroy").toBe(false);
   expect(adopt.includes('deleted_at'), 'the adopted row must be a tombstone restore-from-backup accepts').toBe(true);
+});
+
+// THE SCAN LOOKS WHERE HOSTS WROTE, NOT ONLY WHERE THIS CONTROL PLANE WOULD.
+// Dev measured 2026-09-05: PT_S3_PREFIX=dev on the CP, hosts writing prod/backups/
+// on the same bucket — 196 objects, 117 GB, invisible to a scan of dev/backups/.
+test('a prefix hosts reported in backup_s3_key is scanned alongside the control plane\'s own', () => {
+  const got = backupPrefixesFor({ prefix: 'dev' }, ['prod/backups/sbx_01A.tar.zst', 'prod/backups/sbx_01B.tar.zst', null, undefined]);
+  expect(got.sort()).toEqual(['dev/backups/', 'prod/backups/']);
+});
+test('when hosts and control plane agree there is exactly one prefix — nothing is scanned twice', () => {
+  expect(backupPrefixesFor({ prefix: 'prod' }, ['prod/backups/sbx_01A.tar.zst'])).toEqual(['prod/backups/']);
+  expect(backupPrefixesFor({ prefix: '' }, ['backups/sbx_01A.tar.zst'])).toEqual(['backups/']);
+});
+test('a reported key that is not a backups/ object adds no prefix — a stray column value cannot widen the sweep', () => {
+  expect(backupPrefixesFor({ prefix: 'dev' }, ['snapshots/vms/sbx_01A/x', 'garbage', 'prod/backups/'])).toEqual(['dev/backups/']);
 });

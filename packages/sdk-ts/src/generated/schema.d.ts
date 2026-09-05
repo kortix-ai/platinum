@@ -436,6 +436,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes": {
         parameters: {
             query?: never;
@@ -654,6 +670,38 @@ export interface paths {
         get: operations["getV1VolumesIdSnapshots"];
         put?: never;
         post: operations["postV1VolumesIdSnapshots"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Workers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1WorkersName"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1076,10 +1124,72 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/workers/{name}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameActivate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameVersions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
+        Worker: {
+            name: string;
+            /** @description The wrangler `name` of the active version; null before the first activation. */
+            script_name?: string | null;
+            /** @description Active version (16 hex, content-addressed); null before the first activation. */
+            version?: string | null;
+            prefix?: string | null;
+            /** @description Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}. */
+            cells?: unknown;
+        };
+        WorkerVersion: {
+            name: string;
+            script_name: string;
+            /** @description First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version. */
+            version: string;
+            prefix: string;
+            bytes: number;
+        };
+        WorkerActivation: {
+            name: string;
+            script_name: string;
+            version: string;
+            cells: {
+                id?: string;
+                state?: string;
+            }[];
+            /** @description celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place. */
+            restart_required: boolean;
+        };
         ExposedPort: {
             port: number;
             url: string;
@@ -1137,6 +1247,20 @@ export interface components {
             exit_code: number;
             timed_out?: boolean;
         };
+        SandboxLogs: {
+            /** @description The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app. */
+            source: string;
+            /** @description Where that log lives inside the guest. */
+            path: string;
+            /** @description Every source this sandbox's runtime offers, so a client can build its tabs from one call. */
+            sources: string[];
+            /** @description false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty. */
+            exists: boolean;
+            /** @description The last ?tail= lines (default 200, max 2000), oldest first, without line terminators. */
+            lines: string[];
+            /** @description The file has more lines than were returned. */
+            truncated: boolean;
+        };
         SandboxState: {
             id: string;
             name: string | null;
@@ -1157,6 +1281,10 @@ export interface components {
             cpu: number;
             ramMb: number;
             diskGb: number;
+            /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
+            runtime?: string;
+            /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
+            worker?: string | null;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
@@ -2885,6 +3013,8 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 state?: string;
+                runtime?: string;
+                worker?: string;
             };
             header?: never;
             path?: never;
@@ -3123,6 +3253,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdLogs: {
+        parameters: {
+            query?: {
+                source?: string;
+                tail?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxLogs"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -3551,6 +3713,11 @@ export interface operations {
                     inode_quota?: number;
                     /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
                     mount_path?: string;
+                    /**
+                     * @description Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.
+                     * @enum {string}
+                     */
+                    mount_path_policy?: "volume_id";
                     /** @description Local Volume only: pick this sandbox host and attach when it is running. */
                     sandbox_id?: string;
                     /** @description Local Volume only: pin the backing disk to this host. */
@@ -3821,6 +3988,64 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsCheckpointResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1Workers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        workers: components["schemas"]["Worker"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1WorkersName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Worker"];
                 };
             };
             /** @description Unauthorized */
@@ -4996,6 +5221,83 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameActivate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description 16 hex, from POST …/versions */
+                    version: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerActivation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description The built main module (esbuild output), ≤ 32 MiB.
+                     */
+                    bundle: string;
+                    /** @description JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations. */
+                    manifest: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerVersion"];
                 };
             };
             /** @description Unauthorized */

@@ -24,6 +24,7 @@ import { assertJuicefsAttachLimitsInTransaction, JuicefsVolumeLimitError, juicef
 import { canonicalJson, sha256hex } from '../idempotency';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
 import { validateGuestMountPath } from './volumes';
+import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 
 const StableID = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 // The host's stable command identity accepts at most 128 bytes. Failing this
@@ -68,9 +69,8 @@ function operationError(c: any, error: unknown): Response | null {
  * ordinary contention, but map the known constraints rather than leaking a
  * driver error or turning a race into a raw 500. */
 function gitConflictResponse(c: any, error: unknown): Response | null {
-  const dbError = error as { code?: unknown; constraint?: unknown } | null;
-  if (dbError?.code !== '23505') return null;
-  switch (dbError.constraint) {
+  if (!isUniqueViolation(error)) return null;
+  switch (pgConstraintName(error)) {
     case 'juicefs_git_workspaces_project_branch_live_uq':
       return c.json({ error: 'Git project branch is already owned by an active workspace', code: 'juicefs_git_branch_in_use' }, 409);
     case 'juicefs_git_workspaces_sandbox_live_uq':

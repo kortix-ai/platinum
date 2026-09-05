@@ -279,7 +279,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // sandbox without going through resolveSandbox, so do not register ANY of
   // them under that hard scope.
   const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
-  const volumeIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid volume id');
+  const stableIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid resource id');
+  const volumeIdSchema = stableIdSchema;
   // Every mutation requires a caller-owned key. A process-local cache cannot
   // survive an MCP reconnect/restart, so silently generating one here would
   // turn a lost tool response into a duplicate filesystem mutation.
@@ -508,7 +509,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
       + 'use template_list + sandbox_create for richer images.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
       timeout_ms: z.number().int().min(100).max(300_000).default(30_000),
       max_bytes: z.number().int().min(1_000).max(MAX_TEXT_BYTES).optional()
@@ -541,7 +542,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
       + 'python/node template via template_list + sandbox_create for those languages.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional()
         .describe("Language. Omitted → the sandbox's create-time language (server default: python)."),
@@ -578,7 +579,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'bytes per page). A truncated read says how many bytes remain and which offset to pass next. '
       + 'sandbox_id optional (uses the default sandbox if one exists; reading never creates one).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096),
       offset: z.number().int().min(0).max(1_073_741_824).default(0).describe('Byte offset to start from (for paging large files).'),
       limit: z.number().int().min(1).max(MAX_TEXT_BYTES).default(MAX_TEXT_BYTES).describe('Max bytes to return.'),
@@ -684,7 +685,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + '(fs_mkdir first). To move or rename, use run_command with mv. sandbox_id optional '
       + '(uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096),
       // Pre-parse CHARACTER bound (Zod, before the handler runs). The
       // authoritative 5 MB BYTE cap is enforced in-handler below — for utf8 a
@@ -748,7 +749,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'List a directory in a sandbox. Returns name/size/is_dir per entry, capped at 500 entries '
       + 'with the overflow reported. sandbox_id optional (uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096).default('/root'),
     },
     outputSchema: {
@@ -788,7 +789,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + "glob) returning file:line:content. Results are capped — the cap is reported, so narrow "
       + 'the path or pattern rather than paging blindly. sandbox_id optional (uses the default sandbox).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096).default('/root').describe('Directory to search under.'),
       pattern: z.string().min(1).max(512),
       mode: z.enum(['name', 'content']).describe("'name' = glob on filenames; 'content' = regex grep in files."),
@@ -838,7 +839,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + "it's a directory. A missing path is NOT an error — exists:false is returned so you can probe "
       + 'safely. sandbox_id optional (uses the default sandbox if one exists; never creates one).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096),
     },
     outputSchema: {
@@ -887,7 +888,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'needed, and creating a directory that already exists succeeds (not an error). sandbox_id '
       + 'optional (uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096),
     },
     outputSchema: { sandbox_id: z.string(), path: z.string(), created: z.boolean() },
@@ -936,7 +937,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'rootfs directories (deleting them bricks the sandbox on its next boot). To move or rename, '
       + 'use run_command with mv. sandbox_id optional (uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
       path: z.string().min(1).max(4096),
       recurse: z.boolean().default(false).describe('Required to delete a non-empty directory.'),
     },
@@ -1259,7 +1260,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canRegister('manage', 'volume_attach')) server.registerTool('volume_attach', {
     title: 'Attach volume', description: 'Hot-attach a named volume to a running sandbox. Shared Volume subpath and ro/rw mode are enforced at the mount boundary.',
-    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128), mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw'), idempotency_key: idempotencyKeySchema },
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: stableIdSchema, mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw'), idempotency_key: idempotencyKeySchema },
     outputSchema: { attachment: z.union([
       z.object({ id: z.string(), state: z.string(), sandbox_id: z.string(), mount_path: z.string() }).passthrough(),
       z.object({ id: z.string(), attachment_id: z.string(), sandbox_id: z.string(), mount_path: z.string(), state: z.string().optional() }).passthrough(),
@@ -1283,7 +1284,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canRegister('manage', 'volume_detach')) server.registerTool('volume_detach', {
     title: 'Detach volume', description: 'Detach a volume. For Shared Volumes select the exact sandbox and mount path.',
-    inputSchema: { volume_id: volumeIdSchema, sandbox_id: z.string().min(1).max(128).optional(), mount_path: z.string().min(1).max(255).optional(), idempotency_key: idempotencyKeySchema },
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: stableIdSchema.optional(), mount_path: z.string().min(1).max(255).optional(), idempotency_key: idempotencyKeySchema },
     outputSchema: { attachment: z.union([z.object({ id: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
     annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, sandbox_id, mount_path, idempotency_key }) => {
@@ -1365,44 +1366,44 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: {}, outputSchema: { projects: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, async () => { try { const projects = await client.volumes.git.projects.list(); return { content: [text(JSON.stringify(projects, null, 2))], structuredContent: { projects } }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('read')) server.registerTool('volume_git_project_workspaces', {
-    title: 'List Git project workspaces', description: 'List lifecycle projections for one Git project.', inputSchema: { project_id: z.string().min(1).max(128) }, outputSchema: { workspaces: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+    title: 'List Git project workspaces', description: 'List lifecycle projections for one Git project.', inputSchema: { project_id: stableIdSchema }, outputSchema: { workspaces: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ project_id }) => { try { const workspaces = await client.volumes.git.projects.workspaces(project_id); return { content: [text(JSON.stringify(workspaces, null, 2))], structuredContent: { workspaces } }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('read')) server.registerTool('volume_git_project_merges', {
-    title: 'List Git project merges', description: 'List durable merge outcomes, including persisted conflict codes.', inputSchema: { project_id: z.string().min(1).max(128) }, outputSchema: { merges: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+    title: 'List Git project merges', description: 'List durable merge outcomes, including persisted conflict codes.', inputSchema: { project_id: stableIdSchema }, outputSchema: { merges: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ project_id }) => { try { const merges = await client.volumes.git.projects.merges(project_id); return { content: [text(JSON.stringify(merges, null, 2))], structuredContent: { merges } }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('manage')) server.registerTool('volume_git_project_usage_reconcile', {
-    title: 'Reconcile Git project usage', description: 'Queue one durable reconciliation of the project’s hidden canonical Git storage. Fetch the project after the operation settles for tenant-visible logical usage; no repository path or remote is returned.', inputSchema: { project_id: z.string().min(1).max(128), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ project_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+    title: 'Reconcile Git project usage', description: 'Queue one durable reconciliation of the project’s hidden canonical Git storage. Fetch the project after the operation settles for tenant-visible logical usage; no repository path or remote is returned.', inputSchema: { project_id: stableIdSchema, idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ project_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ project_id, idempotency_key }) => { const intent = { project_id }; const key = volumeOperationKey('volume_git_project_usage_reconcile', intent, idempotency_key); try { const result = await client.volumes.git.projects.usage.reconcile(project_id, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_usage_reconcile', intent, key, result); return { content: [text(`Git project usage reconciliation queued for ${project_id} (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('manage')) server.registerTool('volume_git_project_delete', {
     title: 'Delete JuiceFS Git project', description: 'Purge the hidden canonical Git repository after every active or retained workspace is deleted. A host receipt proves quota release.',
-    inputSchema: { project_id: z.string().min(1).max(128), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ project_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
+    inputSchema: { project_id: stableIdSchema, idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ project_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ project_id, idempotency_key }) => { const intent = { project_id }; const key = volumeOperationKey('volume_git_project_delete', intent, idempotency_key); try { const result = await client.volumes.git.projects.delete(project_id, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_delete', intent, key, result); return { content: [text(`Git project delete requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('manage')) server.registerTool('volume_git_workspace_create', {
     title: 'Create JuiceFS Git workspace', description: 'Create one guest project-file export and durable host-side Git workspace; no .git or remote is exposed.',
-    inputSchema: { volume_id: volumeIdSchema, project_id: z.string().min(1).max(128), sandbox_id: z.string().min(1).max(128), branch: z.string().min(1).max(255).optional(), base_commit: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), mount_path: z.string().min(2).max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ workspace_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+    inputSchema: { volume_id: volumeIdSchema, project_id: stableIdSchema, sandbox_id: stableIdSchema, branch: z.string().min(1).max(255).optional(), base_commit: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), mount_path: z.string().min(2).max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ workspace_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, project_id, sandbox_id, branch, base_commit, mount_path, idempotency_key }) => { const intent = { volume_id, project_id, sandbox_id, branch: branch ?? null, base_commit: base_commit ?? null, mount_path: mount_path ?? null }; const key = volumeOperationKey('volume_git_workspace_create', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.create(volume_id, { projectId: project_id, sandboxId: sandbox_id, branch, baseCommit: base_commit, mountPath: mount_path }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_create', intent, key, result); return { content: [text(`Git workspace ${result.workspace_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('read')) server.registerTool('volume_git_workspace_get', {
-    title: 'Get Git workspace', description: 'Read a Git workspace lifecycle projection.', inputSchema: { workspace_id: z.string().min(1).max(128) }, outputSchema: { workspace: z.object({ id: z.string(), state: z.string() }).passthrough() }, annotations: { readOnlyHint: true, idempotentHint: true },
+    title: 'Get Git workspace', description: 'Read a Git workspace lifecycle projection.', inputSchema: { workspace_id: stableIdSchema }, outputSchema: { workspace: z.object({ id: z.string(), state: z.string() }).passthrough() }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ workspace_id }) => { try { const workspace = await client.volumes.git.workspaces.get(workspace_id); return { content: [text(JSON.stringify(workspace, null, 2))], structuredContent: { workspace } }; } catch (e) { return errResult(e); } });
   for (const mode of ['status', 'diff', 'log', 'branches'] as const) {
     if (canVolumeRegister('read')) server.registerTool(`volume_git_workspace_${mode}`, {
-      title: `Read Git workspace ${mode}`, description: `Read sanitized Git ${mode}. Retryable 503 means the bounded host read did not finish; no command receipt or host identifier is exposed.`, inputSchema: { workspace_id: z.string().min(1).max(128) }, outputSchema: { result: z.object({ [mode]: z.string() }).passthrough() }, annotations: { readOnlyHint: true, idempotentHint: true },
+      title: `Read Git workspace ${mode}`, description: `Read sanitized Git ${mode}. Retryable 503 means the bounded host read did not finish; no command receipt or host identifier is exposed.`, inputSchema: { workspace_id: stableIdSchema }, outputSchema: { result: z.object({ [mode]: z.string() }).passthrough() }, annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ workspace_id }) => { try { const result = await client.volumes.git.workspaces[mode](workspace_id); return { content: [text(JSON.stringify(result, null, 2))], structuredContent: { result } }; } catch (e) { return errResult(e); } });
   }
   if (canVolumeRegister('read')) server.registerTool('volume_git_workspace_checkpoints', {
-    title: 'List Git workspace checkpoints', description: 'List immutable checkpoints for a Git workspace.', inputSchema: { workspace_id: z.string().min(1).max(128) }, outputSchema: { checkpoints: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
+    title: 'List Git workspace checkpoints', description: 'List immutable checkpoints for a Git workspace.', inputSchema: { workspace_id: stableIdSchema }, outputSchema: { checkpoints: z.array(z.object({ id: z.string(), state: z.string() }).passthrough()) }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ workspace_id }) => { try { const checkpoints = await client.volumes.git.workspaces.checkpoints.list(workspace_id); return { content: [text(JSON.stringify(checkpoints, null, 2))], structuredContent: { checkpoints } }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('manage')) server.registerTool('volume_git_workspace_checkpoint', {
-    title: 'Checkpoint Git workspace', description: 'Stage and checkpoint guest project files through one durable host-side operation.', inputSchema: { workspace_id: z.string().min(1).max(128), expected_head: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ checkpoint_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+    title: 'Checkpoint Git workspace', description: 'Stage and checkpoint guest project files through one durable host-side operation.', inputSchema: { workspace_id: stableIdSchema, expected_head: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ checkpoint_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ workspace_id, expected_head, message, idempotency_key }) => { const intent = { workspace_id, expected_head: expected_head ?? null, message: message ?? null }; const key = volumeOperationKey('volume_git_workspace_checkpoint', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.checkpoints.create(workspace_id, { expectedHead: expected_head, message }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_checkpoint', intent, key, result); return { content: [text(`Git checkpoint ${result.checkpoint_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('write')) server.registerTool('volume_git_workspace_restore', {
-    title: 'Restore Git workspace checkpoint', description: 'Restore a Git workspace to an immutable checkpoint through one durable host operation.', inputSchema: { workspace_id: z.string().min(1).max(128), checkpoint_id: z.string().min(1).max(128), expected_head: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ checkpoint_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
+    title: 'Restore Git workspace checkpoint', description: 'Restore a Git workspace to an immutable checkpoint through one durable host operation.', inputSchema: { workspace_id: stableIdSchema, checkpoint_id: stableIdSchema, expected_head: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ checkpoint_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ workspace_id, checkpoint_id, expected_head, idempotency_key }) => { const intent = { workspace_id, checkpoint_id, expected_head: expected_head ?? null }; const key = volumeOperationKey('volume_git_workspace_restore', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.restore(workspace_id, checkpoint_id, { expectedHead: expected_head, idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_restore', intent, key, result); return { content: [text(`Git restore ${checkpoint_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('manage')) server.registerTool('volume_git_workspace_delete', {
-    title: 'Delete Git workspace', description: 'Delete or retain a Git workspace only after its attachment fence is satisfied.', inputSchema: { workspace_id: z.string().min(1).max(128), retention_days: z.number().int().min(0).max(365).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
+    title: 'Delete Git workspace', description: 'Delete or retain a Git workspace only after its attachment fence is satisfied.', inputSchema: { workspace_id: stableIdSchema, retention_days: z.number().int().min(0).max(365).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ workspace_id, retention_days, idempotency_key }) => { const intent = { workspace_id, retention_days: retention_days ?? null }; const key = volumeOperationKey('volume_git_workspace_delete', intent, idempotency_key); try { const result = await client.volumes.git.workspaces.delete(workspace_id, { retentionDays: retention_days, idempotencyKey: key }); retainVolumeOperationKey('volume_git_workspace_delete', intent, key, result); return { content: [text(`Git workspace delete requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
   if (canVolumeRegister('write')) server.registerTool('volume_git_project_merge', {
-    title: 'Merge Git project branch', description: 'Request one durable host-side Git project merge; inspect project merges for persisted conflict results.', inputSchema: { project_id: z.string().min(1).max(128), source_branch: z.string().min(1).max(255), target_branch: z.string().min(1).max(255), expected_target: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ merge_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
+    title: 'Merge Git project branch', description: 'Request one durable host-side Git project merge; inspect project merges for persisted conflict results.', inputSchema: { project_id: stableIdSchema, source_branch: z.string().min(1).max(255), target_branch: z.string().min(1).max(255), expected_target: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ merge_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ project_id, source_branch, target_branch, expected_target, message, idempotency_key }) => { const intent = { project_id, source_branch, target_branch, expected_target: expected_target ?? null, message: message ?? null }; const key = volumeOperationKey('volume_git_project_merge', intent, idempotency_key); try { const result = await client.volumes.git.projects.merge(project_id, { sourceBranch: source_branch, targetBranch: target_branch, expectedTarget: expected_target, message }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_merge', intent, key, result); return { content: [text(`Git merge ${result.merge_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return errResult(e); } });
 
   if (canVolumeRegister('read')) server.registerTool('volume_files_list', {
@@ -1673,7 +1674,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'The service must be listening on that port inside the sandbox first (and remember: '
       + 'processes started by run_command die when the command returns — use setsid).',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).describe('Sandbox running the service — from sandbox_create, sandbox_list, or the sandbox_id echoed by run_command.'),
+      sandbox_id: stableIdSchema.describe('Sandbox running the service — from sandbox_create, sandbox_list, or the sandbox_id echoed by run_command.'),
       port: z.number().int().min(1).max(65_535),
       public: z.boolean().default(false),
       ttl_seconds: z.number().int().min(1).max(2_592_000).optional(),
@@ -1716,7 +1717,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'preview URLs for that port. Idempotent — unexposing a port that was never exposed still '
       + 'succeeds. Does NOT start a stopped sandbox.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).describe('Sandbox the port belongs to — from sandbox_create, sandbox_list, or a run_command result.'),
+      sandbox_id: stableIdSchema.describe('Sandbox the port belongs to — from sandbox_create, sandbox_list, or a run_command result.'),
       port: z.number().int().min(1).max(65_535),
     },
     outputSchema: { sandbox_id: z.string(), port: z.number().int(), unexposed: z.boolean() },
@@ -1762,7 +1763,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'stops working while other clients keep theirs. Use this to kill a token that got shared by '
       + 'mistake. Does NOT start a stopped sandbox.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).describe('Sandbox the exposure belongs to.'),
+      sandbox_id: stableIdSchema.describe('Sandbox the exposure belongs to.'),
       token: z.string().min(1).max(512).describe('The preview-URL token to kill.'),
       reason: z.string().max(256).optional().describe('Optional audit note for why the token was revoked.'),
     },
@@ -1795,7 +1796,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'allow_all clears the policy (all outbound permitted — the default). CIDRs are IPv4, e.g. '
       + '10.0.0.0/8.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).describe('Sandbox to apply the policy to.'),
+      sandbox_id: stableIdSchema.describe('Sandbox to apply the policy to.'),
       policy: z.discriminatedUnion('action', [
         z.object({ action: z.literal('block_all') })
           .describe('Cut ALL outbound network from the sandbox.'),
@@ -2031,7 +2032,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + "taken by another binding, or this sandbox's egress policy cannot carry a credential at all). "
       + 'Also reports the hostnames that are reachable BECAUSE of these bindings.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).optional()
+      sandbox_id: stableIdSchema.optional()
         .describe('Sandbox to inspect — from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
     },
     outputSchema: {
@@ -2092,7 +2093,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'sandbox can read the credential — but anything running in it can SPEND the credential '
       + 'against every host on the allowlist. Check that list with secret_get first.',
     inputSchema: {
-      sandbox_id: z.string().min(1).max(128).describe('Sandbox that will be allowed to spend the secret.'),
+      sandbox_id: stableIdSchema.describe('Sandbox that will be allowed to spend the secret.'),
       secret: z.string().min(1).max(128).describe('Secret id (sec_…) or its name — from secret_list.'),
       // `alias` is the name the API uses; `env_name` is the spelling this tool
       // shipped with and still answers to, so a session holding the old schema

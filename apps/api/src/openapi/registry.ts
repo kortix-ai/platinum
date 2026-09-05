@@ -36,6 +36,36 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  Worker: {
+    type: 'object',
+    description: "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
+    properties: {
+      name: { type: 'string' },
+      script_name: { type: ['string', 'null'], description: 'The wrangler `name` of the active version; null before the first activation.' },
+      version: { type: ['string', 'null'], description: 'Active version (16 hex, content-addressed); null before the first activation.' },
+      prefix: { type: ['string', 'null'] },
+      cells: { description: 'Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}.' },
+    },
+    required: ['name'],
+  },
+  WorkerVersion: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' }, script_name: { type: 'string' },
+      version: { type: 'string', description: 'First 16 hex of sha256(bundle) — celld\'s own version id; the same bundle is the same version.' },
+      prefix: { type: 'string' }, bytes: { type: 'integer' },
+    },
+    required: ['name', 'script_name', 'version', 'prefix', 'bytes'],
+  },
+  WorkerActivation: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' }, script_name: { type: 'string' }, version: { type: 'string' },
+      cells: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, state: { type: 'string' } } } },
+      restart_required: { type: 'boolean', description: 'celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.' },
+    },
+    required: ['name', 'script_name', 'version', 'cells', 'restart_required'],
+  },
   ExposedPort: {
     type: 'object',
     properties: {
@@ -98,6 +128,18 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['stdout', 'stderr', 'stdout_offset', 'stderr_offset', 'stdout_dropped', 'stderr_dropped', 'running', 'exit_code'],
   },
+  SandboxLogs: {
+    type: 'object',
+    properties: {
+      source: { type: 'string', description: 'The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app.' },
+      path: { type: 'string', description: 'Where that log lives inside the guest.' },
+      sources: { type: 'array', items: { type: 'string' }, description: "Every source this sandbox's runtime offers, so a client can build its tabs from one call." },
+      exists: { type: 'boolean', description: 'false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty.' },
+      lines: { type: 'array', items: { type: 'string' }, description: 'The last ?tail= lines (default 200, max 2000), oldest first, without line terminators.' },
+      truncated: { type: 'boolean', description: 'The file has more lines than were returned.' },
+    },
+    required: ['source', 'path', 'sources', 'exists', 'lines', 'truncated'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -121,6 +163,8 @@ export const COMPONENTS: Record<string, JSON> = {
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
+      runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
+      worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
@@ -626,6 +670,18 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/workers/{name}/versions': {
+    type: 'object',
+    description: 'multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.',
+    properties: {
+      bundle: { type: 'string', format: 'binary', description: 'The built main module (esbuild output), ≤ 32 MiB.' },
+      manifest: { type: 'string', description: 'JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations.' },
+    },
+    required: ['bundle', 'manifest'],
+  },
+  'POST /v1/workers/{name}/activate': {
+    type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
+  },
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
@@ -653,6 +709,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.' },
       inode_quota: { type: 'integer', minimum: 1, maximum: 100000000, description: 'Required for driver=juicefs; the logical inode hard quota.' },
       mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
+      mount_path_policy: { type: 'string', enum: ['volume_id'], description: 'Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.' },
       sandbox_id: { type: 'string', description: 'Local Volume only: pick this sandbox host and attach when it is running.' },
       host_id: { type: 'string', description: 'Local Volume only: pin the backing disk to this host.' },
     },
@@ -886,6 +943,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
+  'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{id}/files': 'application/octet-stream',
 };
 
@@ -895,6 +953,10 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
+  'GET /v1/workers/{name}': { '200': ref('Worker') },
+  'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
+  'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'POST /v1/volumes': {
     '201': ref('VolumeCreateResponse'), '207': ref('VolumeCreateResponse'),
@@ -1013,6 +1075,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
+  'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {
       type: 'object',
@@ -1195,7 +1258,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
   ],
   'GET /v1/sandboxes': [
-    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'),
+    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/volumes': [q('include_deleted'), q('include_deleting')],
   'GET /v1/volumes/by-name': [q('name', 'string', true)],
@@ -1212,6 +1275,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/sandboxes/{id}/files/mkdir': [q('path', 'string', true), q('mode')],
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
+  'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),

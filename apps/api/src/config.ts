@@ -629,6 +629,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
   'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
   'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
+  // Per REQUEST, not per second — the unit a cell runtime is billed in. A
+  // hibernated cell burns no CPU and no RAM, so cpu/ram/storage all meter it at
+  // zero while it serves traffic; this is the only unit that charges for what it
+  // actually does. Default 0 so enabling the path bills NOTHING until an
+  // operator sets a price deliberately: a default that silently started charging
+  // every org on deploy is not a default, it is an incident.
+  'pricing.requests_micros':         { type: 'number', default: 0,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per request served by a cell runtime (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per request') },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
   // NOT change live billing — they drive the read-only pricing/margin view.
   // Reference rates seeded from a representative market competitor (2026):
@@ -778,6 +785,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
   'flags.promotions': { type: 'boolean', default: false, category: 'flags', description: 'Promo-code redemption (/v1/billing/promotions/redeem). OFF = redemption is closed (404) though admins may still create campaigns. A promo grants FIXED prepaid wallet credit, once per org, within the campaign window.' },
+  // The `cell` runtime (celld durable objects). OFF by default, and the default
+  // is the point: `cell` is status:'available' in the registry and every host
+  // with PT_S3_* advertises the `isolate` runner, so without this flag a deploy
+  // would make cells creatable the moment anyone built a template named
+  // pt-celld — a gate by accident rather than by design.
+  //
+  // It has never run on a real Platinum host. Turn this on deliberately, per
+  // environment, after it has.
+  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
@@ -1079,6 +1095,7 @@ export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
+  REQUESTS_PRICE:   'pricing.requests_micros',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
@@ -1098,6 +1115,7 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
   SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',

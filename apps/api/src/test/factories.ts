@@ -121,12 +121,12 @@ export async function makeSandbox(
   // the per-user billing tables, so an entire writer went unexercised while
   // firing on the very first real settlement.
   // `diskGb` is settable so storage metering can actually be driven.
-  opts: { id?: string; state?: string; billedThrough?: string; createdBy?: string | null; diskGb?: number } = {},
+  opts: { id?: string; state?: string; billedThrough?: string; createdBy?: string | null; diskGb?: number; runtime?: string } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('sbx_test');
-  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at)
+  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at, runtime)
            VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512,
-                   ${opts.diskGb ?? 2}, ${opts.createdBy ?? null}, now())`;
+                   ${opts.diskGb ?? 2}, ${opts.createdBy ?? null}, now(), ${opts.runtime ?? 'microvm'})`;
   // Seed the metering watermark, exactly as POST /v1/sandboxes does. The sampler
   // INNER JOINs this table (it is the billing anchor), so a sandbox without a
   // watermark is invisible to billing — which is the correct production behaviour
@@ -173,5 +173,12 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // its fixture org.
   await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
+  // AGAIN, immediately before the org row. The first delete above runs before
+  // fifteen others, and an in-process audit writer flushing a late event for
+  // this org — the org-delete audit itself — can land in that window. Measured
+  // once the merged tree ran everything in one process: auth.orgdelete.int
+  // raised 23503 on this exact row while passing alone. Idempotent, so it is
+  // free when nothing raced.
+  await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

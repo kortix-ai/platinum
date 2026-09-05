@@ -46,5 +46,5 @@ export const apiCommand = defineCommand({
     const res = await ctx.client.request(method, path, { query, body });
     // Arbitrary shapes → JSON by default (a table would truncate); honour -o yaml.
     render(res, ctx.output === 'yaml' ? 'yaml' : 'json');
-  }),
+  }, { resourceIds: false }),
 });

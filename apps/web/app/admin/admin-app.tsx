@@ -1101,6 +1101,12 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
           <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
+          ${/* runner kinds the host advertised on heartbeat — what the scheduler
+               gates a runtime's placement on. Absent means an agent older than
+               the field, which the CP treats as microvm-only. */
+            Array.isArray(h.metadata?.runnerKinds) && h.metadata.runnerKinds.length
+              ? html`<div class="text-[10px] text-zinc-500 mt-0.5" title="runner kinds advertised on heartbeat — the scheduler places a runtime only where its runner is">runs ${h.metadata.runnerKinds.join(' · ')}</div>`
+              : null}
         </div>
         <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
       </div>
@@ -1252,6 +1258,7 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
       <td class="text-zinc-500">${s.orgId.slice(0, 12)}</td>
       <td><${Badge} state=${s.state} /></td>
       <td class="text-zinc-300 tabular-nums text-[11px]">${s.cpu}c·${(s.ramMb/1024).toFixed(1)}g${s.gpus?`·${s.gpus}gpu`:''}</td>
+      <td class="text-violet-300 font-mono text-[11px]" title="the Worker this cell boots from (runtime cell)">${s.worker || '—'}</td>
       <td class="text-zinc-300 text-[11px]">${s.internalIp || '—'}</td>
       <td class="text-zinc-500 text-[11px]">${ageStr(s.createdAt)}</td>
       <td class="px-3">
@@ -1300,7 +1307,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
           <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-                <th>id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="text-right">actions</th>
+                <th>id</th><th>org</th><th>state</th><th>spec</th><th>worker</th><th>ip</th><th>age</th><th class="text-right">actions</th>
               </tr></thead>
               <tbody class="divide-y divide-zinc-900">${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
             </table>
@@ -2691,7 +2698,7 @@ const BillingView = ({ token }) => {
   // whole day's GROUP BY 120 times an hour. The server also caches and
   // single-flights it now (analyticsCache.ts); this halves the work again.
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
@@ -2703,13 +2710,14 @@ const BillingView = ({ token }) => {
           <div class="table-scroll">
           <table class="w-full text-xs data-table">
             <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>usd</th>
+              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>requests</th><th>usd</th>
             </tr></thead>
             <tbody class="divide-y divide-zinc-900">${rows.map((b, i) => html`
               <tr key=${i}>
                 <td class="text-zinc-300 font-mono">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.cpuSeconds || b.cpu_seconds || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.ramMbSeconds || b.ram_mb_seconds || 0).toLocaleString()}</td>
+                <td class="tabular-nums text-zinc-300">${Number(b.requests || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
               </tr>`)}</tbody></table></div>`}
     </div>`;
@@ -2724,7 +2732,26 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
       cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
       theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
     });
-    const fit = new FitAddon.FitAddon();
+    // The IMPORTED class, not `FitAddon.FitAddon`.
+    //
+    // This read `new FitAddon.FitAddon()`, which is correct only against the
+    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
+    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
+    // Here the identifier resolves to the module-scope `import { FitAddon }`
+    // instead, which IS the class, so `.FitAddon` is undefined and this threw
+    //
+    //   TypeError: FitAddon.FitAddon is not a constructor
+    //
+    // inside useEffect, on every attempt to open a compute unit's terminal from
+    // the admin panel. An effect that throws is not caught by rendering: React
+    // unmounts the tree, and /admin has no error boundary, so the whole page
+    // went to "This page couldn't load" rather than the modal failing.
+    //
+    // The window shim on line ~50 stays — dashboard/page.tsx and
+    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
+    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
+    // file simply has the real import in scope and should use it.
+    const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(containerRef.current);
     fit.fit();
