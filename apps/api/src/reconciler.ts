@@ -2155,8 +2155,10 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         const checkpointStage = typeof row.expected?.checkpointStage === 'string' ? row.expected.checkpointStage : null;
         const checkpointLeaseId = typeof row.expected?.checkpointLeaseId === 'string' ? row.expected.checkpointLeaseId : null;
         if (checkpointStage === 'quiesce' || checkpointStage === 'resume') {
+          const historicalDeletedCheckpoint = checkpointStage === 'resume'
+            && (row.expected?.historicalDeletedCheckpoint === true || row.payload?.historicalDeletedCheckpoint === true);
           const deletedCheckpointWriter = checkpointStage === 'resume'
-            && (row.expected?.checkpointDeletedAttachment === true || row.payload?.checkpointDeletedAttachment === true);
+            && (historicalDeletedCheckpoint || row.expected?.checkpointDeletedAttachment === true || row.payload?.checkpointDeletedAttachment === true);
           const expectedCommand = checkpointStage === 'quiesce'
             ? 'volume.juicefs_checkpoint_quiesce' : 'volume.juicefs_checkpoint_resume';
           if (!checkpointLeaseId || commandOp !== expectedCommand) {
@@ -2168,8 +2170,15 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           // holds its bind export RO; a proven resume merely clears the child
           // command fence.  Any ambiguous/manual outcome is handled above and
           // intentionally leaves both the guest and checkpoint parent fenced.
+          const absenceProven = historicalDeletedCheckpoint && done
+            && (safeResult as Record<string, unknown> | null)?.attachmentAbsent === true;
+          if (historicalDeletedCheckpoint && done && !absenceProven) {
+            await fenceLifecycleCompletion('historical checkpoint resume requires authenticated attachment absence');
+            return;
+          }
           const applied = await tx.update(volumeAttachments).set({
             state: deletedCheckpointWriter ? 'detached' : 'attached', operationCommandId: null,
+            ...(absenceProven ? { checkpointLeaseId: null } : {}),
             error: done ? null : failure, updatedAt: new Date(),
           }).where(and(
             eq(volumeAttachments.id, row.attachment_id),

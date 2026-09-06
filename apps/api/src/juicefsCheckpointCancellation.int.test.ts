@@ -154,6 +154,22 @@ dbTest('manual quiesce cancellation waits for exact resume and makes the failed 
   expect(deletion.status).toBe(202);
 });
 
+dbTest('a failed live checkpoint cannot masquerade as a historical tombstone', async () => {
+  const seeded = await seedCheckpoint();
+  await pg`UPDATE juicefs_volume_operations SET state = 'failed', result = ${pg.json({
+    checkpointCloneOutcome: 'failed', checkpointFailure: 'checkpoint_quiesce_failed',
+  })} WHERE id = ${seeded.parentId}`;
+  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
+  });
+  expect(response.status).toBe(409);
+  const [resumes] = await pg`SELECT count(*)::int AS n FROM juicefs_volume_operations
+    WHERE volume_id = ${seeded.volumeId} AND expected->>'checkpointStage' = 'resume'`;
+  expect(resumes.n).toBe(0);
+  const [parent] = await pg`SELECT state, command_id, manual_required_at FROM juicefs_volume_operations WHERE id = ${seeded.parentId}`;
+  expect(parent).toMatchObject({ state: 'failed', command_id: null });
+});
+
 for (const existingCancellation of [false, true]) {
   dbTest(`cancellation recovers the same interrupted ${existingCancellation ? 'cancellation' : 'normal'} resume receipt`, async () => {
     const seeded = await seedCheckpoint();

@@ -5,9 +5,195 @@ import { enqueueHostCommand } from './hostCommandPolicy';
 import { juicefsRecoveryHostSqlGate, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { wakeHost } from './commandWake';
+import { ulid } from 'ulid';
+import { canonicalJson, sha256hex } from './idempotency';
+
+/** Resume the one historical checkpoint barrier whose CP rows were already
+ * tombstoned by an older delete path. This is intentionally separate from the
+ * live checkpoint dispatcher: it never reopens or publishes the failed parent.
+ */
+export async function resumeHistoricalDeletedCheckpoint(checkpointId: string) {
+  return db.transaction(async (tx) => {
+    // Find only the immutable org identity first, then take the same org ->
+    // volume -> attachment -> operation order as normal recovery.  Taking the
+    // parent row lock before the advisory org lock inverts that order against
+    // checkpoint completion.
+    const [candidate] = await tx.select({ orgId: juicefsVolumeOperations.orgId }).from(juicefsVolumeOperations)
+      .where(eq(juicefsVolumeOperations.id, checkpointId)).limit(1);
+    if (candidate) await lockJuicefsVolumeOrgInTransaction(tx, candidate.orgId);
+    const [parent] = await tx.select().from(juicefsVolumeOperations).where(and(
+      eq(juicefsVolumeOperations.id, checkpointId), eq(juicefsVolumeOperations.kind, 'checkpoint'),
+      eq(juicefsVolumeOperations.state, 'failed'), isNull(juicefsVolumeOperations.commandId),
+      sql`${juicefsVolumeOperations.manualResolution} = 'attachment_transport'`,
+    )).limit(1).for('update');
+    const expected = (parent?.expected ?? {}) as Record<string, unknown>;
+    const [volume] = parent?.volumeId ? await tx.select().from(volumes).where(and(eq(volumes.id, parent.volumeId), eq(volumes.orgId, parent.orgId), eq(volumes.driver, 'juicefs'), sql`${volumes.deletedAt} IS NOT NULL`)).limit(1).for('update') : [];
+    const [snapshot] = parent?.snapshotId && volume ? await tx.select().from(volumeSnapshots).where(and(
+      eq(volumeSnapshots.id, parent.snapshotId), eq(volumeSnapshots.orgId, parent.orgId),
+      eq(volumeSnapshots.volumeId, volume.id), eq(volumeSnapshots.driver, 'juicefs'),
+      sql`${volumeSnapshots.deletedAt} IS NOT NULL`,
+    )).limit(1).for('update') : [];
+    const fingerprint = await readyJuicefsConfigFingerprint();
+    if (!parent || !volume || !snapshot || !fingerprint || volume.storageConfigFingerprint !== fingerprint
+      || expected.volumeId !== volume.id || expected.volumeGeneration !== volume.generation
+      || expected.sourceGeneration !== snapshot.sourceGeneration) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'historical checkpoint tombstones no longer match');
+    }
+    // A newer checkpoint publication belongs to a distinct volume lineage.
+    // Tombstoning clears the mutable current-operation pointers, so prove that
+    // no later successful publication replaced this failed parent instead of
+    // trying to resurrect its cleared pointer.
+    const [newerPublication] = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+      eq(juicefsVolumeOperations.kind, 'checkpoint'), eq(juicefsVolumeOperations.volumeId, volume.id),
+      sql`${juicefsVolumeOperations.createdAt} > ${parent.createdAt.toISOString()}`,
+      sql`(${juicefsVolumeOperations.state} = 'succeeded' OR ${juicefsVolumeOperations.result}->>'checkpointCloneOutcome' = 'succeeded')`,
+    )).limit(1).for('update');
+    if (newerPublication) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'a newer checkpoint publication owns this deleted volume lineage');
+    }
+    const children = await tx.select().from(juicefsVolumeOperations).where(and(
+      eq(juicefsVolumeOperations.kind, 'quiesce'), eq(juicefsVolumeOperations.volumeId, volume.id),
+      eq(juicefsVolumeOperations.orgId, parent.orgId),
+      sql`${juicefsVolumeOperations.expected}->>'checkpointLeaseId' = ${parent.id}`,
+      sql`${juicefsVolumeOperations.expected}->>'checkpointStage' = 'quiesce'`,
+      eq(juicefsVolumeOperations.manualResolution, 'attachment_transport'),
+    )).orderBy(juicefsVolumeOperations.createdAt).limit(2).for('update');
+    const child = children.length === 1 ? children[0] : undefined;
+    const [attachment] = child?.attachmentId ? await tx.select().from(volumeAttachments).where(and(
+      eq(volumeAttachments.id, child.attachmentId), eq(volumeAttachments.volumeId, volume.id), eq(volumeAttachments.hostId, child.hostId!),
+      eq(volumeAttachments.attachEpoch, Number((child.expected as Record<string, unknown>)?.attachEpoch)),
+      sql`${volumeAttachments.detachedAt} IS NOT NULL`, eq(volumeAttachments.state, 'detached'),
+    )).limit(1).for('update') : [];
+    const childExpected = (child?.expected ?? {}) as Record<string, unknown>;
+    // Legacy quiesce rows predate namespaceFingerprint. Its complete absence
+    // is compatible only because the authenticated status receipt and current
+    // ready bootstrap/volume binding below independently prove this namespace.
+    // Any present value remains an exact, fail-closed equality fence.
+    const childFingerprintAbsent = !Object.hasOwn(childExpected, 'namespaceFingerprint');
+    if (!child || !attachment || !child.hostId || !child.commandId
+      || childExpected.volumeId !== volume.id || childExpected.attachmentId !== attachment.id
+      || childExpected.sandboxId !== attachment.sandboxId || childExpected.mountPath !== attachment.mountPath
+      || childExpected.subpath !== attachment.subpath || childExpected.mode !== attachment.mode
+      || String(childExpected.quotaBytes) !== String(volume.sizeGb * JUICEFS_GIB)
+      || String(childExpected.inodeQuota) !== String(volume.inodeQuota)
+      || String(childExpected.volumeGeneration) !== String(volume.generation)
+      || String(childExpected.attachEpoch) !== String(attachment.attachEpoch)
+      || childExpected.checkpointLeaseId !== parent.id || childExpected.checkpointStage !== 'quiesce'
+      || (!childFingerprintAbsent && childExpected.namespaceFingerprint !== fingerprint)) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'original checkpoint child, detached lease, or host is unavailable');
+    }
+    const [oldCommand] = await tx.select().from(hostCommands).where(and(eq(hostCommands.id, child.commandId), eq(hostCommands.hostId, child.hostId))).limit(1);
+    const oldResult = (oldCommand?.result ?? {}) as Record<string, unknown>;
+    if (!oldCommand || oldCommand.status !== 'done' || oldCommand.op !== 'volume.juicefs_status'
+      || (oldCommand.payload as Record<string, unknown>)?.operationId !== child.id
+      || oldResult.operationId !== child.id || oldResult.commandOp !== 'volume.juicefs_checkpoint_quiesce'
+      || oldResult.state !== 'manual_required' || oldResult.resolution !== 'attachment_transport'
+      || oldResult.organizationId !== parent.orgId || oldResult.volumeId !== volume.id || oldResult.attachmentId !== attachment.id
+      || String(oldResult.volumeGeneration) !== String(volume.generation) || String(oldResult.attachEpoch) !== String(attachment.attachEpoch)
+      || oldResult.namespaceFingerprint !== fingerprint || oldResult.checkpointLeaseId !== parent.id
+      // A status receipt for the original quiesce deliberately has no resume
+      // child identity.  A non-null value is evidence for a later resume and
+      // must never be accepted as this historical barrier.
+      || oldResult.quiesceOperationId != null) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'original checkpoint child receipt identity changed');
+    }
+    const [existing] = await tx.select().from(juicefsVolumeOperations).where(and(
+      eq(juicefsVolumeOperations.kind, 'quiesce'), eq(juicefsVolumeOperations.volumeId, volume.id),
+      sql`${juicefsVolumeOperations.expected}->>'checkpointStage' = 'resume'`,
+      sql`${juicefsVolumeOperations.expected}->>'checkpointLeaseId' = ${parent.id}`,
+      sql`${juicefsVolumeOperations.expected}->>'quiesceOperationId' = ${child.id}`,
+    )).limit(1).for('update');
+    const existingExpected = (existing?.expected ?? {}) as Record<string, unknown>;
+    if (existing && (existing.orgId !== parent.orgId || existing.attachmentId !== attachment.id || existing.hostId !== child.hostId
+      || existingExpected.historicalDeletedCheckpoint !== true || existingExpected.volumeId !== volume.id
+      || existingExpected.attachmentId !== attachment.id || existingExpected.sandboxId !== attachment.sandboxId
+      || existingExpected.mountPath !== attachment.mountPath || existingExpected.subpath !== attachment.subpath
+      || existingExpected.mode !== attachment.mode || String(existingExpected.quotaBytes) !== String(volume.sizeGb * JUICEFS_GIB)
+      || String(existingExpected.inodeQuota) !== String(volume.inodeQuota) || String(existingExpected.volumeGeneration) !== String(volume.generation)
+      || String(existingExpected.attachEpoch) !== String(attachment.attachEpoch) || existingExpected.namespaceFingerprint !== fingerprint)) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'historical checkpoint resume identity changed');
+    }
+    // A completed historical resume cleared the exact old lease. Return that
+    // durable child before checking dispatch-only lease/host availability.
+    if (existing?.commandId) return { operationId: existing.id, commandId: existing.commandId, hostId: existing.hostId!, replayed: true };
+    const [host] = await tx.select().from(hosts).where(and(eq(hosts.id, child.hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`, juicefsRecoveryHostSqlGate(fingerprint))).limit(1).for('update');
+    if (!host || attachment.checkpointLeaseId !== parent.id) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'original checkpoint detached lease or host is unavailable');
+    }
+    if (attachment.operationCommandId && attachment.operationCommandId !== child.commandId) {
+      const [newerCommand] = await tx.select({ status: hostCommands.status }).from(hostCommands).where(eq(hostCommands.id, attachment.operationCommandId)).limit(1);
+      if (!newerCommand || newerCommand.status !== 'failed') throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'a newer attachment command still owns the lease');
+    }
+    const resumeId = existing?.id ?? `jfop_${ulid()}`;
+    const resumePayload = { attachmentId: attachment.id, volumeId: volume.id, sandboxId: attachment.sandboxId, mountPath: attachment.mountPath,
+      subpath: attachment.subpath, mode: attachment.mode, quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota,
+      volumeGeneration: volume.generation, attachEpoch: attachment.attachEpoch, checkpointLeaseId: parent.id, quiesceOperationId: child.id,
+      namespaceFingerprint: volume.storageConfigFingerprint, organizationId: volume.orgId, operationId: resumeId, historicalDeletedCheckpoint: true };
+    const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_checkpoint_resume', payload: resumePayload }, tx);
+    if (existing) await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: existing.attempt + 1, error: null, updatedAt: new Date() }).where(and(eq(juicefsVolumeOperations.id, existing.id), isNull(juicefsVolumeOperations.commandId)));
+    else await tx.insert(juicefsVolumeOperations).values({ id: resumeId, orgId: parent.orgId, volumeId: volume.id, attachmentId: attachment.id, hostId: host.id,
+      kind: 'quiesce', idempotencyKey: `historical-checkpoint-resume:${parent.id}:${attachment.id}:${attachment.attachEpoch}`, requestHash: sha256hex(canonicalJson(resumePayload)),
+      expected: { ...resumePayload, checkpointStage: 'resume' }, state: 'dispatched', commandId, attempt: 1 });
+    await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, attachment.id), eq(volumeAttachments.checkpointLeaseId, parent.id), eq(volumeAttachments.state, 'detached')));
+    return { operationId: resumeId, commandId, hostId: host.id, replayed: false };
+  }).then(result => { wakeHost(result.hostId); return result; });
+}
 
 export class JuicefsOperationRecoveryError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
+}
+
+/**
+ * Re-drive the original sandbox.delete receipt after a lost/failed host
+ * delivery.  This is deliberately not a new destructive admission: the
+ * tombstone, host, and command identity are the authority, and the same queue
+ * row (therefore the same host-side idempotency key) is returned on replay.
+ */
+export async function retryDeletedSandboxCleanup(sandboxId: string) {
+  return db.transaction(async (tx) => {
+    const [sandbox] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
+    const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
+    if (!sandbox) return refuse('sandbox_not_found', 'sandbox not found');
+    if (!sandbox.deletedAt || !['stopping', 'deleted'].includes(sandbox.state) || !sandbox.hostId) {
+      return refuse('sandbox_cleanup_not_admitted', 'only a deleted sandbox with its original host can be retried');
+    }
+    const [owner] = await tx.select().from(hostCommands).where(and(
+      eq(hostCommands.sandboxId, sandbox.id), eq(hostCommands.hostId, sandbox.hostId), eq(hostCommands.op, 'sandbox.delete'),
+      sql`${hostCommands.payload}->>'sandboxId' = ${sandbox.id}`,
+    )).orderBy(hostCommands.createdAt).limit(1).for('update');
+    if (!owner) return refuse('sandbox_cleanup_owner_missing', 'the original sandbox.delete receipt is missing');
+    if (owner.status === 'pending' || owner.status === 'in_progress') return { commandId: owner.id, hostId: owner.hostId, replayed: true };
+    if (owner.status === 'done' && (owner.payload as Record<string, unknown>)?.recoveryRetry) {
+      return { commandId: owner.id, hostId: owner.hostId, replayed: true, completed: true };
+    }
+    if (!['failed', 'done'].includes(owner.status)) return refuse('sandbox_cleanup_owner_invalid', 'the original cleanup receipt is not retryable');
+
+    // A reused sandbox id or a later lifecycle command is never allowed to
+    // share this destructive receipt.  Do not infer incarnation from state.
+    const newer = await tx.select({ id: hostCommands.id, op: hostCommands.op }).from(hostCommands).where(and(
+      eq(hostCommands.sandboxId, sandbox.id), sql`${hostCommands.createdAt} > ${owner.createdAt.toISOString()}`,
+      sql`${hostCommands.op} <> 'sandbox.delete'`,
+    )).limit(1);
+    if (newer.length) return refuse('sandbox_cleanup_lineage_changed', 'a newer sandbox lifecycle receipt owns this id');
+    const conflicting = await tx.select({ id: hostCommands.id, op: hostCommands.op }).from(hostCommands).where(and(
+      eq(hostCommands.sandboxId, sandbox.id), sql`${hostCommands.status} IN ('pending', 'in_progress')`,
+      sql`${hostCommands.op} <> 'sandbox.delete'`,
+    )).limit(1);
+    if (conflicting.length) return refuse('sandbox_cleanup_conflict', 'another host command is active for this sandbox');
+    const [updated] = await tx.update(hostCommands).set({
+      status: 'pending', pickedAt: null, ackedAt: null, finishedAt: null, result: null,
+      errorMessage: null, attempts: owner.attempts + 1,
+      // Preserve the terminal receipt: a CP-side done callback can be lost
+      // before the host tombstone is observed. The host command remains the
+      // durable lineage, while this nested record prevents recovery from
+      // erasing the earlier result.
+      payload: { ...(owner.payload as Record<string, unknown>), recoveryRetry: {
+        priorStatus: owner.status, priorResult: owner.result, priorError: owner.errorMessage, requestedAt: new Date().toISOString(),
+      } },
+    }).where(and(eq(hostCommands.id, owner.id), eq(hostCommands.status, owner.status))).returning({ id: hostCommands.id });
+    if (!updated) return refuse('sandbox_cleanup_changed', 'cleanup receipt changed during recovery admission');
+    return { commandId: updated.id, hostId: owner.hostId, replayed: false };
+  }).then(result => { wakeHost(result.hostId); return result; });
 }
 
 /** An operator resumes the original receipt and owning host. Minting a new

@@ -22,7 +22,7 @@ import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
 import { wakeHost } from '../commandWake';
 import { publicJuicefsOperation } from './volumes';
-import { JuicefsOperationRecoveryError, resumeJuicefsOperation, resumeManualCheckpointCancellation } from '../juicefsOperationRecovery';
+import { JuicefsOperationRecoveryError, resumeHistoricalDeletedCheckpoint, resumeJuicefsOperation, resumeManualCheckpointCancellation } from '../juicefsOperationRecovery';
 import { cancelUnmaterializedJuicefsCreate } from '../juicefsUnmaterializedCreate';
 import { dispatchPendingJuicefsCheckpoints, JuicefsCheckpointCancellationError, requestJuicefsCheckpointCancellation } from '../juicefsCheckpointDispatch';
 
@@ -685,6 +685,18 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             metadata: { volume_id: op.volumeId, incident_id: body.incident_id }, sync: true,
           });
           return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(recovered.operation) }, recovered.operation.state === 'cancelled' ? 200 : 202);
+        }
+        // A legacy delete path could tombstone the volume/snapshot before the
+        // checkpoint parent reached the cancellation dispatcher. That shape
+        // has no live cancellation lease to reopen; recover only its exact
+        // detached writer barrier and keep the failed parent terminal.
+        if (op.kind === 'checkpoint' && op.state === 'failed' && op.manualResolution === 'attachment_transport') {
+          const historical = await resumeHistoricalDeletedCheckpoint(opId);
+          await audit(c, 'juicefs.admin_historical_checkpoint_resume', {
+            orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
+            metadata: { command_id: historical.commandId, host_id: historical.hostId, replayed: historical.replayed }, sync: true,
+          });
+          return c.json({ ok: true, action: 'cancel', historical }, 202);
         }
         const operation = await requestJuicefsCheckpointCancellation(opId);
         await resumeManualCheckpointCancellation(opId);

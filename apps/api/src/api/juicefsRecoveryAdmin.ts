@@ -15,6 +15,7 @@ import { JuicefsFilesystemAckRecoveryError, verifyJuicefsFilesystemRecoveryAck }
 import { JuicefsRecoveryHandoffError, requestJuicefsQuotaRecoveryHandoff } from '../juicefsQuotaRecoveryHandoff';
 import { admitJuicefsTransportClosure, JuicefsTransportClosureError, supersedeJuicefsTransportClosure } from '../juicefsTransportClosure';
 import { juicefsRuntimeRecoveryAbortHostPayload } from '../juicefsRuntimeRecoveryWire';
+import { JuicefsOperationRecoveryError, retryDeletedSandboxCleanup } from '../juicefsOperationRecovery';
 
 const identity = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/);
 const Resume = z.object({ incident_id: identity, source_host_id: identity, lease_id: identity }).strict();
@@ -25,6 +26,7 @@ const Probe = Resume.extend({ target_host_id: identity, checkpoint_operation_id:
   // response, and mint a new one only when they deliberately need a new probe.
   probe_refresh_id: identity.optional() }).strict();
 const Abort = Probe.extend({ probe_operation_id: identity }).strict();
+const SandboxCleanup = z.object({ sandbox_id: identity }).strict();
 const hash = /^[a-f0-9]{64}$/;
 
 type RecoveryEpoch = typeof juicefsFilesystemRecoveryEpochs.$inferSelect;
@@ -55,6 +57,19 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
     const [epoch] = await db.select().from(juicefsFilesystemRecoveryEpochs)
       .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
     return c.json({ recovery: epoch ?? null });
+  })
+  .post('/juicefs/filesystem-recovery/sandboxes/:id/delete-retry', async c => {
+    const sandboxId = c.req.param('id');
+    if (!identity.safeParse(sandboxId).success) return c.json({ error: 'exact sandbox id is required', code: 'bad_request' }, 400);
+    try {
+      const result = await retryDeletedSandboxCleanup(sandboxId);
+      await audit(c, 'juicefs.sandbox_delete_retry', { resourceType: 'sandbox', resourceId: sandboxId,
+        metadata: { command_id: result.commandId, host_id: result.hostId, replayed: result.replayed } });
+      return c.json(result, result.replayed ? 200 : 202);
+    } catch (error) {
+      if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
+      throw error;
+    }
   })
   .get('/juicefs/filesystem-recovery/volumes/:id/handoff', async c => {
     const handoffs = await db.select().from(juicefsRecoveryHandoffs).where(eq(juicefsRecoveryHandoffs.volumeId, c.req.param('id')));
