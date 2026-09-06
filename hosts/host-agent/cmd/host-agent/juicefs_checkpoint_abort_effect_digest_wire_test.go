@@ -22,7 +22,7 @@ func TestJuiceFSCheckpointAbortEffectDigestWireFixture(t *testing.T) {
 	const operation = "effect-v1_wire-utf8-safe"
 	state := juicefsRecoveryAbsenceState{
 		juicefsRecoveryAbsenceRequest: juicefsRecoveryAbsenceRequest{FrozenAggregateDigest: aggregate},
-		CheckpointAbortEffectVersion: juicefsRecoveryAbsenceCheckpointAbortEffectVersion,
+		CheckpointAbortEffectVersion:  juicefsRecoveryAbsenceCheckpointAbortEffectVersion,
 		PerHostProofDigest:            perHost,
 	}
 	digest, err := juicefsRecoveryAbsenceCheckpointAbortEffectDigest(state, checkpoint, operation)

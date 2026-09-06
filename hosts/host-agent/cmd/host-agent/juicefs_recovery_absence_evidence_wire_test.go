@@ -80,26 +80,26 @@ func TestJuiceFSRecoveryAbsenceEvidenceWireFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifact := struct {
-		Sources      map[string]string `json:"sources"`
-		Request      juicefsRecoveryAbsenceRequest `json:"request"`
-		Destination  map[string]string `json:"authenticatedDestination"`
-		Receipt      map[string]any `json:"receipt"`
-		PersistedReplay map[string]any `json:"persistedReplay"`
-		OptionalCheckpoint map[string]any `json:"optionalCheckpoint"`
-		ProductionV1 map[string]any `json:"productionV1"`
-		ProofParts   []string `json:"proofParts"`
-		InventoryDigest string `json:"inventoryDigest"`
-		PerHostProofDigest string `json:"perHostProofDigest"`
+		Sources            map[string]string             `json:"sources"`
+		Request            juicefsRecoveryAbsenceRequest `json:"request"`
+		Destination        map[string]string             `json:"authenticatedDestination"`
+		Receipt            map[string]any                `json:"receipt"`
+		PersistedReplay    map[string]any                `json:"persistedReplay"`
+		OptionalCheckpoint map[string]any                `json:"optionalCheckpoint"`
+		ProductionV1       map[string]any                `json:"productionV1"`
+		ProofParts         []string                      `json:"proofParts"`
+		InventoryDigest    string                        `json:"inventoryDigest"`
+		PerHostProofDigest string                        `json:"perHostProofDigest"`
 	}{
-		Sources: juicefsRecoveryAbsenceEvidenceWireSourceHashes(t),
-		Request: p,
-		Destination: map[string]string{"hostId": p.ExecutingHostID, "operationId": p.OperationID, "commandOp": "volume.juicefs_recovery_absence"},
-		Receipt: receipt,
-		PersistedReplay: replayReceipt,
+		Sources:            juicefsRecoveryAbsenceEvidenceWireSourceHashes(t),
+		Request:            p,
+		Destination:        map[string]string{"hostId": p.ExecutingHostID, "operationId": p.OperationID, "commandOp": "volume.juicefs_recovery_absence"},
+		Receipt:            receipt,
+		PersistedReplay:    replayReceipt,
 		OptionalCheckpoint: optionalReceipt,
-		ProductionV1: v1Receipt,
-		ProofParts: []string{p.RoundID, p.FleetDigest, p.ParticipantDigest, p.ObligationDigest, p.OperationID, p.Attempt, bootID, agentGeneration, rootGeneration, clientGeneration, inventoryDigest},
-		InventoryDigest: inventoryDigest,
+		ProductionV1:       v1Receipt,
+		ProofParts:         []string{p.RoundID, p.FleetDigest, p.ParticipantDigest, p.ObligationDigest, p.OperationID, p.Attempt, bootID, agentGeneration, rootGeneration, clientGeneration, inventoryDigest},
+		InventoryDigest:    inventoryDigest,
 		PerHostProofDigest: state.PerHostProofDigest,
 	}
 	encoded, err := json.Marshal(artifact)
@@ -119,10 +119,10 @@ func juicefsRecoveryAbsenceEvidenceWireCheckpoint() juicefsRecoveryAbsenceCheckp
 	return juicefsRecoveryAbsenceCheckpointDeclaration{
 		Protocol: "platinum-checkpoint-v1", CheckpointLeaseID: "checkpoint-lease-wire", VolumeID: "volume-wire", OrganizationID: "org-wire",
 		NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "1", RootGeneration: "2", ClientGeneration: "3", LocalIdentityDigest: strings.Repeat("b", 64),
-		Members: []juicefsRecoveryAbsenceCheckpointMemberIdentity{{AttachmentID: "attachment-wire", QuiesceOperationID: "quiesce-wire"}},
-		Clone: &juicefsRuntimeCheckpointClone{SnapshotID: "snapshot-wire", OperationID: "clone-wire", SourceGeneration: 1, CompletedAt: time.Unix(1, 0).UTC(), Result: juicefsRuntimeCloneResult{Completed: true, SourcePath: "source", DestinationPath: "destination", SourceInode: 10, DestinationInode: 11, SourceSummary: summary, DestinationSummary: summary}},
+		Members:   []juicefsRecoveryAbsenceCheckpointMemberIdentity{{AttachmentID: "attachment-wire", QuiesceOperationID: "quiesce-wire"}},
+		Clone:     &juicefsRuntimeCheckpointClone{SnapshotID: "snapshot-wire", OperationID: "clone-wire", SourceGeneration: 1, CompletedAt: time.Unix(1, 0).UTC(), Result: juicefsRuntimeCloneResult{Completed: true, SourcePath: "source", DestinationPath: "destination", SourceInode: 10, DestinationInode: 11, SourceSummary: summary, DestinationSummary: summary}},
 		Published: &juicefsRuntimeCheckpointPublication{SnapshotID: "snapshot-wire", OperationID: "publish-wire", SourceGeneration: 1, CompletedAt: time.Unix(1, 0).UTC(), Result: juicefsRuntimePublishResult{Completed: true, SnapshotID: "snapshot-wire", OperationID: "publish-wire", SourceGeneration: 1, LogicalBytes: 3, Inodes: 3, FinalInode: 12, FinalSummary: summary, QuotaBytes: 1 << 30, InodeQuota: 10}},
-		Abort: &juicefsRuntimeRecoveryAbort{PreviousClientGeneration: "3", ClientGeneration: "4", CheckpointLeaseID: "checkpoint-lease-wire", FilesystemUUID: "filesystem-wire", RecoveryOperationID: "abort-wire", RecoveryIncidentID: "incident-wire", RecoveryLeaseID: "lease-wire", RecoveryProofDigest: strings.Repeat("c", 64)},
+		Abort:     &juicefsRuntimeRecoveryAbort{PreviousClientGeneration: "3", ClientGeneration: "4", CheckpointLeaseID: "checkpoint-lease-wire", FilesystemUUID: "filesystem-wire", RecoveryOperationID: "abort-wire", RecoveryIncidentID: "incident-wire", RecoveryLeaseID: "lease-wire", RecoveryProofDigest: strings.Repeat("c", 64)},
 	}
 }
 
