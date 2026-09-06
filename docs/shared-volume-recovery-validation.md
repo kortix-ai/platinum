@@ -6,7 +6,10 @@ This work is not a claim that the full live-writer lifecycle passes. It combines
 reproduced recovery fixes with a guarded two-host acceptance runner. Transparent
 live-RW checkpointing remains unproven on the tested virtio-fs stack; a rejected
 checkpoint and successful cancellation are different outcomes from a successful
-checkpoint. The experimental replacement is not enabled or included here.
+checkpoint. The experimental replacement is included in this source tree as a
+pinned patched client, but it is not installed on the real hosts and has not
+been verified by a real-client E2E run. It is therefore not part of the tested
+runtime evidence below.
 
 ## Real Development rig observations
 
@@ -60,6 +63,22 @@ delayed-command safety; they are not live attachments. Object-store trash/GC
 retention is independent of logical volume deletion.
 
 ## Automated evidence
+
+- Current exact source `6a2b8008896375c3d0820eaeae9d6d9395f92444` independently
+  passed the assembled database validation: 172 tests and 896 assertions across
+  22 suites, with zero failures or skips. Separate guarded checks passed for the
+  collector (1 test, 58 assertions), authenticated host route (3 tests, 21
+  assertions), generic routes (6 tests, 35 assertions), and HTTP wrapper and
+  migration checks (12 tests, 24 assertions). Full API TypeScript typecheck
+  passed. This is database-backed local behavior, not mounted-client flush,
+  crash/outage durability, or two-host lifecycle acceptance; the pinned patched
+  client was not installed for this evidence.
+- Current exact-source Linux host-agent race run for `6a2b800` passed all 11
+  packages (`go test -race -count=1 -p 1 ./...`); the host-agent
+  package completed in 64.973 seconds. This remains host-agent test evidence,
+  not proof of the full real-host lifecycle or live-client durability matrix.
+
+## Earlier source-specific validation
 
 - Final selected Shared Volume/JuiceFS API run: 439 tests across 53 files passed
   in separate Bun processes on an isolated database. API typecheck passed.
