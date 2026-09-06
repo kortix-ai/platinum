@@ -394,6 +394,21 @@ Measured on dev 2026-08-30: after deploying version `5508bbb4` and
 stop/starting the sandbox, the cell still served `226cef93`. A sandbox created
 fresh at the same moment served `5508bbb4` immediately.
 
+**Corrected 2026-09-06 — "fresh sandbox" means a fresh NODE, not a fresh cell.**
+The unit that loads a deployment is the celld PROCESS, and many cells share one.
+A cell created on a node that is already up serves the version THAT NODE loaded,
+however new the cell is. Measured on dev after activating `5ae58c50`: three
+cells created 8, 16 and 25 minutes later all served the previous bundle; one
+created after every cell on that node had been deleted — so the node came up
+again — served the new one at once. Both readings are consistent; the 2026-08-30
+one happened to be taken against a node that had just started, which is what
+made the shorter rule look right.
+
+This is the trap: a deploy reports success, `deploy/current.json` names the new
+version, and every new session keeps running the old code. `celldctl deploy
+--target platinum --restart` rolls the cells the activate call names, one at a
+time, and reports which came back.
+
 **How to tell which version a cell is serving** without guessing: request a
 path only the new script handles. The old one answers it too (a Worker's
 default export usually forwards unknown paths onward), so a stale deployment
