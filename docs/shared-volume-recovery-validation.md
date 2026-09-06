@@ -62,9 +62,30 @@ receipts and sandbox-deletion authority records are retained deliberately for
 delayed-command safety; they are not live attachments. Object-store trash/GC
 retention is independent of logical volume deletion.
 
-## Automated evidence
+## Automated evidence and source provenance
 
-- Current exact source `6a2b8008896375c3d0820eaeae9d6d9395f92444` independently
+The SHAs below identify historical tested snapshots, not the current PR head.
+History consolidation preserved the implementation tree at the recut boundary;
+it did not make `6a2b8008` an ancestor of the recut branch. Subsequent changes
+need their own validation, and neither content equivalence nor CI proves the
+remaining live acceptance matrix.
+
+- Admission-journal startup correction `0b720448`: isolated Linux
+  `go test -race -count=1 -p 1 ./cmd/host-agent -run ClosureAdmission` passed.
+  The regressions cover excess uncommitted temporary files, preserved active
+  owner fencing after reload, exact owner release and subsequent acquisition.
+  Committed-looking corrupt records remain strict; fence loading no longer
+  prevents rescue modes or terminates the agent before registration.
+- Terminal legacy cleanup bridge `771ee854`: integrated API TypeScript check
+  and 22 tests / 154 assertions across the owner-bridge and checkpoint
+  cancellation suites passed against an explicitly named disposable database.
+  Controls cover the actual fingerprint-absent legacy shape, conflicting
+  identities, exact original-owner retries, authenticated absence, completed
+  replay after lease release, and unchanged host capacity accounting.
+- The exact published `0b720448` passed all required GitHub/Vercel checks.
+  This result does not attest later unpushed changes or real-host installation.
+
+- Historical source `6a2b8008896375c3d0820eaeae9d6d9395f92444` independently
   passed the assembled database validation: 172 tests and 896 assertions across
   22 suites, with zero failures or skips. Separate guarded checks passed for the
   collector (1 test, 58 assertions), authenticated host route (3 tests, 21
@@ -73,7 +94,7 @@ retention is independent of logical volume deletion.
   passed. This is database-backed local behavior, not mounted-client flush,
   crash/outage durability, or two-host lifecycle acceptance; the pinned patched
   client was not installed for this evidence.
-- Current exact-source Linux host-agent race run for `6a2b800` passed all 11
+- Historical exact-source Linux host-agent race run for `6a2b800` passed all 11
   packages (`go test -race -count=1 -p 1 ./...`); the host-agent
   package completed in 64.973 seconds. This remains host-agent test evidence,
   not proof of the full real-host lifecycle or live-client durability matrix.
