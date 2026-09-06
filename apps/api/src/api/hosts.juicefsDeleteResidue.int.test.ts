@@ -22,6 +22,8 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { hostsRoute } from './hosts';
+import { dispatchDeletedSandboxJuicefsDetaches } from '../juicefsOperationRecovery';
+import { reconcileJuicefsVolumeOperations } from '../reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -30,6 +32,9 @@ let hostA = '';
 let seq = 0;
 const sandboxIds: string[] = [];
 const volumeIds: string[] = [];
+const priorEnv = { PT_JUICEFS_ENVIRONMENT: process.env.PT_JUICEFS_ENVIRONMENT,
+  PT_JUICEFS_FILESYSTEM_NAME: process.env.PT_JUICEFS_FILESYSTEM_NAME,
+  PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT: process.env.PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT };
 
 let hostAuth: any;
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -89,14 +94,23 @@ async function localAttachment(sandboxId: string, hostId: string, mountPath: str
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
+  Object.assign(process.env, { PT_JUICEFS_ENVIRONMENT: 'development', PT_JUICEFS_FILESYSTEM_NAME: 'platinum-dev', PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT: 'a'.repeat(64) });
+  await pg`INSERT INTO juicefs_filesystem_bootstraps
+    (namespace, bootstrap_config_fingerprint, config_fingerprint, storage_identity_hash, filesystem_name, filesystem_uuid, state)
+    VALUES ('development', ${'a'.repeat(64)}, ${'0'.repeat(64)}, ${'c'.repeat(64)}, 'platinum-dev', '550e8400-e29b-41d4-a716-446655440000', 'ready')`;
   orgId = await makeOrg(pg);
   hostA = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET juicefs_volume_v = 3, juicefs_config_fingerprint = ${'0'.repeat(64)}, last_heartbeat = now() WHERE id = ${hostA}`;
   templateId = await makeTemplate(pg, { hostId: hostA });
 });
 
 afterAll(async () => {
+  for (const [key, value] of Object.entries(priorEnv)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
   if (!pg) return;
   await pg`DELETE FROM juicefs_volume_operations WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostA}`;
   for (const sandboxId of sandboxIds) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${sandboxId}`;
     await pg`DELETE FROM volume_attachments WHERE sandbox_id = ${sandboxId}`;
@@ -106,6 +120,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${templateId}`;
   await pg`DELETE FROM hosts WHERE id = ${hostA}`;
   await cleanupOrg(pg, orgId);
+  await pg`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development' AND config_fingerprint = ${'0'.repeat(64)}`;
   await pg.end();
 });
 
@@ -154,4 +169,50 @@ dbTest('sandbox delete leaves a live JuiceFS attachment undetached and mints a m
   await complete(hostA, { commandId: commandId2, status: 'done', result: {}, sandboxStateUpdate: { sandboxId, state: 'deleted' } });
   const ops = await pg!`SELECT id FROM juicefs_volume_operations WHERE attachment_id = ${jfsAttachmentId}`;
   expect(ops.length).toBe(1);
+});
+
+dbTest('sandbox-delete residue is automatically dispatched but remains live until a host absence receipt', async () => {
+  const sandboxId = await sandbox(hostA);
+  const { volumeId, attachmentId } = await juicefsAttachment(sandboxId, hostA, '/mnt/auto-residue');
+  const commandId = await makeHostCommand(pg!, { hostId: hostA, sandboxId }, { op: 'sandbox.delete', status: 'in_progress' });
+  expect((await complete(hostA, { commandId, status: 'done', result: {}, sandboxStateUpdate: { sandboxId, state: 'deleted' } })).status).toBe(200);
+  await dispatchDeletedSandboxJuicefsDetaches();
+  const [operation] = await pg!`SELECT id, state, command_id FROM juicefs_volume_operations WHERE attachment_id = ${attachmentId}`;
+  expect(operation.state).toBe('dispatched');
+  const [attachment] = await pg!`SELECT state, detached_at FROM volume_attachments WHERE id = ${attachmentId}`;
+  expect(attachment).toMatchObject({ state: 'detaching', detached_at: null });
+  const [command] = await pg!`SELECT op, sandbox_id FROM host_commands WHERE id = ${operation.command_id}`;
+  expect(command).toMatchObject({ op: 'volume.juicefs_detach', sandbox_id: null });
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now(), result = ${pg!.json({
+    volumeId, attachmentId, volumeGeneration: 1, attachEpoch: 1, detached: true,
+  })} WHERE id = ${operation.command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [done] = await pg!`SELECT state, detached_at FROM volume_attachments WHERE id = ${attachmentId}`;
+  expect(done.state).toBe('detached');
+  expect(done.detached_at).not.toBeNull();
+});
+
+dbTest('a real detach receipt also retires its exact duplicate sandbox-delete dependency', async () => {
+  const sandboxId = await sandbox(hostA);
+  const { volumeId, attachmentId } = await juicefsAttachment(sandboxId, hostA, '/mnt/concurrent-residue');
+  const originalId = unique('jfop_original'), originalCommand = unique('cmd_original');
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status)
+    VALUES (${originalCommand}, ${hostA}, ${sandboxId}, 'volume.juicefs_detach', ${pg!.json({ operationId: originalId })}, 'in_progress')`;
+  await pg!`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, attachment_id, host_id, kind, idempotency_key, request_hash, expected, state, command_id)
+    VALUES (${originalId}, ${orgId}, ${volumeId}, ${attachmentId}, ${hostA}, 'detach', ${originalId}, ${'a'.repeat(64)},
+      ${pg!.json({ volumeGeneration: 1, attachEpoch: 1 })}, 'dispatched', ${originalCommand})`;
+  await pg!`UPDATE volume_attachments SET state = 'detaching', operation_command_id = ${originalCommand} WHERE id = ${attachmentId}`;
+  const deleteCommand = await makeHostCommand(pg!, { hostId: hostA, sandboxId }, { op: 'sandbox.delete', status: 'in_progress' });
+  await complete(hostA, { commandId: deleteCommand, status: 'done', result: {}, sandboxStateUpdate: { sandboxId, state: 'deleted' } });
+  await dispatchDeletedSandboxJuicefsDetaches();
+  const [orphan] = await pg!`SELECT id, state, command_id, manual_required_at FROM juicefs_volume_operations
+    WHERE attachment_id = ${attachmentId} AND id <> ${originalId}`;
+  expect(orphan).toMatchObject({ state: 'uncertain', command_id: null });
+  expect(orphan.manual_required_at).not.toBeNull();
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now(), result = ${pg!.json({
+    volumeId, attachmentId, volumeGeneration: 1, attachEpoch: 1, detached: true,
+  })} WHERE id = ${originalCommand}`;
+  await reconcileJuicefsVolumeOperations();
+  const [retired] = await pg!`SELECT state, manual_required_at, result FROM juicefs_volume_operations WHERE id = ${orphan.id}`;
+  expect(retired).toMatchObject({ state: 'cancelled', manual_required_at: null, result: { resolvedByOperationId: originalId } });
 });
