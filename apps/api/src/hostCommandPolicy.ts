@@ -696,6 +696,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.juicefs_restore':       'no-tap',
   'volume.juicefs_usage':         'no-tap',
   'volume.juicefs_status':        'no-tap',
+  'volume.juicefs_runtime_recover_probe': 'no-tap',
   // Git commands operate only on the host-only JuiceFS export. They never
   // create a guest network device, including interactive Git read commands.
   'volume.juicefs_git_workspace_create': 'no-tap',
