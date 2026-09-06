@@ -17,6 +17,8 @@ test('volume availability is tenant-safe and keeps storage products independent'
   expect(route).toContain("lastHeartbeat} > NOW() - INTERVAL '60 seconds'");
   expect(route).toContain('juicefsHostSqlGate(namespaceFingerprint)');
   expect(route).toContain('hostSupportsJuicefs(host, namespaceFingerprint)');
+  expect(route).toContain('from(juicefsFilesystemRecoveryEpochs)');
+  expect(route).toContain("(!recovery || recovery.state === 'completed')");
   const response = route.slice(route.indexOf('return c.json'));
   expect(response).not.toMatch(/host\.id|fingerprint/i);
   expect(registry).toContain('VolumeAvailability:');

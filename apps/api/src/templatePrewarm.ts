@@ -39,6 +39,7 @@ import {
   ramAllocRatio,
   recentTemplateMaterialization,
 } from './scheduler';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -180,6 +181,7 @@ export async function requestTemplateMaterialization(
         SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
+           AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
            AND (${hosts.cpuTotal} * ${cpuAllocRatio()} - ${hosts.cpuAllocated}) >= ${cpu}
            AND (${hosts.ramTotalMb} * ${ramAllocRatio()}::float8 - ${hosts.ramAllocatedMb}) >= ${ramMb}
            AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}

@@ -1281,6 +1281,11 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return "", err
+	}
+	defer leaveAdmission()
 	resumeStartedAt := time.Now()
 	// FENCE FIRST, before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live

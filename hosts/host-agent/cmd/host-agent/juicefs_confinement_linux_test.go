@@ -179,6 +179,10 @@ func TestJuiceFSVolumeDeleteFencesGuestWorkspaceDirectory(t *testing.T) {
 // this shared-filesystem marker can stop a sibling host from erasing a volume
 // somebody is actively writing.
 func TestJuiceFSVolumeDeleteFencesCrossHostReadWriteAttachment(t *testing.T) {
+	withAttachmentRoot(t, t.TempDir())
+	oldScopes := juicefsAttachmentScopes
+	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
+	t.Cleanup(func() { juicefsAttachmentScopes = oldScopes })
 	c, _, _ := juicefsConfinementFixture(t)
 	meta := juicefsAttachmentMeta{
 		AttachmentID: "att_a", VolumeID: "vol_a", OrganizationID: "org_a", SandboxID: "sbx_a",

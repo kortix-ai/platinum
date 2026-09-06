@@ -745,23 +745,18 @@ func juicefsGitProjectEvidence(c juicefsConfig, p juicefsGitRequest) (map[string
 	if err != nil {
 		return nil, err
 	}
-	bytes, err := strconv.ParseInt(row[0], 10, 64)
-	if err != nil || bytes < 0 {
-		return nil, errors.New("Git project logical bytes are invalid")
-	}
-	dirs, err := strconv.ParseInt(row[1], 10, 64)
-	if err != nil || dirs < 0 {
-		return nil, errors.New("Git project logical directories are invalid")
-	}
-	files, err := strconv.ParseInt(row[2], 10, 64)
-	if err != nil || files < 0 {
-		return nil, errors.New("Git project logical files are invalid")
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a Git project's reported usage
+	// agrees with a volume's.
+	logicalBytes, logicalInodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return nil, err
 	}
 	quota, err := juicefsQuotaObservationForPath(c, path)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"projectId": p.ProjectID, "projectLogicalBytes": bytes, "projectLogicalInodes": dirs + files, "projectQuotaBytes": quota.QuotaBytes, "projectInodeQuota": quota.InodeQuota}, nil
+	return map[string]any{"projectId": p.ProjectID, "projectLogicalBytes": logicalBytes, "projectLogicalInodes": logicalInodes, "projectQuotaBytes": quota.QuotaBytes, "projectInodeQuota": quota.InodeQuota}, nil
 }
 
 // juicefsGitProjectUsage emits only the authoritative, bounded JuiceFS
