@@ -1,0 +1,221 @@
+// Real-Postgres route coverage for the prove-only absence collector. Run this
+// only with DATABASE_URL pointed at the explicitly disposable database named
+// by the recovery-absence validation wrapper; the suite does not discover or
+// mutate ambient production/development data.
+
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { DB_READY, intPg } from '../test/integration';
+import { makeHost, makeHostCommand } from '../test/factories';
+import { hostsRoute } from './hosts';
+import {
+  certifyJuicefsFilesystemRecoveryHeartbeatIntake,
+  juicefsFilesystemRecoveryHeartbeatIntakeToken,
+  recordJuicefsFilesystemRecoveryIncident,
+  sealJuicefsFilesystemRecoveryRound,
+} from '../juicefsQuotaRecovery';
+import { admitJuicefsFilesystemRecoveryMaintenance } from '../juicefsRecoveryMaintenance';
+import {
+  issueJuicefsRecoveryAbsenceProve,
+  type JuicefsRecoveryAbsenceProveIssueResult,
+} from '../juicefsRecoveryAbsenceCollector';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let hostA = '';
+let hostB = '';
+let roundId = '';
+let incidentId = '';
+let leaseId = '';
+let localIncidentId = '';
+let fleetDigest = '';
+let participantDigest = '';
+let obligationDigest = '';
+let sequence = 0;
+const suffix = `${process.pid}_${Date.now().toString(36)}`;
+const id = (kind: string) => `jffroute_${kind}_${suffix}_${sequence++}`;
+const digest = (value: number) => value.toString(16).padStart(64, '0');
+const routeDbOptIn = process.env.PT_ABSENCE_ROUTE_DB_TEST === '1';
+const routeDbUrl = process.env.DATABASE_URL ?? '';
+let routeDbTarget = false;
+try {
+  const parsed = new URL(routeDbUrl);
+  routeDbTarget = parsed.hostname === '127.0.0.1'
+    && parsed.port === '5432'
+    && parsed.pathname === '/platinum_absence_route_v2_20260907';
+} catch {
+  // The explicit guard below remains fail-closed for an unparsable URL.
+}
+if (routeDbOptIn && !routeDbTarget) {
+  throw new Error('PT_ABSENCE_ROUTE_DB_TEST requires the dedicated platinum_absence_route_v2_20260907 loopback database');
+}
+const ROUTE_DB_READY = DB_READY && routeDbOptIn && routeDbTarget;
+const routeDbTest = (name: string, fn: () => void | Promise<void>) => test.skipIf(!ROUTE_DB_READY)(name, fn);
+
+let currentAuth: any;
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
+app.onError((error: any, c) => c.json({ error: error?.message ?? 'error' }, 500));
+app.route('/', hostsRoute);
+
+const expectedRequest = (hostId: string) => ({
+  action: 'prove' as const,
+  operationId: id('operation'), attempt: '1', roundId,
+  fleetDigest, participantDigest, obligationDigest,
+  frozenAggregateDigest: '' as const,
+  globalIncidentId: incidentId, localIncidentId,
+  sourceHostId: hostA, recoveryLeaseId: leaseId, executingHostId: hostId,
+  previousRootGeneration: '10', rootGeneration: '11', agentGeneration: '12',
+  namespaceFingerprint: 'b'.repeat(64), filesystemUuid: '550e8400-e29b-41d4-a716-446655440001',
+});
+
+async function post(hostId: string, body: Record<string, unknown>): Promise<Response> {
+  currentAuth = { orgId: 'org_route_test', apiKeyId: `key_${hostId}`, role: 'host', hostId, scopes: ['host:*'] };
+  return await app.request(`/${hostId}/commands/complete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function incident(incidentId: string) {
+  return {
+    incidentId,
+    previousRootGeneration: '10', rootGeneration: '11', agentGeneration: '12',
+    quotaRecoveryManifestComplete: true, rootTransportRecoveryManifestComplete: true,
+    gitQuotaRecoveryManifestComplete: true, quotaRecoveryCount: 0,
+    rootTransportRecoveryCount: 0, gitQuotaRecoveryCount: 0,
+    quotaRecoveryDigest: digest(5), rootTransportRecoveryDigest: digest(6), gitQuotaRecoveryDigest: digest(7),
+  };
+}
+
+async function heartbeat(hostId: string, value: ReturnType<typeof incident> | null) {
+  const intake = { incident: value, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
+  const metadata = {
+    juicefsRootRecoveryObservation: { observedAt: new Date().toISOString(), reported: value !== null, incident: value },
+    juicefsRecoveryIntake: { token: juicefsFilesystemRecoveryHeartbeatIntakeToken(intake), completedToken: null },
+  };
+  await pg!`UPDATE hosts SET metadata=${pg!.json(metadata)},last_heartbeat=now(),state='ready' WHERE id=${hostId}`;
+}
+
+async function prepareCertifiedRecoveryParent(): Promise<void> {
+  const local = incident(id('local-incident'));
+  localIncidentId = local.incidentId;
+  incidentId = id('incident');
+  await heartbeat(hostA, local);
+  await heartbeat(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, local);
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, {
+    incident: local, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false,
+  })).toBe(true);
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostB, {
+    incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false,
+  })).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+  const [round] = await pg!`SELECT id,global_incident_id,recovery_lease_id,
+    enrolled_fleet_digest,participant_set_digest,obligation_set_digest
+    FROM juicefs_filesystem_recovery_rounds WHERE state='sealed'`;
+  expect(round).toBeTruthy();
+  roundId = round!.id;
+  incidentId = round!.global_incident_id;
+  leaseId = round!.recovery_lease_id;
+  const [participant] = await pg!`SELECT id FROM juicefs_filesystem_recovery_participants
+    WHERE host_id=${hostA} AND global_incident_id=${incidentId} AND recovery_lease_id=${leaseId}
+      AND local_incident_id=${local.incidentId}`;
+  expect(participant).toBeTruthy();
+  expect(participant!.id).toBeTruthy();
+  fleetDigest = round!.enrolled_fleet_digest;
+  participantDigest = round!.participant_set_digest;
+  obligationDigest = round!.obligation_set_digest;
+  expect(await admitJuicefsFilesystemRecoveryMaintenance(roundId)).toMatchObject({ roundId, replay: false });
+}
+
+async function issue(hostId = hostA): Promise<JuicefsRecoveryAbsenceProveIssueResult> {
+  const request = expectedRequest(hostId);
+  return issueJuicefsRecoveryAbsenceProve({
+    roundId, hostId, operationId: request.operationId, attempt: request.attempt,
+    expectedRequest: request,
+  });
+}
+
+beforeAll(async () => {
+  if (!ROUTE_DB_READY) return;
+  pg = intPg();
+  const [epochCount] = await pg`SELECT count(*)::int AS count FROM juicefs_filesystem_recovery_epochs WHERE namespace='development'`;
+  const [attemptCount] = await pg`SELECT count(*)::int AS count FROM juicefs_filesystem_recovery_evidence_attempts`;
+  const [submissionCount] = await pg`SELECT count(*)::int AS count FROM juicefs_filesystem_recovery_evidence_submissions`;
+  if (epochCount!.count !== 0 || attemptCount!.count !== 0 || submissionCount!.count !== 0) {
+    throw new Error('route disposable DB is not fresh; immutable evidence is never cleared by this suite');
+  }
+  await pg`INSERT INTO juicefs_filesystem_bootstraps
+    (namespace,bootstrap_config_fingerprint,config_fingerprint,storage_identity_hash,
+     filesystem_name,filesystem_uuid,state)
+    VALUES ('development',${'a'.repeat(64)},${'b'.repeat(64)},${'c'.repeat(64)},
+            ${id('filesystem')},${'550e8400-e29b-41d4-a716-446655440001'},'ready')`;
+  hostA = await makeHost(pg, { id: id('host-a'), state: 'ready', region: 'absence-route-test' });
+  hostB = await makeHost(pg, { id: id('host-b'), state: 'ready', region: 'absence-route-test' });
+  await pg`INSERT INTO juicefs_host_enrollments(namespace,host_id,operation_id,state)
+    VALUES ('development',${hostA},${id('enrollment')},'succeeded'),
+           ('development',${hostB},${id('enrollment')},'succeeded')`;
+  await prepareCertifiedRecoveryParent();
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  await pg.end();
+});
+
+routeDbTest('finished absence replay stays collector-owned and never persists the private result', async () => {
+  const issued = await issue();
+  const first = await post(hostA, {
+    commandId: issued.commandId, status: 'failed', result: { privateMarker: 'first-secret' },
+  });
+  expect(first.status).toBe(200);
+  expect(await first.json()).toMatchObject({ handled: true, acknowledgement: 'recorded', outcome: 'rejected' });
+
+  const [stored] = await pg!`SELECT status, result, error_message, finished_at FROM host_commands WHERE id=${issued.commandId}`;
+  expect(stored.status).toBe('failed');
+  expect(JSON.stringify(stored.result)).not.toContain('first-secret');
+  const finishedAt = stored.finished_at;
+
+  const replay = await post(hostA, {
+    commandId: issued.commandId, status: 'done', result: { privateMarker: 'altered-secret' },
+  });
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toMatchObject({ handled: true, acknowledgement: 'attempt_disposition_frozen', outcome: 'rejected' });
+  const [after] = await pg!`SELECT status, result, finished_at FROM host_commands WHERE id=${issued.commandId}`;
+  expect(after.status).toBe('failed');
+  expect(after.finished_at).toEqual(finishedAt);
+  expect(JSON.stringify(after.result)).not.toContain('altered-secret');
+  expect(await pg!`SELECT ordinal, outcome, complete_recovery_coverage FROM juicefs_filesystem_recovery_evidence_submissions WHERE attempt_id=${issued.attemptId} ORDER BY ordinal` as any[]).toEqual([
+    { ordinal: 1, outcome: 'rejected', complete_recovery_coverage: false },
+    { ordinal: 2, outcome: 'rejected', complete_recovery_coverage: false },
+  ]);
+});
+
+routeDbTest('wrong-host and known unregistered absence commands fail closed', async () => {
+  const issued = await issue();
+  const wrongHost = await post(hostB, { commandId: issued.commandId, status: 'done', result: {} });
+  expect(wrongHost.status).toBe(200);
+  expect(await wrongHost.json()).toMatchObject({ ok: true, duplicate: true });
+  expect(await pg!`SELECT finished_at FROM host_commands WHERE id=${issued.commandId}` as any[]).toEqual([{ finished_at: null }]);
+
+  const unregisteredId = id('unregistered-command');
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status)
+             VALUES (${unregisteredId}, ${hostA}, null, 'volume.juicefs_recovery_absence', '{}'::jsonb, 'pending')`;
+  const unregistered = await post(hostA, { commandId: unregisteredId, status: 'done', result: { private: 'x' } });
+  expect(unregistered.status).toBe(200);
+  expect(await unregistered.json()).toEqual({ handled: false, acknowledgement: 'unregistered_attempt' });
+  expect(await pg!`SELECT status, result, finished_at FROM host_commands WHERE id=${unregisteredId}` as any[]).toEqual([{ status: 'pending', result: null, finished_at: null }]);
+});
+
+routeDbTest('successful generic completion remains on the original generic route', async () => {
+  const commandId = await makeHostCommand(pg!, { hostId: hostA }, { id: id('generic'), op: 'sandbox.backup', status: 'in_progress' });
+  const response = await post(hostA, { commandId, status: 'done', result: { genericMarker: 'allowed' } });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true });
+  const [stored] = await pg!`SELECT status, result, finished_at FROM host_commands WHERE id=${commandId}`;
+  expect(stored.status).toBe('done');
+  expect(stored.result).toEqual({ genericMarker: 'allowed' });
+  expect(stored.finished_at).not.toBeNull();
+});
