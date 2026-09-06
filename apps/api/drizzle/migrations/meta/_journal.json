@@ -568,6 +568,13 @@
       "when": 1789584000000,
       "tag": "0080_juicefs_recovery_absence_evidence",
       "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "7",
+      "when": 1789670400000,
+      "tag": "0081_schema_snapshot_resync",
+      "breakpoints": true
     }
   ]
 }
