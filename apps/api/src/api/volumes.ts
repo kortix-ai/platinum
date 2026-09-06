@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsGitWorkspaces } from '../db/schema';
+import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsGitWorkspaces } from '../db/schema';
 import { audit as writeAudit } from '../audit';
 import { eq, and, or, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -75,6 +75,7 @@ import {
 } from '../juicefsHostCapability';
 import { findJuicefsOperationReplay, getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, JuicefsOperationIdempotencyError, juicefsHostStageOperationId, juicefsOperationKey } from '../juicefsVolumeOperations';
 import { sha256hex } from '../idempotency';
+import { admitJuicefsClientCheckpoint } from '../juicefsCheckpointProtocol';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 
 // Keep this aligned with hostCommandPolicy's volume.shared_* visibility
@@ -385,7 +386,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (juicefsEnabled) {
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
-      if (namespaceFingerprint) {
+      const [recovery] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+      // A healthy peer cannot admit new volumes while another host's root
+      // incident has fenced the shared filesystem globally.
+      if (namespaceFingerprint && (!recovery || recovery.state === 'completed')) {
         const [host] = await db.select({
           juicefsVolumeV: hosts.juicefsVolumeV,
           juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
@@ -1258,11 +1263,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             const replay = await getOrCreateJuicefsOperation(tx, {
               orgId: v.orgId, kind: 'checkpoint', idempotencyKey,
               request: { volumeId: v.id },
-              expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation },
+              expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation, namespaceFingerprint, checkpointProtocolVersion: 2 },
               volumeId: v.id, hostId: host.id,
             });
             operation = replay.row;
             checkpointLeaseId = replay.row.id;
+            if (replay.created) await admitJuicefsClientCheckpoint(tx, namespaceFingerprint, replay.row.id);
             return !replay.created;
           },
           prepare: async (tx) => {
@@ -1322,7 +1328,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             const created = await getOrCreateJuicefsOperation(tx, {
               orgId: v.orgId, kind: 'checkpoint', idempotencyKey,
               request: { volumeId: v.id },
-              expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation },
+              expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation, namespaceFingerprint, checkpointProtocolVersion: 2 },
               volumeId: v.id, snapshotId, hostId: host.id,
             });
             const [bound] = await tx.update(juicefsVolumeOperations).set({ snapshotId, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, created.row.id)).returning();
@@ -1555,6 +1561,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
       catch (error) { return juicefsLifecycleError(c, error)!; }
       const snapshotDeleteRequest = { volumeId: v.id, snapshotId, volumeGeneration: v.generation };
+      try {
       const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'snapshot_delete', idempotencyKey, request: snapshotDeleteRequest }));
       if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
       if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
@@ -1572,8 +1579,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // than stranded in `deleting`; a caller with a new idempotency key may
         // retry its confined host cleanup. A failed clone is likewise never
         // restorable and may only be cleaned up.
-        const [snapshot] = await tx.select().from(volumeSnapshots).where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs'), inArray(volumeSnapshots.state, ['ready', 'failed']), isNull(volumeSnapshots.deletedAt))).limit(1).for('update');
+        const [snapshot] = await tx.select().from(volumeSnapshots).where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs'), isNull(volumeSnapshots.deletedAt))).limit(1).for('update');
         if (!snapshot) return { kind: 'missing' as const };
+        if (snapshot.state === 'creating') return { kind: 'creating' as const };
+        if (snapshot.state === 'deleting') return { kind: 'deleting' as const };
+        if (snapshot.state !== 'ready' && snapshot.state !== 'failed') return { kind: 'missing' as const };
         const activeRestore = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
           eq(juicefsVolumeOperations.orgId, v.orgId),
           eq(juicefsVolumeOperations.snapshotId, snapshotId),
@@ -1595,12 +1605,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return { kind: 'ok' as const, operation: operation!, hostId: host.id };
       });
       if (admitted.kind === 'missing') return c.json({ error: 'JuiceFS checkpoint not found' }, 404);
+      if (admitted.kind === 'creating') return c.json({ error: 'cancel or finish the active checkpoint and verify its writer barriers before deleting it', code: 'juicefs_checkpoint_in_progress' }, 409);
       if (admitted.kind === 'referenced') return c.json({ error: 'JuiceFS checkpoint is referenced by an active fork restore', code: 'juicefs_snapshot_restore_active' }, 409);
       if (admitted.kind === 'deleting') return c.json({ error: 'JuiceFS checkpoint deletion is already awaiting a verified host receipt', code: 'juicefs_snapshot_delete_active' }, 409);
       if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.checkpoint_delete', v.id, c, { operation_id: admitted.operation.id, snapshot_id: snapshotId });
       return c.json(publicJuicefsOperation(admitted.operation), 202);
+      } catch (error) {
+        const response = juicefsLifecycleError(c, error);
+        if (response) return response;
+        throw error;
+      }
     }
     const snapshotId = c.req.param('snapshotId');
     if (v.type === 'local') {
