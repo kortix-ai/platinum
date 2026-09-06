@@ -394,29 +394,29 @@ Measured on dev 2026-08-30: after deploying version `5508bbb4` and
 stop/starting the sandbox, the cell still served `226cef93`. A sandbox created
 fresh at the same moment served `5508bbb4` immediately.
 
-**Amended 2026-09-06/07 — a deploy does not reach cells that are already up,
-and the mechanism is only partly established.**
+**Amended 2026-09-06/07 — the version is bound per NODE, and a host runs more
+than one, so a stale deploy is intermittent rather than absent.**
 
-What is measured, repeatedly: activating a version does not change what an
-already-running cell serves. `celldctl deploy --target platinum --restart`
-rolls the cells the activate call names, one at a time, and after a roll those
-cells serve the new version — verified end to end with a marked bundle:
-`7852fd19` reached a running cell only after the roll, and a cell created
-afterwards served it too.
+Measured, with a marked bundle: activating a version does not change what an
+already-running cell serves; `celldctl deploy --target platinum --restart`
+rolls the cells the activate call names, one at a time, and after the roll they
+serve the new one — `7852fd19` reached a running cell only that way.
 
-What is NOT established: why a cell created by the Kortix session path kept
-serving an older bundle at a moment when three cells created back to back
-through the API all served the newest one, on the same host, minutes apart. A
-node-staleness explanation was written here and then withdrawn — the three
-fresh probes contradict it. The other candidate is that the session path runs a
-worker artifact of its own (`kortix-piworker-preview-…`) rather than the
-`pi-agent` deployment celldctl publishes, which would mean a celldctl deploy
-was never going to reach it. That has not been confirmed, and the difference is
-worth resolving before anyone relies on a deploy reaching live sessions.
+The part that makes this confusing in practice: which cells are affected looks
+random. On dev, with `5ae58c50` ACTIVE on the `pi-agent` worker and it being the
+only cell on that worker, a session's cell served the previous script while
+cells created through the API minutes earlier and later served the new one —
+same host, same org, same worker, same body shape, and a probe deliberately
+named like a session box also served the new one. Name, body, host, org and
+timing were each ruled out by measurement. What is left is that a host runs
+several celld nodes, each holding whatever it loaded at process start, and a
+new cell takes the node it is placed on. `--restart` rolls the nodes that
+currently HOLD a named cell; a node with none is not named, stays up, and
+serves its old script to the next cell placed there.
 
-The rule to work by until then: after deploying, roll the cells, and verify by
-asking a cell for a field only the new bundle answers rather than trusting the
-deploy's own success.
+So the deploy's own success says nothing about what a session will run. Verify
+by asking a cell for a field only the new bundle answers, and if it is wrong,
+roll again with a cell alive on the stale node.
 
 **How to tell which version a cell is serving** without guessing: request a
 path only the new script handles. The old one answers it too (a Worker's
