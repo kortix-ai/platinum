@@ -36,6 +36,7 @@ import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
+import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
 import { providersRoute } from './api/providers';
 import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
@@ -1758,6 +1759,7 @@ app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
+app.route('/v1/admin', juicefsRecoveryAdminRoute);
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and

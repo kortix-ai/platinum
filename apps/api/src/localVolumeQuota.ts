@@ -32,6 +32,7 @@ import {
   volumes,
 } from './db/schema';
 import { localVolumeLimits, localVolumesEnabled, type LocalVolumeLimits } from './config';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 
 /** Host telemetry older than this is not evidence of anything. Fail closed. */
 export const HOST_DISK_TELEMETRY_MAX_AGE_S = 120;
@@ -199,8 +200,9 @@ export async function assertHostCapacityInTransaction(
            data_disk_free_gb, data_disk_total_gb, local_volume_allocated_gb,
            EXTRACT(EPOCH FROM (NOW() - data_disk_reported_at))::int AS telemetry_age_s,
            EXTRACT(EPOCH FROM (NOW() - last_heartbeat))::int AS heartbeat_age_s
-      FROM ${hosts}
+     FROM ${hosts}
      WHERE id = ${input.hostId}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
      FOR UPDATE
   `) as Array<{
     id: string; state: string;
@@ -282,8 +284,9 @@ export async function selectLocalVolumeHostInTransaction(
   }
   const candidates = await tx.execute(sql`
     SELECT id
-      FROM ${hosts}
+     FROM ${hosts}
      WHERE state = 'ready'
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        AND EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) < 30
        AND data_disk_free_gb IS NOT NULL
        AND data_disk_total_gb > 0
