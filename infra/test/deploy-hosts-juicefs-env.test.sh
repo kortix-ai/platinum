@@ -102,9 +102,11 @@ mkdir -p "$fixture/repo/infra/scripts" "$fixture/repo/dist" "$fixture/bin"
 cp "$DEPLOY" "$fixture/repo/infra/deploy-hosts.sh"
 cp "$ROOT/infra/scripts/apply-host-juicefs-env.sh" "$fixture/repo/infra/scripts/apply-host-juicefs-env.sh"
 cp "$ROOT/infra/scripts/apply-host-volume-env.sh" "$fixture/repo/infra/scripts/apply-host-volume-env.sh"
-touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
+touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent" "$fixture/repo/dist/juicefs"
 chmod +x "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent" \
+  "$fixture/repo/dist/juicefs" \
   "$fixture/repo/infra/scripts/apply-host-juicefs-env.sh" "$fixture/repo/infra/scripts/apply-host-volume-env.sh"
+sha256sum "$fixture/repo/dist/juicefs" >"$fixture/repo/dist/juicefs.sha256"
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "ELF 64-bit LSB executable, x86-64"' >"$fixture/bin/file"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$fixture/bin/rsync"
 cat >"$fixture/bin/ssh" <<'EOF'
