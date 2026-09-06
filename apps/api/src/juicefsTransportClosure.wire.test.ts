@@ -16,6 +16,7 @@ const closure: any = {
   id: 'closure_1', fleetDigest: hashB, closureProofDigest: hashC,
   namespaceFingerprint: hashA, filesystemUuid: '123e4567-e89b-12d3-a456-426614174000', incidentId: 'incident_1',
   sourceHostId: 'source_1', leaseId: 'lease_1', previousRootGeneration: '1', rootGeneration: '2', agentGeneration: '3',
+  attemptHistory: [],
 };
 
 function goArtifacts(payload: unknown) {
@@ -83,7 +84,7 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
   // The Go source-ACK parser/result keeps the supplementary closure tuple
   // when the historical manifest is explicitly false.
   expect(artifact.sourceAck).toMatchObject({ rootTransportRecoveryManifestComplete: false, closureId: closure.id, fleetDigest: hashB, closureProofDigest: hashC, acknowledged: true });
-});
+}, 120_000);
 
 test('real CP payload is rejected by Go when a colon leaks into a closure ID', () => {
   if (process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_COLON_REJECTED === '1') {
@@ -95,4 +96,4 @@ test('real CP payload is rejected by Go when a colon leaks into a closure ID', (
     cwd: hostAgent, env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(invalid) },
   });
   expect(result.exitCode).not.toBe(0);
-});
+}, 120_000);

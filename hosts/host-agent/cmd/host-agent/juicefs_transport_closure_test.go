@@ -215,7 +215,7 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		Action: "prove", ClosureID: "closure_1", FleetDigest: hashB, NamespaceFingerprint: hashA, FilesystemUUID: "123e4567-e89b-12d3-a456-426614174000",
 		IncidentID: "incident_1", SourceHostID: "source_1", RecoveryLeaseID: "lease_1", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "3",
 		ExecutingHostID: "host_2", CurrentRootHostID: "host_2", BootID: "boot_1", LocalMountGeneration: "42", ProofDigest: hashC,
-		PerHostProofDigest: hashB, DurableGlobalAdmissionFence: true, FullPhysicalEmptyInventory: true, OperationID: "closure_1_host_2_prove",
+		PerHostProofDigest: hashB, DurableGlobalAdmissionFence: true, FullPhysicalEmptyInventory: true, OperationID: "closure_1_1_host_2_prove",
 	}, State: "proved"}
 	beat := juicefsTransportClosureBeat("boot_1", "3", "host_2", "123e4567-e89b-12d3-a456-426614174000", "42\x00ignored", &s, true)
 	if beat["localMountGeneration"] != "42" || beat["activeFence"] != true || beat["sourceRootGeneration"] != "2" {

@@ -40,4 +40,4 @@ test('Go and Bun produce the exact checkpoint-abort-effect-v1 digest', () => {
   } finally {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 120_000);

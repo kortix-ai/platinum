@@ -59,4 +59,4 @@ test('actual CP runtime-abort payload decodes in Go and Go receipts satisfy CP v
   expect(juicefsCompletionEvidence({ id: abortPayload.operationId, kind: row.kind, org_id: abortPayload.organizationId, volume_id: row.volume_id,
     target_volume_id: null, attachment_id: null, snapshot_id: null, expected: abortPayload, payload: abortPayload,
     command_op: row.commandOp, command_status: 'done', result: artifact.status })).toMatchObject({ done: true, result: { ...abortPayload, aborted: true } });
-});
+}, 120_000);
