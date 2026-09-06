@@ -1,0 +1,289 @@
+// Supplementary closure for a pre-closure all-empty transport report.  It is
+// intentionally narrow: it is not a general transport inventory reconciler.
+import { createHash } from 'node:crypto';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { db } from './db/client';
+import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsTransportClosures, juicefsVolumeOperations, volumes } from './db/schema';
+import { enqueueHostCommand } from './hostCommandPolicy';
+import { wakeHost } from './commandWake';
+import { canonicalJson } from './idempotency';
+
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const HASH = /^[0-9a-f]{64}$/;
+const ID = /^[A-Za-z0-9_-]{1,200}$/;
+const OP = 'volume.juicefs_transport_closure';
+const STATUS = 'volume.juicefs_status';
+const object = (v: unknown): Record<string, unknown> | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+const fleetHash = (ids: string[]) => createHash('sha256').update(ids.join('\n')).digest('hex');
+const proofHash = (proofs: Record<string, Record<string, unknown>>) => createHash('sha256').update(JSON.stringify(Object.entries(proofs).sort(([a], [b]) => a.localeCompare(b)))).digest('hex');
+
+function exactClosureEpoch(c: typeof juicefsTransportClosures.$inferSelect, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect | undefined): boolean {
+  return !!epoch && c.incidentId === epoch.incidentId && c.sourceHostId === epoch.sourceHostId && c.leaseId === epoch.leaseId
+    && c.previousRootGeneration === epoch.previousRootGeneration && c.rootGeneration === epoch.rootGeneration
+    && c.agentGeneration === epoch.agentGeneration;
+}
+
+async function exactClosureBootstrap(tx: any, c: typeof juicefsTransportClosures.$inferSelect): Promise<boolean> {
+  const [bootstrap] = await tx.select({ fingerprint: juicefsFilesystemBootstraps.configFingerprint, uuid: juicefsFilesystemBootstraps.filesystemUuid })
+    .from(juicefsFilesystemBootstraps).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.state, 'ready'))).limit(1).for('update');
+  return !!bootstrap && bootstrap.fingerprint === c.namespaceFingerprint && bootstrap.uuid === c.filesystemUuid;
+}
+
+export function juicefsTransportClosurePayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'release') {
+  return { operationId: `${c.id}_${hostId}_${action}`, closureId: c.id, fleetDigest: c.fleetDigest, ...(c.closureProofDigest ? { closureProofDigest: c.closureProofDigest } : {}), namespaceFingerprint: c.namespaceFingerprint, filesystemUuid: c.filesystemUuid,
+    originalIncidentId: c.incidentId, sourceHostId: c.sourceHostId, recoveryLeaseId: c.leaseId,
+    previousRootGeneration: c.previousRootGeneration, rootGeneration: c.rootGeneration, agentGeneration: c.agentGeneration,
+    executingHostId: hostId, action };
+}
+
+export function validateJuicefsTransportClosureReceipt(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, value: unknown, state: 'proved' | 'released') {
+  const r = object(value);
+  if (!r || (r.status ?? r.state) !== state || r.closureId !== c.id || r.fleetDigest !== c.fleetDigest || r.executingHostId !== hostId
+    || r.namespaceFingerprint !== c.namespaceFingerprint || r.filesystemUuid !== c.filesystemUuid
+    || r.originalIncidentId !== c.incidentId || r.sourceHostId !== c.sourceHostId || r.recoveryLeaseId !== c.leaseId
+    || r.previousRootGeneration !== c.previousRootGeneration || r.rootGeneration !== c.rootGeneration || r.agentGeneration !== c.agentGeneration) return null;
+  if (c.closureProofDigest && r.closureProofDigest !== c.closureProofDigest) return null;
+  // A physical empty inventory proof must be tied to this live host execution,
+  // never a CP reconstructed attachment list or a cached older result.
+  if (typeof r.bootId !== 'string' || !ID.test(r.bootId) || typeof r.agentId !== 'string' || !ID.test(r.agentId)
+    || typeof r.currentRootHostId !== 'string' || !ID.test(r.currentRootHostId)
+    || typeof r.localMountGeneration !== 'string' || !/^(0|[1-9][0-9]*)$/.test(r.localMountGeneration)
+    || typeof r.filesystemUuid !== 'string' || r.filesystemUuid !== c.filesystemUuid
+    || typeof r.activeFence !== 'boolean') return null;
+  const perHostProofDigest = r.perHostProofDigest ?? r.proofDigest;
+  if (typeof perHostProofDigest !== 'string' || !HASH.test(perHostProofDigest)
+    || (r.perHostProofDigest !== undefined && r.proofDigest !== undefined && r.perHostProofDigest !== r.proofDigest)) return null;
+  if (state === 'proved' && (r.durableGlobalAdmissionFence !== true || r.fullPhysicalEmptyInventory !== true || r.activeFence !== true)) return null;
+  if (state === 'released' && (r.durableGlobalAdmissionFence !== false || r.activeFence !== false)) return null;
+  return r;
+}
+
+function commandMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'release'): boolean {
+  return command.hostId === hostId && command.op === OP && canonicalJson(command.payload ?? {}) === canonicalJson(juicefsTransportClosurePayload(c, hostId, action));
+}
+
+function statusPayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'release') {
+  return { ...juicefsTransportClosurePayload(c, hostId, action), kind: 'juicefs_transport_closure', commandOp: OP, originalOperationId: `${c.id}_${hostId}_${action}` };
+}
+
+export function validateJuicefsTransportClosureStatusEnvelope(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, value: unknown, action: 'prove' | 'freeze' | 'release') {
+  const receipt = object(value);
+  if (!receipt || receipt.kind !== 'juicefs_transport_closure' || receipt.commandOp !== OP || receipt.operationId !== `${c.id}_${hostId}_${action}` || receipt.state !== 'succeeded') return null;
+  return validateJuicefsTransportClosureReceipt(c, hostId, receipt.result, action === 'release' ? 'released' : 'proved');
+}
+
+function statusMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'release') {
+  return command.hostId === hostId && command.op === STATUS && canonicalJson(command.payload ?? {}) === canonicalJson(statusPayload(c, hostId, action));
+}
+
+/** A transport action is never retried.  If delivery/result was lost, only a
+ * stable read-only status lookup carrying the original operation ID may supply
+ * its receipt. */
+async function closureReceipt(tx: any, c: typeof juicefsTransportClosures.$inferSelect, hostId: string, commandId: string, action: 'prove' | 'freeze' | 'release'): Promise<Record<string, unknown> | null | 'wait' | 'manual'> {
+  const [command] = await tx.select().from(hostCommands).where(eq(hostCommands.id, commandId)).limit(1).for('update');
+  if (!command || !commandMatches(c, hostId, command, action)) return 'manual';
+  if (command.status === 'done') return validateJuicefsTransportClosureReceipt(c, hostId, command.result, action === 'release' ? 'released' : 'proved') ?? 'manual';
+  if (['pending', 'in_progress'].includes(command.status)) return 'wait';
+  const key = `${action}:${hostId}`;
+  const statusId = c.statusCommands[key];
+  if (!statusId) {
+    const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
+    if (!host) return 'wait';
+    const id = await enqueueHostCommand({ hostId, sandboxId: null, op: STATUS, payload: statusPayload(c, hostId, action) }, tx);
+    await tx.update(juicefsTransportClosures).set({ statusCommands: { ...c.statusCommands, [key]: id }, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, c.state)));
+    wakeHost(hostId);
+    return 'wait';
+  }
+  const [status] = await tx.select().from(hostCommands).where(eq(hostCommands.id, statusId)).limit(1).for('update');
+  if (!status || !statusMatches(c, hostId, status, action)) return 'manual';
+  if (['pending', 'in_progress'].includes(status.status)) return 'wait';
+  if (status.status !== 'done') {
+    // A host may have restarted after durably fencing and before returning its
+    // proof. Its status handler remeasures the exact same closure tuple; a
+    // transient status failure is therefore pending reconciliation, not proof
+    // that the immutable closure is unsafe. Clear only this lookup ID so the
+    // next pass can request the same read-only status again.
+    if (action !== 'prove' || c.closureProofDigest) return 'manual';
+    const commands = { ...c.statusCommands }; delete commands[key];
+    await tx.update(juicefsTransportClosures).set({ statusCommands: commands, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, c.state)));
+    return 'wait';
+  }
+  return validateJuicefsTransportClosureStatusEnvelope(c, hostId, status.result, action) ?? 'manual';
+}
+
+async function noUnresolvedTransportWork(tx: any): Promise<boolean> {
+  const [row] = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+    inArray(juicefsVolumeOperations.kind, ['attach', 'detach', 'restore', 'create', 'resize', 'checkpoint', 'bootstrap', 'snapshot_delete', 'delete', 'git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge']),
+    inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+  )).limit(1).for('update');
+  const [commands] = await tx.select({ id: hostCommands.id }).from(hostCommands).where(and(
+    inArray(hostCommands.op, ['sandbox.start', 'sandbox.resume', 'volume.juicefs_create', 'volume.juicefs_attach', 'volume.juicefs_detach', 'volume.juicefs_restore', 'volume.juicefs_root_recovery_attach', 'volume.juicefs_recovery_attach']),
+    inArray(hostCommands.status, ['pending', 'in_progress']),
+  )).limit(1).for('update');
+  return !row && !commands;
+}
+
+export class JuicefsTransportClosureError extends Error { constructor(readonly code: string, message: string) { super(message); } }
+
+/** Presence of a closure pointer is never authority. Re-read its immutable
+ * root tuple, aggregate proof and the current enrolled fleet under the epoch
+ * lock before allowing an incomplete historical manifest past any gate. */
+export async function verifiedJuicefsTransportClosure(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect): Promise<boolean> {
+  if (!epoch.transportClosureId || !epoch.transportClosureFleetDigest || !epoch.transportClosureProofDigest) return false;
+  const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, epoch.transportClosureId)).limit(1).for('update');
+  if (!c || !['acknowledged', 'releasing', 'released'].includes(c.state) || c.fleetDigest !== epoch.transportClosureFleetDigest || c.closureProofDigest !== epoch.transportClosureProofDigest
+    || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || proofHash(c.proofs) !== c.closureProofDigest) return false;
+  const members = await tx.select({ hostId: juicefsHostEnrollments.hostId, state: hosts.state, capability: hosts.juicefsTransportClosureV, heartbeat: hosts.lastHeartbeat,
+    bootId: hosts.juicefsTransportClosureBootId, agentId: hosts.juicefsTransportClosureAgentId, rootHostId: hosts.juicefsTransportClosureRootHostId,
+    previousRootGeneration: hosts.juicefsTransportClosurePreviousRootGeneration, rootGeneration: hosts.juicefsTransportClosureRootGeneration,
+    localMountGeneration: hosts.juicefsTransportClosureLocalMountGeneration, filesystemUuid: hosts.juicefsTransportClosureFilesystemUuid,
+    activeFence: hosts.juicefsTransportClosureActiveFence, closureId: hosts.juicefsTransportClosureId,
+    fleetDigest: hosts.juicefsTransportClosureFleetDigest, closureState: hosts.juicefsTransportClosureState }).from(juicefsHostEnrollments).innerJoin(hosts, eq(hosts.id, juicefsHostEnrollments.hostId)).where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
+  const ids = members.map((r: { hostId: string }) => r.hostId);
+  return ids.length > 0 && JSON.stringify(ids) === JSON.stringify(c.enrolledHostIds) && fleetHash(ids) === c.fleetDigest
+    && members.every((host: any) => {
+      const proof = c.proofs[host.hostId];
+      return host.state === 'ready' && host.capability === 1 && !!host.heartbeat && host.heartbeat > new Date(Date.now() - 60_000)
+        && !!proof && proof.bootId === host.bootId && proof.agentId === host.agentId && proof.currentRootHostId === host.rootHostId
+        && proof.previousRootGeneration === host.previousRootGeneration && proof.rootGeneration === host.rootGeneration
+        && host.previousRootGeneration === c.previousRootGeneration && host.rootGeneration === c.rootGeneration
+        && proof.localMountGeneration === host.localMountGeneration && proof.filesystemUuid === host.filesystemUuid
+        && host.activeFence === true && host.closureId === c.id && host.fleetDigest === c.fleetDigest && host.closureState === 'proved';
+    });
+}
+
+/** Operator-only admission; replay returns the same journal, while a changed
+ * epoch/fleet refuses. The old false/zero/empty incident remains untouched. */
+export async function admitJuicefsTransportClosure(input: { incidentId: string; sourceHostId: string; leaseId: string }) {
+  const out = await db.transaction(async tx => {
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const fail = (code: string, message: string): never => { throw new JuicefsTransportClosureError(code, message); };
+    if (!epoch || epoch.incidentId !== input.incidentId || epoch.sourceHostId !== input.sourceHostId || epoch.leaseId !== input.leaseId) fail('juicefs_transport_closure_identity_changed', 'read and supply the exact active incident tuple');
+    if (epoch.rootTransportRecoveryManifestComplete !== false || epoch.rootTransportRecoveryCount !== 0 || epoch.rootTransportRecoveryDigest !== EMPTY_SHA256) fail('juicefs_transport_closure_not_applicable', 'only the original incomplete empty transport manifest can use supplementary closure');
+    if (!epoch.previousRootGeneration || !epoch.rootGeneration || !epoch.agentGeneration || epoch.incidentAcknowledgedAt) fail('juicefs_transport_closure_not_applicable', 'the original epoch is no longer closable');
+    const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.state, 'ready'))).limit(1).for('update');
+    if (!bootstrap?.configFingerprint || !HASH.test(bootstrap.configFingerprint) || !bootstrap.filesystemUuid) fail('juicefs_transport_closure_bootstrap_missing', 'the Development filesystem identity is unavailable');
+    const enrolled = await tx.select({ hostId: juicefsHostEnrollments.hostId, state: hosts.state, capability: hosts.juicefsTransportClosureV, heartbeat: hosts.lastHeartbeat,
+      bootId: hosts.juicefsTransportClosureBootId, agentId: hosts.juicefsTransportClosureAgentId, rootHostId: hosts.juicefsTransportClosureRootHostId,
+      previousRootGeneration: hosts.juicefsTransportClosurePreviousRootGeneration, rootGeneration: hosts.juicefsTransportClosureRootGeneration,
+      localMountGeneration: hosts.juicefsTransportClosureLocalMountGeneration, filesystemUuid: hosts.juicefsTransportClosureFilesystemUuid }).from(juicefsHostEnrollments).innerJoin(hosts, eq(hosts.id, juicefsHostEnrollments.hostId)).where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
+    const ids = enrolled.map(r => r.hostId);
+    if (!ids.length || new Set(ids).size !== ids.length || enrolled.some(host => host.state !== 'ready' || host.capability !== 1 || !host.heartbeat || host.heartbeat < new Date(Date.now() - 60_000)
+      || !host.bootId || !host.agentId || !host.rootHostId || !host.localMountGeneration
+      || host.filesystemUuid !== bootstrap.filesystemUuid) || !(await noUnresolvedTransportWork(tx))) fail('juicefs_transport_closure_fleet_unstable', 'every enrolled Development host must be fresh, fully witnessed, closure-capable, and free of transport work');
+    const digest = fleetHash(ids);
+    const [existing] = await tx.select().from(juicefsTransportClosures).where(and(eq(juicefsTransportClosures.namespace, 'development'), eq(juicefsTransportClosures.incidentId, epoch.incidentId), eq(juicefsTransportClosures.sourceHostId, epoch.sourceHostId), eq(juicefsTransportClosures.leaseId, epoch.leaseId))).limit(1).for('update');
+    if (existing) {
+      if (existing.fleetDigest !== digest || JSON.stringify(existing.enrolledHostIds) !== JSON.stringify(ids)
+        || existing.namespaceFingerprint !== bootstrap.configFingerprint || existing.filesystemUuid !== bootstrap.filesystemUuid
+        || existing.previousRootGeneration !== epoch.previousRootGeneration || existing.rootGeneration !== epoch.rootGeneration || existing.agentGeneration !== epoch.agentGeneration) fail('juicefs_transport_closure_fleet_changed', 'epoch, bootstrap identity, or enrolled fleet changed; do not replay an old closure');
+      return existing;
+    }
+    const [created] = await tx.insert(juicefsTransportClosures).values({ id: `jftc_${ulid()}`, namespace: 'development', incidentId: epoch.incidentId, sourceHostId: epoch.sourceHostId, leaseId: epoch.leaseId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration, namespaceFingerprint: bootstrap.configFingerprint, filesystemUuid: bootstrap.filesystemUuid, fleetDigest: digest, enrolledHostIds: ids } as any).returning();
+    return created!;
+  });
+  return out;
+}
+
+export async function dispatchJuicefsTransportClosure(): Promise<number> {
+  const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing'])).limit(4);
+  let count = 0;
+  for (const row of rows) for (const hostId of row.enrolledHostIds) {
+    const action = row.state === 'freezing' ? 'freeze' as const : 'prove' as const;
+    const sent = action === 'freeze' ? row.freezeCommands : row.commands;
+    if (sent[hostId]) continue;
+    const commandId = await db.transaction(async tx => {
+      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, row.id)).limit(1).for('update');
+      if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.state !== row.state || (action === 'freeze' ? c.freezeCommands[hostId] : c.commands[hostId])) return null;
+      const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
+      if (!host) return null;
+      const id = await enqueueHostCommand({ hostId, sandboxId: null, op: OP, payload: juicefsTransportClosurePayload(c, hostId, action) }, tx);
+      await tx.update(juicefsTransportClosures).set(action === 'freeze' ? { freezeCommands: { ...c.freezeCommands, [hostId]: id }, updatedAt: new Date() } : { commands: { ...c.commands, [hostId]: id }, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, row.state)));
+      return id;
+    });
+    if (commandId) { wakeHost(hostId); count++; }
+  }
+  return count;
+}
+
+/** Bind every receipt to the captured closure.  Once all prove, bind it to the
+ * epoch so the existing final ACK carries closureId/digest. */
+export async function reconcileJuicefsTransportClosure(): Promise<number> {
+  const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing', 'acknowledged', 'releasing']));
+  let changed = 0;
+  for (const row of rows) await db.transaction(async tx => {
+    // Match admission's epoch -> closure order; never lock a command before
+    // the global epoch because dispatch/finalization use that same order.
+    const [epochLock] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, row.id)).limit(1).for('update');
+    if (!c) return;
+    const proofs: Record<string, Record<string, unknown>> = { ...c.proofs };
+    if (c.state === 'proving') {
+      for (const hostId of c.enrolledHostIds) {
+        const id = c.commands[hostId]; if (!id) return;
+        const proof = await closureReceipt(tx, c, hostId, id, 'prove');
+        if (proof === 'wait') return;
+        if (proof === 'manual' || !proof) { await tx.update(juicefsTransportClosures).set({ state: 'manual_required', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id)); return; }
+        proofs[hostId] = proof;
+      }
+      const epoch = epochLock;
+      if (!exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || !(await noUnresolvedTransportWork(tx))) return;
+      const closureProofDigest = proofHash(proofs);
+      await tx.update(juicefsTransportClosures).set({ proofs, closureProofDigest, state: 'freezing', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id));
+      changed++;
+    }
+    if (c.state === 'freezing') {
+      const frozen: Record<string, Record<string, unknown>> = { ...c.frozenProofs };
+      for (const hostId of c.enrolledHostIds) {
+        const id = c.freezeCommands[hostId]; if (!id) return;
+        const proof = await closureReceipt(tx, c, hostId, id, 'freeze');
+        if (proof === 'wait') return;
+        if (proof === 'manual' || !proof) { await tx.update(juicefsTransportClosures).set({ state: 'manual_required', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id)); return; }
+        frozen[hostId] = proof;
+      }
+      if (Object.keys(frozen).length !== c.enrolledHostIds.length) return;
+      await tx.update(juicefsTransportClosures).set({ frozenProofs: frozen, state: 'acknowledged', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id));
+      await tx.update(juicefsFilesystemRecoveryEpochs).set({ transportClosureId: c.id, transportClosureFleetDigest: c.fleetDigest, transportClosureProofDigest: c.closureProofDigest, updatedAt: new Date() }).where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, c.incidentId), isNull(juicefsFilesystemRecoveryEpochs.transportClosureId)));
+      changed++;
+    }
+  });
+  return changed;
+}
+
+/** Called under the epoch lock only after its durable incident ACK.  The
+ * control-plane fence deliberately stays up while every host is still fenced;
+ * there is no timeout escape hatch. */
+export async function releaseJuicefsTransportClosure(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect): Promise<boolean> {
+  if (!epoch.transportClosureId || !epoch.transportClosureFleetDigest || !epoch.transportClosureProofDigest) return true;
+  const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, epoch.transportClosureId)).limit(1).for('update');
+  if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.fleetDigest !== epoch.transportClosureFleetDigest || c.closureProofDigest !== epoch.transportClosureProofDigest || c.state === 'manual_required') return false;
+  if (c.state === 'released') return true;
+  if (c.state === 'acknowledged') {
+    const commands = { ...c.releaseCommands };
+    // Preflight the complete release set before enqueueing anything.  Otherwise
+    // the first successful insert would be durable while a later unavailable
+    // host returns false, leaving an unjournaled partial release.
+    const available = await tx.select({ id: hosts.id }).from(hosts).where(and(inArray(hosts.id, c.enrolledHostIds), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).for('update');
+    if (available.length !== c.enrolledHostIds.length) return false;
+    for (const hostId of c.enrolledHostIds) {
+      if (commands[hostId]) continue;
+      commands[hostId] = await enqueueHostCommand({ hostId, sandboxId: null, op: OP, payload: juicefsTransportClosurePayload(c, hostId, 'release') }, tx);
+    }
+    await tx.update(juicefsTransportClosures).set({ releaseCommands: commands, state: 'releasing', updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, 'acknowledged')));
+    return false;
+  }
+  if (c.state !== 'releasing') return false;
+  for (const hostId of c.enrolledHostIds) {
+    const commandId = c.releaseCommands[hostId]; if (!commandId) return false;
+    const receipt = await closureReceipt(tx, c, hostId, commandId, 'release');
+    if (receipt === 'wait') return false;
+    if (receipt === 'manual' || !receipt) {
+      await tx.update(juicefsTransportClosures).set({ state: 'manual_required', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id));
+      return false;
+    }
+  }
+  const done = await tx.update(juicefsTransportClosures).set({ state: 'released', completedAt: new Date(), updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, 'releasing'))).returning({ id: juicefsTransportClosures.id });
+  return done.length === 1;
+}

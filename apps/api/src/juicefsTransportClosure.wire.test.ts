@@ -1,0 +1,98 @@
+import { expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parseHostHeartbeatBody } from './api/hosts';
+import {
+  juicefsTransportClosurePayload,
+  validateJuicefsTransportClosureReceipt,
+  validateJuicefsTransportClosureStatusEnvelope,
+} from './juicefsTransportClosure';
+
+const hashA = 'a'.repeat(64), hashB = 'b'.repeat(64), hashC = 'c'.repeat(64);
+const hostRoot = process.env.PT_CLOSURE_HOST_ROOT ?? resolve(import.meta.dir, '../../..');
+const hostAgent = join(hostRoot, 'hosts/host-agent');
+const closure: any = {
+  id: 'closure_1', fleetDigest: hashB, closureProofDigest: hashC,
+  namespaceFingerprint: hashA, filesystemUuid: '123e4567-e89b-12d3-a456-426614174000', incidentId: 'incident_1',
+  sourceHostId: 'source_1', leaseId: 'lease_1', previousRootGeneration: '1', rootGeneration: '2', agentGeneration: '3',
+};
+
+function goArtifacts(payload: unknown) {
+  // A Linux runner can emit this exact artifact for macOS development. The
+  // artifact is produced by TestJuiceFSTransportClosureWireContract above,
+  // never a hand-maintained lookalike fixture.
+  if (process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_ARTIFACT) {
+    return JSON.parse(process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_ARTIFACT);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'platinum-closure-wire-'));
+  try {
+    const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
+      cwd: hostAgent,
+      env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(payload), PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_DIR: dir },
+    });
+    expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
+    return JSON.parse(readFileSync(join(dir, 'go-closure-wire.json'), 'utf8'));
+  } finally {
+    // The caller has already parsed the artifact synchronously before cleanup.
+    // (No service state or credentials are ever written.)
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('Go and CP closure wire contract rejects drift in both directions', () => {
+  const command = juicefsTransportClosurePayload(closure, 'host_2', 'prove');
+  const artifact = goArtifacts(command);
+
+  // Go's actual closure heartbeat serializer is parsed by the exact strict
+  // heartbeat schema that production uses. A second peer may have a different
+  // local mount generation: it is per-host evidence, not fleet identity.
+  const heartbeat = parseHostHeartbeatBody(artifact.heartbeat);
+  expect(heartbeat.juicefsTransportClosure).toMatchObject({
+    closureId: closure.id, sourceRootGeneration: '2', filesystemUuid: closure.filesystemUuid, activeFence: true,
+  });
+  const peer = structuredClone(artifact.heartbeat);
+  peer.juicefsTransportClosure.localMountGeneration = '43';
+  expect(parseHostHeartbeatBody(peer).juicefsTransportClosure?.localMountGeneration).toBe('43');
+  const extra = structuredClone(artifact.heartbeat);
+  extra.juicefsTransportClosure.unrecognizedCarrierKey = true;
+  expect(() => parseHostHeartbeatBody(extra)).toThrow();
+
+  // Go's receipt is checked by the same validator that reconciles completed
+  // host commands. Aggregate closure proof and per-host proof must remain
+  // distinct, while the release form requires both fences to be false.
+  expect(validateJuicefsTransportClosureReceipt(closure, 'host_2', artifact.receipt, 'proved')).not.toBeNull();
+  expect(artifact.receipt.closureProofDigest).toBe(hashC);
+  expect(artifact.receipt.perHostProofDigest).toBe(hashB);
+  const aggregateMismatch = structuredClone(artifact.receipt);
+  aggregateMismatch.closureProofDigest = hashB;
+  expect(validateJuicefsTransportClosureReceipt(closure, 'host_2', aggregateMismatch, 'proved')).toBeNull();
+  for (const key of ['namespaceFingerprint', 'recoveryLeaseId'] as const) {
+    const missing = structuredClone(artifact.receipt); delete missing[key];
+    expect(validateJuicefsTransportClosureReceipt(closure, 'host_2', missing, 'proved')).toBeNull();
+  }
+  expect(validateJuicefsTransportClosureStatusEnvelope(closure, 'host_2', artifact.status, 'prove')).not.toBeNull();
+  const wrongEnvelope = structuredClone(artifact.status); wrongEnvelope.state = 'done';
+  expect(validateJuicefsTransportClosureStatusEnvelope(closure, 'host_2', wrongEnvelope, 'prove')).toBeNull();
+  const released = structuredClone(artifact.receipt);
+  released.state = 'released'; released.activeFence = false; released.durableGlobalAdmissionFence = false;
+  expect(validateJuicefsTransportClosureReceipt(closure, 'host_2', released, 'released')).not.toBeNull();
+  released.activeFence = true;
+  expect(validateJuicefsTransportClosureReceipt(closure, 'host_2', released, 'released')).toBeNull();
+
+  // The Go source-ACK parser/result keeps the supplementary closure tuple
+  // when the historical manifest is explicitly false.
+  expect(artifact.sourceAck).toMatchObject({ rootTransportRecoveryManifestComplete: false, closureId: closure.id, fleetDigest: hashB, closureProofDigest: hashC, acknowledged: true });
+});
+
+test('real CP payload is rejected by Go when a colon leaks into a closure ID', () => {
+  if (process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_COLON_REJECTED === '1') {
+    expect(process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_COLON_REJECTED).toBe('1');
+    return;
+  }
+  const invalid = { ...juicefsTransportClosurePayload(closure, 'host_2', 'prove'), closureId: 'closure:colon' };
+  const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
+    cwd: hostAgent, env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(invalid) },
+  });
+  expect(result.exitCode).not.toBe(0);
+});
