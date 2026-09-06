@@ -19,6 +19,7 @@ import (
 
 var juicefsRecoveryAbsenceRoot = "/var/lib/platinum/juicefs/recovery-absence"
 var juicefsRecoveryAbsenceMu sync.Mutex
+var juicefsRecoveryAbsencePreflightCheck = juicefsRecoveryAbsencePreflight
 
 type juicefsRecoveryAbsenceRequest struct {
 	Action                 string `json:"action"`
@@ -127,6 +128,27 @@ func juicefsRecoveryAbsenceMeasurementCurrent(p juicefsRecoveryAbsenceRequest, s
 	_, digest, err := juicefsRecoveryAbsenceInventory()
 	if err != nil || digest != s.InventoryDigest || juicefsClosureInventory(c) != nil {
 		return errors.New("recovery absence inventory changed")
+	}
+	return juicefsRecoveryAbsenceFinalWitnessLocked(c, p, s)
+}
+
+// juicefsRecoveryAbsenceFinalWitnessLocked is the last check after an
+// expensive journal/physical scan and immediately before a frozen authority
+// can be consumed. Callers hold juicefsRootMountState: freeze takes it before
+// juicefsRecoveryAbsenceMu, and abort already holds it across its private
+// mutation. Taking root after absence would invert abort's root -> absence
+// ordering and can deadlock a concurrent abort/freeze.
+func juicefsRecoveryAbsenceFinalWitnessLocked(c juicefsConfig, p juicefsRecoveryAbsenceRequest, s juicefsRecoveryAbsenceState) error {
+	if !juicefsRootMountState.fenced || juicefsRootMountState.recovering || juicefsRootMountState.incidentID != p.LocalIncidentID || juicefsRootMountState.generation != s.CurrentRootGeneration {
+		return errors.New("recovery absence active root fence changed during inventory")
+	}
+	var incident juicefsRootRecoveryIncidentState
+	if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.LocalIncidentID), &incident); err != nil || incident.IncidentID != p.LocalIncidentID || incident.State != "required" || incident.PreviousRootGeneration != juicefsPublicRootGeneration(p.PreviousRootGeneration) || incident.RootGeneration != juicefsPublicRootGeneration(p.RootGeneration) || incident.AgentGeneration != p.AgentGeneration {
+		return errors.New("recovery absence incident changed")
+	}
+	witness, err := juicefsCurrentRootRecoveryWitness(c, incident)
+	if err != nil || witness.CurrentRootGeneration != s.CurrentRootGeneration || witness.CurrentClientGeneration != s.CurrentClientGeneration {
+		return errors.New("recovery absence witness changed during inventory")
 	}
 	return nil
 }
@@ -264,8 +286,19 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 	if err := p.valid(); err != nil {
 		return nil, err
 	}
+	// Abort holds root before it pins/uses absence authority. Freeze must take
+	// the same root -> absence order before its final post-scan CAS.
+	if p.Action == "freeze" {
+		juicefsRootMountState.Lock()
+		defer juicefsRootMountState.Unlock()
+	}
 	juicefsRecoveryAbsenceMu.Lock()
-	defer juicefsRecoveryAbsenceMu.Unlock()
+	absenceLocked := true
+	defer func() {
+		if absenceLocked {
+			juicefsRecoveryAbsenceMu.Unlock()
+		}
+	}()
 	path := juicefsRecoveryAbsencePath(p.RoundID, p.Attempt)
 	var prior juicefsRecoveryAbsenceState
 	priorErr := readJuiceFSJSON(path, &prior)
@@ -279,6 +312,11 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 		if prior.State != "proved" {
 			return nil, errors.New("recovery absence freeze does not match durable proof")
 		}
+		unpin, err := juicefsClosureAdmissionPin(p.admissionOwner(), p.admissionToken())
+		if err != nil {
+			return nil, err
+		}
+		defer unpin()
 		if err := juicefsRecoveryAbsenceMeasurementCurrent(prior.juicefsRecoveryAbsenceRequest, prior); err != nil {
 			return nil, err
 		}
@@ -304,7 +342,7 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 	} else if !os.IsNotExist(priorErr) {
 		return nil, errors.New("recovery absence receipt unreadable")
 	}
-	c, err := juicefsRecoveryAbsencePreflight(p)
+	c, err := juicefsRecoveryAbsencePreflightCheck(p)
 	if err != nil {
 		return nil, err
 	}
@@ -314,10 +352,27 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 			return nil, err
 		}
 	}
+	// Do not hold absenceMu while the owner close drains existing admissions.
+	// An already admitted path may need the root fence before it can leave;
+	// freeze intentionally takes root -> absence, so retaining absence here
+	// would turn that ordinary drain into a root/absence cycle.
+	juicefsRecoveryAbsenceMu.Unlock()
+	absenceLocked = false
 	if err := juicefsCloseClosureAdmissionOwner(p.admissionOwner(), p.admissionToken()); err != nil {
 		return nil, err
 	}
-	c, err = juicefsRecoveryAbsencePreflight(p)
+	juicefsRecoveryAbsenceMu.Lock()
+	absenceLocked = true
+	if err := readJuiceFSJSON(path, &prior); err != nil || !juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) {
+		return nil, errors.New("recovery absence durable intent changed while closing admission")
+	}
+	if prior.State == "frozen" || prior.State == "proved" {
+		return juicefsRecoveryAbsenceReceipt(prior, false), nil
+	}
+	if prior.State != "started" {
+		return nil, errors.New("recovery absence durable intent changed while closing admission")
+	}
+	c, err = juicefsRecoveryAbsencePreflightCheck(p)
 	if err != nil {
 		return nil, err
 	}
