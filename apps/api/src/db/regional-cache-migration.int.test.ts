@@ -276,10 +276,9 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
           ) and tgdeferrable and tginitdeferred) as "juicefsRecoveryEvidenceDeferredFences"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
-      // 0081's generated metadata timestamp is older than the deliberately
+      // 0081's generated metadata timestamp follows the deliberately
       // future-dated 0080 entry. Pin the final file by its exact ledger row;
-      // the watermark remains the greatest timestamp rather than assuming
-      // journal file order and timestamp order are identical.
+      // the watermark remains the greatest timestamp in the migration journal.
       watermark: String(latestMigrationMillis),
       finalMigrationApplied: true,
       cacheNodes: true,
