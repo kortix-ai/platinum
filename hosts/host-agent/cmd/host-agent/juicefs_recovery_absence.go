@@ -77,6 +77,11 @@ type juicefsRecoveryAbsenceState struct {
 	RootTransportDeclarationBaselines map[string][]byte `json:"rootTransportDeclarationBaselines,omitempty"`
 	PerHostProofDigest                string            `json:"perHostProofDigest"`
 	FrozenAt                          time.Time         `json:"frozenAt,omitempty"`
+	// Cancelled records retain every original proof byte, but are historical
+	// tombstones only. CancelledFrom makes the retained proved proof auditable
+	// without allowing a later prove/freeze to promote this attempt again.
+	CancelledFrom string    `json:"cancelledFrom,omitempty"`
+	CancelledAt   time.Time `json:"cancelledAt,omitempty"`
 	// CheckpointAbortEffectVersion gates the post-freeze abort ledger. Old
 	// records remain readable historical proof but are never authority for a
 	// new effect until a new freeze explicitly records this version and baseline.
@@ -348,6 +353,31 @@ func juicefsRecoveryAbsenceTerminalProjectionFits(s juicefsRecoveryAbsenceState)
 	b, err := json.Marshal(projected)
 	if err != nil || len(b) > juicefsRecoveryAbsenceMaxSerializedRecordBytes {
 		return errors.New("recovery absence terminal projection exceeds historical record bound")
+	}
+	if err := juicefsRecoveryAbsenceCancellationProjectionFits(s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Reserve the separate terminal cancellation form too. A proof that fits only
+// while frozen is not admissible if its durable cancelled tombstone would
+// exceed bounded historical discovery.
+func juicefsRecoveryAbsenceCancellationProjectionFits(s juicefsRecoveryAbsenceState) error {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return errors.New("recovery absence cancellation projection is unavailable")
+	}
+	var projected juicefsRecoveryAbsenceState
+	if err := json.Unmarshal(b, &projected); err != nil {
+		return errors.New("recovery absence cancellation projection is unavailable")
+	}
+	maxTimestamp := time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC)
+	projected.State, projected.CancelledFrom = "cancelled", "proved"
+	projected.CancelledAt, projected.UpdatedAt = maxTimestamp, maxTimestamp
+	b, err = json.Marshal(projected)
+	if err != nil || len(b) > juicefsRecoveryAbsenceMaxSerializedRecordBytes {
+		return errors.New("recovery absence cancellation projection exceeds historical record bound")
 	}
 	return nil
 }
@@ -791,7 +821,7 @@ func checkpointLeaseFromRuntimeCheckpointJSON(b []byte) string {
 }
 
 func (p juicefsRecoveryAbsenceRequest) valid() error {
-	if p.Action != "prove" && p.Action != "freeze" {
+	if p.Action != "prove" && p.Action != "freeze" && p.Action != "cancel" {
 		return errors.New("invalid recovery absence action")
 	}
 	for _, v := range []string{p.OperationID, p.Attempt, p.RoundID, p.FleetDigest, p.ParticipantDigest, p.ObligationDigest, p.GlobalIncidentID, p.LocalIncidentID, p.SourceHostID, p.RecoveryLeaseID, p.ExecutingHostID, p.PreviousRootGeneration, p.RootGeneration, p.AgentGeneration, p.NamespaceFingerprint, p.FilesystemUUID} {
@@ -801,6 +831,9 @@ func (p juicefsRecoveryAbsenceRequest) valid() error {
 	}
 	if p.Action == "freeze" && (!juicefsRecoveryDigestValid(p.FrozenAggregateDigest)) {
 		return errors.New("invalid frozen recovery aggregate")
+	}
+	if p.Action == "cancel" && p.FrozenAggregateDigest != "" {
+		return errors.New("invalid cancelled recovery aggregate")
 	}
 	return nil
 }
@@ -812,6 +845,130 @@ func juicefsRecoveryAbsenceSameProofIntent(a, b juicefsRecoveryAbsenceRequest) b
 	a.Action, b.Action = "prove", "prove"
 	a.FrozenAggregateDigest, b.FrozenAggregateDigest = "", ""
 	return a == b
+}
+
+// Cancellation carries the same public tuple as prove, but the persisted
+// request must remain the original prove request. It never accepts a frozen
+// aggregate as an implicit request to retire live authority.
+func juicefsRecoveryAbsenceSameCancellationIntent(stored, cancel juicefsRecoveryAbsenceRequest) bool {
+	if cancel.Action != "cancel" || cancel.FrozenAggregateDigest != "" || stored.Action != "prove" || stored.FrozenAggregateDigest != "" {
+		return false
+	}
+	cancel.Action = "prove"
+	return stored == cancel
+}
+
+func juicefsRecoveryAbsenceUnconsumedStateValid(s juicefsRecoveryAbsenceState) error {
+	if (s.State != "started" && s.State != "proved") || s.UpdatedAt.IsZero() || !s.FrozenAt.IsZero() || s.FrozenAggregateDigest != "" || len(s.CheckpointAbortEffects) != 0 || s.juicefsRecoveryAbsenceRequest.Action != "prove" || s.juicefsRecoveryAbsenceRequest.valid() != nil {
+		return errors.New("recovery absence unconsumed state is invalid")
+	}
+	if s.State == "started" {
+		if s.PerHostProofDigest != "" || s.BootID != "" || s.CurrentAgentGeneration != "" || s.CurrentRootGeneration != "" || s.CurrentClientGeneration != "" || s.InventoryDigest != "" || len(s.InventoryCounts) != 0 || len(s.InventoryEntries) != 0 || len(s.CheckpointDeclarations) != 0 || len(s.BaselineAbortReceipts) != 0 || s.QuotaDeclarationVersion != 0 || len(s.QuotaDeclarations) != 0 || len(s.QuotaDeclarationBaselines) != 0 || s.GitQuotaDeclarationVersion != 0 || len(s.GitQuotaDeclarations) != 0 || len(s.GitQuotaDeclarationBaselines) != 0 || s.RootTransportDeclarationVersion != 0 || len(s.RootTransportDeclarations) != 0 || len(s.RootTransportDeclarationBaselines) != 0 || s.CheckpointAbortEffectVersion != 0 {
+			return errors.New("recovery absence started state retained proof")
+		}
+		return nil
+	}
+	if s.CheckpointAbortEffectVersion != juicefsRecoveryAbsenceCheckpointAbortEffectVersion || s.BootID == "" || s.CurrentAgentGeneration == "" || s.CurrentRootGeneration == "" || s.CurrentClientGeneration == "" || s.PerHostProofDigest == "" || s.PerHostProofDigest != juicefsRecoveryAbsencePerHostProofDigest(s.juicefsRecoveryAbsenceRequest, s.BootID, s.CurrentAgentGeneration, s.CurrentRootGeneration, s.CurrentClientGeneration, s.InventoryDigest) {
+		return errors.New("recovery absence cancelled proved tombstone is invalid")
+	}
+	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
+		return err
+	}
+	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(s); err != nil {
+		return err
+	}
+	if err := juicefsRecoveryAbsenceValidateRootTransportDeclarationBaseline(s); err != nil {
+		return err
+	}
+	if err := juicefsRecoveryAbsenceValidateInventory(s.InventoryCounts, s.InventoryEntries, s.InventoryDigest); err != nil {
+		return err
+	}
+	return nil
+}
+
+func juicefsRecoveryAbsenceCancelledStateValid(s juicefsRecoveryAbsenceState) error {
+	if s.State != "cancelled" || s.UpdatedAt.IsZero() || (s.CancelledFrom != "started" && s.CancelledFrom != "proved") || s.CancelledAt.IsZero() {
+		return errors.New("recovery absence cancelled tombstone is invalid")
+	}
+	retained := s
+	retained.State, retained.CancelledFrom, retained.CancelledAt = s.CancelledFrom, "", time.Time{}
+	if err := juicefsRecoveryAbsenceUnconsumedStateValid(retained); err != nil {
+		return errors.New("recovery absence cancelled tombstone is invalid")
+	}
+	return nil
+}
+
+// juicefsRecoveryAbsenceStoredOwners is a bounded historical lookup used only
+// to validate baseline receipts retained by a proved tombstone. It performs no
+// root/client/config measurement, and never grants the tombstone authority.
+func juicefsRecoveryAbsenceStoredOwners() (map[string]juicefsRecoveryAbsenceState, error) {
+	entries, err := os.ReadDir(juicefsRecoveryAbsenceRoot)
+	if err != nil || len(entries) > juicefsRecoveryAbsenceMaxRecords {
+		return nil, errors.New("recovery absence historical records are unavailable")
+	}
+	owners := make(map[string]juicefsRecoveryAbsenceState, len(entries))
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			return nil, errors.New("recovery absence historical record is malformed")
+		}
+		path := filepath.Join(juicefsRecoveryAbsenceRoot, entry.Name())
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() < 1 || info.Size() > juicefsRecoveryAbsenceMaxSerializedRecordBytes {
+			return nil, errors.New("recovery absence historical record is malformed")
+		}
+		var state juicefsRecoveryAbsenceState
+		if err := readJuiceFSJSON(path, &state); err != nil || filepath.Clean(path) != filepath.Clean(juicefsRecoveryAbsencePath(state.RoundID, state.Attempt)) {
+			return nil, errors.New("recovery absence historical record is malformed")
+		}
+		key := state.RoundID + "\x00" + state.Attempt
+		if _, exists := owners[key]; exists {
+			return nil, errors.New("recovery absence historical record aliases another attempt")
+		}
+		owners[key] = state
+	}
+	return owners, nil
+}
+
+func juicefsRecoveryAbsenceUnconsumedStateWithOwnersValid(s juicefsRecoveryAbsenceState, owners map[string]juicefsRecoveryAbsenceState) error {
+	if err := juicefsRecoveryAbsenceUnconsumedStateValid(s); err != nil {
+		return err
+	}
+	if s.State != "proved" {
+		return nil
+	}
+	if owners == nil {
+		return errors.New("recovery absence historical owners are unavailable")
+	}
+	// Reuse the complete historical checkpoint/baseline validator with a
+	// synthetic frozen shape. The synthetic aggregate is not persisted and
+	// cannot create effects; it only lets the existing typed declaration and
+	// referenced-owner checks validate every retained proved byte.
+	proof := s
+	proof.State, proof.FrozenAggregateDigest = "frozen", strings.Repeat("f", 64)
+	proof.CheckpointAbortEffects = map[string]juicefsRecoveryAbsenceAbortEffect{}
+	proofOwners := make(map[string]juicefsRecoveryAbsenceState, len(owners))
+	for key, owner := range owners {
+		proofOwners[key] = owner
+	}
+	proofOwners[proof.RoundID+"\x00"+proof.Attempt] = proof
+	visits := juicefsCheckpointAbortStatusMaxVisits
+	_, _, _, err := juicefsRecoveryAbsenceCheckpointAbortStatusValidateStored(proof, proofOwners, map[string]bool{}, map[string]juicefsCheckpointAbortStatusStoredValidation{}, &visits)
+	if err != nil {
+		return errors.New("recovery absence proved tombstone proof is invalid")
+	}
+	return nil
+}
+
+func juicefsRecoveryAbsenceCancelledStateWithOwnersValid(s juicefsRecoveryAbsenceState, owners map[string]juicefsRecoveryAbsenceState) error {
+	if err := juicefsRecoveryAbsenceCancelledStateValid(s); err != nil {
+		return err
+	}
+	if s.CancelledFrom != "proved" {
+		return nil
+	}
+	retained := s
+	retained.State, retained.CancelledFrom, retained.CancelledAt = "proved", "", time.Time{}
+	return juicefsRecoveryAbsenceUnconsumedStateWithOwnersValid(retained, owners)
 }
 func (p juicefsRecoveryAbsenceRequest) admissionOwner() string {
 	return "absence_" + p.RoundID + "_" + p.Attempt
@@ -890,6 +1047,12 @@ func juicefsRecoveryAbsenceMeasurementCurrent(p juicefsRecoveryAbsenceRequest, s
 // versions or an effect map outside its permitted lifecycle are corruption,
 // not a reason to fall back to a weaker comparison.
 func juicefsRecoveryAbsenceCurrentInventoryMatches(s juicefsRecoveryAbsenceState) error {
+	if s.State == "cancelled" {
+		if err := juicefsRecoveryAbsenceCancelledStateValid(s); err != nil {
+			return errors.New("recovery absence cancelled tombstone is invalid")
+		}
+		return errors.New("recovery absence cancelled tombstone is not authority")
+	}
 	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
 		return errors.New("recovery absence quota declaration baseline changed")
 	}
@@ -1280,7 +1443,7 @@ func juicefsRecoveryAbsenceTypedJournal(kind, name string, b []byte) error {
 		}
 	case "operations":
 		var s juicefsOperationReceipt
-		if err := json.Unmarshal(b, &s); err != nil || s.OperationID != name || s.Kind == "" || s.CommandOp == "" || !juicefsRecoveryAbsenceKnownState(kind, s.State) {
+		if err := json.Unmarshal(b, &s); err != nil || juicefsOperationReceiptStateValid(s, name) != nil {
 			return errors.New("invalid operation journal")
 		}
 	default:
@@ -1320,6 +1483,63 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 	path := juicefsRecoveryAbsencePath(p.RoundID, p.Attempt)
 	var prior juicefsRecoveryAbsenceState
 	priorErr := readJuiceFSJSON(path, &prior)
+	if p.Action == "cancel" {
+		// Cancellation intentionally does not remeasure the root, client,
+		// namespace, or incident. It authenticates this host and the exact
+		// original tuple, then retires only an unconsumed local intent.
+		if hostID == "" || hostID != p.ExecutingHostID || priorErr != nil || !juicefsRecoveryAbsenceSameCancellationIntent(prior.juicefsRecoveryAbsenceRequest, p) {
+			return nil, errors.New("recovery absence cancellation does not match durable intent")
+		}
+		if prior.State == "cancelled" {
+			if err := juicefsRecoveryAbsenceCancelledStateValid(prior); err != nil {
+				return nil, err
+			}
+			if prior.CancelledFrom == "proved" {
+				owners, err := juicefsRecoveryAbsenceStoredOwners()
+				if err != nil || juicefsRecoveryAbsenceCancelledStateWithOwnersValid(prior, owners) != nil {
+					return nil, errors.New("recovery absence cancelled proof is invalid")
+				}
+			}
+			// A visible tombstone after a rename/directory-sync error is not a
+			// completed cancellation. Re-write the unchanged record so an exact
+			// retry repeats the record's own durable directory barrier before it
+			// can retire or release any admission owner.
+			if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := juicefsRecoveryAbsenceUnconsumedStateValid(prior); err != nil {
+				return nil, errors.New("recovery absence cancellation is not unconsumed")
+			}
+			if prior.State == "proved" {
+				owners, err := juicefsRecoveryAbsenceStoredOwners()
+				if err != nil || juicefsRecoveryAbsenceUnconsumedStateWithOwnersValid(prior, owners) != nil {
+					return nil, errors.New("recovery absence cancellation proof is invalid")
+				}
+			}
+			prior.State, prior.CancelledFrom = "cancelled", prior.State
+			prior.CancelledAt, prior.UpdatedAt = time.Now().UTC(), time.Now().UTC()
+			if err := juicefsRecoveryAbsenceCancellationProjectionFits(prior); err != nil {
+				return nil, err
+			}
+			// Do not infer this write's durability from a readback after an error.
+			// A retry will re-enter the exact tombstone path and finish retirement.
+			if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
+				return nil, err
+			}
+		}
+		juicefsRecoveryAbsenceMu.Unlock()
+		absenceLocked = false
+		if err := juicefsRetireClosureAdmissionOwner(p.admissionOwner(), p.admissionToken()); err != nil {
+			return nil, err
+		}
+		r, err := juicefsRecoveryAbsenceCheckedReceipt(prior, false)
+		if err != nil {
+			return nil, err
+		}
+		r["liveAuthority"], r["cleanupPending"] = false, false
+		return r, nil
+	}
 	if p.Action == "freeze" {
 		if priorErr != nil || !juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) || prior.FrozenAggregateDigest != "" && prior.FrozenAggregateDigest != p.FrozenAggregateDigest {
 			return nil, errors.New("recovery absence freeze does not match durable proof")
@@ -1345,7 +1565,7 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 		if err := juicefsRecoveryAbsenceTerminalProjectionFits(prior); err != nil {
 			return nil, err
 		}
-		if err := writeJuiceFSJSON(path, prior); err != nil {
+		if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
 			return nil, err
 		}
 		return juicefsRecoveryAbsenceCheckedReceipt(prior, true)
@@ -1372,7 +1592,7 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 			return nil, err
 		}
 		started := juicefsRecoveryAbsenceState{juicefsRecoveryAbsenceRequest: p, State: "started", UpdatedAt: time.Now().UTC()}
-		if err := writeJuiceFSJSON(path, started); err != nil {
+		if err := juicefsRecoveryAbsenceWriteJSON(path, started); err != nil {
 			return nil, err
 		}
 	}
@@ -1435,7 +1655,7 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 	if err := juicefsRecoveryAbsenceTerminalProjectionFits(s); err != nil {
 		return nil, err
 	}
-	if err := writeJuiceFSJSON(path, s); err != nil {
+	if err := juicefsRecoveryAbsenceWriteJSON(path, s); err != nil {
 		return nil, err
 	}
 	return juicefsRecoveryAbsenceCheckedReceipt(s, true)
@@ -1451,8 +1671,29 @@ func juicefsRecoveryAbsenceStatus(operationID, roundID, attempt string) (map[str
 	juicefsRecoveryAbsenceMu.Lock()
 	defer juicefsRecoveryAbsenceMu.Unlock()
 	var s juicefsRecoveryAbsenceState
-	if err := readJuiceFSJSON(juicefsRecoveryAbsencePath(roundID, attempt), &s); err != nil || s.OperationID != operationID || s.Attempt != attempt || (s.State != "started" && s.State != "proved" && s.State != "frozen") || s.juicefsRecoveryAbsenceRequest.valid() != nil {
+	if err := readJuiceFSJSON(juicefsRecoveryAbsencePath(roundID, attempt), &s); err != nil || s.OperationID != operationID || s.Attempt != attempt || (s.State != "started" && s.State != "proved" && s.State != "frozen" && s.State != "cancelled") || s.juicefsRecoveryAbsenceRequest.valid() != nil {
 		return nil, errors.New("recovery absence receipt is unavailable")
+	}
+	if s.State == "cancelled" {
+		if err := juicefsRecoveryAbsenceCancelledStateValid(s); err != nil {
+			return nil, errors.New("recovery absence receipt is unavailable")
+		}
+		if s.CancelledFrom == "proved" {
+			owners, err := juicefsRecoveryAbsenceStoredOwners()
+			if err != nil || juicefsRecoveryAbsenceCancelledStateWithOwnersValid(s, owners) != nil {
+				return nil, errors.New("recovery absence receipt is unavailable")
+			}
+		}
+		pending, err := juicefsClosureAdmissionCancellationCleanupPending(s.admissionOwner(), s.admissionToken())
+		if err != nil {
+			return nil, errors.New("recovery absence receipt is unavailable")
+		}
+		r, err := juicefsRecoveryAbsenceCheckedReceipt(s, false)
+		if err != nil {
+			return nil, errors.New("recovery absence receipt is unavailable")
+		}
+		r["liveAuthority"], r["cleanupPending"] = false, pending
+		return r, nil
 	}
 	r, err := juicefsRecoveryAbsenceCheckedReceipt(s, false)
 	if err != nil {
@@ -1466,6 +1707,9 @@ func juicefsRecoveryAbsenceStatus(operationID, roundID, attempt string) (map[str
 }
 func juicefsRecoveryAbsenceReceipt(s juicefsRecoveryAbsenceState, active bool) map[string]any {
 	r := map[string]any{"kind": "juicefs_recovery_absence", "state": s.State, "operationId": s.OperationID, "attempt": s.Attempt, "roundId": s.RoundID, "fleetDigest": s.FleetDigest, "participantDigest": s.ParticipantDigest, "obligationDigest": s.ObligationDigest, "globalIncidentId": s.GlobalIncidentID, "localIncidentId": s.LocalIncidentID, "sourceHostId": s.SourceHostID, "recoveryLeaseId": s.RecoveryLeaseID, "executingHostId": s.ExecutingHostID, "previousRootGeneration": s.PreviousRootGeneration, "rootGeneration": s.RootGeneration, "agentGeneration": s.AgentGeneration, "namespaceFingerprint": s.NamespaceFingerprint, "filesystemUuid": s.FilesystemUUID, "bootId": s.BootID, "currentAgentGeneration": s.CurrentAgentGeneration, "currentRootGeneration": s.CurrentRootGeneration, "currentClientGeneration": s.CurrentClientGeneration, "inventoryDigest": s.InventoryDigest, "inventoryCounts": s.InventoryCounts, "inventoryEntries": s.InventoryEntries, "checkpointDeclarationSchemaVersion": 1, "checkpointDeclarations": s.CheckpointDeclarations, "perHostProofDigest": s.PerHostProofDigest, "frozenAggregateDigest": s.FrozenAggregateDigest, "activeFence": active}
+	if s.State == "cancelled" {
+		r["cancelledFrom"], r["cancelledAt"] = s.CancelledFrom, s.CancelledAt
+	}
 	if s.QuotaDeclarationVersion == 1 {
 		declarations := s.QuotaDeclarations
 		if declarations == nil {
@@ -1491,6 +1735,11 @@ func juicefsRecoveryAbsenceReceipt(s juicefsRecoveryAbsenceState, active bool) m
 }
 
 func juicefsRecoveryAbsenceCheckedReceipt(s juicefsRecoveryAbsenceState, active bool) (map[string]any, error) {
+	if s.State == "cancelled" {
+		if err := juicefsRecoveryAbsenceCancelledStateValid(s); err != nil {
+			return nil, err
+		}
+	}
 	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
 		return nil, err
 	}

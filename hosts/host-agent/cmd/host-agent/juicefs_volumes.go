@@ -38,7 +38,7 @@ const (
 	juicefsMetricsMaxAttachment = int64(100000)
 	juicefsVolumeWireVersion    = 3
 	juicefsGitWireVersion       = 1
-	juicefsSnapshotWireVersion  = 1
+	juicefsSnapshotWireVersion  = 2
 	juicefsBootstrapWireVersion = 1
 	juicefsBinaryVersion        = "1.4.1"
 	// A status poll may race the original bounded handler after its command
@@ -47,7 +47,6 @@ const (
 	// proof.  After the window, an unprovable operation is fenced as
 	// manual_required rather than spun forever by status polling.
 	juicefsManualResolutionGrace = 3 * time.Minute
-	juicefsVolumeStateRoot       = "/var/lib/platinum/juicefs/volumes"
 	// A root JuiceFS FUSE client can die while another client still has dirty
 	// directory-quota deltas.  This root-only state is the durable write fence
 	// between that failure and a CP-leased, all-writers-quiesced quota repair.
@@ -64,6 +63,7 @@ var (
 	// still the canonical root-owned attachment state directory.
 	juicefsAttachmentRoot     = "/var/lib/platinum/juicefs/attachments"
 	juicefsOperationStateRoot = "/var/lib/platinum/juicefs/operations"
+	juicefsVolumeStateRoot    = "/var/lib/platinum/juicefs/volumes"
 	// A checkpoint barrier deliberately has its own durable state. It is not a
 	// detach: the guest virtio-fs mount stays present while fsfreeze and the
 	// host bind-export RO remount create a two-boundary write fence.
@@ -74,6 +74,9 @@ var (
 	// inventories.  A corrupt/legacy inventory must still give CP a durable
 	// filesystem-wide recovery epoch rather than looking like an empty incident.
 	juicefsRootRecoveryIncidentStateRoot = "/var/lib/platinum/juicefs/root-recovery-incidents"
+	// Closure is a separate, immutable proof journal.  In particular it never
+	// "repairs" the historical incomplete transport manifest in-place.
+	juicefsTransportClosureStateRoot = "/var/lib/platinum/juicefs/transport-closures"
 	// Process-local opaque generation persisted into recovery state. It is not
 	// an ID supplied by a guest or caller and lets CP distinguish a later
 	// agent recovery incident from a delayed status/repair request.
@@ -82,6 +85,11 @@ var (
 	// final local receipt transition prevents a stale status reader from
 	// overwriting an exact handler completion with manual_required.
 	juicefsOperationReceiptMu sync.Mutex
+	// Recovery fencing is per volume.  Never reuse the command/volume lock
+	// here: root recovery may hold its own mutex while a background path needs
+	// quota state, which would create an ancestor-lock cycle.
+	juicefsQuotaRecoveryLocksMu sync.Mutex
+	juicefsQuotaRecoveryLocks   = map[string]*juicefsAttachmentGuard{}
 	// Kept as a narrow test seam so Linux receipt-replay tests can prove the
 	// gate promotes verified post-state without invoking a real JuiceFS client.
 	// Production never replaces it.
@@ -90,6 +98,27 @@ var (
 	juicefsResizeVolume                = resizeJuiceFSVolume
 	juicefsDeleteVolume                = deleteJuiceFSVolume
 )
+
+func juicefsQuotaRecoveryLeafLock(volumeID string) func() {
+	juicefsQuotaRecoveryLocksMu.Lock()
+	g := juicefsQuotaRecoveryLocks[volumeID]
+	if g == nil {
+		g = &juicefsAttachmentGuard{}
+		juicefsQuotaRecoveryLocks[volumeID] = g
+	}
+	g.refs++
+	juicefsQuotaRecoveryLocksMu.Unlock()
+	g.mu.Lock()
+	return func() {
+		g.mu.Unlock()
+		juicefsQuotaRecoveryLocksMu.Lock()
+		g.refs--
+		if g.refs == 0 && juicefsQuotaRecoveryLocks[volumeID] == g {
+			delete(juicefsQuotaRecoveryLocks, volumeID)
+		}
+		juicefsQuotaRecoveryLocksMu.Unlock()
+	}
+}
 
 var errJuiceFSOperationAlreadyResolved = errors.New("JuiceFS operation receipt was already resolved")
 
@@ -1088,16 +1117,20 @@ func juicefsConsolidateRecoveryIncidents(adopted string) {
 				continue
 			}
 			id := strings.TrimSuffix(entry.Name(), ".json")
+			unlock := juicefsQuotaRecoveryLeafLock(id)
 			state, err := juicefsReadQuotaRecoveryState(id)
 			if err != nil || state.State != "required" || state.OperationID != "" ||
 				state.QuotaRepairIncidentID == "" || state.QuotaRepairIncidentID == adopted {
+				unlock()
 				continue
 			}
 			state.QuotaRepairIncidentID, state.UpdatedAt = adopted, time.Now().UTC()
 			if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(id), state); err != nil {
+				unlock()
 				log.Printf("[juicefs] could not consolidate the RW quota-recovery fence for %s onto the adopted incident: %v", id, err)
 				continue
 			}
+			unlock()
 			restamped++
 		}
 	}
@@ -1532,6 +1565,20 @@ func juicefsEstablishRootMountBaseline() {
 		// overwritten by juicefsRestoreQuotaRecoveryFenceFromDisk at the top of
 		// the next supervisor tick anyway, and capability stays withheld by the
 		// runtime-health gate until a mount is positively healthy.
+		return
+	}
+	// A required durable incident is authoritative across an agent restart.
+	// In particular, do this before scanning attachment or Git inventory: those
+	// scans can rewrite child fences with this process's agent/root generation
+	// before the parent envelope notices that its original identity conflicts.
+	// Supported recovery enrollment is a separate CP-authorized operation; a
+	// restart may observe the new root client but must not mutate old evidence.
+	if !juicefsAllRootRecoveryIncidentsAcknowledged() {
+		juicefsRootMountState.Lock()
+		juicefsRootMountState.generation = generation
+		juicefsRootMountState.incidentID = juicefsAdoptableRecoveryIncident()
+		juicefsRootMountState.fenced = true
+		juicefsRootMountState.Unlock()
 		return
 	}
 	states, inventoryErr := juicefsPersistedAttachmentStates()
@@ -2037,6 +2084,7 @@ type juicefsRootRecoveryIncidentAckRequest struct {
 	QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete bool
 	QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                  int64
 	QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                               string
+	ClosureID, FleetDigest, ClosureProofDigest                                                             string
 }
 
 func (p *juicefsRootRecoveryIncidentAckRequest) UnmarshalJSON(data []byte) error {
@@ -2045,6 +2093,7 @@ func (p *juicefsRootRecoveryIncidentAckRequest) UnmarshalJSON(data []byte) error
 		QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete *bool
 		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                  int64
 		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                               string
+		ClosureID, FleetDigest, ClosureProofDigest                                                             string
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -2052,7 +2101,7 @@ func (p *juicefsRootRecoveryIncidentAckRequest) UnmarshalJSON(data []byte) error
 	if raw.QuotaRecoveryManifestComplete == nil || raw.RootTransportRecoveryManifestComplete == nil || raw.GitQuotaRecoveryManifestComplete == nil {
 		return errors.New("JuiceFS root recovery incident acknowledgement lacks manifest completeness")
 	}
-	*p = juicefsRootRecoveryIncidentAckRequest{OperationID: raw.OperationID, IncidentID: raw.IncidentID, PreviousRootGeneration: raw.PreviousRootGeneration, RootGeneration: raw.RootGeneration, AgentGeneration: raw.AgentGeneration, QuotaRecoveryManifestComplete: *raw.QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete: *raw.RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete: *raw.GitQuotaRecoveryManifestComplete, QuotaRecoveryCount: raw.QuotaRecoveryCount, RootTransportRecoveryCount: raw.RootTransportRecoveryCount, GitQuotaRecoveryCount: raw.GitQuotaRecoveryCount, QuotaRecoveryDigest: raw.QuotaRecoveryDigest, RootTransportRecoveryDigest: raw.RootTransportRecoveryDigest, GitQuotaRecoveryDigest: raw.GitQuotaRecoveryDigest}
+	*p = juicefsRootRecoveryIncidentAckRequest{OperationID: raw.OperationID, IncidentID: raw.IncidentID, PreviousRootGeneration: raw.PreviousRootGeneration, RootGeneration: raw.RootGeneration, AgentGeneration: raw.AgentGeneration, QuotaRecoveryManifestComplete: *raw.QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete: *raw.RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete: *raw.GitQuotaRecoveryManifestComplete, QuotaRecoveryCount: raw.QuotaRecoveryCount, RootTransportRecoveryCount: raw.RootTransportRecoveryCount, GitQuotaRecoveryCount: raw.GitQuotaRecoveryCount, QuotaRecoveryDigest: raw.QuotaRecoveryDigest, RootTransportRecoveryDigest: raw.RootTransportRecoveryDigest, GitQuotaRecoveryDigest: raw.GitQuotaRecoveryDigest, ClosureID: raw.ClosureID, FleetDigest: raw.FleetDigest, ClosureProofDigest: raw.ClosureProofDigest}
 	return nil
 }
 
@@ -2062,6 +2111,9 @@ func (p juicefsRootRecoveryIncidentAckRequest) validated() error {
 	}
 	if p.PreviousRootGeneration == "0" || p.RootGeneration == "0" {
 		return errors.New("invalid JuiceFS root recovery incident generations")
+	}
+	if !p.RootTransportRecoveryManifestComplete && (validateSharedID("closure_id", p.ClosureID) != nil || !juicefsRecoveryDigestValid(p.FleetDigest) || !juicefsRecoveryDigestValid(p.ClosureProofDigest)) {
+		return errors.New("incomplete root transport acknowledgement lacks supplementary closure")
 	}
 	if p.QuotaRecoveryCount < 0 || p.RootTransportRecoveryCount < 0 || p.GitQuotaRecoveryCount < 0 || !juicefsRecoveryDigestValid(p.QuotaRecoveryDigest) || !juicefsRecoveryDigestValid(p.RootTransportRecoveryDigest) || !juicefsRecoveryDigestValid(p.GitQuotaRecoveryDigest) {
 		return errors.New("invalid JuiceFS root recovery incident manifest")
@@ -2082,7 +2134,11 @@ func juicefsRecoveryDigestValid(value string) bool {
 }
 
 func juicefsRootRecoveryIncidentAckResult(p juicefsRootRecoveryIncidentAckRequest) map[string]any {
-	return map[string]any{"incidentId": p.IncidentID, "previousRootGeneration": p.PreviousRootGeneration, "rootGeneration": p.RootGeneration, "agentGeneration": p.AgentGeneration, "quotaRecoveryManifestComplete": p.QuotaRecoveryManifestComplete, "rootTransportRecoveryManifestComplete": p.RootTransportRecoveryManifestComplete, "gitQuotaRecoveryManifestComplete": p.GitQuotaRecoveryManifestComplete, "quotaRecoveryCount": p.QuotaRecoveryCount, "rootTransportRecoveryCount": p.RootTransportRecoveryCount, "gitQuotaRecoveryCount": p.GitQuotaRecoveryCount, "quotaRecoveryDigest": p.QuotaRecoveryDigest, "rootTransportRecoveryDigest": p.RootTransportRecoveryDigest, "gitQuotaRecoveryDigest": p.GitQuotaRecoveryDigest, "acknowledged": true}
+	r := map[string]any{"incidentId": p.IncidentID, "previousRootGeneration": p.PreviousRootGeneration, "rootGeneration": p.RootGeneration, "agentGeneration": p.AgentGeneration, "quotaRecoveryManifestComplete": p.QuotaRecoveryManifestComplete, "rootTransportRecoveryManifestComplete": p.RootTransportRecoveryManifestComplete, "gitQuotaRecoveryManifestComplete": p.GitQuotaRecoveryManifestComplete, "quotaRecoveryCount": p.QuotaRecoveryCount, "rootTransportRecoveryCount": p.RootTransportRecoveryCount, "gitQuotaRecoveryCount": p.GitQuotaRecoveryCount, "quotaRecoveryDigest": p.QuotaRecoveryDigest, "rootTransportRecoveryDigest": p.RootTransportRecoveryDigest, "gitQuotaRecoveryDigest": p.GitQuotaRecoveryDigest, "acknowledged": true}
+	if !p.RootTransportRecoveryManifestComplete {
+		r["closureId"], r["fleetDigest"], r["closureProofDigest"] = p.ClosureID, p.FleetDigest, p.ClosureProofDigest
+	}
+	return r
 }
 
 func acknowledgeJuiceFSRootRecoveryIncident(p juicefsRootRecoveryIncidentAckRequest) (map[string]any, error) {
@@ -2110,6 +2166,20 @@ func acknowledgeJuiceFSRootRecoveryIncident(p juicefsRootRecoveryIncidentAckRequ
 	if state.State != "required" {
 		return nil, errors.New("JuiceFS root recovery incident acknowledgement is not eligible")
 	}
+	if !p.RootTransportRecoveryManifestComplete {
+		juicefsTransportClosureMu.Lock()
+		s := juicefsTransportClosureActive
+		if s == nil || s.State != "proved" || s.ClosureID != p.ClosureID || s.FleetDigest != p.FleetDigest {
+			juicefsTransportClosureMu.Unlock()
+			return nil, errors.New("supplementary transport closure is not the active exact proof")
+		}
+		s.ProofDigest = p.ClosureProofDigest
+		if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, s.ClosureID), *s); err != nil {
+			juicefsTransportClosureMu.Unlock()
+			return nil, juicefsPostEffectUncertain("supplementary closure aggregate evidence", err)
+		}
+		juicefsTransportClosureMu.Unlock()
+	}
 	state.State, state.AckOperationID, state.UpdatedAt = "acknowledged", p.OperationID, time.Now().UTC()
 	if err := writeJuiceFSJSON(path, state); err != nil {
 		return nil, juicefsPostEffectUncertain("root recovery incident acknowledgement durable evidence", err)
@@ -2136,6 +2206,8 @@ func juicefsConservativeInitVolume(p juicefsRootRecoveryConservativeInitRequest)
 	}
 	request := juicefsVolumeRequest{OperationID: p.OperationID, VolumeID: p.VolumeID, OrganizationID: p.OrganizationID,
 		NamespaceFingerprint: p.NamespaceFingerprint, VolumeGeneration: p.VolumeGeneration, QuotaBytes: p.QuotaBytes, InodeQuota: p.InodeQuota}
+	unlock := juicefsQuotaRecoveryLeafLock(p.VolumeID)
+	defer unlock()
 	path := juicefsQuotaRecoveryStatePath(p.VolumeID)
 	if prior, err := juicefsReadQuotaRecoveryState(p.VolumeID); err == nil {
 		if !juicefsQuotaRecoveryMatches(prior, request) || prior.VolumeGeneration != p.VolumeGeneration ||
@@ -2502,7 +2574,16 @@ func juicefsObserveRootMountGeneration() {
 		return
 	}
 	if juicefsRootMountState.fenced {
+		incidentID := juicefsRootMountState.incidentID
 		juicefsRootMountState.Unlock()
+		// A required incident is immutable historical evidence.  A restarted
+		// root/runtime client must be recorded as a separate current witness,
+		// never by rewriting the original incident or its children.  Failure is
+		// deliberately silent here: capability remains fenced and an explicit
+		// recovery probe will fail closed until a later healthy tick records it.
+		if generationErr == nil && incidentID != "" {
+			_, _ = juicefsRefreshRootRecoveryCurrentWitness(c, incidentID, generation)
+		}
 		// The process starts fenced (fail-closed), and this early return used
 		// to be unconditional — so on a host that booted with a healthy mount
 		// and no outstanding recovery records, NOTHING ever opened the fence.
@@ -2626,7 +2707,11 @@ func juicefsCapabilityForBeat() (int, string, int, int) {
 	if juicefsGitRuntimeHealthy(c) {
 		gitV = juicefsGitWireVersion
 	}
-	return juicefsVolumeWireVersion, fp, gitV, juicefsSnapshotWireVersion
+	// A private runtime control socket being reachable proves only that the
+	// prototype is installed.  Do not route checkpoint v2 until the complete
+	// sealed clone/restart proof suite is an explicit release gate.
+	snapshotV := 0
+	return juicefsVolumeWireVersion, fp, gitV, snapshotV
 }
 
 // juicefsBootstrapCapabilityForBeat proves only that a complete, root-owned
@@ -2657,6 +2742,9 @@ func juicefsBootstrapCapabilityForBeat() (int, string) {
 }
 
 func addJuiceFSVolumeCapability(body map[string]any) {
+	// Protocol support remains visible behind the root incident fence. It is
+	// not storage readiness or permission to attach a new writer.
+	body["juicefsQuotaHandoffV"] = 1
 	v, fp, gitV, snapshotV := juicefsCapabilityForBeat()
 	bootstrapV, bootstrapFP := juicefsBootstrapCapabilityForBeat()
 	body["juicefsVolumeV"], body["juicefsConfigFingerprint"], body["juicefsStorageIdentityHash"] = v, nil, nil
@@ -2665,6 +2753,15 @@ func addJuiceFSVolumeCapability(body map[string]any) {
 	body["juicefsQuotaRecovery"] = juicefsQuotaRecoveryForBeat()
 	body["juicefsRootRecovery"] = juicefsRootRecoveryForBeat()
 	body["juicefsRootRecoveryIncident"] = juicefsRootRecoveryIncidentForBeat()
+	// Closure proof is independently re-measured by the command handler; the
+	// heartbeat only exposes active closure state and is never proof identity.
+	// Physical closure remains deliberately withheld until the complete
+	// cross-host receipt/ACK protocol is available.  The local fence and
+	// inventory code may run only behind a negotiated capability.
+	// Keep the carrier withheld until the cross-language closure contract has
+	// passed its serialized command/receipt tests; v0 is fail-closed.
+	body["juicefsTransportClosureV"] = 0
+	body["juicefsTransportClosure"] = nil
 	body["juicefsGitQuotaRecovery"], body["juicefsGitRecoveryManifestComplete"] = juicefsGitQuotaRecoveryForBeat()
 	if bootstrapV == juicefsBootstrapWireVersion {
 		body["juicefsBootstrapConfigFingerprint"] = bootstrapFP
@@ -2700,6 +2797,7 @@ type juicefsVolumeMeta struct {
 // verifies its actual JuiceFS quota before treating a local JSON cache as
 // useful evidence.
 type juicefsVolumeRequest struct {
+	CheckpointProtocolVersion                                   int `json:"checkpointProtocolVersion,omitempty"`
 	VolumeID, OrganizationID, NamespaceFingerprint, OperationID string
 	QuotaBytes, InodeQuota                                      int64
 	VolumeGeneration                                            string
@@ -2932,6 +3030,7 @@ func (p juicefsQuotaRepairRequest) validated() error {
 
 func (p *juicefsVolumeRequest) UnmarshalJSON(data []byte) error {
 	var raw struct {
+		CheckpointProtocolVersion                                                                     int `json:"checkpointProtocolVersion"`
 		VolumeID, OrganizationID, NamespaceFingerprint, OperationID, CheckpointLeaseID, DeleteLeaseID string
 		QuotaBytes, InodeQuota                                                                        int64
 		VolumeGeneration                                                                              json.RawMessage `json:"volumeGeneration"`
@@ -2945,6 +3044,7 @@ func (p *juicefsVolumeRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	p.VolumeGeneration = generation
+	p.CheckpointProtocolVersion = raw.CheckpointProtocolVersion
 	return nil
 }
 
@@ -3084,7 +3184,8 @@ type juicefsDetachRequest struct {
 // accidentally freeze a later reattachment which reused an attachment ID.
 type juicefsCheckpointQuiesceRequest struct {
 	juicefsDetachRequest
-	Subpath, Mode string
+	Subpath, Mode      string
+	QuiesceOperationID string `json:"quiesceOperationId,omitempty"`
 }
 
 func (p *juicefsCheckpointQuiesceRequest) UnmarshalJSON(data []byte) error {
@@ -3092,13 +3193,15 @@ func (p *juicefsCheckpointQuiesceRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var raw struct {
-		Subpath string `json:"subpath"`
-		Mode    string `json:"mode"`
+		Subpath            string `json:"subpath"`
+		Mode               string `json:"mode"`
+		QuiesceOperationID string `json:"quiesceOperationId"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	p.Subpath, p.Mode = raw.Subpath, raw.Mode
+	p.QuiesceOperationID = raw.QuiesceOperationID
 	return nil
 }
 
@@ -3113,21 +3216,25 @@ func (p juicefsCheckpointQuiesceRequest) validated() error {
 }
 
 type juicefsCheckpointQuiesceState struct {
-	OperationID          string    `json:"operationId"`
-	ResumeOperationID    string    `json:"resumeOperationId,omitempty"`
-	CheckpointLeaseID    string    `json:"checkpointLeaseId"`
-	AttachmentID         string    `json:"attachmentId"`
-	VolumeID             string    `json:"volumeId"`
-	OrganizationID       string    `json:"organizationId"`
-	SandboxID            string    `json:"sandboxId"`
-	MountPath            string    `json:"mountPath"`
-	Subpath              string    `json:"subpath"`
-	Mode                 string    `json:"mode"`
-	NamespaceFingerprint string    `json:"namespaceFingerprint"`
-	VolumeGeneration     string    `json:"volumeGeneration"`
-	AttachEpoch          int64     `json:"attachEpoch"`
-	State                string    `json:"state"`
-	UpdatedAt            time.Time `json:"updatedAt"`
+	RuntimeFence         *juicefsRuntimeCheckpointFence `json:"runtimeFence,omitempty"`
+	Protocol             string                         `json:"protocol,omitempty"`
+	GuestDeleted         bool                           `json:"guestDeleted,omitempty"`
+	NoFreeze             bool                           `json:"noFreeze,omitempty"`
+	OperationID          string                         `json:"operationId"`
+	ResumeOperationID    string                         `json:"resumeOperationId,omitempty"`
+	CheckpointLeaseID    string                         `json:"checkpointLeaseId"`
+	AttachmentID         string                         `json:"attachmentId"`
+	VolumeID             string                         `json:"volumeId"`
+	OrganizationID       string                         `json:"organizationId"`
+	SandboxID            string                         `json:"sandboxId"`
+	MountPath            string                         `json:"mountPath"`
+	Subpath              string                         `json:"subpath"`
+	Mode                 string                         `json:"mode"`
+	NamespaceFingerprint string                         `json:"namespaceFingerprint"`
+	VolumeGeneration     string                         `json:"volumeGeneration"`
+	AttachEpoch          int64                          `json:"attachEpoch"`
+	State                string                         `json:"state"`
+	UpdatedAt            time.Time                      `json:"updatedAt"`
 }
 
 func juicefsCheckpointQuiesceStatePath(attachmentID string) string {
@@ -3282,9 +3389,13 @@ type juicefsVolumeMount struct {
 	pid                 int
 	start               uint64
 	scope               string
-	done                chan struct{}
-	stopping            bool
-	mu                  sync.Mutex
+	// Each spawned generation owns its own Wait completion. done below is
+	// only the supervisor lifetime and must never gate attach rollback.
+	process         *juicefsVirtiofsProcess
+	done            chan struct{}
+	stopping        bool
+	adoptedWatching bool
+	mu              sync.Mutex
 }
 
 // juicefsAttachmentState is host-local desired state, not a control-plane
@@ -3345,6 +3456,7 @@ func juicefsAttachmentLock(id string) func() {
 }
 
 func juicefsStatePath(root, id string) string { return filepath.Join(root, id+".json") }
+
 // writeJuiceFSJSON writes atomically via a unique per-call temp file, never a
 // fixed path+".tmp" name. Some callers (e.g. the per-VOLUME cache at
 // juicefsVolumeStateRoot/<id>.json) write the same target path from
@@ -3408,20 +3520,22 @@ func readJuiceFSJSON(path string, v any) error {
 // IDs and safe contract fields only — never host paths, metadata coordinates,
 // command output, or error text.
 type juicefsOperationReceipt struct {
-	OperationID    string `json:"operationId"`
-	Kind           string `json:"kind"`
-	State          string `json:"state"`
-	CommandOp      string `json:"commandOp"`
-	VolumeID       string `json:"volumeId,omitempty"`
-	OrganizationID string `json:"organizationId,omitempty"`
-	AttachmentID   string `json:"attachmentId,omitempty"`
-	SnapshotID     string `json:"snapshotId,omitempty"`
-	TargetVolumeID string `json:"targetVolumeId,omitempty"`
-	WorkspaceID    string `json:"workspaceId,omitempty"`
-	ProjectID      string `json:"projectId,omitempty"`
-	CheckpointID   string `json:"checkpointId,omitempty"`
-	MergeID        string `json:"mergeId,omitempty"`
-	SandboxID      string `json:"sandboxId,omitempty"`
+	CheckpointProtocolVersion int    `json:"checkpointProtocolVersion,omitempty"`
+	OperationID               string `json:"operationId"`
+	Kind                      string `json:"kind"`
+	State                     string `json:"state"`
+	CommandOp                 string `json:"commandOp"`
+	VolumeID                  string `json:"volumeId,omitempty"`
+	OrganizationID            string `json:"organizationId,omitempty"`
+	AttachmentID              string `json:"attachmentId,omitempty"`
+	SnapshotID                string `json:"snapshotId,omitempty"`
+	SourceGeneration          int64  `json:"sourceGeneration,omitempty"`
+	TargetVolumeID            string `json:"targetVolumeId,omitempty"`
+	WorkspaceID               string `json:"workspaceId,omitempty"`
+	ProjectID                 string `json:"projectId,omitempty"`
+	CheckpointID              string `json:"checkpointId,omitempty"`
+	MergeID                   string `json:"mergeId,omitempty"`
+	SandboxID                 string `json:"sandboxId,omitempty"`
 	// Root-only recovery data for a guest transport. This is never returned in
 	// command/status results or sent to the control plane.
 	MountPath           string `json:"mountPath,omitempty"`
@@ -3456,6 +3570,7 @@ type juicefsOperationReceipt struct {
 	BootstrapFingerprint                  string `json:"bootstrapFingerprint,omitempty"`
 	ConfigFingerprint                     string `json:"configFingerprint,omitempty"`
 	CheckpointLeaseID                     string `json:"checkpointLeaseId,omitempty"`
+	QuiesceOperationID                    string `json:"quiesceOperationId,omitempty"`
 	QuotaRepairLeaseID                    string `json:"quotaRepairLeaseId,omitempty"`
 	QuotaRepairIncidentID                 string `json:"quotaRepairIncidentId,omitempty"`
 	RepairOperationID                     string `json:"repairOperationId,omitempty"`
@@ -3590,10 +3705,13 @@ func juicefsWriteOperationReceipt(r juicefsOperationReceipt) error {
 	path := juicefsOperationReceiptPath(r.OperationID)
 	var existing juicefsOperationReceipt
 	if err := readJuiceFSJSON(path, &existing); err == nil {
-		if existing.OperationID == r.OperationID && existing.Kind == r.Kind && existing.CommandOp == r.CommandOp && existing.State == "succeeded" && existing.VolumeID == r.VolumeID && existing.OrganizationID == r.OrganizationID && existing.AttachmentID == r.AttachmentID && existing.SnapshotID == r.SnapshotID && existing.TargetVolumeID == r.TargetVolumeID && existing.WorkspaceID == r.WorkspaceID && existing.ProjectID == r.ProjectID && existing.CheckpointID == r.CheckpointID && existing.MergeID == r.MergeID && existing.SandboxID == r.SandboxID && existing.MountPath == r.MountPath && existing.Subpath == r.Subpath && existing.Mode == r.Mode && existing.Branch == r.Branch && existing.BaseCommit == r.BaseCommit && existing.ExpectedHead == r.ExpectedHead && existing.ActorID == r.ActorID && existing.SourceBranch == r.SourceBranch && existing.TargetBranch == r.TargetBranch && existing.ExpectedTarget == r.ExpectedTarget && existing.Commit == r.Commit && existing.WorkspaceGeneration == r.WorkspaceGeneration && existing.RetainUntil == r.RetainUntil && existing.Purge == r.Purge && existing.ProjectQuotaBytes == r.ProjectQuotaBytes && existing.ProjectInodeQuota == r.ProjectInodeQuota && existing.TargetQuotaBytes == r.TargetQuotaBytes && existing.TargetInodeQuota == r.TargetInodeQuota && existing.CurrentQuotaBytes == r.CurrentQuotaBytes && existing.CurrentInodeQuota == r.CurrentInodeQuota && existing.AttachEpoch == r.AttachEpoch && existing.VolumeGeneration == r.VolumeGeneration && existing.NamespaceFingerprint == r.NamespaceFingerprint && existing.FilesystemUUID == r.FilesystemUUID && existing.LeaseID == r.LeaseID && existing.BootstrapFingerprint == r.BootstrapFingerprint && existing.ConfigFingerprint == r.ConfigFingerprint && existing.CheckpointLeaseID == r.CheckpointLeaseID && existing.QuotaRepairLeaseID == r.QuotaRepairLeaseID && existing.QuotaRepairIncidentID == r.QuotaRepairIncidentID && existing.RepairOperationID == r.RepairOperationID && existing.PreviousRootGeneration == r.PreviousRootGeneration && existing.RootGeneration == r.RootGeneration && existing.AgentGeneration == r.AgentGeneration && existing.QuotaRecoveryManifestComplete == r.QuotaRecoveryManifestComplete && existing.RootTransportRecoveryManifestComplete == r.RootTransportRecoveryManifestComplete && existing.GitQuotaRecoveryManifestComplete == r.GitQuotaRecoveryManifestComplete && existing.QuotaRecoveryCount == r.QuotaRecoveryCount && existing.RootTransportRecoveryCount == r.RootTransportRecoveryCount && existing.GitQuotaRecoveryCount == r.GitQuotaRecoveryCount && existing.QuotaRecoveryDigest == r.QuotaRecoveryDigest && existing.RootTransportRecoveryDigest == r.RootTransportRecoveryDigest && existing.GitQuotaRecoveryDigest == r.GitQuotaRecoveryDigest && existing.OldAttachEpoch == r.OldAttachEpoch && existing.NewAttachEpoch == r.NewAttachEpoch {
+		if existing.CheckpointProtocolVersion != r.CheckpointProtocolVersion {
+			return errors.New("JuiceFS completion checkpoint protocol differs from original intent")
+		}
+		if existing.OperationID == r.OperationID && existing.Kind == r.Kind && existing.CommandOp == r.CommandOp && existing.State == "succeeded" && existing.VolumeID == r.VolumeID && existing.OrganizationID == r.OrganizationID && existing.AttachmentID == r.AttachmentID && existing.SnapshotID == r.SnapshotID && existing.SourceGeneration == r.SourceGeneration && existing.TargetVolumeID == r.TargetVolumeID && existing.WorkspaceID == r.WorkspaceID && existing.ProjectID == r.ProjectID && existing.CheckpointID == r.CheckpointID && existing.MergeID == r.MergeID && existing.SandboxID == r.SandboxID && existing.MountPath == r.MountPath && existing.Subpath == r.Subpath && existing.Mode == r.Mode && existing.Branch == r.Branch && existing.BaseCommit == r.BaseCommit && existing.ExpectedHead == r.ExpectedHead && existing.ActorID == r.ActorID && existing.SourceBranch == r.SourceBranch && existing.TargetBranch == r.TargetBranch && existing.ExpectedTarget == r.ExpectedTarget && existing.Commit == r.Commit && existing.WorkspaceGeneration == r.WorkspaceGeneration && existing.RetainUntil == r.RetainUntil && existing.Purge == r.Purge && existing.ProjectQuotaBytes == r.ProjectQuotaBytes && existing.ProjectInodeQuota == r.ProjectInodeQuota && existing.TargetQuotaBytes == r.TargetQuotaBytes && existing.TargetInodeQuota == r.TargetInodeQuota && existing.CurrentQuotaBytes == r.CurrentQuotaBytes && existing.CurrentInodeQuota == r.CurrentInodeQuota && existing.AttachEpoch == r.AttachEpoch && existing.VolumeGeneration == r.VolumeGeneration && existing.NamespaceFingerprint == r.NamespaceFingerprint && existing.FilesystemUUID == r.FilesystemUUID && existing.LeaseID == r.LeaseID && existing.BootstrapFingerprint == r.BootstrapFingerprint && existing.ConfigFingerprint == r.ConfigFingerprint && existing.CheckpointLeaseID == r.CheckpointLeaseID && existing.QuiesceOperationID == r.QuiesceOperationID && existing.QuotaRepairLeaseID == r.QuotaRepairLeaseID && existing.QuotaRepairIncidentID == r.QuotaRepairIncidentID && existing.RepairOperationID == r.RepairOperationID && existing.PreviousRootGeneration == r.PreviousRootGeneration && existing.RootGeneration == r.RootGeneration && existing.AgentGeneration == r.AgentGeneration && existing.QuotaRecoveryManifestComplete == r.QuotaRecoveryManifestComplete && existing.RootTransportRecoveryManifestComplete == r.RootTransportRecoveryManifestComplete && existing.GitQuotaRecoveryManifestComplete == r.GitQuotaRecoveryManifestComplete && existing.QuotaRecoveryCount == r.QuotaRecoveryCount && existing.RootTransportRecoveryCount == r.RootTransportRecoveryCount && existing.GitQuotaRecoveryCount == r.GitQuotaRecoveryCount && existing.QuotaRecoveryDigest == r.QuotaRecoveryDigest && existing.RootTransportRecoveryDigest == r.RootTransportRecoveryDigest && existing.GitQuotaRecoveryDigest == r.GitQuotaRecoveryDigest && existing.OldAttachEpoch == r.OldAttachEpoch && existing.NewAttachEpoch == r.NewAttachEpoch {
 			return nil
 		}
-		if existing.OperationID != r.OperationID || existing.Kind != r.Kind || existing.CommandOp != r.CommandOp || existing.VolumeID != r.VolumeID || existing.OrganizationID != r.OrganizationID || existing.AttachmentID != r.AttachmentID || existing.SnapshotID != r.SnapshotID || existing.TargetVolumeID != r.TargetVolumeID || existing.WorkspaceID != r.WorkspaceID || existing.ProjectID != r.ProjectID || existing.CheckpointID != r.CheckpointID || existing.MergeID != r.MergeID || existing.SandboxID != r.SandboxID || existing.MountPath != r.MountPath || existing.Subpath != r.Subpath || existing.Mode != r.Mode || existing.Branch != r.Branch || existing.BaseCommit != r.BaseCommit || existing.ExpectedHead != r.ExpectedHead || existing.ActorID != r.ActorID || existing.SourceBranch != r.SourceBranch || existing.TargetBranch != r.TargetBranch || existing.ExpectedTarget != r.ExpectedTarget || existing.Commit != r.Commit || existing.WorkspaceGeneration != r.WorkspaceGeneration || existing.RetainUntil != r.RetainUntil || existing.Purge != r.Purge || existing.ProjectQuotaBytes != r.ProjectQuotaBytes || existing.ProjectInodeQuota != r.ProjectInodeQuota || existing.TargetQuotaBytes != r.TargetQuotaBytes || existing.TargetInodeQuota != r.TargetInodeQuota || existing.CurrentQuotaBytes != r.CurrentQuotaBytes || existing.CurrentInodeQuota != r.CurrentInodeQuota || existing.AttachEpoch != r.AttachEpoch || existing.VolumeGeneration != r.VolumeGeneration || existing.NamespaceFingerprint != r.NamespaceFingerprint || existing.FilesystemUUID != r.FilesystemUUID || existing.LeaseID != r.LeaseID || existing.BootstrapFingerprint != r.BootstrapFingerprint || existing.ConfigFingerprint != r.ConfigFingerprint || existing.CheckpointLeaseID != r.CheckpointLeaseID || existing.QuotaRepairLeaseID != r.QuotaRepairLeaseID || existing.QuotaRepairIncidentID != r.QuotaRepairIncidentID || existing.RepairOperationID != r.RepairOperationID || existing.PreviousRootGeneration != r.PreviousRootGeneration || existing.RootGeneration != r.RootGeneration || existing.AgentGeneration != r.AgentGeneration || existing.QuotaRecoveryManifestComplete != r.QuotaRecoveryManifestComplete || existing.RootTransportRecoveryManifestComplete != r.RootTransportRecoveryManifestComplete || existing.GitQuotaRecoveryManifestComplete != r.GitQuotaRecoveryManifestComplete || existing.QuotaRecoveryCount != r.QuotaRecoveryCount || existing.RootTransportRecoveryCount != r.RootTransportRecoveryCount || existing.GitQuotaRecoveryCount != r.GitQuotaRecoveryCount || existing.QuotaRecoveryDigest != r.QuotaRecoveryDigest || existing.RootTransportRecoveryDigest != r.RootTransportRecoveryDigest || existing.GitQuotaRecoveryDigest != r.GitQuotaRecoveryDigest || existing.OldAttachEpoch != r.OldAttachEpoch || existing.NewAttachEpoch != r.NewAttachEpoch || (existing.State != "started" && existing.State != "manual_required") {
+		if existing.OperationID != r.OperationID || existing.Kind != r.Kind || existing.CommandOp != r.CommandOp || existing.VolumeID != r.VolumeID || existing.OrganizationID != r.OrganizationID || existing.AttachmentID != r.AttachmentID || existing.SnapshotID != r.SnapshotID || existing.SourceGeneration != r.SourceGeneration || existing.TargetVolumeID != r.TargetVolumeID || existing.WorkspaceID != r.WorkspaceID || existing.ProjectID != r.ProjectID || existing.CheckpointID != r.CheckpointID || existing.MergeID != r.MergeID || existing.SandboxID != r.SandboxID || existing.MountPath != r.MountPath || existing.Subpath != r.Subpath || existing.Mode != r.Mode || existing.Branch != r.Branch || existing.BaseCommit != r.BaseCommit || existing.ExpectedHead != r.ExpectedHead || existing.ActorID != r.ActorID || existing.SourceBranch != r.SourceBranch || existing.TargetBranch != r.TargetBranch || existing.ExpectedTarget != r.ExpectedTarget || existing.Commit != r.Commit || existing.WorkspaceGeneration != r.WorkspaceGeneration || existing.RetainUntil != r.RetainUntil || existing.Purge != r.Purge || existing.ProjectQuotaBytes != r.ProjectQuotaBytes || existing.ProjectInodeQuota != r.ProjectInodeQuota || existing.TargetQuotaBytes != r.TargetQuotaBytes || existing.TargetInodeQuota != r.TargetInodeQuota || existing.CurrentQuotaBytes != r.CurrentQuotaBytes || existing.CurrentInodeQuota != r.CurrentInodeQuota || existing.AttachEpoch != r.AttachEpoch || existing.VolumeGeneration != r.VolumeGeneration || existing.NamespaceFingerprint != r.NamespaceFingerprint || existing.FilesystemUUID != r.FilesystemUUID || existing.LeaseID != r.LeaseID || existing.BootstrapFingerprint != r.BootstrapFingerprint || existing.ConfigFingerprint != r.ConfigFingerprint || existing.CheckpointLeaseID != r.CheckpointLeaseID || existing.QuiesceOperationID != r.QuiesceOperationID || existing.QuotaRepairLeaseID != r.QuotaRepairLeaseID || existing.QuotaRepairIncidentID != r.QuotaRepairIncidentID || existing.RepairOperationID != r.RepairOperationID || existing.PreviousRootGeneration != r.PreviousRootGeneration || existing.RootGeneration != r.RootGeneration || existing.AgentGeneration != r.AgentGeneration || existing.QuotaRecoveryManifestComplete != r.QuotaRecoveryManifestComplete || existing.RootTransportRecoveryManifestComplete != r.RootTransportRecoveryManifestComplete || existing.GitQuotaRecoveryManifestComplete != r.GitQuotaRecoveryManifestComplete || existing.QuotaRecoveryCount != r.QuotaRecoveryCount || existing.RootTransportRecoveryCount != r.RootTransportRecoveryCount || existing.GitQuotaRecoveryCount != r.GitQuotaRecoveryCount || existing.QuotaRecoveryDigest != r.QuotaRecoveryDigest || existing.RootTransportRecoveryDigest != r.RootTransportRecoveryDigest || existing.GitQuotaRecoveryDigest != r.GitQuotaRecoveryDigest || existing.OldAttachEpoch != r.OldAttachEpoch || existing.NewAttachEpoch != r.NewAttachEpoch || (existing.State != "started" && existing.State != "manual_required") {
 			return errors.New("JuiceFS operation receipt conflicts with replay identity")
 		}
 	} else if !os.IsNotExist(err) {
@@ -3608,12 +3726,13 @@ func juicefsPersistOperationIntent(commandOp string, payload json.RawMessage) er
 		return nil
 	}
 	var raw struct {
-		OperationID, VolumeID, OrganizationID, AttachmentID, SnapshotID, TargetVolumeID, WorkspaceID, ProjectID, CheckpointID, MergeID, SandboxID, MountPath, Subpath, Mode, Branch, BaseCommit, ExpectedHead, ActorID, SourceBranch, TargetBranch, ExpectedTarget, Commit, WorkspaceGeneration, RetainUntil, NamespaceFingerprint, FilesystemUUID, LeaseID, BootstrapFingerprint, ConfigFingerprint, CheckpointLeaseID, QuotaRepairLeaseID, QuotaRepairIncidentID, RepairOperationID, IncidentID, PreviousRootGeneration, RootGeneration, AgentGeneration string
-		Purge, QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete                                                                                                                                                                                                                                                                                                                                                                                                                                      bool
-		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                                                                                                                                                                                                                                                                                                                                                                                                                                                              int64
-		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                                                                                                                                                                                                                                                                                                                                                                                                                                                                           string
-		QuotaBytes, InodeQuota, ProjectQuotaBytes, ProjectInodeQuota, TargetQuotaBytes, TargetInodeQuota, CurrentQuotaBytes, CurrentInodeQuota, AttachEpoch, OldAttachEpoch, NewAttachEpoch                                                                                                                                                                                                                                                                                                                                                                int64
-		VolumeGeneration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   json.RawMessage `json:"volumeGeneration"`
+		CheckpointProtocolVersion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              int `json:"checkpointProtocolVersion"`
+		OperationID, VolumeID, OrganizationID, AttachmentID, SnapshotID, TargetVolumeID, WorkspaceID, ProjectID, CheckpointID, MergeID, SandboxID, MountPath, Subpath, Mode, Branch, BaseCommit, ExpectedHead, ActorID, SourceBranch, TargetBranch, ExpectedTarget, Commit, WorkspaceGeneration, RetainUntil, NamespaceFingerprint, FilesystemUUID, LeaseID, BootstrapFingerprint, ConfigFingerprint, CheckpointLeaseID, QuiesceOperationID, QuotaRepairLeaseID, QuotaRepairIncidentID, RepairOperationID, IncidentID, PreviousRootGeneration, RootGeneration, AgentGeneration string
+		Purge, QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete                                                                                                                                                                                                                                                                                                                                                                                                                                                          bool
+		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  int64
+		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               string
+		QuotaBytes, InodeQuota, ProjectQuotaBytes, ProjectInodeQuota, TargetQuotaBytes, TargetInodeQuota, CurrentQuotaBytes, CurrentInodeQuota, AttachEpoch, OldAttachEpoch, NewAttachEpoch, SourceGeneration                                                                                                                                                                                                                                                                                                                                                                  int64
+		VolumeGeneration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       json.RawMessage `json:"volumeGeneration"`
 	}
 	if err := json.Unmarshal(payload, &raw); err != nil || raw.OperationID == "" {
 		return errors.New("JuiceFS operation has no durable operation identity")
@@ -3654,14 +3773,17 @@ func juicefsPersistOperationIntent(commandOp string, payload json.RawMessage) er
 	path := juicefsOperationReceiptPath(raw.OperationID)
 	var existing juicefsOperationReceipt
 	if err := readJuiceFSJSON(path, &existing); err == nil {
-		if existing.Kind == kind && existing.CommandOp == commandOp && existing.State == "started" && existing.VolumeID == raw.VolumeID && existing.OrganizationID == raw.OrganizationID && existing.AttachmentID == raw.AttachmentID && existing.SnapshotID == raw.SnapshotID && existing.TargetVolumeID == raw.TargetVolumeID && existing.WorkspaceID == raw.WorkspaceID && existing.ProjectID == raw.ProjectID && existing.CheckpointID == raw.CheckpointID && existing.MergeID == raw.MergeID && existing.SandboxID == raw.SandboxID && existing.MountPath == raw.MountPath && existing.Subpath == raw.Subpath && existing.Mode == raw.Mode && existing.Branch == raw.Branch && existing.BaseCommit == raw.BaseCommit && existing.ExpectedHead == raw.ExpectedHead && existing.ActorID == raw.ActorID && existing.SourceBranch == raw.SourceBranch && existing.TargetBranch == raw.TargetBranch && existing.ExpectedTarget == raw.ExpectedTarget && existing.Commit == raw.Commit && existing.WorkspaceGeneration == raw.WorkspaceGeneration && existing.RetainUntil == raw.RetainUntil && existing.Purge == raw.Purge && existing.ProjectQuotaBytes == raw.ProjectQuotaBytes && existing.ProjectInodeQuota == raw.ProjectInodeQuota && existing.TargetQuotaBytes == raw.TargetQuotaBytes && existing.TargetInodeQuota == raw.TargetInodeQuota && existing.CurrentQuotaBytes == raw.CurrentQuotaBytes && existing.CurrentInodeQuota == raw.CurrentInodeQuota && existing.AttachEpoch == raw.AttachEpoch && existing.VolumeGeneration == generation && existing.NamespaceFingerprint == raw.NamespaceFingerprint && existing.FilesystemUUID == raw.FilesystemUUID && existing.LeaseID == raw.LeaseID && existing.BootstrapFingerprint == raw.BootstrapFingerprint && existing.ConfigFingerprint == raw.ConfigFingerprint && existing.CheckpointLeaseID == raw.CheckpointLeaseID && existing.QuotaRepairLeaseID == raw.QuotaRepairLeaseID && existing.QuotaRepairIncidentID == raw.QuotaRepairIncidentID && existing.RepairOperationID == raw.RepairOperationID && existing.PreviousRootGeneration == raw.PreviousRootGeneration && existing.RootGeneration == raw.RootGeneration && existing.AgentGeneration == raw.AgentGeneration && existing.QuotaRecoveryManifestComplete == raw.QuotaRecoveryManifestComplete && existing.RootTransportRecoveryManifestComplete == raw.RootTransportRecoveryManifestComplete && existing.GitQuotaRecoveryManifestComplete == raw.GitQuotaRecoveryManifestComplete && existing.QuotaRecoveryCount == raw.QuotaRecoveryCount && existing.RootTransportRecoveryCount == raw.RootTransportRecoveryCount && existing.GitQuotaRecoveryCount == raw.GitQuotaRecoveryCount && existing.QuotaRecoveryDigest == raw.QuotaRecoveryDigest && existing.RootTransportRecoveryDigest == raw.RootTransportRecoveryDigest && existing.GitQuotaRecoveryDigest == raw.GitQuotaRecoveryDigest && existing.OldAttachEpoch == raw.OldAttachEpoch && existing.NewAttachEpoch == raw.NewAttachEpoch {
+		if existing.CheckpointProtocolVersion != raw.CheckpointProtocolVersion {
+			return errors.New("JuiceFS checkpoint protocol differs from durable intent")
+		}
+		if existing.Kind == kind && existing.CommandOp == commandOp && existing.State == "started" && existing.VolumeID == raw.VolumeID && existing.OrganizationID == raw.OrganizationID && existing.AttachmentID == raw.AttachmentID && existing.SnapshotID == raw.SnapshotID && existing.SourceGeneration == raw.SourceGeneration && existing.TargetVolumeID == raw.TargetVolumeID && existing.WorkspaceID == raw.WorkspaceID && existing.ProjectID == raw.ProjectID && existing.CheckpointID == raw.CheckpointID && existing.MergeID == raw.MergeID && existing.SandboxID == raw.SandboxID && existing.MountPath == raw.MountPath && existing.Subpath == raw.Subpath && existing.Mode == raw.Mode && existing.Branch == raw.Branch && existing.BaseCommit == raw.BaseCommit && existing.ExpectedHead == raw.ExpectedHead && existing.ActorID == raw.ActorID && existing.SourceBranch == raw.SourceBranch && existing.TargetBranch == raw.TargetBranch && existing.ExpectedTarget == raw.ExpectedTarget && existing.Commit == raw.Commit && existing.WorkspaceGeneration == raw.WorkspaceGeneration && existing.RetainUntil == raw.RetainUntil && existing.Purge == raw.Purge && existing.ProjectQuotaBytes == raw.ProjectQuotaBytes && existing.ProjectInodeQuota == raw.ProjectInodeQuota && existing.TargetQuotaBytes == raw.TargetQuotaBytes && existing.TargetInodeQuota == raw.TargetInodeQuota && existing.CurrentQuotaBytes == raw.CurrentQuotaBytes && existing.CurrentInodeQuota == raw.CurrentInodeQuota && existing.AttachEpoch == raw.AttachEpoch && existing.VolumeGeneration == generation && existing.NamespaceFingerprint == raw.NamespaceFingerprint && existing.FilesystemUUID == raw.FilesystemUUID && existing.LeaseID == raw.LeaseID && existing.BootstrapFingerprint == raw.BootstrapFingerprint && existing.ConfigFingerprint == raw.ConfigFingerprint && existing.CheckpointLeaseID == raw.CheckpointLeaseID && existing.QuiesceOperationID == raw.QuiesceOperationID && existing.QuotaRepairLeaseID == raw.QuotaRepairLeaseID && existing.QuotaRepairIncidentID == raw.QuotaRepairIncidentID && existing.RepairOperationID == raw.RepairOperationID && existing.PreviousRootGeneration == raw.PreviousRootGeneration && existing.RootGeneration == raw.RootGeneration && existing.AgentGeneration == raw.AgentGeneration && existing.QuotaRecoveryManifestComplete == raw.QuotaRecoveryManifestComplete && existing.RootTransportRecoveryManifestComplete == raw.RootTransportRecoveryManifestComplete && existing.GitQuotaRecoveryManifestComplete == raw.GitQuotaRecoveryManifestComplete && existing.QuotaRecoveryCount == raw.QuotaRecoveryCount && existing.RootTransportRecoveryCount == raw.RootTransportRecoveryCount && existing.GitQuotaRecoveryCount == raw.GitQuotaRecoveryCount && existing.QuotaRecoveryDigest == raw.QuotaRecoveryDigest && existing.RootTransportRecoveryDigest == raw.RootTransportRecoveryDigest && existing.GitQuotaRecoveryDigest == raw.GitQuotaRecoveryDigest && existing.OldAttachEpoch == raw.OldAttachEpoch && existing.NewAttachEpoch == raw.NewAttachEpoch {
 			return nil
 		}
 		return errors.New("JuiceFS operation intent conflicts with durable replay identity")
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return writeJuiceFSJSON(path, juicefsOperationReceipt{OperationID: raw.OperationID, Kind: kind, State: "started", CommandOp: commandOp, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, AttachmentID: raw.AttachmentID, SnapshotID: raw.SnapshotID, TargetVolumeID: raw.TargetVolumeID, WorkspaceID: raw.WorkspaceID, ProjectID: raw.ProjectID, CheckpointID: raw.CheckpointID, MergeID: raw.MergeID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, Branch: raw.Branch, BaseCommit: raw.BaseCommit, ExpectedHead: raw.ExpectedHead, ActorID: raw.ActorID, SourceBranch: raw.SourceBranch, TargetBranch: raw.TargetBranch, ExpectedTarget: raw.ExpectedTarget, Commit: raw.Commit, WorkspaceGeneration: raw.WorkspaceGeneration, RetainUntil: raw.RetainUntil, Purge: raw.Purge, ProjectQuotaBytes: raw.ProjectQuotaBytes, ProjectInodeQuota: raw.ProjectInodeQuota, TargetQuotaBytes: raw.TargetQuotaBytes, TargetInodeQuota: raw.TargetInodeQuota, CurrentQuotaBytes: raw.CurrentQuotaBytes, CurrentInodeQuota: raw.CurrentInodeQuota, AttachEpoch: raw.AttachEpoch, VolumeGeneration: generation, NamespaceFingerprint: raw.NamespaceFingerprint, FilesystemUUID: raw.FilesystemUUID, LeaseID: raw.LeaseID, BootstrapFingerprint: raw.BootstrapFingerprint, ConfigFingerprint: raw.ConfigFingerprint, CheckpointLeaseID: raw.CheckpointLeaseID, QuotaRepairLeaseID: raw.QuotaRepairLeaseID, QuotaRepairIncidentID: raw.QuotaRepairIncidentID, RepairOperationID: raw.RepairOperationID, PreviousRootGeneration: raw.PreviousRootGeneration, RootGeneration: raw.RootGeneration, AgentGeneration: raw.AgentGeneration, QuotaRecoveryManifestComplete: raw.QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete: raw.RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete: raw.GitQuotaRecoveryManifestComplete, QuotaRecoveryCount: raw.QuotaRecoveryCount, RootTransportRecoveryCount: raw.RootTransportRecoveryCount, GitQuotaRecoveryCount: raw.GitQuotaRecoveryCount, QuotaRecoveryDigest: raw.QuotaRecoveryDigest, RootTransportRecoveryDigest: raw.RootTransportRecoveryDigest, GitQuotaRecoveryDigest: raw.GitQuotaRecoveryDigest, OldAttachEpoch: raw.OldAttachEpoch, NewAttachEpoch: raw.NewAttachEpoch, UpdatedAt: time.Now().UTC()})
+	return writeJuiceFSJSON(path, juicefsOperationReceipt{CheckpointProtocolVersion: raw.CheckpointProtocolVersion, OperationID: raw.OperationID, Kind: kind, State: "started", CommandOp: commandOp, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, AttachmentID: raw.AttachmentID, SnapshotID: raw.SnapshotID, SourceGeneration: raw.SourceGeneration, TargetVolumeID: raw.TargetVolumeID, WorkspaceID: raw.WorkspaceID, ProjectID: raw.ProjectID, CheckpointID: raw.CheckpointID, MergeID: raw.MergeID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, Branch: raw.Branch, BaseCommit: raw.BaseCommit, ExpectedHead: raw.ExpectedHead, ActorID: raw.ActorID, SourceBranch: raw.SourceBranch, TargetBranch: raw.TargetBranch, ExpectedTarget: raw.ExpectedTarget, Commit: raw.Commit, WorkspaceGeneration: raw.WorkspaceGeneration, RetainUntil: raw.RetainUntil, Purge: raw.Purge, ProjectQuotaBytes: raw.ProjectQuotaBytes, ProjectInodeQuota: raw.ProjectInodeQuota, TargetQuotaBytes: raw.TargetQuotaBytes, TargetInodeQuota: raw.TargetInodeQuota, CurrentQuotaBytes: raw.CurrentQuotaBytes, CurrentInodeQuota: raw.CurrentInodeQuota, AttachEpoch: raw.AttachEpoch, VolumeGeneration: generation, NamespaceFingerprint: raw.NamespaceFingerprint, FilesystemUUID: raw.FilesystemUUID, LeaseID: raw.LeaseID, BootstrapFingerprint: raw.BootstrapFingerprint, ConfigFingerprint: raw.ConfigFingerprint, CheckpointLeaseID: raw.CheckpointLeaseID, QuiesceOperationID: raw.QuiesceOperationID, QuotaRepairLeaseID: raw.QuotaRepairLeaseID, QuotaRepairIncidentID: raw.QuotaRepairIncidentID, RepairOperationID: raw.RepairOperationID, PreviousRootGeneration: raw.PreviousRootGeneration, RootGeneration: raw.RootGeneration, AgentGeneration: raw.AgentGeneration, QuotaRecoveryManifestComplete: raw.QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete: raw.RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete: raw.GitQuotaRecoveryManifestComplete, QuotaRecoveryCount: raw.QuotaRecoveryCount, RootTransportRecoveryCount: raw.RootTransportRecoveryCount, GitQuotaRecoveryCount: raw.GitQuotaRecoveryCount, QuotaRecoveryDigest: raw.QuotaRecoveryDigest, RootTransportRecoveryDigest: raw.RootTransportRecoveryDigest, GitQuotaRecoveryDigest: raw.GitQuotaRecoveryDigest, OldAttachEpoch: raw.OldAttachEpoch, NewAttachEpoch: raw.NewAttachEpoch, UpdatedAt: time.Now().UTC()})
 }
 
 func juicefsReadOperationReceipt(operationID string) (juicefsOperationReceipt, error) {
@@ -3688,26 +3810,41 @@ func juicefsReadOperationReplayReceipt(operationID string) (juicefsOperationRece
 	if err := readJuiceFSJSON(juicefsOperationReceiptPath(operationID), &receipt); err != nil {
 		return juicefsOperationReceipt{}, err
 	}
-	if receipt.OperationID != operationID || receipt.Kind == "" || receipt.CommandOp == "" {
-		return juicefsOperationReceipt{}, errors.New("invalid JuiceFS operation receipt")
+	if err := juicefsOperationReceiptStateValid(receipt, operationID); err != nil {
+		return juicefsOperationReceipt{}, err
+	}
+	return receipt, nil
+}
+
+// juicefsOperationReceiptStateValid validates only the durable receipt shape.
+// It is deliberately pure: callers provide the already-read receipt and the
+// operation ID encoded by the filename so inventory can validate the exact
+// bytes it is hashing without performing a second read or status replay.
+func juicefsOperationReceiptStateValid(receipt juicefsOperationReceipt, expectedOperationID string) error {
+	if err := validateSharedID("operation_id", expectedOperationID); err != nil || receipt.OperationID != expectedOperationID || receipt.Kind == "" || receipt.CommandOp == "" {
+		return errors.New("invalid JuiceFS operation receipt")
 	}
 	switch receipt.State {
 	case "started":
 		if receipt.Result != nil {
-			return juicefsOperationReceipt{}, errors.New("invalid JuiceFS started operation receipt")
+			return errors.New("invalid JuiceFS started operation receipt")
 		}
 	case "succeeded":
 		if receipt.Result == nil {
-			return juicefsOperationReceipt{}, errors.New("invalid JuiceFS completion receipt")
+			return errors.New("invalid JuiceFS completion receipt")
 		}
 	case "manual_required":
 		if receipt.Result != nil || receipt.Resolution == "" {
-			return juicefsOperationReceipt{}, errors.New("invalid JuiceFS manual recovery receipt")
+			return errors.New("invalid JuiceFS manual recovery receipt")
+		}
+	case "cancelled":
+		if !juicefsCancelledCreateReceiptValid(receipt) {
+			return errors.New("invalid JuiceFS create cancellation receipt")
 		}
 	default:
-		return juicefsOperationReceipt{}, errors.New("invalid JuiceFS operation receipt state")
+		return errors.New("invalid JuiceFS operation receipt state")
 	}
-	return receipt, nil
+	return nil
 }
 
 func juicefsManualResolution(commandOp string) string {
@@ -3758,9 +3895,45 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 	if err := validateSharedID("operation_id", operationID); err != nil {
 		return nil, err
 	}
+	// With automatic effect discovery explicitly enabled, run it before every
+	// other status fast path. Probe and quota-handoff receipts share arbitrary
+	// operation IDs too; letting either return first would bypass the v1
+	// collision check below. The default-off path retains their legacy order.
+	if juicefsCheckpointAbortStatusAutomaticDiscovery {
+		if result, found, err := juicefsRuntimeRecoverAbortStatusForOperation(operationID); found || err != nil {
+			return result, err
+		}
+	}
+	if result, err := juicefsRuntimeRecoverProbeStatus(operationID); err == nil {
+		return result, nil
+	}
+	// Runtime recovery abort has its own receipt because it intentionally has
+	// no generic operation reconstructor that could execute the abort on status.
+	// Missing v1 receipts need bounded effect discovery; keep that potentially
+	// availability-reducing scan behind the explicit host-side gate until shared
+	// operation IDs gain a durable kind index. Existing abort receipts still use
+	// the strict abort status path regardless of the gate.
+	if !juicefsCheckpointAbortStatusAutomaticDiscovery {
+		if info, err := os.Lstat(juicefsRuntimeRecoverAbortReceiptPath(operationID)); err == nil {
+			// Exact-path abort evidence is never allowed to fall through generic
+			// reconstruction, even while the broader v1 directory scan is disabled.
+			if !info.Mode().IsRegular() {
+				return nil, errors.New("JuiceFS runtime recovery abort receipt is unavailable")
+			}
+			return juicefsRuntimeRecoverAbortStatus(operationID)
+		} else if !os.IsNotExist(err) {
+			return nil, errors.New("JuiceFS runtime recovery abort receipt is unavailable")
+		}
+	}
+	if status, found, err := juicefsQuotaHandoffStatus(operationID); found {
+		return status, err
+	}
 	var r juicefsOperationReceipt
 	if err := readJuiceFSJSON(juicefsOperationReceiptPath(operationID), &r); err != nil || r.OperationID != operationID || r.Kind == "" || r.CommandOp == "" {
 		return nil, errors.New("JuiceFS operation receipt is unavailable")
+	}
+	if err := juicefsQuotaLeaseNotRetired(r.VolumeID, r.QuotaRepairLeaseID); err != nil {
+		return nil, err
 	}
 	if r.State == "started" {
 		// A completion receipt can lose only its final local fsync after the
@@ -3795,7 +3968,7 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 		}
 	}
 	status := map[string]any{"operationId": r.OperationID, "kind": r.Kind, "state": r.State, "commandOp": r.CommandOp, "volumeId": r.VolumeID, "organizationId": r.OrganizationID}
-	if r.State == "succeeded" && r.Result != nil {
+	if (r.State == "succeeded" || (r.State == "cancelled" && juicefsCancelledCreateReceiptValid(r))) && r.Result != nil {
 		status["result"] = r.Result
 	}
 	if r.AttachmentID != "" {
@@ -3842,6 +4015,9 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 // canonical Git operation refs/trailers. Anything not proven remains started
 // and fenced rather than being guessed successful.
 func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]any, error) {
+	if err := juicefsQuotaLeaseNotRetired(r.VolumeID, r.QuotaRepairLeaseID); err != nil {
+		return nil, err
+	}
 	switch r.CommandOp {
 	case "volume.juicefs_bootstrap":
 		c, err := juicefsConfigFromEnv()
@@ -3990,6 +4166,9 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		if p.MountPath == "" {
 			return nil, errors.New("detach reconstruction lacks a safe mount identity")
 		}
+		if err := juicefsResumeInterruptedDetach(p); err != nil {
+			return nil, err
+		}
 		if err := juicefsProveAttachmentAbsent(p); err != nil {
 			return nil, err
 		}
@@ -4003,14 +4182,30 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		p := juicefsCheckpointQuiesceRequest{juicefsDetachRequest: juicefsDetachRequest{
 			juicefsVolumeRequest: juicefsVolumeRequest{VolumeID: r.VolumeID, OrganizationID: r.OrganizationID, NamespaceFingerprint: r.NamespaceFingerprint, OperationID: r.OperationID, QuotaBytes: r.ProjectQuotaBytes, InodeQuota: r.ProjectInodeQuota, VolumeGeneration: r.VolumeGeneration, CheckpointLeaseID: r.CheckpointLeaseID},
 			AttachmentID:         r.AttachmentID, SandboxID: r.SandboxID, MountPath: r.MountPath, AttachEpoch: r.AttachEpoch,
-		}, Subpath: r.Subpath, Mode: r.Mode}
+		}, Subpath: r.Subpath, Mode: r.Mode, QuiesceOperationID: r.QuiesceOperationID}
+		p.CheckpointProtocolVersion = r.CheckpointProtocolVersion
+		if r.CommandOp == "volume.juicefs_checkpoint_resume" {
+			// An intent can precede both the quiesce and cancellation tombstone.
+			// The exact original operation still fences delayed quiesce delivery.
+			return checkpointResumeJuiceFSAttachment(p)
+		}
 		state, err := readJuiceFSCheckpointQuiesceState(r.AttachmentID)
 		if err != nil || !juicefsCheckpointQuiesceIdentityMatches(state, p) {
 			return nil, errors.New("checkpoint barrier reconstruction lacks exact durable identity")
 		}
 		if r.CommandOp == "volume.juicefs_checkpoint_quiesce" {
+			if p.CheckpointProtocolVersion == 2 {
+				juicefsRuntimeCheckpointMu.Lock()
+				defer juicefsRuntimeCheckpointMu.Unlock()
+				unlock := juicefsAttachmentLock(p.AttachmentID)
+				defer unlock()
+				return juicefsReproveRuntimeQuiesce(p, state, juicefsRuntimeCheckpointIO)
+			}
 			if state.OperationID != r.OperationID || state.State != "quiesced" {
 				return nil, errors.New("checkpoint quiesce reconstruction evidence is not ready")
+			}
+			if state.Protocol != "" {
+				return nil, errors.New("checkpoint quiesce reconstruction has unknown protocol")
 			}
 			attachment, proofErr := readJuiceFSAttachmentState(r.AttachmentID)
 			if proofErr != nil || !juicefsCheckpointBarrierMatchesAttachmentState(state, attachment) || juicefsProvePersistedAttachmentTransport(attachment, true, "active", "checkpoint_quiesced") != nil {
@@ -4018,30 +4213,19 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 			}
 			return juicefsCheckpointQuiesceResult(p, false), nil
 		}
-		if state.ResumeOperationID != r.OperationID || state.State != "resumed" {
-			return nil, errors.New("checkpoint resume reconstruction evidence is not ready")
-		}
-		attachment, proofErr := readJuiceFSAttachmentState(r.AttachmentID)
-		if proofErr != nil || !juicefsCheckpointBarrierMatchesAttachmentState(state, attachment) || juicefsProvePersistedAttachmentTransport(attachment, false, "active", "checkpoint_quiesced") != nil {
-			return nil, errors.New("checkpoint resume export mode cannot be reproven")
-		}
-		return juicefsCheckpointQuiesceResult(p, true), nil
+		return nil, errors.New("checkpoint reconstruction command is unsupported")
 
 	case "volume.juicefs_delete":
-		c, err := juicefsConfigFromEnv()
-		if err != nil || juicefsReady(c, r.NamespaceFingerprint) != nil {
-			return nil, errors.New("volume delete reconstruction cannot verify namespace")
-		}
-		absent, err := juicefsCanonicalVolumeAbsent(c, r.OrganizationID, r.VolumeID)
-		if err != nil || !absent {
-			return nil, errors.New("volume delete reconstruction cannot prove absence")
-		}
-		if err := juicefsVolumeQuotaRemoved(c, r.OrganizationID, r.VolumeID); err != nil {
-			return nil, err
-		}
-		return map[string]any{"volumeId": r.VolumeID, "volumeGeneration": r.VolumeGeneration, "deleted": true}, nil
+		return juicefsReconstructVolumeDelete(r)
 
 	case "volume.juicefs_snapshot":
+		if r.CheckpointProtocolVersion == 2 {
+			return juicefsRuntimeCheckpointPublishedEvidence(juicefsSnapshotRequest{juicefsVolumeRequest: juicefsVolumeRequest{
+				CheckpointProtocolVersion: r.CheckpointProtocolVersion, VolumeID: r.VolumeID, OrganizationID: r.OrganizationID,
+				NamespaceFingerprint: r.NamespaceFingerprint, OperationID: r.OperationID, QuotaBytes: r.ProjectQuotaBytes,
+				InodeQuota: r.ProjectInodeQuota, VolumeGeneration: r.VolumeGeneration, CheckpointLeaseID: r.CheckpointLeaseID,
+			}, SnapshotID: r.SnapshotID, SourceGeneration: r.SourceGeneration})
+		}
 		c, err := juicefsConfigFromEnv()
 		if err != nil || juicefsReady(c, r.NamespaceFingerprint) != nil {
 			return nil, errors.New("checkpoint reconstruction cannot verify namespace")
@@ -4053,15 +4237,7 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 		return map[string]any{"volumeId": r.VolumeID, "snapshotId": r.SnapshotID, "sourceGeneration": state.SourceGeneration, "volumeGeneration": r.VolumeGeneration, "logicalBytes": state.LogicalBytes, "inodes": state.Inodes, "published": true}, nil
 
 	case "volume.juicefs_snapshot_delete":
-		c, err := juicefsConfigFromEnv()
-		if err != nil || juicefsReady(c, r.NamespaceFingerprint) != nil {
-			return nil, errors.New("snapshot delete reconstruction cannot verify namespace")
-		}
-		state, err := readJuiceFSSnapshotState(c, r.OrganizationID, r.VolumeID, r.SnapshotID)
-		if err != nil || state.State != "deleted" || state.OperationID != r.OperationID {
-			return nil, errors.New("snapshot delete reconstruction evidence is not ready")
-		}
-		return map[string]any{"volumeId": r.VolumeID, "snapshotId": r.SnapshotID, "volumeGeneration": r.VolumeGeneration, "deleted": true}, nil
+		return juicefsReconstructSnapshotDelete(r)
 
 	case "volume.juicefs_restore":
 		c, err := juicefsConfigFromEnv()
@@ -4220,13 +4396,17 @@ func juicefsReconstructStartedOperation(r juicefsOperationReceipt) (map[string]a
 // physical post-state and atomically promote that same receipt, or return a
 // retryable uncertainty so CP keeps every lifecycle fence in place.
 func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map[string]any, bool, error) {
+	if err := juicefsQuotaCommandRetirementGuard(commandOp, payload); err != nil {
+		return nil, true, err
+	}
 	var raw struct {
-		OperationID, FilesystemUUID, LeaseID, BootstrapFingerprint, ConfigFingerprint, WorkspaceID, ProjectID, CheckpointID, MergeID, VolumeID, OrganizationID, AttachmentID, SnapshotID, TargetVolumeID, SandboxID, MountPath, Subpath, Mode, Branch, BaseCommit, ExpectedHead, ActorID, SourceBranch, TargetBranch, ExpectedTarget, Commit, WorkspaceGeneration, RetainUntil, NamespaceFingerprint, CheckpointLeaseID, QuotaRepairLeaseID, QuotaRepairIncidentID, RepairOperationID, IncidentID, PreviousRootGeneration, RootGeneration, AgentGeneration string
-		Purge, QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete                                                                                                                                                                                                                                                                                                                                                                                                                                      bool
-		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                                                                                                                                                                                                                                                                                                                                                                                                                                                              int64
-		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                                                                                                                                                                                                                                                                                                                                                                                                                                                                           string
-		QuotaBytes, InodeQuota, ProjectQuotaBytes, ProjectInodeQuota, TargetQuotaBytes, TargetInodeQuota, CurrentQuotaBytes, CurrentInodeQuota, AttachEpoch, OldAttachEpoch, NewAttachEpoch                                                                                                                                                                                                                                                                                                                                                                int64
-		VolumeGeneration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   json.RawMessage `json:"volumeGeneration"`
+		CheckpointProtocolVersion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              int `json:"checkpointProtocolVersion"`
+		OperationID, FilesystemUUID, LeaseID, BootstrapFingerprint, ConfigFingerprint, WorkspaceID, ProjectID, CheckpointID, MergeID, VolumeID, OrganizationID, AttachmentID, SnapshotID, TargetVolumeID, SandboxID, MountPath, Subpath, Mode, Branch, BaseCommit, ExpectedHead, ActorID, SourceBranch, TargetBranch, ExpectedTarget, Commit, WorkspaceGeneration, RetainUntil, NamespaceFingerprint, CheckpointLeaseID, QuiesceOperationID, QuotaRepairLeaseID, QuotaRepairIncidentID, RepairOperationID, IncidentID, PreviousRootGeneration, RootGeneration, AgentGeneration string
+		Purge, QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete                                                                                                                                                                                                                                                                                                                                                                                                                                                          bool
+		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  int64
+		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               string
+		QuotaBytes, InodeQuota, ProjectQuotaBytes, ProjectInodeQuota, TargetQuotaBytes, TargetInodeQuota, CurrentQuotaBytes, CurrentInodeQuota, AttachEpoch, OldAttachEpoch, NewAttachEpoch, SourceGeneration                                                                                                                                                                                                                                                                                                                                                                  int64
+		VolumeGeneration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       json.RawMessage `json:"volumeGeneration"`
 	}
 	if json.Unmarshal(payload, &raw) != nil || raw.OperationID == "" {
 		return nil, false, nil
@@ -4266,7 +4446,13 @@ func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map
 		}
 		return nil, true, juicefsPostEffectUncertain("durable operation receipt recovery", err)
 	}
+	if receipt.State == "cancelled" {
+		return nil, true, errJuiceFSCreateCancelled
+	}
 	startedOrManual := receipt.State == "started" || receipt.State == "manual_required"
+	if receipt.CheckpointProtocolVersion != raw.CheckpointProtocolVersion {
+		return nil, true, errors.New("JuiceFS checkpoint replay protocol conflicts with original receipt")
+	}
 	if receipt.CommandOp != commandOp {
 		if startedOrManual {
 			return nil, true, juicefsPostEffectUncertain("started operation replay identity", errors.New("JuiceFS started receipt command differs from redelivery"))
@@ -4285,7 +4471,7 @@ func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map
 		}
 		return nil, false, nil
 	}
-	if receipt.WorkspaceID != raw.WorkspaceID || receipt.ProjectID != raw.ProjectID || receipt.CheckpointID != raw.CheckpointID || receipt.MergeID != raw.MergeID || receipt.VolumeID != raw.VolumeID || receipt.OrganizationID != raw.OrganizationID || receipt.AttachmentID != raw.AttachmentID || receipt.SnapshotID != raw.SnapshotID || receipt.TargetVolumeID != raw.TargetVolumeID || receipt.SandboxID != raw.SandboxID || receipt.MountPath != raw.MountPath || receipt.Subpath != raw.Subpath || receipt.Mode != raw.Mode || receipt.Branch != raw.Branch || receipt.BaseCommit != raw.BaseCommit || receipt.ExpectedHead != raw.ExpectedHead || receipt.ActorID != raw.ActorID || receipt.SourceBranch != raw.SourceBranch || receipt.TargetBranch != raw.TargetBranch || receipt.ExpectedTarget != raw.ExpectedTarget || receipt.Commit != raw.Commit || receipt.WorkspaceGeneration != raw.WorkspaceGeneration || receipt.RetainUntil != raw.RetainUntil || receipt.Purge != raw.Purge || receipt.ProjectQuotaBytes != raw.ProjectQuotaBytes || receipt.ProjectInodeQuota != raw.ProjectInodeQuota || receipt.TargetQuotaBytes != raw.TargetQuotaBytes || receipt.TargetInodeQuota != raw.TargetInodeQuota || receipt.CurrentQuotaBytes != raw.CurrentQuotaBytes || receipt.CurrentInodeQuota != raw.CurrentInodeQuota || receipt.AttachEpoch != raw.AttachEpoch || receipt.VolumeGeneration != generation || receipt.NamespaceFingerprint != raw.NamespaceFingerprint || receipt.CheckpointLeaseID != raw.CheckpointLeaseID || receipt.QuotaRepairLeaseID != raw.QuotaRepairLeaseID || receipt.QuotaRepairIncidentID != raw.QuotaRepairIncidentID || receipt.RepairOperationID != raw.RepairOperationID || receipt.PreviousRootGeneration != raw.PreviousRootGeneration || receipt.RootGeneration != raw.RootGeneration || receipt.AgentGeneration != raw.AgentGeneration || receipt.QuotaRecoveryManifestComplete != raw.QuotaRecoveryManifestComplete || receipt.RootTransportRecoveryManifestComplete != raw.RootTransportRecoveryManifestComplete || receipt.GitQuotaRecoveryManifestComplete != raw.GitQuotaRecoveryManifestComplete || receipt.QuotaRecoveryCount != raw.QuotaRecoveryCount || receipt.RootTransportRecoveryCount != raw.RootTransportRecoveryCount || receipt.GitQuotaRecoveryCount != raw.GitQuotaRecoveryCount || receipt.QuotaRecoveryDigest != raw.QuotaRecoveryDigest || receipt.RootTransportRecoveryDigest != raw.RootTransportRecoveryDigest || receipt.GitQuotaRecoveryDigest != raw.GitQuotaRecoveryDigest || receipt.OldAttachEpoch != raw.OldAttachEpoch || receipt.NewAttachEpoch != raw.NewAttachEpoch {
+	if receipt.WorkspaceID != raw.WorkspaceID || receipt.ProjectID != raw.ProjectID || receipt.CheckpointID != raw.CheckpointID || receipt.MergeID != raw.MergeID || receipt.VolumeID != raw.VolumeID || receipt.OrganizationID != raw.OrganizationID || receipt.AttachmentID != raw.AttachmentID || receipt.SnapshotID != raw.SnapshotID || receipt.SourceGeneration != raw.SourceGeneration || receipt.TargetVolumeID != raw.TargetVolumeID || receipt.SandboxID != raw.SandboxID || receipt.MountPath != raw.MountPath || receipt.Subpath != raw.Subpath || receipt.Mode != raw.Mode || receipt.Branch != raw.Branch || receipt.BaseCommit != raw.BaseCommit || receipt.ExpectedHead != raw.ExpectedHead || receipt.ActorID != raw.ActorID || receipt.SourceBranch != raw.SourceBranch || receipt.TargetBranch != raw.TargetBranch || receipt.ExpectedTarget != raw.ExpectedTarget || receipt.Commit != raw.Commit || receipt.WorkspaceGeneration != raw.WorkspaceGeneration || receipt.RetainUntil != raw.RetainUntil || receipt.Purge != raw.Purge || receipt.ProjectQuotaBytes != raw.ProjectQuotaBytes || receipt.ProjectInodeQuota != raw.ProjectInodeQuota || receipt.TargetQuotaBytes != raw.TargetQuotaBytes || receipt.TargetInodeQuota != raw.TargetInodeQuota || receipt.CurrentQuotaBytes != raw.CurrentQuotaBytes || receipt.CurrentInodeQuota != raw.CurrentInodeQuota || receipt.AttachEpoch != raw.AttachEpoch || receipt.VolumeGeneration != generation || receipt.NamespaceFingerprint != raw.NamespaceFingerprint || receipt.CheckpointLeaseID != raw.CheckpointLeaseID || receipt.QuiesceOperationID != raw.QuiesceOperationID || receipt.QuotaRepairLeaseID != raw.QuotaRepairLeaseID || receipt.QuotaRepairIncidentID != raw.QuotaRepairIncidentID || receipt.RepairOperationID != raw.RepairOperationID || receipt.PreviousRootGeneration != raw.PreviousRootGeneration || receipt.RootGeneration != raw.RootGeneration || receipt.AgentGeneration != raw.AgentGeneration || receipt.QuotaRecoveryManifestComplete != raw.QuotaRecoveryManifestComplete || receipt.RootTransportRecoveryManifestComplete != raw.RootTransportRecoveryManifestComplete || receipt.GitQuotaRecoveryManifestComplete != raw.GitQuotaRecoveryManifestComplete || receipt.QuotaRecoveryCount != raw.QuotaRecoveryCount || receipt.RootTransportRecoveryCount != raw.RootTransportRecoveryCount || receipt.GitQuotaRecoveryCount != raw.GitQuotaRecoveryCount || receipt.QuotaRecoveryDigest != raw.QuotaRecoveryDigest || receipt.RootTransportRecoveryDigest != raw.RootTransportRecoveryDigest || receipt.GitQuotaRecoveryDigest != raw.GitQuotaRecoveryDigest || receipt.OldAttachEpoch != raw.OldAttachEpoch || receipt.NewAttachEpoch != raw.NewAttachEpoch {
 		if startedOrManual {
 			return nil, true, juicefsPostEffectUncertain("started operation replay identity", errors.New("JuiceFS started receipt identity differs from redelivery"))
 		}
@@ -4334,12 +4520,13 @@ func juicefsPersistCompletionReceipt(commandOp string, payload json.RawMessage, 
 		return errors.New("JuiceFS completion has no safe result")
 	}
 	var raw struct {
-		OperationID, VolumeID, OrganizationID, AttachmentID, SnapshotID, TargetVolumeID, WorkspaceID, ProjectID, CheckpointID, MergeID, SandboxID, MountPath, Subpath, Mode, Branch, BaseCommit, ExpectedHead, ActorID, SourceBranch, TargetBranch, ExpectedTarget, Commit, WorkspaceGeneration, RetainUntil, NamespaceFingerprint, FilesystemUUID, LeaseID, BootstrapFingerprint, ConfigFingerprint, CheckpointLeaseID, QuotaRepairLeaseID, QuotaRepairIncidentID, RepairOperationID, IncidentID, PreviousRootGeneration, RootGeneration, AgentGeneration string
-		Purge, QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete                                                                                                                                                                                                                                                                                                                                                                                                                                      bool
-		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                                                                                                                                                                                                                                                                                                                                                                                                                                                              int64
-		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                                                                                                                                                                                                                                                                                                                                                                                                                                                                           string
-		QuotaBytes, InodeQuota, ProjectQuotaBytes, ProjectInodeQuota, TargetQuotaBytes, TargetInodeQuota, CurrentQuotaBytes, CurrentInodeQuota, AttachEpoch, OldAttachEpoch, NewAttachEpoch                                                                                                                                                                                                                                                                                                                                                                int64
-		VolumeGeneration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   json.RawMessage `json:"volumeGeneration"`
+		CheckpointProtocolVersion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              int `json:"checkpointProtocolVersion"`
+		OperationID, VolumeID, OrganizationID, AttachmentID, SnapshotID, TargetVolumeID, WorkspaceID, ProjectID, CheckpointID, MergeID, SandboxID, MountPath, Subpath, Mode, Branch, BaseCommit, ExpectedHead, ActorID, SourceBranch, TargetBranch, ExpectedTarget, Commit, WorkspaceGeneration, RetainUntil, NamespaceFingerprint, FilesystemUUID, LeaseID, BootstrapFingerprint, ConfigFingerprint, CheckpointLeaseID, QuiesceOperationID, QuotaRepairLeaseID, QuotaRepairIncidentID, RepairOperationID, IncidentID, PreviousRootGeneration, RootGeneration, AgentGeneration string
+		Purge, QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete                                                                                                                                                                                                                                                                                                                                                                                                                                                          bool
+		QuotaRecoveryCount, RootTransportRecoveryCount, GitQuotaRecoveryCount                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  int64
+		QuotaRecoveryDigest, RootTransportRecoveryDigest, GitQuotaRecoveryDigest                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               string
+		QuotaBytes, InodeQuota, ProjectQuotaBytes, ProjectInodeQuota, TargetQuotaBytes, TargetInodeQuota, CurrentQuotaBytes, CurrentInodeQuota, AttachEpoch, OldAttachEpoch, NewAttachEpoch, SourceGeneration                                                                                                                                                                                                                                                                                                                                                                  int64
+		VolumeGeneration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       json.RawMessage `json:"volumeGeneration"`
 	}
 	if err := json.Unmarshal(payload, &raw); err != nil || raw.OperationID == "" {
 		return errors.New("JuiceFS completion payload has no durable operation identity")
@@ -4412,7 +4599,7 @@ func juicefsPersistCompletionReceipt(commandOp string, payload json.RawMessage, 
 	if raw.VolumeID == "" && kind != "bootstrap" && kind != "join" && kind != "root_recovery_incident_ack" && kind != "root_recovery_conservative_init" && !strings.HasPrefix(kind, "git_") {
 		return errors.New("JuiceFS completion receipt is missing volume identity")
 	}
-	return juicefsWriteOperationReceipt(juicefsOperationReceipt{OperationID: raw.OperationID, Kind: kind, State: "succeeded", CommandOp: commandOp, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, AttachmentID: raw.AttachmentID, SnapshotID: raw.SnapshotID, TargetVolumeID: raw.TargetVolumeID, WorkspaceID: raw.WorkspaceID, ProjectID: raw.ProjectID, CheckpointID: raw.CheckpointID, MergeID: raw.MergeID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, Branch: raw.Branch, BaseCommit: raw.BaseCommit, ExpectedHead: raw.ExpectedHead, ActorID: raw.ActorID, SourceBranch: raw.SourceBranch, TargetBranch: raw.TargetBranch, ExpectedTarget: raw.ExpectedTarget, Commit: raw.Commit, WorkspaceGeneration: raw.WorkspaceGeneration, RetainUntil: raw.RetainUntil, Purge: raw.Purge, ProjectQuotaBytes: raw.ProjectQuotaBytes, ProjectInodeQuota: raw.ProjectInodeQuota, TargetQuotaBytes: raw.TargetQuotaBytes, TargetInodeQuota: raw.TargetInodeQuota, CurrentQuotaBytes: raw.CurrentQuotaBytes, CurrentInodeQuota: raw.CurrentInodeQuota, AttachEpoch: raw.AttachEpoch, VolumeGeneration: generation, NamespaceFingerprint: raw.NamespaceFingerprint, FilesystemUUID: raw.FilesystemUUID, LeaseID: raw.LeaseID, BootstrapFingerprint: raw.BootstrapFingerprint, ConfigFingerprint: raw.ConfigFingerprint, CheckpointLeaseID: raw.CheckpointLeaseID, QuotaRepairLeaseID: raw.QuotaRepairLeaseID, QuotaRepairIncidentID: raw.QuotaRepairIncidentID, RepairOperationID: raw.RepairOperationID, PreviousRootGeneration: raw.PreviousRootGeneration, RootGeneration: raw.RootGeneration, AgentGeneration: raw.AgentGeneration, QuotaRecoveryManifestComplete: raw.QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete: raw.RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete: raw.GitQuotaRecoveryManifestComplete, QuotaRecoveryCount: raw.QuotaRecoveryCount, RootTransportRecoveryCount: raw.RootTransportRecoveryCount, GitQuotaRecoveryCount: raw.GitQuotaRecoveryCount, QuotaRecoveryDigest: raw.QuotaRecoveryDigest, RootTransportRecoveryDigest: raw.RootTransportRecoveryDigest, GitQuotaRecoveryDigest: raw.GitQuotaRecoveryDigest, OldAttachEpoch: raw.OldAttachEpoch, NewAttachEpoch: raw.NewAttachEpoch, Result: resultMap})
+	return juicefsWriteOperationReceipt(juicefsOperationReceipt{CheckpointProtocolVersion: raw.CheckpointProtocolVersion, OperationID: raw.OperationID, Kind: kind, State: "succeeded", CommandOp: commandOp, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, AttachmentID: raw.AttachmentID, SnapshotID: raw.SnapshotID, SourceGeneration: raw.SourceGeneration, TargetVolumeID: raw.TargetVolumeID, WorkspaceID: raw.WorkspaceID, ProjectID: raw.ProjectID, CheckpointID: raw.CheckpointID, MergeID: raw.MergeID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, Branch: raw.Branch, BaseCommit: raw.BaseCommit, ExpectedHead: raw.ExpectedHead, ActorID: raw.ActorID, SourceBranch: raw.SourceBranch, TargetBranch: raw.TargetBranch, ExpectedTarget: raw.ExpectedTarget, Commit: raw.Commit, WorkspaceGeneration: raw.WorkspaceGeneration, RetainUntil: raw.RetainUntil, Purge: raw.Purge, ProjectQuotaBytes: raw.ProjectQuotaBytes, ProjectInodeQuota: raw.ProjectInodeQuota, TargetQuotaBytes: raw.TargetQuotaBytes, TargetInodeQuota: raw.TargetInodeQuota, CurrentQuotaBytes: raw.CurrentQuotaBytes, CurrentInodeQuota: raw.CurrentInodeQuota, AttachEpoch: raw.AttachEpoch, VolumeGeneration: generation, NamespaceFingerprint: raw.NamespaceFingerprint, FilesystemUUID: raw.FilesystemUUID, LeaseID: raw.LeaseID, BootstrapFingerprint: raw.BootstrapFingerprint, ConfigFingerprint: raw.ConfigFingerprint, CheckpointLeaseID: raw.CheckpointLeaseID, QuiesceOperationID: raw.QuiesceOperationID, QuotaRepairLeaseID: raw.QuotaRepairLeaseID, QuotaRepairIncidentID: raw.QuotaRepairIncidentID, RepairOperationID: raw.RepairOperationID, PreviousRootGeneration: raw.PreviousRootGeneration, RootGeneration: raw.RootGeneration, AgentGeneration: raw.AgentGeneration, QuotaRecoveryManifestComplete: raw.QuotaRecoveryManifestComplete, RootTransportRecoveryManifestComplete: raw.RootTransportRecoveryManifestComplete, GitQuotaRecoveryManifestComplete: raw.GitQuotaRecoveryManifestComplete, QuotaRecoveryCount: raw.QuotaRecoveryCount, RootTransportRecoveryCount: raw.RootTransportRecoveryCount, GitQuotaRecoveryCount: raw.GitQuotaRecoveryCount, QuotaRecoveryDigest: raw.QuotaRecoveryDigest, RootTransportRecoveryDigest: raw.RootTransportRecoveryDigest, GitQuotaRecoveryDigest: raw.GitQuotaRecoveryDigest, OldAttachEpoch: raw.OldAttachEpoch, NewAttachEpoch: raw.NewAttachEpoch, Result: resultMap})
 }
 
 func juicefsAttachmentStatePath(id string) string { return juicefsStatePath(juicefsAttachmentRoot, id) }
@@ -4888,6 +5075,66 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	return map[string]any{"filesystemUuid": c.FilesystemUUID, "bootstrapConfigFingerprint": actualFingerprint, "configFingerprint": configFingerprint, "storageIdentityHash": storageIdentityHash}, nil
 }
 
+// juicefsCommandFailureClass is a small, bounded taxonomy of juicefs CLI
+// failures. It exists so a caller can distinguish "the target path does not
+// resolve" (expected once its owning directory is gone) from every other
+// command/metadata failure, without the raw CLI output -- which can carry a
+// canonical path -- ever reaching a log line or the control plane. Collapsing
+// every failure to one generic error made "cannot be verified" and "verified
+// absent" indistinguishable, which is what left skip-trash quota readbacks
+// permanently uncertain after their target was legitimately removed.
+type juicefsCommandFailureClass int
+
+const (
+	juicefsCommandFailureUnknown juicefsCommandFailureClass = iota
+	juicefsCommandFailureNotFound
+)
+
+// juicefsClassifyCommandFailure inspects only whether the combined CLI
+// output matches a bounded set of known "path does not resolve" phrasings.
+// It never returns, logs, or otherwise retains the output itself -- only the
+// coarse two-value classification leaves this function.
+func juicefsClassifyCommandFailure(out []byte) juicefsCommandFailureClass {
+	lower := strings.ToLower(string(out))
+	for _, marker := range []string{
+		"no such file or directory",
+		"no such file",
+		"not found",
+		"does not exist",
+		"no entry",
+		"invalid path",
+	} {
+		if strings.Contains(lower, marker) {
+			return juicefsCommandFailureNotFound
+		}
+	}
+	return juicefsCommandFailureUnknown
+}
+
+// juicefsCommandError is the one typed, bounded error juicefsCommand ever
+// returns. Its Error() string is fixed and small by construction -- exactly
+// like the untyped error it replaces -- so every existing "never forward
+// err.Error() from a volume.juicefs_* command" guarantee still holds; only
+// the class is new, and it is reachable solely through
+// juicefsCommandFailureIsNotFound for callers that need it.
+type juicefsCommandError struct {
+	class juicefsCommandFailureClass
+}
+
+func (e *juicefsCommandError) Error() string {
+	if e.class == juicefsCommandFailureNotFound {
+		return "JuiceFS command failed: target path could not be resolved (inspect root-only JuiceFS service logs)"
+	}
+	return "JuiceFS command failed (inspect root-only JuiceFS service logs)"
+}
+
+// juicefsCommandFailureIsNotFound reports whether a juicefsCommand failure
+// was classified as an unresolvable target path.
+func juicefsCommandFailureIsNotFound(err error) bool {
+	var ce *juicefsCommandError
+	return errors.As(err, &ce) && ce.class == juicefsCommandFailureNotFound
+}
+
 func juicefsCommand(ctx context.Context, c juicefsConfig, args ...string) ([]byte, error) {
 	started := time.Now()
 	juicefsMetricCounters.metadataOps.Add(1)
@@ -4902,15 +5149,20 @@ func juicefsCommand(ctx context.Context, c juicefsConfig, args ...string) ([]byt
 	// has a deliberately tiny environment; neither value is logged, persisted,
 	// included in a host command, or exposed to a guest.
 	cmd.Env = append(sharedVolumeProcessEnv(), "META_PASSWORD="+string(password), "ACCESS_KEY="+c.AccessKey, "SECRET_KEY="+c.SecretKey, "AWS_REGION="+c.Region, "AWS_DEFAULT_REGION="+c.Region)
-	out, err := cmd.CombinedOutput()
+	// Successful machine-readable payloads must not include diagnostic stderr.
+	// In particular an empty quota-list stdout is meaningful metadata evidence,
+	// while logs alone (including provider details) are not a parsed payload.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
 	if err != nil {
 		juicefsMetricCounters.metadataErrors.Add(1)
-		return nil, errors.New("JuiceFS command failed (inspect root-only JuiceFS service logs)")
+		return nil, &juicefsCommandError{class: juicefsClassifyCommandFailure(append(stdout.Bytes(), stderr.Bytes()...))}
 	}
 	if elapsed := time.Since(started).Microseconds(); elapsed > 0 {
 		juicefsMetricCounters.metadataLatencyMicros.Add(uint64(elapsed))
 	}
-	return out, nil
+	return stdout.Bytes(), nil
 }
 
 type juicefsQuotaObservation struct {
@@ -5035,6 +5287,8 @@ func juicefsMarkQuotaRepairRequiredForIncident(meta juicefsAttachmentMeta, incid
 		return errors.New("invalid JuiceFS RW attachment quota recovery identity")
 	}
 	p := juicefsVolumeRequest{VolumeID: meta.VolumeID, OrganizationID: meta.OrganizationID, NamespaceFingerprint: meta.NamespaceFingerprint, VolumeGeneration: meta.VolumeGeneration, QuotaBytes: meta.QuotaBytes, InodeQuota: meta.InodeQuota}
+	unlock := juicefsQuotaRecoveryLeafLock(meta.VolumeID)
+	defer unlock()
 	path := juicefsQuotaRecoveryStatePath(meta.VolumeID)
 	if prior, err := juicefsReadQuotaRecoveryState(meta.VolumeID); err == nil {
 		if !juicefsQuotaRecoveryMatches(prior, p) {
@@ -5070,13 +5324,22 @@ func juicefsSetQuotaRecoveryRootGeneration(incidentID, rootGeneration string) er
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		state, err := juicefsReadQuotaRecoveryState(strings.TrimSuffix(entry.Name(), ".json"))
+		volumeID := strings.TrimSuffix(entry.Name(), ".json")
+		unlock := juicefsQuotaRecoveryLeafLock(volumeID)
+		state, err := juicefsReadQuotaRecoveryState(volumeID)
 		if err != nil {
+			unlock()
 			return err
 		}
 		if state.QuotaRepairIncidentID != incidentID || state.State == "acknowledged" {
+			unlock()
 			continue
 		}
+		// Snapshot immutable identity before potentially slow metadata I/O. Do
+		// not hold the leaf while querying the live client; a new incident may
+		// legitimately arrive, and is rechecked below before any write.
+		before := state
+		unlock()
 		// Attachment JSON is cache/evidence only and may predate an online
 		// resize. Once the restarted root client is positively healthy, the
 		// canonical live quota is authoritative. Never report stale attachment
@@ -5089,13 +5352,30 @@ func juicefsSetQuotaRecoveryRootGeneration(incidentID, rootGeneration string) er
 		if quotaErr != nil || observation.QuotaBytes < 1<<30 || observation.InodeQuota < 1 {
 			return errors.New("JuiceFS quota-recovery canonical quota is unavailable")
 		}
-		state.QuotaBytes, state.InodeQuota = observation.QuotaBytes, observation.InodeQuota
-		state.RootGeneration, state.UpdatedAt = rootGeneration, time.Now().UTC()
-		if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(state.VolumeID), state); err != nil {
+		unlock = juicefsQuotaRecoveryLeafLock(volumeID)
+		if err := juicefsCommitQuotaRecoveryObservationLocked(volumeID, before, rootGeneration, observation); err != nil {
+			unlock()
 			return err
 		}
+		unlock()
 	}
 	return nil
+}
+
+// juicefsCommitQuotaRecoveryObservationLocked is the post-observation CAS;
+// callers hold this volume's quota leaf. Keeping it small makes stale-observer
+// behavior directly testable without a live metadata client.
+func juicefsCommitQuotaRecoveryObservationLocked(volumeID string, before juicefsQuotaRecoveryState, rootGeneration string, observation juicefsQuotaObservation) error {
+	current, err := juicefsReadQuotaRecoveryState(volumeID)
+	// This is a full revision CAS, not merely an identity comparison. An earlier
+	// observer must never overwrite a newer root generation, lease, operation
+	// receipt, quota observation, or timestamp from the same incident.
+	if err != nil || current != before {
+		return errors.New("JuiceFS quota-recovery state changed during canonical observation")
+	}
+	current.QuotaBytes, current.InodeQuota = observation.QuotaBytes, observation.InodeQuota
+	current.RootGeneration, current.UpdatedAt = rootGeneration, time.Now().UTC()
+	return writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(volumeID), current)
 }
 
 func juicefsRWAttachQuotaRepairClear(meta juicefsAttachmentMeta) error {
@@ -5189,6 +5469,11 @@ func repairJuiceFSVolumeQuota(p juicefsQuotaRepairRequest) (map[string]any, erro
 	if err != nil || validateJuiceFSNamespace(c, p.NamespaceFingerprint) != nil || !juicefsRuntimeHealthyUnfenced(c) {
 		return nil, errors.New("JuiceFS quota repair host is not healthy")
 	}
+	// The leaf lock intentionally spans strict repair.  It has no root/command
+	// ancestor, so a concurrent incident cannot recreate or retire this same
+	// volume's state while the durable receipt is being produced.
+	unlock := juicefsQuotaRecoveryLeafLock(p.VolumeID)
+	defer unlock()
 	state, err := juicefsReadQuotaRecoveryState(p.VolumeID)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -5240,15 +5525,19 @@ func acknowledgeJuiceFSVolumeQuota(p juicefsQuotaRepairRequest) (map[string]any,
 	if err != nil || validateJuiceFSNamespace(c, p.NamespaceFingerprint) != nil || !juicefsRuntimeHealthyUnfenced(c) {
 		return nil, errors.New("JuiceFS quota repair acknowledgement host is not healthy")
 	}
+	unlock := juicefsQuotaRecoveryLeafLock(p.VolumeID)
 	state, err := juicefsReadQuotaRecoveryState(p.VolumeID)
 	if err != nil {
+		unlock()
 		return nil, errors.New("JuiceFS quota repair acknowledgement state is unavailable")
 	}
 	if !juicefsQuotaRepairIdentityMatches(state, p) || (state.State != "ready" && state.State != "acknowledged") ||
 		state.OperationID != p.RepairOperationID || state.QuotaRepairLeaseID != p.QuotaRepairLeaseID {
+		unlock()
 		return nil, errors.New("JuiceFS quota repair acknowledgement conflicts with durable repair evidence")
 	}
 	if state.AckOperationID != "" && state.AckOperationID != p.OperationID {
+		unlock()
 		return nil, errors.New("JuiceFS quota repair acknowledgement conflicts with durable stage identity")
 	}
 	// Require the original repair-stage receipt rather than inferring success
@@ -5260,20 +5549,27 @@ func acknowledgeJuiceFSVolumeQuota(p juicefsQuotaRepairRequest) (map[string]any,
 		repairReceipt.VolumeGeneration != p.VolumeGeneration || repairReceipt.NamespaceFingerprint != p.NamespaceFingerprint ||
 		repairReceipt.ProjectQuotaBytes != p.QuotaBytes || repairReceipt.ProjectInodeQuota != p.InodeQuota ||
 		repairReceipt.QuotaRepairLeaseID != p.QuotaRepairLeaseID || repairReceipt.QuotaRepairIncidentID != p.QuotaRepairIncidentID {
+		unlock()
 		return nil, errors.New("JuiceFS quota repair acknowledgement cannot prove the repair receipt")
 	}
 	if state.State == "acknowledged" {
 		if state.AckOperationID != p.OperationID {
+			unlock()
 			return nil, errors.New("JuiceFS quota repair acknowledgement replay conflicts with durable state")
 		}
-		return juicefsQuotaRepairResult(p, state, true), nil
+		result := juicefsQuotaRepairResult(p, state, true)
+		unlock()
+		return result, nil
 	}
 	state.AckOperationID, state.State, state.UpdatedAt = p.OperationID, "acknowledged", time.Now().UTC()
 	if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(p.VolumeID), state); err != nil {
+		unlock()
 		return nil, juicefsPostEffectUncertain("quota repair acknowledgement durable evidence", err)
 	}
+	result := juicefsQuotaRepairResult(p, state, true)
+	unlock() // MaybeUnfence may take the root state lock; never invert it.
 	juicefsMaybeUnfenceAfterQuotaRepair(c)
-	return juicefsQuotaRepairResult(p, state, true), nil
+	return result, nil
 }
 
 func juicefsQuotaRepairResult(p juicefsQuotaRepairRequest, state juicefsQuotaRecoveryState, acknowledged bool) map[string]any {
@@ -5498,6 +5794,9 @@ func createJuiceFSVolume(volumeID, orgID string, quotaBytes, inodeQuota int64, f
 	if quotaBytes < 1<<30 || quotaBytes%(1<<30) != 0 || inodeQuota < 1 {
 		return juicefsVolumeMeta{}, errors.New("JuiceFS quota must be whole GiB and inode quota positive")
 	}
+	if err := juicefsCreateAdmissionNotCancelled(operationID); err != nil {
+		return juicefsVolumeMeta{}, err
+	}
 	c, err := juicefsConfigFromEnv()
 	if err != nil {
 		return juicefsVolumeMeta{}, err
@@ -5614,6 +5913,11 @@ func attachJuiceFSVolume(meta juicefsAttachmentMeta) (*juicefsVolumeMount, error
 }
 
 func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRecovery bool) (*juicefsVolumeMount, error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return nil, err
+	}
+	defer leaveAdmission()
 	if err := validateJuiceFSIDs(map[string]string{"attachment_id": meta.AttachmentID, "volume_id": meta.VolumeID, "organization_id": meta.OrganizationID, "sandbox_id": meta.SandboxID, "operation_id": meta.OperationID}); err != nil {
 		return nil, err
 	}
@@ -5731,7 +6035,10 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, errors.Join(err, juicefsRemoveAttachmentBase(base, export), removeAttachmentFence())
 	}
 	rollbackExport := func() error {
-		return errors.Join(juicefsRemoveAttachmentBase(base, export), removeAttachmentFence())
+		if err := juicefsRemoveAttachmentBase(base, export); err != nil {
+			return err
+		}
+		return removeAttachmentFence()
 	}
 	m := &juicefsVolumeMount{meta: meta, export: export, socket: socket, epoch: epoch, generation: uint64(time.Now().UnixNano()), rootMountGeneration: rootMountGeneration, done: make(chan struct{})}
 	if err := writeJuiceFSAttachmentState(m, "attaching", ""); err != nil {
@@ -5741,7 +6048,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, err
 	}
 	if err := startJuiceFSVirtiofsd(m, cpu, ram); err != nil {
-		cleanupErr := errors.Join(juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, false)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment transport rollback", errors.Join(err, cleanupErr))
@@ -5756,7 +6063,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		time.Sleep(20 * time.Millisecond)
 	}
 	if _, e := os.Stat(socket); e != nil {
-		cleanupErr := errors.Join(juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, false)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment transport rollback", cleanupErr)
@@ -5764,7 +6071,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, juicefsPostEffectUncertain("attachment transport initialization", errors.New("JuiceFS virtiofsd socket did not become ready"))
 	}
 	if _, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", sharedVolumeTag(meta.AttachmentID), sharedVolumeTag(meta.AttachmentID), socket)); err != nil {
-		cleanupErr := errors.Join(juicefsRemoveStaleCHDevice(apiSock, meta.AttachmentID), juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment device rollback", cleanupErr)
@@ -5772,7 +6079,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		return nil, juicefsPostEffectUncertain("attachment device publication", errors.New("JuiceFS add-fs failed"))
 	}
 	if err := mountSharedVolumeInGuest(meta.SandboxID, meta.MountPath, sharedVolumeTag(meta.AttachmentID), meta.Mode); err != nil {
-		cleanupErr := errors.Join(juicefsEnsureGuestUnmounted(meta.SandboxID, meta.MountPath), juicefsRemoveStaleCHDevice(apiSock, meta.AttachmentID), juicefsStopVirtiofsd(m), rollbackExport())
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, true, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment guest rollback", errors.Join(err, cleanupErr))
@@ -5784,12 +6091,7 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		// Do not return an attach failure while an untracked RW guest mount is
 		// still live. The earlier "attaching" record is durable; either fully
 		// roll the guest/device/export back or mark that record replay-required.
-		cleanupErr := errors.Join(
-			juicefsEnsureGuestUnmounted(meta.SandboxID, meta.MountPath),
-			juicefsRemoveStaleCHDevice(apiSock, meta.AttachmentID),
-			juicefsStopVirtiofsd(m),
-			rollbackExport(),
-		)
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, true, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment publication rollback", errors.Join(err, cleanupErr))
@@ -5812,12 +6114,33 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 // the small window before /proc identity is available; the tuple prevents PID
 // reuse from killing an unrelated process during replay.
 func startJuiceFSVirtiofsd(m *juicefsVolumeMount, cpu, ram int) error {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return err
+	}
+	defer leaveAdmission()
 	if m == nil || !sharedVolumeScopedRuntimeAvailable() {
 		return errors.New("JuiceFS virtiofsd scoped runtime is unavailable")
 	}
+	if err := juicefsCheckpointAllowsTransportRecovery(m.meta.AttachmentID); err != nil {
+		return err
+	}
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return errors.New("JuiceFS attachment transport is stopping")
+	}
+	if previous := m.process; previous != nil {
+		select {
+		case <-previous.done:
+		default:
+			m.mu.Unlock()
+			return errors.New("JuiceFS previous transport generation is still running")
+		}
+	}
 	m.generation++
 	m.scope = sharedVolumeProcessScope("jfs", m.meta.AttachmentID)
+	m.process, m.cmd = nil, nil
 	m.pid, m.start = 0, 0
 	m.mu.Unlock()
 	if err := writeJuiceFSAttachmentState(m, "starting_transport", ""); err != nil {
@@ -5834,28 +6157,32 @@ func startJuiceFSVirtiofsd(m *juicefsVolumeMount, cpu, ram int) error {
 	if err := startSharedVolumeLoggedCommand(cmd, lg); err != nil {
 		return fmt.Errorf("JuiceFS virtiofsd start: %w", err)
 	}
-	pid, start, err := verifiedSharedVolumeVirtiofsIdentity(cmd)
-	if err != nil {
-		return err
+	// Own Wait before identity persistence, socket readiness, add-fs, or guest
+	// mount can fail. Rollback must not depend on a supervisor that only starts
+	// after successful publication, or wait on its own recovery goroutine.
+	process := adoptJuiceFSVirtiofsProcess(m, cmd)
+	if process.start == 0 {
+		return errors.Join(errors.New("JuiceFS virtiofsd process identity is unavailable"), juicefsStopVirtiofsd(m))
 	}
-	m.mu.Lock()
-	m.cmd, m.pid, m.start = cmd, pid, start
-	m.mu.Unlock()
 	if err := writeJuiceFSAttachmentState(m, "transport_ready", ""); err != nil {
-		if stopErr := stopUnsupervisedSharedVirtiofsd(cmd); stopErr != nil {
+		if stopErr := juicefsStopVirtiofsd(m); stopErr != nil {
 			return fmt.Errorf("persist JuiceFS virtiofsd identity: %v; child cleanup failed: %w", err, stopErr)
 		}
 		return fmt.Errorf("persist JuiceFS virtiofsd identity: %w", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case <-process.done:
+			return errors.Join(errors.New("JuiceFS virtiofsd exited before socket readiness"), juicefsStopVirtiofsd(m))
+		default:
+		}
 		if _, err := os.Stat(m.socket); err == nil {
 			return nil
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	_ = stopUnsupervisedSharedVirtiofsd(cmd)
-	return errors.New("JuiceFS virtiofsd socket did not become ready")
+	return errors.Join(errors.New("JuiceFS virtiofsd socket did not become ready"), juicefsStopVirtiofsd(m))
 }
 
 func juicefsMountStillLive(m *juicefsVolumeMount) (string, bool) {
@@ -5956,11 +6283,49 @@ func juicefsEnsureGuestUnmounted(sandboxID, mountPath string) error {
 var juicefsAttachmentExportMountState = sharedVolumeMountState
 var juicefsAttachmentExportUnmount = unmountJuiceFSExport
 var juicefsAttachmentScopeGone = sharedVolumeScopeGone
+var juicefsAttachmentScopes = juicefsListAttachmentScopes
+
+// An attachment can have multiple daemon generations. Generating a fresh unit
+// name cannot prove that any of those existing processes has stopped.
+func juicefsListAttachmentScopes(attachmentID string) ([]string, error) {
+	prefix := "pt-svjfs-" + sharedVolumeTag(attachmentID) + "-"
+	ctx, cancel := context.WithTimeout(context.Background(), sharedVolumeSystemctlTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", prefix+"*.scope").Output()
+	if err != nil {
+		return nil, errors.New("JuiceFS attachment scope inventory is unavailable")
+	}
+	var scopes []string
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		scope := strings.TrimSuffix(fields[0], ".scope")
+		if !strings.HasPrefix(scope, prefix) || !strings.HasSuffix(fields[0], ".scope") || !validSharedVolumeProcessScope(scope, "jfs") {
+			return nil, errors.New("JuiceFS attachment scope inventory is invalid")
+		}
+		scopes = append(scopes, scope)
+	}
+	return scopes, nil
+}
 
 func juicefsProveAttachmentScopeAbsent(attachmentID string) error {
-	gone, _, err := juicefsAttachmentScopeGone(sharedVolumeProcessScope("jfs", attachmentID))
-	if err != nil || !gone {
-		return errors.New("JuiceFS virtiofsd scope absence is not proven")
+	scopes, err := juicefsAttachmentScopes(attachmentID)
+	if err != nil {
+		return err
+	}
+	state, stateErr := readJuiceFSAttachmentState(attachmentID)
+	if stateErr == nil && state.VirtiofsScope != "" {
+		scopes = append(scopes, state.VirtiofsScope)
+	} else if stateErr != nil && !os.IsNotExist(stateErr) {
+		return errors.New("JuiceFS attachment scope identity is unavailable")
+	}
+	for _, scope := range scopes {
+		gone, _, err := juicefsAttachmentScopeGone(scope)
+		if err != nil || !gone {
+			return errors.New("JuiceFS virtiofsd scope absence is not proven")
+		}
 	}
 	return nil
 }
@@ -6061,15 +6426,23 @@ func juicefsGuestMountPresentWith(execFn func(string, []string, time.Duration) (
 // does not support fsfreeze for virtio-fs this returns an error and live-RW
 // checkpointing is rejected; there is no unsafe detach fallback.
 var juicefsGuestCheckpointFreeze = func(sandboxID, mountPath string, freeze bool) error {
+	return juicefsGuestCheckpointFreezeWith(guestExec, sandboxID, mountPath, freeze)
+}
+
+func juicefsGuestCheckpointFreezeWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string, freeze bool) error {
 	action, evidence := "-f", "frozen"
 	if !freeze {
 		action, evidence = "-u", "thawed"
 	}
-	script := "command -v fsfreeze >/dev/null 2>&1 || exit 86; " +
+	script := "LC_ALL=C; export LC_ALL; command -v fsfreeze >/dev/null 2>&1 || exit 86; " +
 		"awk -v p=" + shellQuote(mountPath) + " '$2 == p && $3 == \"virtiofs\" { ok = 1 } END { exit ok ? 0 : 87 }' /proc/mounts || exit $?; " +
-		"fsfreeze " + action + " -- " + shellQuote(mountPath) + " && printf " + shellQuote(evidence)
-	r, err := guestExec(sandboxID, []string{"sh", "-c", script}, 20*time.Second)
+		"result=$(fsfreeze " + action + " -- " + shellQuote(mountPath) + " 2>&1); rc=$?; " +
+		"if [ \"$rc\" -eq 0 ]; then printf " + shellQuote(evidence) + "; else case \"$result\" in *': Operation not supported') printf unsupported ;; *) exit 88 ;; esac; fi"
+	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 20*time.Second)
 	rm, ok := r.(map[string]any)
+	if err == nil && ok && exitCodeOf(rm) == 0 && freeze && strings.TrimSpace(asString(rm["stdout"])) == "unsupported" {
+		return errJuiceFSCheckpointUnsupported
+	}
 	if err != nil || !ok || exitCodeOf(rm) != 0 || strings.TrimSpace(asString(rm["stdout"])) != evidence {
 		return errors.New("JuiceFS guest checkpoint freeze/thaw was not confirmed")
 	}
@@ -6098,24 +6471,39 @@ func juicefsCheckpointQuiesceResult(p juicefsCheckpointQuiesceRequest, resumed b
 // irreversible boundary is persisted first; a lost response leaves guest
 // writes blocked and CP fenced rather than risking a hidden write window.
 func checkpointQuiesceJuiceFSAttachment(p juicefsCheckpointQuiesceRequest) (map[string]any, error) {
+	if p.CheckpointProtocolVersion == 2 {
+		return juicefsCheckpointQuiesceRuntime(p, juicefsRuntimeCheckpointIO)
+	}
+	if p.CheckpointProtocolVersion != 0 {
+		return nil, errors.New("JuiceFS checkpoint protocol is unsupported")
+	}
 	if err := p.validated(); err != nil {
 		return nil, err
 	}
 	unlock := juicefsAttachmentLock(p.AttachmentID)
 	defer unlock()
 	if prior, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID); err == nil {
-		if !juicefsCheckpointQuiesceStateMatches(prior, p) {
+		if prior.Protocol != "" {
+			return nil, errors.New("JuiceFS checkpoint quiesce protocol is unsupported")
+		}
+		if juicefsCheckpointTerminal(prior) {
+			if prior.OperationID == p.OperationID || prior.CheckpointLeaseID == p.CheckpointLeaseID {
+				return nil, errors.New("JuiceFS checkpoint quiesce was already released")
+			}
+		} else if !juicefsCheckpointQuiesceStateMatches(prior, p) {
 			return nil, errors.New("JuiceFS checkpoint quiesce conflicts with durable attachment identity")
 		}
 		if prior.State == "quiesced" {
-			ro, roErr := juicefsExportReadOnly(filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export"))
-			present, guestErr := juicefsGuestMountPresent(p.SandboxID, p.MountPath)
-			if roErr != nil || !ro || guestErr != nil || !present {
+			attachment, err := readJuiceFSAttachmentState(p.AttachmentID)
+			if err != nil || !juicefsCheckpointBarrierMatchesAttachmentState(prior, attachment) ||
+				juicefsProvePersistedAttachmentTransport(attachment, true, "active", "checkpoint_quiesced") != nil {
 				return nil, juicefsPostEffectUncertain("checkpoint quiesce readback", errors.New("JuiceFS checkpoint barrier cannot be reproven"))
 			}
 			return juicefsCheckpointQuiesceResult(p, false), nil
 		}
-		return nil, juicefsPostEffectUncertain("checkpoint quiesce replay", errors.New("JuiceFS checkpoint barrier outcome is incomplete"))
+		if !juicefsCheckpointTerminal(prior) {
+			return nil, juicefsPostEffectUncertain("checkpoint quiesce replay", errors.New("JuiceFS checkpoint barrier outcome is incomplete"))
+		}
 	} else if !os.IsNotExist(err) {
 		return nil, errors.New("JuiceFS checkpoint quiesce state is unreadable")
 	}
@@ -6128,6 +6516,16 @@ func checkpointQuiesceJuiceFSAttachment(p juicefsCheckpointQuiesceRequest) (map[
 		return nil, err
 	}
 	if err := juicefsGuestCheckpointFreeze(p.SandboxID, p.MountPath, true); err != nil {
+		if errors.Is(err, errJuiceFSCheckpointUnsupported) {
+			// EOPNOTSUPP is a definite no-effect result from FIFREEZE. Keep a
+			// terminal tombstone for delayed-command fencing, not a forever
+			// `freezing` record that blocks this sandbox's start/detach/delete.
+			state := juicefsCheckpointQuiesceStateFor(p, "aborted")
+			state.NoFreeze = true
+			if saveErr := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(p.AttachmentID), state); saveErr == nil {
+				return nil, err
+			}
+		}
 		return nil, juicefsPostEffectUncertain("checkpoint guest fsfreeze", err)
 	}
 	if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(p.AttachmentID), juicefsCheckpointQuiesceStateFor(p, "frozen")); err != nil {
@@ -6150,83 +6548,6 @@ func checkpointQuiesceJuiceFSAttachment(p juicefsCheckpointQuiesceRequest) (map[
 		return nil, juicefsPostEffectUncertain("checkpoint quiesce durable evidence", err)
 	}
 	return juicefsCheckpointQuiesceResult(p, false), nil
-}
-
-// checkpointResumeJuiceFSAttachment reverses only a proven quiesce. The bind
-// becomes RW before guest thaw, keeping the guest frozen if an intermediate
-// response is ambiguous; it never unmounts or recreates the guest filesystem.
-func checkpointResumeJuiceFSAttachment(p juicefsCheckpointQuiesceRequest) (map[string]any, error) {
-	if err := p.validated(); err != nil {
-		return nil, err
-	}
-	unlock := juicefsAttachmentLock(p.AttachmentID)
-	defer unlock()
-	state, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID)
-	if err != nil || !juicefsCheckpointQuiesceIdentityMatches(state, p) {
-		return nil, errors.New("JuiceFS checkpoint resume lacks exact quiesce evidence")
-	}
-	if state.State == "resumed" {
-		if state.ResumeOperationID != p.OperationID {
-			return nil, errors.New("JuiceFS checkpoint resume replay conflicts with durable stage identity")
-		}
-		attachment, proofErr := readJuiceFSAttachmentState(p.AttachmentID)
-		if proofErr != nil || !juicefsCheckpointBarrierMatchesAttachmentState(state, attachment) || juicefsProvePersistedAttachmentTransport(attachment, false, "active", "checkpoint_quiesced") != nil {
-			return nil, juicefsPostEffectUncertain("checkpoint resume replay readback", errors.New("JuiceFS checkpoint resumed transport cannot be positively reproven"))
-		}
-		return juicefsCheckpointQuiesceResult(p, true), nil
-	}
-	if state.State != "quiesced" {
-		return nil, juicefsPostEffectUncertain("checkpoint resume replay", errors.New("JuiceFS checkpoint resume outcome is incomplete"))
-	}
-	v, ok := juicefsVolumes.Load(p.AttachmentID)
-	if !ok || !juicefsCheckpointAttachmentMatches(v.(*juicefsVolumeMount), p) {
-		return nil, errors.New("JuiceFS checkpoint resume requires the exact active attachment")
-	}
-	m := v.(*juicefsVolumeMount)
-	state.ResumeOperationID, state.State, state.UpdatedAt = p.OperationID, "resuming", time.Now().UTC()
-	if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(p.AttachmentID), state); err != nil {
-		return nil, err
-	}
-	// An adopted checkpoint barrier intentionally has no watcher while frozen.
-	// Re-prove every inherited transport boundary synchronously before removing
-	// its host/guest write fences; an async watcher that fires a second later is
-	// too late to protect the first resumed write.
-	if err := juicefsCheckpointResumeTransportLive(m, true); err != nil {
-		juicefsMarkRecovery(m, "checkpoint_manual_required", err)
-		return nil, juicefsPostEffectUncertain("checkpoint resume inherited transport preflight", err)
-	}
-	if err := remountJuiceFSExportReadOnly(m.export, false); err != nil {
-		juicefsMarkRecovery(m, "checkpoint_manual_required", err)
-		return nil, juicefsPostEffectUncertain("checkpoint host export read-write remount", err)
-	}
-	if err := juicefsCheckpointResumeTransportLive(m, false); err != nil {
-		juicefsMarkRecovery(m, "checkpoint_manual_required", err)
-		return nil, juicefsPostEffectUncertain("checkpoint resume inherited transport before guest thaw", err)
-	}
-	if err := juicefsGuestCheckpointFreeze(p.SandboxID, p.MountPath, false); err != nil {
-		juicefsMarkRecovery(m, "checkpoint_manual_required", err)
-		return nil, juicefsPostEffectUncertain("checkpoint guest fsthaw", err)
-	}
-	if err := juicefsCheckpointResumeTransportLive(m, false); err != nil {
-		juicefsMarkRecovery(m, "checkpoint_manual_required", err)
-		return nil, juicefsPostEffectUncertain("checkpoint resume inherited transport post-thaw", err)
-	}
-	state.State, state.UpdatedAt = "resumed", time.Now().UTC()
-	if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(p.AttachmentID), state); err != nil {
-		return nil, juicefsPostEffectUncertain("checkpoint resume durable evidence", err)
-	}
-	// A re-adopted checkpoint transport has no exec.Cmd owned by this agent,
-	// so the ordinary Wait-based supervisor is intentionally absent while it is
-	// frozen. Once guest I/O resumes, restore recorded-identity liveness
-	// supervision; a dead inherited daemon must fence replay rather than leave a
-	// guest-mounted but unsupervised export after a host-agent restart.
-	m.mu.Lock()
-	adopted := m.cmd == nil && !m.stopping
-	m.mu.Unlock()
-	if adopted {
-		go juicefsSuperviseAdoptedVirtiofs(m)
-	}
-	return juicefsCheckpointQuiesceResult(p, true), nil
 }
 
 // juicefsProvePersistedAttachmentTransport is the one synchronous positive
@@ -6334,6 +6655,12 @@ func juicefsCheckpointBarrierMatchesAttachmentState(barrier juicefsCheckpointQui
 // it later dies before that command, the durable barrier remains a manual
 // fence rather than silently becoming writable.
 func juicefsAdoptCheckpointQuiescedAttachment(state juicefsAttachmentState, barrier juicefsCheckpointQuiesceState, api, jail string, epoch uint64) error {
+	if barrier.Protocol == juicefsRuntimeCheckpointProtocol {
+		return juicefsAdoptRuntimeCheckpointAttachment(state, barrier, api, jail, epoch)
+	}
+	if barrier.State != "quiesced" {
+		return juicefsAdoptPendingCheckpointAttachment(state, barrier, api, jail, epoch)
+	}
 	if barrier.State != "quiesced" || state.Meta.Mode != "rw" || !juicefsCheckpointBarrierMatchesAttachmentState(barrier, state) {
 		return errors.New("JuiceFS checkpoint barrier identity cannot be adopted")
 	}
@@ -6410,6 +6737,15 @@ func juicefsVolumeCheckpointRWAttachmentsQuiesced(volumeID, checkpointLeaseID st
 			barrier.Subpath != attachment.Meta.Subpath || barrier.Mode != "rw" {
 			return false
 		}
+		if barrier.Protocol == juicefsRuntimeCheckpointProtocol {
+			if barrier.RuntimeFence == nil || barrier.RuntimeFence.Drain == nil || !barrier.RuntimeFence.Drain.Sealed || !barrier.RuntimeFence.Drain.Drained {
+				return false
+			}
+			continue
+		}
+		if barrier.Protocol != "" {
+			return false
+		}
 		ro, err := juicefsExportReadOnly(filepath.Join(juicefsAttachmentRoot, attachment.Meta.AttachmentID, "export"))
 		if err != nil || !ro {
 			return false
@@ -6421,9 +6757,31 @@ func juicefsVolumeCheckpointRWAttachmentsQuiesced(volumeID, checkpointLeaseID st
 var juicefsCHInfo = func(api string) ([]byte, error) {
 	return chRemoteCtx(api, 15*time.Second, "info")
 }
-var juicefsCHRemoveDevice = func(api, attachmentID string) error {
-	_, err := chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
-	return err
+var juicefsCHRemoveDevice = func(api, attachmentID string) ([]byte, error) {
+	return chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
+}
+
+// juicefsCHConfiguredFSTags parses only the running config's fs[].tag list
+// out of a `ch-remote info` reply. Matching against the parsed tag list
+// (rather than substring-matching the entire info blob) is deliberate: the
+// attachment tag can otherwise appear inside unrelated fields -- a serial, a
+// device-tree string -- and read as a live device that was never attached.
+func juicefsCHConfiguredFSTags(info []byte) ([]string, error) {
+	var payload struct {
+		Config struct {
+			Fs []struct {
+				Tag string `json:"tag"`
+			} `json:"fs"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(info, &payload); err != nil {
+		return nil, err
+	}
+	tags := make([]string, 0, len(payload.Config.Fs))
+	for _, fs := range payload.Config.Fs {
+		tags = append(tags, fs.Tag)
+	}
+	return tags, nil
 }
 
 func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
@@ -6431,17 +6789,41 @@ func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(info), sharedVolumeTag(attachmentID)), nil
+	tags, err := juicefsCHConfiguredFSTags(info)
+	if err != nil {
+		return false, err
+	}
+	want := sharedVolumeTag(attachmentID)
+	for _, tag := range tags {
+		if tag == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
+
+// juicefsCHDeviceAbsencePollInterval/Deadline bound how long
+// juicefsRemoveStaleCHDevice waits for Cloud Hypervisor to retire a device
+// after an accepted remove-device. CH PCI hot-unplug is asynchronous -- CH
+// accepts the API call, then the guest ACPI-ejects the device a moment
+// later -- so the device can still be advertised for a short window after a
+// successful call returns. An instant readback races that window and is not
+// evidence of failure: proven live, a sandbox with 4 wedged "detaching"
+// attachments reported `fs entries: 0` on inspection once given time.
+// Overridable by tests.
+var (
+	juicefsCHDeviceAbsencePollInterval = 200 * time.Millisecond
+	juicefsCHDeviceAbsencePollDeadline = 15 * time.Second
+)
 
 // juicefsRemoveStaleCHDevice proves the inventory before and after removal.
 // A fresh guest after a normal sandbox stop has neither mount nor device; that
 // is safe. A readable guest with a leftover vhost-user device is also safe to
 // detach, but an unreadable CH inventory always fences recovery instead.
-// The three failure modes below are deliberately reported as three distinct
-// log lines. They have different operator responses -- an unreachable CH API,
-// a rejected remove-device, and a device CH still advertises after a
-// successful removal -- and collapsing them into the single caller-visible
+// The failure modes below are deliberately reported as distinct log lines.
+// They have different operator responses -- an unreachable CH API, a
+// rejected remove-device, and a device CH still advertises after the bounded
+// post-removal poll -- and collapsing them into the single caller-visible
 // "device cleanup is uncertain" left the actual cause undiagnosable.
 func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	present, err := juicefsCHDevicePresent(api, attachmentID)
@@ -6452,20 +6834,34 @@ func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
 	if !present {
 		return nil
 	}
-	if err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
-		return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+	if out, err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
+		// CH can reply to remove-device after the device has already left the
+		// running config -- a retry racing an earlier accepted removal, or a
+		// guest-triggered eject that beat this call. The object_fuse
+		// shared-volume detach path (chRemoveSharedFS) tolerates the identical
+		// class of reply as success; do the same rather than fencing recovery
+		// on a device that is already gone.
+		if !sharedVolumeFSDeviceAlreadyAbsent(string(out)) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
+			return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+		}
 	}
-	present, err = juicefsCHDevicePresent(api, attachmentID)
-	if err != nil {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+	deadline := time.Now().Add(juicefsCHDeviceAbsencePollDeadline)
+	for {
+		present, err = juicefsCHDevicePresent(api, attachmentID)
+		if err != nil {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
+		if !present {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
+		time.Sleep(juicefsCHDeviceAbsencePollInterval)
 	}
-	if present {
-		log.Printf("[host-agent] JuiceFS device cleanup for %s: device still advertised after an accepted remove-device", attachmentID)
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
-	}
-	return nil
 }
 
 // juicefsProveAttachmentTransportAbsent checks the I/O-capable parts of an
@@ -6481,18 +6877,21 @@ func juicefsProveAttachmentTransportAbsent(p juicefsDetachRequest) error {
 	}
 	vmsMu.Unlock()
 	if api == "" {
-		return errors.New("JuiceFS guest/device absence cannot be proven without its running sandbox")
-	}
-	present, err := juicefsGuestMountPresent(p.SandboxID, p.MountPath)
-	if err != nil || present {
-		return errors.New("JuiceFS guest mount absence is not proven")
-	}
-	devicePresent, err := juicefsCHDevicePresent(api, p.AttachmentID)
-	if err != nil || devicePresent {
-		return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		if !juicefsDetachSandboxAbsent(p.SandboxID) {
+			return errors.New("JuiceFS guest/device absence cannot be proven without its running sandbox")
+		}
+	} else {
+		present, err := juicefsGuestMountPresent(p.SandboxID, p.MountPath)
+		if err != nil || present {
+			return errors.New("JuiceFS guest mount absence is not proven")
+		}
+		devicePresent, err := juicefsCHDevicePresent(api, p.AttachmentID)
+		if err != nil || devicePresent {
+			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
+		}
 	}
 	export := filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export")
-	if _, _, mounted, err := sharedVolumeMountState(export); err != nil || mounted {
+	if _, _, mounted, err := juicefsAttachmentExportMountState(export); err != nil || mounted {
 		return errors.New("JuiceFS bind export absence is not proven")
 	}
 	if err := juicefsProveAttachmentScopeAbsent(p.AttachmentID); err != nil {
@@ -6521,33 +6920,31 @@ func juicefsFinalizeDetachedAttachment(p juicefsDetachRequest) error {
 	if err != nil && !os.IsNotExist(err) {
 		return errors.New("JuiceFS attachment state cannot be inspected")
 	}
-	if err := juicefsProveAttachmentTransportAbsent(p); err != nil {
+	if err := juicefsDetachTransportAbsent(p); err != nil {
 		return err
 	}
 	export := filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export")
 	if err := juicefsRemoveAttachmentBase(filepath.Dir(export), export); err != nil {
 		return err
 	}
-	if err == nil {
-		if removeErr := os.Remove(juicefsAttachmentStatePath(p.AttachmentID)); removeErr != nil && !os.IsNotExist(removeErr) {
-			return removeErr
-		}
+	if err := juicefsRecordDetachedCheckpointAbsence(p); err != nil {
+		return err
+	}
+	// Transport is gone, but the durable identity must remain discoverable
+	// until the shared marker is retracted through the same healthy namespace.
+	if err := juicefsDetachRemoveMarker(p); err != nil {
+		return err
+	}
+	if err := juicefsRemoveAttachmentState(p.AttachmentID); err != nil {
+		return err
 	}
 	if err := juicefsProveAttachmentAbsent(p); err != nil {
 		return err
 	}
-	// The cross-host fence is retracted last and only once every local record
-	// is provably gone. Retracting it earlier would open a window where this
-	// host still holds transport while a sibling host sees an unfenced volume.
-	// A failure here is a real detach failure: the exact-op replay re-runs it,
-	// and reporting success would leave the volume permanently undeletable.
-	c, cfgErr := juicefsConfigFromEnv()
-	if cfgErr != nil {
-		return errors.New("JuiceFS attachment fence cannot be retracted without host configuration")
-	}
-	if err := juicefsRemoveRWAttachmentMarker(c, p.OrganizationID, p.VolumeID, p.AttachmentID); err != nil {
-		return err
-	}
+	// Keep both recovery indexes until shared-fence retraction and the final
+	// absence proof succeed. An unavailable namespace must not erase the
+	// in-memory entry while its durable identity still requires a retry.
+	juicefsVolumes.Delete(p.AttachmentID)
 	return nil
 }
 
@@ -6562,7 +6959,7 @@ func juicefsProveAttachmentAbsent(p juicefsDetachRequest) error {
 	} else if !os.IsNotExist(err) {
 		return errors.New("JuiceFS attachment state cannot be inspected")
 	}
-	if err := juicefsProveAttachmentTransportAbsent(p); err != nil {
+	if err := juicefsDetachTransportAbsent(p); err != nil {
 		return err
 	}
 	export := filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export")
@@ -6580,28 +6977,12 @@ func juicefsStopVirtiofsd(m *juicefsVolumeMount) error {
 	}
 	m.mu.Lock()
 	m.stopping = true
-	cmd, pid, start, scope, done := m.cmd, m.pid, m.start, m.scope, m.done
+	process, pid, start, scope := m.process, m.pid, m.start, m.scope
 	m.mu.Unlock()
-	if cmd == nil || cmd.Process == nil {
+	if process == nil {
 		return stopRecordedSharedVolumeProcess(pid, start, scope)
 	}
-	if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM) {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-	}
-	select {
-	case <-done:
-		return nil
-	case <-time.After(2 * time.Second):
-		if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL) {
-			_ = cmd.Process.Signal(syscall.SIGKILL)
-		}
-		select {
-		case <-done:
-			return nil
-		case <-time.After(3 * time.Second):
-			return errors.New("JuiceFS virtiofsd did not reap after bounded stop")
-		}
-	}
+	return stopJuiceFSVirtiofsProcess(process)
 }
 
 func juicefsMarkRecovery(m *juicefsVolumeMount, state string, err error) {
@@ -6616,6 +6997,9 @@ func juicefsMarkRecovery(m *juicefsVolumeMount, state string, err error) {
 // mount and CH device have been removed. Any ambiguous response leaves a
 // durable replay-required state and no new daemon is attached to the guest.
 func juicefsRecoverTransport(m *juicefsVolumeMount, cpu, ram int) error {
+	if err := juicefsCheckpointAllowsTransportRecovery(m.meta.AttachmentID); err != nil {
+		return err
+	}
 	api, live := juicefsMountStillLive(m)
 	if !live {
 		return errors.New("sandbox lifecycle identity changed")
@@ -6647,29 +7031,49 @@ func juicefsSuperviseVirtiofs(m *juicefsVolumeMount, cpu, ram int) {
 	const maxRespawns = 3
 	for attempt := 0; ; attempt++ {
 		m.mu.Lock()
-		cmd, pid, start, scope, stopping := m.cmd, m.pid, m.start, m.scope, m.stopping
+		process := m.process
 		m.mu.Unlock()
-		if cmd == nil || cmd.Process == nil {
+		if process == nil {
 			return
 		}
-		_ = cmd.Wait() // sole Wait owner
-		if err := stopRecordedSharedVolumeProcess(pid, start, scope); err != nil {
+		<-process.done
+		// Reaping never needs this lock. Recovery does: a device disconnect can
+		// arrive while detach holds it, before detach has requested daemon stop.
+		// Recheck the exact generation and stop intent only after that operation
+		// has finished, so a stale supervisor cannot remount or rewrite its state.
+		unlock := juicefsAttachmentLock(m.meta.AttachmentID)
+		m.mu.Lock()
+		stopping := m.stopping
+		current := m.process == process && m.generation == process.generation
+		m.mu.Unlock()
+		active, ok := juicefsVolumes.Load(m.meta.AttachmentID)
+		if stopping || !current || !ok || active != m {
+			unlock()
+			return
+		}
+		if err := juicefsCheckpointAllowsTransportRecovery(m.meta.AttachmentID); err != nil {
+			juicefsMarkRecovery(m, "checkpoint_manual_required", err)
+			unlock()
+			return
+		}
+		if err := stopRecordedSharedVolumeProcess(process.pid, process.start, process.scope); err != nil {
 			juicefsMarkRecovery(m, "replay_required", err)
-			return
-		}
-		if stopping {
+			unlock()
 			return
 		}
 		if attempt >= maxRespawns {
 			juicefsMarkRecovery(m, "replay_required", errors.New("bounded transport recovery exhausted"))
+			unlock()
 			return
 		}
 		juicefsMarkRecovery(m, "recovering", nil)
 		if err := juicefsRecoverTransport(m, cpu, ram); err != nil {
 			juicefsMetricCounters.recovery.Add(1)
 			juicefsMarkRecovery(m, "replay_required", err)
+			unlock()
 			return
 		}
+		unlock()
 	}
 }
 
@@ -6684,17 +7088,25 @@ func juicefsSuperviseAdoptedVirtiofs(m *juicefsVolumeMount) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
+		// Detach must be allowed to stop a non-child daemon without a stale
+		// watcher recreating its JSON or opening a recovery incident afterward.
+		// Scope liveness alone does not establish ownership of this attachment.
+		unlock := juicefsAttachmentLock(m.meta.AttachmentID)
 		m.mu.Lock()
 		stopping, cmd, pid, start := m.stopping, m.cmd, m.pid, m.start
 		m.mu.Unlock()
-		if stopping || cmd != nil {
+		active, owned := juicefsVolumes.Load(m.meta.AttachmentID)
+		if stopping || cmd != nil || !owned || active != m {
+			unlock()
 			return
 		}
 		if !sharedVolumeRecordedProcessAlive(pid, start) {
 			juicefsMarkRecovery(m, "replay_required", errors.New("adopted JuiceFS virtiofsd liveness was lost"))
 			juicefsRecordAdoptedTransportLoss(m)
+			unlock()
 			return
 		}
+		unlock()
 		<-ticker.C
 	}
 }
@@ -6734,6 +7146,116 @@ func juicefsRecordAdoptedTransportLoss(m *juicefsVolumeMount) {
 		juicefsRootMountState.Unlock()
 	}
 }
+
+// juicefsMountMatchesDetachRequest is the identity guard the resume path
+// uses before touching a live *juicefsVolumeMount entry from a read/replay
+// call. It mirrors the identity check detachJuiceFSVolume performs on its
+// own request; quota fields are deliberately excluded for the same
+// online-resize reason juicefsAttachmentIdentityMatches documents.
+func juicefsMountMatchesDetachRequest(m *juicefsVolumeMount, p juicefsDetachRequest) bool {
+	if m == nil {
+		return false
+	}
+	meta := m.meta
+	return meta.AttachmentID == p.AttachmentID && meta.VolumeID == p.VolumeID && meta.OrganizationID == p.OrganizationID &&
+		meta.SandboxID == p.SandboxID && meta.MountPath == p.MountPath && meta.NamespaceFingerprint == p.NamespaceFingerprint &&
+		meta.VolumeGeneration == p.VolumeGeneration && meta.AttachEpoch == p.AttachEpoch
+}
+
+// juicefsResumeInterruptedDetach re-runs the idempotent tail of a detach that
+// already flushed the guest but left device/transport/export cleanup
+// uncertain. The durable evidence gating it is a persisted replay_required
+// recovery state under the SAME attachment identity being reconstructed --
+// exactly what detachJuiceFSVolume leaves behind when juicefsRemoveStaleCHDevice,
+// juicefsStopVirtiofsd or juicefsRemoveAttachmentBase fails after the guest
+// has already been unmounted and flushed. Without this, that interrupted
+// detach could only ever be answered "started" until the manual-recovery
+// grace period promoted it to manual_required -- permanently, since nothing
+// else ever retries the mutation.
+//
+// This is the one place juicefsReconstructStartedOperation performs a side
+// effect instead of only proving one. It is safe to do here because every
+// step it calls -- juicefsRemoveStaleCHDevice, juicefsStopVirtiofsd,
+// juicefsRemoveAttachmentBase, juicefsFinalizeDetachedAttachment -- is
+// independently identity-checked and idempotent: detachJuiceFSVolume itself
+// runs the exact same sequence on a first attempt, so replaying it under the
+// same operation id can only converge to the same durable outcome a fresh
+// detach would have produced, never diverge from it.
+func juicefsResumeInterruptedDetach(p juicefsDetachRequest) error {
+	unlock := juicefsAttachmentLock(p.AttachmentID)
+	defer unlock()
+	v, ok := juicefsVolumes.Load(p.AttachmentID)
+	var m *juicefsVolumeMount
+	if ok {
+		m = v.(*juicefsVolumeMount)
+	}
+	if m != nil && !juicefsMountMatchesDetachRequest(m, p) {
+		return errors.New("JuiceFS detach reconstruction identity conflicts with active attachment")
+	}
+	state, err := readJuiceFSAttachmentState(p.AttachmentID)
+	if os.IsNotExist(err) && m == nil {
+		// The previous attempt may have removed local state and then failed
+		// to retract the shared marker. Re-run that final fence too.
+		return juicefsFinalizeDetachedAttachment(p)
+	}
+	if err != nil || !juicefsDetachStateMatchesRequest(state, p) {
+		// No durable evidence the risky tail was ever entered for this exact
+		// identity. Never touch a live/active attachment from a read path.
+		return nil
+	}
+	if state.RecoveryState != "replay_required" {
+		// A crash can happen before the first unmount or before persisting
+		// replay_required. Only the exact durable started operation authorizes
+		// finishing that transition from an otherwise active attachment.
+		var receipt juicefsOperationReceipt
+		if p.OperationID == "" || readJuiceFSJSON(juicefsOperationReceiptPath(p.OperationID), &receipt) != nil || receipt.OperationID != p.OperationID || (receipt.State != "started" && receipt.State != "manual_required") || (receipt.CommandOp != "volume.juicefs_detach" && receipt.CommandOp != "volume.juicefs_quiesce") || receipt.AttachmentID != p.AttachmentID || receipt.AttachEpoch != p.AttachEpoch || receipt.VolumeID != p.VolumeID || receipt.OrganizationID != p.OrganizationID || receipt.SandboxID != p.SandboxID || receipt.MountPath != p.MountPath || receipt.NamespaceFingerprint != p.NamespaceFingerprint || receipt.VolumeGeneration != p.VolumeGeneration {
+			return nil
+		}
+		if state.RecoveryState != "active" && state.RecoveryState != "flush_uncertain" {
+			return errors.New("JuiceFS attachment recovery is owned by another transition")
+		}
+	}
+	if m == nil {
+		// Agent restart loses the map, not the durable process identity.
+		m = &juicefsVolumeMount{meta: state.Meta, export: filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export"), pid: state.VirtiofsPID, start: state.VirtiofsStart, scope: state.VirtiofsScope, generation: state.Generation, rootMountGeneration: state.RootMountGeneration}
+	}
+	if err := juicefsDetachTransportAbsent(p); err == nil {
+		return juicefsFinalizeDetachedAttachment(p)
+	}
+	vmsMu.Lock()
+	vm := vms[p.SandboxID]
+	api := ""
+	if vm != nil {
+		api = vm.apiSock
+	}
+	vmsMu.Unlock()
+	if api == "" {
+		return juicefsDetachAfterGuestAbsence(m, p)
+	}
+	if _, err := juicefsDetachGuestUnmount(p.SandboxID, p.MountPath); err != nil {
+		return err
+	}
+	if err := juicefsFlushExportForCleanup(m.export); err != nil {
+		return juicefsPostEffectUncertain("detach reconstruction host flush", err)
+	}
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
+	if err := juicefsRemoveStaleCHDevice(api, p.AttachmentID); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	if err := juicefsStopVirtiofsd(m); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	if err := juicefsRemoveAttachmentBase(filepath.Dir(m.export), m.export); err != nil {
+		juicefsMarkRecovery(m, "replay_required", err)
+		return err
+	}
+	return juicefsFinalizeDetachedAttachment(p)
+}
+
 func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	if err := p.validated(); err != nil {
 		return "", err
@@ -6742,14 +7264,27 @@ func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	defer unlock()
 	v, ok := juicefsVolumes.Load(p.AttachmentID)
 	if !ok {
-		if err := juicefsFinalizeDetachedAttachment(p); err != nil {
-			return "", err
+		state, err := readJuiceFSAttachmentState(p.AttachmentID)
+		if os.IsNotExist(err) {
+			if err := juicefsFinalizeDetachedAttachment(p); err != nil {
+				return "", err
+			}
+			return p.VolumeID, nil
 		}
-		return p.VolumeID, nil
+		if err != nil || !juicefsDetachStateMatchesRequest(state, p) {
+			return "", errors.New("JuiceFS detach identity conflicts with durable attachment")
+		}
+		v = &juicefsVolumeMount{meta: state.Meta, export: filepath.Join(juicefsAttachmentRoot, p.AttachmentID, "export"), pid: state.VirtiofsPID, start: state.VirtiofsStart, scope: state.VirtiofsScope, generation: state.Generation, rootMountGeneration: state.RootMountGeneration}
 	}
 	m := v.(*juicefsVolumeMount)
 	if m.meta.AttachmentID != p.AttachmentID || m.meta.VolumeID != p.VolumeID || m.meta.OrganizationID != p.OrganizationID || m.meta.SandboxID != p.SandboxID || m.meta.MountPath != p.MountPath || m.meta.NamespaceFingerprint != p.NamespaceFingerprint || m.meta.VolumeGeneration != p.VolumeGeneration || m.meta.AttachEpoch != p.AttachEpoch {
 		return "", errors.New("JuiceFS detach identity conflicts with active attachment")
+	}
+	if err := juicefsDetachTransportAbsent(p); err == nil {
+		if err := juicefsFinalizeDetachedAttachment(p); err != nil {
+			return "", juicefsPostEffectUncertain("attachment detach durable evidence", err)
+		}
+		return p.VolumeID, nil
 	}
 	vmsMu.Lock()
 	vm := vms[p.SandboxID]
@@ -6759,19 +7294,25 @@ func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 	}
 	vmsMu.Unlock()
 	if api == "" {
-		return "", errors.New("sandbox is not running; preserve JuiceFS attachment for recovery")
+		if err := juicefsDetachAfterGuestAbsence(m, p); err != nil {
+			return "", juicefsPostEffectUncertain("attachment detach after guest exit", err)
+		}
+		return p.VolumeID, nil
 	}
-	_, err := juicefsUnmountGuestIfMounted(p.SandboxID, p.MountPath)
+	_, err := juicefsDetachGuestUnmount(p.SandboxID, p.MountPath)
 	if err != nil {
 		return "", errors.New("JuiceFS guest flush/unmount failed; attachment preserved")
 	}
 	// A guest sync/unmount alone is insufficient for a JuiceFS client. Flush
 	// the host's pinned bind export before the device/daemon is removed. A
 	// failed or ambiguous sync preserves the durable attachment for recovery.
-	if err := juicefsSyncFS(m.export); err != nil {
+	if err := juicefsFlushExportForCleanup(m.export); err != nil {
 		juicefsMarkRecovery(m, "flush_uncertain", err)
 		return "", juicefsPostEffectUncertain("attachment detach host flush", err)
 	}
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
 	if err := juicefsRemoveStaleCHDevice(api, p.AttachmentID); err != nil {
 		juicefsMarkRecovery(m, "replay_required", err)
 		return "", juicefsPostEffectUncertain("attachment detach device removal", err)
@@ -6784,7 +7325,6 @@ func detachJuiceFSVolume(p juicefsDetachRequest) (string, error) {
 		juicefsMarkRecovery(m, "replay_required", err)
 		return "", juicefsPostEffectUncertain("attachment detach export cleanup", err)
 	}
-	juicefsVolumes.Delete(p.AttachmentID)
 	if err := juicefsFinalizeDetachedAttachment(p); err != nil {
 		return "", juicefsPostEffectUncertain("attachment detach durable evidence", err)
 	}
@@ -6891,6 +7431,122 @@ func juicefsAttachmentStatesForSandbox(sandboxID string) ([]juicefsSandboxAttach
 	return states, nil
 }
 
+// removeJuiceFSVolumeMetadataForSandbox is the sandbox.delete-only JuiceFS
+// counterpart to removeSharedVolumeMetadataForSandbox: it forgets every
+// attachment this sandbox ever held, including the cross-host RW fence.
+//
+// It must run ONLY on sandbox delete, never on stop/start.
+// deactivateJuiceFSVolumesForSandboxAfterGuestDeath (the stop/guest-death
+// path) deliberately keeps the attachment state file and RW marker so a
+// restarted sandbox reattaches at the same epoch; calling this from that
+// path would break every stop/start cycle. Delete has no restart to
+// reattach for, so those records must go here instead -- without this, a
+// deleted sandbox left behind an attachment directory, state file and RW
+// marker with zero control-plane attachment rows, which permanently refused
+// every future JuiceFS volume delete for it ("has active attachment"
+// locally, "live read-write attachment on another host" everywhere else).
+func removeJuiceFSVolumeMetadataForSandbox(sandboxID string) error {
+	states, err := juicefsAttachmentStatesForSandbox(sandboxID)
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	for _, persisted := range states {
+		state := persisted.state
+		if err := removeJuiceFSAttachmentForSandboxDelete(state.Meta); err != nil {
+			log.Printf("[host-agent] sandbox.delete %s: JuiceFS attachment %s cleanup pending: %v", sandboxID, state.Meta.AttachmentID, err)
+			cleanupErr = fmt.Errorf("JuiceFS attachment %s cleanup pending: %w", state.Meta.AttachmentID, err)
+		}
+	}
+	if cleanupErr != nil {
+		return cleanupErr
+	}
+	return juicefsRecordDeletedSandboxCheckpointAbsence(sandboxID)
+}
+
+// removeJuiceFSAttachmentForSandboxDelete tears down exactly one attachment:
+// stop virtiofsd (if a live in-memory mount is still tracked), remove the
+// export/base via the same idempotent helper juicefsRemoveAttachmentBase
+// uses on every other cleanup path, then retract the cross-host RW fence.
+// Keep the durable identity until retraction succeeds: sandbox.delete retries
+// discover their work from these records. Removing the record first loses the
+// only retry identity if the metadata service is temporarily unavailable.
+// Transport must be gone before retraction, but a JSON record cannot write data.
+func removeJuiceFSAttachmentForSandboxDelete(meta juicefsAttachmentMeta) error {
+	unlock := juicefsAttachmentLock(meta.AttachmentID)
+	defer unlock()
+	state, err := readJuiceFSAttachmentState(meta.AttachmentID)
+	if err != nil || !juicefsAttachmentIdentityMatches(state.Meta, meta) {
+		return errors.New("sandbox-delete attachment identity cannot be reproven")
+	}
+	export := filepath.Join(juicefsAttachmentRoot, meta.AttachmentID, "export")
+	if err := juicefsFlushExportForCleanup(export); err != nil {
+		return fmt.Errorf("host export flush: %w", err)
+	}
+	if v, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
+		if m, ok := v.(*juicefsVolumeMount); ok {
+			if !juicefsAttachmentIdentityMatches(m.meta, meta) {
+				return errors.New("sandbox-delete attachment identity conflicts with live transport")
+			}
+			if err := juicefsStopVirtiofsd(m); err != nil {
+				return fmt.Errorf("virtiofsd stop: %w", err)
+			}
+		} else {
+			return errors.New("sandbox-delete attachment transport is invalid")
+		}
+	} else {
+		if err := stopRecordedSharedVolumeProcess(state.VirtiofsPID, state.VirtiofsStart, state.VirtiofsScope); err != nil {
+			return fmt.Errorf("inherited virtiofsd stop: %w", err)
+		}
+	}
+	if err := juicefsProveAttachmentScopeAbsent(meta.AttachmentID); err != nil {
+		return err
+	}
+	if err := juicefsRemoveAttachmentBase(filepath.Dir(export), export); err != nil {
+		return fmt.Errorf("export/base removal: %w", err)
+	}
+	if err := juicefsRecordDeletedAttachmentCheckpointAbsence(meta); err != nil {
+		return fmt.Errorf("checkpoint deleted-guest evidence: %w", err)
+	}
+	juicefsVolumes.Delete(meta.AttachmentID)
+	if err := juicefsDetachRemoveMarker(juicefsDetachRequestForMeta(meta)); err != nil {
+		return fmt.Errorf("fence retraction: %w", err)
+	}
+	if err := juicefsRemoveAttachmentState(meta.AttachmentID); err != nil {
+		return fmt.Errorf("state removal: %w", err)
+	}
+	return nil
+}
+
+// A started detach owns the attachment's next transition across agent restart.
+// Generic adoption must not remount it before same-operation status recovery.
+func juicefsAttachmentHasStartedDetach(state juicefsAttachmentState) (bool, error) {
+	entries, err := os.ReadDir(juicefsOperationStateRoot)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		var r juicefsOperationReceipt
+		if readJuiceFSJSON(filepath.Join(juicefsOperationStateRoot, entry.Name()), &r) != nil {
+			continue
+		}
+		if (r.State != "started" && r.State != "manual_required") || (r.CommandOp != "volume.juicefs_detach" && r.CommandOp != "volume.juicefs_quiesce") {
+			continue
+		}
+		p := juicefsDetachRequest{juicefsVolumeRequest: juicefsVolumeRequest{VolumeID: r.VolumeID, OrganizationID: r.OrganizationID, NamespaceFingerprint: r.NamespaceFingerprint, VolumeGeneration: r.VolumeGeneration}, AttachmentID: r.AttachmentID, SandboxID: r.SandboxID, MountPath: r.MountPath, AttachEpoch: r.AttachEpoch}
+		if juicefsDetachStateMatchesRequest(state, p) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // recoverJuiceFSVolumesForSandbox is used both after host-agent adoption of a
 // running Cloud Hypervisor and after a normal sandbox start. It tears down any
 // exact persisted transport identity before rebuilding it; replay never guesses
@@ -6936,13 +7592,20 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 	currentRootGeneration, generationErr := juicefsMountGenerationProbe(c)
 	for _, persisted := range states {
 		attachmentID, state := persisted.attachmentID, persisted.state
+		pendingDetach, err := juicefsAttachmentHasStartedDetach(state)
+		if err != nil {
+			return errors.New("JuiceFS pending detach inventory is unavailable")
+		}
+		if pendingDetach {
+			continue
+		}
 		// A durable checkpoint barrier is a distinct lifecycle.  Generic
 		// attachment recovery below deliberately unmounts and rebuilds stale
 		// transports, which is correct for normal attach replay but would expose
 		// the guest's underlying directory while a checkpoint writer is frozen.
 		// Read it before taking *any* generic cleanup action.
 		barrier, barrierErr := readJuiceFSCheckpointQuiesceState(attachmentID)
-		barrierActive := barrierErr == nil && barrier.State != "resumed"
+		barrierActive := barrierErr == nil && !juicefsCheckpointTerminal(barrier)
 		if barrierErr != nil && !os.IsNotExist(barrierErr) {
 			_ = writeJuiceFSAttachmentRecoveryState(state, "checkpoint_manual_required")
 			juicefsRootMountState.Lock()
@@ -6950,7 +7613,7 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 			juicefsRootMountState.Unlock()
 			return errors.New("JuiceFS checkpoint barrier state is unreadable")
 		}
-		if barrierActive && barrier.State != "quiesced" {
+		if barrierActive && !juicefsCheckpointRecoverablePhase(barrier) {
 			_ = writeJuiceFSAttachmentRecoveryState(state, "checkpoint_manual_required")
 			juicefsRootMountState.Lock()
 			juicefsRootMountState.fenced = true
@@ -7024,6 +7687,10 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		// A timeout/failed guest unmount means a stale transport could still
 		// issue I/O. Preserve the state and fence the sandbox start instead of
 		// attaching a second device with the same tag.
+		if !generationChanged && juicefsRuntimeCheckpointAdmission("") != nil {
+			unlock()
+			return errors.New("JuiceFS runtime checkpoint holds transport recovery")
+		}
 		_, guestErr := juicefsUnmountGuestIfMounted(sandboxID, state.Meta.MountPath)
 		if guestErr != nil {
 			unlock()
@@ -7181,6 +7848,9 @@ func juicefsVolumeHasPersistedRW(volumeID string) bool {
 }
 
 type juicefsSnapshotState struct {
+	// Older deletion records pin the original operation and lease but predate
+	// this additional generation fence. New deletion progress always sets it.
+	DeleteVolumeGeneration                                                  string `json:"deleteVolumeGeneration,omitempty"`
 	VolumeID, OrganizationID, SnapshotID, OperationID, NamespaceFingerprint string
 	CheckpointLeaseID                                                       string
 	QuotaBytes, InodeQuota, SourceGeneration                                int64
@@ -7266,14 +7936,21 @@ func juicefsQuotaRemovalOutputProven(out []byte, canonicalPath, invariant string
 	return nil
 }
 
+// juicefsQuotaPathRemovedWithInvariant proves a directory quota is gone.
+// Once the path cannot resolve, query the complete metadata quota inventory:
+// its inode-keyed records can outlive a pathname. An unrelated CLI failure or
+// an unattributable orphan never becomes success through a missing path.
 func juicefsQuotaPathRemovedWithInvariant(c juicefsConfig, canonicalPath, invariant string) error {
 	if canonicalPath == "" || !strings.HasPrefix(canonicalPath, "/") || strings.Contains(canonicalPath, "\x00") {
 		return errors.New("JuiceFS quota cleanup path is invalid")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	out, err := juicefsCommand(ctx, c, "quota", "get", c.MetaURL, "--path", canonicalPath)
+	out, err := juicefsQuotaRemovalCommand(ctx, c, "quota", "get", c.MetaURL, "--path", canonicalPath)
 	if err != nil {
+		if juicefsCommandFailureIsNotFound(err) {
+			return juicefsQuotaMetadataAbsence(c, canonicalPath)
+		}
 		return juicefsPostEffectUncertain("skip-trash quota readback", errors.New("JuiceFS quota cleanup cannot be verified"))
 	}
 	return juicefsQuotaRemovalOutputProven(out, canonicalPath, invariant)
@@ -7283,12 +7960,38 @@ func juicefsQuotaPathRemoved(c juicefsConfig, canonicalPath string) error {
 	return juicefsQuotaPathRemovedWithInvariant(c, canonicalPath, "JuiceFS quota remains after skip-trash cleanup")
 }
 
-// juicefsVolumeQuotaRemoved is the final delete fence. A successful rmr is
-// not enough: JuiceFS quota remains after volume directory deletion must
-// remain an uncertain operation, preserving CP fencing and the local state
-// file for exact status recovery rather than claiming a released volume.
+// juicefsDeleteQuotaPath issues the actual quota removal. It must run before
+// the directory it targets is unlinked: like `quota get`, `quota delete`
+// resolves the target directory first, so calling this after rmr can never
+// succeed -- that ordering is exactly what made every skip-trash delete
+// collapse to uncertain. Directory absence alone cannot prove metadata quota
+// absence, so this is not redundant with the later removal/readback.
+func juicefsDeleteQuotaPath(c juicefsConfig, canonicalPath string) error {
+	if canonicalPath == "" || !strings.HasPrefix(canonicalPath, "/") || strings.Contains(canonicalPath, "\x00") {
+		return errors.New("JuiceFS quota cleanup path is invalid")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if _, err := juicefsCommand(ctx, c, "quota", "delete", c.MetaURL, "--path", canonicalPath); err != nil {
+		return juicefsPostEffectUncertain("pre-rmr quota delete", err)
+	}
+	return nil
+}
+
+// juicefsVolumeQuotaRemoved is the delete fence for a volume's live quota. A
+// successful rmr is not enough: it must be proven -- while the directory
+// still resolves, before rmr runs -- that the quota was actually deleted,
+// preserving CP fencing and the local state file for exact status recovery
+// rather than claiming a released volume.
 func juicefsVolumeQuotaRemoved(c juicefsConfig, organizationID, volumeID string) error {
 	return juicefsQuotaPathRemovedWithInvariant(c, juicefsInternalPath(organizationID, volumeID), "JuiceFS quota remains after volume directory deletion")
+}
+
+// juicefsVolumeQuotaDelete clears a volume's live-directory quota. Callers
+// must run this -- and juicefsVolumeQuotaRemoved to verify it -- before the
+// volume directory is removed; see juicefsDeleteQuotaPath.
+func juicefsVolumeQuotaDelete(c juicefsConfig, organizationID, volumeID string) error {
+	return juicefsDeleteQuotaPath(c, juicefsInternalPath(organizationID, volumeID))
 }
 
 func writeJuiceFSSnapshotState(c juicefsConfig, state juicefsSnapshotState) error {
@@ -7309,6 +8012,12 @@ func readJuiceFSSnapshotState(c juicefsConfig, orgID, volumeID, snapshotID strin
 }
 
 func snapshotJuiceFSVolume(p juicefsVolumeRequest, snapshotID string, sourceGeneration int64) error {
+	if p.CheckpointProtocolVersion == 2 {
+		return juicefsRuntimeCheckpointCloneSnapshot(juicefsSnapshotRequest{juicefsVolumeRequest: p, SnapshotID: snapshotID, SourceGeneration: sourceGeneration})
+	}
+	if p.CheckpointProtocolVersion != 0 {
+		return errors.New("JuiceFS checkpoint protocol is unsupported")
+	}
 	if err := p.validated(true); err != nil {
 		return err
 	}
@@ -7434,6 +8143,22 @@ func snapshotJuiceFSVolume(p juicefsVolumeRequest, snapshotID string, sourceGene
 // directory: only the exact operation/lease/generation state written after the
 // atomic publish and summary verification is evidence of a checkpoint.
 func juicefsSnapshotCompletionEvidence(p juicefsSnapshotRequest, snapshotID string, sourceGeneration int64) (juicefsSnapshotState, error) {
+	if p.CheckpointProtocolVersion == 2 {
+		p.SnapshotID, p.SourceGeneration = snapshotID, sourceGeneration
+		result, err := juicefsRuntimeCheckpointPublishedEvidence(p)
+		if err != nil {
+			return juicefsSnapshotState{}, err
+		}
+		logical, logicalOK := result["logicalBytes"].(int64)
+		inodes, inodesOK := result["inodes"].(int64)
+		if !logicalOK || !inodesOK {
+			return juicefsSnapshotState{}, errors.New("JuiceFS runtime checkpoint publication accounting is invalid")
+		}
+		return juicefsSnapshotState{VolumeID: p.VolumeID, OrganizationID: p.OrganizationID, SnapshotID: p.SnapshotID,
+			OperationID: p.OperationID, NamespaceFingerprint: p.NamespaceFingerprint, CheckpointLeaseID: p.CheckpointLeaseID,
+			QuotaBytes: p.QuotaBytes, InodeQuota: p.InodeQuota, SourceGeneration: p.SourceGeneration,
+			LogicalBytes: logical, Inodes: inodes, State: "ready"}, nil
+	}
 	c, err := juicefsConfigFromEnv()
 	if err != nil {
 		return juicefsSnapshotState{}, err
@@ -7448,80 +8173,7 @@ func juicefsSnapshotCompletionEvidence(p juicefsSnapshotRequest, snapshotID stri
 	return state, nil
 }
 func deleteJuiceFSSnapshot(p juicefsVolumeRequest, snapshotID string) error {
-	if err := p.validated(true); err != nil {
-		return err
-	}
-	if err := validateJuiceFSIDs(map[string]string{"snapshot_id": snapshotID}); err != nil {
-		return err
-	}
-	if p.CheckpointLeaseID == "" || validateSharedID("checkpoint_lease_id", p.CheckpointLeaseID) != nil {
-		return errors.New("JuiceFS snapshot delete requires a valid exclusive checkpoint lease")
-	}
-	c, err := juicefsConfigFromEnv()
-	if err != nil {
-		return err
-	}
-	m, err := hydrateJuiceFSVolumeForRequest(c, p, true)
-	if err != nil {
-		return err
-	}
-	prior, priorErr := readJuiceFSSnapshotState(c, p.OrganizationID, p.VolumeID, snapshotID)
-	if priorErr == nil {
-		if prior.VolumeID != p.VolumeID || prior.OrganizationID != p.OrganizationID || prior.SnapshotID != snapshotID || prior.NamespaceFingerprint != p.NamespaceFingerprint {
-			return errors.New("JuiceFS snapshot evidence conflicts with delete request")
-		}
-		// A failed/interrupted clone is deliberately removable through the same
-		// stable snapshot id. Its operation-scoped stage is never publishable
-		// without the ready evidence checked above, so deletion cannot expose a
-		// partial checkpoint as a success.
-		if prior.State != "ready" && prior.State != "cloning" && prior.State != "publishing" && prior.State != "deleted" && prior.State != "deleting" {
-			return errors.New("JuiceFS snapshot state is not safely removable")
-		}
-	} else if !os.IsNotExist(priorErr) {
-		return errors.New("JuiceFS snapshot evidence is unreadable")
-	}
-	target := juicefsVersionDir(c, m.OrganizationID, p.VolumeID, snapshotID)
-	if os.IsNotExist(priorErr) {
-		if _, err := os.Lstat(target); err == nil {
-			return errors.New("JuiceFS published snapshot lacks canonical completion evidence")
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-	}
-	if _, err := os.Lstat(target); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	deleting := juicefsSnapshotState{VolumeID: p.VolumeID, OrganizationID: p.OrganizationID, SnapshotID: snapshotID, OperationID: p.OperationID, NamespaceFingerprint: p.NamespaceFingerprint, CheckpointLeaseID: p.CheckpointLeaseID, QuotaBytes: p.QuotaBytes, InodeQuota: p.InodeQuota, SourceGeneration: prior.SourceGeneration, State: "deleting", UpdatedAt: time.Now().UTC()}
-	if err := writeJuiceFSSnapshotState(c, deleting); err != nil {
-		return err
-	}
-	if err := juicefsRmrSkipTrash(c, target); err != nil {
-		return err
-	}
-	if err := juicefsQuotaPathRemoved(c, juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, snapshotID)); err != nil {
-		return err
-	}
-	parent := filepath.Dir(target)
-	entries, err := os.ReadDir(parent)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	stagePrefix := ".staging-" + snapshotID + "-"
-	for _, entry := range entries {
-		if entry.IsDir() && strings.HasPrefix(entry.Name(), stagePrefix) {
-			if err := juicefsRmrSkipTrash(c, filepath.Join(parent, entry.Name())); err != nil {
-				return err
-			}
-			if err := juicefsQuotaPathRemoved(c, juicefsVersionInternalPath(m.OrganizationID, p.VolumeID, entry.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	deleting.State, deleting.UpdatedAt = "deleted", time.Now().UTC()
-	if err := writeJuiceFSSnapshotState(c, deleting); err != nil {
-		return juicefsPostEffectUncertain("snapshot delete durable evidence", err)
-	}
-	return nil
+	return juicefsRunSnapshotDelete(p, snapshotID, false)
 }
 func juicefsSetAndVerifyLiveQuota(c juicefsConfig, organizationID, volumeID string, quotaBytes, inodeQuota int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -7705,60 +8357,5 @@ func restoreJuiceFSVolume(source juicefsRestoreRequest) error {
 	return nil
 }
 func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
-	if err := p.validated(true); err != nil {
-		return err
-	}
-	// Every other destructive JuiceFS operation is gated on a control-plane
-	// lease before it can touch bytes; deletion is the least reversible of
-	// them and takes the same fence. The lease is the durable delete-operation
-	// row, so it must be the operation this command was dispatched under: a
-	// payload that carries no lease, or a lease that does not match its own
-	// operation, never reaches a destructive call.
-	if p.DeleteLeaseID == "" || validateSharedID("delete_lease_id", p.DeleteLeaseID) != nil || p.DeleteLeaseID != p.OperationID {
-		return errors.New("JuiceFS volume delete requires a matching control-plane delete lease")
-	}
-	if juicefsVolumeHasAttachment(p.VolumeID) || juicefsVolumeHasPersistedAttachment(p.VolumeID) {
-		return errors.New("JuiceFS volume has active attachment")
-	}
-	c, err := juicefsConfigFromEnv()
-	if err != nil {
-		return err
-	}
-	if _, err = hydrateJuiceFSVolumeForRequest(c, p, true); err != nil {
-		return err
-	}
-	if hasWorkspace, fenceErr := juicefsVolumeHasWorkspaceMarker(c, p.OrganizationID, p.VolumeID); fenceErr != nil {
-		return fenceErr
-	} else if hasWorkspace {
-		return errors.New("JuiceFS volume has a Git workspace deletion fence")
-	}
-	// The two checks above are local-only: they cannot see a read-write
-	// attachment held by a sibling host on the same filesystem. This fence is
-	// on the shared filesystem itself. Self-reclaim is safe here and only
-	// here, because the guards at the top of this function have already proven
-	// that this host holds no attachment for the volume.
-	if hasWriter, fenceErr := juicefsVolumeHasRWAttachmentMarker(c, p.OrganizationID, p.VolumeID, hostID, true); fenceErr != nil {
-		return fenceErr
-	} else if hasWriter {
-		return errors.New("JuiceFS volume has a live read-write attachment on another host")
-	}
-	// This is the host-side boundary for the final lifecycle mutation too.
-	// Do not turn a failed sync into an apparently-clean volume deletion.
-	if err := juicefsSyncFS(juicefsLiveDir(c, p.OrganizationID, p.VolumeID)); err != nil {
-		return errors.New("JuiceFS volume flush failed; deletion preserved for recovery")
-	}
-	if err := juicefsRmrSkipTrash(c, juicefsVolumeDir(c, p.OrganizationID, p.VolumeID)); err != nil {
-		return err
-	}
-	absent, err := juicefsCanonicalVolumeAbsent(c, p.OrganizationID, p.VolumeID)
-	if err != nil || !absent {
-		return juicefsPostEffectUncertain("volume delete absence readback", errors.New("JuiceFS volume directory absence is not proven"))
-	}
-	if err := juicefsVolumeQuotaRemoved(c, p.OrganizationID, p.VolumeID); err != nil {
-		return err
-	}
-	if err := os.Remove(juicefsStatePath(juicefsVolumeStateRoot, p.VolumeID)); err != nil && !os.IsNotExist(err) {
-		return juicefsPostEffectUncertain("volume delete durable evidence", err)
-	}
-	return nil
+	return juicefsRunVolumeDelete(p, juicefsDeleteNew)
 }
