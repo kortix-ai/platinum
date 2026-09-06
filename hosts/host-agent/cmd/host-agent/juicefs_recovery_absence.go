@@ -66,9 +66,13 @@ type juicefsRecoveryAbsenceState struct {
 	QuotaDeclarationVersion int                                           `json:"quotaDeclarationVersion,omitempty"`
 	QuotaDeclarations       []juicefsRecoveryAbsenceQuotaDeclaration      `json:"quotaDeclarations,omitempty"`
 	// Private durable source bytes; never included in the public receipt.
-	QuotaDeclarationBaselines map[string][]byte `json:"quotaDeclarationBaselines,omitempty"`
-	PerHostProofDigest        string            `json:"perHostProofDigest"`
-	FrozenAt                  time.Time         `json:"frozenAt,omitempty"`
+	QuotaDeclarationBaselines  map[string][]byte                           `json:"quotaDeclarationBaselines,omitempty"`
+	GitQuotaDeclarationVersion int                                         `json:"gitQuotaDeclarationVersion,omitempty"`
+	GitQuotaDeclarations       []juicefsRecoveryAbsenceGitQuotaDeclaration `json:"gitQuotaDeclarations,omitempty"`
+	// Private durable source bytes; never included in the public receipt.
+	GitQuotaDeclarationBaselines map[string][]byte `json:"gitQuotaDeclarationBaselines,omitempty"`
+	PerHostProofDigest           string            `json:"perHostProofDigest"`
+	FrozenAt                     time.Time         `json:"frozenAt,omitempty"`
 	// CheckpointAbortEffectVersion gates the post-freeze abort ledger. Old
 	// records remain readable historical proof but are never authority for a
 	// new effect until a new freeze explicitly records this version and baseline.
@@ -109,11 +113,14 @@ type juicefsRecoveryAbsenceAbortEffect struct {
 // alongside declarations and receipts prevents a caller from presenting an
 // unbound subset of journals as the post-freeze world.
 type juicefsRecoveryAbsenceCheckpointAbortEffectCurrent struct {
-	CheckpointDeclarations []juicefsRecoveryAbsenceCheckpointDeclaration
-	AbortReceipts          map[string][]byte
-	InventoryCounts        map[string]int
-	InventoryEntries       []string
-	InventoryDigest        string
+	CheckpointDeclarations       []juicefsRecoveryAbsenceCheckpointDeclaration
+	AbortReceipts                map[string][]byte
+	InventoryCounts              map[string]int
+	InventoryEntries             []string
+	InventoryDigest              string
+	GitQuotaDeclarationVersion   int
+	GitQuotaDeclarations         []juicefsRecoveryAbsenceGitQuotaDeclaration
+	GitQuotaDeclarationBaselines map[string][]byte
 }
 
 func (e juicefsRecoveryAbsenceAbortEffect) valid() error {
@@ -388,7 +395,10 @@ func juicefsRecoveryAbsenceCheckpointAbortEffectTransition(p juicefsRuntimeRecov
 	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
 		return juicefsRecoveryAbsenceState{}, err
 	}
-	current, err := juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(s.QuotaDeclarationVersion)
+	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(s); err != nil {
+		return juicefsRecoveryAbsenceState{}, err
+	}
+	current, err := juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(s.QuotaDeclarationVersion, s.GitQuotaDeclarationVersion)
 	if err != nil {
 		return juicefsRecoveryAbsenceState{}, err
 	}
@@ -500,6 +510,10 @@ func juicefsRecoveryAbsenceCheckpointAbortEffectComparator(authority juicefsReco
 	}
 	if err := juicefsRecoveryAbsenceValidateInventory(current.InventoryCounts, current.InventoryEntries, current.InventoryDigest); err != nil {
 		return errors.New("current checkpoint abort inventory is invalid")
+	}
+	currentGit := juicefsRecoveryAbsenceState{State: "started", InventoryCounts: current.InventoryCounts, InventoryEntries: current.InventoryEntries, InventoryDigest: current.InventoryDigest, GitQuotaDeclarationVersion: current.GitQuotaDeclarationVersion, GitQuotaDeclarations: current.GitQuotaDeclarations, GitQuotaDeclarationBaselines: current.GitQuotaDeclarationBaselines}
+	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(currentGit); err != nil {
+		return errors.New("current Git quota declaration baseline is invalid")
 	}
 	frozen := authority.CheckpointDeclarations
 	if authority.InventoryCounts["runtime_checkpoints"] != len(frozen) || current.InventoryCounts["runtime_checkpoints"] != len(current.CheckpointDeclarations) || current.InventoryCounts["runtime_aborts"] != len(current.AbortReceipts) {
@@ -860,6 +874,9 @@ func juicefsRecoveryAbsenceCurrentInventoryMatches(s juicefsRecoveryAbsenceState
 	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
 		return errors.New("recovery absence quota declaration baseline changed")
 	}
+	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(s); err != nil {
+		return errors.New("recovery absence Git quota declaration baseline changed")
+	}
 	switch s.CheckpointAbortEffectVersion {
 	case 0:
 		if len(s.CheckpointAbortEffects) != 0 {
@@ -877,12 +894,14 @@ func juicefsRecoveryAbsenceCurrentInventoryMatches(s juicefsRecoveryAbsenceState
 			}
 			var digest string
 			var err error
-			if s.QuotaDeclarationVersion == 0 {
+			if s.QuotaDeclarationVersion == 0 && s.GitQuotaDeclarationVersion == 0 {
 				_, _, digest, err = juicefsRecoveryAbsenceInventory()
-			} else if s.QuotaDeclarationVersion == 1 {
+			} else if s.QuotaDeclarationVersion == 1 && s.GitQuotaDeclarationVersion == 0 {
 				_, _, _, _, _, _, digest, err = juicefsRecoveryAbsenceInventoryWithQuotaDeclarations()
+			} else if s.QuotaDeclarationVersion == 1 && s.GitQuotaDeclarationVersion == 1 {
+				_, _, _, _, _, _, _, _, digest, err = juicefsRecoveryAbsenceInventoryWithQuotaAndGitDeclarations()
 			} else {
-				return errors.New("recovery absence quota declaration version is unknown")
+				return errors.New("recovery absence declaration version combination is unknown")
 			}
 			if err != nil || digest != s.InventoryDigest {
 				return errors.New("recovery absence inventory changed")
@@ -892,7 +911,7 @@ func juicefsRecoveryAbsenceCurrentInventoryMatches(s juicefsRecoveryAbsenceState
 		if s.CheckpointAbortEffects == nil {
 			return errors.New("recovery absence v1 effect map is unavailable")
 		}
-		current, err := juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(s.QuotaDeclarationVersion)
+		current, err := juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(s.QuotaDeclarationVersion, s.GitQuotaDeclarationVersion)
 		if err != nil || juicefsRecoveryAbsenceCheckpointAbortEffectComparator(s, current) != nil {
 			return errors.New("recovery absence inventory changed")
 		}
@@ -944,7 +963,7 @@ func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarations() (map[string]int
 // captures every abort baseline from the same raw bytes used for its inventory
 // line.  A later effect ledger therefore cannot assert a snapshot that was
 // independently reconstructed from mutable JSON fields.
-func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(captureQuota bool) (map[string]int, []string, []juicefsRecoveryAbsenceCheckpointDeclaration, []juicefsRecoveryAbsenceAbortBaseline, []juicefsRecoveryAbsenceQuotaDeclaration, map[string][]byte, string, error) {
+func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(captureQuota, captureGitQuota bool) (map[string]int, []string, []juicefsRecoveryAbsenceCheckpointDeclaration, []juicefsRecoveryAbsenceAbortBaseline, []juicefsRecoveryAbsenceQuotaDeclaration, map[string][]byte, []juicefsRecoveryAbsenceGitQuotaDeclaration, map[string][]byte, string, error) {
 	roots := map[string]string{
 		"attachments":         juicefsAttachmentRoot,
 		"checkpoint_barriers": juicefsCheckpointQuiesceStateRoot,
@@ -962,33 +981,35 @@ func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesC
 	declarations := []juicefsRecoveryAbsenceCheckpointDeclaration{}
 	quotaDeclarations := []juicefsRecoveryAbsenceQuotaDeclaration{}
 	quotaBaselines := map[string][]byte{}
+	gitQuotaDeclarations := []juicefsRecoveryAbsenceGitQuotaDeclaration{}
+	gitQuotaBaselines := map[string][]byte{}
 	quotaBaselineTotal := 0
 	baselines := []juicefsRecoveryAbsenceAbortBaseline{}
 	for kind, root := range roots {
 		es, err := os.ReadDir(root)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal unreadable")
+			return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal unreadable")
 		}
 		for _, e := range es {
 			if kind == "attachments" && e.IsDir() {
 				continue // checked against its paired typed receipt below.
 			}
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				return nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal malformed")
+				return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal malformed")
 			}
 			path := filepath.Join(root, e.Name())
 			var b []byte
-			if captureQuota && kind == "quota_recovery" {
+			if (captureQuota && kind == "quota_recovery") || (captureGitQuota && kind == "git_recovery") {
 				b, err = juicefsRecoveryAbsenceReadQuotaBaseline(path)
 			} else {
 				b, err = os.ReadFile(path)
 			}
 			if err != nil {
-				return nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal unreadable")
+				return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal unreadable")
 			}
-			if !(captureQuota && kind == "quota_recovery") {
+			if !((captureQuota && kind == "quota_recovery") || (captureGitQuota && kind == "git_recovery")) {
 				if err := juicefsRecoveryAbsenceTypedJournal(kind, strings.TrimSuffix(e.Name(), ".json"), b); err != nil {
-					return nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal malformed")
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence journal malformed")
 				}
 			}
 			counts[kind]++
@@ -996,30 +1017,42 @@ func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesC
 			if kind == "runtime_checkpoints" {
 				declaration, declarationErr := juicefsRecoveryAbsenceRuntimeCheckpointDeclaration(b, strings.TrimSuffix(e.Name(), ".json"))
 				if declarationErr != nil {
-					return nil, nil, nil, nil, nil, nil, "", declarationErr
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", declarationErr
 				}
 				declarations = append(declarations, declaration)
 				fingerprint, declarationErr = juicefsRecoveryAbsenceCheckpointDeclarationFingerprint(b)
 				if declarationErr != nil {
-					return nil, nil, nil, nil, nil, nil, "", declarationErr
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", declarationErr
 				}
 			}
 			if captureQuota && kind == "quota_recovery" {
 				quotaBaselineTotal += len(b)
 				if len(quotaDeclarations) >= juicefsRecoveryAbsenceMaxQuotaDeclarations || len(b) == 0 || len(b) > juicefsRecoveryAbsenceMaxQuotaBaselineBytes || quotaBaselineTotal > juicefsRecoveryAbsenceMaxQuotaBaselineTotal {
-					return nil, nil, nil, nil, nil, nil, "", errors.New("quota declaration baseline exceeds bounds")
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("quota declaration baseline exceeds bounds")
 				}
 				declaration, declarationErr := juicefsRecoveryAbsenceQuotaDeclarationFromRaw(b, strings.TrimSuffix(e.Name(), ".json"))
 				if declarationErr != nil {
-					return nil, nil, nil, nil, nil, nil, "", declarationErr
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", declarationErr
 				}
 				quotaDeclarations = append(quotaDeclarations, declaration)
 				quotaBaselines[e.Name()] = append([]byte(nil), b...)
 			}
+			if captureGitQuota && kind == "git_recovery" {
+				quotaBaselineTotal += len(b)
+				if len(gitQuotaDeclarations) >= juicefsRecoveryAbsenceMaxGitQuotaDeclarations || len(b) == 0 || len(b) > juicefsRecoveryAbsenceMaxQuotaBaselineBytes || quotaBaselineTotal > juicefsRecoveryAbsenceMaxQuotaBaselineTotal {
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("Git quota declaration baseline exceeds bounds")
+				}
+				declaration, declarationErr := juicefsRecoveryAbsenceGitQuotaDeclarationFromRaw(b, strings.TrimSuffix(e.Name(), ".json"))
+				if declarationErr != nil {
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", declarationErr
+				}
+				gitQuotaDeclarations = append(gitQuotaDeclarations, declaration)
+				gitQuotaBaselines[e.Name()] = append([]byte(nil), b...)
+			}
 			if kind == "runtime_aborts" {
 				var receipt juicefsRuntimeRecoverAbortReceipt
 				if err := json.Unmarshal(b, &receipt); err != nil || receipt.Request.validated() != nil || (receipt.State != "started" && receipt.State != "succeeded") {
-					return nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence abort baseline malformed")
+					return nil, nil, nil, nil, nil, nil, nil, nil, "", errors.New("recovery absence abort baseline malformed")
 				}
 				baselines = append(baselines, juicefsRecoveryAbsenceAbortBaseline{OperationID: receipt.Request.OperationID, Raw: append([]byte(nil), b...), Request: receipt.Request, State: receipt.State, Issued: receipt.Issued, Fingerprint: juicefsRecoveryAbsenceDeclarationFingerprint(b)})
 			}
@@ -1030,13 +1063,13 @@ func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesC
 			// paired export directories, and the permitted virtiofsd log sibling.
 			// Do not reimplement that plumbing policy here.
 			if _, err := juicefsPersistedAttachmentStates(); err != nil {
-				return nil, nil, nil, nil, nil, nil, "", err
+				return nil, nil, nil, nil, nil, nil, nil, nil, "", err
 			}
 		}
 	}
 	sort.Strings(lines)
 	h := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return counts, lines, declarations, baselines, quotaDeclarations, quotaBaselines, hex.EncodeToString(h[:]), nil
+	return counts, lines, declarations, baselines, quotaDeclarations, quotaBaselines, gitQuotaDeclarations, gitQuotaBaselines, hex.EncodeToString(h[:]), nil
 }
 
 func juicefsRecoveryAbsenceReadQuotaBaseline(path string) ([]byte, error) {
@@ -1058,14 +1091,21 @@ func juicefsRecoveryAbsenceReadQuotaBaseline(path string) ([]byte, error) {
 
 // Legacy callers retain the exact checkpoint/baseline shape and digest.
 func juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselines() (map[string]int, []string, []juicefsRecoveryAbsenceCheckpointDeclaration, []juicefsRecoveryAbsenceAbortBaseline, string, error) {
-	counts, entries, checkpoints, baselines, _, _, digest, err := juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(false)
+	counts, entries, checkpoints, baselines, _, _, _, _, digest, err := juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(false, false)
 	return counts, entries, checkpoints, baselines, digest, err
 }
 
 // New callers receive declarations parsed from the same bytes that produced
 // InventoryEntries and InventoryDigest; no second live journal read occurs.
 func juicefsRecoveryAbsenceInventoryWithQuotaDeclarations() (map[string]int, []string, []juicefsRecoveryAbsenceCheckpointDeclaration, []juicefsRecoveryAbsenceAbortBaseline, []juicefsRecoveryAbsenceQuotaDeclaration, map[string][]byte, string, error) {
-	return juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(true)
+	counts, entries, checkpoints, aborts, quotas, quotaBaselines, _, _, digest, err := juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(true, false)
+	return counts, entries, checkpoints, aborts, quotas, quotaBaselines, digest, err
+}
+
+// Git declarations use the same bounded inventory pass as volume declarations.
+// The aggregate raw capture ceiling is shared between both resource kinds.
+func juicefsRecoveryAbsenceInventoryWithQuotaAndGitDeclarations() (map[string]int, []string, []juicefsRecoveryAbsenceCheckpointDeclaration, []juicefsRecoveryAbsenceAbortBaseline, []juicefsRecoveryAbsenceQuotaDeclaration, map[string][]byte, []juicefsRecoveryAbsenceGitQuotaDeclaration, map[string][]byte, string, error) {
+	return juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselinesCore(true, true)
 }
 
 // juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory derives the
@@ -1073,26 +1113,34 @@ func juicefsRecoveryAbsenceInventoryWithQuotaDeclarations() (map[string]int, []s
 // receipt bytes therefore cannot be spliced from separate observations.
 // It deliberately acquires no checkpoint or absence lock; callers establish
 // their lock ordering before asking it to inspect durable journals.
-func juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(quotaDeclarationVersions ...int) (juicefsRecoveryAbsenceCheckpointAbortEffectCurrent, error) {
+func juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(declarationVersions ...int) (juicefsRecoveryAbsenceCheckpointAbortEffectCurrent, error) {
 	quotaDeclarationVersion := 0
-	if len(quotaDeclarationVersions) == 1 {
-		quotaDeclarationVersion = quotaDeclarationVersions[0]
+	gitQuotaDeclarationVersion := 0
+	if len(declarationVersions) >= 1 {
+		quotaDeclarationVersion = declarationVersions[0]
 	}
-	if len(quotaDeclarationVersions) > 1 {
-		return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{}, errors.New("invalid quota declaration version selector")
+	if len(declarationVersions) == 2 {
+		gitQuotaDeclarationVersion = declarationVersions[1]
+	}
+	if len(declarationVersions) > 2 {
+		return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{}, errors.New("invalid declaration version selector")
 	}
 	var counts map[string]int
 	var entries []string
 	var declarations []juicefsRecoveryAbsenceCheckpointDeclaration
 	var baselines []juicefsRecoveryAbsenceAbortBaseline
+	var gitDeclarations []juicefsRecoveryAbsenceGitQuotaDeclaration
+	var gitBaselines map[string][]byte
 	var digest string
 	var err error
-	if quotaDeclarationVersion == 0 {
+	if quotaDeclarationVersion == 0 && gitQuotaDeclarationVersion == 0 {
 		counts, entries, declarations, baselines, digest, err = juicefsRecoveryAbsenceInventoryWithCheckpointDeclarationsAndAbortBaselines()
-	} else if quotaDeclarationVersion == 1 {
+	} else if quotaDeclarationVersion == 1 && gitQuotaDeclarationVersion == 0 {
 		counts, entries, declarations, baselines, _, _, digest, err = juicefsRecoveryAbsenceInventoryWithQuotaDeclarations()
+	} else if quotaDeclarationVersion == 1 && gitQuotaDeclarationVersion == 1 {
+		counts, entries, declarations, baselines, _, _, gitDeclarations, gitBaselines, digest, err = juicefsRecoveryAbsenceInventoryWithQuotaAndGitDeclarations()
 	} else {
-		return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{}, errors.New("unknown quota declaration version")
+		return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{}, errors.New("unknown declaration version combination")
 	}
 	if err != nil {
 		return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{}, err
@@ -1104,7 +1152,7 @@ func juicefsRecoveryAbsenceCheckpointAbortEffectCurrentInventory(quotaDeclaratio
 		}
 		receipts[baseline.OperationID] = baseline.Raw
 	}
-	return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{CheckpointDeclarations: declarations, AbortReceipts: receipts, InventoryCounts: counts, InventoryEntries: entries, InventoryDigest: digest}, nil
+	return juicefsRecoveryAbsenceCheckpointAbortEffectCurrent{CheckpointDeclarations: declarations, AbortReceipts: receipts, InventoryCounts: counts, InventoryEntries: entries, InventoryDigest: digest, GitQuotaDeclarationVersion: gitQuotaDeclarationVersion, GitQuotaDeclarations: gitDeclarations, GitQuotaDeclarationBaselines: gitBaselines}, nil
 }
 
 // Non-checkpoint journals do not yet have a producer-backed immutable
@@ -1291,7 +1339,7 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	counts, entries, checkpointDeclarations, baselineAbortReceipts, quotaDeclarations, quotaBaselines, inv, err := juicefsRecoveryAbsenceInventoryWithQuotaDeclarations()
+	counts, entries, checkpointDeclarations, baselineAbortReceipts, quotaDeclarations, quotaBaselines, gitQuotaDeclarations, gitQuotaBaselines, inv, err := juicefsRecoveryAbsenceInventoryWithQuotaAndGitDeclarations()
 	if err != nil {
 		return nil, err
 	}
@@ -1313,8 +1361,11 @@ func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, er
 	// This is the only version-1 admission point. Existing proved/frozen
 	// records are never upgraded: a replay keeps their historical version and
 	// therefore cannot gain post-freeze effect authority.
-	s := juicefsRecoveryAbsenceState{juicefsRecoveryAbsenceRequest: p, State: "proved", BootID: strings.TrimSpace(string(boot)), CurrentAgentGeneration: juicefsAgentRecoveryGeneration, CurrentRootGeneration: gen, CurrentClientGeneration: probe.ClientGeneration, InventoryDigest: inv, InventoryCounts: counts, InventoryEntries: entries, CheckpointDeclarations: checkpointDeclarations, QuotaDeclarationVersion: 1, QuotaDeclarations: quotaDeclarations, QuotaDeclarationBaselines: quotaBaselines, PerHostProofDigest: juicefsRecoveryAbsencePerHostProofDigest(p, strings.TrimSpace(string(boot)), juicefsAgentRecoveryGeneration, gen, probe.ClientGeneration, inv), CheckpointAbortEffectVersion: juicefsRecoveryAbsenceCheckpointAbortEffectVersion, BaselineAbortReceipts: baselineAbortReceipts, CheckpointAbortEffects: map[string]juicefsRecoveryAbsenceAbortEffect{}, UpdatedAt: time.Now().UTC()}
+	s := juicefsRecoveryAbsenceState{juicefsRecoveryAbsenceRequest: p, State: "proved", BootID: strings.TrimSpace(string(boot)), CurrentAgentGeneration: juicefsAgentRecoveryGeneration, CurrentRootGeneration: gen, CurrentClientGeneration: probe.ClientGeneration, InventoryDigest: inv, InventoryCounts: counts, InventoryEntries: entries, CheckpointDeclarations: checkpointDeclarations, QuotaDeclarationVersion: 1, QuotaDeclarations: quotaDeclarations, QuotaDeclarationBaselines: quotaBaselines, GitQuotaDeclarationVersion: 1, GitQuotaDeclarations: gitQuotaDeclarations, GitQuotaDeclarationBaselines: gitQuotaBaselines, PerHostProofDigest: juicefsRecoveryAbsencePerHostProofDigest(p, strings.TrimSpace(string(boot)), juicefsAgentRecoveryGeneration, gen, probe.ClientGeneration, inv), CheckpointAbortEffectVersion: juicefsRecoveryAbsenceCheckpointAbortEffectVersion, BaselineAbortReceipts: baselineAbortReceipts, CheckpointAbortEffects: map[string]juicefsRecoveryAbsenceAbortEffect{}, UpdatedAt: time.Now().UTC()}
 	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
+		return nil, err
+	}
+	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(s); err != nil {
 		return nil, err
 	}
 	if err := juicefsRecoveryAbsenceTerminalProjectionFits(s); err != nil {
@@ -1358,11 +1409,21 @@ func juicefsRecoveryAbsenceReceipt(s juicefsRecoveryAbsenceState, active bool) m
 		}
 		r["quotaDeclarationSchemaVersion"], r["quotaDeclarations"] = 1, declarations
 	}
+	if s.GitQuotaDeclarationVersion == 1 {
+		declarations := s.GitQuotaDeclarations
+		if declarations == nil {
+			declarations = []juicefsRecoveryAbsenceGitQuotaDeclaration{}
+		}
+		r["gitQuotaDeclarationSchemaVersion"], r["gitQuotaDeclarations"] = 1, declarations
+	}
 	return r
 }
 
 func juicefsRecoveryAbsenceCheckedReceipt(s juicefsRecoveryAbsenceState, active bool) (map[string]any, error) {
 	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
+		return nil, err
+	}
+	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(s); err != nil {
 		return nil, err
 	}
 	return juicefsRecoveryAbsenceReceipt(s, active), nil
