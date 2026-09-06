@@ -108,6 +108,14 @@ if [ -n "$JUICEFS_ENV_FILE" ]; then
     echo "a configure carrier must enable JuiceFS; retraction belongs to disable mode"; exit 2
   fi
   log "Development JuiceFS host config carrier present (values redacted)"
+	[ -x dist/juicefs ] && [ -f dist/juicefs.sha256 ] && [ ! -L dist/juicefs.sha256 ] \
+	  || { echo "dist/juicefs and its digest are required for a JuiceFS configure roll"; exit 2; }
+	grep -Eq '^[0-9a-f]{64}[[:space:]]+' dist/juicefs.sha256 \
+	  || { echo "dist/juicefs.sha256 is invalid"; exit 2; }
+	actual_juicefs_digest=$(sha256sum dist/juicefs | awk '{print $1}')
+	expected_juicefs_digest=$(awk 'NF == 2 { print $1; exit }' dist/juicefs.sha256)
+	[ "$actual_juicefs_digest" = "$expected_juicefs_digest" ] \
+	  || { echo "dist/juicefs checksum does not match its digest file"; exit 2; }
 fi
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
