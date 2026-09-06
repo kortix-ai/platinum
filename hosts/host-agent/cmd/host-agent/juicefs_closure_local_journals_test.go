@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJuiceFSClosureLocalJournalsAcceptsOnlyTerminalAttachmentWithIndependentAbsence(t *testing.T) {
@@ -43,5 +44,144 @@ func TestJuiceFSClosureLocalJournalsAcceptsOnlyTerminalAttachmentWithIndependent
 	}
 	if err := juicefsClosureAttachmentJournals(); err == nil {
 		t.Fatal("corrupt attachment journal was accepted")
+	}
+}
+
+func closureCheckpointBarrierFixture(t *testing.T) juicefsCheckpointQuiesceState {
+	t.Helper()
+	oldBarriers, oldOperations, oldDeletions, oldAttachments := juicefsCheckpointQuiesceStateRoot, juicefsOperationStateRoot, juicefsSandboxDeletionStateRoot, juicefsAttachmentRoot
+	oldGone, oldScopes, oldMount, oldAbsent := juicefsAttachmentScopeGone, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsCheckpointDeletedSandboxAbsent
+	juicefsCheckpointQuiesceStateRoot, juicefsOperationStateRoot, juicefsSandboxDeletionStateRoot, juicefsAttachmentRoot = t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	juicefsAttachmentScopeGone = func(string) (bool, sharedVolumeSystemdScopeState, error) {
+		return true, sharedVolumeSystemdScopeState{}, nil
+	}
+	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
+	juicefsAttachmentExportMountState = func(string) (string, string, bool, error) { return "", "", false, nil }
+	juicefsCheckpointDeletedSandboxAbsent = func(string) bool { return true }
+	t.Cleanup(func() {
+		juicefsCheckpointQuiesceStateRoot, juicefsOperationStateRoot, juicefsSandboxDeletionStateRoot, juicefsAttachmentRoot = oldBarriers, oldOperations, oldDeletions, oldAttachments
+		juicefsAttachmentScopeGone, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsCheckpointDeletedSandboxAbsent = oldGone, oldScopes, oldMount, oldAbsent
+	})
+	state := juicefsCheckpointQuiesceState{
+		OperationID: "op_checkpoint_quiesce", ResumeOperationID: "op_checkpoint_resume", CheckpointLeaseID: "lease_checkpoint",
+		AttachmentID: "att_checkpoint", VolumeID: "vol_checkpoint", OrganizationID: "org_checkpoint", SandboxID: "sbx_checkpoint",
+		MountPath: "/mnt/shared", Subpath: "", Mode: "rw", NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "7",
+		AttachEpoch: 3, State: "resumed", GuestDeleted: true, UpdatedAt: time.Now().UTC(),
+	}
+	receipt := juicefsOperationReceipt{
+		OperationID: state.ResumeOperationID, Kind: "checkpoint_resume", CommandOp: "volume.juicefs_checkpoint_resume", State: "succeeded",
+		VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID,
+		MountPath: state.MountPath, Subpath: state.Subpath, Mode: state.Mode, NamespaceFingerprint: state.NamespaceFingerprint,
+		VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, CheckpointLeaseID: state.CheckpointLeaseID, QuiesceOperationID: state.OperationID,
+		Result: map[string]any{"resumed": true, "attachmentAbsent": true, "attachmentId": state.AttachmentID, "volumeId": state.VolumeID, "volumeGeneration": state.VolumeGeneration, "attachEpoch": state.AttachEpoch, "checkpointLeaseId": state.CheckpointLeaseID},
+	}
+	if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(state.AttachmentID), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsWriteOperationReceipt(receipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRecordCheckpointSandboxDeletion("cmd_checkpoint_delete", state.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestJuiceFSClosureCheckpointJournalsAcceptsOnlyStableDeletedGuestResumeEvidence(t *testing.T) {
+	state := closureCheckpointBarrierFixture(t)
+	if err := juicefsClosureCheckpointJournals(); err != nil {
+		t.Fatalf("exact deleted-guest resume barrier was rejected: %v", err)
+	}
+	if _, err := os.Stat(juicefsCheckpointQuiesceStatePath(state.AttachmentID)); err != nil {
+		t.Fatal("closure removed checkpoint barrier evidence", err)
+	}
+	if _, err := os.Stat(juicefsOperationReceiptPath(state.ResumeOperationID)); err != nil {
+		t.Fatal("closure removed checkpoint resume receipt", err)
+	}
+}
+
+func TestJuiceFSClosureCheckpointJournalsRejectsIncompleteOrDriftingEvidence(t *testing.T) {
+	for name, alter := range map[string]func(t *testing.T, state juicefsCheckpointQuiesceState){
+		"missing tombstone": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			if err := os.Remove(juicefsStatePath(juicefsSandboxDeletionStateRoot, state.SandboxID)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"nonterminal receipt": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			receipt, err := juicefsReadOperationReplayReceipt(state.ResumeOperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.State, receipt.Result, receipt.Resolution = "manual_required", nil, "attachment_transport"
+			if err := writeJuiceFSJSON(juicefsOperationReceiptPath(receipt.OperationID), receipt); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing attachment absence": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			receipt, err := juicefsReadOperationReplayReceipt(state.ResumeOperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Result["attachmentAbsent"] = false
+			if err := writeJuiceFSJSON(juicefsOperationReceiptPath(receipt.OperationID), receipt); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"wrong original quiesce": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			receipt, err := juicefsReadOperationReplayReceipt(state.ResumeOperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.QuiesceOperationID = "op_other_quiesce"
+			if err := writeJuiceFSJSON(juicefsOperationReceiptPath(receipt.OperationID), receipt); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"wrong checkpoint lease": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			receipt, err := juicefsReadOperationReplayReceipt(state.ResumeOperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.CheckpointLeaseID = "lease_other_checkpoint"
+			if err := writeJuiceFSJSON(juicefsOperationReceiptPath(receipt.OperationID), receipt); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unknown protocol": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			state.Protocol = "future_checkpoint_protocol"
+			if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(state.AttachmentID), state); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"freezing barrier": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			state.State = "freezing"
+			if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(state.AttachmentID), state); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"live guest": func(t *testing.T, _ juicefsCheckpointQuiesceState) {
+			juicefsCheckpointDeletedSandboxAbsent = func(string) bool { return false }
+		},
+		"late quiesce": func(t *testing.T, state juicefsCheckpointQuiesceState) {
+			calls := 0
+			juicefsAttachmentExportMountState = func(string) (string, string, bool, error) {
+				calls++
+				if calls == 1 {
+					state.State = "freezing"
+					if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(state.AttachmentID), state); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return "", "", false, nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := closureCheckpointBarrierFixture(t)
+			alter(t, state)
+			if err := juicefsClosureCheckpointJournals(); err == nil {
+				t.Fatal("unsafe checkpoint evidence was accepted")
+			}
+		})
 	}
 }

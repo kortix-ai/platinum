@@ -96,6 +96,111 @@ func juicefsClosureAttachmentJournals() error {
 	return nil
 }
 
+// A legacy deleted guest can retain its checkpoint barrier after the exact
+// resume completed. It is terminal evidence only when both the original
+// barrier and the producer's durable receipt agree, the sandbox.delete
+// tombstone exists, and the old transport is still physically absent.
+func juicefsClosureTerminalCheckpointBarrier(state juicefsCheckpointQuiesceState) (juicefsOperationReceipt, error) {
+	if state.Protocol != "" || state.RuntimeFence != nil || state.State != "resumed" || !state.GuestDeleted ||
+		state.ResumeOperationID == "" || state.OperationID == "" || state.UpdatedAt.IsZero() {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint barrier is not a deleted-guest terminal record")
+	}
+	if validateJuiceFSIDs(map[string]string{
+		"attachment_id": state.AttachmentID, "volume_id": state.VolumeID, "organization_id": state.OrganizationID,
+		"sandbox_id": state.SandboxID, "checkpoint_lease_id": state.CheckpointLeaseID,
+		"resume_operation_id": state.ResumeOperationID, "quiesce_operation_id": state.OperationID,
+	}) != nil || validateSharedMountPath(state.MountPath) != nil || validateSharedSubpath(state.Subpath) != nil ||
+		state.Mode != "rw" || state.AttachEpoch < 1 || state.AttachEpoch > int64(juicefsMetricsMaxCounter) ||
+		!juicefsRuntimeHex64(state.NamespaceFingerprint) {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint barrier has invalid terminal identity")
+	}
+	if _, err := juicefsCanonicalDecimal([]byte(state.VolumeGeneration)); err != nil {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint barrier has invalid terminal generation")
+	}
+	receipt, err := juicefsClosureTerminalCheckpointReceipt(state)
+	if err != nil {
+		return juicefsOperationReceipt{}, err
+	}
+	authorized, err := juicefsCheckpointSandboxDeletionAuthorized(state.SandboxID)
+	if err != nil || !authorized {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint deletion tombstone is not proven")
+	}
+	if err := juicefsProveDeletedCheckpointTransportAbsent(state); err != nil {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint transport absence is not proven")
+	}
+	if attachment, err := readJuiceFSAttachmentState(state.AttachmentID); err == nil {
+		if !juicefsCheckpointBarrierMatchesAttachmentState(state, attachment) || juicefsClosureTerminalAttachment(attachment, state.AttachmentID) != nil {
+			return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint attachment is not terminal")
+		}
+	} else if !os.IsNotExist(err) {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint attachment is unreadable")
+	}
+	return receipt, nil
+}
+
+func juicefsClosureTerminalCheckpointReceipt(state juicefsCheckpointQuiesceState) (juicefsOperationReceipt, error) {
+	receipt, err := juicefsReadOperationReplayReceipt(state.ResumeOperationID)
+	if err != nil || receipt.CheckpointProtocolVersion != 0 || receipt.Kind != "checkpoint_resume" ||
+		receipt.CommandOp != "volume.juicefs_checkpoint_resume" || receipt.State != "succeeded" ||
+		receipt.VolumeID != state.VolumeID || receipt.OrganizationID != state.OrganizationID ||
+		receipt.AttachmentID != state.AttachmentID || receipt.SandboxID != state.SandboxID ||
+		receipt.MountPath != state.MountPath || receipt.Subpath != state.Subpath || receipt.Mode != state.Mode ||
+		receipt.NamespaceFingerprint != state.NamespaceFingerprint || receipt.VolumeGeneration != state.VolumeGeneration ||
+		receipt.AttachEpoch != state.AttachEpoch || receipt.CheckpointLeaseID != state.CheckpointLeaseID ||
+		receipt.QuiesceOperationID != state.OperationID || receipt.Result == nil || receipt.Result["resumed"] != true ||
+		receipt.Result["attachmentAbsent"] != true || receipt.Result["attachmentId"] != state.AttachmentID ||
+		receipt.Result["volumeId"] != state.VolumeID || receipt.Result["volumeGeneration"] != state.VolumeGeneration ||
+		receipt.Result["checkpointLeaseId"] != state.CheckpointLeaseID {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint resume receipt does not match the terminal barrier")
+	}
+	if epoch, ok := juicefsResultAttachEpoch(receipt.Result); !ok || epoch != state.AttachEpoch {
+		return juicefsOperationReceipt{}, errors.New("JuiceFS closure checkpoint resume receipt has an invalid attachment epoch")
+	}
+	return receipt, nil
+}
+
+func juicefsClosureCheckpointBarrierStable(before, after juicefsCheckpointQuiesceState) bool {
+	beforeJSON, beforeErr := json.Marshal(before)
+	afterJSON, afterErr := json.Marshal(after)
+	return beforeErr == nil && afterErr == nil && string(beforeJSON) == string(afterJSON)
+}
+
+func juicefsClosureCheckpointReceiptStable(before, after juicefsOperationReceipt) bool {
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		return false
+	}
+	afterJSON, err := json.Marshal(after)
+	return err == nil && string(beforeJSON) == string(afterJSON)
+}
+
+func juicefsClosureCheckpointJournals() error {
+	entries, err := os.ReadDir(juicefsCheckpointQuiesceStateRoot)
+	if err != nil {
+		return errors.New("JuiceFS closure local journal is unreadable")
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			return errors.New("JuiceFS closure local journal is malformed")
+		}
+		attachmentID := strings.TrimSuffix(entry.Name(), ".json")
+		if validateSharedID("attachment_id", attachmentID) != nil {
+			return errors.New("JuiceFS closure checkpoint journal identity is invalid")
+		}
+		state, err := readJuiceFSCheckpointQuiesceState(attachmentID)
+		receipt, validationErr := juicefsClosureTerminalCheckpointBarrier(state)
+		if err != nil || validationErr != nil {
+			return errors.New("JuiceFS closure has active or malformed local recovery evidence")
+		}
+		current, err := readJuiceFSCheckpointQuiesceState(attachmentID)
+		currentReceipt, validationErr := juicefsClosureTerminalCheckpointBarrier(current)
+		if err != nil || validationErr != nil || !juicefsClosureCheckpointBarrierStable(state, current) || !juicefsClosureCheckpointReceiptStable(receipt, currentReceipt) {
+			return errors.New("JuiceFS closure checkpoint terminal evidence changed during proof")
+		}
+	}
+	return nil
+}
+
 // Historical terminal receipts are evidence of completed work, not live
 // ownership. Everything else in the local journals is an unresolved actor
 // until a normal recovery path has acknowledged it.
@@ -123,7 +228,7 @@ func juicefsClosureLocalJournals(p juicefsTransportClosureRequest) error {
 	if err := juicefsClosureAttachmentJournals(); err != nil {
 		return err
 	}
-	if err := check(juicefsCheckpointQuiesceStateRoot, func(map[string]any) bool { return false }); err != nil {
+	if err := juicefsClosureCheckpointJournals(); err != nil {
 		return err
 	}
 	terminal := func(raw map[string]any) bool {
