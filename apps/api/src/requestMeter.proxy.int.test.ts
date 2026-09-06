@@ -1,5 +1,12 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { requestJournal } from './requestJournal';
+const journalDir = mkdtempSync(join(tmpdir(), 'request-proxy-test-'));
+process.env.PT_REQUEST_METER_PATH = join(journalDir, 'requests.sqlite');
+afterAll(() => { requestJournal().close(); rmSync(journalDir, { recursive: true, force: true }); });
 process.env.PT_SBX_DOMAIN = 'sbx-test.example';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';

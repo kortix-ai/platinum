@@ -1,6 +1,5 @@
-// THE METER IS FLUSHED ON SHUTDOWN. It lives in memory and the sampler writes it
-// every 60 s; a blue-green swap that skipped it threw away up to a minute of
-// billable requests, per deploy, silently (found 2026-09-05). gracefulShutdown
+// THE METER IS FLUSHED ON SHUTDOWN. Its durable journal now survives a failed
+// drain, but a successful drain still minimizes outstanding usage. gracefulShutdown
 // ends in process.exit, so its ORDER is pinned in source: the meter flush sits
 // after the drain loop and before the pools close — the same slot as the audit
 // flush, for the same reason.

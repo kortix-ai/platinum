@@ -2625,7 +2625,12 @@ initSnapshotSig();
 // (was fire-and-forget) so the billing-enforcement guard below sees the true
 // DB-backed flag value. Subsequent refreshes on the ticker keep every instance
 // in sync.
-if (import.meta.main) await loadConfig();
+if (import.meta.main) {
+  await loadConfig();
+  // Fail startup, not the first customer request, if durable state is unwritable.
+  const { requestJournal } = await import('./requestJournal');
+  requestJournal();
+}
 startConfigRefresh();
 // Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
 // path aren't wired — flipping that flag today would silently allow unbounded

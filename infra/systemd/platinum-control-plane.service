@@ -10,6 +10,7 @@ Type=simple
 User=platinum
 Group=platinum
 WorkingDirectory=/opt/platinum/apps/api
+StateDirectory=platinum
 
 # Secrets + per-deployment config live in a drop-in env file that the operator
 # writes ONCE. This unit ships with NO defaults so nothing leaks in git.

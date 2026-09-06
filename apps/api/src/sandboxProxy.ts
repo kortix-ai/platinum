@@ -154,7 +154,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   try {
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, s.org_id AS org_id,
+             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, s.metadata AS metadata,
              s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
         FROM apps a
@@ -187,7 +187,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
-    orgId: r.org_id,
+    orgId: r.org_id, userId: r.user_id ?? null,
     // Force the app's fixed port + mark it public (apps are public by default).
     exposedPorts: [Number(r.app_port)],
     exposures: { [String(r.app_port)]: { public: true, has_token: false } },
@@ -210,7 +210,7 @@ export function matchProxyHost(hostHeader: string): boolean {
 // req when the cache flushes.
 type RouteRow = {
   sbxId: string; publicIp: string | null; state: string | null;
-  internalIp: string | null; orgId: string;
+  internalIp: string | null; orgId: string; userId: string | null;
   exposedPorts: number[]; exposures: Record<string, { public: boolean; has_token: boolean }>;
   deleted: boolean;
 };
@@ -299,7 +299,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
   try {
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, s.org_id AS org_id,
+             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, s.metadata AS metadata,
              s.deleted_at AS deleted_at
         FROM sandboxes s
@@ -316,7 +316,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
-    orgId: r.org_id,
+    orgId: r.org_id, userId: r.user_id ?? null,
     exposedPorts: r.exposed_ports ?? [],
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
@@ -401,6 +401,8 @@ export type SandboxProxyWSData = {
   kind: 'sandbox-proxy';
   upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
   sbxId: string;                // metered once the edge accepts the upgrade (src/requestMeter.ts)
+  orgId: string;
+  userId: string | null;
   upstreamHeaders: Record<string, string>;
   // Buffered client→upstream messages that arrive before the upstream WS
   // handshake completes. Drained in upstream's `onopen`. `pendingBytes`
@@ -516,6 +518,8 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
       kind: 'sandbox-proxy',
       upstreamUrl,
       sbxId: route.sbxId,
+      orgId: route.orgId,
+      userId: route.userId,
       upstreamHeaders: fwd,
       pendingFromClient: [],
       pendingBytes: 0,
@@ -551,7 +555,13 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   upstream.onopen = () => {
     // The edge accepted the upgrade: one WebSocket connection is one request,
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
-    bumpRequests(data.sbxId);
+    try { bumpRequests(data.sbxId, data.orgId, data.userId); }
+    catch (error) {
+      console.error('[request-meter] durable capture failed', error);
+      upstream.close(1011, 'meter unavailable');
+      ws.close(1011, 'meter unavailable');
+      return;
+    }
     for (const msg of data.pendingFromClient) {
       try { upstream.send(msg as any); } catch {}
     }
@@ -723,7 +733,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   return forwardOverTcp({
     hostname: route.publicIp!,
     port: EDGE_PORT,
-    onServed: () => bumpRequests(route.sbxId),
+    onServed: () => bumpRequests(route.sbxId, route.orgId, route.userId),
     reqBytes,
     reqBodyBytes,
     signal,
@@ -884,7 +894,16 @@ export function forwardOverTcp(opts: {
       // A verdict is a 4xx/5xx the edge wrote itself. The edge also strips this
       // header from what the sandbox sends back, but a 2xx/3xx is the sandbox's
       // answer whatever headers it carries — it counts.
-      if (status < 400 || !respHeaders.has(EDGE_VERDICT_HEADER)) opts.onServed?.();
+      try {
+        if (status < 400 || !respHeaders.has(EDGE_VERDICT_HEADER)) opts.onServed?.();
+      } catch (error) {
+        console.error('[request-meter] durable capture failed', error);
+        dead = true;
+        try { bodyController?.close(); } catch {}
+        try { sock?.end?.(); } catch {}
+        resolve(notFound('meter-unavailable', 503));
+        return true;
+      }
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {

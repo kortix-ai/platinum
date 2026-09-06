@@ -5,7 +5,14 @@
 // and one the edge refused (no token) must stay free. Same fake-edge pattern as
 // requestMeter.proxy.int.test.ts: PT_EDGE_PORT is read at import, so the fake
 // listens first.
-import { test, expect } from 'bun:test';
+import { test, expect, afterAll } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { requestJournal } from './requestJournal';
+const journalDir = mkdtempSync(join(tmpdir(), 'ws-meter-test-'));
+process.env.PT_REQUEST_METER_PATH = join(journalDir, 'requests.sqlite');
+afterAll(() => { requestJournal().close(); rmSync(journalDir, { recursive: true, force: true }); edge.stop(true); });
 
 const edge = Bun.serve<{ drop?: boolean }>({
   port: 0, hostname: '127.0.0.1',
@@ -26,7 +33,7 @@ const { openSandboxProxyUpstream, closeSandboxProxyUpstream } = await import('./
 const { pendingRequests } = await import('./requestMeter');
 
 function fakeClientWs(path: string, sbxId: string) {
-  const data: any = { kind: 'sandbox-proxy', upstreamUrl: `ws://127.0.0.1:${edge.port}${path}`, sbxId, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  const data: any = { kind: 'sandbox-proxy', upstreamUrl: `ws://127.0.0.1:${edge.port}${path}`, sbxId, orgId: 'org_ws_meter_test', userId: null, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
   return { data, closed: null as null | [number, string], send() {}, close(code: number, reason: string) { this.closed = [code, reason]; } } as any;
 }
 const settle = () => new Promise((r) => setTimeout(r, 400));
@@ -46,6 +53,19 @@ test('an upgrade the edge refuses counts nothing — and the client is closed, n
   await settle();
   expect(pendingRequests().get('sbx_WSMETER_NO')).toBeUndefined();
   expect(ws.closed?.[0]).toBeGreaterThanOrEqual(1000);   // Bun surfaces the refused handshake as 1002; the point is the client is not left open
+});
+
+test('a journal write failure closes both WebSocket legs without an unhandled exception', async () => {
+  const journal = requestJournal();
+  journal.db.exec('PRAGMA query_only=ON');
+  const ws = fakeClientWs('/ws-ok', 'sbx_WSMETER_FAILED');
+  try {
+    openSandboxProxyUpstream(ws);
+    await settle();
+    expect(ws.closed?.[0]).toBe(1011);
+    expect(pendingRequests().get('sbx_WSMETER_FAILED')).toBeUndefined();
+    expect(ws.data.upstream?.readyState).toBe(WebSocket.CLOSED);
+  } finally { journal.db.exec('PRAGMA query_only=OFF'); ws.data.upstream?.close(); }
 });
 
 // THE UPSTREAM DIES WITH THE CLIENT. A reconnecting client (a control-plane

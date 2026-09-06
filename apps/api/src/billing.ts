@@ -792,6 +792,14 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
 // pool. db/client.ts reserves that second pool precisely so timer loops cannot
 // starve request traffic, and the follower gate refresh is a timer loop issuing
 // one month-to-date aggregate per opted-in org.
+// Legacy rows plus compact requests captured with the raw-row sink off. Dual
+// mode reads only its raw rows, never both representations of the same usage.
+const usageEvents = sql`(SELECT org_id, sandbox_id, user_id, event_type, size_class,
+    quantity, unit_price_micros, ts FROM billing_events
+  UNION ALL SELECT org_id, sandbox_id, user_id, 'sandbox.requests', 'requests',
+    quantity, unit_price_micros, ts FROM billing_request_watermarks
+    WHERE NOT rows_enabled)`;
+
 export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // default 30d
   const rows = await ex.execute(sql`
@@ -803,7 +811,7 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                ELSE quantity * unit_price_micros END) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${billingEvents}
+    FROM ${usageEvents} usage_events
     WHERE org_id = ${orgId}
       AND ts >= ${since.toISOString()}::timestamptz
     GROUP BY event_type, size_class
@@ -830,7 +838,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
       CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
            ELSE quantity * unit_price_micros END
     ), 0) AS micros
-    FROM ${billingEvents}
+    FROM ${usageEvents} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
       AND ts >= ${since.toISOString()}::timestamptz
@@ -865,7 +873,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     SELECT size_class,
            COALESCE(SUM(quantity), 0)                     AS units,
            COALESCE(SUM(quantity * unit_price_micros), 0) AS micros
-      FROM ${billingEvents}
+      FROM ${usageEvents} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
        AND event_type IN ('sandbox.uptime', 'sandbox.requests')
@@ -891,7 +899,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
     requests,
-    cost_usd: +((cpuMicros + ramMicros + storMicros) / 1_000_000).toFixed(6),
+    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
       cpu: +(cpuMicros / 1_000_000).toFixed(6),
       ram: +(ramMicros / 1_000_000).toFixed(6),
@@ -921,7 +929,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
                              ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
-      FROM ${billingEvents} be
+      FROM ${usageEvents} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
@@ -969,7 +977,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
            COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                              ELSE quantity * unit_price_micros END), 0) AS micros
-      FROM ${billingEvents}
+      FROM ${usageEvents} usage_events
      WHERE org_id = ${orgId}
        AND ts >= ${since.toISOString()}::timestamptz
      GROUP BY 1
