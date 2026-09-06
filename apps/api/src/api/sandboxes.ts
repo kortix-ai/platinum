@@ -303,6 +303,14 @@ const RenameBody = z.object({
   ),
 });
 
+/**
+ * A create body that lists ports under any name but `expose` is refused with
+ * this, because the alternative is a sandbox that silently has none.
+ */
+const PORTS_ALIAS_MSG =
+  'ports are exposed with `expose: [{ port, public }]` on create (or POST /v1/sandboxes/:id/expose afterwards); '
+  + '`exposed_ports` is the READ-ONLY field on a sandbox row and is not accepted here';
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -395,6 +403,18 @@ const CreateBody = z.object({
     public:      z.boolean().default(false),
     ttl_seconds: z.number().int().positive().max(31536000).optional(),
   })).max(8).optional(),
+  // A CREATE THAT NAMES PORTS THE WRONG WAY IS A 400, NOT A SHRUG. The field a
+  // caller READS BACK on every sandbox row is `exposed_ports`, so that is what
+  // they send on the next create — and zod, non-strict, dropped it in silence.
+  // The sandbox then came up with no ports at all and the failure surfaced much
+  // later, from a different component, as an edge page reading
+  // `port-not-exposed`. Measured 2026-09-06 while timing cells on dev: every
+  // request to a freshly created cell 404'd for ~40 minutes of measurement
+  // before the create body turned out to be the cause. Naming the right field
+  // costs one line here and saves that hunt.
+  exposed_ports: z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  exposedPorts:  z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  ports:         z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
   // Network policy at create time. Deliberately NOT a post-create step: the
   // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
   // created with a locked-down policy never has a route out — not even for the
