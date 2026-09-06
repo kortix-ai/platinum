@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,6 +46,77 @@ func TestJuiceFSClosureAdmissionDrainsAndRestartRetains(t *testing.T) {
 	}
 	if _, e := os.Stat(filepath.Join(juicefsClosureAdmissionRoot, "closed")); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestJuiceFSClosureAdmissionIgnoresAtomicTempFiles(t *testing.T) {
+	old := juicefsClosureAdmissionRoot
+	juicefsClosureAdmissionRoot = t.TempDir()
+	t.Cleanup(func() { juicefsClosureAdmissionRoot = old })
+	if err := os.MkdirAll(juicefsClosureAdmissionOwnersRoot(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(juicefsClosureAdmissionMarkerPath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner := juicefsClosureAdmissionOwner{Owner: "closure_owner_a", Token: "token-a", MarkerIncarnation: strings.Repeat("a", 64)}
+	if err := writeJuiceFSJSON(juicefsClosureAdmissionOwnerPath(owner.Owner), owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(juicefsClosureAdmissionOwnersRoot(), "closure_owner_a.json.crash.tmp"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < juicefsClosureAdmissionMaxRecords+10; i++ {
+		if err := os.WriteFile(filepath.Join(juicefsClosureAdmissionOwnersRoot(), "junk-"+strconv.Itoa(i)+".tmp"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(juicefsClosureAdmissionRetirementsRoot(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(juicefsClosureAdmissionRetirementsRoot(), "retirement.json.crash.tmp"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < juicefsClosureAdmissionMaxRecords+10; i++ {
+		if err := os.WriteFile(filepath.Join(juicefsClosureAdmissionRetirementsRoot(), "junk-"+strconv.Itoa(i)+".tmp"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	juicefsClosureAdmission.Lock()
+	juicefsClosureAdmission.initializedRoot = ""
+	juicefsClosureAdmission.closed = false
+	juicefsClosureAdmission.Unlock()
+	if err := juicefsLoadClosureAdmissionFence(); err != nil {
+		t.Fatal(err)
+	}
+	if !juicefsClosureAdmission.closed {
+		t.Fatal("owner reload did not preserve closed fence")
+	}
+	if err := juicefsRetireClosureAdmissionOwner(owner.Owner, owner.Token); err != nil {
+		t.Fatal(err)
+	}
+	leave, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		t.Fatalf("exact owner release did not reopen admission: %v", err)
+	}
+	leave()
+	if err := juicefsCloseClosureAdmissionOwner("closure_owner_b", "token-b"); err != nil {
+		t.Fatalf("new owner acquisition was blocked by temp files: %v", err)
+	}
+}
+
+func TestJuiceFSClosureAdmissionStartupOrderingGuard(t *testing.T) {
+	b, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	lock, load := strings.Index(s, "acquireSingletonLock()"), strings.Index(s, "juicefsLoadClosureAdmissionFence()")
+	if lock < 0 || load < 0 || lock > load {
+		t.Fatal("closure fence must load after singleton acquisition")
+	}
+	if strings.Contains(s[load-80:load+180], "log.Fatalf(\"[juicefs] closure admission fence") {
+		t.Fatal("corrupt closure fence must not kill host startup")
 	}
 }
 

@@ -382,6 +382,37 @@ func juicefsClosureAdmissionReadDirBounded(path string) ([]os.DirEntry, error) {
 	}
 	return entries, nil
 }
+
+// Like ReadDirBounded, but bounds only committed-looking records. A crash can
+// leave arbitrarily many temp files; retaining them in a slice would make the
+// recovery path itself unbounded.
+func juicefsClosureAdmissionReadRecordsBounded(path string) ([]os.DirEntry, error) {
+	d, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	var records []os.DirEntry
+	for {
+		batch, readErr := d.ReadDir(64)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
+		}
+		for _, entry := range batch {
+			if strings.HasSuffix(entry.Name(), ".tmp") || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			if len(records) >= juicefsClosureAdmissionMaxRecords {
+				return nil, errors.New("JuiceFS closure admission record limit exceeded")
+			}
+			records = append(records, entry)
+		}
+		if errors.Is(readErr, io.EOF) || len(batch) == 0 {
+			break
+		}
+	}
+	return records, nil
+}
 func juicefsClosureAdmissionReserveRecordLocked(dir, path string, additional int) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -393,7 +424,7 @@ func juicefsClosureAdmissionReserveRecordLocked(dir, path string, additional int
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("JuiceFS closure admission record directory is malformed")
 	}
-	entries, err := juicefsClosureAdmissionReadDirBounded(dir)
+	entries, err := juicefsClosureAdmissionReadRecordsBounded(dir)
 	if err != nil {
 		return err
 	}
@@ -555,7 +586,7 @@ func juicefsClosureAdmissionOwnersLocked() ([]juicefsClosureAdmissionOwner, erro
 	if !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("JuiceFS closure admission owners are malformed")
 	}
-	entries, err := juicefsClosureAdmissionReadDirBounded(juicefsClosureAdmissionOwnersRoot())
+	entries, err := juicefsClosureAdmissionReadRecordsBounded(juicefsClosureAdmissionOwnersRoot())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -565,6 +596,12 @@ func juicefsClosureAdmissionOwnersLocked() ([]juicefsClosureAdmissionOwner, erro
 	owners := make([]juicefsClosureAdmissionOwner, 0, len(entries))
 	seen := map[string]bool{}
 	for _, entry := range entries {
+		// Atomic writers leave <owner>.json.<random>.tmp until rename. It is
+		// not a record; ignore it before type/JSON validation. Committed .json
+		// remains strict and malformed records still fail closed.
+		if strings.HasSuffix(entry.Name(), ".tmp") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
 			return nil, errors.New("JuiceFS closure admission owner is malformed")
 		}
@@ -605,7 +642,7 @@ func juicefsClosureAdmissionRetirementsLocked() ([]juicefsClosureAdmissionRetire
 	if !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("JuiceFS closure admission retirements are malformed")
 	}
-	entries, err := juicefsClosureAdmissionReadDirBounded(juicefsClosureAdmissionRetirementsRoot())
+	entries, err := juicefsClosureAdmissionReadRecordsBounded(juicefsClosureAdmissionRetirementsRoot())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -615,6 +652,9 @@ func juicefsClosureAdmissionRetirementsLocked() ([]juicefsClosureAdmissionRetire
 	retirements := make([]juicefsClosureAdmissionRetirement, 0, len(entries))
 	seen := map[string]bool{}
 	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
 			return nil, errors.New("JuiceFS closure admission retirement is malformed")
 		}

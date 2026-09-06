@@ -636,9 +636,6 @@ func acquireSingletonLock() {
 }
 
 func main() {
-	if err := juicefsLoadClosureAdmissionFence(); err != nil {
-		log.Fatalf("[juicefs] closure admission fence: %v", err)
-	}
 	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
 	// operator can invoke it alongside the live agent:
 	//   host-agent --cas-gc-dryrun   (report orphaned chunks, delete nothing)
@@ -678,6 +675,11 @@ func main() {
 		log.Fatalf("[host-agent] REGION and ZONE must be set in /etc/platinum/host.env (got REGION=%q ZONE=%q). They set hosts.region/zone and the snapshot-compat family; a guessed value silently mis-places workloads.", region, zone)
 	}
 	acquireSingletonLock()
+	if err := juicefsLoadClosureAdmissionFence(); err != nil {
+		// Keep the agent alive and registered for repair, but leave closure
+		// admission closed until the corrupt committed record is repaired.
+		log.Printf("[juicefs] closure admission fence unavailable; admission remains closed: %v", err)
+	}
 	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
 	// (a dumpable process can be core-dumped into whatever core_pattern names,
 	// and its /proc/PID/mem is readable by the real uid — either is a complete
