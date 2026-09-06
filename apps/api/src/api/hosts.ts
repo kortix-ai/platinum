@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { db } from '../db/client';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, juicefsVolumeOperations, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
@@ -38,12 +39,46 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { collectJuicefsRecoveryAbsenceCompletion } from '../juicefsRecoveryAbsenceCollector';
+import { JUICEFS_RECOVERY_ABSENCE_COMMAND_OP } from '../juicefsRecoveryAbsenceEvidence';
 import {
   dispatchPendingSharedVolumeAttachments,
   rearmAttachedSharedVolumeAttachments,
   SHARED_ATTACHMENT_REPLAY_ERROR,
 } from '../sharedVolumeAttachmentDispatch';
-import { recordJuicefsFilesystemRecoveryIncident, recordJuicefsGitQuotaRecoverySignals, recordJuicefsQuotaRecoverySignals, recordJuicefsRootRecoverySignals, type JuicefsFilesystemRecoveryIncident, type JuicefsGitQuotaRecoverySignal, type JuicefsQuotaRecoverySignal, type JuicefsRootRecoverySignal } from '../juicefsQuotaRecovery';
+const JuicefsTransportClosureHeartbeat = z.object({
+  bootId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  agentId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  currentRootHostId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  sourcePreviousRootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  sourceRootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  sourceAgentGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  // Backward-compatible aliases are historical source fields only; the live
+  // executing witness remains boot/agent/currentRoot/mount/filesystem below.
+  previousRootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  rootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  // Optional for rollout compatibility; omission is stored as NULL and makes
+  // the closure ineligible, rather than rejecting the host's ordinary beat.
+  localMountGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  filesystemUuid: z.string().uuid().optional(),
+  activeFence: z.boolean().optional(),
+  closureId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/).optional(),
+  fleetDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  state: z.enum(['active', 'proved', 'released']).optional(),
+}).strict().superRefine((value, ctx) => {
+  // Never silently pick one spelling of incident authority.  During rollout we
+  // accept the old names only when they say exactly the same historical tuple.
+  if (value.sourcePreviousRootGeneration !== undefined && value.previousRootGeneration !== undefined
+    && value.sourcePreviousRootGeneration !== value.previousRootGeneration) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'conflicting source previous root generation' });
+  }
+  if (value.sourceRootGeneration !== undefined && value.rootGeneration !== undefined
+    && value.sourceRootGeneration !== value.rootGeneration) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'conflicting source root generation' });
+  }
+});
+import { certifyJuicefsFilesystemRecoveryHeartbeatIntake, juicefsFilesystemRecoveryHeartbeatIntakeToken, recordJuicefsFilesystemRecoveryIncident, recordJuicefsGitQuotaRecoverySignals, recordJuicefsQuotaRecoverySignals, recordJuicefsRootRecoverySignals, sealJuicefsFilesystemRecoveryRound, type JuicefsFilesystemRecoveryHeartbeatIntake, type JuicefsFilesystemRecoveryIncident, type JuicefsGitQuotaRecoverySignal, type JuicefsQuotaRecoverySignal, type JuicefsRootRecoverySignal } from '../juicefsQuotaRecovery';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -110,6 +145,9 @@ const RegisterBody = z.object({
   juicefsConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   juicefsGitV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
+  juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
+  juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   // A validated root-only Development carrier can be reported before JuiceFS
   // is formatted/mounted. It is a formatter-selection signal only, never a
   // scheduler/mount capability.
@@ -675,6 +713,9 @@ const HeartbeatBody = z.object({
   juicefsConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   juicefsGitV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
+  juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
+  juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsBootstrapV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsBootstrapConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   juicefsStorageIdentityHash: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
@@ -707,6 +748,12 @@ const HeartbeatBody = z.object({
   runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
 });
 
+// The route and the executable Go-to-TS wire contract intentionally share the
+// exact same strict parser. Unknown carrier keys must reject the entire beat.
+export function parseHostHeartbeatBody(value: unknown) {
+  return HeartbeatBody.parse(value);
+}
+
 /** A carrier capability is deliberately a two-field tuple.  Accepting a
  * version without its exact non-secret identity (or a fingerprint without the
  * version) would let a partial rollout win the one formatter lease.  Absent
@@ -737,6 +784,118 @@ const CompleteBody = z.object({
     snapCaptureToken: z.string().min(1).max(80).optional(),
   }).optional(),
 });
+
+// The absence protocol has a stricter envelope ceiling than generic host
+// completions.  An over-limit envelope still has a trustworthy command binding
+// (the global reader parsed it), so the collector records a bounded hash-only
+// rejected disposition rather than handing the oversized result to its parser.
+const JUICEFS_RECOVERY_ABSENCE_MAX_ENVELOPE_BYTES = 2 * 1024 * 1024;
+
+type BoundedJsonBody =
+  | { ok: true; value: unknown; rawBodyHash: string; byteLength: number }
+  | { ok: false; tooLarge: boolean; reason?: string };
+
+/**
+ * Read a completion request as exact bytes before parsing it.
+ *
+ * Bun's server-level limit is intentionally much larger than the absence
+ * receipt limit, because this endpoint also carries generic host results and
+ * logs.  In-process Hono tests bypass Bun, however, so this route must enforce
+ * the same global stream ceiling itself.  Content-Length is only an early
+ * refusal; every streamed body is counted and cancelled at the cap.
+ */
+export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
+  const declared = c.req.header('content-length');
+  if (declared !== undefined) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > MAX_REQUEST_BODY_BYTES) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+
+  const stream = c.req.raw.body as ReadableStream<Uint8Array> | null;
+  const hash = createHash('sha256');
+  const chunks: Uint8Array[] = [];
+  const CHUNK_BYTES = 64 * 1024;
+  let pending = new Uint8Array(CHUNK_BYTES);
+  let pendingLength = 0;
+  let total = 0;
+
+  const append = (value: Uint8Array): void => {
+    let offset = 0;
+    while (offset < value.byteLength) {
+      const copied = Math.min(value.byteLength - offset, CHUNK_BYTES - pendingLength);
+      pending.set(value.subarray(offset, offset + copied), pendingLength);
+      pendingLength += copied;
+      offset += copied;
+      if (pendingLength === CHUNK_BYTES) {
+        chunks.push(pending);
+        pending = new Uint8Array(CHUNK_BYTES);
+        pendingLength = 0;
+      }
+    }
+  };
+
+  if (stream) {
+    const reader = stream.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_REQUEST_BODY_BYTES) {
+          // A hostile/custom stream is allowed to never settle cancel(). Do
+          // not await it while holding the request open; the transport is
+          // already rejected and the lock is released by the finally below.
+          void reader.cancel().catch(() => {});
+          return { ok: false, tooLarge: true };
+        }
+        hash.update(value);
+        append(value);
+      }
+    } catch (error: any) {
+      return { ok: false, tooLarge: false };
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    // Some test/runtime adapters expose an already-buffered request instead of
+    // a stream.  The post-read check still prevents an oversized payload from
+    // reaching JSON.parse in that case.
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await c.req.raw.arrayBuffer();
+    } catch (error: any) {
+      return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
+    }
+    if (bytes.byteLength > MAX_REQUEST_BODY_BYTES) return { ok: false, tooLarge: true };
+    const value = new Uint8Array(bytes);
+    hash.update(value);
+    append(value);
+    total = value.byteLength;
+  }
+
+  if (pendingLength > 0) chunks.push(pending.subarray(0, pendingLength));
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (error: any) {
+    return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text), rawBodyHash: hash.digest('hex'), byteLength: total };
+  } catch (error: any) {
+    return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
+  }
+}
 
 // These host-self routes carry only durable authorization/accounting facts.
 // S3 bytes, credentials and signed headers stay inside the loopback gateway.
@@ -1072,6 +1231,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
     const registrationMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
+    registrationMetadata.juicefsQuotaHandoffV = body.juicefsQuotaHandoffV ?? 0;
     delete registrationMetadata.agentInstanceId;
     delete registrationMetadata.agentInstanceRegisteredAt;
     if (body.agentInstanceId) {
@@ -1185,6 +1345,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       juicefsConfigFingerprint: body.juicefsConfigFingerprint ?? null,
       juicefsGitV: body.juicefsGitV ?? 0,
       juicefsSnapshotV: body.juicefsSnapshotV ?? 0,
+      juicefsTransportClosureV: body.juicefsTransportClosureV ?? 0,
+      juicefsTransportClosureBootId: body.juicefsTransportClosure?.bootId ?? null,
+      juicefsTransportClosureAgentId: body.juicefsTransportClosure?.agentId ?? null,
+      juicefsTransportClosureRootHostId: body.juicefsTransportClosure?.currentRootHostId ?? null,
+      juicefsTransportClosurePreviousRootGeneration: body.juicefsTransportClosure?.sourcePreviousRootGeneration ?? body.juicefsTransportClosure?.previousRootGeneration ?? null,
+      juicefsTransportClosureRootGeneration: body.juicefsTransportClosure?.sourceRootGeneration ?? body.juicefsTransportClosure?.rootGeneration ?? null,
+      juicefsTransportClosureId: body.juicefsTransportClosure?.closureId ?? null,
+      juicefsTransportClosureFleetDigest: body.juicefsTransportClosure?.fleetDigest ?? null,
+      juicefsTransportClosureState: body.juicefsTransportClosure?.state ?? null,
+      juicefsTransportClosureLocalMountGeneration: body.juicefsTransportClosure?.localMountGeneration ?? null,
+      juicefsTransportClosureFilesystemUuid: body.juicefsTransportClosure?.filesystemUuid ?? null,
+      juicefsTransportClosureActiveFence: body.juicefsTransportClosure?.activeFence ?? null,
       juicefsBootstrapV: body.juicefsBootstrapV ?? 0,
       juicefsBootstrapConfigFingerprint: body.juicefsBootstrapConfigFingerprint ?? null,
       juicefsStorageIdentityHash: body.juicefsStorageIdentityHash ?? null,
@@ -1248,6 +1420,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         juicefsConfigFingerprint: body.juicefsConfigFingerprint ?? null,
         juicefsGitV: body.juicefsGitV ?? 0,
         juicefsSnapshotV: body.juicefsSnapshotV ?? 0,
+        juicefsTransportClosureV: body.juicefsTransportClosureV ?? 0,
+        juicefsTransportClosureBootId: body.juicefsTransportClosure?.bootId ?? null,
+        juicefsTransportClosureAgentId: body.juicefsTransportClosure?.agentId ?? null,
+        juicefsTransportClosureRootHostId: body.juicefsTransportClosure?.currentRootHostId ?? null,
+        juicefsTransportClosurePreviousRootGeneration: body.juicefsTransportClosure?.sourcePreviousRootGeneration ?? body.juicefsTransportClosure?.previousRootGeneration ?? null,
+        juicefsTransportClosureRootGeneration: body.juicefsTransportClosure?.sourceRootGeneration ?? body.juicefsTransportClosure?.rootGeneration ?? null,
+        juicefsTransportClosureId: body.juicefsTransportClosure?.closureId ?? null,
+        juicefsTransportClosureFleetDigest: body.juicefsTransportClosure?.fleetDigest ?? null,
+        juicefsTransportClosureState: body.juicefsTransportClosure?.state ?? null,
+        juicefsTransportClosureLocalMountGeneration: body.juicefsTransportClosure?.localMountGeneration ?? null,
+        juicefsTransportClosureFilesystemUuid: body.juicefsTransportClosure?.filesystemUuid ?? null,
+        juicefsTransportClosureActiveFence: body.juicefsTransportClosure?.activeFence ?? null,
         juicefsBootstrapV: body.juicefsBootstrapV ?? 0,
         juicefsBootstrapConfigFingerprint: body.juicefsBootstrapConfigFingerprint ?? null,
         juicefsStorageIdentityHash: body.juicefsStorageIdentityHash ?? null,
@@ -1486,7 +1670,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const body = HeartbeatBody.parse(await c.req.json());
+    const body = parseHostHeartbeatBody(await c.req.json());
     if (!validJuicefsBootstrapCapability(body.juicefsBootstrapV, body.juicefsBootstrapConfigFingerprint)) {
       return c.json({ error: 'invalid JuiceFS bootstrap carrier capability' }, 400);
     }
@@ -1574,6 +1758,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     upd.juicefsConfigFingerprint = body.juicefsConfigFingerprint ?? null;
     upd.juicefsGitV = body.juicefsGitV ?? 0;
     upd.juicefsSnapshotV = body.juicefsSnapshotV ?? 0;
+    upd.juicefsTransportClosureV = body.juicefsTransportClosureV ?? 0;
+    upd.juicefsTransportClosureBootId = body.juicefsTransportClosure?.bootId ?? null;
+    upd.juicefsTransportClosureAgentId = body.juicefsTransportClosure?.agentId ?? null;
+    upd.juicefsTransportClosureRootHostId = body.juicefsTransportClosure?.currentRootHostId ?? null;
+    upd.juicefsTransportClosurePreviousRootGeneration = body.juicefsTransportClosure?.sourcePreviousRootGeneration ?? body.juicefsTransportClosure?.previousRootGeneration ?? null;
+    upd.juicefsTransportClosureRootGeneration = body.juicefsTransportClosure?.sourceRootGeneration ?? body.juicefsTransportClosure?.rootGeneration ?? null;
+    upd.juicefsTransportClosureId = body.juicefsTransportClosure?.closureId ?? null;
+    upd.juicefsTransportClosureFleetDigest = body.juicefsTransportClosure?.fleetDigest ?? null;
+    upd.juicefsTransportClosureState = body.juicefsTransportClosure?.state ?? null;
+    upd.juicefsTransportClosureLocalMountGeneration = body.juicefsTransportClosure?.localMountGeneration ?? null;
+    upd.juicefsTransportClosureFilesystemUuid = body.juicefsTransportClosure?.filesystemUuid ?? null;
+    upd.juicefsTransportClosureActiveFence = body.juicefsTransportClosure?.activeFence ?? null;
     upd.juicefsBootstrapV = body.juicefsBootstrapV ?? 0;
     upd.juicefsBootstrapConfigFingerprint = body.juicefsBootstrapConfigFingerprint ?? null;
     upd.juicefsStorageIdentityHash = body.juicefsStorageIdentityHash ?? null;
@@ -1755,28 +1951,50 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         upd.metadata = expr;
       }
     }
+    // Recovery admission needs a fresh authenticated observation, including an
+    // explicit no-incident report. Omission is unknown, not healthy. Commit it
+    // with this heartbeat's capability before intake takes the epoch lock.
+    const recoveryIntake: JuicefsFilesystemRecoveryHeartbeatIntake = {
+      incident: body.juicefsRootRecoveryIncident ?? null,
+      quotaSignals: (body.juicefsQuotaRecovery ?? []) as JuicefsQuotaRecoverySignal[],
+      rootSignals: (body.juicefsRootRecovery ?? []) as JuicefsRootRecoverySignal[],
+      gitSignals: (body.juicefsGitQuotaRecovery ?? []) as JuicefsGitQuotaRecoverySignal[],
+      gitManifestComplete: body.juicefsGitRecoveryManifestComplete === true,
+    };
+    const rootObservation = {
+      observedAt: new Date().toISOString(),
+      reported: body.juicefsRootRecoveryIncident !== undefined,
+      incident: body.juicefsRootRecoveryIncident ?? null,
+    };
+    upd.metadata = sql`${upd.metadata ?? sql`COALESCE(${hosts.metadata}, '{}'::jsonb)`}
+      || ${JSON.stringify({ juicefsRootRecoveryObservation: rootObservation, juicefsQuotaHandoffV: body.juicefsQuotaHandoffV ?? 0,
+        juicefsRecoveryIntake: { token: juicefsFilesystemRecoveryHeartbeatIntakeToken(recoveryIntake), completedToken: null } })}::jsonb`;
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Persist only the strict per-volume incident tuple. This runs after the
     // heartbeat itself commits its v0 capability, so the CP can never schedule
     // a newly-fenced host between signal receipt and writer admission lock.
-    if (body.juicefsRootRecoveryIncident) {
-      await recordJuicefsFilesystemRecoveryIncident(id, body.juicefsRootRecoveryIncident as JuicefsFilesystemRecoveryIncident)
-        .catch((error: unknown) => console.warn(`[juicefs] root recovery incident rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
+    let recoveryIntakePersisted = true;
+    try {
+      if (body.juicefsRootRecoveryIncident) await recordJuicefsFilesystemRecoveryIncident(id, recoveryIntake.incident as JuicefsFilesystemRecoveryIncident);
+      if (recoveryIntake.quotaSignals.length) await recordJuicefsQuotaRecoverySignals(id, recoveryIntake.quotaSignals);
+      if (recoveryIntake.rootSignals.length) await recordJuicefsRootRecoverySignals(id, recoveryIntake.rootSignals);
+      if (recoveryIntake.gitSignals.length) await recordJuicefsGitQuotaRecoverySignals(id, recoveryIntake.gitSignals, recoveryIntake.gitManifestComplete);
+    } catch (error) {
+      recoveryIntakePersisted = false;
+      console.warn(`[juicefs] recovery heartbeat intake rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
-    if (body.juicefsQuotaRecovery?.length) {
-      await recordJuicefsQuotaRecoverySignals(id, body.juicefsQuotaRecovery as JuicefsQuotaRecoverySignal[])
-        .catch((error: unknown) => console.warn(`[juicefs] recovery signal rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
-    }
-    if (body.juicefsRootRecovery?.length) {
-      await recordJuicefsRootRecoverySignals(id, body.juicefsRootRecovery as JuicefsRootRecoverySignal[])
-        .catch((error: unknown) => console.warn(`[juicefs] root transport recovery signal rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
-    }
-    if (body.juicefsGitQuotaRecovery?.length) {
-      try {
-        await recordJuicefsGitQuotaRecoverySignals(id, body.juicefsGitQuotaRecovery as JuicefsGitQuotaRecoverySignal[], body.juicefsGitRecoveryManifestComplete === true);
-      } catch {
-        console.error('[hosts] JuiceFS Git recovery signal persistence failed');
-      }
+    // A successful helper call is not enough: an unaccepted child is a silent
+    // no-op by design. Read back every declared identity and CAS only this
+    // heartbeat's token complete before a round can use it.
+    const recoveryIntakeCertified = recoveryIntakePersisted
+      && await certifyJuicefsFilesystemRecoveryHeartbeatIntake(id, recoveryIntake)
+        .catch((error: unknown) => { console.error(`[hosts] JuiceFS recovery intake certification failed: ${error instanceof Error ? error.message : 'unknown error'}`); return false; });
+    // Root envelope and all bounded child inventories from this heartbeat are
+    // now certified. Seal only this complete intake view; a root-only seal
+    // could otherwise race its own quota/RO/Git declarations.
+    if (recoveryIntakeCertified && (body.juicefsRootRecoveryIncident || body.juicefsQuotaRecovery?.length || body.juicefsRootRecovery?.length || body.juicefsGitQuotaRecovery?.length)) {
+      await sealJuicefsFilesystemRecoveryRound()
+        .catch(() => console.error('[hosts] JuiceFS recovery round seal failed'));
     }
     // Unlike ordinary diagnostic metadata, gateway telemetry must be able to
     // go DOWN on rollback. An older/rolled-back agent omits the optional
@@ -2628,7 +2846,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/commands/complete', async (c) => {
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
-    const body = CompleteBody.parse(await c.req.json());
+    const read = await readBoundedJsonBody(c);
+    if (!read.ok) {
+      if (read.tooLarge) {
+        return c.json({ error: 'completion request body too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+      }
+      return c.json({ error: 'invalid completion request body' }, 400);
+    }
+    const parsedBody = CompleteBody.safeParse(read.value);
+    if (!parsedBody.success) return c.json({ error: 'invalid completion request body' }, 400);
+    const body = parsedBody.data;
     // Capture the original command so the audit row knows what op finished
     // and which sandbox it was for. Without this we'd lose the lineage once
     // the row is mutated below.
@@ -2642,6 +2869,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // scoped costs nothing and removes that dependency.
     const [origCmd] = await db.select().from(hostCommands)
       .where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId))).limit(1);
+
+    // JuiceFS absence completions have their own atomic evidence transaction.
+    // Keep this before the generic finished-at idempotency shortcut: the
+    // collector must return the immutable first disposition for replays and
+    // must never let a private host result enter host_commands.result.
+    if (origCmd?.op === JUICEFS_RECOVERY_ABSENCE_COMMAND_OP) {
+      const completion = await collectJuicefsRecoveryAbsenceCompletion({
+        authenticatedHostId: hostId,
+        commandId: body.commandId,
+        status: body.status,
+        result: read.byteLength > JUICEFS_RECOVERY_ABSENCE_MAX_ENVELOPE_BYTES ? undefined : body.result,
+        rawResponseHash: read.rawBodyHash,
+      });
+      return c.json(completion);
+    }
 
     // Idempotency: the host-agent retries lost completion posts, so a
     // duplicate can arrive after the command was already finalized. Applying

@@ -1,0 +1,126 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+)
+
+type juicefsOperationStatusRequest struct {
+	Action                                string          `json:"action"`
+	CommandOp                             string          `json:"commandOp"`
+	OriginalOperationID                   string          `json:"originalOperationId"`
+	ClosureID                             string          `json:"closureId"`
+	FleetDigest                           string          `json:"fleetDigest"`
+	ClosureProofDigest                    string          `json:"closureProofDigest"`
+	FilesystemUUID                        string          `json:"filesystemUuid"`
+	SourceHostID                          string          `json:"sourceHostId"`
+	RecoveryLeaseID                       string          `json:"recoveryLeaseId"`
+	CheckpointProtocolVersion             int             `json:"checkpointProtocolVersion"`
+	CancelUnmaterialized                  bool            `json:"cancelUnmaterialized"`
+	FilesystemRecoveryIncidentID          string          `json:"filesystemRecoveryIncidentId"`
+	FilesystemRecoveryLeaseID             string          `json:"filesystemRecoveryLeaseId"`
+	OperationID                           string          `json:"operationId"`
+	ResumeManual                          bool            `json:"resumeManual"`
+	Kind                                  string          `json:"kind"`
+	OrganizationID                        string          `json:"organizationId"`
+	VolumeID                              string          `json:"volumeId"`
+	VolumeGeneration                      json.RawMessage `json:"volumeGeneration"`
+	NamespaceFingerprint                  string          `json:"namespaceFingerprint"`
+	AttachmentID                          string          `json:"attachmentId"`
+	AttachEpoch                           int64           `json:"attachEpoch"`
+	CheckpointLeaseID                     string          `json:"checkpointLeaseId"`
+	QuiesceOperationID                    string          `json:"quiesceOperationId"`
+	SnapshotID                            string          `json:"snapshotId"`
+	DeleteLeaseID                         string          `json:"deleteLeaseId"`
+	QuotaRepairLeaseID                    string          `json:"quotaRepairLeaseId"`
+	IncidentID                            string          `json:"incidentId"`
+	PreviousRootGeneration                string          `json:"previousRootGeneration"`
+	RootGeneration                        string          `json:"rootGeneration"`
+	AgentGeneration                       string          `json:"agentGeneration"`
+	QuotaRecoveryManifestComplete         *bool           `json:"quotaRecoveryManifestComplete"`
+	RootTransportRecoveryManifestComplete *bool           `json:"rootTransportRecoveryManifestComplete"`
+	GitQuotaRecoveryManifestComplete      *bool           `json:"gitQuotaRecoveryManifestComplete"`
+	QuotaRecoveryCount                    *int64          `json:"quotaRecoveryCount"`
+	RootTransportRecoveryCount            *int64          `json:"rootTransportRecoveryCount"`
+	GitQuotaRecoveryCount                 *int64          `json:"gitQuotaRecoveryCount"`
+	QuotaRecoveryDigest                   string          `json:"quotaRecoveryDigest"`
+	RootTransportRecoveryDigest           string          `json:"rootTransportRecoveryDigest"`
+	GitQuotaRecoveryDigest                string          `json:"gitQuotaRecoveryDigest"`
+	RecoveryRoundID                       string          `json:"recoveryRoundId"`
+	RecoveryAttempt                       string          `json:"recoveryAttempt"`
+}
+
+// Regular status never reopens a manual operation. An explicit CP recovery
+// command may retry only the exact retained operation, under its existing
+// host, namespace, volume generation, attachment epoch and checkpoint lease.
+// The durable receipt is never reset or replaced by a new operation ID.
+func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[string]any, error) {
+	if p.Kind == "juicefs_runtime_recover_abort" {
+		// This selector reaches only the bounded abort-status validator. It is
+		// deliberately not a retry capability: manual/cancellation flags cannot
+		// create or advance an effect, and generic discovery remains default-off.
+		if p.ResumeManual || p.CancelUnmaterialized {
+			return nil, errors.New("JuiceFS runtime recovery abort status does not support mutation recovery")
+		}
+		return juicefsRuntimeRecoverAbortStatus(p.OperationID)
+	}
+	if p.Kind == "juicefs_recovery_absence" {
+		return juicefsRecoveryAbsenceStatus(p.OperationID, p.RecoveryRoundID, p.RecoveryAttempt)
+	}
+	if p.Kind == "juicefs_transport_closure" {
+		return juicefsTransportClosureStatus(p)
+	}
+	if p.CancelUnmaterialized {
+		return juicefsCancelUnmaterializedCreate(p)
+	}
+	if !p.ResumeManual {
+		return juicefsOperationStatus(p.OperationID)
+	}
+	if p.Kind == "root_recovery_incident_ack" {
+		return juicefsManualRootIncidentAckStatus(p)
+	}
+	if err := validateSharedID("operation_id", p.OperationID); err != nil {
+		return nil, err
+	}
+	var r juicefsOperationReceipt
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath(p.OperationID), &r); err != nil {
+		return nil, errors.New("JuiceFS manual recovery receipt is unavailable")
+	}
+	generation, err := juicefsCanonicalDecimal(p.VolumeGeneration)
+	if p.CheckpointProtocolVersion != r.CheckpointProtocolVersion {
+		return nil, errors.New("JuiceFS manual recovery checkpoint protocol differs from its receipt")
+	}
+	if err != nil || p.OperationID != r.OperationID || p.Kind == "" || p.Kind != r.Kind || p.OrganizationID == "" || p.OrganizationID != r.OrganizationID || p.VolumeID == "" || p.VolumeID != r.VolumeID || p.NamespaceFingerprint == "" || p.NamespaceFingerprint != r.NamespaceFingerprint || generation != r.VolumeGeneration || p.AttachmentID != r.AttachmentID || p.AttachEpoch != r.AttachEpoch || p.CheckpointLeaseID != r.CheckpointLeaseID || p.QuiesceOperationID != r.QuiesceOperationID || p.QuotaRepairLeaseID != r.QuotaRepairLeaseID || p.SnapshotID != r.SnapshotID {
+		return nil, errors.New("JuiceFS manual recovery identity does not match its receipt")
+	}
+	if r.State != "manual_required" {
+		return juicefsOperationStatus(p.OperationID)
+	}
+	switch r.CommandOp {
+	case "volume.juicefs_detach", "volume.juicefs_quiesce", "volume.juicefs_delete", "volume.juicefs_snapshot_delete", "volume.juicefs_checkpoint_quiesce", "volume.juicefs_checkpoint_resume":
+		// Each reconstructor owns its exact physical proof or bounded,
+		// idempotent cleanup. Incomplete checkpoint quiesce stays held; it is
+		// never restarted as a new freeze operation from a status request.
+	default:
+		return nil, errors.New("JuiceFS operation does not support manual status recovery")
+	}
+	var result map[string]any
+	var reconstructErr error
+	if r.CommandOp == "volume.juicefs_delete" && p.DeleteLeaseID != "" {
+		result, reconstructErr = juicefsResumeManualVolumeDelete(r, p.DeleteLeaseID)
+	} else {
+		result, reconstructErr = juicefsStartedReceiptReconstructor(r)
+	}
+	if reconstructErr == nil {
+		completed := r
+		completed.State, completed.Result, completed.Resolution = "succeeded", result, ""
+		if err := juicefsWriteOperationReceipt(completed); err != nil {
+			return nil, errors.New("JuiceFS manual recovery completion receipt is unavailable")
+		}
+	} else {
+		juicefsLogManualRecoveryFailure(r.OperationID, r.Kind, juicefsRecoveryFailurePhase(reconstructErr))
+	}
+	// A still-unproven effect retains the same manual state and lease. The
+	// CP receives the bounded recovery taxonomy, never raw filesystem errors.
+	return juicefsOperationStatus(p.OperationID)
+}
