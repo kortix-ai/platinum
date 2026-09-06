@@ -261,7 +261,10 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       await tx.insert(juicefsVolumeOperations).values({ id, orgId: volume.orgId, volumeId: volume.id, hostId: body.target_host_id,
         kind: 'runtime_recovery_abort', idempotencyKey, requestHash: sha256hex(canonicalJson(request)), expected: payload, state: 'dispatched', commandId, attempt: 1 });
       return { id, commandId };
-    }); return c.json(result,202);
+    });
+    await audit(c, 'juicefs.runtime_recovery_abort', { resourceType: 'juicefs_recovery', resourceId: body.incident_id,
+      metadata: { operation_id: result.id, command_id: result.commandId, target_host_id: body.target_host_id } });
+    return c.json(result, 202);
     } catch (error) {
       if (error instanceof JuicefsRecoveryResumeError) return c.json({ error: error.message, code: error.code }, 409);
       throw error;
