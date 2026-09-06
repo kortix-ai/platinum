@@ -394,20 +394,29 @@ Measured on dev 2026-08-30: after deploying version `5508bbb4` and
 stop/starting the sandbox, the cell still served `226cef93`. A sandbox created
 fresh at the same moment served `5508bbb4` immediately.
 
-**Corrected 2026-09-06 — "fresh sandbox" means a fresh NODE, not a fresh cell.**
-The unit that loads a deployment is the celld PROCESS, and many cells share one.
-A cell created on a node that is already up serves the version THAT NODE loaded,
-however new the cell is. Measured on dev after activating `5ae58c50`: three
-cells created 8, 16 and 25 minutes later all served the previous bundle; one
-created after every cell on that node had been deleted — so the node came up
-again — served the new one at once. Both readings are consistent; the 2026-08-30
-one happened to be taken against a node that had just started, which is what
-made the shorter rule look right.
+**Amended 2026-09-06/07 — a deploy does not reach cells that are already up,
+and the mechanism is only partly established.**
 
-This is the trap: a deploy reports success, `deploy/current.json` names the new
-version, and every new session keeps running the old code. `celldctl deploy
---target platinum --restart` rolls the cells the activate call names, one at a
-time, and reports which came back.
+What is measured, repeatedly: activating a version does not change what an
+already-running cell serves. `celldctl deploy --target platinum --restart`
+rolls the cells the activate call names, one at a time, and after a roll those
+cells serve the new version — verified end to end with a marked bundle:
+`7852fd19` reached a running cell only after the roll, and a cell created
+afterwards served it too.
+
+What is NOT established: why a cell created by the Kortix session path kept
+serving an older bundle at a moment when three cells created back to back
+through the API all served the newest one, on the same host, minutes apart. A
+node-staleness explanation was written here and then withdrawn — the three
+fresh probes contradict it. The other candidate is that the session path runs a
+worker artifact of its own (`kortix-piworker-preview-…`) rather than the
+`pi-agent` deployment celldctl publishes, which would mean a celldctl deploy
+was never going to reach it. That has not been confirmed, and the difference is
+worth resolving before anyone relies on a deploy reaching live sessions.
+
+The rule to work by until then: after deploying, roll the cells, and verify by
+asking a cell for a field only the new bundle answers rather than trusting the
+deploy's own success.
 
 **How to tell which version a cell is serving** without guessing: request a
 path only the new script handles. The old one answers it too (a Worker's
