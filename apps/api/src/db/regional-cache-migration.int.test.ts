@@ -16,6 +16,7 @@ import { DB_READY } from '../test/integration';
 const migrationsFolder = join(dirname(fileURLToPath(import.meta.url)), '../../drizzle/migrations');
 const migrations = readMigrationFiles({ migrationsFolder });
 const finalMigration = migrations.at(-1)!;
+const latestMigrationMillis = Math.max(...migrations.map((migration) => migration.folderMillis));
 // The "adopts the old draft schema" scenario below tests a property specific
 // to 0049 itself (it was written to be safely re-appliable against a DB that
 // already has its objects from an out-of-band draft apply) — NOT a property
@@ -68,6 +69,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
     const [state] = await sql<{
       ledgerCount: number;
       watermark: string;
+      finalMigrationApplied: boolean;
       cacheNodes: boolean;
       bootstrapTokens: boolean;
       cacheBinding: boolean;
@@ -98,10 +100,18 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: number;
       juicefsStorageIdentityAuditColumns: number;
       juicefsRecoveryEpochWithoutBootstrap: number;
+      juicefsRecoveryHandoffImmutable: boolean;
+      juicefsTransportClosureSupersedeState: boolean;
+      juicefsRecoveryAuthorityTables: number;
+      juicefsRecoveryEvidenceTables: number;
+      juicefsRecoveryEvidenceDeferredFences: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
         (select max(created_at)::text from drizzle.__drizzle_migrations) as watermark,
+        exists(select 1 from drizzle.__drizzle_migrations
+               where hash = ${finalMigration.hash}
+                 and created_at = ${finalMigration.folderMillis}) as "finalMigrationApplied",
         to_regclass('public.cache_nodes') is not null as "cacheNodes",
         to_regclass('public.cache_node_bootstrap_tokens') is not null as "bootstrapTokens",
         exists(select 1 from information_schema.columns
@@ -233,10 +243,45 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
           where e.state = 'manual_required'
             and not exists (select 1 from juicefs_filesystem_bootstraps b
                              where b.namespace = e.namespace
-                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap"`;
+                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap",
+        -- 0070–0080 are hand-authored recovery authority migrations. 0081
+        -- carries their schema snapshot only, so pin the real tables and
+        -- fences here before advancing the final-migration tripwire.
+        exists(select 1 from pg_trigger
+                where tgname = 'juicefs_recovery_handoff_immutable'
+                  and not tgisinternal) as "juicefsRecoveryHandoffImmutable",
+        exists(select 1 from pg_constraint
+                where conname = 'juicefs_transport_closures_state_ck'
+                  and pg_get_constraintdef(oid) like '%superseding%'
+                  and pg_get_constraintdef(oid) like '%reproving%') as "juicefsTransportClosureSupersedeState",
+        (select count(*)::int from pg_class
+          where relkind = 'r' and relname in (
+            'juicefs_recovery_handoffs',
+            'juicefs_transport_closures',
+            'juicefs_filesystem_recovery_participants',
+            'juicefs_filesystem_recovery_resource_obligations',
+            'juicefs_filesystem_recovery_rounds',
+            'juicefs_filesystem_recovery_round_observations',
+            'juicefs_filesystem_recovery_maintenance_members'
+          )) as "juicefsRecoveryAuthorityTables",
+        (select count(*)::int from pg_class
+          where relkind = 'r' and relname in (
+            'juicefs_filesystem_recovery_evidence_attempts',
+            'juicefs_filesystem_recovery_evidence_submissions'
+          )) as "juicefsRecoveryEvidenceTables",
+        (select count(*)::int from pg_trigger
+          where tgname in (
+            'juicefs_recovery_evidence_attempt_first_submission_trg',
+            'juicefs_recovery_evidence_submission_first_attempt_trg'
+          ) and tgdeferrable and tginitdeferred) as "juicefsRecoveryEvidenceDeferredFences"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
-      watermark: String(finalMigration.folderMillis),
+      // 0081's generated metadata timestamp is older than the deliberately
+      // future-dated 0080 entry. Pin the final file by its exact ledger row;
+      // the watermark remains the greatest timestamp rather than assuming
+      // journal file order and timestamp order are identical.
+      watermark: String(latestMigrationMillis),
+      finalMigrationApplied: true,
       cacheNodes: true,
       bootstrapTokens: true,
       cacheBinding: true,
@@ -267,6 +312,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: 7,
       juicefsStorageIdentityAuditColumns: 2,
       juicefsRecoveryEpochWithoutBootstrap: 0,
+      juicefsRecoveryHandoffImmutable: true,
+      juicefsTransportClosureSupersedeState: true,
+      juicefsRecoveryAuthorityTables: 7,
+      juicefsRecoveryEvidenceTables: 2,
+      juicefsRecoveryEvidenceDeferredFences: 2,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -297,11 +347,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  // 0068_schema_snapshot_resync: an EMPTY migration carrying the snapshot that
-  // re-syncs drizzle's chain with schema.ts. It changes no table, so
-  // assertFinalSchema() below stands as written — looked at, as this tripwire
-  // asks, not merely bumped.
-  expect(finalMigration.folderMillis).toBe(1788546609147);
+  // 0081_schema_snapshot_resync is an EMPTY migration carrying the snapshot
+  // after the hand-authored 0070–0080 recovery authority chain. The assertions
+  // above pin those new tables, immutable/deferred triggers, and closure state
+  // transitions; only then may this tripwire advance to the metadata resync.
+  expect(finalMigration.folderMillis).toBe(1789670400000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

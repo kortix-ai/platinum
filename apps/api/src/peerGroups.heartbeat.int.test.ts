@@ -16,6 +16,7 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
 import { resetPeerGroupCache } from './peerGroups';
+import { juicefsFilesystemRecoveryHeartbeatIntakeToken } from './juicefsQuotaRecovery';
 
 const { hostsRoute } = await import('./api/hosts');
 
@@ -185,12 +186,18 @@ dbTest('the withdrawal preserves unrelated metadata while recording legacy recov
   const after = (await read()).metadata;
   expect(after.runnerKinds, 'the key must stay gone').toBeUndefined();
   expect(after.keepMe, 'the withdrawal stripped an unrelated key').toBe('yes');
-  const { juicefsRootRecoveryObservation: observation, juicefsQuotaHandoffV, ...unrelated } = after;
+  const { juicefsRootRecoveryObservation: observation, juicefsQuotaHandoffV, juicefsRecoveryIntake, ...unrelated } = after;
   expect(unrelated).toEqual(before);
   expect(juicefsQuotaHandoffV, 'legacy heartbeat explicitly withdraws handoff capability').toBe(0);
   expect(observation.reported).toBe(false);
   expect(observation.incident).toBeNull();
   expect(Number.isFinite(Date.parse(observation.observedAt))).toBe(true);
+  // Every authenticated heartbeat persists the exact bounded intake it just
+  // certified. Legacy omission is an explicit no-incident intake, not an
+  // absent/healthy shortcut; both tokens must bind that same canonical view.
+  const intake = { incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
+  const token = juicefsFilesystemRecoveryHeartbeatIntakeToken(intake);
+  expect(juicefsRecoveryIntake).toEqual({ token, completedToken: token });
 });
 
 dbTest('and the statement itself carries the existence guard', async () => {
