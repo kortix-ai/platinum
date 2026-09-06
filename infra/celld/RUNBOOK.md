@@ -406,13 +406,21 @@ The part that makes this confusing in practice: which cells are affected looks
 random. On dev, with `5ae58c50` ACTIVE on the `pi-agent` worker and it being the
 only cell on that worker, a session's cell served the previous script while
 cells created through the API minutes earlier and later served the new one —
-same host, same org, same worker, same body shape, and a probe deliberately
-named like a session box also served the new one. Name, body, host, org and
-timing were each ruled out by measurement. What is left is that a host runs
-several celld nodes, each holding whatever it loaded at process start, and a
-new cell takes the node it is placed on. `--restart` rolls the nodes that
-currently HOLD a named cell; a node with none is not named, stays up, and
-serves its old script to the next cell placed there.
+same host, same org, same worker. The split is perfectly reproducible by WHO
+created the cell, and every difference that can be tested from outside was
+ruled out one at a time: the name (a probe named exactly like a session box
+served the new script), the body shape, the disk size the session asks for,
+the host, the org, the ordering against the deploy, and the key — asked from
+inside the API container, the Kortix credential reports the same org and the
+same ACTIVE version this one does.
+
+The likeliest remaining account is that a host runs several celld nodes, each
+holding whatever it loaded at process start, and that the two callers are
+landing on different ones for a reason not visible through the API. It is not
+confirmed. `--restart` reaches the nodes that currently HOLD a named cell; a
+node holding none is not named, stays up, and would serve its old script to the
+next cell placed there, which fits — but so would other explanations, and this
+one should be settled from the host side before it is relied on.
 
 So the deploy's own success says nothing about what a session will run. Verify
 by asking a cell for a field only the new bundle answers, and if it is wrong,
