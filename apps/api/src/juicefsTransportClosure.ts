@@ -30,8 +30,12 @@ async function exactClosureBootstrap(tx: any, c: typeof juicefsTransportClosures
   return !!bootstrap && bootstrap.fingerprint === c.namespaceFingerprint && bootstrap.uuid === c.filesystemUuid;
 }
 
-export function juicefsTransportClosurePayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'release') {
-  return { operationId: `${c.id}_${hostId}_${action}`, closureId: c.id, fleetDigest: c.fleetDigest, ...(c.closureProofDigest ? { closureProofDigest: c.closureProofDigest } : {}), namespaceFingerprint: c.namespaceFingerprint, filesystemUuid: c.filesystemUuid,
+export function juicefsTransportClosurePayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'supersede' | 'release') {
+  // A pre-ACK supersede retires the aggregate and begins a wholly new proof
+  // attempt.  Host commands are durable/idempotent by operation ID, so reuse
+  // here would replay the old witness instead of measuring the new attempt.
+  const attempt = c.attemptHistory.length + 1;
+  return { operationId: `${c.id}_${attempt}_${hostId}_${action}`, closureId: c.id, fleetDigest: c.fleetDigest, ...(c.closureProofDigest ? { closureProofDigest: c.closureProofDigest } : {}), namespaceFingerprint: c.namespaceFingerprint, filesystemUuid: c.filesystemUuid,
     originalIncidentId: c.incidentId, sourceHostId: c.sourceHostId, recoveryLeaseId: c.leaseId,
     previousRootGeneration: c.previousRootGeneration, rootGeneration: c.rootGeneration, agentGeneration: c.agentGeneration,
     executingHostId: hostId, action };
@@ -59,28 +63,28 @@ export function validateJuicefsTransportClosureReceipt(c: typeof juicefsTranspor
   return r;
 }
 
-function commandMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'release'): boolean {
+function commandMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'supersede' | 'release'): boolean {
   return command.hostId === hostId && command.op === OP && canonicalJson(command.payload ?? {}) === canonicalJson(juicefsTransportClosurePayload(c, hostId, action));
 }
 
-function statusPayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'release') {
-  return { ...juicefsTransportClosurePayload(c, hostId, action), kind: 'juicefs_transport_closure', commandOp: OP, originalOperationId: `${c.id}_${hostId}_${action}` };
+function statusPayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'supersede' | 'release') {
+  return { ...juicefsTransportClosurePayload(c, hostId, action), kind: 'juicefs_transport_closure', commandOp: OP, originalOperationId: juicefsTransportClosurePayload(c, hostId, action).operationId };
 }
 
-export function validateJuicefsTransportClosureStatusEnvelope(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, value: unknown, action: 'prove' | 'freeze' | 'release') {
+export function validateJuicefsTransportClosureStatusEnvelope(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, value: unknown, action: 'prove' | 'freeze' | 'supersede' | 'release') {
   const receipt = object(value);
-  if (!receipt || receipt.kind !== 'juicefs_transport_closure' || receipt.commandOp !== OP || receipt.operationId !== `${c.id}_${hostId}_${action}` || receipt.state !== 'succeeded') return null;
+  if (!receipt || receipt.kind !== 'juicefs_transport_closure' || receipt.commandOp !== OP || receipt.operationId !== juicefsTransportClosurePayload(c, hostId, action).operationId || receipt.state !== 'succeeded') return null;
   return validateJuicefsTransportClosureReceipt(c, hostId, receipt.result, action === 'release' ? 'released' : 'proved');
 }
 
-function statusMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'release') {
+function statusMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'supersede' | 'release') {
   return command.hostId === hostId && command.op === STATUS && canonicalJson(command.payload ?? {}) === canonicalJson(statusPayload(c, hostId, action));
 }
 
 /** A transport action is never retried.  If delivery/result was lost, only a
  * stable read-only status lookup carrying the original operation ID may supply
  * its receipt. */
-async function closureReceipt(tx: any, c: typeof juicefsTransportClosures.$inferSelect, hostId: string, commandId: string, action: 'prove' | 'freeze' | 'release'): Promise<Record<string, unknown> | null | 'wait' | 'manual'> {
+async function closureReceipt(tx: any, c: typeof juicefsTransportClosures.$inferSelect, hostId: string, commandId: string, action: 'prove' | 'freeze' | 'supersede' | 'release'): Promise<Record<string, unknown> | null | 'wait' | 'manual'> {
   const [command] = await tx.select().from(hostCommands).where(eq(hostCommands.id, commandId)).limit(1).for('update');
   if (!command || !commandMatches(c, hostId, command, action)) return 'manual';
   if (command.status === 'done') return validateJuicefsTransportClosureReceipt(c, hostId, command.result, action === 'release' ? 'released' : 'proved') ?? 'manual';
@@ -187,20 +191,20 @@ export async function admitJuicefsTransportClosure(input: { incidentId: string; 
 }
 
 export async function dispatchJuicefsTransportClosure(): Promise<number> {
-  const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing'])).limit(4);
+  const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing', 'superseding'])).limit(4);
   let count = 0;
   for (const row of rows) for (const hostId of row.enrolledHostIds) {
-    const action = row.state === 'freezing' ? 'freeze' as const : 'prove' as const;
-    const sent = action === 'freeze' ? row.freezeCommands : row.commands;
+    const action = row.state === 'superseding' ? 'supersede' as const : row.state === 'freezing' ? 'freeze' as const : 'prove' as const;
+    const sent = action === 'supersede' ? row.supersedeCommands : action === 'freeze' ? row.freezeCommands : row.commands;
     if (sent[hostId]) continue;
     const commandId = await db.transaction(async tx => {
       const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
       const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, row.id)).limit(1).for('update');
-      if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.state !== row.state || (action === 'freeze' ? c.freezeCommands[hostId] : c.commands[hostId])) return null;
+      if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.state !== row.state || (action === 'supersede' ? c.supersedeCommands[hostId] : action === 'freeze' ? c.freezeCommands[hostId] : c.commands[hostId])) return null;
       const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
       if (!host) return null;
       const id = await enqueueHostCommand({ hostId, sandboxId: null, op: OP, payload: juicefsTransportClosurePayload(c, hostId, action) }, tx);
-      await tx.update(juicefsTransportClosures).set(action === 'freeze' ? { freezeCommands: { ...c.freezeCommands, [hostId]: id }, updatedAt: new Date() } : { commands: { ...c.commands, [hostId]: id }, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, row.state)));
+      await tx.update(juicefsTransportClosures).set(action === 'supersede' ? { supersedeCommands: { ...c.supersedeCommands, [hostId]: id }, updatedAt: new Date() } : action === 'freeze' ? { freezeCommands: { ...c.freezeCommands, [hostId]: id }, updatedAt: new Date() } : { commands: { ...c.commands, [hostId]: id }, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, row.state)));
       return id;
     });
     if (commandId) { wakeHost(hostId); count++; }
@@ -211,7 +215,7 @@ export async function dispatchJuicefsTransportClosure(): Promise<number> {
 /** Bind every receipt to the captured closure.  Once all prove, bind it to the
  * epoch so the existing final ACK carries closureId/digest. */
 export async function reconcileJuicefsTransportClosure(): Promise<number> {
-  const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing', 'acknowledged', 'releasing']));
+  const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing', 'superseding', 'acknowledged', 'releasing']));
   let changed = 0;
   for (const row of rows) await db.transaction(async tx => {
     // Match admission's epoch -> closure order; never lock a command before
@@ -248,8 +252,55 @@ export async function reconcileJuicefsTransportClosure(): Promise<number> {
       await tx.update(juicefsFilesystemRecoveryEpochs).set({ transportClosureId: c.id, transportClosureFleetDigest: c.fleetDigest, transportClosureProofDigest: c.closureProofDigest, updatedAt: new Date() }).where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, c.incidentId), isNull(juicefsFilesystemRecoveryEpochs.transportClosureId)));
       changed++;
     }
+    if (c.state === 'superseding') {
+      for (const hostId of c.enrolledHostIds) {
+        const id = c.supersedeCommands[hostId]; if (!id) return;
+        const proof = await closureReceipt(tx, c, hostId, id, 'supersede');
+        if (proof === 'wait') return;
+        if (proof === 'manual' || !proof || proof.activeFence !== true) { await tx.update(juicefsTransportClosures).set({ state: 'manual_required', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id)); return; }
+      }
+      // Old status lookups name a retired attempt.  Keeping one under the
+      // reused prove:<host> key would let its old receipt satisfy the new
+      // attempt, so discard all lookup references with the old command set.
+      await tx.update(juicefsTransportClosures).set({ state: 'proving', proofs: {}, frozenProofs: {}, commands: {}, freezeCommands: {}, supersedeCommands: {}, statusCommands: {}, closureProofDigest: null, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, 'superseding')));
+      changed++;
+    }
   });
   return changed;
+}
+
+/** Explicit pre-ACK recovery only. The epoch lock is deliberately first so a
+ * source ACK cannot be queued between deciding to supersede and journaling it. */
+export async function supersedeJuicefsTransportClosure(input: { closureId: string; incidentId: string; sourceHostId: string; leaseId: string }) {
+  return db.transaction(async tx => {
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, input.closureId)).limit(1).for('update');
+    if (!c || c.incidentId !== input.incidentId || c.sourceHostId !== input.sourceHostId || c.leaseId !== input.leaseId || !exactClosureEpoch(c, epoch)) {
+      throw new JuicefsTransportClosureError('juicefs_transport_closure_identity_changed', 'closure no longer matches the exact active epoch tuple');
+    }
+    // The action is a single durable state transition. A lost HTTP response
+    // may replay it, but cannot append a second retired attempt or mint a
+    // second host command generation.
+    if (c.state === 'superseding') return { id: c.id, aggregate: c.closureProofDigest!, hosts: c.enrolledHostIds, replay: true };
+    if (epoch.incidentAckCommandId || epoch.incidentAcknowledgedAt || epoch.transportClosureId || c.state !== 'freezing' || !c.closureProofDigest) throw new JuicefsTransportClosureError('juicefs_transport_closure_supersede_forbidden', 'source ACK may already exist or closure is not pre-ACK freezing');
+    if (c.attemptHistory.length >= 8) throw new JuicefsTransportClosureError('juicefs_transport_closure_supersede_exhausted', 'closure supersede history is full');
+    // Supersede is only safe after every host has durably frozen the same
+    // aggregate.  Preserve those exact receipts in history rather than merely
+    // retaining command IDs whose mutable result/status could later change.
+    const frozenProofs: Record<string, Record<string, unknown>> = {};
+    for (const hostId of c.enrolledHostIds) {
+      const commandId = c.freezeCommands[hostId];
+      if (!commandId) throw new JuicefsTransportClosureError('juicefs_transport_closure_supersede_not_frozen', 'every host must have a durable pre-ACK freeze receipt');
+      const [command] = await tx.select().from(hostCommands).where(eq(hostCommands.id, commandId)).limit(1).for('update');
+      const receipt = command && commandMatches(c, hostId, command, 'freeze') && command.status === 'done'
+        ? validateJuicefsTransportClosureReceipt(c, hostId, command.result, 'proved') : null;
+      if (!receipt) throw new JuicefsTransportClosureError('juicefs_transport_closure_supersede_not_frozen', 'every host must have a durable exact pre-ACK freeze receipt');
+      frozenProofs[hostId] = receipt;
+    }
+    const history = [...c.attemptHistory, { attempt: c.attemptHistory.length + 1, aggregate: c.closureProofDigest, proofs: c.proofs, frozenProofs }];
+    await tx.update(juicefsTransportClosures).set({ state: 'superseding', attemptHistory: history, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, 'freezing')));
+    return { id: c.id, aggregate: c.closureProofDigest, hosts: c.enrolledHostIds, replay: false };
+  });
 }
 
 /** Called under the epoch lock only after its durable incident ACK.  The
