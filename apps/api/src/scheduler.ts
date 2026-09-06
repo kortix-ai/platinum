@@ -10,6 +10,7 @@ import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { juicefsHostSqlGate } from './juicefsHostCapability';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
@@ -395,6 +396,7 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
         AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
@@ -590,6 +592,7 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
@@ -756,6 +759,7 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        -- Same runner-kind gate as schedule(). A NAMED host is still a host that
        -- has to be able to run the thing, and every caller here is NEW work
        -- (seed baker, admin-pinned create, replica placement) with a fallback —
@@ -864,6 +868,11 @@ export async function reserveCapacity(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Explicit recovery maintenance is a stronger, durable host-wide
+       -- containment boundary than a normal cordon.  It applies to existing
+       -- residents too: a stopped sandbox must not restart on a selected host
+       -- while the owned absence/recovery protocol is unresolved.
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
