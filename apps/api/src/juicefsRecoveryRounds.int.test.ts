@@ -1,0 +1,182 @@
+import { afterAll, beforeAll, expect } from 'bun:test';
+import type postgres from 'postgres';
+import {
+  advanceJuicefsFilesystemRecoveryReattach,
+  advanceJuicefsFilesystemRecoveryRootFencing,
+  certifyJuicefsFilesystemRecoveryHeartbeatIntake,
+  juicefsFilesystemRecoveryHeartbeatIntakeToken,
+  recordJuicefsFilesystemRecoveryIncident,
+  sealJuicefsFilesystemRecoveryRound,
+} from './juicefsQuotaRecovery';
+import { DB_READY, dbTest, intPg } from './test/integration';
+import { makeHost } from './test/factories';
+
+let pg: ReturnType<typeof postgres>;
+let hostA = '', hostB = '';
+let sequence = 0;
+const suffix = `${process.pid}_${Date.now().toString(36)}`;
+const id = (kind: string) => `jffrr_${kind}_${suffix}_${sequence++}`;
+const bootstrap = 'a'.repeat(64), config = 'b'.repeat(64), storage = 'c'.repeat(64);
+const filesystemUuid = '550e8400-e29b-41d4-a716-446655440001';
+const digest = (n: number) => n.toString(16).padStart(64, '0');
+
+function incident(incidentId: string, generation = ['10', '11', '12']) {
+  return {
+    incidentId, previousRootGeneration:generation[0], rootGeneration:generation[1], agentGeneration:generation[2],
+    quotaRecoveryManifestComplete:true, rootTransportRecoveryManifestComplete:true, gitQuotaRecoveryManifestComplete:true,
+    quotaRecoveryCount:0, rootTransportRecoveryCount:0, gitQuotaRecoveryCount:0,
+    quotaRecoveryDigest:digest(1), rootTransportRecoveryDigest:digest(2), gitQuotaRecoveryDigest:digest(3),
+  };
+}
+
+async function observation(hostId: string, value: ReturnType<typeof incident> | null | undefined) {
+  const intake = { incident:value ?? null, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false };
+  const root: Record<string, unknown> = value === undefined ? {} : {
+    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:value !== null, incident:value },
+  };
+  root.juicefsRecoveryIntake = { token:juicefsFilesystemRecoveryHeartbeatIntakeToken(intake), completedToken:null };
+  await pg`UPDATE hosts SET metadata=${pg.json(root as any)}, last_heartbeat=now(), state='ready' WHERE id=${hostId}`;
+}
+
+const certifyObservation = (hostId: string, value: ReturnType<typeof incident> | null | undefined) =>
+  certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId, { incident:value ?? null, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false });
+
+async function reset() {
+  await pg`DELETE FROM juicefs_filesystem_recovery_round_observations`;
+  await pg`DELETE FROM juicefs_filesystem_recovery_rounds`;
+  await pg`DELETE FROM juicefs_filesystem_recovery_resource_obligations`;
+  await pg`DELETE FROM juicefs_filesystem_recovery_participants`;
+  await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace='development'`;
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  await pg`INSERT INTO juicefs_filesystem_bootstraps
+    (namespace, bootstrap_config_fingerprint, config_fingerprint, storage_identity_hash, filesystem_name, filesystem_uuid, state)
+    VALUES ('development', ${bootstrap}, ${config}, ${storage}, ${id('fs')}, ${filesystemUuid}, 'ready')`;
+  hostA = await makeHost(pg, { state:'ready' }); hostB = await makeHost(pg, { state:'ready' });
+  await pg`INSERT INTO juicefs_host_enrollments(namespace,host_id,operation_id,state) VALUES
+    ('development',${hostA},${id('enroll')},'succeeded'), ('development',${hostB},${id('enroll')},'succeeded')`;
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  await reset();
+  await pg`DELETE FROM juicefs_host_enrollments WHERE host_id IN (${hostA},${hostB})`;
+  await pg`DELETE FROM hosts WHERE id IN (${hostA},${hostB})`;
+  await pg`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace='development' AND bootstrap_config_fingerprint=${bootstrap}`;
+  await pg.end();
+});
+
+dbTest('A complete / B pending observation cannot seal or begin root work', async () => {
+  await reset();
+  const a = incident(id('a'));
+  await observation(hostA, a);
+  await observation(hostB, undefined); // omitted heartbeat recovery answer is unknown, not healthy
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(0);
+  const rounds = await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`;
+  expect(rounds).toHaveLength(0);
+
+  await observation(hostB, null);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(1);
+  const [round] = await pg`SELECT state,work_issued_at FROM juicefs_filesystem_recovery_rounds`;
+  expect(round).toMatchObject({ state:'sealed' });
+  expect(round!.work_issued_at).not.toBeNull();
+});
+
+dbTest('A/B captured incidents seal together; duplicate current observation is idempotent', async () => {
+  await reset();
+  const a = incident(id('a')), b = incident(id('b'), ['20', '21', '22']);
+  await observation(hostA, a); await observation(hostB, b);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  await recordJuicefsFilesystemRecoveryIncident(hostB, b);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  // B's root evidence is durable, but its same-beat child intake is still
+  // pending. A must not seal the fleet from the root-only transaction.
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
+  expect(await certifyObservation(hostB, b)).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+  const [round] = await pg`SELECT id,state,global_incident_id,recovery_lease_id,participant_set_digest FROM juicefs_filesystem_recovery_rounds`;
+  expect(round).toMatchObject({ state:'sealed',global_incident_id:a.incidentId });
+  const members = await pg`SELECT host_id,incident FROM juicefs_filesystem_recovery_round_observations WHERE round_id=${round!.id} ORDER BY host_id`;
+  expect(members).toHaveLength(2);
+  expect(members).toContainEqual({ host_id:hostA,incident:a });
+  expect(members).toContainEqual({ host_id:hostB,incident:b });
+
+  // A later heartbeat carrying the same semantic answer changes only
+  // freshness, not the sealed set or its digest.
+  await observation(hostB, b);
+  await recordJuicefsFilesystemRecoveryIncident(hostB, b);
+  expect(await certifyObservation(hostB, b)).toBe(true);
+  const replay = await pg`SELECT id,state,participant_set_digest FROM juicefs_filesystem_recovery_rounds ORDER BY round_number`;
+  expect(Array.from(replay)).toEqual([{ id:round!.id,state:'sealed',participant_set_digest:round!.participant_set_digest }]);
+
+  // A changed B runtime tuple is not a new copy of its old evidence. It keeps
+  // the original participant immutable and invalidates this pending round.
+  const changedB = { ...b, rootGeneration:'99' };
+  await observation(hostB, changedB);
+  await recordJuicefsFilesystemRecoveryIncident(hostB, changedB);
+  const [invalidated] = await pg`SELECT id,state,invalidation_reason FROM juicefs_filesystem_recovery_rounds`;
+  expect(invalidated).toEqual({ id:round!.id,state:'invalidated',invalidation_reason:'late_observation' });
+  const [retained] = await pg`SELECT local_root_generation FROM juicefs_filesystem_recovery_participants WHERE host_id=${hostB} AND local_incident_id=${b.incidentId}`;
+  expect(retained).toEqual({ local_root_generation:'21' });
+});
+
+dbTest('late B and same-host cooldown incidents invalidate but retain the issued round and block reattach', async () => {
+  await reset();
+  const a = incident(id('a'));
+  await observation(hostA, a); await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(1);
+  const [issued] = await pg`SELECT id,work_issued_at FROM juicefs_filesystem_recovery_rounds`;
+  expect(issued!.work_issued_at).not.toBeNull();
+
+  const b = incident(id('late_b'), ['20', '21', '22']);
+  await observation(hostB, b);
+  await recordJuicefsFilesystemRecoveryIncident(hostB, b);
+  expect(await certifyObservation(hostB, b)).toBe(true);
+  expect(await advanceJuicefsFilesystemRecoveryReattach()).toBe(0);
+  const [afterB] = await pg`SELECT id,state,work_issued_at,invalidation_reason FROM juicefs_filesystem_recovery_rounds`;
+  expect(afterB).toMatchObject({ id:issued!.id,state:'invalidated',invalidation_reason:'late_observation' });
+  expect(afterB!.work_issued_at).not.toBeNull();
+
+  const replacement = incident(id('same_host_late'), ['30', '31', '32']);
+  await observation(hostA, replacement);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, replacement);
+  expect(await certifyObservation(hostA, replacement)).toBe(true);
+  const rounds = await pg`SELECT id,state,work_issued_at FROM juicefs_filesystem_recovery_rounds`;
+  expect(Array.from(rounds)).toEqual([{ id:issued!.id,state:'invalidated',work_issued_at:afterB!.work_issued_at }]);
+  const locals = await pg`SELECT local_incident_id FROM juicefs_filesystem_recovery_participants WHERE host_id=${hostA} ORDER BY local_incident_id`;
+  expect(locals.map(row => row.local_incident_id)).toContain(replacement.incidentId);
+  const [epoch] = await pg`SELECT incident_id,state FROM juicefs_filesystem_recovery_epochs WHERE namespace='development'`;
+  expect(epoch).toEqual({ incident_id:a.incidentId,state:'manual_required' });
+});
+
+dbTest('a first round may adopt an old false-manifest root fence, but no historical round can be replaced', async () => {
+  await reset();
+  const a = { ...incident(id('retained')), rootTransportRecoveryManifestComplete:false };
+  await observation(hostA, a); await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  const inheritedFence = new Date(Date.now() - 30_000);
+  await pg`UPDATE juicefs_filesystem_recovery_epochs SET roots_fenced_at=${inheritedFence} WHERE namespace='development'`;
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+  const [round] = await pg`SELECT state,work_issued_at,round_number FROM juicefs_filesystem_recovery_rounds`;
+  expect(round).toMatchObject({ state:'sealed',round_number:1 });
+  expect(new Date(round!.work_issued_at).getTime()).toBe(inheritedFence.getTime());
+
+  // An invalidated historical row is still history; it cannot use the
+  // first-round adoption path to turn an old fence into a fresh authority.
+  await pg`UPDATE juicefs_filesystem_recovery_rounds SET state='invalidated', invalidated_at=now(), invalidation_reason='late_observation'`;
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
+  const rounds = await pg`SELECT round_number,state,work_issued_at FROM juicefs_filesystem_recovery_rounds ORDER BY round_number`;
+  expect(rounds).toHaveLength(1);
+  expect(rounds[0]).toMatchObject({ round_number:1,state:'invalidated' });
+});
