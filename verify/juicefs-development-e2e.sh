@@ -4,6 +4,7 @@
 set -euo pipefail
 
 readonly DEVELOPMENT_API='https://api-dev.platinum.dev'
+readonly LOCAL_DEVELOPMENT_API='http://localhost:3002'
 readonly REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly EXEC_SENTINEL='execute-development-juicefs-e2e'
 readonly HOST_ROLL_SENTINEL='execute-development-host-roll'
@@ -11,18 +12,25 @@ readonly HOST_ROLL_SENTINEL='execute-development-host-roll'
 die() { echo "juicefs-development-e2e: $*" >&2; exit 64; }
 usage() {
   cat <<'EOF'
-Usage: verify/juicefs-development-e2e.sh [--dry-run|--preflight|--execute-development]
+Usage: verify/juicefs-development-e2e.sh [--dry-run|--preflight|--preflight-local-development|--execute-development|--execute-local-development]
 
-Default --dry-run and --preflight make no network calls. The only mutating
-mode is --execute-development and needs the explicit authorization sentinel.
+Default --dry-run and --preflight make no network calls. Mutating modes need
+explicit authorization sentinels; local mode is hard-pinned to loopback.
 EOF
 }
 
 mode=${1:---dry-run}
-case "$mode" in --dry-run|--preflight|--execute-development) ;; --help|-h) usage; exit 0 ;; *) die 'only --dry-run, --preflight, or guarded --execute-development is accepted' ;; esac
+case "$mode" in --dry-run|--preflight|--preflight-local-development|--execute-development|--execute-local-development) ;; --help|-h) usage; exit 0 ;; *) die 'only --dry-run, --preflight, or guarded Development execution modes are accepted' ;; esac
 [[ $# -le 1 ]] || die 'accepts at most one mode argument'
+local_mode=0
+[[ "$mode" == --execute-local-development || "$mode" == --preflight-local-development ]] && local_mode=1
 api_base=${PT_JUICEFS_E2E_API_BASE:-$DEVELOPMENT_API}
-[[ "$api_base" == "$DEVELOPMENT_API" ]] || die "refusing non-Development API base: $api_base"
+if (( local_mode )); then
+  [[ "$api_base" == "$LOCAL_DEVELOPMENT_API" ]] || die "local Development mode is hard-pinned to $LOCAL_DEVELOPMENT_API"
+  [[ "${PT_JUICEFS_E2E_LOCAL_DEVELOPMENT:-}" == 1 ]] || die 'set PT_JUICEFS_E2E_LOCAL_DEVELOPMENT=1 to authorize local Development mode'
+else
+  [[ "$api_base" == "$DEVELOPMENT_API" ]] || die "refusing non-Development API base: $api_base"
+fi
 
 require_identifier() {
   local name=$1 value=${!1:-} pattern=$2
@@ -69,8 +77,17 @@ require_identifier PT_JUICEFS_E2E_HOST_A_AGENT_SHA '^[0-9a-f]{40}$'
 require_identifier PT_JUICEFS_E2E_HOST_B_AGENT_SHA '^[0-9a-f]{40}$'
 require_identifier PT_JUICEFS_E2E_HOST_A_FINGERPRINT '^[0-9a-f]{64}$'
 require_identifier PT_JUICEFS_E2E_HOST_B_FINGERPRINT '^[0-9a-f]{64}$'
-require_identifier PT_JUICEFS_E2E_BUCKET '^pt-dev-juicefs-e2e-[a-z0-9-]+$'
-require_identifier PT_JUICEFS_E2E_SCW_PROJECT_ID '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+if (( local_mode )); then
+  require_identifier PT_JUICEFS_E2E_LOCAL_HOST_ALLOWLIST '^host_[A-Za-z0-9._-]+,host_[A-Za-z0-9._-]+$'
+  [[ "$PT_JUICEFS_E2E_LOCAL_HOST_ALLOWLIST" == "$PT_JUICEFS_E2E_HOST_A_ID,$PT_JUICEFS_E2E_HOST_B_ID" || "$PT_JUICEFS_E2E_LOCAL_HOST_ALLOWLIST" == "$PT_JUICEFS_E2E_HOST_B_ID,$PT_JUICEFS_E2E_HOST_A_ID" ]] || die 'local host allowlist must contain exactly the two requested host IDs'
+  require_identifier PT_JUICEFS_E2E_TASK_ID '^jfs-local-[a-z0-9-]{1,48}$'
+  require_secret_file PT_JUICEFS_E2E_TOKEN_FILE
+  require_identifier PT_JUICEFS_E2E_ACK_MANIFEST_FILE '^/.+'
+fi
+if (( ! local_mode )); then
+  require_identifier PT_JUICEFS_E2E_BUCKET '^pt-dev-juicefs-e2e-[a-z0-9-]+$'
+  require_identifier PT_JUICEFS_E2E_SCW_PROJECT_ID '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+fi
 # JuiceFS CE owns the physical object prefix: it writes under the formatted
 # filesystem name, rather than accepting an arbitrary suffix on --bucket.
 # This is an opaque non-secret name; the admin projection proves it matches the
@@ -78,7 +95,9 @@ require_identifier PT_JUICEFS_E2E_SCW_PROJECT_ID '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a
 require_identifier PT_JUICEFS_E2E_PREFIX '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$'
 require_identifier PT_JUICEFS_E2E_TEMPLATE_A '^[A-Za-z0-9._:-]{1,160}$'
 require_identifier PT_JUICEFS_E2E_TEMPLATE_B '^[A-Za-z0-9._:-]{1,160}$'
-[[ "$PT_JUICEFS_E2E_BUCKET" != *cas* && "$PT_JUICEFS_E2E_BUCKET" != *object* ]] || die 'bucket must be dedicated and non-CAS/non-object-FUSE'
+if (( ! local_mode )); then
+  [[ "$PT_JUICEFS_E2E_BUCKET" != *cas* && "$PT_JUICEFS_E2E_BUCKET" != *object* ]] || die 'bucket must be dedicated and non-CAS/non-object-FUSE'
+fi
 [[ "$PT_JUICEFS_E2E_PREFIX" != *cas* && "$PT_JUICEFS_E2E_PREFIX" != *object* ]] || die 'prefix must be dedicated and non-CAS/non-object-FUSE'
 require_secret_file PT_JUICEFS_E2E_TOKEN_FILE
 
@@ -88,7 +107,14 @@ for tool in curl jq bun python3 sha256sum; do require_tool "$tool"; done
 [[ -f "$REPO_ROOT/packages/cli/src/commands/volume.ts" ]] || die 'CLI volume surface is absent'
 [[ -f "$REPO_ROOT/packages/mcp/src/server.ts" ]] || die 'MCP volume surface is absent'
 
-if [[ "$mode" == --preflight ]]; then
+if [[ "$mode" == --preflight || "$mode" == --preflight-local-development ]]; then
+  if (( local_mode )); then
+    cat <<'EOF'
+PREFLIGHT PASS — local mode is hard-pinned to http://localhost:3002, with no
+network calls, credentials, feature gates, or lifecycle mutations.
+EOF
+    exit 0
+  fi
   cat <<'EOF'
 PREFLIGHT PASS — no network calls, credentials, or feature gates changed.
 
@@ -101,31 +127,76 @@ EOF
 fi
 
 [[ "${PT_JUICEFS_E2E_ALLOW_EXECUTE:-}" == "$EXEC_SENTINEL" ]] || die "set PT_JUICEFS_E2E_ALLOW_EXECUTE=$EXEC_SENTINEL to authorize Development mutation"
-[[ "${PT_JUICEFS_E2E_ALLOW_HOST_ROLL:-}" == "$HOST_ROLL_SENTINEL" ]] || die "set PT_JUICEFS_E2E_ALLOW_HOST_ROLL=$HOST_ROLL_SENTINEL to authorize the canonical Development host roll"
+if (( ! local_mode )); then
+  [[ "${PT_JUICEFS_E2E_ALLOW_HOST_ROLL:-}" == "$HOST_ROLL_SENTINEL" ]] || die "set PT_JUICEFS_E2E_ALLOW_HOST_ROLL=$HOST_ROLL_SENTINEL to authorize the canonical Development host roll"
+fi
 require_secret_file PT_JUICEFS_E2E_ADMIN_TOKEN_FILE
-require_secret_file PT_JUICEFS_E2E_STORAGE_AUDIT_FILE
+if (( ! local_mode )); then
+  require_secret_file PT_JUICEFS_E2E_STORAGE_AUDIT_FILE
+fi
 [[ -f "$REPO_ROOT/verify/juicefs-development-storage-audit.py" ]] || die 'Development storage-scope audit helper is absent'
 
 work=$(mktemp -d)
 chmod 0700 "$work"
 org_cfg="$work/org-curl.conf"; admin_cfg="$work/admin-curl.conf"; timings="$work/timings.tsv"
+operation_ids_file="$work/operation-ids.tsv"
+manifest_file=${PT_JUICEFS_E2E_ACK_MANIFEST_FILE:-}
+if (( local_mode )); then
+  manifest_parent=${manifest_file%/*}
+  [[ -d "$manifest_parent" ]] || die 'local ACK manifest parent directory is absent'
+  [[ ! -e "$manifest_file" || ( -f "$manifest_file" && ! -L "$manifest_file" ) ]] || die 'local ACK manifest must be a regular non-symlink file'
+fi
 write_curl_cfg() { local input=$1 output=$2; { printf 'header = "Authorization: Bearer '; tr -d '\r\n' <"$input"; printf '"\n'; } >"$output"; chmod 0600 "$output"; }
 write_curl_cfg "$PT_JUICEFS_E2E_TOKEN_FILE" "$org_cfg"
 write_curl_cfg "$PT_JUICEFS_E2E_ADMIN_TOKEN_FILE" "$admin_cfg"
+append_ack() {
+  (( local_mode )) || return 0
+  python3 - "$manifest_file" "$1" <<'PY' || die 'local ACK manifest append failed'
+import os, sys
+path, record = sys.argv[1:]
+fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+try:
+    data = (record + "\n").encode()
+    while data:
+        data = data[os.write(fd, data):]
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+if (( local_mode )); then
+  [[ ! -e "$manifest_file" ]] || die 'local ACK manifest already exists; refusing to overwrite prior evidence'
+  python3 - "$manifest_file" <<'PY' || die 'local ACK manifest could not be created atomically'
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+os.close(fd)
+parent = os.open(os.path.dirname(sys.argv[1]) or '.', os.O_RDONLY)
+try:
+    os.fsync(parent)
+finally:
+    os.close(parent)
+PY
+  append_ack "$(jq -cn --arg task "$PT_JUICEFS_E2E_TASK_ID" --arg api "$api_base" '{schema:1,event:"started",task_id:$task,api:$api}')"
+fi
 org_request() { curl --config "$org_cfg" --fail --silent --show-error --connect-timeout 10 --max-time 90 "$@"; }
 admin_request() { curl --config "$admin_cfg" --fail --silent --show-error --connect-timeout 10 --max-time 90 "$@"; }
 now_ms() { python3 -c 'import time; print(time.time_ns() // 1_000_000)'; }
 timed() { local name=$1 start; shift; start=$(now_ms); "$@"; printf '%s\t%s\t%s\n' "$name" "$start" "$(now_ms)" >>"$timings"; }
 
 volume_id= target_volume_id= snapshot_id= project_id= git_workspace_a= git_workspace_b=
-sandbox_a= sandbox_b= sandbox_ro=
+sandbox_a= sandbox_b= sandbox_a_ro= sandbox_ro=
 flags_before= override_before=
 checkpoint_attachments='[]'
 checkpoint_writer_a_started=0
 checkpoint_writer_b_started=0
 billing_evidence_samples_before=0
 cleanup_failures=()
-operation_id_from() { jq -er '.operation_id // .operation.operation_id // .operation.id // (if (.kind? and .id?) then .id else empty end)' <<<"$1"; }
+operation_id_from() {
+  local response=$1 id
+  id=$(jq -er '.operation_id // .operation.operation_id // .operation.id // (if (.kind? and .id?) then .id else empty end)' <<<"$response") || return 1
+  append_ack "$(jq -cn --arg id "$id" '{event:"operation_admitted",operation_id:$id}')"
+  printf '%s\n' "$id"
+}
 operation_wait_failure=''
 wait_operation_result() {
   local id=$1 deadline state operation resolution manual
@@ -155,7 +226,10 @@ wait_operation_result() {
   return 1
 }
 wait_operation() {
-  wait_operation_result "$1" || die "$operation_wait_failure"
+  local id=$1
+  wait_operation_result "$id" || die "$operation_wait_failure"
+  printf '%s\n' "$id" >>"$operation_ids_file"
+  append_ack "$(jq -cn --arg id "$id" '{event:"operation_succeeded",operation_id:$id}')"
 }
 wait_billing_evidence() {
   # Admin exposes only fleet-safe aggregate counters.  The operation-id replay
@@ -286,14 +360,16 @@ restore() {
   cleanup_try git_project delete_git_project "$project_id" 'cleanup-git-project'
   cleanup_try restore_attachment detach_fixture "$target_volume_id" "$sandbox_a" /mnt/juicefs-restore cleanup-restore-detach
   cleanup_try reader_attachment detach_fixture "$volume_id" "$sandbox_ro" /mnt/juicefs-ro cleanup-ro-detach
+  cleanup_try reader_a_attachment detach_fixture "$volume_id" "$sandbox_a_ro" /mnt/juicefs-ro-a cleanup-ro-a-detach
   cleanup_try writer_b_attachment detach_fixture "$volume_id" "$sandbox_b" /mnt/juicefs-rw-b cleanup-b-detach
   cleanup_try writer_a_attachment detach_fixture "$volume_id" "$sandbox_a" /mnt/juicefs-rw-a cleanup-a-detach
   cleanup_try snapshot delete_snapshot "$volume_id" "$snapshot_id" cleanup-snapshot
-  cleanup_try target_volume delete_volume "$target_volume_id" cleanup-target-delete
-  cleanup_try source_volume delete_volume "$volume_id" cleanup-source-delete
   cleanup_try sandbox_reader delete_sandbox "$sandbox_ro"
+  cleanup_try sandbox_reader_a delete_sandbox "$sandbox_a_ro"
   cleanup_try sandbox_b delete_sandbox "$sandbox_b"
   cleanup_try sandbox_a delete_sandbox "$sandbox_a"
+  cleanup_try target_volume delete_volume "$target_volume_id" cleanup-target-delete
+  cleanup_try source_volume delete_volume "$volume_id" cleanup-source-delete
   [[ -z "$flags_before" ]] || cleanup_try flags_restore admin_request -X PUT -H 'Content-Type: application/json' --data "$flags_before" "$api_base/internal/admin/juicefs/flags"
   [[ -z "$override_before" ]] || cleanup_try org_override_restore admin_request -X PUT -H 'Content-Type: application/json' --data "$override_before" "$api_base/internal/admin/juicefs/orgs/$PT_JUICEFS_E2E_ORG_ID"
   # The phase labels and epoch milliseconds are deliberately non-secret. Emit
@@ -307,6 +383,21 @@ restore() {
     printf 'Development JuiceFS cleanup verdict: FAILED (%s)\n' "$(IFS=,; echo "${cleanup_failures[*]}")" >&2
   else
     printf 'Development JuiceFS cleanup verdict: PASS\n' >&2
+  fi
+  if (( local_mode )); then
+    # The manifest is an external, operator-retained acknowledgement. It is
+    # deliberately written even on a failed run and explicitly records that
+    # outage injection is not covered by this runner.
+    operation_json=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$operation_ids_file" 2>/dev/null || printf '[]')
+    append_ack "$(jq -cn --arg task "${PT_JUICEFS_E2E_TASK_ID:-}" --arg api "$api_base" \
+      --arg host_a "${PT_JUICEFS_E2E_HOST_A_ID:-}" --arg host_b "${PT_JUICEFS_E2E_HOST_B_ID:-}" \
+      --arg sandbox_a "${sandbox_a:-}" --arg sandbox_a_reader "${sandbox_a_ro:-}" \
+      --arg sandbox_b "${sandbox_b:-}" --arg sandbox_b_reader "${sandbox_ro:-}" \
+      --arg volume "${volume_id:-}" --arg snapshot "${snapshot_id:-}" \
+      --arg sha_a "${sha_a:-}" --arg sha_ra "${sha_reader_a:-}" --arg sha_b "${sha_b:-}" --arg sha_rb "${sha_reader_b:-}" --arg verdict "$([[ $rc -eq 0 && ${#cleanup_failures[@]} -eq 0 ]] && printf pass || printf incomplete)" \
+      --argjson operation_ids "$operation_json" \
+      '{schema:1,event:"finished",task_id:$task,api:$api,hosts:[$host_a,$host_b],guests:{writer_a:$sandbox_a,reader_a:$sandbox_a_reader,writer_b:$sandbox_b,reader_b:$sandbox_b_reader},volume_id:$volume,snapshot_id:$snapshot,acknowledged_checksums:{writer_a:$sha_a,reader_a:$sha_ra,writer_b:$sha_b,reader_b:$sha_rb},operation_ids:$operation_ids,ordering:["concurrent-rw","checkpoint","stop-start","pause-resume","detach","sandbox-delete","volume-delete"],fault_injection:{status:"not_run",limitation:"No controlled PostgreSQL or S3 outage driver is provided; this manifest must not be treated as outage acceptance evidence."},verdict:$verdict}'
+    )"
   fi
   rm -rf -- "$work"
   if (( rc != 0 )); then
@@ -331,6 +422,16 @@ wait_sandbox() {
     sleep 1
   done
   die "fixture sandbox $id did not reach running"
+}
+wait_sandbox_state() {
+  local id=$1 expected=$2 deadline row
+  deadline=$(( $(date +%s) + 240 ))
+  while [[ $(date +%s) -lt $deadline ]]; do
+    row=$(org_request "$api_base/v1/sandboxes/$id")
+    [[ "$(jq -r '.state // empty' <<<"$row")" == "$expected" ]] && return 0
+    sleep 1
+  done
+  die "sandbox $id did not reach expected state $expected"
 }
 wait_canonical_host_roll_workflow() {
   local host=$1 correlation=$2 expected_sha=$3 deadline response state status conclusion head started
@@ -455,7 +556,8 @@ start_checkpoint_writer() {
 set -eu
 root='$mount/checkpoint-stream-$label'
 rm -rf "\$root"
-mkdir -p "\$root/entries"
+mkdir -p "\$root"
+: > "\$root/entries.log"
 cat > "\$root/worker.sh" <<'WORKER'
 #!/bin/sh
 set -eu
@@ -464,8 +566,7 @@ label='$label'
 i=0
 while [ ! -e "\$root/stop" ]; do
   i=\$((i + 1))
-  printf 'writer=%s seq=%s\\n' "\$label" "\$i" > "\$root/entries/.\$i.tmp"
-  mv -f "\$root/entries/.\$i.tmp" "\$root/entries/\$i"
+  printf 'writer=%s seq=%s\\n' "\$label" "\$i" >> "\$root/entries.log"
   printf '%s\\n' "\$i" > "\$root/progress"
   if [ -e "\$root/cut-request" ]; then
     printf '%s\\n' "\$i" > "\$root/cut-ack"
@@ -492,7 +593,7 @@ checkpoint_writer_cut() {
 assert_checkpoint_writer_prefix() {
   local sandbox=$1 mount=$2 label=$3 cutoff=$4
   [[ "$cutoff" =~ ^[1-9][0-9]*$ ]] || die 'invalid checkpoint writer cutoff'
-  guest_exec "$sandbox" "set -eu; root='$mount/checkpoint-stream-$label'; ack=\$(cat \"\$root/cut-ack\"); case \$ack in ''|*[!0-9]*) exit 1;; esac; test \"\$ack\" -ge '$cutoff'; n=1; while [ \"\$n\" -le \"\$ack\" ]; do test \"\$(cat \"\$root/entries/\$n\")\" = \"writer=$label seq=\$n\"; n=\$((n + 1)); done" >/dev/null || die "checkpoint fork is not a complete acknowledged writer-$label prefix"
+  guest_exec "$sandbox" "set -eu; root='$mount/checkpoint-stream-$label'; ack=\$(cat \"\$root/cut-ack\"); case \$ack in ''|*[!0-9]*) exit 1;; esac; test \"\$ack\" -ge '$cutoff'; python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_bytes(); n=int(sys.argv[2]); label=sys.argv[3]; lines=p.splitlines(keepends=True); raise SystemExit(0 if len(lines) >= n and all(lines[i] == f\"{label}{i+1}\\n\".encode() for i in range(n)) else 1)' \"\$root/entries.log\" \"\$ack\" 'writer=$label seq='" >/dev/null || die "checkpoint fork is not a complete acknowledged writer-$label prefix"
 }
 checkpoint_writer_live_progress() {
   local sandbox=$1 mount=$2 label=$3 cutoff=$4 progress
@@ -550,12 +651,19 @@ health=$(curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "$
 admin_hosts=$(admin_request "$api_base/internal/admin/hosts.json")
 admin_state=$(admin_request "$api_base/internal/admin/juicefs.json")
 [[ "$(jq -r '.bootstrap.filesystem_name // empty' <<<"$admin_state")" == "$PT_JUICEFS_E2E_PREFIX" ]] || die 'operator physical JuiceFS prefix does not match the verified formatted filesystem name'
-storage_identity_hash=$(python3 "$REPO_ROOT/verify/juicefs-development-storage-audit.py" --config "$PT_JUICEFS_E2E_STORAGE_AUDIT_FILE" --project "$PT_JUICEFS_E2E_SCW_PROJECT_ID" --bucket "$PT_JUICEFS_E2E_BUCKET" --prefix "$PT_JUICEFS_E2E_PREFIX" --identity-hash) || die 'root-only storage audit identity could not be derived'
-[[ "$storage_identity_hash" =~ ^[0-9a-f]{64}$ ]] || die 'root-only storage audit identity was malformed'
-[[ "$(jq -r '.bootstrap.storage_identity_hash // empty' <<<"$admin_state")" == "$storage_identity_hash" ]] || die 'root-only storage audit identity does not match the deployed bootstrap'
+storage_identity_hash='local-shared-filesystem'
+if (( ! local_mode )); then
+  storage_identity_hash=$(python3 "$REPO_ROOT/verify/juicefs-development-storage-audit.py" --config "$PT_JUICEFS_E2E_STORAGE_AUDIT_FILE" --project "$PT_JUICEFS_E2E_SCW_PROJECT_ID" --bucket "$PT_JUICEFS_E2E_BUCKET" --prefix "$PT_JUICEFS_E2E_PREFIX" --identity-hash) || die 'root-only storage audit identity could not be derived'
+  [[ "$storage_identity_hash" =~ ^[0-9a-f]{64}$ ]] || die 'root-only storage audit identity was malformed'
+  [[ "$(jq -r '.bootstrap.storage_identity_hash // empty' <<<"$admin_state")" == "$storage_identity_hash" ]] || die 'root-only storage audit identity does not match the deployed bootstrap'
+fi
 for pair in "$PT_JUICEFS_E2E_HOST_A_ID:$PT_JUICEFS_E2E_HOST_A_AGENT_SHA:$PT_JUICEFS_E2E_HOST_A_FINGERPRINT" "$PT_JUICEFS_E2E_HOST_B_ID:$PT_JUICEFS_E2E_HOST_B_AGENT_SHA:$PT_JUICEFS_E2E_HOST_B_FINGERPRINT"; do
   IFS=: read -r host expected_sha expected_fp <<<"$pair"
-  jq -e --arg host "$host" --arg sha "$expected_sha" --arg fp "$expected_fp" --arg storage "$storage_identity_hash" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $sha and .juicefsConfigFingerprint == $fp and .juicefsStorageIdentityHash == $storage and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "raw host identity/capability/storage precheck failed for $host"
+  if (( local_mode )); then
+    jq -e --arg host "$host" --arg sha "$expected_sha" --arg fp "$expected_fp" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $sha and .juicefsConfigFingerprint == $fp and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "local host identity/capability precheck failed for $host"
+  else
+    jq -e --arg host "$host" --arg sha "$expected_sha" --arg fp "$expected_fp" --arg storage "$storage_identity_hash" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $sha and .juicefsConfigFingerprint == $fp and .juicefsStorageIdentityHash == $storage and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "raw host identity/capability/storage precheck failed for $host"
+  fi
   jq -e --arg host "$host" '.hosts[] | select(.id == $host and .compatibility == "compatible")' <<<"$admin_state" >/dev/null || die "fresh JuiceFS health projection is not compatible for $host"
 done
 
@@ -563,11 +671,13 @@ done
 # helper reads its root-only JSON credential file directly, emits no coordinates
 # or credentials, and proves the IAM key's preferred-project bucket listing,
 # positive JuiceFS-prefix list, and negative sibling-prefix list requests.
-timed storage_scope_audit python3 "$REPO_ROOT/verify/juicefs-development-storage-audit.py" \
-  --config "$PT_JUICEFS_E2E_STORAGE_AUDIT_FILE" \
-  --project "$PT_JUICEFS_E2E_SCW_PROJECT_ID" \
-  --bucket "$PT_JUICEFS_E2E_BUCKET" \
-  --prefix "$PT_JUICEFS_E2E_PREFIX"
+if (( ! local_mode )); then
+  timed storage_scope_audit python3 "$REPO_ROOT/verify/juicefs-development-storage-audit.py" \
+    --config "$PT_JUICEFS_E2E_STORAGE_AUDIT_FILE" \
+    --project "$PT_JUICEFS_E2E_SCW_PROJECT_ID" \
+    --bucket "$PT_JUICEFS_E2E_BUCKET" \
+    --prefix "$PT_JUICEFS_E2E_PREFIX"
+fi
 
 # Git proof is required. Do not mutate a different subsystem and call a
 # partial run successful when host capability v1 or public routes are absent.
@@ -585,9 +695,13 @@ override_before=$(jq -cn --argjson prior "$prior_override" '{grant:$prior.juicef
 admin_request -X PUT -H 'Content-Type: application/json' --data '{"juicefsVolumesEnabled":true,"juicefsMultiRwEnabled":true,"juicefsSnapshotsEnabled":true,"juicefsGitWorkspacesEnabled":true,"juicefsBillingEvidenceEnabled":true}' "$api_base/internal/admin/juicefs/flags" >/dev/null
 admin_state=$(admin_request "$api_base/internal/admin/juicefs.json")
 jq -e '.flags.juicefs_billing_evidence_enabled == true' <<<"$admin_state" >/dev/null || die 'JuiceFS observe-only billing evidence flag did not enable'
-admin_request -X PUT -H 'Content-Type: application/json' --data '{"grant":true,"limits":{"juicefsVolumeAllowRwMount":true,"juicefsVolumeMaxCount":4,"juicefsVolumeMaxSizeGiB":2,"juicefsVolumeMaxTotalGiB":8,"juicefsVolumeMaxInodes":512,"juicefsVolumeMaxSnapshotsPerVolume":4,"juicefsSnapshotMaxTotalGiB":8,"juicefsSnapshotMaxTotalInodes":512,"juicefsSnapshotRetentionDays":1,"juicefsVolumeMaxMountedPerSandbox":8,"juicefsVolumeMaxRwAttachments":2,"juicefsVolumeCreatePerMinute":10,"juicefsVolumeCreatePerHour":20,"juicefsVolumeSnapshotPerTenMinutes":10,"juicefsVolumeSnapshotPerDay":20,"juicefsGitProjectMaxCount":4,"juicefsGitProjectMaxSizeGiB":2,"juicefsGitProjectMaxTotalGiB":4,"juicefsGitProjectMaxInodes":512}}' "$api_base/internal/admin/juicefs/orgs/$PT_JUICEFS_E2E_ORG_ID" >/dev/null
+admin_request -X PUT -H 'Content-Type: application/json' --data '{"grant":true,"limits":{"juicefsVolumeAllowRwMount":true,"juicefsVolumeMaxCount":4,"juicefsVolumeMaxSizeGiB":2,"juicefsVolumeMaxTotalGiB":8,"juicefsVolumeMaxInodes":16384,"juicefsVolumeMaxSnapshotsPerVolume":4,"juicefsSnapshotMaxTotalGiB":8,"juicefsSnapshotMaxTotalInodes":16384,"juicefsSnapshotRetentionDays":1,"juicefsVolumeMaxMountedPerSandbox":8,"juicefsVolumeMaxRwAttachments":2,"juicefsVolumeCreatePerMinute":10,"juicefsVolumeCreatePerHour":20,"juicefsVolumeSnapshotPerTenMinutes":10,"juicefsVolumeSnapshotPerDay":20,"juicefsGitProjectMaxCount":4,"juicefsGitProjectMaxSizeGiB":2,"juicefsGitProjectMaxTotalGiB":4,"juicefsGitProjectMaxInodes":16384}}' "$api_base/internal/admin/juicefs/orgs/$PT_JUICEFS_E2E_ORG_ID" >/dev/null
 
-run_id="juicefs-e2e-$(date +%s)-$$"
+if (( local_mode )); then
+  run_id="$PT_JUICEFS_E2E_TASK_ID-$(date +%s)-$$"
+else
+  run_id="juicefs-e2e-$(date +%s)-$$"
+fi
 # Every external client mutation needs its own stable UUID retry key.  Derive
 # the keys once per acceptance invocation so retries from that client converge,
 # while a later acceptance run cannot recover an old operation by accident.
@@ -611,6 +725,9 @@ create_sandbox() {
 }
 sandbox_a=$(create_sandbox "$PT_JUICEFS_E2E_TEMPLATE_A" "$PT_JUICEFS_E2E_HOST_A_ID" a)
 sandbox_b=$(create_sandbox "$PT_JUICEFS_E2E_TEMPLATE_B" "$PT_JUICEFS_E2E_HOST_B_ID" b)
+if (( local_mode )); then
+  sandbox_a_ro=$(create_sandbox "$PT_JUICEFS_E2E_TEMPLATE_A" "$PT_JUICEFS_E2E_HOST_A_ID" a-ro)
+fi
 sandbox_ro=$(create_sandbox "$PT_JUICEFS_E2E_TEMPLATE_B" "$PT_JUICEFS_E2E_HOST_B_ID" ro)
 
 create_body=$(jq -cn --arg name "$run_id" '{name:$name,type:"shared",driver:"juicefs",size_gb:2,inode_quota:128}')
@@ -635,10 +752,23 @@ timed curl_list org_request "$api_base/v1/volumes" | jq -e --arg id "$volume_id"
 
 attach_and_wait "$volume_id" "$sandbox_a" /mnt/juicefs-rw-a rw "$run_id-attach-a"
 attach_and_wait "$volume_id" "$sandbox_b" /mnt/juicefs-rw-b rw "$run_id-attach-b"
+if (( local_mode )); then
+  attach_and_wait "$volume_id" "$sandbox_a_ro" /mnt/juicefs-ro-a ro "$run_id-attach-ro-a"
+fi
 attach_and_wait "$volume_id" "$sandbox_ro" /mnt/juicefs-ro ro "$run_id-attach-ro"
 sha_a=$(guest_exec "$sandbox_a" 'set -eu; printf alpha > /mnt/juicefs-rw-a/a.txt; exec 3</mnt/juicefs-rw-a/a.txt; cat <&3 >/dev/null; sha256sum /mnt/juicefs-rw-a/a.txt | awk "{print \$1}"')
 sha_b=$(guest_exec "$sandbox_b" 'set -eu; printf beta > /mnt/juicefs-rw-b/b.txt; exec 3</mnt/juicefs-rw-b/b.txt; cat <&3 >/dev/null; sha256sum /mnt/juicefs-rw-b/b.txt | awk "{print \$1}"')
 require_sha "$sha_a"; require_sha "$sha_b"
+append_ack "$(jq -cn --arg a "$sha_a" --arg b "$sha_b" '{event:"initial_writer_checksums",writer_a:$a,writer_b:$b}')"
+if (( local_mode )); then
+  sha_reader_a=$(guest_exec "$sandbox_a_ro" 'sha256sum /mnt/juicefs-ro-a/a.txt | awk "{print \$1}"')
+  require_sha "$sha_reader_a"
+  [[ "$sha_reader_a" == "$sha_a" ]] || die 'same-host reader A checksum mismatch'
+fi
+sha_reader_b=$(guest_exec "$sandbox_ro" 'sha256sum /mnt/juicefs-ro/b.txt | awk "{print \$1}"')
+require_sha "$sha_reader_b"
+[[ "$sha_reader_b" == "$sha_b" ]] || die 'same-host reader B checksum mismatch'
+append_ack "$(jq -cn --arg a "${sha_reader_a:-}" --arg b "$sha_reader_b" '{event:"reader_checksums",reader_a:$a,reader_b:$b}')"
 [[ "$(guest_exec "$sandbox_a" 'sha256sum /mnt/juicefs-rw-a/b.txt | awk "{print \$1}"')" == "$sha_b" ]] || die 'cross-host close/reopen checksum mismatch A<-B'
 [[ "$(guest_exec "$sandbox_b" 'sha256sum /mnt/juicefs-rw-b/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'cross-host close/reopen checksum mismatch B<-A'
 guest_exec "$sandbox_a" 'set -eu; printf rename > /mnt/juicefs-rw-a/rename.staging; mv -f /mnt/juicefs-rw-a/rename.staging /mnt/juicefs-rw-a/rename.final; test ! -e /mnt/juicefs-rw-a/rename.staging; test -s /mnt/juicefs-rw-a/rename.final' >/dev/null
@@ -829,6 +959,7 @@ else:
 PY
 '
 guest_exec "$sandbox_a" 'set -eu; rm /mnt/juicefs-rw-a/inode-quota/0; : > /mnt/juicefs-rw-a/inode-quota/recovered; test -f /mnt/juicefs-rw-a/inode-quota/recovered' >/dev/null
+guest_exec "$sandbox_a" 'set -eu; rm -rf /mnt/juicefs-rw-a/inode-quota; test ! -e /mnt/juicefs-rw-a/inode-quota' >/dev/null
 
 # Submit the checkpoint while both actual RW exports are still attached. The
 # host must quiesce and flush those writers as part of this operation; a client
@@ -845,6 +976,7 @@ start_checkpoint_writer "$sandbox_b" /mnt/juicefs-rw-b b; checkpoint_writer_b_st
 checkpoint_cut_a=$(checkpoint_writer_cut "$sandbox_a" /mnt/juicefs-rw-a a)
 checkpoint_cut_b=$(checkpoint_writer_cut "$sandbox_b" /mnt/juicefs-rw-b b)
 checkpoint_attachments=$(checkpoint_attachment_identity "$volume_id")
+append_ack "$(jq -cn --arg a "$checkpoint_cut_a" --arg b "$checkpoint_cut_b" --argjson attachments "$checkpoint_attachments" '{event:"checkpoint_cut",writer_a_cut:$a,writer_b_cut:$b,attachments:$attachments}')"
 jq -e --arg a "$sandbox_a" --arg b "$sandbox_b" '
   [ .[] | .sandbox_id ] | (index($a) != null and index($b) != null)
 ' <<<"$checkpoint_attachments" >/dev/null || die 'both generated RW attachments were not active immediately before checkpoint'
@@ -922,6 +1054,25 @@ wait_sandbox "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID"
 detach_fixture "$volume_id" "$sandbox_a" /mnt/juicefs-restart "$run_id-restart-detach"
 detach_fixture "$volume_id" "$sandbox_b" /mnt/juicefs-restart-b "$run_id-restart-detach-b"
 
+if (( local_mode )); then
+  # Local Development acceptance also covers the public pause/resume aliases;
+  # these are sandbox lifecycle commands, not volume operations. Their public
+  # responses are {id,state:"stopping"}; command IDs remain admin-only and are
+  # intentionally recorded as unavailable unless a future readback exposes it.
+  for guest in "$sandbox_a" "$sandbox_a_ro" "$sandbox_b" "$sandbox_ro"; do
+    pause_response=$(timed "pause_$guest" org_request -X POST "$api_base/v1/sandboxes/$guest/pause")
+    jq -e --arg guest "$guest" '.id == $guest and (.state == "stopping" or .state == "stopped")' <<<"$pause_response" >/dev/null || die "pause response had an unexpected sandbox lifecycle shape for $guest"
+    wait_sandbox_state "$guest" stopped
+    append_ack "$(jq -cn --arg guest "$guest" --arg state stopped '{event:"sandbox_pause",sandbox_id:$guest,state:$state,command_id_capture:"unavailable_public_contract"}')"
+    resume_response=$(timed "resume_$guest" org_request -X POST "$api_base/v1/sandboxes/$guest/resume")
+    jq -e --arg guest "$guest" '.id == $guest and (.state == "starting" or .state == "running")' <<<"$resume_response" >/dev/null || die "resume response had an unexpected sandbox lifecycle shape for $guest"
+    wait_sandbox_state "$guest" running
+    append_ack "$(jq -cn --arg guest "$guest" --arg state running '{event:"sandbox_resume",sandbox_id:$guest,state:$state,command_id_capture:"unavailable_public_contract"}')"
+    wait_sandbox "$guest" "$([[ "$guest" == "$sandbox_a" || "$guest" == "$sandbox_a_ro" ]] && printf '%s' "$PT_JUICEFS_E2E_HOST_A_ID" || printf '%s' "$PT_JUICEFS_E2E_HOST_B_ID")"
+  done
+fi
+
+if (( ! local_mode )); then
 # This is intentionally the canonical admin workflow trigger, not an invented
 # host restart endpoint. The control plane dispatches deploy-hosts.yml from
 # main; its health-gated host-agent restart must yield a fresh heartbeat with
@@ -946,6 +1097,7 @@ wait_canonical_host_roll "$PT_JUICEFS_E2E_HOST_B_ID" "$PT_JUICEFS_E2E_HOST_B_AGE
 [[ "$(guest_exec "$sandbox_b" 'mountpoint -q /mnt/juicefs-agent-roll-b; sha256sum /mnt/juicefs-agent-roll-b/b.txt | awk "{print \$1}"')" == "$agent_roll_sha_b" ]] || die 'fixture B attachment data/mount did not survive canonical host-agent roll'
 detach_fixture "$volume_id" "$sandbox_a" /mnt/juicefs-agent-roll-a "$run_id-agent-roll-detach-a"
 detach_fixture "$volume_id" "$sandbox_b" /mnt/juicefs-agent-roll-b "$run_id-agent-roll-detach-b"
+fi
 
 # Git normal clone/workspace, branch, checkpoint, merge, and expected conflict.
 # Guest workspaces deliberately expose only project files. The host keeps the

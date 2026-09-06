@@ -81,5 +81,64 @@ grep -Fq 'requires manual resolution' "$runner"
 grep -Fq 'state == "conflicted" and .conflict_code == "git_conflict"' "$runner"
 grep -Fq 'Development JuiceFS timing evidence' "$runner"
 grep -Fq 'never substitutes object_fuse' "$runner"
+grep -Fq -- '--execute-local-development' "$runner"
+grep -Fq "LOCAL_DEVELOPMENT_API='http://localhost:3002'" "$runner"
+grep -Fq 'PT_JUICEFS_E2E_LOCAL_DEVELOPMENT' "$runner"
+grep -Fq 'PT_JUICEFS_E2E_LOCAL_HOST_ALLOWLIST' "$runner"
+grep -Fq 'PT_JUICEFS_E2E_TASK_ID' "$runner"
+grep -Fq 'PT_JUICEFS_E2E_ACK_MANIFEST_FILE' "$runner"
+grep -Fq 'sandbox_a_ro' "$runner"
+grep -Fq 'pause/resume aliases' "$runner"
+grep -Fq 'No controlled PostgreSQL or S3 outage driver is provided' "$runner"
+grep -Fq 'ordering' "$runner"
+grep -Fq 'os.fsync(fd)' "$runner"
+grep -Fq 'event:"checkpoint_cut"' "$runner"
+grep -Fq 'splitlines(keepends=True)' "$runner"
+python3 - <<'PY'
+def valid(data, n):
+    lines = data.splitlines(keepends=True)
+    return len(lines) >= n and all(lines[i] == f'writer=a seq={i + 1}\n'.encode() for i in range(n))
+assert valid(b'writer=a seq=1\nwriter=a seq=2\n', 2)
+assert not valid(b'writer=a seq=1\nwriter=a seq=2', 2)
+assert not valid(b'writer=a seq=1\nwriter=a seq=9\n', 2)
+PY
+quota_cleanup_line=$(grep -n 'rm -rf /mnt/juicefs-rw-a/inode-quota' "$runner" | cut -d: -f1)
+checkpoint_submit_line=$(grep -n 'checkpoint_create org_request' "$runner" | cut -d: -f1)
+test "$quota_cleanup_line" -lt "$checkpoint_submit_line"
+mock_token=$(mktemp)
+chmod 600 "$mock_token"
+printf 'fixture-token\n' >"$mock_token"
+PT_JUICEFS_E2E_API_BASE=http://localhost:3002 PT_JUICEFS_E2E_LOCAL_DEVELOPMENT=1 \
+PT_JUICEFS_E2E_ORG_ID=org_juicefs_e2e_fixture PT_JUICEFS_E2E_EXPECTED_CP_SHA=0000000000000000000000000000000000000000 \
+PT_JUICEFS_E2E_HOST_A_ID=host_fixture_a PT_JUICEFS_E2E_HOST_B_ID=host_fixture_b \
+PT_JUICEFS_E2E_HOST_A_AGENT_SHA=0000000000000000000000000000000000000000 PT_JUICEFS_E2E_HOST_B_AGENT_SHA=0000000000000000000000000000000000000000 \
+PT_JUICEFS_E2E_HOST_A_FINGERPRINT=$(printf 'a%.0s' {1..64}) PT_JUICEFS_E2E_HOST_B_FINGERPRINT=$(printf 'b%.0s' {1..64}) \
+PT_JUICEFS_E2E_LOCAL_HOST_ALLOWLIST=host_fixture_a,host_fixture_b PT_JUICEFS_E2E_TASK_ID=jfs-local-fixture \
+PT_JUICEFS_E2E_PREFIX=platinum-dev PT_JUICEFS_E2E_TEMPLATE_A=fixture-a PT_JUICEFS_E2E_TEMPLATE_B=fixture-b \
+PT_JUICEFS_E2E_TOKEN_FILE="$mock_token" PT_JUICEFS_E2E_ACK_MANIFEST_FILE=/tmp/juicefs-local-fixture-ack.jsonl \
+  bash "$runner" --preflight-local-development >/dev/null
+existing_manifest=$(mktemp)
+printf 'prior-evidence\n' >"$existing_manifest"
+cp "$existing_manifest" "${existing_manifest}.before"
+set +e
+PT_JUICEFS_E2E_API_BASE=http://localhost:3002 PT_JUICEFS_E2E_LOCAL_DEVELOPMENT=1 PT_JUICEFS_E2E_ALLOW_EXECUTE=execute-development-juicefs-e2e \
+PT_JUICEFS_E2E_ORG_ID=org_juicefs_e2e_fixture PT_JUICEFS_E2E_EXPECTED_CP_SHA=0000000000000000000000000000000000000000 \
+PT_JUICEFS_E2E_HOST_A_ID=host_fixture_a PT_JUICEFS_E2E_HOST_B_ID=host_fixture_b PT_JUICEFS_E2E_HOST_A_AGENT_SHA=0000000000000000000000000000000000000000 PT_JUICEFS_E2E_HOST_B_AGENT_SHA=0000000000000000000000000000000000000000 \
+PT_JUICEFS_E2E_HOST_A_FINGERPRINT=$(printf 'a%.0s' {1..64}) PT_JUICEFS_E2E_HOST_B_FINGERPRINT=$(printf 'b%.0s' {1..64}) PT_JUICEFS_E2E_LOCAL_HOST_ALLOWLIST=host_fixture_a,host_fixture_b PT_JUICEFS_E2E_TASK_ID=jfs-local-fixture \
+PT_JUICEFS_E2E_PREFIX=platinum-dev PT_JUICEFS_E2E_TEMPLATE_A=fixture-a PT_JUICEFS_E2E_TEMPLATE_B=fixture-b PT_JUICEFS_E2E_TOKEN_FILE="$mock_token" PT_JUICEFS_E2E_ADMIN_TOKEN_FILE="$mock_token" PT_JUICEFS_E2E_ACK_MANIFEST_FILE="$existing_manifest" \
+  bash "$runner" --execute-local-development >/dev/null 2>&1
+test $? -ne 0
+set -e
+cmp -s "$existing_manifest" "${existing_manifest}.before"
+pause_fixture='{"id":"sbx_fixture","state":"stopping"}'
+resume_fixture='{"id":"sbx_fixture","state":"starting"}'
+jq -e '.id == "sbx_fixture" and .state == "stopping"' <<<"$pause_fixture" >/dev/null
+jq -e '.id == "sbx_fixture" and .state == "starting"' <<<"$resume_fixture" >/dev/null
+api_base=http://localhost:3002
+helper=$(sed -n '/^wait_sandbox_state()/,/^}/p' "$runner")
+state_file=$(mktemp)
+printf '0\n' >"$state_file"
+eval 'org_request() { state_index=$(cat "$state_file"); state_index=$((state_index + 1)); printf "%s\n" "$state_index" >"$state_file"; printf "{\"id\":\"sbx_fixture\",\"state\":\"%s\"}\n" "$([ "$state_index" -lt 2 ] && printf stopping || printf stopped)"; }; die() { exit 1; }; '"$helper"
+wait_sandbox_state sbx_fixture stopped
 python3 -c 'compile(open(__import__("sys").argv[1], encoding="utf-8").read(), __import__("sys").argv[1], "exec")' "$repo/verify/juicefs-development-storage-audit.py"
 printf 'juicefs-development-e2e-static: pass\n'
