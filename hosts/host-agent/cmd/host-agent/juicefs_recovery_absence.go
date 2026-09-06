@@ -22,15 +22,7 @@ import (
 
 var juicefsRecoveryAbsenceRoot = "/var/lib/platinum/juicefs/recovery-absence"
 var juicefsRecoveryAbsenceMu sync.Mutex
-var juicefsRecoveryAbsencePreflightCheck = juicefsRecoveryAbsencePreflight
 var juicefsRecoveryAbsenceWriteJSON = writeJuiceFSJSON
-
-// Test seams retain real host I/O defaults; only focused unit fixtures replace
-// them while exercising the public prove/freeze path.
-var juicefsRecoveryAbsenceConfig = juicefsConfigFromEnv
-var juicefsRecoveryAbsenceNamespace = validateJuiceFSNamespace
-var juicefsRecoveryAbsenceClientProbe = juicefsRuntimeClientProbe
-var juicefsRecoveryAbsenceRootGeneration = juicefsRootMountGeneration
 
 type juicefsRecoveryAbsenceRequest struct {
 	Action                 string `json:"action"`
@@ -382,27 +374,8 @@ func juicefsRecoveryAbsenceCancellationProjectionFits(s juicefsRecoveryAbsenceSt
 	return nil
 }
 
-// Called with recoveryAbsenceMu held, immediately before creating a new
-// durable attempt. Replays of an existing path reserve no additional slot.
-func juicefsRecoveryAbsenceReserveRecord() error {
-	entries, err := os.ReadDir(juicefsRecoveryAbsenceRoot)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return errors.New("recovery absence record directory is unavailable")
-	}
-	if len(entries) >= juicefsRecoveryAbsenceMaxRecords {
-		return errors.New("recovery absence record limit reached")
-	}
-	return nil
-}
-
-// juicefsRecoveryAbsenceCheckpointAbortEffectTransition is deliberately not a
-// runtime caller.  It durably advances only the small absence ledger after
-// rereading its current file under absenceMu.  A future abort path must retain
-// its abort/checkpoint/root locks around the corresponding checkpoint and
-// receipt writes; this helper never creates a runtime side effect.
+// Called with recoveryAbsenceMu held. It advances only a previously durable
+// runtime-abort ledger and never constructs recovery-absence authority.
 func juicefsRecoveryAbsenceCheckpointAbortEffectTransition(p juicefsRuntimeRecoverAbortRequest, stage string) (juicefsRecoveryAbsenceState, error) {
 	if p.validated() != nil || p.RecoveryAbsence == nil || (stage != "admitted" && stage != "issued" && stage != "succeeded") {
 		return juicefsRecoveryAbsenceState{}, errors.New("invalid checkpoint abort effect transition")
@@ -987,65 +960,11 @@ func juicefsRecoveryAbsencePerHostProofDigest(p juicefsRecoveryAbsenceRequest, b
 	return hex.EncodeToString(h[:])
 }
 
-// Preflight is side-effect free so a stale host/namespace/local incident never
-// closes the global admission fence. It is repeated after drain because the
-// current root/client authority is volatile.
-func juicefsRecoveryAbsencePreflight(p juicefsRecoveryAbsenceRequest) (juicefsConfig, error) {
-	c, err := juicefsRecoveryAbsenceConfig()
-	if err != nil || c.FilesystemUUID != p.FilesystemUUID || juicefsRecoveryAbsenceNamespace(c, p.NamespaceFingerprint) != nil {
-		return juicefsConfig{}, errors.New("recovery absence namespace unavailable")
-	}
-	if hostID == "" || hostID != p.ExecutingHostID {
-		return juicefsConfig{}, errors.New("recovery absence executing host mismatch")
-	}
-	var incident juicefsRootRecoveryIncidentState
-	if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.LocalIncidentID), &incident); err != nil || !juicefsRecoveryAbsenceLiveIncidentMatches(p, incident) {
-		return juicefsConfig{}, errors.New("recovery absence local incident mismatch")
-	}
-	return c, nil
-}
-
-// Requests carry public mount IDs while incidents retain root-only raw
-// mountinfo tuples. Project the durable historical fields once, reject an
-// unavailable projection, then compare the public tuple. Current-root witness
-// checks below remain raw and exact.
 func juicefsRecoveryAbsenceLiveIncidentMatches(p juicefsRecoveryAbsenceRequest, incident juicefsRootRecoveryIncidentState) bool {
 	previous, root := juicefsPublicRootGeneration(incident.PreviousRootGeneration), juicefsPublicRootGeneration(incident.RootGeneration)
 	return previous != "0" && root != "0" && incident.IncidentID == p.LocalIncidentID && incident.State == "required" && previous == p.PreviousRootGeneration && root == p.RootGeneration && incident.AgentGeneration == p.AgentGeneration
 }
 
-func juicefsRecoveryAbsenceMeasurementCurrent(p juicefsRecoveryAbsenceRequest, s juicefsRecoveryAbsenceState) error {
-	c, err := juicefsRecoveryAbsencePreflight(p)
-	if err != nil {
-		return err
-	}
-	owner, err := juicefsClosureAdmissionReadOwner(p.admissionOwner())
-	if err != nil || owner.Token != p.admissionToken() {
-		return errors.New("recovery absence admission fence is not durably held")
-	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil || strings.TrimSpace(string(boot)) != s.BootID || juicefsAgentRecoveryGeneration != s.CurrentAgentGeneration {
-		return errors.New("recovery absence boot or agent changed")
-	}
-	gen, err := juicefsRecoveryAbsenceRootGeneration(c)
-	if err != nil || gen != s.CurrentRootGeneration {
-		return errors.New("recovery absence root changed")
-	}
-	probe, err := juicefsRecoveryAbsenceClientProbe(c)
-	if err != nil || probe.ClientGeneration != s.CurrentClientGeneration || probe.FilesystemUUID != s.FilesystemUUID {
-		return errors.New("recovery absence client changed")
-	}
-	if juicefsRecoveryAbsenceCurrentInventoryMatches(s) != nil || juicefsClosureInventory(c) != nil {
-		return errors.New("recovery absence inventory changed")
-	}
-	return juicefsRecoveryAbsenceFinalWitnessLocked(c, p, s)
-}
-
-// juicefsRecoveryAbsenceCurrentInventoryMatches is the shared version-aware
-// remeasurement selector. Only a frozen v1 owner may normalize the validated
-// effect ledger; proved and v0 records retain byte-hash equality. Unknown
-// versions or an effect map outside its permitted lifecycle are corruption,
-// not a reason to fall back to a weaker comparison.
 func juicefsRecoveryAbsenceCurrentInventoryMatches(s juicefsRecoveryAbsenceState) error {
 	if s.State == "cancelled" {
 		if err := juicefsRecoveryAbsenceCancelledStateValid(s); err != nil {
@@ -1108,12 +1027,9 @@ func juicefsRecoveryAbsenceCurrentInventoryMatches(s juicefsRecoveryAbsenceState
 	}
 }
 
-// juicefsRecoveryAbsenceFinalWitnessLocked is the last check after an
-// expensive journal/physical scan and immediately before a frozen authority
-// can be consumed. Callers hold juicefsRootMountState: freeze takes it before
-// juicefsRecoveryAbsenceMu, and abort already holds it across its private
-// mutation. Taking root after absence would invert abort's root -> absence
-// ordering and can deadlock a concurrent abort/freeze.
+// juicefsRecoveryAbsenceFinalWitnessLocked is retained for runtime checkpoint
+// abort: callers hold juicefsRootMountState while verifying that the exact
+// historical absence receipt still matches the fenced root witness.
 func juicefsRecoveryAbsenceFinalWitnessLocked(c juicefsConfig, p juicefsRecoveryAbsenceRequest, s juicefsRecoveryAbsenceState) error {
 	if !juicefsRootMountState.fenced || juicefsRootMountState.recovering || juicefsRootMountState.incidentID != p.LocalIncidentID || juicefsRootMountState.generation != s.CurrentRootGeneration {
 		return errors.New("recovery absence active root fence changed during inventory")
@@ -1463,207 +1379,95 @@ func juicefsRecoveryAbsenceKnownState(kind, state string) bool {
 	}
 	return false
 }
-func juicefsRecoveryAbsence(p juicefsRecoveryAbsenceRequest) (map[string]any, error) {
+
+// juicefsRecoveryAbsenceCommand is the host-command boundary. New prove and
+// freeze requests are intentionally retired: they must fail before the legacy
+// implementation can reserve a record, close an admission owner, or write an
+// intent. Cancel remains available solely to retire an exact historical
+// record, and status is served independently from its durable receipt.
+func juicefsRecoveryAbsenceCommand(p juicefsRecoveryAbsenceRequest) (map[string]any, error) {
+	switch p.Action {
+	case "prove", "freeze":
+		return nil, errors.New("new JuiceFS recovery absence proof commands are disabled")
+	case "cancel":
+		return juicefsRecoveryAbsenceCancel(p)
+	default:
+		return nil, errors.New("unsupported JuiceFS recovery absence command")
+	}
+}
+
+// juicefsRecoveryAbsenceCancel is the retained historical-operation path. It
+// accepts only an exact cancellation of an already durable local intent; it
+// neither constructs proof state nor measures the current machine.
+func juicefsRecoveryAbsenceCancel(p juicefsRecoveryAbsenceRequest) (map[string]any, error) {
+	if p.Action != "cancel" {
+		return nil, errors.New("invalid recovery absence cancellation")
+	}
 	if err := p.valid(); err != nil {
 		return nil, err
 	}
-	// Abort holds root before it pins/uses absence authority. Freeze must take
-	// the same root -> absence order before its final post-scan CAS.
-	if p.Action == "freeze" {
-		juicefsRootMountState.Lock()
-		defer juicefsRootMountState.Unlock()
-	}
 	juicefsRecoveryAbsenceMu.Lock()
-	absenceLocked := true
-	defer func() {
-		if absenceLocked {
-			juicefsRecoveryAbsenceMu.Unlock()
-		}
-	}()
 	path := juicefsRecoveryAbsencePath(p.RoundID, p.Attempt)
 	var prior juicefsRecoveryAbsenceState
 	priorErr := readJuiceFSJSON(path, &prior)
-	if p.Action == "cancel" {
-		// Cancellation intentionally does not remeasure the root, client,
-		// namespace, or incident. It authenticates this host and the exact
-		// original tuple, then retires only an unconsumed local intent.
-		if hostID == "" || hostID != p.ExecutingHostID || priorErr != nil || !juicefsRecoveryAbsenceSameCancellationIntent(prior.juicefsRecoveryAbsenceRequest, p) {
-			return nil, errors.New("recovery absence cancellation does not match durable intent")
-		}
-		if prior.State == "cancelled" {
-			if err := juicefsRecoveryAbsenceCancelledStateValid(prior); err != nil {
-				return nil, err
-			}
-			if prior.CancelledFrom == "proved" {
-				owners, err := juicefsRecoveryAbsenceStoredOwners()
-				if err != nil || juicefsRecoveryAbsenceCancelledStateWithOwnersValid(prior, owners) != nil {
-					return nil, errors.New("recovery absence cancelled proof is invalid")
-				}
-			}
-			// A visible tombstone after a rename/directory-sync error is not a
-			// completed cancellation. Re-write the unchanged record so an exact
-			// retry repeats the record's own durable directory barrier before it
-			// can retire or release any admission owner.
-			if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := juicefsRecoveryAbsenceUnconsumedStateValid(prior); err != nil {
-				return nil, errors.New("recovery absence cancellation is not unconsumed")
-			}
-			if prior.State == "proved" {
-				owners, err := juicefsRecoveryAbsenceStoredOwners()
-				if err != nil || juicefsRecoveryAbsenceUnconsumedStateWithOwnersValid(prior, owners) != nil {
-					return nil, errors.New("recovery absence cancellation proof is invalid")
-				}
-			}
-			prior.State, prior.CancelledFrom = "cancelled", prior.State
-			prior.CancelledAt, prior.UpdatedAt = time.Now().UTC(), time.Now().UTC()
-			if err := juicefsRecoveryAbsenceCancellationProjectionFits(prior); err != nil {
-				return nil, err
-			}
-			// Do not infer this write's durability from a readback after an error.
-			// A retry will re-enter the exact tombstone path and finish retirement.
-			if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
-				return nil, err
-			}
-		}
+	// Cancellation intentionally does not remeasure the root, client,
+	// namespace, or incident. It authenticates this host and the exact
+	// original tuple, then retires only an unconsumed local intent.
+	if hostID == "" || hostID != p.ExecutingHostID || priorErr != nil || !juicefsRecoveryAbsenceSameCancellationIntent(prior.juicefsRecoveryAbsenceRequest, p) {
 		juicefsRecoveryAbsenceMu.Unlock()
-		absenceLocked = false
-		if err := juicefsRetireClosureAdmissionOwner(p.admissionOwner(), p.admissionToken()); err != nil {
-			return nil, err
-		}
-		r, err := juicefsRecoveryAbsenceCheckedReceipt(prior, false)
-		if err != nil {
-			return nil, err
-		}
-		r["liveAuthority"], r["cleanupPending"] = false, false
-		return r, nil
+		return nil, errors.New("recovery absence cancellation does not match durable intent")
 	}
-	if p.Action == "freeze" {
-		if priorErr != nil || !juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) || prior.FrozenAggregateDigest != "" && prior.FrozenAggregateDigest != p.FrozenAggregateDigest {
-			return nil, errors.New("recovery absence freeze does not match durable proof")
-		}
-		if prior.State == "frozen" {
-			return juicefsRecoveryAbsenceCheckedReceipt(prior, false)
-		}
-		if prior.State != "proved" {
-			return nil, errors.New("recovery absence freeze does not match durable proof")
-		}
-		unpin, err := juicefsClosureAdmissionPin(p.admissionOwner(), p.admissionToken())
-		if err != nil {
+	if prior.State == "cancelled" {
+		if err := juicefsRecoveryAbsenceCancelledStateValid(prior); err != nil {
+			juicefsRecoveryAbsenceMu.Unlock()
 			return nil, err
 		}
-		defer unpin()
-		if err := juicefsRecoveryAbsenceMeasurementCurrent(prior.juicefsRecoveryAbsenceRequest, prior); err != nil {
+		if prior.CancelledFrom == "proved" {
+			owners, err := juicefsRecoveryAbsenceStoredOwners()
+			if err != nil || juicefsRecoveryAbsenceCancelledStateWithOwnersValid(prior, owners) != nil {
+				juicefsRecoveryAbsenceMu.Unlock()
+				return nil, errors.New("recovery absence cancelled proof is invalid")
+			}
+		}
+		if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
+			juicefsRecoveryAbsenceMu.Unlock()
 			return nil, err
 		}
-		prior.FrozenAggregateDigest = p.FrozenAggregateDigest
-		prior.State = "frozen"
-		prior.FrozenAt = time.Now().UTC()
-		prior.UpdatedAt = prior.FrozenAt
-		if err := juicefsRecoveryAbsenceTerminalProjectionFits(prior); err != nil {
+	} else {
+		if err := juicefsRecoveryAbsenceUnconsumedStateValid(prior); err != nil {
+			juicefsRecoveryAbsenceMu.Unlock()
+			return nil, errors.New("recovery absence cancellation is not unconsumed")
+		}
+		if prior.State == "proved" {
+			owners, err := juicefsRecoveryAbsenceStoredOwners()
+			if err != nil || juicefsRecoveryAbsenceUnconsumedStateWithOwnersValid(prior, owners) != nil {
+				juicefsRecoveryAbsenceMu.Unlock()
+				return nil, errors.New("recovery absence cancellation proof is invalid")
+			}
+		}
+		prior.State, prior.CancelledFrom = "cancelled", prior.State
+		prior.CancelledAt, prior.UpdatedAt = time.Now().UTC(), time.Now().UTC()
+		if err := juicefsRecoveryAbsenceCancellationProjectionFits(prior); err != nil {
+			juicefsRecoveryAbsenceMu.Unlock()
 			return nil, err
 		}
 		if err := juicefsRecoveryAbsenceWriteJSON(path, prior); err != nil {
-			return nil, err
-		}
-		return juicefsRecoveryAbsenceCheckedReceipt(prior, true)
-	}
-	if priorErr == nil {
-		if prior.State == "frozen" && juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) {
-			return juicefsRecoveryAbsenceCheckedReceipt(prior, false)
-		}
-		if prior.State == "proved" && juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) {
-			return juicefsRecoveryAbsenceCheckedReceipt(prior, false)
-		}
-		if prior.State != "started" || !juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) {
-			return nil, errors.New("recovery absence durable intent conflicts")
-		}
-	} else if !os.IsNotExist(priorErr) {
-		return nil, errors.New("recovery absence receipt unreadable")
-	}
-	c, err := juicefsRecoveryAbsencePreflightCheck(p)
-	if err != nil {
-		return nil, err
-	}
-	if priorErr != nil {
-		if err := juicefsRecoveryAbsenceReserveRecord(); err != nil {
-			return nil, err
-		}
-		started := juicefsRecoveryAbsenceState{juicefsRecoveryAbsenceRequest: p, State: "started", UpdatedAt: time.Now().UTC()}
-		if err := juicefsRecoveryAbsenceWriteJSON(path, started); err != nil {
+			juicefsRecoveryAbsenceMu.Unlock()
 			return nil, err
 		}
 	}
-	// Do not hold absenceMu while the owner close drains existing admissions.
-	// An already admitted path may need the root fence before it can leave;
-	// freeze intentionally takes root -> absence, so retaining absence here
-	// would turn that ordinary drain into a root/absence cycle.
 	juicefsRecoveryAbsenceMu.Unlock()
-	absenceLocked = false
-	if err := juicefsCloseClosureAdmissionOwner(p.admissionOwner(), p.admissionToken()); err != nil {
+	if err := juicefsRetireClosureAdmissionOwner(p.admissionOwner(), p.admissionToken()); err != nil {
 		return nil, err
 	}
-	juicefsRecoveryAbsenceMu.Lock()
-	absenceLocked = true
-	if err := readJuiceFSJSON(path, &prior); err != nil || !juicefsRecoveryAbsenceSameProofIntent(prior.juicefsRecoveryAbsenceRequest, p) {
-		return nil, errors.New("recovery absence durable intent changed while closing admission")
-	}
-	if prior.State == "frozen" || prior.State == "proved" {
-		return juicefsRecoveryAbsenceCheckedReceipt(prior, false)
-	}
-	if prior.State != "started" {
-		return nil, errors.New("recovery absence durable intent changed while closing admission")
-	}
-	c, err = juicefsRecoveryAbsencePreflightCheck(p)
+	r, err := juicefsRecoveryAbsenceCheckedReceipt(prior, false)
 	if err != nil {
 		return nil, err
 	}
-	counts, entries, checkpointDeclarations, baselineAbortReceipts, quotaDeclarations, quotaBaselines, gitQuotaDeclarations, gitQuotaBaselines, rootTransportDeclarations, rootTransportBaselines, inv, err := juicefsRecoveryAbsenceInventoryWithQuotaGitAndRootTransportDeclarations()
-	if err != nil {
-		return nil, err
-	}
-	if err := juicefsClosureInventory(c); err != nil {
-		return nil, err
-	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return nil, errors.New("recovery absence boot unavailable")
-	}
-	probe, err := juicefsRecoveryAbsenceClientProbe(c)
-	if err != nil {
-		return nil, errors.New("recovery absence current client unavailable")
-	}
-	gen, err := juicefsRecoveryAbsenceRootGeneration(c)
-	if err != nil {
-		return nil, err
-	}
-	// This is the only version-1 admission point. Existing proved/frozen
-	// records are never upgraded: a replay keeps their historical version and
-	// therefore cannot gain post-freeze effect authority.
-	s := juicefsRecoveryAbsenceState{juicefsRecoveryAbsenceRequest: p, State: "proved", BootID: strings.TrimSpace(string(boot)), CurrentAgentGeneration: juicefsAgentRecoveryGeneration, CurrentRootGeneration: gen, CurrentClientGeneration: probe.ClientGeneration, InventoryDigest: inv, InventoryCounts: counts, InventoryEntries: entries, CheckpointDeclarations: checkpointDeclarations, QuotaDeclarationVersion: 1, QuotaDeclarations: quotaDeclarations, QuotaDeclarationBaselines: quotaBaselines, GitQuotaDeclarationVersion: 1, GitQuotaDeclarations: gitQuotaDeclarations, GitQuotaDeclarationBaselines: gitQuotaBaselines, RootTransportDeclarationVersion: 1, RootTransportDeclarations: rootTransportDeclarations, RootTransportDeclarationBaselines: rootTransportBaselines, PerHostProofDigest: juicefsRecoveryAbsencePerHostProofDigest(p, strings.TrimSpace(string(boot)), juicefsAgentRecoveryGeneration, gen, probe.ClientGeneration, inv), CheckpointAbortEffectVersion: juicefsRecoveryAbsenceCheckpointAbortEffectVersion, BaselineAbortReceipts: baselineAbortReceipts, CheckpointAbortEffects: map[string]juicefsRecoveryAbsenceAbortEffect{}, UpdatedAt: time.Now().UTC()}
-	if err := juicefsRecoveryAbsenceValidateQuotaDeclarationBaseline(s); err != nil {
-		return nil, err
-	}
-	if err := juicefsRecoveryAbsenceValidateGitQuotaDeclarationBaseline(s); err != nil {
-		return nil, err
-	}
-	if err := juicefsRecoveryAbsenceValidateRootTransportDeclarationBaseline(s); err != nil {
-		return nil, err
-	}
-	if err := juicefsRecoveryAbsenceTerminalProjectionFits(s); err != nil {
-		return nil, err
-	}
-	if err := juicefsRecoveryAbsenceWriteJSON(path, s); err != nil {
-		return nil, err
-	}
-	return juicefsRecoveryAbsenceCheckedReceipt(s, true)
+	r["liveAuthority"], r["cleanupPending"] = false, false
+	return r, nil
 }
 
-// Status never measures the machine and never reopens an authority.  A host
-// that rebooted after freezing returns the historical receipt only; a new
-// prove/freeze tuple is required before pre-repair work can use it.
 func juicefsRecoveryAbsenceStatus(operationID, roundID, attempt string) (map[string]any, error) {
 	if validateSharedID("operation_id", operationID) != nil || validateSharedID("round_id", roundID) != nil || validateSharedID("attempt", attempt) != nil {
 		return nil, errors.New("invalid recovery absence status identity")

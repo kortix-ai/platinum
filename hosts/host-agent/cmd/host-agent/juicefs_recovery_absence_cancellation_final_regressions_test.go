@@ -29,7 +29,7 @@ func TestJuiceFSRecoveryAbsenceAcquiredCancellationReplayPreservesLaterMemoryFen
 		}
 		return writeJuiceFSJSON(path, value)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("cancellation accepted a failed completion write")
 	}
 	if !completionFailed {
@@ -60,7 +60,7 @@ func TestJuiceFSRecoveryAbsenceAcquiredCancellationReplayPreservesLaterMemoryFen
 		t.Fatal("failed unrelated close did not retain its memory fence")
 	}
 
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatalf("old cancellation replay: %v", err)
 	}
 	if _, err := juicefsClosureAdmissionBegin(); err == nil {
@@ -77,7 +77,7 @@ func TestJuiceFSRecoveryAbsenceAcquiredCancellationReplayPreservesLaterMemoryFen
 func TestJuiceFSRecoveryAbsenceCompletedCancellationStatusSurvivesLaterClosedMarker(t *testing.T) {
 	p := recoveryAbsenceCancellationFixture(t)
 	writeStartedRecoveryAbsence(t, p)
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatal(err)
 	}
 	if err := juicefsCloseClosureAdmissionOwner("closure_later_marker", "other-token"); err != nil {
@@ -109,7 +109,7 @@ func TestJuiceFSRecoveryAbsenceCancellationStatusReportsPendingUntilSyncRetry(t 
 		}
 		return juicefsClosureAdmissionSyncDir(path)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("cancellation accepted a failed owner-directory barrier")
 	}
 	if !failed {
@@ -121,7 +121,7 @@ func TestJuiceFSRecoveryAbsenceCancellationStatusReportsPendingUntilSyncRetry(t 
 	}
 
 	juicefsClosureAdmissionSync = juicefsClosureAdmissionSyncDir
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatalf("exact cancellation retry: %v", err)
 	}
 	status, err = juicefsRecoveryAbsenceStatus(p.OperationID, p.RoundID, p.Attempt)
@@ -154,7 +154,7 @@ func TestJuiceFSRecoveryAbsenceAcquiredCancellationPostRenameCompletionRetry(t *
 		}
 		return writeJuiceFSJSON(path, value)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("cancellation accepted a post-rename completion error")
 	}
 	if !completionFailed {
@@ -176,7 +176,7 @@ func TestJuiceFSRecoveryAbsenceAcquiredCancellationPostRenameCompletionRetry(t *
 	}
 
 	juicefsClosureAdmissionWriteJSON = writeJuiceFSJSON
-	if got, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil || got["state"] != "cancelled" || got["liveAuthority"] != false || got["cleanupPending"] != false {
+	if got, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil || got["state"] != "cancelled" || got["liveAuthority"] != false || got["cleanupPending"] != false {
 		t.Fatalf("post-rename exact retry = %#v, %v", got, err)
 	}
 	status, err = juicefsRecoveryAbsenceStatus(p.OperationID, p.RoundID, p.Attempt)

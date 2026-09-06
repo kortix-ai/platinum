@@ -1,8 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import type postgres from 'postgres';
-import { admitJuicefsFilesystemRecoveryMaintenance } from './juicefsRecoveryMaintenance';
-import { collectJuicefsRecoveryAbsenceCompletion, issueJuicefsRecoveryAbsenceProve } from './juicefsRecoveryAbsenceCollector';
+import { collectJuicefsRecoveryAbsenceCompletion } from './juicefsRecoveryAbsenceCollector';
 import { certifyJuicefsFilesystemRecoveryHeartbeatIntake, juicefsFilesystemRecoveryHeartbeatIntakeToken, recordJuicefsFilesystemRecoveryIncident, sealJuicefsFilesystemRecoveryRound } from './juicefsQuotaRecovery';
 import type { JuicefsRecoveryAbsenceReceipt, JuicefsRecoveryAbsenceRequest } from './juicefsRecoveryAbsenceEvidence';
 import { DB_READY, intPg } from './test/integration';
@@ -19,8 +18,8 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const collectorOptIn = process.env.PT_ABSENCE_COLLECTOR_DB_TEST === '1';
 const collectorUrl = process.env.DATABASE_URL ?? '';
 let collectorTarget = false;
-try { const parsed = new URL(collectorUrl); collectorTarget = parsed.hostname === '127.0.0.1' && parsed.port === '5432' && parsed.pathname === '/platinum_absence_collector_v2_20260907'; } catch { /* explicit guard below */ }
-if (collectorOptIn && !collectorTarget) throw new Error('PT_ABSENCE_COLLECTOR_DB_TEST requires the dedicated platinum_absence_collector_v2_20260907 loopback database');
+try { const parsed = new URL(collectorUrl); collectorTarget = parsed.hostname === '127.0.0.1' && parsed.port === '5432' && /^\/platinum_ci_absence_disarm_20260907_[a-z]+$/.test(parsed.pathname); } catch { /* explicit guard below */ }
+if (collectorOptIn && !collectorTarget) throw new Error('PT_ABSENCE_COLLECTOR_DB_TEST requires an explicit platinum_ci_absence_disarm_20260907_* loopback database');
 const COLLECTOR_DB_READY = DB_READY && collectorOptIn && collectorTarget;
 
 function incident(incidentId: string) {
@@ -66,9 +65,31 @@ async function prepared() {
   expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
   const [round] = await pg`SELECT id,enrolled_fleet_digest,participant_set_digest,obligation_set_digest,recovery_lease_id,global_incident_id FROM juicefs_filesystem_recovery_rounds WHERE state='sealed'`;
   expect(round).toBeTruthy();
-  await admitJuicefsFilesystemRecoveryMaintenance(round!.id);
   const request: JuicefsRecoveryAbsenceRequest = { action:'prove', operationId:id('operation'), attempt:'1', roundId:round!.id, fleetDigest:round!.enrolled_fleet_digest, participantDigest:round!.participant_set_digest, obligationDigest:round!.obligation_set_digest, frozenAggregateDigest:'', globalIncidentId:round!.global_incident_id, localIncidentId:local.incidentId, sourceHostId:hostA, recoveryLeaseId:round!.recovery_lease_id, executingHostId:hostA, previousRootGeneration:local.previousRootGeneration, rootGeneration:local.rootGeneration, agentGeneration:local.agentGeneration, namespaceFingerprint:fingerprint, filesystemUuid };
   return { local, request };
+}
+type LegacyAttempt = { commandId: string; attemptId: string };
+const canonicalJson = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
+  return JSON.stringify(value);
+};
+// This is fixture setup for an attempt issued by a prior CP version. New CP
+// code deliberately has no producer for these rows; collector assertions below
+// continue to exercise their authenticated, immutable completion semantics.
+async function seedLegacyAbsenceAttempt(input: { roundId: string; hostId: string; operationId: string; attempt: string; expectedRequest: JuicefsRecoveryAbsenceRequest }): Promise<LegacyAttempt> {
+  const [participant] = await pg`SELECT id FROM juicefs_filesystem_recovery_participants WHERE host_id=${input.hostId} AND global_incident_id=${input.expectedRequest.globalIncidentId} AND recovery_lease_id=${input.expectedRequest.recoveryLeaseId} AND local_incident_id=${input.expectedRequest.localIncidentId}`;
+  if (!participant) throw new Error('legacy fixture participant is unavailable');
+  let [member] = await pg`SELECT id FROM juicefs_filesystem_recovery_maintenance_members WHERE round_id=${input.roundId} AND host_id=${input.hostId}`;
+  if (!member) {
+    member = { id: id('legacy_member') };
+    await pg`INSERT INTO juicefs_filesystem_recovery_maintenance_members(id,round_id,host_id,state) VALUES (${member.id},${input.roundId},${input.hostId},'active')`;
+  }
+  const commandId = id('legacy_command'), attemptId = id('legacy_attempt');
+  const snapshot = { quota: [], git: [], root: [] };
+  await pg`INSERT INTO host_commands(id,host_id,sandbox_id,op,payload,status,visibility_timeout_s,max_attempts) VALUES (${commandId},${input.hostId},null,'volume.juicefs_recovery_absence',${pg.json(input.expectedRequest)},'pending',1800,1)`;
+  await pg`INSERT INTO juicefs_filesystem_recovery_evidence_attempts(id,namespace,round_id,host_id,participant_id,maintenance_member_id,command_id,operation_id,attempt,expected_request,request_hash,obligation_snapshot,obligation_snapshot_hash) VALUES (${attemptId},'development',${input.roundId},${input.hostId},${participant.id},${member.id},${commandId},${input.operationId},${input.attempt},${pg.json(input.expectedRequest)},${hash(canonicalJson(input.expectedRequest))},${pg.json(snapshot)},${hash(canonicalJson(snapshot))})`;
+  return { commandId, attemptId };
 }
 function receipt(request: JuicefsRecoveryAbsenceRequest, overrides: Partial<JuicefsRecoveryAbsenceReceipt> = {}): JuicefsRecoveryAbsenceReceipt {
   const empty = hash('');
@@ -81,9 +102,7 @@ function receipt(request: JuicefsRecoveryAbsenceRequest, overrides: Partial<Juic
 
 test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its valid JSONB round trip without changing recovery authority', async () => {
   const { request } = await prepared();
-  const issued = await issueJuicefsRecoveryAbsenceProve({ roundId:request.roundId, hostId:hostA, operationId:request.operationId, attempt:request.attempt, expectedRequest:request });
-  expect(issued.replay).toBe(false);
-  expect(await issueJuicefsRecoveryAbsenceProve({ roundId:request.roundId, hostId:hostA, operationId:request.operationId, attempt:request.attempt, expectedRequest:request })).toEqual({ ...issued, replay:true });
+  const issued = await seedLegacyAbsenceAttempt({ roundId:request.roundId, hostId:hostA, operationId:request.operationId, attempt:request.attempt, expectedRequest:request });
   const [command] = await pg`SELECT payload,status,finished_at,result FROM host_commands WHERE id=${issued.commandId}`;
   expect(command).toMatchObject({ status:'pending', finished_at:null });
   // JSONB has sorted object keys; this is the production-shaped round trip
@@ -101,7 +120,7 @@ test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its vali
   // The disposition shape is an explicit all-null or all-nonnull invariant;
   // raw SQL must not be able to leave an attempt half-disposed.
   const openRequest = { ...request, operationId:id('raw_sql_open_attempt') };
-  const open = await issueJuicefsRecoveryAbsenceProve({ roundId:openRequest.roundId, hostId:hostA, operationId:openRequest.operationId, attempt:openRequest.attempt, expectedRequest:openRequest });
+  const open = await seedLegacyAbsenceAttempt({ roundId:openRequest.roundId, hostId:hostA, operationId:openRequest.operationId, attempt:openRequest.attempt, expectedRequest:openRequest });
   await sqlRejects(pg`UPDATE juicefs_filesystem_recovery_evidence_attempts SET first_disposition='rejected' WHERE id=${open.attemptId}`);
   expect(await pg`SELECT first_disposition,first_response_hash,first_submission_id,completed_at FROM juicefs_filesystem_recovery_evidence_attempts WHERE id=${open.attemptId}` as any[]).toEqual([{ first_disposition:null,first_response_hash:null,first_submission_id:null,completed_at:null }]);
 
@@ -109,7 +128,7 @@ test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its vali
   // partially populated terminal arm with a NULL disposition. The new attempt
   // has no submission trigger event, so this specifically exercises the CHECK.
   const checkRequest = { ...request, operationId:id('raw_sql_check_attempt') };
-  const checkAttempt = await issueJuicefsRecoveryAbsenceProve({ roundId:checkRequest.roundId, hostId:hostA, operationId:checkRequest.operationId, attempt:checkRequest.attempt, expectedRequest:checkRequest });
+  const checkAttempt = await seedLegacyAbsenceAttempt({ roundId:checkRequest.roundId, hostId:hostA, operationId:checkRequest.operationId, attempt:checkRequest.attempt, expectedRequest:checkRequest });
   await sqlRejects(pg`UPDATE juicefs_filesystem_recovery_evidence_attempts SET first_response_hash=${'b'.repeat(64)},first_submission_id=${submission!.id},completed_at=now() WHERE id=${checkAttempt.attemptId}`);
   expect(await pg`SELECT first_disposition,first_response_hash,first_submission_id,completed_at FROM juicefs_filesystem_recovery_evidence_attempts WHERE id=${checkAttempt.attemptId}` as any[]).toEqual([{ first_disposition:null,first_response_hash:null,first_submission_id:null,completed_at:null }]);
 
@@ -133,24 +152,9 @@ test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its vali
   const [epoch] = await pg`SELECT state,completed_at FROM juicefs_filesystem_recovery_epochs WHERE namespace='development'`;
   expect(round).toMatchObject({ state:'sealed',work_issued_at:null }); expect(epoch).toMatchObject({ state:'quiescing',completed_at:null });
 
-  // Issuance learns no tuple from a response. Every CP-owned identity is
-  // compared to the sealed epoch/participant, before another command exists.
-  const changes: Array<Partial<JuicefsRecoveryAbsenceRequest>> = [
-    { fleetDigest:'d'.repeat(64) }, { participantDigest:'e'.repeat(64) }, { obligationDigest:'f'.repeat(64) },
-    { globalIncidentId:id('other_incident') }, { localIncidentId:id('other_local') }, { sourceHostId:hostB }, { recoveryLeaseId:id('other_lease') },
-    { previousRootGeneration:'20' }, { rootGeneration:'21' }, { agentGeneration:'22' }, { namespaceFingerprint:'d'.repeat(64) }, { filesystemUuid:'550e8400-e29b-41d4-a716-446655440099' },
-  ];
-  const [attemptsBeforeChanges] = await pg`SELECT count(*)::int AS count FROM juicefs_filesystem_recovery_evidence_attempts`;
-  for (const change of changes) {
-    const changed = { ...request, ...change, operationId:id('operation') };
-    await expect(issueJuicefsRecoveryAbsenceProve({ roundId:changed.roundId, hostId:hostA, operationId:changed.operationId, attempt:changed.attempt, expectedRequest:changed })).rejects.toThrow();
-  }
-  const [attemptsAfterChanges] = await pg`SELECT count(*)::int AS count FROM juicefs_filesystem_recovery_evidence_attempts`;
-  expect(attemptsAfterChanges!.count).toBe(attemptsBeforeChanges!.count);
-
   // First rejection is terminal too: a later correct proof cannot revise it.
   const rejectedRequest = { ...request, operationId:id('rejected_operation') };
-  const rejected = await issueJuicefsRecoveryAbsenceProve({ roundId:rejectedRequest.roundId, hostId:hostA, operationId:rejectedRequest.operationId, attempt:rejectedRequest.attempt, expectedRequest:rejectedRequest });
+  const rejected = await seedLegacyAbsenceAttempt({ roundId:rejectedRequest.roundId, hostId:hostA, operationId:rejectedRequest.operationId, attempt:rejectedRequest.attempt, expectedRequest:rejectedRequest });
   const privateMarker = `not_persisted_${suffix}`;
   const malformed = { ...receipt(rejectedRequest), privateMarker };
   expect(await collectJuicefsRecoveryAbsenceCompletion({ authenticatedHostId:hostA, commandId:rejected.commandId, status:'done', result:malformed, rawResponseHash:hash(JSON.stringify(malformed)) })).toEqual({ handled:true, acknowledgement:'recorded', outcome:'rejected' });
@@ -162,7 +166,7 @@ test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its vali
   // Two differing arrivals serialize on the attempt. Exactly one consumes the
   // first ordinal; neither can re-open the other response's terminal state.
   const raceRequest = { ...request, operationId:id('race_operation') };
-  const race = await issueJuicefsRecoveryAbsenceProve({ roundId:raceRequest.roundId, hostId:hostA, operationId:raceRequest.operationId, attempt:raceRequest.attempt, expectedRequest:raceRequest });
+  const race = await seedLegacyAbsenceAttempt({ roundId:raceRequest.roundId, hostId:hostA, operationId:raceRequest.operationId, attempt:raceRequest.attempt, expectedRequest:raceRequest });
   const raceA = { ...receipt(raceRequest), privateMarker:'race_a' }, raceB = { ...receipt(raceRequest), privateMarker:'race_b' };
   const raced = await Promise.all([
     collectJuicefsRecoveryAbsenceCompletion({ authenticatedHostId:hostA, commandId:race.commandId, status:'done', result:raceA, rawResponseHash:hash(JSON.stringify(raceA)) }),
@@ -174,7 +178,7 @@ test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its vali
   // Eight durable hashes are the hard ceiling; known hashes remain readable at
   // the cap while a ninth distinct submission is not retained.
   const capRequest = { ...request, operationId:id('cap_operation') };
-  const capped = await issueJuicefsRecoveryAbsenceProve({ roundId:capRequest.roundId, hostId:hostA, operationId:capRequest.operationId, attempt:capRequest.attempt, expectedRequest:capRequest });
+  const capped = await seedLegacyAbsenceAttempt({ roundId:capRequest.roundId, hostId:hostA, operationId:capRequest.operationId, attempt:capRequest.attempt, expectedRequest:capRequest });
   const capResults = Array.from({ length:8 }, (_, index) => ({ ...receipt(capRequest), privateMarker:`cap_${index}` }));
   for (const value of capResults) await collectJuicefsRecoveryAbsenceCompletion({ authenticatedHostId:hostA, commandId:capped.commandId, status:'done', result:value, rawResponseHash:hash(JSON.stringify(value)) });
   expect(await pg`SELECT ordinal FROM juicefs_filesystem_recovery_evidence_submissions WHERE attempt_id=${capped.attemptId} ORDER BY ordinal`).toHaveLength(8);
@@ -184,7 +188,7 @@ test.skipIf(!COLLECTOR_DB_READY)('issues a CP-owned request and accepts its vali
 
   for (const [status, result] of [['failed', undefined], ['retryable', undefined], ['done', undefined]] as const) {
     const failedRequest = { ...request, operationId:id(`${status}_operation`) };
-    const failed = await issueJuicefsRecoveryAbsenceProve({ roundId:failedRequest.roundId, hostId:hostA, operationId:failedRequest.operationId, attempt:failedRequest.attempt, expectedRequest:failedRequest });
+    const failed = await seedLegacyAbsenceAttempt({ roundId:failedRequest.roundId, hostId:hostA, operationId:failedRequest.operationId, attempt:failedRequest.attempt, expectedRequest:failedRequest });
     expect(await collectJuicefsRecoveryAbsenceCompletion({ authenticatedHostId:hostA, commandId:failed.commandId, status, result, rawResponseHash:hash(`${status}_missing_result`) })).toEqual({ handled:true, acknowledgement:'recorded', outcome:'rejected' });
   }
 

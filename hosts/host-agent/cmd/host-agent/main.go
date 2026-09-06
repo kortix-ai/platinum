@@ -4831,7 +4831,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "invalid JuiceFS recovery absence payload"
 			break
 		}
-		r, err := juicefsRecoveryAbsence(p)
+		r, err := juicefsRecoveryAbsenceCommand(p)
 		if err != nil {
 			juicefsOperationErr, errMsg = err, err.Error()
 		} else {

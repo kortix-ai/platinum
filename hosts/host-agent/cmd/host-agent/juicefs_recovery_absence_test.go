@@ -696,7 +696,7 @@ func TestJuiceFSRecoveryAbsenceFreezeAndStatusRequireExactImmutableIntent(t *tes
 	}
 	changed := frozen
 	changed.LocalIncidentID = "other-local-incident"
-	if _, err := juicefsRecoveryAbsence(changed); err == nil {
+	if _, err := juicefsRecoveryAbsenceCommand(changed); err == nil {
 		t.Fatal("changed local incident replay unexpectedly accepted")
 	}
 }
@@ -980,65 +980,5 @@ func TestJuiceFSRecoveryAbsenceRejectsRemountAfterInventoryBeforeAuthorityUse(t 
 	}
 	if entries, err := os.ReadDir(juicefsRuntimeRecoverAbortStateRoot); err != nil || len(entries) != 0 {
 		t.Fatalf("failed final witness check wrote runtime abort evidence: entries=%#v err=%v", entries, err)
-	}
-}
-
-func TestJuiceFSRecoveryAbsenceProveDrainsWithoutBlockingFreezeRootOrder(t *testing.T) {
-	oldAbsenceRoot, oldAdmissionRoot, oldPreflight, oldHook := juicefsRecoveryAbsenceRoot, juicefsClosureAdmissionRoot, juicefsRecoveryAbsencePreflightCheck, juicefsClosureAdmissionAfterMemoryClose
-	juicefsRecoveryAbsenceRoot, juicefsClosureAdmissionRoot = t.TempDir(), t.TempDir()
-	juicefsRecoveryAbsencePreflightCheck = func(juicefsRecoveryAbsenceRequest) (juicefsConfig, error) { return juicefsConfig{}, nil }
-	juicefsClosureAdmission.Lock()
-	oldClosed, oldActive, oldPins := juicefsClosureAdmission.closed, juicefsClosureAdmission.active, juicefsClosureAdmission.pins
-	juicefsClosureAdmission.closed, juicefsClosureAdmission.active, juicefsClosureAdmission.pins = false, 0, nil
-	juicefsClosureAdmission.Unlock()
-	t.Cleanup(func() {
-		juicefsRecoveryAbsenceRoot, juicefsClosureAdmissionRoot, juicefsRecoveryAbsencePreflightCheck, juicefsClosureAdmissionAfterMemoryClose = oldAbsenceRoot, oldAdmissionRoot, oldPreflight, oldHook
-		juicefsClosureAdmission.Lock()
-		juicefsClosureAdmission.closed, juicefsClosureAdmission.active, juicefsClosureAdmission.pins = oldClosed, oldActive, oldPins
-		juicefsClosureAdmission.Unlock()
-	})
-	leave, err := juicefsClosureAdmissionBegin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	enteredClose := make(chan struct{})
-	juicefsClosureAdmissionAfterMemoryClose = func() { close(enteredClose) }
-	prove := testRecoveryAbsenceRequest("prove")
-	proveDone := make(chan error, 1)
-	go func() {
-		_, err := juicefsRecoveryAbsence(prove)
-		proveDone <- err
-	}()
-	select {
-	case <-enteredClose:
-	case <-time.After(time.Second):
-		t.Fatal("prove did not reach the admission drain")
-	}
-	freeze := prove
-	freeze.Action = "freeze"
-	freezeDone := make(chan error, 1)
-	go func() {
-		_, err := juicefsRecoveryAbsence(freeze)
-		freezeDone <- err
-	}()
-	// Freeze holds root then needs absence. It must reach the durable started
-	// state before the admitted operation leaves; the old prove-held absenceMu
-	// blocked here, forming the root/absence drain cycle.
-	select {
-	case err := <-freezeDone:
-		if err == nil {
-			t.Fatal("freeze accepted an unproved absence authority")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("freeze blocked behind prove admission drain")
-	}
-	leave()
-	select {
-	case err := <-proveDone:
-		if err == nil {
-			t.Fatal("prove unexpectedly passed without a complete inventory fixture")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("prove did not finish after admitted operation left")
 	}
 }

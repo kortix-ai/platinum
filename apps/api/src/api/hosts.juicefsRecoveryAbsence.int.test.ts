@@ -4,6 +4,7 @@
 // mutate ambient production/development data.
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { DB_READY, intPg } from '../test/integration';
@@ -15,11 +16,6 @@ import {
   recordJuicefsFilesystemRecoveryIncident,
   sealJuicefsFilesystemRecoveryRound,
 } from '../juicefsQuotaRecovery';
-import { admitJuicefsFilesystemRecoveryMaintenance } from '../juicefsRecoveryMaintenance';
-import {
-  issueJuicefsRecoveryAbsenceProve,
-  type JuicefsRecoveryAbsenceProveIssueResult,
-} from '../juicefsRecoveryAbsenceCollector';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let hostA = '';
@@ -42,12 +38,12 @@ try {
   const parsed = new URL(routeDbUrl);
   routeDbTarget = parsed.hostname === '127.0.0.1'
     && parsed.port === '5432'
-    && parsed.pathname === '/platinum_absence_route_v2_20260907';
+    && /^\/platinum_ci_absence_disarm_20260907_[a-z]+$/.test(parsed.pathname);
 } catch {
   // The explicit guard below remains fail-closed for an unparsable URL.
 }
 if (routeDbOptIn && !routeDbTarget) {
-  throw new Error('PT_ABSENCE_ROUTE_DB_TEST requires the dedicated platinum_absence_route_v2_20260907 loopback database');
+  throw new Error('PT_ABSENCE_ROUTE_DB_TEST requires an explicit platinum_ci_absence_disarm_20260907_* loopback database');
 }
 const ROUTE_DB_READY = DB_READY && routeDbOptIn && routeDbTarget;
 const routeDbTest = (name: string, fn: () => void | Promise<void>) => test.skipIf(!ROUTE_DB_READY)(name, fn);
@@ -127,15 +123,31 @@ async function prepareCertifiedRecoveryParent(): Promise<void> {
   fleetDigest = round!.enrolled_fleet_digest;
   participantDigest = round!.participant_set_digest;
   obligationDigest = round!.obligation_set_digest;
-  expect(await admitJuicefsFilesystemRecoveryMaintenance(roundId)).toMatchObject({ roundId, replay: false });
 }
 
-async function issue(hostId = hostA): Promise<JuicefsRecoveryAbsenceProveIssueResult> {
+type LegacyAttempt = { commandId: string; attemptId: string; replay: boolean };
+const canonicalJson = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
+  return JSON.stringify(value);
+};
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+async function issue(hostId = hostA): Promise<LegacyAttempt> {
   const request = expectedRequest(hostId);
-  return issueJuicefsRecoveryAbsenceProve({
-    roundId, hostId, operationId: request.operationId, attempt: request.attempt,
-    expectedRequest: request,
-  });
+  const [participant] = await pg!`SELECT id FROM juicefs_filesystem_recovery_participants WHERE host_id=${hostId} AND global_incident_id=${request.globalIncidentId} AND recovery_lease_id=${request.recoveryLeaseId} AND local_incident_id=${request.localIncidentId}`;
+  if (!participant) throw new Error('legacy fixture participant is unavailable');
+  let [member] = await pg!`SELECT id FROM juicefs_filesystem_recovery_maintenance_members WHERE round_id=${roundId} AND host_id=${hostId}`;
+  if (!member) {
+    member = { id: id('legacy-member') };
+    await pg!`INSERT INTO juicefs_filesystem_recovery_maintenance_members(id,round_id,host_id,state) VALUES (${member.id},${roundId},${hostId},'active')`;
+  }
+  const commandId = id('legacy-command'), attemptId = id('legacy-attempt');
+  const snapshot = { quota: [], git: [], root: [] };
+  // Test-only replay of a legacy CP-issued attempt: production no longer
+  // creates these rows, but its completion route must keep consuming them.
+  await pg!`INSERT INTO host_commands(id,host_id,sandbox_id,op,payload,status,visibility_timeout_s,max_attempts) VALUES (${commandId},${hostId},null,'volume.juicefs_recovery_absence',${pg!.json(request)},'pending',1800,1)`;
+  await pg!`INSERT INTO juicefs_filesystem_recovery_evidence_attempts(id,namespace,round_id,host_id,participant_id,maintenance_member_id,command_id,operation_id,attempt,expected_request,request_hash,obligation_snapshot,obligation_snapshot_hash) VALUES (${attemptId},'development',${roundId},${hostId},${participant.id},${member.id},${commandId},${request.operationId},${request.attempt},${pg!.json(request)},${hash(canonicalJson(request))},${pg!.json(snapshot)},${hash(canonicalJson(snapshot))})`;
+  return { commandId, attemptId, replay: false };
 }
 
 beforeAll(async () => {

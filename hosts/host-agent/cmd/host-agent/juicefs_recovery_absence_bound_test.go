@@ -2,8 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -124,25 +122,5 @@ func TestJuiceFSRecoveryAbsenceTerminalProjectionLeavesLegacyEffectLedgerUntouch
 	}
 	if projected.CheckpointAbortEffectVersion != 0 || len(projected.CheckpointAbortEffects) != 0 || projected.State != "frozen" || len(projected.FrozenAggregateDigest) != 64 {
 		t.Fatalf("legacy terminal projection acquired v1 authority: %#v", projected)
-	}
-}
-
-func TestJuiceFSRecoveryAbsenceReserveRecordAccepts128thAndRejects129th(t *testing.T) {
-	oldRoot := juicefsRecoveryAbsenceRoot
-	juicefsRecoveryAbsenceRoot = t.TempDir()
-	t.Cleanup(func() { juicefsRecoveryAbsenceRoot = oldRoot })
-	for i := 0; i < juicefsRecoveryAbsenceMaxRecords-1; i++ {
-		if err := os.WriteFile(filepath.Join(juicefsRecoveryAbsenceRoot, strings.Repeat("x", i+1)+".json"), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := juicefsRecoveryAbsenceReserveRecord(); err != nil {
-		t.Fatalf("128th record was rejected: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(juicefsRecoveryAbsenceRoot, "record_128.json"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := juicefsRecoveryAbsenceReserveRecord(); err == nil {
-		t.Fatal("129th record was accepted")
 	}
 }

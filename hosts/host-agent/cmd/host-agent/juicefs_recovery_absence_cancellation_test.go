@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -47,10 +48,41 @@ func cancellationRequest(p juicefsRecoveryAbsenceRequest) juicefsRecoveryAbsence
 	return p
 }
 
+func TestJuiceFSRecoveryAbsenceCommandRejectsNewProofBeforeIntentAndKeepsLegacyCancelStatus(t *testing.T) {
+	p := recoveryAbsenceCancellationFixture(t)
+	for _, action := range []string{"prove", "freeze"} {
+		candidate := p
+		candidate.Action = action
+		if action == "freeze" {
+			candidate.FrozenAggregateDigest = "a" + strings.Repeat("0", 63)
+		}
+		if _, err := juicefsRecoveryAbsenceCommand(candidate); err == nil {
+			t.Fatalf("new %s command was admitted", action)
+		}
+		if _, err := os.Lstat(juicefsRecoveryAbsencePath(candidate.RoundID, candidate.Attempt)); !os.IsNotExist(err) {
+			t.Fatalf("new %s command wrote a durable intent: %v", action, err)
+		}
+		entries, err := os.ReadDir(juicefsClosureAdmissionRoot)
+		if err != nil {
+			t.Fatalf("read admission root after new %s command: %v", action, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("new %s command created admission state: %#v", action, entries)
+		}
+	}
+	writeStartedRecoveryAbsence(t, p)
+	if got, err := juicefsRecoveryAbsenceCommand(cancellationRequest(p)); err != nil || got["state"] != "cancelled" {
+		t.Fatalf("historical cancellation through command boundary = %#v, %v", got, err)
+	}
+	if status, err := juicefsRecoveryAbsenceStatus(p.OperationID, p.RoundID, p.Attempt); err != nil || status["state"] != "cancelled" {
+		t.Fatalf("historical status after command-boundary cancellation = %#v, %v", status, err)
+	}
+}
+
 func TestJuiceFSRecoveryAbsenceCancellationPreventsDelayedOwnerClose(t *testing.T) {
 	p := recoveryAbsenceCancellationFixture(t)
 	writeStartedRecoveryAbsence(t, p)
-	got, err := juicefsRecoveryAbsence(cancellationRequest(p))
+	got, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p))
 	if err != nil || got["state"] != "cancelled" || got["liveAuthority"] != false || got["cleanupPending"] != false {
 		t.Fatalf("cancel started = %#v, %v", got, err)
 	}
@@ -77,14 +109,14 @@ func TestJuiceFSRecoveryAbsenceCancellationPinsAndDurableRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("pinned cancellation cleaned up its owner")
 	}
 	if status, err := juicefsRecoveryAbsenceStatus(p.OperationID, p.RoundID, p.Attempt); err != nil || status["cleanupPending"] != true || status["liveAuthority"] != false {
 		t.Fatalf("pinned cancellation status = %#v, %v", status, err)
 	}
 	unpin()
-	if got, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil || got["state"] != "cancelled" || got["cleanupPending"] != false {
+	if got, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil || got["state"] != "cancelled" || got["cleanupPending"] != false {
 		t.Fatalf("exact cancellation retry = %#v, %v", got, err)
 	}
 	if err := juicefsCloseClosureAdmissionOwner(p.admissionOwner(), "other-token"); err == nil {
@@ -92,47 +124,11 @@ func TestJuiceFSRecoveryAbsenceCancellationPinsAndDurableRetries(t *testing.T) {
 	}
 }
 
-func TestJuiceFSRecoveryAbsenceCancellationDuringDrainStopsProof(t *testing.T) {
-	p := recoveryAbsenceCancellationFixture(t)
-	oldPreflight := juicefsRecoveryAbsencePreflightCheck
-	juicefsRecoveryAbsencePreflightCheck = func(juicefsRecoveryAbsenceRequest) (juicefsConfig, error) { return juicefsConfig{}, nil }
-	t.Cleanup(func() { juicefsRecoveryAbsencePreflightCheck = oldPreflight })
-	leave, err := juicefsClosureAdmissionBegin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	entered := make(chan struct{})
-	juicefsClosureAdmissionAfterMemoryClose = func() { close(entered) }
-	proveDone := make(chan error, 1)
-	go func() { _, err := juicefsRecoveryAbsence(p); proveDone <- err }()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("prove did not start admission drain")
-	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
-		t.Fatalf("cancel during drain: %v", err)
-	}
-	leave()
-	select {
-	case err := <-proveDone:
-		if err == nil {
-			t.Fatal("draining prove persisted after cancellation")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("draining prove did not return")
-	}
-	var durable juicefsRecoveryAbsenceState
-	if err := readJuiceFSJSON(juicefsRecoveryAbsencePath(p.RoundID, p.Attempt), &durable); err != nil || durable.State != "cancelled" {
-		t.Fatalf("draining prove rewrote cancelled tombstone: %#v, %v", durable, err)
-	}
-}
-
 func TestJuiceFSRecoveryAbsenceCancellationWriteAndOwnerSyncRetry(t *testing.T) {
 	p := recoveryAbsenceCancellationFixture(t)
 	writeStartedRecoveryAbsence(t, p)
 	juicefsRecoveryAbsenceWriteJSON = func(string, any) error { return errors.New("cancelled write fixture") }
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("cancelled write failure accepted")
 	}
 	if _, err := os.Stat(juicefsClosureAdmissionRetirementPath(p.admissionOwner())); !os.IsNotExist(err) {
@@ -150,14 +146,14 @@ func TestJuiceFSRecoveryAbsenceCancellationWriteAndOwnerSyncRetry(t *testing.T) 
 		}
 		return juicefsClosureAdmissionSyncDir(path)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("owner directory sync failure accepted")
 	}
 	var retirement juicefsClosureAdmissionRetirement
 	if err := readJuiceFSJSON(juicefsClosureAdmissionRetirementPath(p.admissionOwner()), &retirement); err != nil || !retirement.Acquired || retirement.CleanupComplete {
 		t.Fatalf("owner sync failure lost durable pending retirement: %#v, %v", retirement, err)
 	}
-	if got, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil || got["cleanupPending"] != false {
+	if got, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil || got["cleanupPending"] != false {
 		t.Fatalf("owner sync retry = %#v, %v", got, err)
 	}
 }
@@ -171,7 +167,7 @@ func TestJuiceFSRecoveryAbsenceCancellationRetirementAndUnlinkFaultsRetry(t *tes
 		}
 		return writeJuiceFSJSON(path, v)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("retirement write failure accepted")
 	}
 	if _, err := os.Stat(juicefsClosureAdmissionRetirementPath(p.admissionOwner())); !os.IsNotExist(err) {
@@ -189,14 +185,14 @@ func TestJuiceFSRecoveryAbsenceCancellationRetirementAndUnlinkFaultsRetry(t *tes
 		}
 		return os.Remove(path)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("owner unlink failure accepted")
 	}
 	if status, err := juicefsRecoveryAbsenceStatus(p.OperationID, p.RoundID, p.Attempt); err != nil || status["cleanupPending"] != true {
 		t.Fatalf("unlink-fault status = %#v, %v", status, err)
 	}
 	juicefsClosureAdmissionRemove = os.Remove
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatalf("owner unlink retry: %v", err)
 	}
 }
@@ -211,7 +207,7 @@ func TestJuiceFSRecoveryAbsenceCancellationRefusesFrozenFence(t *testing.T) {
 	if err := writeJuiceFSJSON(juicefsRecoveryAbsencePath(p.RoundID, p.Attempt), juicefsRecoveryAbsenceState{juicefsRecoveryAbsenceRequest: frozen, State: "frozen", FrozenAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("frozen absence authority was cancelled")
 	}
 	if owner, err := juicefsClosureAdmissionReadOwner(p.admissionOwner()); err != nil || owner.Token != p.admissionToken() {
@@ -228,7 +224,7 @@ func TestJuiceFSRecoveryAbsenceCancellationLeavesUnattributedFenceClosed(t *test
 	if err := juicefsLoadClosureAdmissionFence(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := juicefsClosureAdmissionBegin(); err == nil {
@@ -242,7 +238,7 @@ func TestJuiceFSRecoveryAbsenceCancelledHistoryIsValidatedByDiscovery(t *testing
 	juicefsRuntimeRecoverAbortStateRoot = t.TempDir()
 	t.Cleanup(func() { juicefsRuntimeRecoverAbortStateRoot = oldAbort })
 	writeStartedRecoveryAbsence(t, p)
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := juicefsRecoveryAbsenceCheckpointAbortStatusDiscover("unrelated-operation"); err != nil || found {
@@ -316,10 +312,10 @@ func TestJuiceFSRecoveryAbsenceCancelledReplayRepeatsTombstoneBarrier(t *testing
 		}
 		return nil
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err == nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err == nil {
 		t.Fatal("post-rename tombstone error accepted")
 	}
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil || calls < 2 {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil || calls < 2 {
 		t.Fatalf("tombstone retry=%d err=%v", calls, err)
 	}
 }
@@ -327,7 +323,7 @@ func TestJuiceFSRecoveryAbsenceCancelledReplayRepeatsTombstoneBarrier(t *testing
 func TestJuiceFSRecoveryAbsenceCompletedCancellationCannotReopenLaterClose(t *testing.T) {
 	p := recoveryAbsenceCancellationFixture(t)
 	writeStartedRecoveryAbsence(t, p)
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatal(err)
 	}
 	juicefsClosureAdmissionWriteJSON = func(path string, v any) error {
@@ -340,7 +336,7 @@ func TestJuiceFSRecoveryAbsenceCompletedCancellationCannotReopenLaterClose(t *te
 		t.Fatal("later close write failure accepted")
 	}
 	juicefsClosureAdmissionWriteJSON = writeJuiceFSJSON
-	if _, err := juicefsRecoveryAbsence(cancellationRequest(p)); err != nil {
+	if _, err := juicefsRecoveryAbsenceCancel(cancellationRequest(p)); err != nil {
 		t.Fatalf("completed cancellation replay: %v", err)
 	}
 	if _, err := juicefsClosureAdmissionBegin(); err == nil {

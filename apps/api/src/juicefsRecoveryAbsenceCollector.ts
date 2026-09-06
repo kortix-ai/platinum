@@ -1,19 +1,17 @@
 import { createHash } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { wakeHost } from './commandWake';
 import { db } from './db/client';
 import {
   hostCommands, juicefsFilesystemRecoveryEpochs, juicefsFilesystemRecoveryEvidenceAttempts,
   juicefsFilesystemRecoveryEvidenceSubmissions, juicefsFilesystemRecoveryMaintenanceMembers,
-  juicefsFilesystemRecoveryParticipants, juicefsFilesystemRecoveryResourceObligations,
-  juicefsFilesystemRecoveryRoundObservations, juicefsFilesystemRecoveryRounds, juicefsHostEnrollments,
+  juicefsFilesystemRecoveryParticipants, juicefsFilesystemRecoveryRoundObservations,
+  juicefsFilesystemRecoveryRounds,
 } from './db/schema';
 import { JUICEFS_RECOVERY_ABSENCE_COMMAND_OP, parseJuicefsRecoveryAbsenceEvidence, type JuicefsRecoveryAbsenceRequest } from './juicefsRecoveryAbsenceEvidence';
 
 export const JUICEFS_RECOVERY_ABSENCE_MAX_SUBMISSIONS = 8;
 export const JUICEFS_RECOVERY_ABSENCE_MAX_REQUEST_BYTES = 16 * 1024;
-export const JUICEFS_RECOVERY_ABSENCE_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const HASH = /^[0-9a-f]{64}$/;
 const ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/;
 const GENERATION = /^(?:0|[1-9][0-9]{0,18})$/;
@@ -46,7 +44,6 @@ function stableJson(value: unknown, limit: number): string | null {
   try { encode(value, 0); return chunks.join(''); } catch { return null; }
 }
 const stableHash = (value: unknown, limit: number) => { const encoded = stableJson(value, limit); return encoded === null ? null : hex(encoded); };
-const sameIds = (left: string[], right: string[]) => left.length === right.length && left.every((value, index) => value === right[index]);
 const validExpected = (request: unknown): request is JuicefsRecoveryAbsenceRequest => {
   if (!request || typeof request !== 'object' || Array.isArray(request)) return false;
   const value = request as Record<string, unknown>;
@@ -78,53 +75,7 @@ function certifiedParticipant(observation: unknown, participant: typeof juicefsF
     && value.quotaRecoveryDigest === participant.quotaRecoveryDigest && value.rootTransportRecoveryDigest === participant.rootTransportRecoveryDigest && value.gitQuotaRecoveryDigest === participant.gitQuotaRecoveryDigest;
 }
 
-export type JuicefsRecoveryAbsenceProveIssueInput = { roundId: string; hostId: string; operationId: string; attempt: string; expectedRequest: JuicefsRecoveryAbsenceRequest; };
-export type JuicefsRecoveryAbsenceProveIssueResult = { commandId: string; attemptId: string; replay: boolean };
 export type JuicefsRecoveryAbsenceCompletionResult = { handled: boolean; acknowledgement: string; outcome?: 'accepted' | 'rejected'; duplicate?: boolean; };
-
-/** Issues a prove command only against CP-certified sealed evidence. It never
- * changes round, maintenance, freeze, repair, ACK, or release state. */
-export async function issueJuicefsRecoveryAbsenceProve(input: JuicefsRecoveryAbsenceProveIssueInput): Promise<JuicefsRecoveryAbsenceProveIssueResult> {
-  const expected = input.expectedRequest;
-  if (!validExpected(expected) || expected.roundId !== input.roundId || expected.executingHostId !== input.hostId || expected.operationId !== input.operationId || expected.attempt !== input.attempt) throw new Error('juicefs_recovery_absence_request_invalid');
-  const expectedHash = stableHash(expected, JUICEFS_RECOVERY_ABSENCE_MAX_REQUEST_BYTES);
-  if (!expectedHash) throw new Error('juicefs_recovery_absence_request_invalid');
-  const issued = await db.transaction(async (tx) => {
-    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
-    await tx.execute(sql`LOCK TABLE ${juicefsHostEnrollments} IN SHARE ROW EXCLUSIVE MODE`);
-    await tx.execute(sql`LOCK TABLE ${juicefsFilesystemRecoveryMaintenanceMembers} IN SHARE ROW EXCLUSIVE MODE`);
-    const [round] = await tx.select().from(juicefsFilesystemRecoveryRounds).where(eq(juicefsFilesystemRecoveryRounds.id, input.roundId)).limit(1).for('update');
-    if (!epoch || !round || round.state !== 'sealed' || epoch.state === 'completed' || round.globalIncidentId !== epoch.incidentId || round.recoveryLeaseId !== epoch.leaseId) throw new Error('juicefs_recovery_absence_round_inactive');
-    const observations = await tx.select().from(juicefsFilesystemRecoveryRoundObservations).where(eq(juicefsFilesystemRecoveryRoundObservations.roundId, round.id)).orderBy(juicefsFilesystemRecoveryRoundObservations.hostId).for('update');
-    const enrolled = await tx.select().from(juicefsHostEnrollments).where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
-    if (!sameIds(observations.map(row => row.hostId), enrolled.map(row => row.hostId))) throw new Error('juicefs_recovery_absence_members_changed');
-    const observation = observations.find(row => row.hostId === input.hostId);
-    const [participant] = await tx.select().from(juicefsFilesystemRecoveryParticipants).where(and(eq(juicefsFilesystemRecoveryParticipants.namespace, 'development'), eq(juicefsFilesystemRecoveryParticipants.globalIncidentId, epoch.incidentId), eq(juicefsFilesystemRecoveryParticipants.recoveryLeaseId, epoch.leaseId), eq(juicefsFilesystemRecoveryParticipants.hostId, input.hostId), eq(juicefsFilesystemRecoveryParticipants.localIncidentId, expected.localIncidentId))).limit(1).for('update');
-    const [member] = await tx.select().from(juicefsFilesystemRecoveryMaintenanceMembers).where(and(eq(juicefsFilesystemRecoveryMaintenanceMembers.roundId, round.id), eq(juicefsFilesystemRecoveryMaintenanceMembers.hostId, input.hostId), eq(juicefsFilesystemRecoveryMaintenanceMembers.state, 'active'))).limit(1).for('update');
-    if (!participant || !member || !observation || !certifiedParticipant(observation.incident, participant)
-      || expected.globalIncidentId !== epoch.incidentId || expected.recoveryLeaseId !== epoch.leaseId || expected.sourceHostId !== epoch.sourceHostId
-      || expected.fleetDigest !== round.enrolledFleetDigest || expected.participantDigest !== round.participantSetDigest || expected.obligationDigest !== round.obligationSetDigest
-      || expected.previousRootGeneration !== participant.localPreviousRootGeneration || expected.rootGeneration !== participant.localRootGeneration || expected.agentGeneration !== participant.originalAgentGeneration
-      || expected.namespaceFingerprint !== participant.configFingerprint || expected.filesystemUuid !== participant.filesystemUuid) throw new Error('juicefs_recovery_absence_member_inactive');
-    const obligations = await tx.select().from(juicefsFilesystemRecoveryResourceObligations).where(and(eq(juicefsFilesystemRecoveryResourceObligations.namespace, 'development'), eq(juicefsFilesystemRecoveryResourceObligations.globalIncidentId, epoch.incidentId), eq(juicefsFilesystemRecoveryResourceObligations.recoveryLeaseId, epoch.leaseId), eq(juicefsFilesystemRecoveryResourceObligations.participantHostId, input.hostId), eq(juicefsFilesystemRecoveryResourceObligations.participantLocalIncidentId, expected.localIncidentId))).orderBy(juicefsFilesystemRecoveryResourceObligations.id).for('update');
-    if (obligations.length > 1024) throw new Error('juicefs_recovery_absence_obligation_limit');
-    const inputs = obligations.map(row => ({ id: row.id, resourceKind: row.resourceKind, resourceId: row.resourceId, organizationId: row.organizationId, participantHostId: row.participantHostId, participantLocalIncidentId: row.participantLocalIncidentId, canonicalDeclaration: row.canonicalDeclaration, localTuple: row.localTuple }));
-    const snapshot = { quota: inputs.filter(row => row.resourceKind === 'volume_quota'), git: inputs.filter(row => row.resourceKind === 'git_project_quota'), root: inputs.filter(row => row.resourceKind === 'root_transport') };
-    const snapshotHash = stableHash(snapshot, JUICEFS_RECOVERY_ABSENCE_MAX_SNAPSHOT_BYTES);
-    if (!snapshotHash) throw new Error('juicefs_recovery_absence_obligation_limit');
-    const [existing] = await tx.select().from(juicefsFilesystemRecoveryEvidenceAttempts).where(and(eq(juicefsFilesystemRecoveryEvidenceAttempts.roundId, round.id), eq(juicefsFilesystemRecoveryEvidenceAttempts.hostId, input.hostId), eq(juicefsFilesystemRecoveryEvidenceAttempts.operationId, input.operationId), eq(juicefsFilesystemRecoveryEvidenceAttempts.attempt, input.attempt))).limit(1).for('update');
-    if (existing) {
-      if (existing.requestHash !== expectedHash || existing.obligationSnapshotHash !== snapshotHash || existing.commandOp !== JUICEFS_RECOVERY_ABSENCE_COMMAND_OP) throw new Error('juicefs_recovery_absence_registration_conflict');
-      return { result: { commandId: existing.commandId, attemptId: existing.id, replay: true }, wake: false };
-    }
-    const commandId = `cmd_${ulid()}`, attemptId = `jffrea_${ulid()}`;
-    await tx.insert(hostCommands).values({ id: commandId, hostId: input.hostId, sandboxId: null, op: JUICEFS_RECOVERY_ABSENCE_COMMAND_OP, payload: expected, status: 'pending', visibilityTimeoutS: 1800, maxAttempts: 1 });
-    await tx.insert(juicefsFilesystemRecoveryEvidenceAttempts).values({ id: attemptId, namespace: 'development', roundId: round.id, hostId: input.hostId, participantId: participant.id, maintenanceMemberId: member.id, commandId, operationId: input.operationId, attempt: input.attempt, expectedRequest: expected, requestHash: expectedHash, obligationSnapshot: snapshot, obligationSnapshotHash: snapshotHash });
-    return { result: { commandId, attemptId, replay: false }, wake: true };
-  });
-  if (issued.wake) wakeHost(input.hostId);
-  return issued.result;
-}
 
 /** Records a bounded immutable receipt. rawResponseHash is a route-level,
  * byte-bounded SHA-256 fallback when parser canonicalization overflows. */
