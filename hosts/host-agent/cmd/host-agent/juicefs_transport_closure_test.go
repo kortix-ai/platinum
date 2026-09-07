@@ -326,6 +326,23 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
 			t.Fatalf("CP payload did not decode through host request: %v", err)
 		}
+		if rejectionDir := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_REJECTION_DIR"); rejectionDir != "" {
+			err := request.valid()
+			if err == nil || err.Error() != "invalid JuiceFS transport closure identity" || request.ClosureID != "closure:colon" {
+				t.Fatalf("colon closure ID was not rejected as invalid identity: request=%#v err=%v", request, err)
+			}
+			if err := os.MkdirAll(rejectionDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			b, err := json.Marshal(map[string]string{"outcome": "invalid_identity", "closureId": request.ClosureID, "error": err.Error()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(rejectionDir, "go-closure-rejection.json"), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 		if err := request.valid(); err != nil {
 			t.Fatalf("CP payload failed host validation: %v", err)
 		}

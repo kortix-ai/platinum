@@ -103,13 +103,18 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
 }, 120_000);
 
 test('real CP payload is rejected by Go when a colon leaks into a closure ID', () => {
-  if (process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_COLON_REJECTED === '1') {
-    expect(process.env.PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_COLON_REJECTED).toBe('1');
-    return;
-  }
   const invalid = { ...juicefsTransportClosurePayload(closure, 'host_2', 'prove'), closureId: 'closure:colon' };
-  const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
-    cwd: hostAgent, env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(invalid) },
-  });
-  expect(result.exitCode).not.toBe(0);
+  const dir = mkdtempSync(join(tmpdir(), 'platinum-closure-colon-'));
+  try {
+    const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
+      cwd: hostAgent,
+      env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(invalid), PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_REJECTION_DIR: dir },
+    });
+    expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
+    expect(JSON.parse(readFileSync(join(dir, 'go-closure-rejection.json'), 'utf8'))).toEqual({
+      outcome: 'invalid_identity', closureId: 'closure:colon', error: 'invalid JuiceFS transport closure identity',
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }, 120_000);
