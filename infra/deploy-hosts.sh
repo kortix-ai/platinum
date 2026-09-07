@@ -464,6 +464,10 @@ for H in "${HOSTS[@]}"; do
       # rsync reproduces their non-executable repository mode. GNU install
       # cannot fix that here: source and destination are the same path, which
       # it refuses outright as the same file, aborting the whole roll.
+      # Root-owned, not just root-executable. The agent execs these as root and
+      # the closure inventory refuses a safe-log script it does not own — a
+      # script the deploy user can rewrite is not trustworthy evidence.
+      sudo chown root:root /opt/platinum/infra/scripts/juicefs-bootstrap.sh /opt/platinum/infra/scripts/juicefs-identity.sh /opt/platinum/infra/scripts/juicefs-mount.sh /opt/platinum/infra/scripts/juicefs-umount.sh /opt/platinum/infra/scripts/juicefs-health.sh /opt/platinum/infra/scripts/juicefs-safe-log.sh /opt/platinum/infra/scripts/juicefs-with-meta-password.sh /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
       sudo chmod 0755 /opt/platinum/infra/scripts/juicefs-bootstrap.sh /opt/platinum/infra/scripts/juicefs-identity.sh /opt/platinum/infra/scripts/juicefs-mount.sh /opt/platinum/infra/scripts/juicefs-umount.sh /opt/platinum/infra/scripts/juicefs-health.sh /opt/platinum/infra/scripts/juicefs-safe-log.sh /opt/platinum/infra/scripts/juicefs-with-meta-password.sh /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
     fi
     sudo systemctl daemon-reload
