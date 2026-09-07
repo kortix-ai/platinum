@@ -178,6 +178,7 @@ command_id=$(capture_new_command sbx_fixture host_fixture sandbox.stop "$before"
 test "$command_id" = cmd_new
 wait_exact_command_done sbx_fixture host_fixture sandbox.stop "$command_id"
 set +e
+set +e
 (
   admin_request() {
     printf '%s\n' '{"rows":[{"id":"cmd_new_a","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"pending","createdAt":"2026-09-07T00:00:01.000Z"},{"id":"cmd_new_b","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"pending","createdAt":"2026-09-07T00:00:02.000Z"}]}'
@@ -208,5 +209,77 @@ set +e
 empty_poll_rc=$?
 set -e
 test "$empty_poll_rc" -eq 0
+set +e
+(
+  admin_request() {
+    printf '%s\n' '{"rows":[{"id":"cmd_start","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.start","status":"done","createdAt":"2026-09-07T00:00:04.000Z"}]}'
+  }
+  api_base=http://fixture
+  eval "$command_helpers"
+  test "$(capture_new_command sbx_fixture host_fixture sandbox.start '[]')" = cmd_start
+  wait_exact_command_done sbx_fixture host_fixture sandbox.start cmd_start
+)
+pause_resume_command_rc=$?
+set -e
+test "$pause_resume_command_rc" -eq 0
+restart_helper=$(sed -n '/^restart_reader()/,/^}/p' "$runner")
+reader_fixture=$(mktemp -d)
+printf 'reader-proof\n' >"$reader_fixture/a.txt"
+reader_expected=$(sha256sum "$reader_fixture/a.txt" | cut -d ' ' -f1)
+reader_ack=$(mktemp)
+bad_mount_reached=
+bad_mount_ack=
+cleanup_reader_fixtures() {
+  rm -rf -- "$reader_fixture"
+  rm -f -- "$reader_ack" "${bad_mount_reached:-}" "${bad_mount_ack:-}"
+}
+trap cleanup_reader_fixtures EXIT
+reader_lifecycle_mocks() {
+  command_snapshot() { printf '[]'; }
+  capture_new_command() { [[ "$3" == sandbox.stop ]] && printf cmd_stop || printf cmd_start; }
+  wait_exact_command_done() { :; }
+  wait_sandbox() { :; }
+  timed() { shift; org_request "$@"; }
+  org_request() { [[ "$*" == *'/stop?'* ]] && printf '{"state":"stopped"}' || printf '{"state":"running"}'; }
+  append_ack() { printf '%s\n' "$1" >>"$ack_file"; }
+  die() { return 1; }
+}
+(
+  fixture="$reader_fixture" ack_file="$reader_ack"
+  reader_lifecycle_mocks
+  guest_exec() {
+    local guest=$1 command=$2
+    command=${command//\/mnt\/fixture/$fixture}
+    command=${command/mountpoint -q $fixture/true}
+    sh -c "$command"
+  }
+  eval "$restart_helper"
+  restart_reader sbx_reader host_fixture /mnt/fixture a.txt "$reader_expected" reader
+  jq -e --arg sha "$reader_expected" 'select(.event == "reader_observed_checksum" and .checksum == $sha)' "$ack_file" >/dev/null
+)
+restart_helper_rc=$?
+test "$restart_helper_rc" -eq 0
+set +e
+bad_mount_reached=$(mktemp)
+bad_mount_ack=$(mktemp)
+(
+  fixture="$reader_fixture" ack_file="$bad_mount_ack" reached_file="$bad_mount_reached"
+  reader_lifecycle_mocks
+  guest_exec() {
+    local guest=$1 command=$2
+    printf 'guest command reached\n' >"$reached_file"
+    command=${command//\/mnt\/fixture/$fixture}
+    command=${command/mountpoint -q $fixture/false}
+    sh -c "$command"
+  }
+  eval "$restart_helper"
+  set -e
+  restart_reader sbx_reader host_fixture /mnt/fixture a.txt "$reader_expected" reader
+) >/dev/null 2>&1
+bad_mount_rc=$?
+set -e
+test "$bad_mount_rc" -ne 0
+grep -Fxq 'guest command reached' "$bad_mount_reached"
+! grep -q 'reader_observed_checksum' "$bad_mount_ack"
 python3 -c 'compile(open(__import__("sys").argv[1], encoding="utf-8").read(), __import__("sys").argv[1], "exec")' "$repo/verify/juicefs-development-storage-audit.py"
 printf 'juicefs-development-e2e-static: pass\n'

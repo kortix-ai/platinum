@@ -59,8 +59,9 @@ must prove the exact preferred project, dedicated bucket, JuiceFS physical
 prefix, and denial of CAS/object-FUSE sibling-prefix reads before any gate is
 changed.
 
-The execution path creates three fixture sandboxes (two RW writers on distinct
-hosts and one RO reader), then uses only public API/guest-exec routes for
+The execution path creates four fixture sandboxes in local mode (two RW writers
+and two RO readers, one pair per host), or three in hosted mode (two RW writers
+and one RO reader), then uses only public API/guest-exec routes for
 filesystem, quota, checkpoint/restore-fork, sandbox-restart, and Git evidence.
 It fails before mutation unless Git capability v1 and every advertised public
 Git route are present. It never substitutes object_fuse or raw storage access.
@@ -854,7 +855,7 @@ fi
 sha_reader_b=$(guest_exec "$sandbox_ro" 'sha256sum /mnt/juicefs-ro/b.txt | awk "{print \$1}"')
 require_sha "$sha_reader_b"
 [[ "$sha_reader_b" == "$sha_b" ]] || die 'same-host reader B checksum mismatch'
-append_ack "$(jq -cn --arg a "${sha_reader_a:-}" --arg b "$sha_reader_b" '{event:"reader_checksums",reader_a:$a,reader_b:$b}')"
+  append_ack "$(jq -cn --arg a "${sha_reader_a:-}" --arg b "$sha_reader_b" '{event:"reader_checksums",evidence_kind:"observed_reader_checksum",reader_a:$a,reader_b:$b,sequence:"initial_observation"}')"
 [[ "$(guest_exec "$sandbox_a" 'sha256sum /mnt/juicefs-rw-a/b.txt | awk "{print \$1}"')" == "$sha_b" ]] || die 'cross-host close/reopen checksum mismatch A<-B'
 [[ "$(guest_exec "$sandbox_b" 'sha256sum /mnt/juicefs-rw-b/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'cross-host close/reopen checksum mismatch B<-A'
 guest_exec "$sandbox_a" 'set -eu; printf rename > /mnt/juicefs-rw-a/rename.staging; mv -f /mnt/juicefs-rw-a/rename.staging /mnt/juicefs-rw-a/rename.final; test ! -e /mnt/juicefs-rw-a/rename.staging; test -s /mnt/juicefs-rw-a/rename.final' >/dev/null
@@ -1079,8 +1080,20 @@ assert_checkpoint_attachments_recovered "$volume_id" "$checkpoint_attachments"
 checkpoint_post_recovery_a=$(checkpoint_writer_live_progress "$sandbox_a" /mnt/juicefs-rw-a a "$checkpoint_cut_a")
 checkpoint_post_recovery_b=$(checkpoint_writer_live_progress "$sandbox_b" /mnt/juicefs-rw-b b "$checkpoint_cut_b")
 assert_checkpoint_writer_resumed "$sandbox_a" /mnt/juicefs-rw-a a "$checkpoint_post_recovery_a"
-assert_checkpoint_writer_resumed "$sandbox_b" /mnt/juicefs-rw-b b "$checkpoint_post_recovery_b"
-guest_exec "$sandbox_a" 'set -eu; mountpoint -q /mnt/juicefs-rw-a; printf post-checkpoint-a > /mnt/juicefs-rw-a/post-checkpoint-a.txt' >/dev/null
+  assert_checkpoint_writer_resumed "$sandbox_b" /mnt/juicefs-rw-b b "$checkpoint_post_recovery_b"
+  # Readers are not checkpoint participants; verify their supported mounted
+  # paths observe each writer's acknowledged checkpoint data independently.
+  if (( local_mode )); then
+    checkpoint_reader_a=$(guest_exec "$sandbox_a_ro" 'set -eu; mountpoint -q /mnt/juicefs-ro-a; sha256sum /mnt/juicefs-ro-a/checkpoint-a.txt | cut -d " " -f1')
+    require_sha "$checkpoint_reader_a"
+    [[ "$checkpoint_reader_a" == "$checkpoint_sha_a" ]] || die 'same-host reader A did not observe checkpoint A'
+    append_ack "$(jq -cn --arg guest "$sandbox_a_ro" --arg sha "$checkpoint_reader_a" '{event:"checkpoint_reader_observed_checksum",evidence_kind:"static_checkpoint_file_observation",sandbox_id:$guest,checksum:$sha,sequence:"checkpoint_file"}')"
+  fi
+  checkpoint_reader_b=$(guest_exec "$sandbox_ro" 'set -eu; mountpoint -q /mnt/juicefs-ro; sha256sum /mnt/juicefs-ro/checkpoint-b.txt | cut -d " " -f1')
+  require_sha "$checkpoint_reader_b"
+  [[ "$checkpoint_reader_b" == "$checkpoint_sha_b" ]] || die 'reader B did not observe checkpoint B'
+  append_ack "$(jq -cn --arg guest "$sandbox_ro" --arg sha "$checkpoint_reader_b" '{event:"checkpoint_reader_observed_checksum",evidence_kind:"static_checkpoint_file_observation",sandbox_id:$guest,checksum:$sha,sequence:"checkpoint_file"}')"
+  guest_exec "$sandbox_a" 'set -eu; mountpoint -q /mnt/juicefs-rw-a; printf post-checkpoint-a > /mnt/juicefs-rw-a/post-checkpoint-a.txt' >/dev/null
 guest_exec "$sandbox_b" 'set -eu; mountpoint -q /mnt/juicefs-rw-b; printf post-checkpoint-b > /mnt/juicefs-rw-b/post-checkpoint-b.txt' >/dev/null
 stop_checkpoint_writer "$sandbox_a" /mnt/juicefs-rw-a a; checkpoint_writer_a_started=0
 stop_checkpoint_writer "$sandbox_b" /mnt/juicefs-rw-b b; checkpoint_writer_b_started=0
@@ -1125,6 +1138,8 @@ detach_fixture "$volume_id" "$sandbox_b" /mnt/juicefs-source-reopen "$run_id-sou
 # must remount and retain their own checksum after their own restart.
 attach_and_wait "$volume_id" "$sandbox_a" /mnt/juicefs-restart rw "$run_id-restart-attach"
 attach_and_wait "$volume_id" "$sandbox_b" /mnt/juicefs-restart-b rw "$run_id-restart-attach-b"
+if (( local_mode )); then attach_and_wait "$volume_id" "$sandbox_a_ro" /mnt/juicefs-restart-ro-a ro "$run_id-restart-attach-ro-a"; fi
+if (( local_mode )); then attach_and_wait "$volume_id" "$sandbox_ro" /mnt/juicefs-restart-ro-b ro "$run_id-restart-attach-ro-b"; fi
 stop_a_before=$(command_snapshot "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.stop)
 stop_response=$(timed sandbox_stop_a org_request -X POST "$api_base/v1/sandboxes/$sandbox_a/stop?wait_for_state=stopped&wait_timeout_ms=120000")
 [[ "$(jq -r '.state' <<<"$stop_response")" == stopped ]] || die 'fixture sandbox A did not stop'
@@ -1153,24 +1168,53 @@ wait_sandbox "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID"
 wait_sandbox "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID"
 [[ "$(guest_exec "$sandbox_a" 'mountpoint -q /mnt/juicefs-restart; sha256sum /mnt/juicefs-restart/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'fixture A attachment data/mount did not survive sandbox restart'
 [[ "$(guest_exec "$sandbox_b" 'mountpoint -q /mnt/juicefs-restart-b; sha256sum /mnt/juicefs-restart-b/b.txt | awk "{print \$1}"')" == "$sha_b" ]] || die 'fixture B attachment data/mount did not survive sandbox restart'
+restart_reader() {
+  local guest=$1 host=$2 mount=$3 file=$4 expected=$5 label=$6
+  local before id response observed
+  before=$(command_snapshot "$guest" "$host" sandbox.stop)
+  response=$(timed "${label}_stop" org_request -X POST "$api_base/v1/sandboxes/$guest/stop?wait_for_state=stopped&wait_timeout_ms=120000")
+  [[ "$(jq -r '.state' <<<"$response")" == stopped ]] || die "$label did not stop"
+  id=$(capture_new_command "$guest" "$host" sandbox.stop "$before"); wait_exact_command_done "$guest" "$host" sandbox.stop "$id"
+  append_ack "$(jq -cn --arg guest "$guest" --arg host "$host" --arg id "$id" '{event:"sandbox_stop_command_succeeded",sandbox_id:$guest,host_id:$host,command_id:$id}')"
+  before=$(command_snapshot "$guest" "$host" sandbox.start)
+  response=$(timed "${label}_start" org_request -X POST "$api_base/v1/sandboxes/$guest/start?wait_for_state=running&wait_timeout_ms=120000")
+  [[ "$(jq -r '.state' <<<"$response")" == running ]] || die "$label did not restart"
+  id=$(capture_new_command "$guest" "$host" sandbox.start "$before"); wait_exact_command_done "$guest" "$host" sandbox.start "$id"
+  append_ack "$(jq -cn --arg guest "$guest" --arg host "$host" --arg id "$id" '{event:"sandbox_start_command_succeeded",sandbox_id:$guest,host_id:$host,command_id:$id}')"
+  wait_sandbox "$guest" "$host"
+  observed=$(guest_exec "$guest" "set -eu; mountpoint -q $mount; sha256sum $mount/$file | cut -d ' ' -f1")
+  [[ "$observed" == "$expected" ]] || die "$label checksum did not survive sandbox restart"
+  append_ack "$(jq -cn --arg guest "$guest" --arg sha "$observed" '{event:"reader_observed_checksum",evidence_kind:"observed_reader_checksum",sandbox_id:$guest,checksum:$sha,sequence:"post_restart"}')"
+}
+if (( local_mode )); then restart_reader "$sandbox_a_ro" "$PT_JUICEFS_E2E_HOST_A_ID" /mnt/juicefs-restart-ro-a a.txt "$sha_a" sandbox_a_ro; fi
+if (( local_mode )); then restart_reader "$sandbox_ro" "$PT_JUICEFS_E2E_HOST_B_ID" /mnt/juicefs-restart-ro-b b.txt "$sha_b" sandbox_ro; fi
 detach_fixture "$volume_id" "$sandbox_a" /mnt/juicefs-restart "$run_id-restart-detach"
 detach_fixture "$volume_id" "$sandbox_b" /mnt/juicefs-restart-b "$run_id-restart-detach-b"
+if (( local_mode )); then detach_fixture "$volume_id" "$sandbox_a_ro" /mnt/juicefs-restart-ro-a "$run_id-restart-detach-ro-a"; fi
+if (( local_mode )); then detach_fixture "$volume_id" "$sandbox_ro" /mnt/juicefs-restart-ro-b "$run_id-restart-detach-ro-b"; fi
 
 if (( local_mode )); then
   # Local Development acceptance also covers the public pause/resume aliases;
   # these are sandbox lifecycle commands, not volume operations. Their public
-  # responses are {id,state:"stopping"}; command IDs remain admin-only and are
-  # intentionally recorded as unavailable unless a future readback exposes it.
+  # responses are lifecycle aliases; exact host command IDs come from the
+  # authenticated admin projection, never invented public response fields.
   for guest in "$sandbox_a" "$sandbox_a_ro" "$sandbox_b" "$sandbox_ro"; do
+    host="$PT_JUICEFS_E2E_HOST_B_ID"; [[ "$guest" == "$sandbox_a" || "$guest" == "$sandbox_a_ro" ]] && host="$PT_JUICEFS_E2E_HOST_A_ID"
+    pause_before=$(command_snapshot "$guest" "$host" sandbox.stop)
     pause_response=$(timed "pause_$guest" org_request -X POST "$api_base/v1/sandboxes/$guest/pause")
     jq -e --arg guest "$guest" '.id == $guest and (.state == "stopping" or .state == "stopped")' <<<"$pause_response" >/dev/null || die "pause response had an unexpected sandbox lifecycle shape for $guest"
     wait_sandbox_state "$guest" stopped
-    append_ack "$(jq -cn --arg guest "$guest" --arg state stopped '{event:"sandbox_pause",sandbox_id:$guest,state:$state,command_id_capture:"unavailable_public_contract"}')"
+    pause_command=$(capture_new_command "$guest" "$host" sandbox.stop "$pause_before")
+    wait_exact_command_done "$guest" "$host" sandbox.stop "$pause_command"
+    append_ack "$(jq -cn --arg guest "$guest" --arg host "$host" --arg id "$pause_command" '{event:"sandbox_pause",sandbox_id:$guest,host_id:$host,state:"stopped",command_id:$id}')"
+    resume_before=$(command_snapshot "$guest" "$host" sandbox.start)
     resume_response=$(timed "resume_$guest" org_request -X POST "$api_base/v1/sandboxes/$guest/resume")
     jq -e --arg guest "$guest" '.id == $guest and (.state == "starting" or .state == "running")' <<<"$resume_response" >/dev/null || die "resume response had an unexpected sandbox lifecycle shape for $guest"
     wait_sandbox_state "$guest" running
-    append_ack "$(jq -cn --arg guest "$guest" --arg state running '{event:"sandbox_resume",sandbox_id:$guest,state:$state,command_id_capture:"unavailable_public_contract"}')"
-    wait_sandbox "$guest" "$([[ "$guest" == "$sandbox_a" || "$guest" == "$sandbox_a_ro" ]] && printf '%s' "$PT_JUICEFS_E2E_HOST_A_ID" || printf '%s' "$PT_JUICEFS_E2E_HOST_B_ID")"
+    resume_command=$(capture_new_command "$guest" "$host" sandbox.start "$resume_before")
+    wait_exact_command_done "$guest" "$host" sandbox.start "$resume_command"
+    append_ack "$(jq -cn --arg guest "$guest" --arg host "$host" --arg id "$resume_command" '{event:"sandbox_resume",sandbox_id:$guest,host_id:$host,state:"running",command_id:$id}')"
+    wait_sandbox "$guest" "$host"
   done
 fi
 
