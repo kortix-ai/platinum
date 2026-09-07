@@ -422,3 +422,51 @@ test('the budget is the ceiling the minimum interval already imposes, not a poli
   expect(handovers).toBe(MAX_PER_DAY + 1);
   expect(handovers).toBeLessThanOrEqual(24 * 60 / 15 + 1);
 });
+
+// ── the sweep/handover deadlock, prod 2026-09-07 ────────────────────────────
+
+test('a running CAS sweep yields the handover AND SPENDS NO BUDGET', () => {
+  // What actually happened. A CAS sweep took the cas-sweep lease at 04:07. The
+  // CP crossed 3.0 GB — expected during a sweep, whose live set alone is
+  // 1.60 GiB — launched a handover, and cp-swap.sh REFUSED it ("this swap would
+  // kill it") because cp-handover.sh does not pass PT_ALLOW_SWEEP_INTERRUPT.
+  // launchHandover only saw systemd-run's exit code, so the refusal looked like
+  // success; the attempt was counted; and six repeats spent the whole 24h
+  // budget on handovers that never swapped a colour. leader_lease proves it:
+  // one process held 'global' from 04:07 to 13:33 without restarting once.
+  const r = ask({ sweepRunning: true });
+  expect(r.handover).toBe(false);
+  expect(r.reason).toContain('CAS sweep');
+  expect(r.reason).toContain('Not counted against the budget');
+
+  // The budget is the point. Sixty samples over the line during a sweep must
+  // leave every slot intact, because none of them could have swapped anything.
+  let state: HandoverState = { attempts: [] };
+  for (let i = 0; i < 60; i++) {
+    const d = decideHandover({
+      usedBytes: 3.5 * GB, limitBytes: LIMIT, now: T0 + i * 30_000,
+      uptimeMs: 5 * HOUR, consecutiveOver: SUSTAIN_SAMPLES, state,
+      inProgress: false, sweepRunning: true,
+    });
+    if (d.handover) { state = recordAttempt(state, T0 + i * 30_000); }
+  }
+  expect(state.attempts.length).toBe(0);
+
+  // ...and the moment the sweep ends, a real climb hands over as before. The
+  // yield must not become a way to disable the self-heal.
+  expect(ask({ sweepRunning: false }).handover).toBe(true);
+  expect(ask({}).handover).toBe(true);
+});
+
+test('launchHandover waits for the SWAP, not just for systemd-run to fork', () => {
+  // systemd-run without --wait returns 0 as soon as the transient unit starts,
+  // so cp-swap.sh exiting 1 was indistinguishable from a completed handover.
+  // Every refusal — a live sweep, a peer that failed its health gate — reported
+  // success while consuming a budget slot.
+  const src = readFileSync(join(import.meta.dir, 'selfHeal.ts'), 'utf8');
+  const i = src.indexOf('export async function launchHandover');
+  expect(i).toBeGreaterThan(0);
+  const body = src.slice(i, i + 2500);
+  expect(body).toContain("'--wait'");
+  expect(body).toContain("'--unit=platinum-cp-handover'");
+});

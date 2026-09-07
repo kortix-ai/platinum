@@ -291,6 +291,8 @@ export function decideHandover(args: {
   state: HandoverState;
   /** True while a handover we launched is still running. */
   inProgress: boolean;
+  /** True while a CAS sweep holds its lease in THIS process (casGC.sweepInProgress). */
+  sweepRunning?: boolean;
 }): { handover: boolean; reason: string; triggerBytes: number } {
   const { usedBytes, limitBytes, now, uptimeMs, consecutiveOver, state, inProgress } = args;
   const t = handoverTrigger(limitBytes);
@@ -298,6 +300,46 @@ export function decideHandover(args: {
   if (!t.armed) return { handover: false, reason: t.why, triggerBytes: t.triggerBytes };
   if (inProgress) {
     return { handover: false, reason: 'a handover is already running', triggerBytes: t.triggerBytes };
+  }
+  // A RUNNING CAS SWEEP MAKES THIS RSS EXPECTED, AND MAKES THE HANDOVER A NO-OP.
+  //
+  // Two facts that only make sense together. First, a healthy sweep legitimately
+  // reaches ~2.6 GiB — casGC's SWEEP_MEM_ABORT_FRACTION derivation measures the
+  // live set at 1.60 GiB on top of the CP's own 0.26-0.99 GB — which is most of
+  // the way to this 3.0 GB line. The line was derived from a 3731-sample corpus
+  // whose p99 is 1.83 GB, and nothing in that corpus was a sweep. So firing here
+  // is a false positive: it is not a leak, it is the GC doing its job.
+  //
+  // Second, and worse, the handover CANNOT WORK anyway. cp-handover.sh runs
+  // cp-swap.sh, which refuses outright while a sweep holds the cas-sweep lease
+  // ("this swap would kill it") unless PT_ALLOW_SWEEP_INTERRUPT=1, and
+  // cp-handover.sh does not set it. launchHandover only ever saw systemd-run's
+  // exit code, so a refused swap looked exactly like a successful one.
+  //
+  // Prod 2026-09-07 is what those two produce together. A sweep took the lease
+  // at 04:07. The CP crossed 3.0 GB, launched a handover, cp-swap refused it,
+  // the attempt was counted anyway, and that repeated until the 24h budget was
+  // spent — then cp.memory.selfheal_exhausted re-raised hourly for four hours.
+  // The leader_lease row proves nothing ever swapped: ONE process held 'global'
+  // from 04:07 to 13:33, 9.4 hours, never restarted. The self-heal spent its
+  // entire budget on handovers that could not happen, and reported success for
+  // every one.
+  //
+  // So: yield to the sweep, and do not spend budget doing it. The sweep has its
+  // own stand-down at SWEEP_MEM_ABORT_FRACTION (4.5 GB) which releases the lease
+  // and lets memory fall; if rss is still climbing after that, this check is
+  // false again and the handover fires on what is then genuinely a leak. The
+  // 6 GB cgroup kill remains underneath both.
+  if (args.sweepRunning) {
+    return {
+      handover: false,
+      reason:
+        'a CAS sweep is running: this rss is expected (a healthy sweep reaches ~2.6 GiB) and cp-swap ' +
+        'would refuse the handover anyway to avoid killing the sweep. Not counted against the budget. ' +
+        'The sweep stands itself down at 75% of the limit, which releases the lease and drops memory; ' +
+        'the cgroup OOM kill is still underneath',
+      triggerBytes: t.triggerBytes,
+    };
   }
   if (usedBytes < t.triggerBytes) {
     return { handover: false, reason: 'below the handover line', triggerBytes: t.triggerBytes };
@@ -424,6 +466,19 @@ export async function launchHandover(reason: string): Promise<boolean> {
         'systemd-run',
         '--unit=platinum-cp-handover',
         '--collect',
+        // WAIT for the swap, or this function cannot tell a handover that
+        // happened from one that was refused. Without it systemd-run returns 0
+        // the moment the transient unit STARTS, so cp-swap.sh exiting 1 —
+        // because a CAS sweep holds the lease, or the peer failed its health
+        // gate — reached nobody, while the attempt was already counted against
+        // the 24h budget. That is how prod spent six handovers on 2026-09-07
+        // without a single colour swap taking place.
+        //
+        // Safe against the ordinary case ending this process: a successful swap
+        // stops this unit, so the await simply never returns and the exit code
+        // is moot. It only resolves when the handover did NOT take us down,
+        // which is exactly the case that needs reporting.
+        '--wait',
         '--description=Platinum CP self-heal blue-green handover',
         '/opt/platinum/infra/cp-handover.sh',
         reason,
@@ -433,7 +488,7 @@ export async function launchHandover(reason: string): Promise<boolean> {
     const code = await p.exited;
     if (code !== 0) {
       const err = await new Response(p.stderr).text();
-      console.error(`[selfheal] systemd-run failed (exit ${code}): ${err.trim()}`);
+      console.error(`[selfheal] handover did not complete (exit ${code}): ${err.trim()}`);
       return false;
     }
     return true;

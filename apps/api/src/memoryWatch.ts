@@ -791,6 +791,10 @@ export function startMemoryWatch(): void {
       const consecutiveOver = overSinceMs === null
         ? 0
         : Math.floor((now - overSinceMs) / REPORT_INTERVAL_MS) + 1;
+      // Ask casGC, not the database. Imported here rather than at module scope
+      // so memoryWatch keeps booting on a control plane where the GC is off.
+      let sweepRunning = false;
+      try { sweepRunning = (await import('./casGC')).sweepInProgress(); } catch { /* GC absent */ }
       const d = decideHandover({
         usedBytes: m.usedBytes,
         limitBytes: m.limitBytes,
@@ -799,6 +803,7 @@ export function startMemoryWatch(): void {
         consecutiveOver,
         state,
         inProgress: handoverInProgress,
+        sweepRunning,
       });
       if (d.handover) {
         handoverInProgress = true;
