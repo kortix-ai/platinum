@@ -6,34 +6,40 @@ import (
 )
 
 type juicefsOperationStatusRequest struct {
-	Action                       string          `json:"action"`
-	CommandOp                    string          `json:"commandOp"`
-	OriginalOperationID          string          `json:"originalOperationId"`
-	ClosureID                    string          `json:"closureId"`
-	FleetDigest                  string          `json:"fleetDigest"`
-	ClosureProofDigest           string          `json:"closureProofDigest"`
-	FilesystemUUID               string          `json:"filesystemUuid"`
-	SourceHostID                 string          `json:"sourceHostId"`
-	RecoveryLeaseID              string          `json:"recoveryLeaseId"`
-	CheckpointProtocolVersion    int             `json:"checkpointProtocolVersion"`
-	CancelUnmaterialized         bool            `json:"cancelUnmaterialized"`
-	FilesystemRecoveryIncidentID string          `json:"filesystemRecoveryIncidentId"`
-	FilesystemRecoveryLeaseID    string          `json:"filesystemRecoveryLeaseId"`
-	OperationID                  string          `json:"operationId"`
-	ResumeManual                 bool            `json:"resumeManual"`
-	Kind                         string          `json:"kind"`
-	OrganizationID               string          `json:"organizationId"`
-	VolumeID                     string          `json:"volumeId"`
-	VolumeGeneration             json.RawMessage `json:"volumeGeneration"`
-	NamespaceFingerprint         string          `json:"namespaceFingerprint"`
-	AttachmentID                 string          `json:"attachmentId"`
-	AttachEpoch                  int64           `json:"attachEpoch"`
-	CheckpointLeaseID            string          `json:"checkpointLeaseId"`
-	QuiesceOperationID           string          `json:"quiesceOperationId"`
-	SnapshotID                   string          `json:"snapshotId"`
-	DeleteLeaseID                string          `json:"deleteLeaseId"`
-	HistoricalTombstoneProof     bool            `json:"historicalTombstoneProof"`
-	QuotaRepairLeaseID           string          `json:"quotaRepairLeaseId"`
+	Action                       string `json:"action"`
+	CommandOp                    string `json:"commandOp"`
+	OriginalOperationID          string `json:"originalOperationId"`
+	ClosureID                    string `json:"closureId"`
+	FleetDigest                  string `json:"fleetDigest"`
+	ClosureProofDigest           string `json:"closureProofDigest"`
+	FilesystemUUID               string `json:"filesystemUuid"`
+	SourceHostID                 string `json:"sourceHostId"`
+	RecoveryLeaseID              string `json:"recoveryLeaseId"`
+	CheckpointProtocolVersion    int    `json:"checkpointProtocolVersion"`
+	CancelUnmaterialized         bool   `json:"cancelUnmaterialized"`
+	FilesystemRecoveryIncidentID string `json:"filesystemRecoveryIncidentId"`
+	FilesystemRecoveryLeaseID    string `json:"filesystemRecoveryLeaseId"`
+	OperationID                  string `json:"operationId"`
+	ResumeManual                 bool   `json:"resumeManual"`
+	// RetryConservativeInit is a deliberately narrow replay selector. Unlike
+	// ordinary status it may only re-run the exact durable conservative-init
+	// receipt after CP has re-admitted the original recovery lease.
+	RetryConservativeInit    bool            `json:"retryConservativeInit"`
+	Kind                     string          `json:"kind"`
+	OrganizationID           string          `json:"organizationId"`
+	VolumeID                 string          `json:"volumeId"`
+	VolumeGeneration         json.RawMessage `json:"volumeGeneration"`
+	NamespaceFingerprint     string          `json:"namespaceFingerprint"`
+	AttachmentID             string          `json:"attachmentId"`
+	AttachEpoch              int64           `json:"attachEpoch"`
+	CheckpointLeaseID        string          `json:"checkpointLeaseId"`
+	QuiesceOperationID       string          `json:"quiesceOperationId"`
+	SnapshotID               string          `json:"snapshotId"`
+	DeleteLeaseID            string          `json:"deleteLeaseId"`
+	HistoricalTombstoneProof bool            `json:"historicalTombstoneProof"`
+	QuotaRepairLeaseID       string          `json:"quotaRepairLeaseId"`
+	QuotaBytes               int64           `json:"quotaBytes"`
+	InodeQuota               int64           `json:"inodeQuota"`
 	// Transport-closure commands use originalIncidentId so a status lookup
 	// cannot accidentally borrow an unrelated generic incidentId field.
 	OriginalIncidentID                    string `json:"originalIncidentId"`
@@ -147,6 +153,47 @@ func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[stri
 			status["resolution"] = current.Resolution
 		}
 		return status, nil
+	}
+	if p.RetryConservativeInit {
+		// This is intentionally not a generic status resume. The original
+		// started/manual receipt is the admission record; every recovery
+		// identity field supplied by CP must match it before we construct the
+		// initializer request from the receipt itself.
+		receiptSucceeded := r.State == "succeeded" && r.Result != nil
+		if r.CommandOp != "volume.juicefs_root_recovery_conservative_init" || r.Kind != "root_recovery_conservative_init" ||
+			(!receiptSucceeded && r.State != "started" && r.State != "manual_required") ||
+			(!receiptSucceeded && r.State == "manual_required" && r.Resolution != "namespace_mutation") ||
+			(!receiptSucceeded && r.Result != nil) ||
+			p.IncidentID == "" || p.IncidentID != r.QuotaRepairIncidentID ||
+			p.PreviousRootGeneration == "" || p.PreviousRootGeneration != r.PreviousRootGeneration ||
+			p.RootGeneration == "" || p.RootGeneration != r.RootGeneration ||
+			p.AgentGeneration == "" || p.AgentGeneration != r.AgentGeneration ||
+			p.QuotaRepairLeaseID == "" || p.QuotaRepairLeaseID != r.QuotaRepairLeaseID ||
+			p.QuotaBytes != r.ProjectQuotaBytes || p.InodeQuota != r.ProjectInodeQuota {
+			return nil, errors.New("JuiceFS conservative recovery retry does not match its receipt")
+		}
+		if receiptSucceeded {
+			return juicefsOperationStatus(p.OperationID)
+		}
+		request := juicefsRootRecoveryConservativeInitRequest{
+			OperationID: r.OperationID, IncidentID: r.QuotaRepairIncidentID,
+			PreviousRootGeneration: r.PreviousRootGeneration, RootGeneration: r.RootGeneration,
+			AgentGeneration: r.AgentGeneration, VolumeID: r.VolumeID, OrganizationID: r.OrganizationID,
+			NamespaceFingerprint: r.NamespaceFingerprint, VolumeGeneration: r.VolumeGeneration,
+			QuotaBytes: r.ProjectQuotaBytes, InodeQuota: r.ProjectInodeQuota,
+			QuotaRepairLeaseID: r.QuotaRepairLeaseID,
+		}
+		result, retryErr := initializeJuiceFSRootRecoveryConservatively(request)
+		if retryErr != nil {
+			juicefsLogManualRecoveryFailure(r.OperationID, r.Kind, juicefsRecoveryFailurePhase(retryErr))
+			return juicefsOperationStatus(p.OperationID)
+		}
+		completed := r
+		completed.State, completed.Result, completed.Resolution = "succeeded", result, ""
+		if err := juicefsWriteOperationReceipt(completed); err != nil {
+			return nil, errors.New("JuiceFS conservative recovery completion receipt is unavailable")
+		}
+		return juicefsOperationStatus(p.OperationID)
 	}
 	if r.State != "manual_required" {
 		return juicefsOperationStatus(p.OperationID)

@@ -2294,6 +2294,16 @@ func juicefsConservativeInitProject(p juicefsRootRecoveryConservativeInitRequest
 	return map[string]any{"resourceId": p.ProjectID, "incidentId": p.IncidentID, "quotaRepairLeaseId": p.QuotaRepairLeaseID, "initialized": true}, nil
 }
 
+// The production readiness check is kept as a narrow seam so focused receipt
+// tests can exercise the idempotent journal transition without a real mount.
+var juicefsConservativeInitHostReady = func(p juicefsRootRecoveryConservativeInitRequest) (juicefsConfig, error) {
+	c, err := juicefsConfigFromEnv()
+	if err != nil || !juicefsRuntimeHealthyUnfenced(c) || validateJuiceFSNamespace(c, p.NamespaceFingerprint) != nil {
+		return juicefsConfig{}, errors.New("JuiceFS conservative recovery host is unavailable")
+	}
+	return c, nil
+}
+
 // initializeJuiceFSRootRecoveryConservatively is allowed while capability is
 // v0, but only under the currently durable root incident. It deliberately does
 // not run `quota check`, touch an export, or clear a fence; the following
@@ -2305,9 +2315,8 @@ func initializeJuiceFSRootRecoveryConservatively(p juicefsRootRecoveryConservati
 	if err := juicefsConservativeInitRootIncident(p); err != nil {
 		return nil, err
 	}
-	c, err := juicefsConfigFromEnv()
-	if err != nil || !juicefsRuntimeHealthyUnfenced(c) || validateJuiceFSNamespace(c, p.NamespaceFingerprint) != nil {
-		return nil, errors.New("JuiceFS conservative recovery host is unavailable")
+	if _, err := juicefsConservativeInitHostReady(p); err != nil {
+		return nil, err
 	}
 	if p.isVolume() {
 		return juicefsConservativeInitVolume(p)
@@ -4182,6 +4191,12 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 		status["incidentId"] = r.QuotaRepairIncidentID
 		status["previousRootGeneration"] = r.PreviousRootGeneration
 		status["rootGeneration"] = r.RootGeneration
+	}
+	if r.CommandOp == "volume.juicefs_root_recovery_conservative_init" {
+		// The parent quota-repair reconciler must fence a status-mediated retry
+		// to the same incident and lease as the original receipt.
+		status["quotaRepairIncidentId"] = r.QuotaRepairIncidentID
+		status["quotaRepairLeaseId"] = r.QuotaRepairLeaseID
 	}
 	if r.State == "manual_required" || r.State == "superseded" {
 		status["resolution"] = r.Resolution

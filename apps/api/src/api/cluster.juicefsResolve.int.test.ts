@@ -11,6 +11,7 @@ import { cleanupOrg, makeOrg, makeHost, makeTemplate, makeSandbox } from '../tes
 import { clusterRoute } from './cluster';
 import type { AuthCtx } from '../auth';
 import { reconcileJuicefsVolumeOperations, replayUncertainJuicefsOperations } from '../reconciler';
+import { resumeJuicefsOperation } from '../juicefsOperationRecovery';
 
 const pg = intPg(2);
 let seq = 0;
@@ -128,6 +129,80 @@ describe('POST /v1/admin/juicefs/operations/:id/resolve', () => {
     expect(response.status).toBe(409);
     const json = await response.json() as any;
     expect(json.code).toBe('juicefs_operation_kind_unsupported');
+  });
+
+  dbTest('an exact failed conservative init retries its original receipt and only its matching status completion reopens quota recovery', async () => {
+    const orgId = await org();
+    const hostId = await host();
+    const volumeId = await juicefsVolume(orgId);
+    const parentId = uniq('jfop_conservative');
+    const incidentId = uniq('incident');
+    const leaseId = uniq('lease');
+    const commandId = uniq('cmd_conservative');
+    const otherHostId = await host();
+    const expected = { conservative: true, organizationId: orgId, volumeId, volumeGeneration: 1,
+      quotaBytes: 1024 ** 3, inodeQuota: 1000, namespaceFingerprint: '0'.repeat(64), sourceHostId: hostId,
+      quotaRepairIncidentId: incidentId, quotaRepairLeaseId: leaseId, previousRootGeneration: '1', rootGeneration: '2', agentGeneration: '3' };
+    const stageId = `${parentId}-conservative-init`;
+    const originalPayload = { operationId: stageId, organizationId: orgId, volumeId, volumeGeneration: 1,
+      quotaBytes: 1024 ** 3, inodeQuota: 1000, namespaceFingerprint: '0'.repeat(64), quotaRepairLeaseId: leaseId,
+      incidentId, previousRootGeneration: '1', rootGeneration: '2', agentGeneration: '3' };
+    await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+    await pg`INSERT INTO juicefs_filesystem_recovery_epochs
+      (namespace,incident_id,source_host_id,lease_id,state,roots_fenced_at,previous_root_generation,root_generation,agent_generation)
+      VALUES ('development',${incidentId},${hostId},${leaseId},'repairing',now(),'1','2','3')`;
+    await pg`UPDATE volumes SET write_locked=true, juicefs_quota_recovery_state='manual_required', juicefs_quota_recovery_incident_id=${incidentId},
+      juicefs_quota_recovery_host_id=${hostId}, juicefs_quota_recovery_lease_id=${leaseId}, juicefs_quota_recovery_operation_id=${parentId},
+      juicefs_quota_recovery_started_at=now()
+      WHERE id=${volumeId}`;
+    await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,host_id,kind,idempotency_key,request_hash,state,manual_required_at,manual_resolution,command_id,expected)
+      VALUES (${parentId},${orgId},${volumeId},${hostId},'quota_repair',${uniq('idem')},${'d'.repeat(64)},'uncertain',now(),'namespace_mutation',${commandId},${pg.json(expected)})`;
+    await pg`INSERT INTO host_commands (id,host_id,op,payload,status) VALUES (${commandId},${hostId},'volume.juicefs_root_recovery_conservative_init',${pg.json(originalPayload)},'failed')`;
+    try {
+      await pg`UPDATE volumes SET generation=2 WHERE id=${volumeId}`;
+      await expect(resumeJuicefsOperation(parentId)).rejects.toMatchObject({ code: 'juicefs_operation_fence_changed' });
+      await pg`UPDATE volumes SET generation=1 WHERE id=${volumeId}`;
+      await pg`UPDATE volumes SET size_gb=2 WHERE id=${volumeId}`;
+      await expect(resumeJuicefsOperation(parentId)).rejects.toMatchObject({ code: 'juicefs_operation_fence_changed' });
+      await pg`UPDATE volumes SET size_gb=1 WHERE id=${volumeId}`;
+      await pg`UPDATE volumes SET juicefs_quota_recovery_host_id=${otherHostId} WHERE id=${volumeId}`;
+      await expect(resumeJuicefsOperation(parentId)).rejects.toMatchObject({ code: 'juicefs_operation_fence_changed' });
+      await pg`UPDATE volumes SET juicefs_quota_recovery_host_id=${hostId} WHERE id=${volumeId}`;
+      const recovered = await resumeJuicefsOperation(parentId);
+      expect(recovered.replayed).toBe(false);
+      const [retry] = await pg`SELECT id,op,payload,status FROM host_commands WHERE id=${recovered.operation.commandId}`;
+      expect(retry).toMatchObject({ op: 'volume.juicefs_status', status: 'pending' });
+      expect(retry!.payload).toMatchObject({ operationId: stageId, retryConservativeInit: true, resumeManual: true,
+        quotaRepairLeaseId: leaseId, incidentId, volumeId, organizationId: orgId });
+      await pg`UPDATE host_commands SET status='failed' WHERE id=${retry!.id}`;
+      await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=now(),manual_resolution='namespace_mutation' WHERE id=${parentId}`;
+      const retried = await resumeJuicefsOperation(parentId);
+      expect(retried.operation.commandId).not.toBe(retry!.id);
+      const [retryAfterLoss] = await pg`SELECT id,op,payload,status FROM host_commands WHERE id=${retried.operation.commandId}`;
+      expect(retryAfterLoss).toMatchObject({ op: 'volume.juicefs_status', status: 'pending', payload: { operationId: stageId, retryConservativeInit: true } });
+      const receipt = { operationId: stageId, kind: 'root_recovery_conservative_init', commandOp: 'volume.juicefs_root_recovery_conservative_init',
+        state: 'succeeded', organizationId: orgId, volumeId, volumeGeneration: '1', namespaceFingerprint: '0'.repeat(64),
+        quotaRepairIncidentId: incidentId, quotaRepairLeaseId: leaseId,
+        result: { resourceId: volumeId, incidentId, quotaRepairLeaseId: leaseId, initialized: true } };
+      await pg`UPDATE juicefs_filesystem_recovery_epochs SET root_generation='9' WHERE namespace='development' AND incident_id=${incidentId}`;
+      await pg`UPDATE host_commands SET status='done',result=${pg.json(receipt)} WHERE id=${retryAfterLoss!.id}`;
+      await reconcileJuicefsVolumeOperations();
+      const [fencedParent] = await pg`SELECT state,manual_resolution FROM juicefs_volume_operations WHERE id=${parentId}`;
+      const [fencedVolume] = await pg`SELECT write_locked,juicefs_quota_recovery_state FROM volumes WHERE id=${volumeId}`;
+      expect(fencedParent).toMatchObject({ state: 'uncertain', manual_resolution: 'namespace_mutation' });
+      expect(fencedVolume).toMatchObject({ write_locked: true, juicefs_quota_recovery_state: 'manual_required' });
+      await pg`UPDATE juicefs_filesystem_recovery_epochs SET root_generation='2' WHERE namespace='development' AND incident_id=${incidentId}`;
+      await pg`UPDATE host_commands SET status='failed',result=NULL WHERE id=${retryAfterLoss!.id}`;
+      const afterEpochRestore = await resumeJuicefsOperation(parentId);
+      await pg`UPDATE host_commands SET status='done',result=${pg.json(receipt)} WHERE id=${afterEpochRestore.operation.commandId}`;
+      await reconcileJuicefsVolumeOperations();
+      const [parent] = await pg`SELECT state,command_id,result FROM juicefs_volume_operations WHERE id=${parentId}`;
+      const [volume] = await pg`SELECT write_locked,juicefs_quota_recovery_state FROM volumes WHERE id=${volumeId}`;
+      expect(parent).toMatchObject({ state: 'pending', command_id: null, result: { conservativeInit: true, incidentId, quotaRepairLeaseId: leaseId } });
+      expect(volume).toMatchObject({ write_locked: true, juicefs_quota_recovery_state: 'quiescing' });
+    } finally {
+      await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace='development' AND incident_id=${incidentId}`;
+    }
   });
 
   dbTest('abandon refuses a detach whose sandbox is still live', async () => {

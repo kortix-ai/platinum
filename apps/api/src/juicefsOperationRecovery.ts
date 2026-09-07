@@ -1,12 +1,14 @@
 import { and, asc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
+import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { juicefsRecoveryHostSqlGate, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
+import { juicefsRecoveryRoundAllowsWork } from './juicefsQuotaRecovery';
 import { wakeHost } from './commandWake';
 import { ulid } from 'ulid';
 import { canonicalJson, sha256hex } from './idempotency';
+import { juicefsHostStageOperationId } from './juicefsVolumeOperations';
 
 /** Resume the one historical checkpoint barrier whose CP rows were already
  * tombstoned by an older delete path. This is intentionally separate from the
@@ -219,6 +221,80 @@ export class JuicefsOperationRecoveryError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
+/** Re-run only an original conservative-init receipt which failed before its
+ * deterministic local recovery journal was written. This acquires the global
+ * epoch before the org/volume locks, matching the normal quota dispatcher. */
+async function resumeConservativeJuicefsInit(operationId: string) {
+  const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
+  const fingerprint = await readyJuicefsConfigFingerprint();
+  if (!fingerprint) return refuse('juicefs_storage_mismatch', 'JuiceFS storage configuration is unavailable');
+  return db.transaction(async (tx) => {
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    if (!epoch || !epoch.rootsFencedAt || !['quiescing', 'repairing', 'reattaching'].includes(epoch.state)
+      || !(await juicefsRecoveryRoundAllowsWork(tx, epoch))) {
+      return refuse('juicefs_operation_fence_changed', 'the active filesystem recovery epoch is not eligible');
+    }
+    const [identity] = await tx.select({ orgId: juicefsVolumeOperations.orgId, volumeId: juicefsVolumeOperations.volumeId }).from(juicefsVolumeOperations)
+      .where(eq(juicefsVolumeOperations.id, operationId)).limit(1);
+    if (!identity) return refuse('juicefs_operation_not_found', 'operation not found');
+    await lockJuicefsVolumeOrgInTransaction(tx, identity.orgId);
+    const [volume] = identity.volumeId ? await tx.select().from(volumes).where(and(
+      eq(volumes.id, identity.volumeId), eq(volumes.orgId, identity.orgId), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+    )).limit(1).for('update') : [];
+    const [operation] = await tx.select().from(juicefsVolumeOperations).where(and(
+      eq(juicefsVolumeOperations.id, operationId), eq(juicefsVolumeOperations.orgId, identity.orgId),
+      eq(juicefsVolumeOperations.kind, 'quota_repair'), eq(juicefsVolumeOperations.state, 'uncertain'),
+      sql`${juicefsVolumeOperations.manualRequiredAt} IS NOT NULL`,
+    )).limit(1).for('update');
+    const expected = (operation?.expected ?? {}) as Record<string, unknown>;
+    const [command] = operation?.commandId ? await tx.select().from(hostCommands)
+      .where(eq(hostCommands.id, operation.commandId)).limit(1).for('update') : [];
+    const payload = (command?.payload ?? {}) as Record<string, unknown>;
+    const initOperationId = operation ? juicefsHostStageOperationId(operation.id, 'conservative-init') : '';
+    const originalFailedInit = command?.status === 'failed' && command.op === 'volume.juicefs_root_recovery_conservative_init'
+      && payload.operationId === initOperationId;
+    const lostRetry = command?.status === 'failed' && command.op === 'volume.juicefs_status'
+      && payload.operationId === initOperationId && payload.retryConservativeInit === true && payload.resumeManual === true;
+    if (!operation || !volume || operation.volumeId !== volume.id || !command || (!originalFailedInit && !lostRetry) || command.hostId !== operation.hostId
+      || operation.manualResolution !== 'namespace_mutation'
+      || expected.conservative !== true || expected.organizationId !== operation.orgId || expected.volumeId !== volume.id
+      || expected.namespaceFingerprint !== fingerprint || String(expected.volumeGeneration) !== String(volume.generation)
+      || expected.quotaBytes !== volume.sizeGb * JUICEFS_GIB || expected.inodeQuota !== volume.inodeQuota
+      || expected.quotaRepairIncidentId !== epoch.incidentId || expected.quotaRepairLeaseId !== epoch.leaseId
+      || expected.sourceHostId !== epoch.sourceHostId || expected.previousRootGeneration !== epoch.previousRootGeneration
+      || expected.rootGeneration !== epoch.rootGeneration || expected.agentGeneration !== epoch.agentGeneration
+      || operation.hostId !== epoch.sourceHostId || volume.storageConfigFingerprint !== fingerprint
+      || !volume.writeLocked || volume.juicefsQuotaRecoveryState !== 'manual_required'
+      || volume.juicefsQuotaRecoveryOperationId !== operation.id || volume.juicefsQuotaRecoveryIncidentId !== epoch.incidentId
+      || volume.juicefsQuotaRecoveryLeaseId !== epoch.leaseId || volume.juicefsQuotaRecoveryHostId !== epoch.sourceHostId
+      || volume.snapshottingAt) {
+      return refuse('juicefs_operation_fence_changed', 'the original conservative recovery fence no longer matches');
+    }
+    const exactPayload = payload.organizationId === operation.orgId && payload.volumeId === volume.id
+      && payload.namespaceFingerprint === fingerprint && String(payload.volumeGeneration) === String(volume.generation)
+      && payload.quotaBytes === volume.sizeGb * JUICEFS_GIB && payload.inodeQuota === volume.inodeQuota
+      && payload.quotaRepairLeaseId === epoch.leaseId && payload.incidentId === epoch.incidentId
+      && payload.previousRootGeneration === epoch.previousRootGeneration && payload.rootGeneration === epoch.rootGeneration
+      && payload.agentGeneration === epoch.agentGeneration;
+    if (!exactPayload) return refuse('juicefs_operation_fence_changed', 'the original conservative-init receipt identity changed');
+    const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, epoch.sourceHostId), eq(hosts.state, 'ready'),
+      sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`, juicefsRecoveryHostSqlGate(fingerprint))).limit(1).for('update');
+    if (!host) return refuse('juicefs_host_incompatible', 'the original recovery host must be fresh and enrolled');
+    const retryPayload = { operationId: initOperationId, kind: 'root_recovery_conservative_init', resumeManual: true, retryConservativeInit: true,
+      organizationId: operation.orgId, volumeId: volume.id, volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
+      quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota, quotaRepairLeaseId: epoch.leaseId,
+      incidentId: epoch.incidentId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration };
+    const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_status', payload: retryPayload }, tx);
+    const [updated] = await tx.update(juicefsVolumeOperations).set({ state: 'dispatched', commandId,
+      manualRequiredAt: null, manualResolution: null, completedAt: null, error: null, updatedAt: new Date(), attempt: operation.attempt + 1 })
+      .where(and(eq(juicefsVolumeOperations.id, operation.id), eq(juicefsVolumeOperations.state, 'uncertain'),
+        sql`${juicefsVolumeOperations.manualRequiredAt} IS NOT NULL`)).returning();
+    if (!updated) return refuse('juicefs_operation_fence_changed', 'conservative recovery changed during retry admission');
+    return { operation: updated, hostId: host.id, replayed: false };
+  });
+}
+
 /** Re-drive one retained Development join owner without changing its
  * enrollment operation id. Membership is not completion: only the original
  * host command's exact UUID/fingerprint payload may be replayed. The host
@@ -360,6 +436,9 @@ export async function resumeJuicefsOperation(operationId: string) {
   const [candidate] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, operationId)).limit(1);
   const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
   if (!candidate) return refuse('juicefs_operation_not_found', 'operation not found');
+  if (candidate.kind === 'quota_repair' && (candidate.expected as Record<string, unknown> | null)?.conservative === true) {
+    return resumeConservativeJuicefsInit(operationId);
+  }
   const checkpointResume = candidate.kind === 'quiesce'
     && (candidate.expected as Record<string, unknown> | null)?.checkpointStage === 'resume';
   const quotaQuiesce = candidate.kind === 'quiesce' && !checkpointResume

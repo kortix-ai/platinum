@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -95,6 +96,127 @@ func TestJuiceFSManualStatusRequiresExplicitExactRecoveryIdentity(t *testing.T) 
 	}
 	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || attempts != 1 {
 		t.Fatalf("successful recovery was mutated again: %v %v attempts=%d", status, err, attempts)
+	}
+}
+
+func TestJuiceFSConservativeInitRetryReturnsOnlyExactDurableSuccess(t *testing.T) {
+	oldRoot := juicefsOperationStateRoot
+	juicefsOperationStateRoot = t.TempDir()
+	t.Cleanup(func() { juicefsOperationStateRoot = oldRoot })
+	r := juicefsOperationReceipt{
+		OperationID: "op_conservative_retry", Kind: "root_recovery_conservative_init", CommandOp: "volume.juicefs_root_recovery_conservative_init",
+		State: "succeeded", OrganizationID: "org_conservative", VolumeID: "vol_conservative", VolumeGeneration: "5",
+		NamespaceFingerprint: strings.Repeat("c", 64), ProjectQuotaBytes: 1 << 30, ProjectInodeQuota: 9,
+		QuotaRepairLeaseID: "lease_conservative", QuotaRepairIncidentID: "incident_conservative",
+		PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "agent_conservative",
+		Result: map[string]any{"resourceId": "vol_conservative", "initialized": true},
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsOperationStatusRequest{OperationID: r.OperationID, ResumeManual: true, RetryConservativeInit: true,
+		Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`5`),
+		NamespaceFingerprint: r.NamespaceFingerprint, QuotaBytes: r.ProjectQuotaBytes, InodeQuota: r.ProjectInodeQuota,
+		QuotaRepairLeaseID: r.QuotaRepairLeaseID, IncidentID: r.QuotaRepairIncidentID,
+		PreviousRootGeneration: r.PreviousRootGeneration, RootGeneration: r.RootGeneration, AgentGeneration: r.AgentGeneration}
+	if status, err := juicefsOperationStatusWithResume(p); err != nil || status["state"] != "succeeded" || status["operationId"] != r.OperationID {
+		t.Fatalf("exact completed conservative retry did not remain idempotent: status=%#v err=%v", status, err)
+	}
+	for name, mutate := range map[string]func(*juicefsOperationStatusRequest){
+		"incident":   func(got *juicefsOperationStatusRequest) { got.IncidentID = "incident_other" },
+		"quota":      func(got *juicefsOperationStatusRequest) { got.QuotaBytes++ },
+		"generation": func(got *juicefsOperationStatusRequest) { got.VolumeGeneration = json.RawMessage(`6`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			wrong := p
+			mutate(&wrong)
+			if _, err := juicefsOperationStatusWithResume(wrong); err == nil {
+				t.Fatal("mismatched conservative retry crossed receipt guard")
+			}
+		})
+	}
+}
+
+func TestJuiceFSConservativeInitRetryWritesOnlyItsOriginalRequiredJournal(t *testing.T) {
+	oldOps, oldQuota, oldIncident, oldReady := juicefsOperationStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot, juicefsConservativeInitHostReady
+	base := t.TempDir()
+	juicefsOperationStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = base+"/ops", base+"/quota", base+"/incident"
+	juicefsConservativeInitHostReady = func(juicefsRootRecoveryConservativeInitRequest) (juicefsConfig, error) { return juicefsConfig{}, nil }
+	t.Cleanup(func() {
+		juicefsOperationStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot, juicefsConservativeInitHostReady = oldOps, oldQuota, oldIncident, oldReady
+	})
+	r := juicefsOperationReceipt{OperationID: "op_conservative_started", Kind: "root_recovery_conservative_init", CommandOp: "volume.juicefs_root_recovery_conservative_init", State: "started",
+		OrganizationID: "org_conservative", VolumeID: "vol_conservative", VolumeGeneration: "5", NamespaceFingerprint: strings.Repeat("c", 64),
+		ProjectQuotaBytes: 1 << 30, ProjectInodeQuota: 9, QuotaRepairLeaseID: "lease_conservative", QuotaRepairIncidentID: "incident_conservative",
+		PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "agent_conservative"}
+	incident := juicefsRootRecoveryIncidentState{IncidentID: r.QuotaRepairIncidentID, State: "required", PreviousRootGeneration: r.PreviousRootGeneration, RootGeneration: r.RootGeneration, AgentGeneration: r.AgentGeneration}
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(r.QuotaRepairIncidentID), incident); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsOperationStatusRequest{OperationID: r.OperationID, ResumeManual: true, RetryConservativeInit: true, Kind: r.Kind, OrganizationID: r.OrganizationID,
+		VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`5`), NamespaceFingerprint: r.NamespaceFingerprint, QuotaBytes: r.ProjectQuotaBytes, InodeQuota: r.ProjectInodeQuota,
+		QuotaRepairLeaseID: r.QuotaRepairLeaseID, IncidentID: r.QuotaRepairIncidentID, PreviousRootGeneration: r.PreviousRootGeneration, RootGeneration: r.RootGeneration, AgentGeneration: r.AgentGeneration}
+	status, err := juicefsOperationStatusWithResume(p)
+	if err != nil || status["state"] != "succeeded" {
+		t.Fatalf("started conservative retry did not converge: status=%#v err=%v", status, err)
+	}
+	state, err := juicefsReadQuotaRecoveryState(r.VolumeID)
+	if err != nil || state.State != "required" || state.QuotaRepairLeaseID != r.QuotaRepairLeaseID || state.QuotaRepairIncidentID != r.QuotaRepairIncidentID {
+		t.Fatalf("required journal was not exact: %#v err=%v", state, err)
+	}
+	if again, err := juicefsOperationStatusWithResume(p); err != nil || again["state"] != "succeeded" {
+		t.Fatalf("completed retry was not idempotent: %#v %v", again, err)
+	}
+
+	// An unavailable host is never reinterpreted as a no-effect success; the
+	// original receipt and absent journal remain fenced for a later retry.
+	rUnavailable := r
+	rUnavailable.OperationID, rUnavailable.VolumeID = "op_conservative_unavailable", "vol_conservative_unavailable"
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(rUnavailable.OperationID), rUnavailable); err != nil {
+		t.Fatal(err)
+	}
+	juicefsConservativeInitHostReady = func(juicefsRootRecoveryConservativeInitRequest) (juicefsConfig, error) {
+		return juicefsConfig{}, errors.New("unavailable")
+	}
+	pUnavailable := p
+	pUnavailable.OperationID, pUnavailable.VolumeID = rUnavailable.OperationID, rUnavailable.VolumeID
+	if status, err := juicefsOperationStatusWithResume(pUnavailable); err != nil || status["state"] != "manual_required" || status["resolution"] != "namespace_mutation" {
+		t.Fatalf("unavailable retry unfenced receipt: %#v %v", status, err)
+	}
+	if _, err := juicefsReadQuotaRecoveryState(rUnavailable.VolumeID); !os.IsNotExist(err) {
+		t.Fatalf("unavailable retry wrote a quota journal: %v", err)
+	}
+	retainedUnavailable, err := juicefsReadOperationReplayReceipt(rUnavailable.OperationID)
+	if err != nil || retainedUnavailable.OperationID != rUnavailable.OperationID || retainedUnavailable.QuotaRepairLeaseID != rUnavailable.QuotaRepairLeaseID || retainedUnavailable.State != "manual_required" {
+		t.Fatalf("unavailable retry changed original receipt identity: %#v %v", retainedUnavailable, err)
+	}
+
+	// A pre-existing different durable state is conflicting authority, not an
+	// invitation to overwrite it with a resumed receipt.
+	juicefsConservativeInitHostReady = func(juicefsRootRecoveryConservativeInitRequest) (juicefsConfig, error) { return juicefsConfig{}, nil }
+	rConflict := r
+	rConflict.OperationID, rConflict.VolumeID = "op_conservative_conflict", "vol_conservative_conflict"
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(rConflict.OperationID), rConflict); err != nil {
+		t.Fatal(err)
+	}
+	conflict := juicefsQuotaRecoveryState{VolumeID: rConflict.VolumeID, OrganizationID: rConflict.OrganizationID, NamespaceFingerprint: rConflict.NamespaceFingerprint,
+		VolumeGeneration: rConflict.VolumeGeneration, QuotaBytes: rConflict.ProjectQuotaBytes, InodeQuota: rConflict.ProjectInodeQuota,
+		QuotaRepairLeaseID: "other_lease", QuotaRepairIncidentID: rConflict.QuotaRepairIncidentID, AgentGeneration: rConflict.AgentGeneration,
+		PreviousRootGeneration: rConflict.PreviousRootGeneration, RootGeneration: rConflict.RootGeneration, State: "required"}
+	if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(rConflict.VolumeID), conflict); err != nil {
+		t.Fatal(err)
+	}
+	pConflict := p
+	pConflict.OperationID, pConflict.VolumeID = rConflict.OperationID, rConflict.VolumeID
+	if status, err := juicefsOperationStatusWithResume(pConflict); err != nil || status["state"] != "manual_required" || status["resolution"] != "namespace_mutation" {
+		t.Fatalf("conflicting retry unfenced receipt: %#v %v", status, err)
+	}
+	gotConflict, err := juicefsReadQuotaRecoveryState(rConflict.VolumeID)
+	if err != nil || gotConflict.QuotaRepairLeaseID != "other_lease" {
+		t.Fatalf("conflicting journal was changed: %#v %v", gotConflict, err)
 	}
 }
 

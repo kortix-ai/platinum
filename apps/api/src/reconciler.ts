@@ -1609,6 +1609,39 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
             await markManual('conservative quota recovery initialization does not match its exact stage identity');
             return;
           }
+          const explicitRetry = commandOp === 'volume.juicefs_root_recovery_conservative_init'
+            && row.command_op === 'volume.juicefs_status' && row.payload?.retryConservativeInit === true
+            && row.payload?.resumeManual === true && row.payload?.kind === 'root_recovery_conservative_init'
+            && row.payload?.incidentId === incidentId && row.payload?.previousRootGeneration === expected.previousRootGeneration
+            && row.payload?.rootGeneration === expected.rootGeneration && row.payload?.agentGeneration === expected.agentGeneration
+            && row.payload?.quotaRepairLeaseId === repairLeaseId && row.payload?.quotaBytes === expectedQuotaBytes
+            && row.payload?.inodeQuota === expectedInodeQuota;
+          if (row.command_op === 'volume.juicefs_status' && !explicitRetry) {
+            await markManual('conservative quota recovery status retry lacks its exact immutable selector');
+            return;
+          }
+          if (explicitRetry) {
+            const recoveredVolume = await tx.update(volumes).set({ juicefsQuotaRecoveryState: 'quiescing' }).where(and(
+              eq(volumes.id, row.volume_id), eq(volumes.orgId, row.org_id), eq(volumes.driver, 'juicefs'),
+              eq(volumes.generation, expectedGeneration), eq(volumes.sizeGb, expectedQuotaBytes / (1024 ** 3)), eq(volumes.inodeQuota, expectedInodeQuota),
+              eq(volumes.storageConfigFingerprint, String(row.payload?.namespaceFingerprint)), isNull(volumes.deletedAt), eq(volumes.writeLocked, true),
+              eq(volumes.juicefsQuotaRecoveryState, 'manual_required'), eq(volumes.juicefsQuotaRecoveryOperationId, row.id),
+              eq(volumes.juicefsQuotaRecoveryHostId, sourceHostId), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
+              eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId),
+              sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
+                WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                  AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
+                  AND current_epoch.previous_root_generation = ${String(expected.previousRootGeneration)}
+                  AND current_epoch.root_generation = ${String(expected.rootGeneration)}
+                  AND current_epoch.agent_generation = ${String(expected.agentGeneration)}
+                  AND current_epoch.roots_fenced_at IS NOT NULL
+                  AND current_epoch.state IN ('quiescing','repairing','reattaching'))`,
+            )).returning({ id: volumes.id });
+            if (recoveredVolume.length !== 1) {
+              await markManual('conservative quota recovery retry lost its exact volume recovery fence');
+              return;
+            }
+          }
           const initialized = await tx.update(juicefsVolumeOperations).set({
             state: 'pending', commandId: null,
             result: { conservativeInit: true, incidentId, quotaRepairLeaseId: repairLeaseId },
