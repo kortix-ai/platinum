@@ -78,7 +78,8 @@ export function requestJournal(): RequestJournal {
  * faults — the file went away underneath us, or the image is unreadable —
  * mean the handle itself is worthless and a fresh one may work.
  */
-const DEAD_HANDLE = /disk i\/o error|database disk image is malformed|unable to open database|database has closed/i;
+const DEAD_HANDLE =
+  /disk i\/o error|database disk image is malformed|unable to open database|closed database|database has closed/i;
 const isJournalFault = (e: unknown): boolean =>
   !!e && typeof e === 'object' && DEAD_HANDLE.test(String((e as { message?: string }).message ?? ''));
 
