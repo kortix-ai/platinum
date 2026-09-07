@@ -1033,6 +1033,11 @@ var juicefsRootMountState = struct {
 	unhealthySuccessive int
 }{fenced: true}
 
+// juicefsGhostExportRestartMu is deliberately separate from root state. A
+// stuck Syncfs retains its filesystem identity fence without freezing normal
+// root-state observation. Root recovery takes the writer before teardown.
+var juicefsGhostExportRestartMu sync.RWMutex
+
 // juicefsAdoptableRecoveryIncident returns the incident already recorded in
 // durable recovery state, or "" when none is open. Ordering is lexicographic so
 // a host that is already carrying more than one unresolved incident converges
@@ -2539,6 +2544,8 @@ func juicefsQuiesceForRootMountRecovery(m *juicefsVolumeMount) error {
 }
 
 func juicefsRecoverRootMount(c juicefsConfig) (string, error) {
+	juicefsGhostExportRestartMu.Lock()
+	defer juicefsGhostExportRestartMu.Unlock()
 	juicefsRootMountState.Lock()
 	previousRootGeneration := juicefsRootMountState.generation
 	juicefsRootMountState.Unlock()
@@ -7782,7 +7789,9 @@ func removeJuiceFSAttachmentForSandboxDelete(meta juicefsAttachmentMeta) error {
 	}
 	export := filepath.Join(juicefsAttachmentRoot, meta.AttachmentID, "export")
 	if err := juicefsFlushExportForCleanup(export); err != nil {
-		return fmt.Errorf("host export flush: %w", err)
+		if err := juicefsFlushGhostExportForSandboxDelete(meta, export, err); err != nil {
+			return fmt.Errorf("host export flush: %w", err)
+		}
 	}
 	if v, ok := juicefsVolumes.Load(meta.AttachmentID); ok {
 		if m, ok := v.(*juicefsVolumeMount); ok {
