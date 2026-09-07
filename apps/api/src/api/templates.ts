@@ -143,10 +143,11 @@ export async function pickHealthyBuildHost(
   return stale;
 }
 
-// Shared prelude for every base-template build path: size cap + cheap quota and
-// collision prechecks + floating-tag rejection + healthy-host pick. The atomic
-// admission transaction below remains authoritative for every insert. Returns
-// either the build host row or a Response to short-circuit the handler.
+// Shared prelude for every base-template build path: size cap + cheap collision
+// precheck + floating-tag rejection + healthy-host pick. The atomic admission
+// transaction below is the sole quota authority: a pre-admission quota read can
+// become stale after this collision read and reject an adoption as over quota.
+// Returns either the build host row or a Response to short-circuit the handler.
 async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
@@ -182,22 +183,6 @@ async function pickBuildHost(
       return Response.json(
         { id: collision.id, name: collision.name, state: collision.state, existing: true },
         { status: collision.state === 'ready' ? 200 : 202 });
-    }
-    // Derived templates (/:id/derive) reuse their parent's rootfs — they cost
-    // no build slot, so they must not eat the build quota either (a project
-    // with many warm seeds would otherwise block real image builds).
-    const r = await db.execute(sqlExpr`
-      SELECT count(*)::int AS count FROM templates
-       WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
-         AND build_spec->>'derived_from' IS NULL`) as any[];
-    const used = Number(r[0]?.count ?? 0);
-    const maxTemplates = orgLimits(auth.orgId).templates;
-    if (used >= maxTemplates) {
-      return Response.json({
-        error: `org template quota reached (${used}/${maxTemplates}); delete an existing template first`,
-        code: 'org_template_quota_exceeded',
-        quota: maxTemplates, used,
-      }, { status: 429 });
     }
   }
   if (FLOATING_TAGS.has(args.version.toLowerCase())) {
