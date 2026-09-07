@@ -194,16 +194,24 @@ export async function admitJuicefsTransportClosure(input: { incidentId: string; 
       // enrolled fleet above, so reopen this closure as a fresh generation
       // with no inherited commands or proofs. The dead attempt is kept in
       // attempt_history rather than erased.
-      // Reopen through `superseding`, not straight to `proving`. Each host
-      // holds a durable closure journal pinned to the retired attempt's
-      // operation id, and the attempt number is derived from attempt_history,
-      // so a fresh prove arrives under an id the host rejects as "journal
-      // conflicts with proof". The supersede action is what retires those
-      // host journals; its handler then clears the command set and moves the
-      // closure to proving on its own.
-      const [reopened] = await tx.update(juicefsTransportClosures).set({
+      // How to reopen depends on how far the dead attempt got.
+      //
+      // Never proved: each host still holds a durable journal in `started`
+      // under this attempt's operation id, and that id is derived from
+      // attempt_history's length. Bumping it would arrive as an id the host
+      // rejects ("journal conflicts with proof"), so keep the attempt number
+      // and let the hosts treat the fresh command as the exact retry they
+      // already support. attempt_history is deliberately left alone here.
+      //
+      // Already proved: the hosts hold a frozen aggregate, so the retirement
+      // has to go through `superseding`, which is the only path that matches
+      // and retires that aggregate.
+      const neverProved = !existing.closureProofDigest && Object.keys(existing.proofs ?? {}).length === 0;
+      const [reopened] = await tx.update(juicefsTransportClosures).set(neverProved ? {
+        state: 'proving', commands: {}, freezeCommands: {}, supersedeCommands: {}, statusCommands: {}, releaseCommands: {},
+        updatedAt: new Date(),
+      } : {
         state: 'superseding', commands: {}, freezeCommands: {}, supersedeCommands: {}, statusCommands: {}, releaseCommands: {},
-        proofs: {}, frozenProofs: {}, closureProofDigest: null,
         attemptHistory: [...existing.attemptHistory, { action: 'readmit', fromState: 'manual_required',
           commands: existing.commands, proofs: existing.proofs, at: new Date().toISOString() }],
         updatedAt: new Date(),
