@@ -241,6 +241,14 @@ func juicefsClosureProcessEvidence(pid int) (bool, map[string]bool, error) {
 		for _, entry := range entries {
 			link, err := juicefsClosureInventoryReadlink(filepath.Join("/proc", strconv.Itoa(pid), "fd", entry.Name()))
 			if err != nil {
+				// A descriptor closing between the readdir and this readlink is
+				// ordinary: fds open and close constantly, and every live host
+				// hit this within seconds of the bounded reads landing. It is
+				// not evidence of anything, so skip it exactly as a vanished
+				// process is skipped. A real error still fails the proof.
+				if juicefsClosureVanished(err) {
+					continue
+				}
 				return descriptors{}, err
 			}
 			if link == "/dev/fuse" {

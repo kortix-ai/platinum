@@ -127,6 +127,11 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 	}
 	juicefsClosureInventoryReadlink = func(path string) (string, error) {
 		if strings.Contains(path, "/fd/") {
+			// A descriptor closed between the readdir and this readlink. Live
+			// hosts do this constantly; it must be skipped, not fail the proof.
+			if intruder == "fd-vanished" && strings.HasSuffix(path, "/40/fd/8") {
+				return "", &fs.PathError{Op: "readlink", Path: path, Err: syscall.ENOENT}
+			}
 			if strings.Contains(path, "/20/") || (topology == "guardian" && strings.Contains(path, "/12/")) || (intruder == "foreign" && strings.Contains(path, "/40/")) {
 				return "/dev/fuse", nil
 			}
@@ -302,5 +307,16 @@ func TestJuiceFSClosureInventorySkipsProcessThatVanishesMidScan(t *testing.T) {
 				t.Fatalf("a process that exited mid-scan failed the proof: %v", err)
 			}
 		})
+	}
+}
+
+// A file descriptor that closes mid-scan is ordinary and must not fail the
+// proof. Every host hit this within seconds of the bounded reads landing:
+// "FUSE descriptor inventory is unreadable for pid N: readlink /proc/N/fd/8:
+// no such file or directory", which failed every transport closure.
+func TestJuiceFSClosureVanishedDescriptorIsSkipped(t *testing.T) {
+	juicefsClosureProcFixture(t, "guardian", "fd-vanished")
+	if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService()); err != nil {
+		t.Fatalf("a descriptor that closed mid-scan failed the proof: %v", err)
 	}
 }
