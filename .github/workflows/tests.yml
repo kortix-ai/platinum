@@ -84,6 +84,14 @@ jobs:
           done
           [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
           echo "host deployment guards: $ran suite(s) passed"
+      - name: scoped JuiceFS outage verifier guards
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s verify -p test_juicefs_outage_driver.py
+          bash -n verify/juicefs-outage-vm/*.sh
+          bash verify/juicefs-outage-vm/test-nft-proof.sh
+          bash verify/juicefs-outage-vm/test-nft-text-diagnostic.sh
+          bash verify/juicefs-outage-vm/test-qemu-guard.sh
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
