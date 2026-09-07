@@ -658,14 +658,14 @@ index 0000000..1a35b0c
 +	duration func() time.Duration
 +}
 +
-+func (c platinumLogContext) Duration() time.Duration { return c.duration() }
++func (c *platinumLogContext) Duration() time.Duration { return c.duration() }
 +
 +func (v *VFS) enterPlatinumVFS(ctx Context) (Context, func(), syscall.Errno) {
 +	if v.platinum == nil {
 +		return ctx, func() {}, 0
 +	}
 +	admitted, leave, eno := v.enterPlatinumMutation(ctx)
-+	return platinumLogContext{admitted, ctx.Duration}, leave, eno
++	return &platinumLogContext{admitted, ctx.Duration}, leave, eno
 +}
 +
 +var platinumLeasePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
