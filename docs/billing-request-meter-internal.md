@@ -111,12 +111,21 @@ Local drafts may already contain the migration; the forward change preserves the
 The nullable policy columns distinguish legacy receipts without inventing historical enforcement settings.
 New processes use new receipt identities and always write both policy columns.
 
-PR #925 reserves migrations 0070 through 0081 with earlier timestamps.
-The new policy migration uses 0082, but this alone does not resolve release ordering.
-Merge #925 first, then rebase this PR and regenerate the combined schema snapshot before merging it.
-Preserve every applied SQL hash and timestamp during that reconciliation.
-Applying this branch first would let Drizzle's timestamp cursor skip #925's older migrations.
-The complete-journal gate must reject that state; never bypass it or claim a numeric rename fixes it.
+This PR lands independently of #925: current main ends at 0069, so request receipts
+use 0070 and their forward policy migration uses 0071. The policy migration was
+named 0082 in the initial draft; only its filename, journal tag, and snapshot
+filename change. Its SQL bytes, hash, timestamp, and snapshot identity remain
+unchanged, so a database that applied the initial draft does not replay it.
+
+Unmerged branches do not reserve migration slots on main. When #925 is ready,
+rebase and reconcile its migrations against the then-current main, starting after
+this chain (0072 if no other migrations have landed). Its pending migrations must
+also have timestamps above main's applied watermark; numeric renaming alone does
+not prevent Drizzle from skipping older entries. Regenerate its combined snapshot
+and prove main-to-branch upgrade with the complete-journal gate. Do not rewrite
+SQL hashes or timestamps already applied in any environment: if a draft was
+applied, establish that ledger's state and an explicit forward reconciliation.
+No #925 code or migration is required or included by this billing change.
 
 ## Known limitations and future work
 

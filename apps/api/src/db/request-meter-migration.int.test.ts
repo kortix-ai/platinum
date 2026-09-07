@@ -9,8 +9,12 @@ import { url } from './client';
 const folder = new URL('../../drizzle/migrations/', import.meta.url).pathname;
 const migrations = readMigrationFiles({ migrationsFolder: folder });
 const old = migrations.findIndex(m => m.folderMillis === 1788735610822);
-test.skipIf(!DB_READY)('applied legacy request receipts survive forward policy migration and rerun', async () => {
+for (const policyAlreadyApplied of [false, true]) {
+test.skipIf(!DB_READY)(`applied request receipts survive ${policyAlreadyApplied ? 'original 0082 draft rename' : 'forward policy migration'} and rerun`, async () => {
   expect(migrations[old]!.hash).toBe('4974eed9edf2db5f642b76b8d81f04af944a15533e12988ecc8410a23a676172');
+  const policy = migrations[old + 1]!;
+  expect(policy.folderMillis).toBe(1788814428259);
+  expect(policy.hash).toBe('af12d798cc7f1b46d874b7fbad515924bbf965d61c6f7859c1d1206213a6b8eb');
   const name = `request_upgrade_test_${process.pid}_${Date.now()}`;
   const admin = postgres(url, { max: 1 });
   await admin.unsafe(`CREATE DATABASE "${name}"`);
@@ -26,6 +30,13 @@ test.skipIf(!DB_READY)('applied legacy request receipts survive forward policy m
       }
       await tx`INSERT INTO billing_request_watermarks
         VALUES ('legacy', 'deleted-org', 'deleted-sandbox', 'deleted-user', '2026-08-31T23:00:00Z', 7, false, 123)`;
+      if (policyAlreadyApplied) {
+        // Drizzle records only hash and timestamp, not the old 0082 filename.
+        // Apply its exact original bytes to prove the renamed 0071 is skipped.
+        for (const statement of policy.sql) await tx.unsafe(statement);
+        await tx`INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES (${policy.hash}, ${policy.folderMillis})`;
+        await tx`UPDATE billing_request_watermarks SET accumulators_enabled = true, enforced = false WHERE id = 'legacy'`;
+      }
     });
     await migrate(drizzle(pg), { migrationsFolder: folder });
     await migrate(drizzle(pg), { migrationsFolder: folder });
@@ -33,8 +44,8 @@ test.skipIf(!DB_READY)('applied legacy request receipts survive forward policy m
     expect(Number(receipt.quantity)).toBe(123);
     expect(Number(receipt.unit_price_micros)).toBe(7);
     expect(receipt.org_id).toBe('deleted-org');
-    expect(receipt.accumulators_enabled).toBeNull();
-    expect(receipt.enforced).toBeNull();
+    expect(receipt.accumulators_enabled).toBe(policyAlreadyApplied ? true : null);
+    expect(receipt.enforced).toBe(policyAlreadyApplied ? false : null);
     const [count] = await pg`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`;
     expect(count.n).toBe(migrations.length);
   } finally {
@@ -43,3 +54,4 @@ test.skipIf(!DB_READY)('applied legacy request receipts survive forward policy m
     await admin.end();
   }
 }, 30_000);
+}
