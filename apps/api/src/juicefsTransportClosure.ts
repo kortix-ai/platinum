@@ -67,7 +67,7 @@ function commandMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId:
   return command.hostId === hostId && command.op === OP && canonicalJson(command.payload ?? {}) === canonicalJson(juicefsTransportClosurePayload(c, hostId, action));
 }
 
-function statusPayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'supersede' | 'release') {
+export function juicefsTransportClosureStatusPayload(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, action: 'prove' | 'freeze' | 'supersede' | 'release') {
   return { ...juicefsTransportClosurePayload(c, hostId, action), kind: 'juicefs_transport_closure', commandOp: OP, originalOperationId: juicefsTransportClosurePayload(c, hostId, action).operationId };
 }
 
@@ -78,7 +78,7 @@ export function validateJuicefsTransportClosureStatusEnvelope(c: typeof juicefsT
 }
 
 function statusMatches(c: typeof juicefsTransportClosures.$inferSelect, hostId: string, command: typeof hostCommands.$inferSelect, action: 'prove' | 'freeze' | 'supersede' | 'release') {
-  return command.hostId === hostId && command.op === STATUS && canonicalJson(command.payload ?? {}) === canonicalJson(statusPayload(c, hostId, action));
+  return command.hostId === hostId && command.op === STATUS && canonicalJson(command.payload ?? {}) === canonicalJson(juicefsTransportClosureStatusPayload(c, hostId, action));
 }
 
 /** A transport action is never retried.  If delivery/result was lost, only a
@@ -94,7 +94,7 @@ async function closureReceipt(tx: any, c: typeof juicefsTransportClosures.$infer
   if (!statusId) {
     const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
     if (!host) return 'wait';
-    const id = await enqueueHostCommand({ hostId, sandboxId: null, op: STATUS, payload: statusPayload(c, hostId, action) }, tx);
+    const id = await enqueueHostCommand({ hostId, sandboxId: null, op: STATUS, payload: juicefsTransportClosureStatusPayload(c, hostId, action) }, tx);
     await tx.update(juicefsTransportClosures).set({ statusCommands: { ...c.statusCommands, [key]: id }, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, c.state)));
     wakeHost(hostId);
     return 'wait';
@@ -104,11 +104,11 @@ async function closureReceipt(tx: any, c: typeof juicefsTransportClosures.$infer
   if (['pending', 'in_progress'].includes(status.status)) return 'wait';
   if (status.status !== 'done') {
     // A host may have restarted after durably fencing and before returning its
-    // proof. Its status handler remeasures the exact same closure tuple; a
-    // transient status failure is therefore pending reconciliation, not proof
-    // that the immutable closure is unsafe. Clear only this lookup ID so the
-    // next pass can request the same read-only status again.
-    if (action !== 'prove' || c.closureProofDigest) return 'manual';
+    // pre-aggregate proof, or after durably tombstoning an exact release and
+    // before its own admission-owner cleanup finishes. Both status handlers
+    // retain the same durable authority and are retried only through this
+    // exact status payload; no action command is reissued.
+    if (!((action === 'prove' && !c.closureProofDigest) || action === 'release')) return 'manual';
     const commands = { ...c.statusCommands }; delete commands[key];
     await tx.update(juicefsTransportClosures).set({ statusCommands: commands, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, c.state)));
     return 'wait';

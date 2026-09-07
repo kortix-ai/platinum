@@ -6,48 +6,64 @@ import (
 )
 
 type juicefsOperationStatusRequest struct {
-	Action                                string          `json:"action"`
-	CommandOp                             string          `json:"commandOp"`
-	OriginalOperationID                   string          `json:"originalOperationId"`
-	ClosureID                             string          `json:"closureId"`
-	FleetDigest                           string          `json:"fleetDigest"`
-	ClosureProofDigest                    string          `json:"closureProofDigest"`
-	FilesystemUUID                        string          `json:"filesystemUuid"`
-	SourceHostID                          string          `json:"sourceHostId"`
-	RecoveryLeaseID                       string          `json:"recoveryLeaseId"`
-	CheckpointProtocolVersion             int             `json:"checkpointProtocolVersion"`
-	CancelUnmaterialized                  bool            `json:"cancelUnmaterialized"`
-	FilesystemRecoveryIncidentID          string          `json:"filesystemRecoveryIncidentId"`
-	FilesystemRecoveryLeaseID             string          `json:"filesystemRecoveryLeaseId"`
-	OperationID                           string          `json:"operationId"`
-	ResumeManual                          bool            `json:"resumeManual"`
-	Kind                                  string          `json:"kind"`
-	OrganizationID                        string          `json:"organizationId"`
-	VolumeID                              string          `json:"volumeId"`
-	VolumeGeneration                      json.RawMessage `json:"volumeGeneration"`
-	NamespaceFingerprint                  string          `json:"namespaceFingerprint"`
-	AttachmentID                          string          `json:"attachmentId"`
-	AttachEpoch                           int64           `json:"attachEpoch"`
-	CheckpointLeaseID                     string          `json:"checkpointLeaseId"`
-	QuiesceOperationID                    string          `json:"quiesceOperationId"`
-	SnapshotID                            string          `json:"snapshotId"`
-	DeleteLeaseID                         string          `json:"deleteLeaseId"`
-	QuotaRepairLeaseID                    string          `json:"quotaRepairLeaseId"`
-	IncidentID                            string          `json:"incidentId"`
-	PreviousRootGeneration                string          `json:"previousRootGeneration"`
-	RootGeneration                        string          `json:"rootGeneration"`
-	AgentGeneration                       string          `json:"agentGeneration"`
-	QuotaRecoveryManifestComplete         *bool           `json:"quotaRecoveryManifestComplete"`
-	RootTransportRecoveryManifestComplete *bool           `json:"rootTransportRecoveryManifestComplete"`
-	GitQuotaRecoveryManifestComplete      *bool           `json:"gitQuotaRecoveryManifestComplete"`
-	QuotaRecoveryCount                    *int64          `json:"quotaRecoveryCount"`
-	RootTransportRecoveryCount            *int64          `json:"rootTransportRecoveryCount"`
-	GitQuotaRecoveryCount                 *int64          `json:"gitQuotaRecoveryCount"`
-	QuotaRecoveryDigest                   string          `json:"quotaRecoveryDigest"`
-	RootTransportRecoveryDigest           string          `json:"rootTransportRecoveryDigest"`
-	GitQuotaRecoveryDigest                string          `json:"gitQuotaRecoveryDigest"`
-	RecoveryRoundID                       string          `json:"recoveryRoundId"`
-	RecoveryAttempt                       string          `json:"recoveryAttempt"`
+	Action                       string          `json:"action"`
+	CommandOp                    string          `json:"commandOp"`
+	OriginalOperationID          string          `json:"originalOperationId"`
+	ClosureID                    string          `json:"closureId"`
+	FleetDigest                  string          `json:"fleetDigest"`
+	ClosureProofDigest           string          `json:"closureProofDigest"`
+	FilesystemUUID               string          `json:"filesystemUuid"`
+	SourceHostID                 string          `json:"sourceHostId"`
+	RecoveryLeaseID              string          `json:"recoveryLeaseId"`
+	CheckpointProtocolVersion    int             `json:"checkpointProtocolVersion"`
+	CancelUnmaterialized         bool            `json:"cancelUnmaterialized"`
+	FilesystemRecoveryIncidentID string          `json:"filesystemRecoveryIncidentId"`
+	FilesystemRecoveryLeaseID    string          `json:"filesystemRecoveryLeaseId"`
+	OperationID                  string          `json:"operationId"`
+	ResumeManual                 bool            `json:"resumeManual"`
+	Kind                         string          `json:"kind"`
+	OrganizationID               string          `json:"organizationId"`
+	VolumeID                     string          `json:"volumeId"`
+	VolumeGeneration             json.RawMessage `json:"volumeGeneration"`
+	NamespaceFingerprint         string          `json:"namespaceFingerprint"`
+	AttachmentID                 string          `json:"attachmentId"`
+	AttachEpoch                  int64           `json:"attachEpoch"`
+	CheckpointLeaseID            string          `json:"checkpointLeaseId"`
+	QuiesceOperationID           string          `json:"quiesceOperationId"`
+	SnapshotID                   string          `json:"snapshotId"`
+	DeleteLeaseID                string          `json:"deleteLeaseId"`
+	QuotaRepairLeaseID           string          `json:"quotaRepairLeaseId"`
+	// Transport-closure commands use originalIncidentId so a status lookup
+	// cannot accidentally borrow an unrelated generic incidentId field.
+	OriginalIncidentID                    string `json:"originalIncidentId"`
+	IncidentID                            string `json:"incidentId"`
+	PreviousRootGeneration                string `json:"previousRootGeneration"`
+	RootGeneration                        string `json:"rootGeneration"`
+	AgentGeneration                       string `json:"agentGeneration"`
+	QuotaRecoveryManifestComplete         *bool  `json:"quotaRecoveryManifestComplete"`
+	RootTransportRecoveryManifestComplete *bool  `json:"rootTransportRecoveryManifestComplete"`
+	GitQuotaRecoveryManifestComplete      *bool  `json:"gitQuotaRecoveryManifestComplete"`
+	QuotaRecoveryCount                    *int64 `json:"quotaRecoveryCount"`
+	RootTransportRecoveryCount            *int64 `json:"rootTransportRecoveryCount"`
+	GitQuotaRecoveryCount                 *int64 `json:"gitQuotaRecoveryCount"`
+	QuotaRecoveryDigest                   string `json:"quotaRecoveryDigest"`
+	RootTransportRecoveryDigest           string `json:"rootTransportRecoveryDigest"`
+	GitQuotaRecoveryDigest                string `json:"gitQuotaRecoveryDigest"`
+	RecoveryRoundID                       string `json:"recoveryRoundId"`
+	RecoveryAttempt                       string `json:"recoveryAttempt"`
+}
+
+func (p *juicefsOperationStatusRequest) normalizeTransportClosureIncident() error {
+	// Keep the generic incidentId untouched for every other status kind.  The
+	// closure-specific wire name is authoritative, while accepting the old
+	// alias only when it is the same exact identity.
+	if p.OriginalIncidentID != "" && p.IncidentID != "" && p.OriginalIncidentID != p.IncidentID {
+		return errors.New("JuiceFS transport closure incident aliases conflict")
+	}
+	if p.OriginalIncidentID != "" {
+		p.IncidentID = p.OriginalIncidentID
+	}
+	return nil
 }
 
 // Regular status never reopens a manual operation. An explicit CP recovery
@@ -68,6 +84,9 @@ func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[stri
 		return juicefsRecoveryAbsenceStatus(p.OperationID, p.RecoveryRoundID, p.RecoveryAttempt)
 	}
 	if p.Kind == "juicefs_transport_closure" {
+		if err := p.normalizeTransportClosureIncident(); err != nil {
+			return nil, err
+		}
 		return juicefsTransportClosureStatus(p)
 	}
 	if p.CancelUnmaterialized {

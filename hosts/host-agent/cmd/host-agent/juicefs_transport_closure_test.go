@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,110 @@ func TestJuiceFSTransportClosureReceiptCarriesAggregateAndPerHostProofSeparately
 	}
 	if m["closureProofDigest"] == m["perHostProofDigest"] {
 		t.Fatal("aggregate proof was conflated with host proof")
+	}
+}
+
+func withJuiceFSTransportClosureStatusFixture(t *testing.T) (juicefsConfig, string) {
+	t.Helper()
+	c := closureHistoricalConfig(t)
+	if mountRoot := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_MOUNT_ROOT"); mountRoot != "" {
+		c.MountRoot = mountRoot
+	}
+	fingerprint, err := juicefsConfigFingerprint(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldState, oldAdmission, oldHost := juicefsTransportClosureStateRoot, juicefsClosureAdmissionRoot, hostID
+	oldConfig, oldBootstrap, oldGeneration, oldInventory := juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory
+	juicefsTransportClosureStateRoot, juicefsClosureAdmissionRoot, hostID = t.TempDir(), t.TempDir(), "host_2"
+	juicefsTransportClosureConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) {
+		return juicefsBootstrapIdentity{Name: c.FilesystemName, UUID: c.FilesystemUUID, ConfigFingerprint: fingerprint}, nil
+	}
+	juicefsTransportClosureRootGeneration = func(juicefsConfig) (string, error) { return "7", nil }
+	juicefsClosureInventory = func(juicefsConfig) error { return nil }
+	juicefsTransportClosureActive = nil
+	juicefsClosureAdmission.Lock()
+	juicefsClosureAdmission.closed, juicefsClosureAdmission.active, juicefsClosureAdmission.pins = false, 0, nil
+	juicefsClosureAdmission.owners, juicefsClosureAdmission.pending, juicefsClosureAdmission.unresolved = nil, nil, nil
+	juicefsClosureAdmission.activity, juicefsClosureAdmission.retirementUncertain, juicefsClosureAdmission.initializedRoot = nil, nil, ""
+	juicefsClosureAdmission.Unlock()
+	t.Cleanup(func() {
+		juicefsTransportClosureStateRoot, juicefsClosureAdmissionRoot, hostID = oldState, oldAdmission, oldHost
+		juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory = oldConfig, oldBootstrap, oldGeneration, oldInventory
+		juicefsTransportClosureActive = nil
+		juicefsClosureAdmission.Lock()
+		juicefsClosureAdmission.closed, juicefsClosureAdmission.active, juicefsClosureAdmission.pins = false, 0, nil
+		juicefsClosureAdmission.owners, juicefsClosureAdmission.pending, juicefsClosureAdmission.unresolved = nil, nil, nil
+		juicefsClosureAdmission.activity, juicefsClosureAdmission.retirementUncertain, juicefsClosureAdmission.initializedRoot = nil, nil, ""
+		juicefsClosureAdmission.Unlock()
+	})
+	return c, fingerprint
+}
+
+func TestJuiceFSTransportClosureStartedStatusRemeasuresStoredExactIntent(t *testing.T) {
+	c, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	s := juicefsTransportClosureState{juicefsTransportClosureRequest: juicefsTransportClosureRequest{Action: "prove", ClosureID: "closure_status_started", FleetDigest: "fleet_status", NamespaceFingerprint: fingerprint, FilesystemUUID: c.FilesystemUUID, IncidentID: "incident_status", SourceHostID: "source_1", RecoveryLeaseID: "lease_status", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "3", OperationID: "closure_status_started_1_executor_1_prove"}, State: "started"}
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, s.ClosureID), s); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsCloseClosureAdmissionOwner(s.admissionOwner(), s.admissionToken()); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsOperationStatusRequest{Kind: "juicefs_transport_closure", CommandOp: "volume.juicefs_transport_closure", Action: "prove", OriginalOperationID: s.OperationID, ClosureID: s.ClosureID, FleetDigest: s.FleetDigest, NamespaceFingerprint: s.NamespaceFingerprint, FilesystemUUID: s.FilesystemUUID, OriginalIncidentID: s.IncidentID, SourceHostID: s.SourceHostID, RecoveryLeaseID: s.RecoveryLeaseID, PreviousRootGeneration: s.PreviousRootGeneration, RootGeneration: s.RootGeneration, AgentGeneration: s.AgentGeneration}
+	status, err := juicefsOperationStatusWithResume(p)
+	if err != nil || status["state"] != "succeeded" || status["operationId"] != s.OperationID {
+		t.Fatalf("started exact status did not remeasure into its original receipt: %#v, %v", status, err)
+	}
+	var after juicefsTransportClosureState
+	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, s.ClosureID), &after); err != nil || after.State != "proved" || after.OperationID != s.OperationID || after.IncidentID != s.IncidentID {
+		t.Fatalf("started intent was not preserved through remeasure: %#v, %v", after, err)
+	}
+	wrong := p
+	wrong.OriginalIncidentID = "other_incident"
+	if _, err := juicefsOperationStatusWithResume(wrong); err == nil {
+		t.Fatal("wrong exact tuple crossed started/proved status guard")
+	}
+}
+
+func TestJuiceFSTransportClosureReleasedStatusCleansOnlyItsOwner(t *testing.T) {
+	c, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	s := juicefsTransportClosureState{juicefsTransportClosureRequest: juicefsTransportClosureRequest{Action: "prove", ClosureID: "closure_status_released", FleetDigest: "fleet_status", NamespaceFingerprint: fingerprint, FilesystemUUID: c.FilesystemUUID, IncidentID: "incident_status", SourceHostID: "source_1", RecoveryLeaseID: "lease_status", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "3", OperationID: "closure_status_released_1_executor_1_release", ProofDigest: "aggregate_status", DurableGlobalAdmissionFence: true}, State: "released", FrozenAggregateDigest: "aggregate_status"}
+	other := s
+	other.ClosureID, other.IncidentID, other.OperationID = "closure_other", "incident_other", "closure_other_1"
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, s.ClosureID), s); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsCloseClosureAdmissionOwner(s.admissionOwner(), s.admissionToken()); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsCloseClosureAdmissionOwner(other.admissionOwner(), other.admissionToken()); err != nil {
+		t.Fatal(err)
+	}
+	juicefsTransportClosureActive = &other
+	p := juicefsOperationStatusRequest{Kind: "juicefs_transport_closure", CommandOp: "volume.juicefs_transport_closure", Action: "release", OriginalOperationID: s.OperationID, ClosureID: s.ClosureID, FleetDigest: s.FleetDigest, ClosureProofDigest: s.ProofDigest, NamespaceFingerprint: s.NamespaceFingerprint, FilesystemUUID: s.FilesystemUUID, OriginalIncidentID: s.IncidentID, SourceHostID: s.SourceHostID, RecoveryLeaseID: s.RecoveryLeaseID, PreviousRootGeneration: s.PreviousRootGeneration, RootGeneration: s.RootGeneration, AgentGeneration: s.AgentGeneration}
+	for _, mutate := range []func(*juicefsOperationStatusRequest){
+		func(q *juicefsOperationStatusRequest) { q.ClosureProofDigest = "" },
+		func(q *juicefsOperationStatusRequest) { q.ClosureProofDigest = "wrong_aggregate" },
+	} {
+		wrong := p
+		mutate(&wrong)
+		if _, err := juicefsOperationStatusWithResume(wrong); err == nil {
+			t.Fatal("wrong/omitted release aggregate crossed owner cleanup")
+		}
+		if owner, err := juicefsClosureAdmissionReadOwner(s.admissionOwner()); err != nil || owner.Token != s.admissionToken() {
+			t.Fatalf("wrong release aggregate changed owned admission marker: %#v, %v", owner, err)
+		}
+	}
+	status, err := juicefsOperationStatusWithResume(p)
+	if err != nil || status["state"] != "succeeded" || status["result"].(map[string]any)["durableGlobalAdmissionFence"] != false {
+		t.Fatalf("released status claimed completion before exact owner cleanup: %#v, %v", status, err)
+	}
+	if juicefsTransportClosureActive == nil || juicefsTransportClosureActive.ClosureID != other.ClosureID {
+		t.Fatal("released status cleared an unrelated volatile closure")
+	}
+	if owner, err := juicefsClosureAdmissionReadOwner(other.admissionOwner()); err != nil || owner.Token != other.admissionToken() {
+		t.Fatalf("released status removed an unrelated durable owner: %#v, %v", owner, err)
 	}
 }
 
@@ -196,8 +301,26 @@ func TestJuiceFSTransportClosureBindsAndTombstones(t *testing.T) {
 // envelope, and source ACK result for the CP's real Zod/receipt validators.
 func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 	const hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	const hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	const hashC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	if bootstrapDir := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_BOOTSTRAP_DIR"); bootstrapDir != "" {
+		c := closureHistoricalConfig(t)
+		mountRoot := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_MOUNT_ROOT")
+		if mountRoot == "" {
+			t.Fatal("wire bootstrap requires shared MountRoot")
+		}
+		c.MountRoot = mountRoot
+		fingerprint, err := juicefsConfigFingerprint(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(map[string]string{"namespaceFingerprint": fingerprint, "filesystemUuid": c.FilesystemUUID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bootstrapDir, "go-closure-bootstrap.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	if raw := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD"); raw != "" {
 		var request juicefsTransportClosureRequest
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -206,19 +329,102 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		if err := request.valid(); err != nil {
 			t.Fatalf("CP payload failed host validation: %v", err)
 		}
-		if request.NamespaceFingerprint != hashA || request.RecoveryLeaseID != "lease_1" || request.Action != "prove" {
+		if request.NamespaceFingerprint == "" || request.FilesystemUUID == "" || request.RecoveryLeaseID != "lease_1" || request.Action != "prove" {
 			t.Fatalf("CP payload lost source closure tuple: %#v", request)
 		}
 	}
+	statusRaw, releaseRaw := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_STATUS_PAYLOAD"), os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_RELEASE_STATUS_PAYLOAD")
+	if statusRaw == "" || releaseRaw == "" {
+		t.Skip("requires CP-generated prove and release status payload fixtures")
+	}
+	// These are CP producer bytes, decoded through the production status type
+	// and dispatcher against a matching durable journal. A receipt-unavailable
+	// assertion would let the old originalIncidentId mapping bug false-green.
+	_, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	var status juicefsOperationStatusRequest
+	if err := json.Unmarshal([]byte(statusRaw), &status); err != nil {
+		t.Fatalf("CP prove status payload did not decode: %v", err)
+	}
+	if status.NamespaceFingerprint != fingerprint {
+		t.Fatalf("CP status namespace differs from native shared-MountRoot fingerprint: %q != %q", status.NamespaceFingerprint, fingerprint)
+	}
+	proveState := juicefsTransportClosureState{juicefsTransportClosureRequest: juicefsTransportClosureRequest{Action: "prove", ClosureID: status.ClosureID, FleetDigest: status.FleetDigest, NamespaceFingerprint: status.NamespaceFingerprint, FilesystemUUID: status.FilesystemUUID, IncidentID: status.OriginalIncidentID, SourceHostID: status.SourceHostID, RecoveryLeaseID: status.RecoveryLeaseID, PreviousRootGeneration: status.PreviousRootGeneration, RootGeneration: status.RootGeneration, AgentGeneration: status.AgentGeneration, OperationID: status.OriginalOperationID}, State: "started"}
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, proveState.ClosureID), proveState); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsCloseClosureAdmissionOwner(proveState.admissionOwner(), proveState.admissionToken()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := juicefsOperationStatusWithResume(status)
+	if err != nil || got["state"] != "succeeded" || got["result"].(map[string]any)["originalIncidentId"] != proveState.IncidentID {
+		t.Fatalf("CP prove status did not dispatch with originalIncidentId: %#v, %v", got, err)
+	}
+	startedStatus := got
+	var proved juicefsTransportClosureState
+	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, proveState.ClosureID), &proved); err != nil || proved.State != "proved" || proved.OperationID != proveState.OperationID {
+		t.Fatalf("CP status did not remeasure the stored started operation: %#v, %v", proved, err)
+	}
+	var conflicting map[string]any
+	if err := json.Unmarshal([]byte(statusRaw), &conflicting); err != nil {
+		t.Fatal(err)
+	}
+	conflicting["incidentId"] = "different_incident"
+	b, err := json.Marshal(conflicting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &status); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsOperationStatusWithResume(status); err == nil || !strings.Contains(err.Error(), "aliases conflict") {
+		t.Fatalf("conflicting closure incident aliases crossed status dispatcher: %v", err)
+	}
+	var wrongNamespace map[string]any
+	if err := json.Unmarshal([]byte(statusRaw), &wrongNamespace); err != nil {
+		t.Fatal(err)
+	}
+	wrongNamespace["namespaceFingerprint"] = strings.Repeat("f", 64)
+	b, err = json.Marshal(wrongNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &status); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsOperationStatusWithResume(status); err == nil {
+		t.Fatal("wrong namespace status crossed durable closure identity")
+	}
+	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, proveState.ClosureID), &proved); err != nil || proved.State != "proved" || proved.NamespaceFingerprint != proveState.NamespaceFingerprint {
+		t.Fatalf("wrong namespace status changed durable closure proof: %#v, %v", proved, err)
+	}
+	var release juicefsOperationStatusRequest
+	if err := json.Unmarshal([]byte(releaseRaw), &release); err != nil {
+		t.Fatalf("CP release status payload did not decode: %v", err)
+	}
+	releaseState := proved
+	releaseState.State, releaseState.OperationID, releaseState.ProofDigest, releaseState.FrozenAggregateDigest = "released", release.OriginalOperationID, release.ClosureProofDigest, release.ClosureProofDigest
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, releaseState.ClosureID), releaseState); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsCloseClosureAdmissionOwner(releaseState.admissionOwner(), releaseState.admissionToken()); err != nil {
+		t.Fatal(err)
+	}
+	got, err = juicefsOperationStatusWithResume(release)
+	if err != nil || got["state"] != "succeeded" || got["operationId"] != release.OriginalOperationID || got["result"].(map[string]any)["durableGlobalAdmissionFence"] != false {
+		t.Fatalf("CP release status did not finish exact owner cleanup: %#v, %v", got, err)
+	}
+	if _, err := juicefsClosureAdmissionReadOwner(releaseState.admissionOwner()); err == nil {
+		t.Fatal("CP release status left its owned admission marker behind")
+	}
+	releaseStatus := got
 
-	s := juicefsTransportClosureState{juicefsTransportClosureRequest: juicefsTransportClosureRequest{
-		Action: "prove", ClosureID: "closure_1", FleetDigest: hashB, NamespaceFingerprint: hashA, FilesystemUUID: "123e4567-e89b-12d3-a456-426614174000",
-		IncidentID: "incident_1", SourceHostID: "source_1", RecoveryLeaseID: "lease_1", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "3",
-		ExecutingHostID: "host_2", CurrentRootHostID: "host_2", BootID: "boot_1", LocalMountGeneration: "42", ProofDigest: hashC,
-		PerHostProofDigest: hashB, DurableGlobalAdmissionFence: true, FullPhysicalEmptyInventory: true, OperationID: "closure_1_1_host_2_prove",
-	}, State: "proved"}
-	beat := juicefsTransportClosureBeat("boot_1", "3", "host_2", "123e4567-e89b-12d3-a456-426614174000", "42\x00ignored", &s, true)
-	if beat["localMountGeneration"] != "42" || beat["activeFence"] != true || beat["sourceRootGeneration"] != "2" {
+	// CP computes the aggregate after collecting each host's fresh per-host
+	// measurement. Keep that aggregate synthetic, but retain every native
+	// identity/observation from the status-driven proof above.
+	s := proved
+	s.ProofDigest = hashA
+	beat := juicefsTransportClosureBeat(s.BootID, s.AgentID, s.CurrentRootHostID, s.FilesystemUUID, s.LocalMountGeneration+"\x00ignored", &s, true)
+	if beat["localMountGeneration"] != s.LocalMountGeneration || beat["activeFence"] != true || beat["sourceRootGeneration"] != s.RootGeneration {
 		t.Fatalf("production heartbeat builder lost closure facts: %#v", beat)
 	}
 	ack := juicefsRootRecoveryIncidentAckRequest{OperationID: "ack_1", IncidentID: s.IncidentID, PreviousRootGeneration: s.PreviousRootGeneration, RootGeneration: s.RootGeneration, AgentGeneration: s.AgentGeneration,
@@ -236,10 +442,12 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifact := map[string]any{
-		"heartbeat": map[string]any{"juicefsTransportClosureV": 1, "juicefsTransportClosure": beat},
-		"receipt":   juicefsClosureReceiptMap(s.receipt(true)),
-		"status":    map[string]any{"kind": "juicefs_transport_closure", "commandOp": "volume.juicefs_transport_closure", "operationId": s.OperationID, "state": "succeeded", "result": juicefsClosureReceiptMap(s.receipt(true))},
-		"sourceAck": juicefsRootRecoveryIncidentAckResult(ack),
+		"heartbeat":     map[string]any{"juicefsTransportClosureV": 1, "juicefsTransportClosure": beat},
+		"receipt":       juicefsClosureReceiptMap(s.receipt(true)),
+		"status":        map[string]any{"kind": "juicefs_transport_closure", "commandOp": "volume.juicefs_transport_closure", "operationId": s.OperationID, "state": "succeeded", "result": juicefsClosureReceiptMap(s.receipt(true))},
+		"startedStatus": startedStatus,
+		"releaseStatus": releaseStatus,
+		"sourceAck":     juicefsRootRecoveryIncidentAckResult(ack),
 	}
 	b, err := json.Marshal(artifact)
 	if err != nil {

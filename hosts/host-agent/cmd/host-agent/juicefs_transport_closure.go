@@ -149,6 +149,15 @@ var juicefsTransportClosureBootstrapIdentity = readJuiceFSBootstrapIdentity
 var juicefsTransportClosureRootGeneration = juicefsRootMountGeneration
 var juicefsClosureLocalJournalCheck = juicefsClosureLocalJournals
 
+// Caller holds juicefsTransportClosureMu for writing.  A completed release
+// may clear only the in-memory witness for its exact durable closure; a newer
+// closure must never lose its pointer because an old cleanup finally finished.
+func juicefsClearMatchingTransportClosureActive(s juicefsTransportClosureState) {
+	if juicefsTransportClosureActive != nil && juicefsTransportClosureActive.ClosureID == s.ClosureID && juicefsTransportClosureActive.identity().matches(s.juicefsTransportClosureRequest) {
+		juicefsTransportClosureActive = nil
+	}
+}
+
 // This is deliberately non-mutating. It runs before the durable admission
 // fence so a forged namespace or stale source incident cannot strand normal
 // work behind a closure that has no receipt capable of releasing it.
@@ -272,6 +281,8 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 			if err := juicefsReleaseClosureAdmissionOwner(s.admissionOwner(), s.admissionToken()); err != nil {
 				return nil, err
 			}
+			juicefsClearMatchingTransportClosureActive(s)
+			s.DurableGlobalAdmissionFence = false
 			return juicefsClosureReceiptMap(s.receipt(false)), nil
 		}
 		if s.State != "proved" {
@@ -286,7 +297,7 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 		if err := juicefsReleaseClosureAdmissionOwner(s.admissionOwner(), s.admissionToken()); err != nil {
 			return nil, err
 		}
-		juicefsTransportClosureActive = nil
+		juicefsClearMatchingTransportClosureActive(s)
 		s.DurableGlobalAdmissionFence = false
 		return juicefsClosureReceiptMap(s.receipt(false)), nil
 	}
@@ -403,8 +414,9 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 	return juicefsClosureReceiptMap(s.receipt(true)), nil
 }
 
-// Status is read-only reconciliation of the exact durable closure receipt.
-// It never recreates a proof or opens an admission fence after a lost response.
+// Status reconciles an exact durable closure receipt. Only a pre-aggregate
+// started prove may re-enter its stored handler to remeasure; every other
+// status remains non-mutating and no status opens an admission fence.
 func juicefsTransportClosureStatus(p juicefsOperationStatusRequest) (map[string]any, error) {
 	if p.CommandOp != "volume.juicefs_transport_closure" || (p.Action != "prove" && p.Action != "freeze" && p.Action != "supersede" && p.Action != "release") ||
 		validateSharedID("closure_id", p.ClosureID) != nil || validateSharedID("operation_id", p.OriginalOperationID) != nil {
@@ -422,8 +434,24 @@ func juicefsTransportClosureStatus(p juicefsOperationStatusRequest) (map[string]
 		expectedOperationID = s.SupersedeOperationID
 	}
 	if p.Action == "prove" && s.State == "started" && s.identity().matches(want) && expectedOperationID == p.OriginalOperationID {
+		if p.ClosureProofDigest != "" || s.FrozenAggregateDigest != "" || s.ProofDigest != "" {
+			juicefsTransportClosureMu.RUnlock()
+			return nil, errors.New("JuiceFS transport closure started status is not pre-aggregate")
+		}
+		request := s.juicefsTransportClosureRequest
+		if request.Action != "prove" || request.OperationID != p.OriginalOperationID {
+			juicefsTransportClosureMu.RUnlock()
+			return nil, errors.New("JuiceFS transport closure started receipt cannot be retried")
+		}
 		juicefsTransportClosureMu.RUnlock()
-		return map[string]any{"kind": "juicefs_transport_closure", "commandOp": "volume.juicefs_transport_closure", "operationId": p.OriginalOperationID, "state": "started", "result": juicefsClosureReceiptMap(s.receipt(false))}, nil
+		// A durable started intent is not proof. Re-enter the existing exact
+		// handler with the stored operation/identity so it remeasures normally;
+		// failures leave that intent and its admission owner for CP's exact
+		// status retry rather than manufacturing a partial receipt.
+		if _, err := juicefsTransportClosure(request); err != nil {
+			return nil, err
+		}
+		return juicefsTransportClosureStatus(p)
 	}
 	if !s.identity().matches(want) || expectedOperationID != p.OriginalOperationID || ((p.Action == "prove" || p.Action == "freeze" || p.Action == "supersede") && s.State != "proved") || (p.Action == "release" && s.State != "released") {
 		juicefsTransportClosureMu.RUnlock()
@@ -436,6 +464,18 @@ func juicefsTransportClosureStatus(p juicefsOperationStatusRequest) (map[string]
 	if p.ClosureProofDigest != "" && expectedAggregate != p.ClosureProofDigest {
 		juicefsTransportClosureMu.RUnlock()
 		return nil, errors.New("JuiceFS transport closure aggregate proof differs")
+	}
+	if p.Action == "release" {
+		if p.ClosureProofDigest == "" || s.FrozenAggregateDigest == "" || s.ProofDigest != s.FrozenAggregateDigest || p.ClosureProofDigest != s.FrozenAggregateDigest {
+			juicefsTransportClosureMu.RUnlock()
+			return nil, errors.New("JuiceFS transport closure release lacks its exact frozen aggregate")
+		}
+		for _, retired := range s.SupersededAggregates {
+			if p.ClosureProofDigest == retired {
+				juicefsTransportClosureMu.RUnlock()
+				return nil, errors.New("JuiceFS transport closure release names retired aggregate")
+			}
+		}
 	}
 	// Once CP has supplied the aggregate digest, the source ACK obligation is
 	// immutable. A later status/release can reconcile that exact receipt but
@@ -454,6 +494,18 @@ func juicefsTransportClosureStatus(p juicefsOperationStatusRequest) (map[string]
 		if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), &s); err != nil {
 			return nil, errors.New("JuiceFS transport closure reproof receipt is unavailable")
 		}
+	}
+	if p.Action == "release" {
+		// The durable tombstone intentionally precedes owner cleanup.  A status
+		// retry is the only way to finish an interrupted cleanup, and it must not
+		// claim released until the exact owner/token barriers have completed.
+		if err := juicefsReleaseClosureAdmissionOwner(s.admissionOwner(), s.admissionToken()); err != nil {
+			return nil, err
+		}
+		juicefsTransportClosureMu.Lock()
+		juicefsClearMatchingTransportClosureActive(s)
+		juicefsTransportClosureMu.Unlock()
+		s.DurableGlobalAdmissionFence = false
 	}
 	receipt := s.receipt(s.State == "proved")
 	if p.Action == "supersede" {
