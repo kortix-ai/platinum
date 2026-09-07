@@ -147,21 +147,60 @@ export const MIN_INTERVAL_MS = 15 * 60_000;
  * Handovers allowed in any ROLLING 24 h before we stop and hand back to the
  * operator.
  *
- * The leak currently kills the CP about once per 10 h. Six is comfortably above
- * that and far below a loop. Past it we deliberately STOP self-healing: a CP
- * needing seven handovers a day is a leak that has outrun the mitigation, and
- * masking it further would hide exactly the signal that should escalate. The
- * cgroup OOM kill remains underneath, so exhausting the budget degrades us to
- * today's behaviour — never worse.
- *
  * ROLLING, not per calendar day. The first cut counted per UTC day and the
  * 24-hour composition test caught it immediately: with a calendar budget, six
  * handovers in the 75 minutes before midnight and six in the 75 minutes after
  * are both "within budget", so the real worst case was TWELVE in two and a half
  * hours — exactly the flap the cap exists to forbid. A rolling window has no
  * boundary to straddle.
+ *
+ * ── 2026-09-07: 6 -> 96, AND THE ARGUMENT FOR 6 IS NOW WRONG ────────────────
+ *
+ * Six was derived from "the leak currently kills the CP about once per 10 h",
+ * and the reasoning for stopping there was: "a CP needing seven handovers a day
+ * is a leak that has outrun the mitigation, and masking it further would hide
+ * exactly the signal that should escalate. The cgroup OOM kill remains
+ * underneath, so exhausting the budget degrades us to today's behaviour — never
+ * worse."
+ *
+ * Both halves failed on prod today. The leak now reaches the 3.0 GB line about
+ * every 30 minutes, so the budget was spent by 09:29 and the CP spent the rest
+ * of the day being OOM-killed roughly hourly — cp.memory.selfheal_exhausted
+ * re-raising at 09:30, 10:31, 11:30, 13:31, each one a fresh process crossing
+ * the line ~30 min after boot.
+ *
+ * "Never worse" is false. An OOM kill is not the same cost as a handover, and
+ * it is worse on EVERY axis this file cares about:
+ *
+ *   - a handover drains; SIGKILL severs in-flight requests mid-response;
+ *   - a handover closes WebSockets 1012 so they land on the peer; SIGKILL
+ *     resets them and terminal/preview sessions reconnect cold;
+ *   - a handover releases the leader lease; SIGKILL leaves it to expire on its
+ *     30 s TTL, stalling the reconciler and status sampler FLEET-WIDE;
+ *   - both lose up to 60 s of the in-memory request meter, so the graceful path
+ *     is not even paying a billing premium for the privilege.
+ *
+ * And "it would hide the signal that should escalate" no longer holds either:
+ * the signal HAS escalated, four times today, and stopping the mitigation
+ * produced no diagnostic information that the handover alerts did not already
+ * carry. What it produced was severed customer connections.
+ *
+ * So the cap stops being a policy limit and becomes what it should always have
+ * been: a backstop against a clock or state-file bug, set where the mechanism
+ * already bounds itself. MIN_INTERVAL_MS is 15 minutes, so 24 h / 15 min = 96
+ * is the most handovers that can physically occur. At 96 this refusal fires
+ * only if something is wrong with the budget arithmetic itself — the rate is
+ * bounded by the interval, the boot loop by MIN_UPTIME_MS, and arming inside
+ * the working set by handoverTrigger's HEALTHY_CEILING_BYTES refusal. None of
+ * those protections came from this number.
+ *
+ * This does NOT fix the leak, and the escalation it was masking is real: a CP
+ * replacing itself 48 times a day is a bug that must be found. handoverCountLast24h
+ * in every cp.memory.handover alert is still the number that says so. The
+ * change is only that we stop paying for that escalation in dropped customer
+ * requests.
  */
-export const MAX_PER_DAY = 6;
+export const MAX_PER_DAY = 96;
 
 /** The window MAX_PER_DAY is counted over. */
 export const BUDGET_WINDOW_MS = 24 * 3_600_000;
@@ -278,21 +317,40 @@ export function decideHandover(args: {
     };
   }
   const recent = attemptsInWindow(state, now);
-  const last = recent.length ? Math.max(...recent) : null;
-  if (last !== null && now - last < MIN_INTERVAL_MS) {
-    const waited = Math.round((now - last) / 1000);
-    return {
-      handover: false,
-      reason: `last handover was ${waited}s ago, under the ${Math.round(MIN_INTERVAL_MS / 1000)}s minimum interval`,
-      triggerBytes: t.triggerBytes,
-    };
-  }
+  // BUDGET BEFORE INTERVAL, and the order is the whole point of this pair.
+  //
+  // Both refuse; only the `reason` differs, and the reason is what an operator
+  // reads at 03:00. The 15-minute interval CLEARS ITSELF in fifteen minutes. An
+  // exhausted budget does not — it holds until an attempt ages out of the 24h
+  // window, and for all of that time the mitigation is off and the cgroup OOM
+  // kill is the only thing underneath. So exhaustion is the more permanent
+  // constraint and this function's stated ordering rule ("most-permanent
+  // refusals first") puts it here.
+  //
+  // Checked the other way round until prod 2026-09-07. The handovers had
+  // collapsed to a ~30 minute cadence, so every sample that raised
+  // cp.memory.selfheal_exhausted ALSO had a handover inside the last 15 minutes
+  // — and memoryWatch passes this reason straight into that page. The page
+  // therefore led with "last handover was 30s ago, under the 900s minimum
+  // interval", which reads as a wait that ends by itself, while the budget line
+  // that actually bound sat far enough down the message for the alert transport
+  // to truncate it away. The page named a constraint that was not binding, for
+  // the one state the budget cap exists to escalate.
   if (recent.length >= MAX_PER_DAY) {
     return {
       handover: false,
       reason:
         `${recent.length} handovers in the last 24h, at the cap of ${MAX_PER_DAY} — the leak has outrun ` +
         `this mitigation and must be escalated, not masked further. The cgroup OOM kill is the backstop`,
+      triggerBytes: t.triggerBytes,
+    };
+  }
+  const last = recent.length ? Math.max(...recent) : null;
+  if (last !== null && now - last < MIN_INTERVAL_MS) {
+    const waited = Math.round((now - last) / 1000);
+    return {
+      handover: false,
+      reason: `last handover was ${waited}s ago, under the ${Math.round(MIN_INTERVAL_MS / 1000)}s minimum interval`,
       triggerBytes: t.triggerBytes,
     };
   }
