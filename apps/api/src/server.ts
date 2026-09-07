@@ -60,7 +60,7 @@ import { flushRequestUsage } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
-import { startBillingSampler, startSpendLimitRefresher } from './billing';
+import { startBillingSampler, startSpendLimitRefresher, usageEvents } from './billing';
 import { isOverLimit } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
@@ -2023,7 +2023,7 @@ app.get('/metrics', async (c) => {
       -- reader in billing.ts applies.
       (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                                 ELSE quantity * unit_price_micros END), 0)::bigint
-         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
+         FROM ${usageEvents} usage_events WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
       (SELECT COALESCE(SUM(usage_bytes), 0)::bigint
          FROM ${volumesT} WHERE driver = 'object_fuse' AND deleted_at IS NULL) AS shared_volume_used_bytes,
       (SELECT COALESCE(SUM(bytes), 0)::bigint

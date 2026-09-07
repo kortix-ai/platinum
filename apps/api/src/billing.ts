@@ -794,7 +794,11 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
 // one month-to-date aggregate per opted-in org.
 // Legacy rows plus compact requests captured with the raw-row sink off. Dual
 // mode reads only its raw rows, never both representations of the same usage.
-const usageEvents = sql`(SELECT org_id, sandbox_id, user_id, event_type, size_class,
+//
+// Exported because every reader of request usage must share it. A reader left on
+// raw `billing_events` reports zero requests in `accumulators` mode, and two
+// readers disagreeing about one user's spend is worse than either number alone.
+export const usageEvents = sql`(SELECT org_id, sandbox_id, user_id, event_type, size_class,
     quantity, unit_price_micros, ts FROM billing_events
   UNION ALL SELECT org_id, sandbox_id, user_id, 'sandbox.requests', 'requests',
     quantity, unit_price_micros, ts FROM billing_request_watermarks
