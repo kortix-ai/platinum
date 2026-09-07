@@ -331,7 +331,22 @@ export async function resumeJuicefsOperation(operationId: string) {
       && receipt.operationId === operation.id && receipt.organizationId === operation.orgId
       && receipt.volumeId === operation.volumeId && receipt.attachmentId === operation.attachmentId
       && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
-    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota) {
+    // A September legacy CP path recorded the parent detach as failed after
+    // its authenticated status receipt had already fenced host cleanup as
+    // manual_required. Its attachment is deliberately already tombstoned: a
+    // status-only retry may finish the original receipt, never reattach it.
+    const exactManualDetachReceipt = operation.kind === 'detach' && command?.status === 'done'
+      && command.op === 'volume.juicefs_status' && payload.operationId === operation.id
+      && receipt.state === 'manual_required' && receipt.resolution === 'attachment_transport'
+      && receipt.kind === 'detach' && receipt.commandOp === 'volume.juicefs_detach'
+      && receipt.operationId === operation.id && receipt.organizationId === operation.orgId
+      && receipt.volumeId === operation.volumeId && receipt.attachmentId === operation.attachmentId
+      && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
+    const legacyManualDetach = exactManualDetachReceipt && (
+      operation.state === 'failed'
+      || (operation.state === 'uncertain' && Boolean(operation.manualRequiredAt) && payload.retainedDetachCleanup === true)
+    );
+    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota && !legacyManualDetach) {
       return refuse('juicefs_operation_not_manual', 'operation is not awaiting manual recovery');
     }
     if (!volume || volume.driver !== 'juicefs' || volume.deletedAt || volume.orgId !== operation.orgId
@@ -355,7 +370,11 @@ export async function resumeJuicefsOperation(operationId: string) {
     // Older sandbox.delete completion prematurely tombstoned the attachment
     // while its already-admitted detach receipt remained uncertain. Retrying
     // that exact host receipt is cleanup, not authority to revive the row.
-    const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt);
+    const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt) && !legacyManualDetach;
+    const retainedDetachCleanup = legacyManualDetach && Boolean(attachment?.detachedAt);
+    if (legacyManualDetach && !retainedDetachCleanup) {
+      return refuse('juicefs_operation_fence_changed', 'legacy manual detach admission requires its retained detached attachment');
+    }
     if (quotaQuiesce) {
       if (!command || !attachment || attachment.volumeId !== volume.id || attachment.driver !== 'juicefs'
         || attachment.detachedAt || !['attached', 'detaching'].includes(attachment.state)
@@ -390,15 +409,19 @@ export async function resumeJuicefsOperation(operationId: string) {
     } else if (operation.kind === 'detach') {
       const [deletedGuest] = deletedDetach && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
+      const [retainedGuest] = retainedDetachCleanup && attachment ? await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId }).from(sandboxes)
+        .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
       if (!attachment || attachment.volumeId !== volume.id || attachment.driver !== 'juicefs'
         || (deletedDetach && (!deletedGuest?.deletedAt || !command || attachment.state !== 'detached'))
+        || (retainedDetachCleanup && (!retainedGuest || retainedGuest.orgId !== operation.orgId || retainedGuest.deletedAt || retainedGuest.state !== 'failed-start' || !command || attachment.state !== 'detached'))
         || attachment.hostId !== host.id || attachment.attachEpoch !== expected.attachEpoch
         || expected.attachmentId !== attachment.id || expected.sandboxId !== attachment.sandboxId || expected.mountPath !== attachment.mountPath
-        || (!deletedDetach && !['attached', 'detaching'].includes(attachment.state)) || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.snapshottingAt) {
+        || (!deletedDetach && !retainedDetachCleanup && !['attached', 'detaching'].includes(attachment.state)) || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.snapshottingAt) {
         return refuse('juicefs_operation_fence_changed', 'the original attachment epoch, host, or checkpoint lease no longer matches');
       }
       Object.assign(statusPayload, { attachmentId: attachment.id, attachEpoch: attachment.attachEpoch });
       if (deletedDetach) statusPayload.deletedDetachCleanup = true;
+      if (retainedDetachCleanup) statusPayload.retainedDetachCleanup = true;
       if (command) {
         if (attachment.operationCommandId !== command.id) return refuse('juicefs_operation_fence_changed', 'another command owns this attachment');
       } else {
@@ -442,9 +465,9 @@ export async function resumeJuicefsOperation(operationId: string) {
       .where(and(eq(juicefsVolumeOperations.id, operation.id), eq(juicefsVolumeOperations.state, operation.state))).returning();
     if (!updated) return refuse('juicefs_operation_fence_changed', 'operation changed during recovery admission');
     if (attachment) {
-      const applied = await tx.update(volumeAttachments).set({ state: deletedCheckpointWriter || deletedDetach ? 'detached' : checkpointResume ? 'attached' : 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() })
+      const applied = await tx.update(volumeAttachments).set({ state: deletedCheckpointWriter || deletedDetach || retainedDetachCleanup ? 'detached' : checkpointResume ? 'attached' : 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() })
         .where(and(eq(volumeAttachments.id, attachment.id), eq(volumeAttachments.attachEpoch, attachment.attachEpoch),
-          eq(volumeAttachments.hostId, host.id), deletedCheckpointWriter || deletedDetach ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
+          eq(volumeAttachments.hostId, host.id), deletedCheckpointWriter || deletedDetach || retainedDetachCleanup ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
       if (applied.length !== 1) return refuse('juicefs_operation_fence_changed', 'attachment changed during recovery admission');
     }
     if (checkpointResume) {

@@ -206,6 +206,39 @@ async function detachFixture(quotaLease?: string) {
   return { orgId, hostId, sandboxId, volumeId, attachmentId, operationId };
 }
 
+async function retainedFailedStartDetachFixture() {
+  const f = await detachFixture();
+  const commandId = uniq('cmd_retained_status');
+  await pg`UPDATE sandboxes SET state = 'failed-start', deleted_at = NULL WHERE id = ${f.sandboxId}`;
+  await pg`UPDATE volume_attachments SET state = 'detached', detached_at = now(), operation_command_id = ${commandId} WHERE id = ${f.attachmentId}`;
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, finished_at, result) VALUES
+    (${commandId}, ${f.hostId}, 'volume.juicefs_status', ${pg.json({ kind: 'detach', operationId: f.operationId })}, 'done', now(),
+     ${pg.json({ state: 'manual_required', resolution: 'attachment_transport', kind: 'detach', commandOp: 'volume.juicefs_detach', operationId: f.operationId,
+       organizationId: f.orgId, volumeId: f.volumeId, attachmentId: f.attachmentId, volumeGeneration: 1, namespaceFingerprint: '0'.repeat(64) })})`;
+  await pg`UPDATE juicefs_volume_operations SET state = 'failed', command_id = ${commandId}, manual_required_at = now(), manual_resolution = 'attachment_transport' WHERE id = ${f.operationId}`;
+  return { ...f, commandId };
+}
+
+async function otherFailedStartSandbox(f: { orgId: string; hostId: string }) {
+  const templateId = await makeTemplate(pg, { hostId: f.hostId }); made.tpls.push(templateId);
+  const sandboxId = await makeSandbox(pg, { orgId: f.orgId, templateId, hostId: f.hostId }, { state: 'failed-start' });
+  made.sandboxes.push(sandboxId);
+  return sandboxId;
+}
+
+async function corruptAttachmentSandboxForFenceTest(attachmentId: string, sandboxId: string) {
+  // The production trigger correctly makes this impossible; bypass it only in
+  // the disposable integration DB to prove stale completion/replay fails shut.
+  const [database] = await pg`SELECT current_database() AS name`;
+  if (!/^platinum_test(?:_|$)/.test(database.name)) {
+    throw new Error('immutable-attachment corruption test requires a disposable platinum_test database');
+  }
+  await pg.begin(async tx => {
+    await tx`SET LOCAL session_replication_role = replica`;
+    await tx`UPDATE volume_attachments SET sandbox_id=${sandboxId} WHERE id=${attachmentId}`;
+  });
+}
+
 dbTest('an orphaned sandbox-delete attachment moves through detaching to verified host absence', async () => {
   const f = await detachFixture();
   const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } });
@@ -277,6 +310,120 @@ dbTest('legacy sandbox tombstone does not block exact unfinished detach cleanup 
   expect(op.state).toBe('succeeded');
   const [final] = await pg`SELECT state, attach_epoch FROM volume_attachments WHERE id = ${f.attachmentId}`;
   expect(final).toMatchObject({ state: 'detached', attach_epoch: 1 });
+});
+
+dbTest('failed-start retained detach resumes only its authenticated status receipt without reviving the tombstone', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  const [before] = await pg`SELECT detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } });
+  expect(response.status).toBe(202);
+  const [attachment] = await pg`SELECT state, detached_at, attach_epoch, operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(attachment).toMatchObject({ state: 'detached', attach_epoch: 1 }); expect(attachment.detached_at).not.toBeNull(); expect(attachment.operation_command_id).not.toBe(f.commandId);
+  const [status] = await pg`SELECT op, sandbox_id, payload FROM host_commands WHERE id=${attachment.operation_command_id}`;
+  expect(status).toMatchObject({ op: 'volume.juicefs_status', sandbox_id: null, payload: { operationId: f.operationId, kind: 'detach', resumeManual: true, retainedDetachCleanup: true } });
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded', operationId:f.operationId, kind:'detach', commandOp:'volume.juicefs_detach', organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, result:{ volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, attachEpoch:1, detached:true } })} WHERE id=${attachment.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [op] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  const [final] = await pg`SELECT state, detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  const [sandbox] = await pg`SELECT state, deleted_at FROM sandboxes WHERE id=${f.sandboxId}`;
+  expect(op.state).toBe('succeeded'); expect(final.state).toBe('detached'); expect(final.detached_at).toEqual(before.detached_at);
+  expect(sandbox).toMatchObject({ state:'failed-start', deleted_at:null });
+});
+
+for (const changed of ['host', 'epoch', 'mount pointer', 'lease', 'checkpoint lease'] as const) dbTest(`failed-start retained detach refuses changed ${changed}`, async () => {
+  const f = await retainedFailedStartDetachFixture();
+  if (changed === 'host') await pg`UPDATE volume_attachments SET host_id=${await host()} WHERE id=${f.attachmentId}`;
+  if (changed === 'epoch') await pg`UPDATE volume_attachments SET attach_epoch=2 WHERE id=${f.attachmentId}`;
+  if (changed === 'mount pointer') await pg`UPDATE volume_attachments SET mount_path='/mnt/other' WHERE id=${f.attachmentId}`;
+  if (changed === 'lease') await pg`UPDATE volume_attachments SET quota_repair_lease_id=${uniq('lease')} WHERE id=${f.attachmentId}`;
+  if (changed === 'checkpoint lease') await pg`UPDATE volume_attachments SET checkpoint_lease_id=${uniq('checkpoint')} WHERE id=${f.attachmentId}`;
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } });
+  expect(response.status).toBe(409);
+  const [op] = await pg`SELECT state, command_id FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  const [attachment] = await pg`SELECT state, detached_at, operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(op).toMatchObject({ state: 'failed', command_id: f.commandId }); expect(attachment.state).toBe('detached'); expect(attachment.detached_at).not.toBeNull(); expect(attachment.operation_command_id).toBe(f.commandId);
+});
+
+dbTest('authenticated failed legacy receipt cannot reopen a still-attached attachment', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  await pg`UPDATE volume_attachments SET state='attached',detached_at=NULL WHERE id=${f.attachmentId}`;
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(409);
+  const [op] = await pg`SELECT state,command_id FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  expect(op).toMatchObject({ state:'failed',command_id:f.commandId });
+});
+
+dbTest('failed-start retained detach refuses wrong authenticated namespace and changed command owner', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  await pg`UPDATE host_commands SET result=${pg.json({ state:'manual_required', resolution:'attachment_transport', kind:'detach', commandOp:'volume.juicefs_detach', operationId:f.operationId, organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, namespaceFingerprint:'f'.repeat(64) })} WHERE id=${f.commandId}`;
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(409);
+  await pg`UPDATE host_commands SET result=${pg.json({ state:'manual_required', resolution:'attachment_transport', kind:'detach', commandOp:'volume.juicefs_detach', operationId:f.operationId, organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, namespaceFingerprint:'0'.repeat(64) })} WHERE id=${f.commandId}`;
+  const other = uniq('cmd_other');
+  await pg`INSERT INTO host_commands (id,host_id,op,payload,status) VALUES (${other},${f.hostId},'volume.juicefs_status',${pg.json({kind:'detach',operationId:f.operationId})},'retryable')`;
+  await pg`UPDATE volume_attachments SET operation_command_id=${other} WHERE id=${f.attachmentId}`;
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(409);
+});
+
+dbTest('failed retained-detach status receipt never restores the tombstoned attachment', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } });
+  expect(response.status).toBe(202);
+  const [attachment] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'failed', operationId:f.operationId, kind:'detach', commandOp:'volume.juicefs_detach', organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, attachEpoch:1, namespaceFingerprint:'0'.repeat(64) })} WHERE id=${attachment.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [op] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  const [final] = await pg`SELECT state, detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(op.state).toBe('failed'); expect(final.state).toBe('detached'); expect(final.detached_at).not.toBeNull();
+});
+
+dbTest('retained detach carries its exact marker through a second manual resume', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } })).status).toBe(202);
+  const [first] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'manual_required', resolution:'attachment_transport', kind:'detach', commandOp:'volume.juicefs_detach', operationId:f.operationId, organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, namespaceFingerprint:'0'.repeat(64) })} WHERE id=${first.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'resume' } })).status).toBe(202);
+  const [second] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  const [payload] = await pg`SELECT payload FROM host_commands WHERE id=${second.operation_command_id}`;
+  expect(second.operation_command_id).not.toBe(first.operation_command_id);
+  expect(payload.payload).toMatchObject({ operationId:f.operationId, retainedDetachCleanup:true, resumeManual:true, organizationId:f.orgId, volumeId:f.volumeId, volumeGeneration:1, namespaceFingerprint:'0'.repeat(64), attachmentId:f.attachmentId, attachEpoch:1 });
+});
+
+dbTest('automatic lost-response replay retains the failed-start detached marker', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [first] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=NULL,updated_at=now()-interval '1 minute' WHERE id=${f.operationId}`;
+  await replayUncertainJuicefsOperations();
+  const [attachment] = await pg`SELECT state,detached_at,operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  const [status] = await pg`SELECT payload FROM host_commands WHERE id=${attachment.operation_command_id}`;
+  expect(attachment.state).toBe('detached'); expect(attachment.detached_at).not.toBeNull(); expect(attachment.operation_command_id).not.toBe(first.operation_command_id);
+  expect(status.payload).toMatchObject({ operationId:f.operationId, retainedDetachCleanup:true, resumeManual:true, organizationId:f.orgId, volumeId:f.volumeId, volumeGeneration:1, namespaceFingerprint:'0'.repeat(64), attachmentId:f.attachmentId, attachEpoch:1 });
+});
+
+dbTest('retained replay refuses a same-org different failed-start sandbox and preserves its old receipt fence', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [before] = await pg`SELECT operation_command_id,detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  await corruptAttachmentSandboxForFenceTest(f.attachmentId, await otherFailedStartSandbox(f));
+  await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=NULL,updated_at=now()-interval '1 minute' WHERE id=${f.operationId}`;
+  await replayUncertainJuicefsOperations();
+  const [after] = await pg`SELECT operation_command_id,detached_at,state FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(after).toMatchObject({ operation_command_id:before.operation_command_id,state:'detached',detached_at:before.detached_at });
+});
+
+for (const changed of ['sandbox', 'generation', 'namespace', 'snapshotting'] as const) dbTest(`retained completion refuses changed current ${changed} and preserves tombstone`, async () => {
+  const f = await retainedFailedStartDetachFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [before] = await pg`SELECT operation_command_id,detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  if (changed === 'sandbox') await corruptAttachmentSandboxForFenceTest(f.attachmentId, await otherFailedStartSandbox(f));
+  if (changed === 'generation') await pg`UPDATE volumes SET generation=2 WHERE id=${f.volumeId}`;
+  if (changed === 'namespace') await pg`UPDATE volumes SET storage_config_fingerprint=${'f'.repeat(64)} WHERE id=${f.volumeId}`;
+  if (changed === 'snapshotting') await pg`UPDATE volumes SET snapshotting_at=now() WHERE id=${f.volumeId}`;
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded',operationId:f.operationId,kind:'detach',commandOp:'volume.juicefs_detach',organizationId:f.orgId,volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,attachEpoch:1,namespaceFingerprint:'0'.repeat(64),result:{ volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,attachEpoch:1,detached:true } })} WHERE id=${before.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [op] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  const [after] = await pg`SELECT operation_command_id,detached_at,state FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(op.state).not.toBe('succeeded'); expect(after).toMatchObject({ operation_command_id:before.operation_command_id,state:'detached',detached_at:before.detached_at });
 });
 
 dbTest('automatic status replay retains a deleted detach projection instead of silently stranding it', async () => {
