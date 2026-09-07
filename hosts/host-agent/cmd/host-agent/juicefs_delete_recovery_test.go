@@ -224,6 +224,21 @@ func TestJuiceFSHistoricalTombstoneDeleteProofNeverMutates(t *testing.T) {
 	}
 }
 
+func TestJuiceFSHistoricalTombstoneDeleteProofAcceptsNamespaceMutationFence(t *testing.T) {
+	f := newJuiceFSDeleteFixture(t)
+	f.exists, f.quota, f.recoveryFenced = false, false, true
+	r := f.receipt()
+	r.State, r.Resolution = "manual_required", "namespace_mutation"
+	result, err := juicefsProveHistoricalTombstonedVolumeDelete(r)
+	if err != nil || result["deleted"] != true || f.preconditions != 0 || f.deletes != 0 || f.flushes != 0 || f.removals != 0 {
+		t.Fatalf("namespace-mutation historical proof ran a delete effect: result=%+v err=%v fixture=%+v", result, err, f)
+	}
+	r.Resolution = "other_mutation"
+	if _, err := juicefsProveHistoricalTombstonedVolumeDelete(r); err == nil {
+		t.Fatal("unrecognized historical delete fence was accepted")
+	}
+}
+
 func TestJuiceFSDeleteNeverCompletesAcrossRootGenerationChange(t *testing.T) {
 	f := newJuiceFSDeleteFixture(t)
 	f.rootChanged = true

@@ -26,6 +26,23 @@ func TestJuiceFSHistoricalTombstoneProofFailedAbsenceNeverCallsGenericReconstruc
 	}
 }
 
+func TestJuiceFSHistoricalTombstoneProofResumesNamespaceMutationFence(t *testing.T) {
+	f := newJuiceFSDeleteFixture(t)
+	f.exists, f.quota, f.recoveryFenced = false, false, true
+	r := f.receipt()
+	r.State, r.Resolution = "manual_required", "namespace_mutation"
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	status, err := juicefsOperationStatusWithResume(juicefsOperationStatusRequest{
+		OperationID: r.OperationID, ResumeManual: true, HistoricalTombstoneProof: true, Kind: r.Kind,
+		OrganizationID: r.OrganizationID, VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`3`), NamespaceFingerprint: r.NamespaceFingerprint,
+	})
+	if err != nil || status["state"] != "succeeded" || f.preconditions != 0 || f.deletes != 0 || f.flushes != 0 || f.removals != 0 {
+		t.Fatalf("namespace-mutation proof did not remain proof-only: status=%#v err=%v fixture=%+v", status, err, f)
+	}
+}
+
 func TestJuiceFSManualStatusRequiresExplicitExactRecoveryIdentity(t *testing.T) {
 	oldRoot, oldReconstructor := juicefsOperationStateRoot, juicefsStartedReceiptReconstructor
 	juicefsOperationStateRoot = t.TempDir()

@@ -409,6 +409,39 @@ dbTest('historical tombstoned delete proves only its original failed command and
   expect(operation.state).toBe('succeeded'); expect(after).toEqual(before);
 });
 
+dbTest('historical tombstoned delete accepts its exact minimal status receipt and can retry a fenced proof', async () => {
+  const orgId = await org(), hostId = await host(), volumeId = await juicefsVolume(orgId), opId = uniq('jfop_historical_manual'), commandId = uniq('cmd_historical_manual');
+  await pg`UPDATE volumes SET state='deleted',deleted_at=now(),deletion_started_at=now(),deletion_completed_at=now(),deletion_error='old failure' WHERE id=${volumeId}`;
+  const receipt = { state:'manual_required', resolution:'namespace_mutation', kind:'delete', commandOp:'volume.juicefs_delete', operationId:opId,
+    organizationId:orgId, volumeId, volumeGeneration:1, namespaceFingerprint:'0'.repeat(64) };
+  // This older status receipt predates the redundant request tuple. Its
+  // authenticated result, command host, and operation owner remain exact.
+  await pg`INSERT INTO host_commands (id,host_id,op,status,payload,result) VALUES (${commandId},${hostId},'volume.juicefs_status','done',${pg.json({ kind:'delete', operationId:opId })},${pg.json(receipt)})`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,host_id,command_id,kind,idempotency_key,request_hash,state,expected)
+           VALUES (${opId},${orgId},${volumeId},${hostId},${commandId},'delete',${uniq('idem')},${'e'.repeat(64)},'failed',${pg.json({ volumeId, priorState:'available', volumeGeneration:1 })})`;
+  await pg`UPDATE host_commands SET payload=${pg.json({ kind:'delete', operationId:opId, organizationId:'org_other' })} WHERE id=${commandId}`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(409);
+  await pg`UPDATE host_commands SET payload=${pg.json({ kind:'delete', operationId:opId })} WHERE id=${commandId}`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [first] = await pg`SELECT command_id,state FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [firstProof] = await pg`SELECT op,payload FROM host_commands WHERE id=${first.command_id}`;
+  expect(first).toMatchObject({ state:'dispatched' });
+  expect(firstProof).toMatchObject({ op:'volume.juicefs_status', payload:{ operationId:opId, kind:'delete', resumeManual:true, historicalTombstoneProof:true } });
+  // A proof can remain manually fenced while a physical attachment clears.
+  // The original host receipt may still be `started`: that is a conservative
+  // outcome projection, not a new delete authorization.
+  // Re-admission must preserve this proof-only selector rather than minting a
+  // delete lease or falling into the normal deleting-volume path.
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ ...receipt, state:'started', resolution:undefined })} WHERE id=${first.command_id}`;
+  await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=now(),manual_resolution='namespace_mutation' WHERE id=${opId}`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [second] = await pg`SELECT command_id,state FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [secondProof] = await pg`SELECT op,payload FROM host_commands WHERE id=${second.command_id}`;
+  expect(second).toMatchObject({ state:'dispatched' });
+  expect(second.command_id).not.toBe(first.command_id);
+  expect(secondProof).toMatchObject({ op:'volume.juicefs_status', payload:{ operationId:opId, kind:'delete', resumeManual:true, historicalTombstoneProof:true } });
+});
+
 dbTest('historical tombstoned delete cannot finalize after a newer owner appears', async () => {
   const orgId = await org(), hostId = await host(), volumeId = await juicefsVolume(orgId), opId = uniq('jfop_historical_race'), commandId = uniq('cmd_historical_race');
   await pg`UPDATE volumes SET state='deleted',deleted_at=now() WHERE id=${volumeId}`;

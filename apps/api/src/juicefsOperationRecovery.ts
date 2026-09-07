@@ -415,15 +415,28 @@ export async function resumeJuicefsOperation(operationId: string) {
       && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
     const historicalDeleteIntent = payload.operationId === operation.id && payload.organizationId === operation.orgId && payload.volumeId === operation.volumeId
       && payload.namespaceFingerprint === fingerprint && String(payload.volumeGeneration) === String(expected.volumeGeneration);
-    const historicalManualDeleteStatus = command?.status === 'done' && command.op === 'volume.juicefs_status' && historicalDeleteIntent
-      && receipt.kind === 'delete' && receipt.commandOp === 'volume.juicefs_delete' && receipt.state === 'manual_required'
-      && receipt.resolution === 'attachment_transport' && receipt.result === undefined && receipt.operationId === operation.id
+    // A previous CP version persisted its status command before it added the
+    // redundant request tuple. The authenticated receipt remains exact, and
+    // the command is still bound to the original ready host below. Optional
+    // fields are checked when present; do not use this narrow compatibility
+    // case for a failed mutation command.
+    const historicalStatusPayloadMatches = payload.operationId === operation.id && payload.kind === 'delete'
+      && (payload.organizationId === undefined || payload.organizationId === operation.orgId)
+      && (payload.volumeId === undefined || payload.volumeId === operation.volumeId)
+      && (payload.namespaceFingerprint === undefined || payload.namespaceFingerprint === fingerprint)
+      && (payload.volumeGeneration === undefined || String(payload.volumeGeneration) === String(expected.volumeGeneration));
+    const historicalManualDeleteStatus = command?.status === 'done' && command.op === 'volume.juicefs_status'
+      && historicalStatusPayloadMatches && receipt.kind === 'delete' && receipt.commandOp === 'volume.juicefs_delete'
+      && ((receipt.state === 'started' && receipt.result === undefined)
+        || (receipt.state === 'manual_required' && (receipt.resolution === 'attachment_transport' || receipt.resolution === 'namespace_mutation') && receipt.result === undefined))
+      && receipt.operationId === operation.id
       && receipt.organizationId === operation.orgId && receipt.volumeId === operation.volumeId
       && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
     const historicalFailedDeleteCommand = command?.status === 'failed' && command.op === 'volume.juicefs_delete' && historicalDeleteIntent
       && Number.isSafeInteger(payload.quotaBytes) && (payload.quotaBytes as number) >= JUICEFS_GIB && (payload.quotaBytes as number) % JUICEFS_GIB === 0
       && Number.isSafeInteger(payload.inodeQuota) && (payload.inodeQuota as number) > 0;
-    const historicalTombstoneDelete = operation.kind === 'delete' && operation.state === 'failed' && Boolean(volume?.deletedAt)
+    const historicalTombstoneDelete = operation.kind === 'delete' && (operation.state === 'failed'
+      || (operation.state === 'uncertain' && Boolean(operation.manualRequiredAt) && payload.historicalTombstoneProof === true)) && Boolean(volume?.deletedAt)
       && (historicalManualDeleteStatus || historicalFailedDeleteCommand)
       && !volume?.snapshottingAt && !volume?.juicefsQuotaRecoveryLeaseId;
     // A September legacy CP path recorded the parent detach as failed after

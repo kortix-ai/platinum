@@ -43,6 +43,77 @@ func juicefsClosureWriterScratch(entry os.DirEntry) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0
 }
 
+// juicefsClosureOperationJournalEntries returns committed operation receipts
+// after recognizing the one durable subdirectory owned by volume deletion.
+// Delete progress is never closure authority by itself: every record must bind
+// exactly to an already-succeeded delete receipt. In particular, an interrupted
+// progress write or an unresolved parent remains a fail-closed closure blocker.
+// This reader intentionally performs no recovery, deletion, or retirement.
+func juicefsClosureOperationJournalEntries() ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(juicefsOperationStateRoot)
+	if err != nil {
+		return nil, errors.New("JuiceFS closure operation journal is unreadable")
+	}
+	committed := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name() != "delete-progress" {
+			committed = append(committed, entry)
+			continue
+		}
+		if err := juicefsClosureCompletedDeleteProgress(entry); err != nil {
+			return nil, err
+		}
+	}
+	return committed, nil
+}
+
+// juicefsClosureCompletedDeleteProgress admits only completed, immutable
+// delete progress records whose parent succeeded receipt proves the same
+// operation. An empty directory is harmless: it has no operation authority and
+// can be left by an interrupted directory creation before the first write.
+func juicefsClosureCompletedDeleteProgress(entry os.DirEntry) error {
+	if entry.Name() != "delete-progress" {
+		return errors.New("JuiceFS closure delete progress directory is malformed")
+	}
+	path := filepath.Join(juicefsOperationStateRoot, "delete-progress")
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("JuiceFS closure delete progress directory is unsafe")
+	}
+	progressEntries, err := os.ReadDir(path)
+	if err != nil {
+		return errors.New("JuiceFS closure delete progress directory is unreadable")
+	}
+	for _, progressEntry := range progressEntries {
+		if !strings.HasSuffix(progressEntry.Name(), ".json") {
+			return errors.New("JuiceFS closure delete progress record is malformed")
+		}
+		operationID := strings.TrimSuffix(progressEntry.Name(), ".json")
+		if validateSharedID("operation_id", operationID) != nil {
+			return errors.New("JuiceFS closure delete progress record is malformed")
+		}
+		progressPath := filepath.Join(path, progressEntry.Name())
+		progressInfo, err := os.Lstat(progressPath)
+		if err != nil || !progressInfo.Mode().IsRegular() || progressInfo.Mode()&os.ModeSymlink != 0 {
+			return errors.New("JuiceFS closure delete progress record is unsafe")
+		}
+		var progress juicefsDeleteProgress
+		if err := readJuiceFSJSON(progressPath, &progress); err != nil || progress.OperationID != operationID || progress.DeleteLeaseID != operationID || progress.Stage != "complete" {
+			return errors.New("JuiceFS closure delete progress record is not terminal")
+		}
+		parent, err := juicefsReadOperationReplayReceipt(operationID)
+		if err != nil || parent.Kind != "delete" || parent.CommandOp != "volume.juicefs_delete" || parent.State != "succeeded" || !juicefsHistoricalDeleteProofResultValid(parent.Result, parent) {
+			return errors.New("JuiceFS closure delete progress parent receipt is unresolved")
+		}
+		request := juicefsDeleteRequestFromReceipt(parent)
+		request.DeleteLeaseID = progress.DeleteLeaseID
+		if request.validated(true) != nil || !juicefsRuntimeHex64(request.NamespaceFingerprint) || !juicefsDeleteProgressMatches(progress, request) {
+			return errors.New("JuiceFS closure delete progress identity is not exact")
+		}
+	}
+	return nil
+}
+
 func juicefsClosureTerminalAttachment(state juicefsAttachmentState, fileID string) error {
 	m := state.Meta
 	if state.RecoveryState != "detached" || state.Generation == 0 || m.AttachmentID != fileID ||
@@ -243,7 +314,7 @@ func juicefsClosureCheckpointReceiptTupleMatches(r juicefsOperationReceipt, stat
 }
 
 func juicefsClosureUniqueRetainedCheckpointDetach(state juicefsCheckpointQuiesceState) (juicefsOperationReceipt, error) {
-	entries, err := os.ReadDir(juicefsOperationStateRoot)
+	entries, err := juicefsClosureOperationJournalEntries()
 	if err != nil {
 		return juicefsOperationReceipt{}, errors.New("JuiceFS closure retained checkpoint detach receipt inventory is unreadable")
 	}

@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -191,7 +190,7 @@ func juicefsRetireClosureHistoricalExecutors(c juicefsConfig, p juicefsTransport
 	if err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(juicefsOperationStateRoot)
+	entries, err := juicefsClosureOperationJournalEntries()
 	if err != nil {
 		return errors.New("JuiceFS closure operation journal is unreadable")
 	}

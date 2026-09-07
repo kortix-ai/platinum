@@ -316,7 +316,7 @@ func juicefsReconstructVolumeDelete(r juicefsOperationReceipt) (map[string]any, 
 // flush, quota mutation, directory removal, cache eviction, or progress write.
 func juicefsProveHistoricalTombstonedVolumeDelete(r juicefsOperationReceipt) (map[string]any, error) {
 	if juicefsOperationReceiptStateValid(r, r.OperationID) != nil || r.Kind != "delete" || r.CommandOp != "volume.juicefs_delete" ||
-		(r.State != "started" && r.State != "manual_required") || (r.State == "manual_required" && r.Resolution != "attachment_transport") || r.Result != nil {
+		(r.State != "started" && r.State != "manual_required") || (r.State == "manual_required" && r.Resolution != "attachment_transport" && r.Resolution != "namespace_mutation") || r.Result != nil {
 		return nil, errors.New("JuiceFS historical delete proof receipt is not exact")
 	}
 	p := juicefsDeleteRequestFromReceipt(r)

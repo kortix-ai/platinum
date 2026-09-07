@@ -89,6 +89,94 @@ func TestJuiceFSClosureHistoricalRetirementPreservesOldRootIdentityAndBlocksRepl
 	}
 }
 
+func TestJuiceFSClosureHistoricalRetirementRecognizesOnlyTerminalDeleteProgress(t *testing.T) {
+	writeDelete := func(t *testing.T, p juicefsTransportClosureRequest, parentState, progressStage string) juicefsOperationReceipt {
+		t.Helper()
+		receipt := juicefsOperationReceipt{
+			OperationID: "op_delete_progress", Kind: "delete", CommandOp: "volume.juicefs_delete", State: parentState,
+			VolumeID: "vol_delete_progress", OrganizationID: "org_delete_progress", NamespaceFingerprint: p.NamespaceFingerprint,
+			VolumeGeneration: "1", ProjectQuotaBytes: 1 << 30, ProjectInodeQuota: 1,
+		}
+		if parentState == "succeeded" {
+			receipt.Result = map[string]any{"deleted": true, "volumeId": receipt.VolumeID, "volumeGeneration": receipt.VolumeGeneration}
+		}
+		if err := writeJuiceFSJSON(juicefsOperationReceiptPath(receipt.OperationID), receipt); err != nil {
+			t.Fatal(err)
+		}
+		progress := juicefsDeleteProgressFor(juicefsVolumeRequest{
+			OperationID: receipt.OperationID, DeleteLeaseID: receipt.OperationID, VolumeID: receipt.VolumeID, OrganizationID: receipt.OrganizationID,
+			NamespaceFingerprint: receipt.NamespaceFingerprint, VolumeGeneration: receipt.VolumeGeneration, QuotaBytes: receipt.ProjectQuotaBytes, InodeQuota: receipt.ProjectInodeQuota,
+		})
+		progress.Stage = progressStage
+		if err := writeJuiceFSJSON(juicefsDeleteProgressPath(receipt.OperationID), progress); err != nil {
+			t.Fatal(err)
+		}
+		return receipt
+	}
+
+	t.Run("completed parent is ignored without mutation", func(t *testing.T) {
+		c, p, _ := withClosureHistoricalFixture(t)
+		receipt := writeDelete(t, p, "succeeded", "complete")
+		progressPath := juicefsDeleteProgressPath(receipt.OperationID)
+		before, err := os.ReadFile(progressPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+			t.Fatalf("terminal delete progress blocked closure: %v", err)
+		}
+		after, err := os.ReadFile(progressPath)
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("closure mutated terminal delete progress: %q, %v", after, err)
+		}
+	})
+
+	t.Run("empty directory has no authority", func(t *testing.T) {
+		c, p, _ := withClosureHistoricalFixture(t)
+		if err := os.Mkdir(filepath.Join(juicefsOperationStateRoot, "delete-progress"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+			t.Fatalf("empty delete progress directory blocked closure: %v", err)
+		}
+	})
+
+	t.Run("unresolved parent remains blocked", func(t *testing.T) {
+		c, p, _ := withClosureHistoricalFixture(t)
+		receipt := writeDelete(t, p, "started", "complete")
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+			t.Fatalf("unresolved delete parent %q was accepted", receipt.OperationID)
+		}
+	})
+
+	t.Run("nonterminal progress remains blocked", func(t *testing.T) {
+		c, p, _ := withClosureHistoricalFixture(t)
+		writeDelete(t, p, "succeeded", "quota_removed")
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+			t.Fatal("nonterminal delete progress was accepted")
+		}
+	})
+
+	t.Run("unknown and symlinked directories remain blocked", func(t *testing.T) {
+		c, p, _ := withClosureHistoricalFixture(t)
+		if err := os.Mkdir(filepath.Join(juicefsOperationStateRoot, "unknown-progress"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+			t.Fatal("unknown operation subdirectory was accepted")
+		}
+		if err := os.Remove(filepath.Join(juicefsOperationStateRoot, "unknown-progress")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(t.TempDir(), filepath.Join(juicefsOperationStateRoot, "delete-progress")); err != nil {
+			t.Fatal(err)
+		}
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+			t.Fatal("symlinked delete progress directory was accepted")
+		}
+	})
+}
+
 func TestJuiceFSClosureHistoricalRetirementSkipsOnlyProvenRetainedNoFreezeQuiesce(t *testing.T) {
 	c, p, _ := withClosureHistoricalFixture(t)
 	oldBarriers, oldAttachments, oldScopes, oldMount, oldConfig, oldRoot := juicefsCheckpointQuiesceStateRoot, juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration
@@ -114,6 +202,15 @@ func TestJuiceFSClosureHistoricalRetirementSkipsOnlyProvenRetainedNoFreezeQuiesc
 		if err := juicefsWriteOperationReceipt(receipt); err != nil {
 			t.Fatal(err)
 		}
+	}
+	deleteReceipt := juicefsOperationReceipt{OperationID: "op_retire_delete", Kind: "delete", CommandOp: "volume.juicefs_delete", State: "succeeded", VolumeID: "vol_retire_delete", OrganizationID: "org_retire_delete", NamespaceFingerprint: p.NamespaceFingerprint, VolumeGeneration: "1", ProjectQuotaBytes: 1 << 30, ProjectInodeQuota: 1, Result: map[string]any{"deleted": true, "volumeId": "vol_retire_delete", "volumeGeneration": "1"}}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(deleteReceipt.OperationID), deleteReceipt); err != nil {
+		t.Fatal(err)
+	}
+	deleteProgress := juicefsDeleteProgressFor(juicefsVolumeRequest{OperationID: deleteReceipt.OperationID, DeleteLeaseID: deleteReceipt.OperationID, VolumeID: deleteReceipt.VolumeID, OrganizationID: deleteReceipt.OrganizationID, NamespaceFingerprint: deleteReceipt.NamespaceFingerprint, VolumeGeneration: deleteReceipt.VolumeGeneration, QuotaBytes: deleteReceipt.ProjectQuotaBytes, InodeQuota: deleteReceipt.ProjectInodeQuota})
+	deleteProgress.Stage = "complete"
+	if err := writeJuiceFSJSON(juicefsDeleteProgressPath(deleteReceipt.OperationID), deleteProgress); err != nil {
+		t.Fatal(err)
 	}
 	if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
 		t.Fatalf("proven retained manual quiesce was treated as unsupported: %v", err)

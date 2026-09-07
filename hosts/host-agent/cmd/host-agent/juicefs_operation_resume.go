@@ -120,7 +120,7 @@ func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[stri
 		if r.State == "succeeded" && juicefsHistoricalDeleteProofResultValid(r.Result, r) {
 			return map[string]any{"operationId": r.OperationID, "kind": r.Kind, "state": r.State, "commandOp": r.CommandOp, "volumeId": r.VolumeID, "organizationId": r.OrganizationID, "volumeGeneration": r.VolumeGeneration, "namespaceFingerprint": r.NamespaceFingerprint, "result": r.Result}, nil
 		}
-		if (r.State != "started" && r.State != "manual_required") || (r.State == "manual_required" && r.Resolution != "attachment_transport") || r.Result != nil {
+		if (r.State != "started" && r.State != "manual_required") || (r.State == "manual_required" && r.Resolution != "attachment_transport" && r.Resolution != "namespace_mutation") || r.Result != nil {
 			return nil, errors.New("JuiceFS historical delete proof receipt is not an exact unresolved delete")
 		}
 		result, reconstructErr := juicefsProveHistoricalTombstonedVolumeDelete(r)
