@@ -73,6 +73,18 @@ grep -Fq 'delete_git_project' "$runner"
 grep -Fq 'wait_sandbox_delete_completion' "$runner"
 grep -Fq 'sandbox.delete' "$runner"
 grep -Fq 'host-backed command itself reports done' "$runner"
+grep -Fq 'Development CP health did not report status ok' "$runner"
+grep -Fq 'manifest source version differs from the required exact SHA' "$runner"
+grep -Fq 'sourceVersion // empty' "$runner"
+grep -Fq 'git:$PT_JUICEFS_E2E_EXPECTED_CP_SHA' "$runner"
+grep -Fq 'expected_agent_version="git:${expected_sha:0:12}"' "$runner"
+grep -Fq 'command_snapshot' "$runner"
+grep -Fq 'capture_new_command' "$runner"
+grep -Fq 'wait_exact_command_done' "$runner"
+grep -Fq 'ambiguous new matching commands' "$runner"
+grep -Fq 'sandbox_stop_command_succeeded' "$runner"
+grep -Fq 'sandbox_start_command_succeeded' "$runner"
+grep -Fq 'q=$sandbox&limit=500' "$runner"
 grep -Fq '/v1/git-projects/{projectId}"].delete' "$runner"
 grep -Fq 'cleanup verdict is a separate hard failure' "$runner"
 grep -Fq 'manual_required' "$runner"
@@ -140,5 +152,61 @@ state_file=$(mktemp)
 printf '0\n' >"$state_file"
 eval 'org_request() { state_index=$(cat "$state_file"); state_index=$((state_index + 1)); printf "%s\n" "$state_index" >"$state_file"; printf "{\"id\":\"sbx_fixture\",\"state\":\"%s\"}\n" "$([ "$state_index" -lt 2 ] && printf stopping || printf stopped)"; }; die() { exit 1; }; '"$helper"
 wait_sandbox_state sbx_fixture stopped
+command_helpers=$(sed -n '/^command_snapshot()/,/^wait_canonical_host_roll_workflow()/p' "$runner" | sed '$d')
+command_step=$(mktemp)
+printf '0\n' >"$command_step"
+admin_request() {
+  case "$(<"$command_step")" in
+    0)
+      printf '%s\n' '{"rows":[{"id":"cmd_old","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"done","createdAt":"2026-09-07T00:00:00.000Z"}]}'
+      printf '1\n' >"$command_step"
+      ;;
+    1)
+      printf '%s\n' '{"rows":[{"id":"cmd_new","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"pending","createdAt":"2026-09-07T00:00:01.000Z"},{"id":"cmd_old","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"done","createdAt":"2026-09-07T00:00:00.000Z"}]}'
+      printf '2\n' >"$command_step"
+      ;;
+    2)
+      printf '%s\n' '{"rows":[{"id":"cmd_new","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"done","createdAt":"2026-09-07T00:00:01.000Z"},{"id":"cmd_old","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"done","createdAt":"2026-09-07T00:00:00.000Z"}]}'
+      ;;
+  esac
+}
+api_base=http://fixture
+eval "$command_helpers"
+before=$(command_snapshot sbx_fixture host_fixture sandbox.stop)
+test "$before" = '["cmd_old"]'
+command_id=$(capture_new_command sbx_fixture host_fixture sandbox.stop "$before")
+test "$command_id" = cmd_new
+wait_exact_command_done sbx_fixture host_fixture sandbox.stop "$command_id"
+set +e
+(
+  admin_request() {
+    printf '%s\n' '{"rows":[{"id":"cmd_new_a","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"pending","createdAt":"2026-09-07T00:00:01.000Z"},{"id":"cmd_new_b","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"pending","createdAt":"2026-09-07T00:00:02.000Z"}]}'
+  }
+  api_base=http://fixture
+  eval "$command_helpers"
+  capture_new_command sbx_fixture host_fixture sandbox.stop '[]' >/dev/null
+) >/dev/null 2>&1
+ambiguous_command_rc=$?
+set -e
+test "$ambiguous_command_rc" -ne 0
+set +e
+(
+  command_step=$(mktemp)
+  printf '0\n' >"$command_step"
+  admin_request() {
+    case "$(cat "$command_step")" in
+      0) printf '%s\n' '{"rows":[]}' ; printf '1\n' >"$command_step" ;;
+      1) printf '%s\n' '{"rows":[{"id":"cmd_retry","sandboxId":"sbx_fixture","hostId":"host_fixture","op":"sandbox.stop","status":"done","createdAt":"2026-09-07T00:00:03.000Z"}]}' ;;
+    esac
+  }
+  api_base=http://fixture
+  eval "$command_helpers"
+  test "$(capture_new_command sbx_fixture host_fixture sandbox.stop '[]')" = cmd_retry
+  wait_exact_command_done sbx_fixture host_fixture sandbox.stop cmd_retry
+  rm -f "$command_step"
+) >/dev/null 2>&1
+empty_poll_rc=$?
+set -e
+test "$empty_poll_rc" -eq 0
 python3 -c 'compile(open(__import__("sys").argv[1], encoding="utf-8").read(), __import__("sys").argv[1], "exec")' "$repo/verify/juicefs-development-storage-audit.py"
 printf 'juicefs-development-e2e-static: pass\n'

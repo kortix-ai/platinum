@@ -433,6 +433,88 @@ wait_sandbox_state() {
   done
   die "sandbox $id did not reach expected state $expected"
 }
+command_snapshot() {
+  # The admin command projection deliberately omits payload/result. Snapshot
+  # only the immutable public command identity before an action; a later
+  # snapshot is then the only safe way to bind this invocation to its command.
+  local sandbox=$1 host=$2 op=$3 commands
+  commands=$(admin_request "$api_base/internal/admin/commands.json?q=$sandbox&limit=500") || die "could not read command snapshot for $sandbox"
+  jq -cer --arg sandbox "$sandbox" --arg host "$host" --arg op "$op" '
+    if (.rows | type) != "array" then error("admin command projection omitted rows") else
+      [ .rows[]?
+        | select(.sandboxId == $sandbox and .hostId == $host and .op == $op)
+        | if ((.id | type) == "string" and (.id | length) > 0
+              and (.status | type) == "string" and (.status | length) > 0
+              and (.createdAt | type) == "string" and (.createdAt | length) > 0)
+          then .id
+          else error("matching command omitted its public identity")
+          end
+      ]
+    end
+  ' <<<"$commands" || die "command snapshot for $sandbox was malformed"
+}
+capture_new_command() {
+  # A response to stop/start has no command id. Never infer one from a sandbox
+  # state or a most-recent row: require exactly one new matching public row.
+  local sandbox=$1 host=$2 op=$3 before=$4 deadline commands id
+  deadline=$(( $(date +%s) + 60 ))
+  while [[ $(date +%s) -lt $deadline ]]; do
+    commands=$(admin_request "$api_base/internal/admin/commands.json?q=$sandbox&limit=500") || die "could not read command receipt for $sandbox"
+    if ! id=$(jq -cer --argjson before "$before" --arg sandbox "$sandbox" --arg host "$host" --arg op "$op" '
+      if (.rows | type) != "array" then error("admin command projection omitted rows") else
+        [ .rows[]?
+          | select(.sandboxId == $sandbox and .hostId == $host and .op == $op)
+          | if ((.id | type) == "string" and (.id | length) > 0
+                and (.status | type) == "string" and (.status | length) > 0
+                and (.createdAt | type) == "string" and (.createdAt | length) > 0)
+            then .
+            else error("matching command omitted its public identity")
+            end
+        ] as $rows
+        | [ $rows[] | select(.id as $id | ($before | index($id) | not)) ]
+        | if length == 0 then ""
+          elif length == 1 then .[0].id
+          else error("ambiguous new matching commands")
+          end
+      end
+    ' <<<"$commands"); then
+      die "command receipt for $sandbox was malformed or ambiguous"
+    fi
+    [[ -n "$id" ]] && { printf '%s\n' "$id"; return 0; }
+    sleep 1
+  done
+  die "no new $op command receipt appeared for $sandbox"
+}
+wait_exact_command_done() {
+  local sandbox=$1 host=$2 op=$3 id=$4 deadline commands status
+  deadline=$(( $(date +%s) + 240 ))
+  while [[ $(date +%s) -lt $deadline ]]; do
+    commands=$(admin_request "$api_base/internal/admin/commands.json?q=$sandbox&limit=500") || die "could not read command completion for $sandbox"
+    status=$(jq -er --arg sandbox "$sandbox" --arg host "$host" --arg op "$op" --arg id "$id" '
+      if (.rows | type) != "array" then error("admin command projection omitted rows") else
+        [ .rows[]?
+          | select(.id == $id and .sandboxId == $sandbox and .hostId == $host and .op == $op)
+          | if ((.status | type) == "string" and (.status | length) > 0
+                and (.createdAt | type) == "string" and (.createdAt | length) > 0)
+            then .status
+            else error("exact command omitted its public completion identity")
+            end
+        ]
+        | if length == 1 then .[0]
+          elif length == 0 then ""
+          else error("duplicate exact command ids")
+          end
+      end
+    ' <<<"$commands") || die "command completion for $sandbox was malformed"
+    case "$status" in
+      done) return 0 ;;
+      failed) die "$op command $id failed for $sandbox" ;;
+      '') sleep 1 ;;
+      *) sleep 1 ;;
+    esac
+  done
+  die "$op command $id did not reach done for $sandbox"
+}
 wait_canonical_host_roll_workflow() {
   local host=$1 correlation=$2 expected_sha=$3 deadline response state status conclusion head started
   deadline=$(( $(date +%s) + 900 ))
@@ -644,10 +726,13 @@ git_read_eventually() {
 }
 require_sha() { [[ "$1" =~ ^[0-9a-f]{64}$ ]] || die 'guest checksum was not a SHA-256'; }
 
-# Admin reads prove exact source/fingerprint without outputting host addresses,
-# filesystem paths, storage coordinates, or credentials.
+# The health endpoint is intentionally only a liveness projection. Exact code
+# identity belongs to the root manifest: sourceVersion is canonical git:<40>,
+# while host-agent heartbeats use canonical git:<12> agentVersion values.
 health=$(curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "$api_base/health")
-[[ "$(jq -r '.version // empty' <<<"$health")" == "$PT_JUICEFS_E2E_EXPECTED_CP_SHA" ]] || die 'Development CP SHA differs from the required exact SHA'
+[[ "$(jq -r '.status // empty' <<<"$health")" == ok ]] || die 'Development CP health did not report status ok'
+manifest=$(curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "$api_base/")
+[[ "$(jq -r '.sourceVersion // empty' <<<"$manifest")" == "git:$PT_JUICEFS_E2E_EXPECTED_CP_SHA" ]] || die 'Development CP manifest source version differs from the required exact SHA'
 admin_hosts=$(admin_request "$api_base/internal/admin/hosts.json")
 admin_state=$(admin_request "$api_base/internal/admin/juicefs.json")
 [[ "$(jq -r '.bootstrap.filesystem_name // empty' <<<"$admin_state")" == "$PT_JUICEFS_E2E_PREFIX" ]] || die 'operator physical JuiceFS prefix does not match the verified formatted filesystem name'
@@ -659,10 +744,11 @@ if (( ! local_mode )); then
 fi
 for pair in "$PT_JUICEFS_E2E_HOST_A_ID:$PT_JUICEFS_E2E_HOST_A_AGENT_SHA:$PT_JUICEFS_E2E_HOST_A_FINGERPRINT" "$PT_JUICEFS_E2E_HOST_B_ID:$PT_JUICEFS_E2E_HOST_B_AGENT_SHA:$PT_JUICEFS_E2E_HOST_B_FINGERPRINT"; do
   IFS=: read -r host expected_sha expected_fp <<<"$pair"
+  expected_agent_version="git:${expected_sha:0:12}"
   if (( local_mode )); then
-    jq -e --arg host "$host" --arg sha "$expected_sha" --arg fp "$expected_fp" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $sha and .juicefsConfigFingerprint == $fp and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "local host identity/capability precheck failed for $host"
+    jq -e --arg host "$host" --arg version "$expected_agent_version" --arg fp "$expected_fp" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $version and .juicefsConfigFingerprint == $fp and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "local host identity/capability precheck failed for $host"
   else
-    jq -e --arg host "$host" --arg sha "$expected_sha" --arg fp "$expected_fp" --arg storage "$storage_identity_hash" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $sha and .juicefsConfigFingerprint == $fp and .juicefsStorageIdentityHash == $storage and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "raw host identity/capability/storage precheck failed for $host"
+    jq -e --arg host "$host" --arg version "$expected_agent_version" --arg fp "$expected_fp" --arg storage "$storage_identity_hash" '.[] | select(.id == $host and .state == "ready" and .agentVersion == $version and .juicefsConfigFingerprint == $fp and .juicefsStorageIdentityHash == $storage and (.juicefsVolumeV // 0) >= 1 and (.juicefsSnapshotV // 0) >= 1 and (.juicefsGitV // 0) >= 1)' <<<"$admin_hosts" >/dev/null || die "raw host identity/capability/storage precheck failed for $host"
   fi
   jq -e --arg host "$host" '.hosts[] | select(.id == $host and .compatibility == "compatible")' <<<"$admin_state" >/dev/null || die "fresh JuiceFS health projection is not compatible for $host"
 done
@@ -1039,14 +1125,30 @@ detach_fixture "$volume_id" "$sandbox_b" /mnt/juicefs-source-reopen "$run_id-sou
 # must remount and retain their own checksum after their own restart.
 attach_and_wait "$volume_id" "$sandbox_a" /mnt/juicefs-restart rw "$run_id-restart-attach"
 attach_and_wait "$volume_id" "$sandbox_b" /mnt/juicefs-restart-b rw "$run_id-restart-attach-b"
+stop_a_before=$(command_snapshot "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.stop)
 stop_response=$(timed sandbox_stop_a org_request -X POST "$api_base/v1/sandboxes/$sandbox_a/stop?wait_for_state=stopped&wait_timeout_ms=120000")
 [[ "$(jq -r '.state' <<<"$stop_response")" == stopped ]] || die 'fixture sandbox A did not stop'
+stop_a_command=$(capture_new_command "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.stop "$stop_a_before")
+wait_exact_command_done "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.stop "$stop_a_command"
+append_ack "$(jq -cn --arg sandbox "$sandbox_a" --arg host "$PT_JUICEFS_E2E_HOST_A_ID" --arg id "$stop_a_command" '{event:"sandbox_stop_command_succeeded",sandbox_id:$sandbox,host_id:$host,command_id:$id}')"
+stop_b_before=$(command_snapshot "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID" sandbox.stop)
 stop_response=$(timed sandbox_stop_b org_request -X POST "$api_base/v1/sandboxes/$sandbox_b/stop?wait_for_state=stopped&wait_timeout_ms=120000")
 [[ "$(jq -r '.state' <<<"$stop_response")" == stopped ]] || die 'fixture sandbox B did not stop'
+stop_b_command=$(capture_new_command "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID" sandbox.stop "$stop_b_before")
+wait_exact_command_done "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID" sandbox.stop "$stop_b_command"
+append_ack "$(jq -cn --arg sandbox "$sandbox_b" --arg host "$PT_JUICEFS_E2E_HOST_B_ID" --arg id "$stop_b_command" '{event:"sandbox_stop_command_succeeded",sandbox_id:$sandbox,host_id:$host,command_id:$id}')"
+start_a_before=$(command_snapshot "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.start)
 start_response=$(timed sandbox_start_a org_request -X POST "$api_base/v1/sandboxes/$sandbox_a/start?wait_for_state=running&wait_timeout_ms=120000")
 [[ "$(jq -r '.state' <<<"$start_response")" == running ]] || die 'fixture sandbox A did not restart'
+start_a_command=$(capture_new_command "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.start "$start_a_before")
+wait_exact_command_done "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID" sandbox.start "$start_a_command"
+append_ack "$(jq -cn --arg sandbox "$sandbox_a" --arg host "$PT_JUICEFS_E2E_HOST_A_ID" --arg id "$start_a_command" '{event:"sandbox_start_command_succeeded",sandbox_id:$sandbox,host_id:$host,command_id:$id}')"
+start_b_before=$(command_snapshot "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID" sandbox.start)
 start_response=$(timed sandbox_start_b org_request -X POST "$api_base/v1/sandboxes/$sandbox_b/start?wait_for_state=running&wait_timeout_ms=120000")
 [[ "$(jq -r '.state' <<<"$start_response")" == running ]] || die 'fixture sandbox B did not restart'
+start_b_command=$(capture_new_command "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID" sandbox.start "$start_b_before")
+wait_exact_command_done "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID" sandbox.start "$start_b_command"
+append_ack "$(jq -cn --arg sandbox "$sandbox_b" --arg host "$PT_JUICEFS_E2E_HOST_B_ID" --arg id "$start_b_command" '{event:"sandbox_start_command_succeeded",sandbox_id:$sandbox,host_id:$host,command_id:$id}')"
 wait_sandbox "$sandbox_a" "$PT_JUICEFS_E2E_HOST_A_ID"
 wait_sandbox "$sandbox_b" "$PT_JUICEFS_E2E_HOST_B_ID"
 [[ "$(guest_exec "$sandbox_a" 'mountpoint -q /mnt/juicefs-restart; sha256sum /mnt/juicefs-restart/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'fixture A attachment data/mount did not survive sandbox restart'
