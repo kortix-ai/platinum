@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 )
 
@@ -13,6 +14,8 @@ import (
 // been independently proved absent.
 var juicefsClosureSandboxAbsent = juicefsDetachSandboxAbsent
 var juicefsClosureAttachmentDevicePresent = juicefsCHDevicePresent
+var juicefsClosureCanonicalConfig = juicefsConfigFromEnv
+var juicefsClosureRootGeneration = juicefsRootMountGeneration
 
 func juicefsClosureTerminalAttachment(state juicefsAttachmentState, fileID string) error {
 	m := state.Meta
@@ -204,6 +207,78 @@ func juicefsClosureCheckpointJournals() error {
 // Historical terminal receipts are evidence of completed work, not live
 // ownership. Everything else in the local journals is an unresolved actor
 // until a normal recovery path has acknowledged it.
+// juicefsClosureExcludeUnrelatedConservativeInit is not a retirement and does
+// not change the original receipt. It is a narrow reader-side exclusion for a
+// legacy, different-namespace conservative-init whose only claimed effect was
+// creation of its local quota journal. That journal must be truly absent under
+// the same executor lock; any present, unreadable or substituted object keeps
+// the receipt an explicit closure blocker.
+func juicefsClosureExcludeUnrelatedConservativeInit(p juicefsTransportClosureRequest, r juicefsOperationReceipt) bool {
+	// Reconstruct the immutable command tuple before treating the old receipt
+	// as unrelated.  This is intentionally the same volume-only contract the
+	// command admitted: an arbitrary started record must not acquire the
+	// reader-side exclusion merely by carrying a foreign namespace fingerprint.
+	init := juicefsRootRecoveryConservativeInitRequest{
+		OperationID: r.OperationID, IncidentID: r.QuotaRepairIncidentID,
+		PreviousRootGeneration: r.PreviousRootGeneration, RootGeneration: r.RootGeneration,
+		AgentGeneration: r.AgentGeneration, VolumeID: r.VolumeID, ProjectID: r.ProjectID,
+		OrganizationID: r.OrganizationID, NamespaceFingerprint: r.NamespaceFingerprint,
+		VolumeGeneration: r.VolumeGeneration, QuotaBytes: r.ProjectQuotaBytes,
+		InodeQuota: r.ProjectInodeQuota, QuotaRepairLeaseID: r.QuotaRepairLeaseID,
+	}
+	if r.CommandOp != "volume.juicefs_root_recovery_conservative_init" || r.Kind != "root_recovery_conservative_init" ||
+		(r.State != "started" && r.State != "manual_required") || !init.isVolume() || init.validated() != nil ||
+		r.NamespaceFingerprint == "" || !juicefsRuntimeHex64(r.NamespaceFingerprint) ||
+		!juicefsClosureAdmissionIsClosed() {
+		return false
+	}
+	unlock, locked := juicefsQuotaCommandExecutionTryLock(r.VolumeID)
+	if !locked {
+		return false
+	}
+	defer unlock()
+	before, err := juicefsClosureCanonicalConfig()
+	if err != nil || before.FilesystemUUID != p.FilesystemUUID {
+		return false
+	}
+	beforeFP, err := juicefsConfigFingerprint(before)
+	if err != nil || beforeFP != p.NamespaceFingerprint || r.NamespaceFingerprint == beforeFP {
+		return false
+	}
+	beforeRoot, err := juicefsClosureRootGeneration(before)
+	if err != nil || beforeRoot == "" {
+		return false
+	}
+	var current juicefsOperationReceipt
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), &current); err != nil || !reflect.DeepEqual(current, r) {
+		return false
+	}
+	journal := juicefsQuotaRecoveryStatePath(r.VolumeID)
+	if _, err := os.Lstat(journal); !os.IsNotExist(err) {
+		return false
+	}
+	// The reader does not treat a mismatch as absence: it reuses the normal
+	// physical-empty inventory while admission is closed, then samples current
+	// config/root identity again before allowing this one legacy receipt past.
+	if err := juicefsClosureInventory(before); err != nil {
+		return false
+	}
+	after, err := juicefsClosureCanonicalConfig()
+	if err != nil || after.FilesystemUUID != p.FilesystemUUID {
+		return false
+	}
+	afterFP, err := juicefsConfigFingerprint(after)
+	if err != nil || afterFP != beforeFP {
+		return false
+	}
+	afterRoot, err := juicefsClosureRootGeneration(after)
+	if err != nil || afterRoot != beforeRoot || !juicefsClosureAdmissionIsClosed() {
+		return false
+	}
+	_, err = os.Lstat(journal)
+	return os.IsNotExist(err)
+}
+
 func juicefsClosureLocalJournals(p juicefsTransportClosureRequest) error {
 	check := func(root string, allow func(map[string]any) bool) error {
 		entries, err := os.ReadDir(root)
@@ -242,6 +317,14 @@ func juicefsClosureLocalJournals(p juicefsTransportClosureRequest) error {
 	}
 	if err := check(juicefsOperationStateRoot, func(raw map[string]any) bool {
 		state, _ := raw["state"].(string)
+		if state == "started" || state == "manual_required" {
+			encoded, err := json.Marshal(raw)
+			if err != nil {
+				return false
+			}
+			var receipt juicefsOperationReceipt
+			return json.Unmarshal(encoded, &receipt) == nil && juicefsClosureExcludeUnrelatedConservativeInit(p, receipt)
+		}
 		if state != "superseded" {
 			return terminal(raw)
 		}

@@ -352,3 +352,145 @@ func TestJuiceFSClosureHistoricalRetirementRequiresExactTerminalAttachment(t *te
 		t.Fatal("live attachment was retired")
 	}
 }
+
+func TestJuiceFSClosureExcludesOnlyAbsentDifferentNamespaceConservativeInit(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldQuotaRoot, oldConfig, oldGeneration, oldInventory := juicefsQuotaRecoveryStateRoot, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration, juicefsClosureInventory
+	juicefsQuotaRecoveryStateRoot = t.TempDir()
+	juicefsClosureCanonicalConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	juicefsClosureInventory = func(juicefsConfig) error { return nil }
+	juicefsClosureAdmission.Lock()
+	oldClosed := juicefsClosureAdmission.closed
+	juicefsClosureAdmission.closed = true
+	juicefsClosureAdmission.Unlock()
+	t.Cleanup(func() {
+		juicefsQuotaRecoveryStateRoot, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration, juicefsClosureInventory = oldQuotaRoot, oldConfig, oldGeneration, oldInventory
+		juicefsClosureAdmission.Lock()
+		juicefsClosureAdmission.closed = oldClosed
+		juicefsClosureAdmission.Unlock()
+	})
+	init := juicefsRootRecoveryConservativeInitRequest{
+		OperationID: "jfop_old_conservative", IncidentID: "incident_old", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "agent_old",
+		VolumeID: "vol_old", OrganizationID: "org_old", NamespaceFingerprint: strings.Repeat("f", 64), VolumeGeneration: "1",
+		QuotaBytes: 1 << 30, InodeQuota: 1, QuotaRepairLeaseID: "lease_old",
+	}
+	payload, err := json.Marshal(init)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsPersistOperationIntent("volume.juicefs_root_recovery_conservative_init", payload); err != nil {
+		t.Fatal(err)
+	}
+	r, err := juicefsReadOperationReplayReceipt(init.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !juicefsClosureExcludeUnrelatedConservativeInit(p, r) {
+		t.Fatal("absent, different-namespace conservative init remained a blocker")
+	}
+	if after, err := juicefsReadOperationReplayReceipt(r.OperationID); err != nil || after.State != "started" || after.NamespaceFingerprint != r.NamespaceFingerprint {
+		t.Fatalf("reader exclusion mutated historical receipt: %#v, %v", after, err)
+	}
+	if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(r.VolumeID), map[string]any{"present": true}); err != nil {
+		t.Fatal(err)
+	}
+	if juicefsClosureExcludeUnrelatedConservativeInit(p, r) {
+		t.Fatal("present quota journal was excluded")
+	}
+	if err := os.Remove(juicefsQuotaRecoveryStatePath(r.VolumeID)); err != nil {
+		t.Fatal(err)
+	}
+	r.NamespaceFingerprint = p.NamespaceFingerprint
+	if juicefsClosureExcludeUnrelatedConservativeInit(p, r) {
+		t.Fatal("same-namespace conservative init was excluded")
+	}
+	r.NamespaceFingerprint = strings.Repeat("f", 64)
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*juicefsOperationReceipt){
+		"missing incident":     func(x *juicefsOperationReceipt) { x.QuotaRepairIncidentID = "" },
+		"missing lease":        func(x *juicefsOperationReceipt) { x.QuotaRepairLeaseID = "" },
+		"missing root epoch":   func(x *juicefsOperationReceipt) { x.PreviousRootGeneration = "" },
+		"invalid volume quota": func(x *juicefsOperationReceipt) { x.ProjectQuotaBytes = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := r
+			mutate(&bad)
+			if err := writeJuiceFSJSON(juicefsOperationReceiptPath(bad.OperationID), bad); err != nil {
+				t.Fatal(err)
+			}
+			if juicefsClosureExcludeUnrelatedConservativeInit(p, bad) {
+				t.Fatal("malformed conservative tuple was excluded")
+			}
+		})
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	payload, err = json.Marshal(map[string]any{"volumeId": r.VolumeID, "operationId": r.OperationID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := juicefsQuotaCommandExecutionLock("volume.juicefs_root_recovery_conservative_init", payload)
+	if juicefsClosureExcludeUnrelatedConservativeInit(p, r) {
+		unlock()
+		t.Fatal("active exact quota executor was excluded")
+	}
+	unlock()
+}
+
+func TestJuiceFSTransportClosureProveExcludesOnlyValidatedAbsentForeignConservativeInit(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory := hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory
+	oldAttachments, oldCheckpoints, oldQuota, oldRoot, oldIncidents := juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot
+	oldAdmissionRoot, oldCanonical, oldClosureGeneration, oldCheck, oldActive := juicefsClosureAdmissionRoot, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration, juicefsClosureLocalJournalCheck, juicefsTransportClosureActive
+	hostID = p.SourceHostID
+	juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot = t.TempDir(), t.TempDir()
+	juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = t.TempDir(), t.TempDir(), t.TempDir()
+	juicefsClosureAdmissionRoot = t.TempDir()
+	juicefsTransportClosureActive = nil
+	juicefsTransportClosureConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: c.FilesystemUUID}, nil }
+	juicefsTransportClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	juicefsClosureCanonicalConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	juicefsClosureInventory = func(juicefsConfig) error { return nil }
+	juicefsClosureLocalJournalCheck = juicefsClosureLocalJournals
+	t.Cleanup(func() {
+		hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory = oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory
+		juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = oldAttachments, oldCheckpoints, oldQuota, oldRoot, oldIncidents
+		juicefsClosureAdmissionRoot, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration, juicefsClosureLocalJournalCheck, juicefsTransportClosureActive = oldAdmissionRoot, oldCanonical, oldClosureGeneration, oldCheck, oldActive
+	})
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), juicefsRootRecoveryIncidentState{IncidentID: p.IncidentID, PreviousRootGeneration: p.PreviousRootGeneration, RootGeneration: p.RootGeneration, AgentGeneration: p.AgentGeneration, State: "required", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	init := juicefsRootRecoveryConservativeInitRequest{
+		OperationID: "jfop_old_conservative", IncidentID: "incident_old", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "agent_old",
+		VolumeID: "vol_old", OrganizationID: "org_old", NamespaceFingerprint: strings.Repeat("f", 64), VolumeGeneration: "1",
+		QuotaBytes: 1 << 30, InodeQuota: 1, QuotaRepairLeaseID: "lease_old",
+	}
+	payload, err := json.Marshal(init)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsPersistOperationIntent("volume.juicefs_root_recovery_conservative_init", payload); err != nil {
+		t.Fatal(err)
+	}
+	p.Action, p.FleetDigest, p.OperationID = "prove", strings.Repeat("c", 64), "closure_prove_1"
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), juicefsTransportClosureState{juicefsTransportClosureRequest: p, State: "started", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsTransportClosure(p); err != nil {
+		t.Fatalf("real closure prove did not exclude the validated unrelated conservative init: %v", err)
+	}
+	got, err := juicefsReadOperationReplayReceipt(init.OperationID)
+	if err != nil || got.State != "started" || got.Result != nil {
+		t.Fatalf("closure exclusion changed original conservative receipt: %#v, %v", got, err)
+	}
+	var closure juicefsTransportClosureState
+	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), &closure); err != nil || closure.State != "proved" {
+		t.Fatalf("real closure prove did not finish: %#v, %v", closure, err)
+	}
+}

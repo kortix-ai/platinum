@@ -135,6 +135,42 @@ func juicefsQuotaCommandExecutionLock(command string, payload json.RawMessage) f
 	return juicefsAttachmentLock("quota-volume:" + p.VolumeID)
 }
 
+// juicefsQuotaCommandExecutionTryLock joins the same per-volume command lock
+// used by intent, handlers, completion and status. Closure proof must never
+// wait behind that executor while holding its own mutex.
+func juicefsQuotaCommandExecutionTryLock(volumeID string) (func(), bool) {
+	if volumeID == "" || validateSharedID("volume_id", volumeID) != nil {
+		return nil, false
+	}
+	key := "quota-volume:" + volumeID
+	juicefsAttachmentLocksMu.Lock()
+	g := juicefsAttachmentLocks[key]
+	if g == nil {
+		g = &juicefsAttachmentGuard{}
+		juicefsAttachmentLocks[key] = g
+	}
+	g.refs++
+	juicefsAttachmentLocksMu.Unlock()
+	if !g.mu.TryLock() {
+		juicefsAttachmentLocksMu.Lock()
+		g.refs--
+		if g.refs == 0 && juicefsAttachmentLocks[key] == g {
+			delete(juicefsAttachmentLocks, key)
+		}
+		juicefsAttachmentLocksMu.Unlock()
+		return nil, false
+	}
+	return func() {
+		g.mu.Unlock()
+		juicefsAttachmentLocksMu.Lock()
+		g.refs--
+		if g.refs == 0 && juicefsAttachmentLocks[key] == g {
+			delete(juicefsAttachmentLocks, key)
+		}
+		juicefsAttachmentLocksMu.Unlock()
+	}, true
+}
+
 func juicefsQuotaCommandRetirementGuard(command string, payload json.RawMessage) error {
 	if !strings.HasPrefix(command, "volume.juicefs_") {
 		return nil

@@ -213,6 +213,13 @@ func juicefsRetireClosureHistoricalExecutors(c juicefsConfig, p juicefsTransport
 		}
 		switch receipt.State {
 		case "started", "manual_required":
+			// This is a reader-side exclusion, never a retirement.  It is
+			// deliberately evaluated while the same per-volume executor lock
+			// is held as the local-journal reader, before unsupported receipts
+			// are classified as historical candidates.
+			if juicefsClosureExcludeUnrelatedConservativeInit(p, receipt) {
+				continue
+			}
 			if err := juicefsClosureHistoricalCandidate(receipt, successor); err != nil {
 				return err
 			}

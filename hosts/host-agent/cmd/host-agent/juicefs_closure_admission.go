@@ -848,6 +848,13 @@ func juicefsClosureAdmissionBegin() (func(), error) {
 		})
 	}, nil
 }
+
+func juicefsClosureAdmissionIsClosed() bool {
+	juicefsClosureAdmission.Lock()
+	defer juicefsClosureAdmission.Unlock()
+	return juicefsClosureAdmission.closed
+}
+
 func juicefsCloseClosureAdmissionFence() error {
 	return juicefsCloseClosureAdmissionOwner("legacy", "legacy")
 }
