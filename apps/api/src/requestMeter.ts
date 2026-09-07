@@ -4,19 +4,19 @@ import { db } from './db/client';
 import { billingEvents } from './db/schema';
 import { billingSinks, cfgNumber, cfgBool, cfgJson, K } from './config';
 import { useCredits } from './credits';
-import { requestJournal, type RequestBucket } from './requestJournal';
+import { withJournal, type RequestBucket } from './requestJournal';
 
 /** Durable before the proxy releases its response. Price and attribution are
  * captured now, not reconstructed after a retry or sandbox deletion. */
 export function bumpRequests(sandboxId: string, orgId: string, userId: string | null = null): void {
   const sinks = billingSinks();
   if (!sinks.metering) return;
-  requestJournal().capture(sandboxId, orgId, userId,
-    Math.max(0, Math.round(cfgNumber(K.REQUESTS_PRICE))), sinks.rows, sinks.accumulators, new Date());
+  withJournal(j => j.capture(sandboxId, orgId, userId,
+    Math.max(0, Math.round(cfgNumber(K.REQUESTS_PRICE))), sinks.rows, sinks.accumulators, new Date()));
 }
 
 export function pendingRequests(): ReadonlyMap<string, number> {
-  return requestJournal().counts();
+  return withJournal(j => j.counts());
 }
 
 /** Claim, event, accrual, ledger and balance commit together. The cumulative
@@ -80,26 +80,30 @@ let cursor = '';
 export async function flushRequestUsage(now: Date = new Date()): Promise<Array<{ sandboxId: string; quantity: number }>> {
   // Disabled freezes previously captured usage; never discard it on a toggle.
   if (!billingSinks().metering) return [];
-  const journal = requestJournal();
   const written: Array<{ sandboxId: string; quantity: number }> = [];
   let failure: unknown;
-  const batch = journal.pending(cursor);
+  const batch = withJournal(j => j.pending(cursor));
   if (cursor && batch.length < 256) {
     // Fill the page after wrapping, including active hourly counters whose
     // stable ids precede the cursor but gained requests since the last flush.
-    batch.push(...journal.pending().filter(b => b.id <= cursor).slice(0, 256 - batch.length));
+    batch.push(...withJournal(j => j.pending()).filter(b => b.id <= cursor).slice(0, 256 - batch.length));
   }
   for (const b of batch) {
     try {
       const quantity = await settleRequestBucket(b);
-      journal.acknowledge(b.id, b.quantity, now);
+      withJournal(j => j.acknowledge(b.id, b.quantity, now));
       if (quantity) written.push({ sandboxId: b.sandbox_id, quantity });
     } catch (error) { failure ??= error; }
     // Rotate even on failure: poison buckets cannot starve newer tenants.
     cursor = b.id;
   }
-  const backlog = journal.backlog();
+  const backlog = withJournal(j => j.backlog());
   if (backlog.buckets) console.warn('[billing] request backlog', JSON.stringify(backlog));
-  if (failure) throw failure;
+  if (failure) {
+    // Carry what DID settle: one poison bucket must not make a healthy
+    // sibling's settled usage invisible to the caller.
+    if (failure && typeof failure === 'object') (failure as { settled?: unknown }).settled = written;
+    throw failure;
+  }
   return written;
 }

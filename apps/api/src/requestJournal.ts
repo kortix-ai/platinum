@@ -70,3 +70,42 @@ export function requestJournal(): RequestJournal {
   }
   return journal ??= new RequestJournal(path);
 }
+
+/**
+ * A DEAD HANDLE, not a refused write. The distinction is load-bearing: a
+ * read-only database is SQLite telling us the write must not happen, and
+ * reopening would launder that refusal into a silent success. Only I/O-class
+ * faults — the file went away underneath us, or the image is unreadable —
+ * mean the handle itself is worthless and a fresh one may work.
+ */
+const DEAD_HANDLE = /disk i\/o error|database disk image is malformed|unable to open database|database has closed/i;
+const isJournalFault = (e: unknown): boolean =>
+  !!e && typeof e === 'object' && DEAD_HANDLE.test(String((e as { message?: string }).message ?? ''));
+
+/**
+ * Run against the shared journal, reopening ONCE if the handle has gone bad.
+ *
+ * The state directory can be replaced under a live process — a host swap, a
+ * volume remount, an operator clearing /var/lib/platinum. SQLite serves the
+ * unlinked inode until it cannot, then EVERY call raises `disk I/O error` for
+ * the life of the process. Capture is fail-closed, so without this a transient
+ * disk event becomes a PERMANENT 503 on every proxied request for this colour
+ * — and both colours share the directory, so it takes down both. Proven: after
+ * the file was removed, 20/20 requests 503'd and stayed 503 even once a valid
+ * journal was restored at the same path.
+ *
+ * Reopening turns that into a blip. A second failure still propagates, so a
+ * genuinely unwritable disk is still refused rather than silently unmetered.
+ */
+export function withJournal<T>(fn: (j: RequestJournal) => T): T {
+  try {
+    return fn(requestJournal());
+  } catch (err) {
+    if (!isJournalFault(err)) throw err;
+    const stale = journal;
+    journal = undefined;
+    try { stale?.close(); } catch {}
+    console.warn('[request-meter] journal handle failed; reopening', err);
+    return fn(requestJournal());
+  }
+}
