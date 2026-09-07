@@ -101,6 +101,68 @@ func (f *checkpointRecoveryFixture) resume() juicefsCheckpointQuiesceRequest {
 	return p
 }
 
+func TestJuiceFSRetainedCheckpointCancellationPersistsNoFreezeBeforeDelayedQuiesce(t *testing.T) {
+	f := newCheckpointRecoveryFixture(t, "")
+	p := f.resume()
+	p.RetainedCheckpointCancellation = true
+	proofs := 0
+	f.ops.retainedCancellation = func(got juicefsCheckpointQuiesceRequest) error {
+		proofs++
+		if got.QuiesceOperationID != f.p.OperationID || got.CheckpointLeaseID != f.p.CheckpointLeaseID || got.AttachmentID != f.p.AttachmentID {
+			return errors.New("wrong retained cancellation identity")
+		}
+		return nil
+	}
+	result, err := checkpointResumeJuiceFSAttachmentWith(p, f.ops)
+	if err != nil || result["resumed"] != true || result["checkpointCancelled"] != true || result["guestTransportAbsent"] != true || proofs != 1 {
+		t.Fatalf("retained cancellation = %#v, %v, proofs=%d", result, err, proofs)
+	}
+	state, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID)
+	if err != nil || state.State != "resumed" || !state.NoFreeze || state.OperationID != f.p.OperationID || state.ResumeOperationID != p.OperationID {
+		t.Fatalf("retained cancellation durable tombstone = %#v, %v", state, err)
+	}
+	if _, err := checkpointQuiesceJuiceFSAttachment(f.p); err == nil {
+		t.Fatal("delayed original quiesce bypassed retained terminal tombstone")
+	}
+	juicefsVolumes.Delete(f.p.AttachmentID)
+	if result, err := checkpointResumeJuiceFSAttachmentWith(p, f.ops); err != nil || result["checkpointCancelled"] != true || result["guestTransportAbsent"] != true || proofs != 1 {
+		t.Fatalf("retained cancellation retry = %#v, %v, proofs=%d", result, err, proofs)
+	}
+}
+
+func TestJuiceFSRetainedCheckpointCancellationRefusesUnprovenAbsence(t *testing.T) {
+	f := newCheckpointRecoveryFixture(t, "")
+	p := f.resume()
+	p.RetainedCheckpointCancellation = true
+	f.ops.retainedCancellation = func(juicefsCheckpointQuiesceRequest) error { return errors.New("guest remains live") }
+	if _, err := checkpointResumeJuiceFSAttachmentWith(p, f.ops); err == nil || !juicefsIsPostEffectUncertain(err) {
+		t.Fatalf("unproven retained cancellation = %v", err)
+	}
+	if _, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID); !os.IsNotExist(err) {
+		t.Fatalf("unproven retained cancellation wrote a barrier: %v", err)
+	}
+}
+
+func TestJuiceFSRetainedCheckpointCancellationRefusesDelayedLegacyBarrierWithoutThaw(t *testing.T) {
+	f := newCheckpointRecoveryFixture(t, "quiesced")
+	p := f.resume()
+	p.RetainedCheckpointCancellation = true
+	f.ops.retainedCancellation = func(juicefsCheckpointQuiesceRequest) error {
+		t.Fatal("retained proof ran after a barrier existed")
+		return nil
+	}
+	if _, err := checkpointResumeJuiceFSAttachmentWith(p, f.ops); err == nil {
+		t.Fatal("retained cancellation accepted a delayed legacy quiesce barrier")
+	}
+	if len(f.events) != 0 || !f.ro || !f.frozen {
+		t.Fatalf("retained cancellation touched delayed barrier: events=%v ro=%v frozen=%v", f.events, f.ro, f.frozen)
+	}
+	state, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID)
+	if err != nil || state.State != "quiesced" || state.NoFreeze || state.ResumeOperationID != "" || state.RetainedCancellation {
+		t.Fatalf("retained cancellation changed delayed barrier: %#v, %v", state, err)
+	}
+}
+
 func TestJuiceFSCheckpointEveryFreezePhaseCanBeCancelled(t *testing.T) {
 	for _, phase := range []string{"freezing", "frozen", "host_readonly", "quiesced", "resuming", "aborted"} {
 		t.Run(phase, func(t *testing.T) {
@@ -335,19 +397,70 @@ func TestJuiceFSCheckpointResumeReceiptBindsOriginalQuiesceOperation(t *testing.
 	t.Cleanup(func() { juicefsOperationStateRoot = old })
 	f := newCheckpointRecoveryFixture(t, "")
 	p := f.resume()
-	payload := map[string]any{"operationId": p.OperationID, "volumeId": p.VolumeID, "organizationId": p.OrganizationID, "namespaceFingerprint": p.NamespaceFingerprint, "volumeGeneration": 1, "quotaBytes": 1 << 30, "inodeQuota": 100, "attachmentId": p.AttachmentID, "sandboxId": p.SandboxID, "mountPath": p.MountPath, "subpath": "", "mode": "rw", "attachEpoch": p.AttachEpoch, "checkpointLeaseId": p.CheckpointLeaseID, "quiesceOperationId": p.QuiesceOperationID}
+	payload := map[string]any{"operationId": p.OperationID, "volumeId": p.VolumeID, "organizationId": p.OrganizationID, "namespaceFingerprint": p.NamespaceFingerprint, "volumeGeneration": 1, "quotaBytes": 1 << 30, "inodeQuota": 100, "attachmentId": p.AttachmentID, "sandboxId": p.SandboxID, "mountPath": p.MountPath, "subpath": "", "mode": "rw", "attachEpoch": p.AttachEpoch, "checkpointLeaseId": p.CheckpointLeaseID, "quiesceOperationId": p.QuiesceOperationID, "retainedCheckpointCancellation": true}
 	raw, _ := json.Marshal(payload)
 	if err := juicefsPersistOperationIntent("volume.juicefs_checkpoint_resume", raw); err != nil {
 		t.Fatal(err)
 	}
 	var receipt juicefsOperationReceipt
-	if err := readJuiceFSJSON(juicefsOperationReceiptPath(p.OperationID), &receipt); err != nil || receipt.QuiesceOperationID != p.QuiesceOperationID {
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath(p.OperationID), &receipt); err != nil || receipt.QuiesceOperationID != p.QuiesceOperationID || !receipt.RetainedCheckpointCancellation {
 		t.Fatalf("original quiesce lost: %+v %v", receipt, err)
 	}
 	payload["quiesceOperationId"] = "op_foreign"
 	changed, _ := json.Marshal(payload)
 	if _, handled, err := juicefsRecoverReceiptReplay("volume.juicefs_checkpoint_resume", changed); !handled || err == nil {
 		t.Fatal("resume receipt accepted foreign quiesce")
+	}
+}
+
+func TestJuiceFSRetainedCheckpointStartedReceiptReconstructsNoFreezeCancellation(t *testing.T) {
+	oldOps, oldReceiptRoot, oldBarrierRoot := juicefsCheckpointResumeRuntime, juicefsOperationStateRoot, juicefsCheckpointQuiesceStateRoot
+	juicefsOperationStateRoot, juicefsCheckpointQuiesceStateRoot = t.TempDir(), t.TempDir()
+	t.Cleanup(func() {
+		juicefsCheckpointResumeRuntime, juicefsOperationStateRoot, juicefsCheckpointQuiesceStateRoot = oldOps, oldReceiptRoot, oldBarrierRoot
+	})
+	f := newCheckpointRecoveryFixture(t, "")
+	p := f.resume()
+	p.RetainedCheckpointCancellation = true
+	payload := map[string]any{"operationId": p.OperationID, "volumeId": p.VolumeID, "organizationId": p.OrganizationID,
+		"namespaceFingerprint": p.NamespaceFingerprint, "volumeGeneration": 1, "quotaBytes": 1 << 30, "inodeQuota": 100,
+		"attachmentId": p.AttachmentID, "sandboxId": p.SandboxID, "mountPath": p.MountPath, "subpath": "", "mode": "rw",
+		"attachEpoch": p.AttachEpoch, "checkpointLeaseId": p.CheckpointLeaseID, "quiesceOperationId": p.QuiesceOperationID,
+		"retainedCheckpointCancellation": true}
+	raw, _ := json.Marshal(payload)
+	if err := juicefsPersistOperationIntent("volume.juicefs_checkpoint_resume", raw); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	juicefsCheckpointResumeRuntime.retainedCancellation = func(got juicefsCheckpointQuiesceRequest) error {
+		called = true
+		if !got.RetainedCheckpointCancellation || got.OperationID != p.OperationID || got.QuiesceOperationID != p.QuiesceOperationID || got.CheckpointLeaseID != p.CheckpointLeaseID {
+			return errors.New("reconstructor lost retained cancellation identity")
+		}
+		return nil
+	}
+	var receipt juicefsOperationReceipt
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath(p.OperationID), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	result, err := juicefsReconstructStartedOperation(receipt)
+	if err != nil || !called || result["checkpointCancelled"] != true || result["guestTransportAbsent"] != true {
+		t.Fatalf("started retained reconstruction = %#v, %v, called=%v", result, err, called)
+	}
+	state, err := readJuiceFSCheckpointQuiesceState(p.AttachmentID)
+	if err != nil || state.State != "resumed" || !state.NoFreeze || !state.RetainedCancellation || state.OperationID != p.QuiesceOperationID || state.ResumeOperationID != p.OperationID {
+		t.Fatalf("retained reconstruction tombstone = %#v, %v", state, err)
+	}
+	if err := juicefsPersistCompletionReceipt("volume.juicefs_checkpoint_resume", raw, result); err != nil {
+		t.Fatal(err)
+	}
+	if replayed, handled, err := juicefsRecoverReceiptReplay("volume.juicefs_checkpoint_resume", raw); err != nil || !handled || replayed["checkpointCancelled"] != true {
+		t.Fatalf("completed retained receipt replay = %#v, handled=%v, err=%v", replayed, handled, err)
+	}
+	payload["retainedCheckpointCancellation"] = false
+	downgraded, _ := json.Marshal(payload)
+	if _, handled, err := juicefsRecoverReceiptReplay("volume.juicefs_checkpoint_resume", downgraded); !handled || err == nil {
+		t.Fatalf("retained receipt accepted downgraded replay: handled=%v err=%v", handled, err)
 	}
 }
 

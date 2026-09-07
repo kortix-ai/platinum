@@ -34,13 +34,14 @@ func juicefsCheckpointSave(state *juicefsCheckpointQuiesceState, phase string) e
 }
 
 type juicefsCheckpointResumeOps struct {
-	readOnly         func(string) (bool, error)
-	remount          func(string, bool) error
-	transport        func(juicefsAttachmentState, bool) error
-	thaw             func(juicefsCheckpointQuiesceRequest) error
-	writesAllowed    func(juicefsCheckpointQuiesceRequest, juicefsAttachmentState) (func(), error)
-	deletedAbsent    func(juicefsCheckpointQuiesceState) error
-	deletedAuthority func(string) (bool, error)
+	readOnly             func(string) (bool, error)
+	remount              func(string, bool) error
+	transport            func(juicefsAttachmentState, bool) error
+	thaw                 func(juicefsCheckpointQuiesceRequest) error
+	writesAllowed        func(juicefsCheckpointQuiesceRequest, juicefsAttachmentState) (func(), error)
+	deletedAbsent        func(juicefsCheckpointQuiesceState) error
+	deletedAuthority     func(string) (bool, error)
+	retainedCancellation func(juicefsCheckpointQuiesceRequest) error
 }
 
 var juicefsCheckpointResumeRuntime = juicefsCheckpointResumeOps{
@@ -67,8 +68,49 @@ var juicefsCheckpointResumeRuntime = juicefsCheckpointResumeOps{
 		}
 		return juicefsRootMountState.Unlock, nil
 	},
-	deletedAbsent:    juicefsProveDeletedCheckpointTransportAbsent,
-	deletedAuthority: juicefsCheckpointSandboxDeletionAuthorized,
+	deletedAbsent:        juicefsProveDeletedCheckpointTransportAbsent,
+	deletedAuthority:     juicefsCheckpointSandboxDeletionAuthorized,
+	retainedCancellation: juicefsProveRetainedCheckpointCancellation,
+}
+
+// juicefsProveRetainedCheckpointCancellation is deliberately narrower than
+// deleted-sandbox checkpoint recovery. It proves that the original legacy
+// quiesce cannot leave a surviving writer transport; it neither deletes an
+// attachment nor asserts that an export was removed.
+func juicefsProveRetainedCheckpointCancellation(p juicefsCheckpointQuiesceRequest) error {
+	if p.CheckpointProtocolVersion != 0 || validateSharedID("quiesce_operation_id", p.QuiesceOperationID) != nil {
+		return errors.New("retained checkpoint cancellation lacks an original legacy quiesce")
+	}
+	var receipt juicefsOperationReceipt
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath(p.QuiesceOperationID), &receipt); err != nil ||
+		juicefsOperationReceiptStateValid(receipt, p.QuiesceOperationID) != nil ||
+		receipt.Kind != "checkpoint_quiesce" || receipt.CommandOp != "volume.juicefs_checkpoint_quiesce" ||
+		receipt.State != "manual_required" || receipt.Resolution != "attachment_transport" || receipt.Result != nil ||
+		receipt.CheckpointProtocolVersion != 0 || receipt.CheckpointLeaseID != p.CheckpointLeaseID ||
+		receipt.AttachmentID != p.AttachmentID || receipt.VolumeID != p.VolumeID ||
+		receipt.OrganizationID != p.OrganizationID || receipt.SandboxID != p.SandboxID ||
+		receipt.MountPath != p.MountPath || receipt.Subpath != p.Subpath || receipt.Mode != p.Mode ||
+		receipt.NamespaceFingerprint != p.NamespaceFingerprint || receipt.VolumeGeneration != p.VolumeGeneration ||
+		receipt.AttachEpoch != p.AttachEpoch {
+		return errors.New("retained checkpoint cancellation receipt identity is not exact")
+	}
+	// A completed Cloud Hypervisor process inventory proves both the guest API
+	// and its device are absent. It fails closed on an incomplete inventory.
+	if !juicefsDetachSandboxAbsent(p.SandboxID) {
+		return errors.New("retained checkpoint cancellation guest/device absence is not proven")
+	}
+	attachment, err := readJuiceFSAttachmentState(p.AttachmentID)
+	if err != nil || !juicefsCheckpointBarrierMatchesAttachmentState(juicefsCheckpointQuiesceStateFor(p, "resuming"), attachment) {
+		return errors.New("retained checkpoint cancellation attachment identity is not exact")
+	}
+	dead, err := sharedVolumeRecordedProcessConfirmedDead(attachment.VirtiofsPID, attachment.VirtiofsStart)
+	if err != nil || !dead {
+		return errors.New("retained checkpoint cancellation recorded daemon death is not proven")
+	}
+	if err := juicefsProveAttachmentScopeAbsent(p.AttachmentID); err != nil {
+		return errors.New("retained checkpoint cancellation daemon scope absence is not proven")
+	}
+	return nil
 }
 
 // A resume also cancels an incomplete quiesce, but only under its original
@@ -100,17 +142,41 @@ func checkpointResumeJuiceFSAttachmentWith(p juicefsCheckpointQuiesceRequest, op
 		if validateSharedID("quiesce_operation_id", p.QuiesceOperationID) != nil {
 			return nil, errors.New("checkpoint cancellation lacks the original quiesce operation")
 		}
+		if p.RetainedCheckpointCancellation {
+			if ops.retainedCancellation == nil || ops.retainedCancellation(p) != nil {
+				return nil, juicefsPostEffectUncertain("retained checkpoint cancellation absence", errors.New("retained checkpoint cancellation cannot prove no freeze"))
+			}
+			state = juicefsCheckpointQuiesceStateFor(p, "resumed")
+			state.OperationID, state.ResumeOperationID, state.NoFreeze, state.RetainedCancellation = p.QuiesceOperationID, p.OperationID, true, true
+			if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(p.AttachmentID), state); err != nil {
+				return nil, juicefsPostEffectUncertain("retained checkpoint cancellation durable evidence", err)
+			}
+			result := juicefsCheckpointQuiesceResult(p, true)
+			result["checkpointCancelled"], result["guestTransportAbsent"] = true, true
+			return result, nil
+		}
 		state = juicefsCheckpointQuiesceStateFor(p, "resuming")
 		state.OperationID = p.QuiesceOperationID
 		state.NoFreeze = true
 	} else if !juicefsCheckpointQuiesceIdentityMatches(state, p) || (p.QuiesceOperationID != "" && p.QuiesceOperationID != state.OperationID) {
 		return nil, errors.New("checkpoint resume conflicts with the original quiesce identity")
 	}
+	if p.RetainedCheckpointCancellation && !missing && !state.RetainedCancellation {
+		return nil, errors.New("retained checkpoint cancellation refuses an existing legacy barrier")
+	}
 	if state.ResumeOperationID != "" && state.ResumeOperationID != p.OperationID {
 		return nil, errors.New("checkpoint resume conflicts with its durable resume operation")
 	}
 	if state.Protocol != "" || (!juicefsCheckpointRecoverablePhase(state) && !juicefsCheckpointTerminal(state)) {
 		return nil, juicefsPostEffectUncertain("checkpoint resume protocol", errors.New("checkpoint resume protocol or phase is unsupported"))
+	}
+	if state.RetainedCancellation {
+		if state.State != "resumed" || !state.NoFreeze || state.OperationID != p.QuiesceOperationID || state.ResumeOperationID != p.OperationID {
+			return nil, errors.New("retained checkpoint cancellation tombstone conflicts with retry")
+		}
+		result := juicefsCheckpointQuiesceResult(p, true)
+		result["checkpointCancelled"], result["guestTransportAbsent"] = true, true
+		return result, nil
 	}
 	if !state.GuestDeleted && ops.deletedAuthority != nil {
 		// Quiesce may fail before creating its own barrier (or never arrive),

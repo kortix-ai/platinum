@@ -73,7 +73,8 @@ async function seedCheckpoint(withChild = true, legacyParent = false) {
     await pg`INSERT INTO juicefs_volume_operations
       (id, org_id, volume_id, attachment_id, host_id, kind, idempotency_key, request_hash, state, command_id, expected, manual_required_at, manual_resolution)
       VALUES (${childId}, ${orgId}, ${volumeId}, ${attachmentId}, ${hostId}, 'quiesce', ${childId}, ${'a'.repeat(64)}, 'uncertain', ${commandId},
-        ${pg.json({ attachEpoch: 1, volumeGeneration: 1, checkpointStage: 'quiesce', checkpointLeaseId: parentId })}, now(), 'attachment_transport')`;
+        ${pg.json({ volumeId, attachmentId, sandboxId, mountPath: `/mnt/${attachmentId}`, subpath: '', mode: 'rw', quotaBytes: 1073741824, inodeQuota: 1000,
+          attachEpoch: 1, volumeGeneration: 1, checkpointStage: 'quiesce', checkpointLeaseId: parentId })}, now(), 'attachment_transport')`;
   }
   return { volumeId, attachmentId, parentId, snapshotId, childId, commandId };
 }
@@ -152,6 +153,59 @@ dbTest('manual quiesce cancellation waits for exact resume and makes the failed 
     method: 'DELETE', headers: { 'idempotency-key': unique('snapshot_delete') },
   });
   expect(deletion.status).toBe(202);
+});
+
+dbTest('retained legacy checkpoint cancellation restores only its original detach pointer', async () => {
+  const seeded = await seedCheckpoint(true, true);
+  const detachId = unique('retained_detach'), detachCommandId = unique('retained_detach_cmd');
+  await pg`UPDATE volumes SET deleted_at=now(),snapshotting_at=NULL,snapshot_operation=NULL,snapshot_operation_id=NULL,snapshot_operation_run_id=NULL WHERE id=${seeded.volumeId}`;
+  await pg`UPDATE volume_snapshots SET deleted_at=now(),state='deleted' WHERE id=${seeded.snapshotId}`;
+  await pg`UPDATE sandboxes SET state='failed-start' WHERE id=${sandboxId}`;
+  await pg`UPDATE juicefs_volume_operations SET state='failed',command_id=NULL
+    WHERE id=${seeded.parentId}`;
+  await pg`UPDATE juicefs_volume_operations SET state='failed' WHERE id=${seeded.childId}`;
+  await pg`UPDATE host_commands SET op='volume.juicefs_status',status='done',payload=${pg.json({ operationId: seeded.childId })},result=${pg.json({
+    operationId: seeded.childId, commandOp:'volume.juicefs_checkpoint_quiesce',state:'manual_required',resolution:'attachment_transport',
+    organizationId:orgId,volumeId:seeded.volumeId,attachmentId:seeded.attachmentId,volumeGeneration:1,attachEpoch:1,
+    namespaceFingerprint:fingerprint,checkpointLeaseId:seeded.parentId,
+  })} WHERE id=${seeded.commandId}`;
+  await pg`INSERT INTO host_commands (id,host_id,sandbox_id,op,payload,status) VALUES
+    (${detachCommandId},${hostId},NULL,'volume.juicefs_detach',${pg.json({ operationId: detachId })},'done')`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,attachment_id,host_id,kind,idempotency_key,request_hash,state,command_id,expected,manual_required_at,manual_resolution)
+    VALUES (${detachId},${orgId},${seeded.volumeId},${seeded.attachmentId},${hostId},'detach',${detachId},${'d'.repeat(64)},'uncertain',${detachCommandId},${pg.json({
+      volumeId: seeded.volumeId, attachmentId: seeded.attachmentId, sandboxId, mountPath: `/mnt/${seeded.attachmentId}`, volumeGeneration:1,attachEpoch:1,
+    })},now(),'attachment_transport')`;
+  await pg`UPDATE volume_attachments SET state='detached',detached_at=now(),operation_command_id=${detachCommandId} WHERE id=${seeded.attachmentId}`;
+  await pg`UPDATE volume_attachments SET operation_command_id=${seeded.commandId} WHERE id=${seeded.attachmentId}`;
+  const changedPointer = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+    method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}),
+  });
+  expect(changedPointer.status).toBe(409);
+  await pg`UPDATE volume_attachments SET operation_command_id=${detachCommandId} WHERE id=${seeded.attachmentId}`;
+  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+    method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}),
+  });
+  expect(response.status).toBe(202);
+  const [resume] = await pg`SELECT c.id,o.id AS operation_id,o.expected FROM host_commands c JOIN juicefs_volume_operations o ON o.command_id=c.id
+    WHERE o.volume_id=${seeded.volumeId} AND o.expected->>'retainedCheckpointCancellation'='true'`;
+  expect(resume.expected).toMatchObject({ retainedCheckpointCancellation:true, displacedDetachOperationId:detachId, displacedDetachCommandId:detachCommandId });
+  await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=NULL,updated_at=now()-interval '1 minute' WHERE id=${resume.operation_id}`;
+  await replayUncertainJuicefsOperations();
+  const [automaticStatus] = await pg`SELECT c.id,c.op,c.payload FROM host_commands c JOIN juicefs_volume_operations o ON o.command_id=c.id WHERE o.id=${resume.operation_id}`;
+  expect(automaticStatus.op).toBe('volume.juicefs_status');
+  expect(automaticStatus.payload).toMatchObject({ operationId:resume.operation_id,kind:'checkpoint_resume',resumeManual:true,
+    retainedCheckpointCancellation:true,checkpointLeaseId:seeded.parentId,quiesceOperationId:seeded.childId });
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ operationId:resume.operation_id,kind:'checkpoint_resume',
+    commandOp:'volume.juicefs_checkpoint_resume',state:'succeeded',organizationId:orgId,volumeId:seeded.volumeId,attachmentId:seeded.attachmentId,
+    volumeGeneration:1,attachEpoch:1,result:{ volumeId:seeded.volumeId,attachmentId:seeded.attachmentId,volumeGeneration:1,attachEpoch:1,
+      checkpointLeaseId:seeded.parentId,resumed:true,checkpointCancelled:true,guestTransportAbsent:true } })} WHERE id=${automaticStatus.id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [attachment] = await pg`SELECT state,detached_at,checkpoint_lease_id,operation_command_id FROM volume_attachments WHERE id=${seeded.attachmentId}`;
+  expect(attachment).toMatchObject({ state:'detached',checkpoint_lease_id:null,operation_command_id:detachCommandId });
+  expect(attachment.detached_at).not.toBeNull();
+  const [resumeOp] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${resume.operation_id}`;
+  expect(resumeOp.state).toBe('succeeded');
+  await pg`UPDATE sandboxes SET state='running' WHERE id=${sandboxId}`;
 });
 
 dbTest('a failed live checkpoint cannot masquerade as a historical tombstone', async () => {
