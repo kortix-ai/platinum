@@ -18,6 +18,7 @@ import { flushRequestUsage } from './requestMeter';
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
+import { usageEvents } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K } from './config';
@@ -792,18 +793,6 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
 // pool. db/client.ts reserves that second pool precisely so timer loops cannot
 // starve request traffic, and the follower gate refresh is a timer loop issuing
 // one month-to-date aggregate per opted-in org.
-// Legacy rows plus compact requests captured with the raw-row sink off. Dual
-// mode reads only its raw rows, never both representations of the same usage.
-//
-// Exported because every reader of request usage must share it. A reader left on
-// raw `billing_events` reports zero requests in `accumulators` mode, and two
-// readers disagreeing about one user's spend is worse than either number alone.
-export const usageEvents = sql`(SELECT org_id, sandbox_id, user_id, event_type, size_class,
-    quantity, unit_price_micros, ts FROM billing_events
-  UNION ALL SELECT org_id, sandbox_id, user_id, 'sandbox.requests', 'requests',
-    quantity, unit_price_micros, ts FROM billing_request_watermarks
-    WHERE NOT rows_enabled)`;
-
 export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // default 30d
   const rows = await ex.execute(sql`

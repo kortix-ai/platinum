@@ -29,7 +29,7 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
-import { usageEvents } from '../billing';
+import { usageEvents } from '../usageSource';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';

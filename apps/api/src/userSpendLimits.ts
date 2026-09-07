@@ -17,7 +17,8 @@
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
-import { getUserSpendMicros, usageEvents } from './billing';
+import { getUserSpendMicros } from './billing';
+import { usageEvents } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { sendEmail, appBaseUrl } from './email/client';
