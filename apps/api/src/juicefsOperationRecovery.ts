@@ -82,27 +82,36 @@ export async function resumeHistoricalDeletedCheckpoint(checkpointId: string) {
       || (!childFingerprintAbsent && childExpected.namespaceFingerprint !== fingerprint)) {
       throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'original checkpoint child, detached lease, or host is unavailable');
     }
-    const [oldCommand] = await tx.select().from(hostCommands).where(and(eq(hostCommands.id, child.commandId), eq(hostCommands.hostId, child.hostId))).limit(1);
-    const oldResult = (oldCommand?.result ?? {}) as Record<string, unknown>;
-    if (!oldCommand || oldCommand.status !== 'done' || oldCommand.op !== 'volume.juicefs_status'
-      || (oldCommand.payload as Record<string, unknown>)?.operationId !== child.id
-      || oldResult.operationId !== child.id || oldResult.commandOp !== 'volume.juicefs_checkpoint_quiesce'
-      || oldResult.state !== 'manual_required' || oldResult.resolution !== 'attachment_transport'
-      || oldResult.organizationId !== parent.orgId || oldResult.volumeId !== volume.id || oldResult.attachmentId !== attachment.id
-      || String(oldResult.volumeGeneration) !== String(volume.generation) || String(oldResult.attachEpoch) !== String(attachment.attachEpoch)
-      || oldResult.namespaceFingerprint !== fingerprint || oldResult.checkpointLeaseId !== parent.id
-      // A status receipt for the original quiesce deliberately has no resume
-      // child identity.  A non-null value is evidence for a later resume and
-      // must never be accepted as this historical barrier.
-      || oldResult.quiesceOperationId != null) {
-      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'original checkpoint child receipt identity changed');
-    }
+    // This narrow retained branch must be established from the current
+    // failed-start guest before interpreting an old status projection. Only
+    // that historical shape lacked two fields which the host's durable receipt
+    // still proves independently; deleted-guest recovery remains strict.
     const [guest] = attachment ? await tx.select().from(sandboxes).where(and(
       eq(sandboxes.id, attachment.sandboxId), eq(sandboxes.orgId, parent.orgId), isNull(sandboxes.deletedAt),
     )).limit(1).for('update') : [];
     const retainedCancellation = guest?.state === 'failed-start';
     if (guest && !retainedCancellation) {
       throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'retained checkpoint cancellation requires its original failed-start sandbox');
+    }
+    const [oldCommand] = await tx.select().from(hostCommands).where(and(eq(hostCommands.id, child.commandId), eq(hostCommands.hostId, child.hostId))).limit(1);
+    const oldResult = (oldCommand?.result ?? {}) as Record<string, unknown>;
+    const legacyStatusOmittedAttachEpoch = retainedCancellation && !Object.hasOwn(oldResult, 'attachEpoch');
+    const legacyStatusOmittedCheckpointLease = retainedCancellation && !Object.hasOwn(oldResult, 'checkpointLeaseId');
+    const exactOldAttachEpoch = legacyStatusOmittedAttachEpoch
+      || (typeof oldResult.attachEpoch === 'number' && Number.isSafeInteger(oldResult.attachEpoch) && oldResult.attachEpoch === attachment.attachEpoch)
+      || (typeof oldResult.attachEpoch === 'string' && oldResult.attachEpoch === String(attachment.attachEpoch));
+    if (!oldCommand || oldCommand.status !== 'done' || oldCommand.op !== 'volume.juicefs_status'
+      || (oldCommand.payload as Record<string, unknown>)?.operationId !== child.id
+      || oldResult.operationId !== child.id || oldResult.commandOp !== 'volume.juicefs_checkpoint_quiesce'
+      || oldResult.state !== 'manual_required' || oldResult.resolution !== 'attachment_transport'
+      || oldResult.organizationId !== parent.orgId || oldResult.volumeId !== volume.id || oldResult.attachmentId !== attachment.id
+      || String(oldResult.volumeGeneration) !== String(volume.generation) || !exactOldAttachEpoch
+      || oldResult.namespaceFingerprint !== fingerprint || (!legacyStatusOmittedCheckpointLease && oldResult.checkpointLeaseId !== parent.id)
+      // A status receipt for the original quiesce deliberately has no resume
+      // child identity.  A non-null value is evidence for a later resume and
+      // must never be accepted as this historical barrier.
+      || oldResult.quiesceOperationId != null) {
+      throw new JuicefsOperationRecoveryError('juicefs_historical_checkpoint_not_admitted', 'original checkpoint child receipt identity changed');
     }
     const [existingRetained] = retainedCancellation ? await tx.select().from(juicefsVolumeOperations).where(and(
       eq(juicefsVolumeOperations.kind, 'quiesce'), eq(juicefsVolumeOperations.volumeId, volume.id),
