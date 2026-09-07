@@ -1293,23 +1293,45 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `)) as any[];
     const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
       SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
+    // ${usageEvents}, not billing_events. It is the single fragment every reader
+    // of metered usage goes through (see usageSource.ts): the raw rows plus the
+    // request receipts captured with the raw-row sink off. Reading the table
+    // directly is how this panel came to be the only surface that could not see
+    // request revenue at all — requests were metered, priced, charged and shown
+    // on the customer's dashboard, and reported here as nothing.
     const usageQ = (pred: any) => sql`
       SELECT
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
         COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                           WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
-      FROM billing_events
-      WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${pred}`;
+        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+        -- Requests are priced per request, not per unit-second, so they cannot be
+        -- recomputed from a quantity and a current rate the way cpu/ram/storage
+        -- are. The µ$ the receipt froze is the only honest figure, and it is
+        -- summed here rather than modelled.
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+      FROM ${usageEvents} usage_events
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests')
+        AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
-    const useOf = (r: any) => ({ cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s) });
+    const useOf = (r: any) => ({
+      cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
+      requests: Number(r.requests ?? 0),
+      // Already in µ$ at the price each receipt froze — never re-priced.
+      requestMicros: Number(r.request_micros ?? 0),
+    });
+    type Usage = ReturnType<typeof useOf>;
     const extUse = useOf(u), intUse = useOf(uin);
     const cpuS = extUse.cpu, ramGibS = extUse.ram, storGibS = extUse.storage;
     // cost = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
-    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6.
-    const costOf = (us: { cpu: number; ram: number; storage: number }, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600) / 1e6;
+    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6. Request revenue is
+    // added at its frozen price, so a what-if against competitor/target rates
+    // moves the three unit-priced resources and leaves requests where they are —
+    // which is honest: this panel has no request price to model against.
+    const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros) / 1e6;
     const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
     const internalSpendUsd = costOf(intUse, cur);
     // per-internal-org spend at current rates, for the finance panel breakdown.
@@ -1318,9 +1340,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                                WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
-        FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${internalPred}
+             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+        FROM ${usageEvents} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests')
+         AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1338,8 +1363,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT date_trunc(${bucket}, ts) AS bucket,
              SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
                       ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
-        FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND NOT ${internalPred}
+        FROM ${usageEvents} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests')
+         AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
@@ -1372,7 +1398,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // capacity rejections on a fleet whose CPU looks idle.
         capacity_shape: capacityShape,
       },
-      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
+      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
+               requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
       internal: {
         spend_usd: internalSpendUsd,
         org_count: internalRows.length,

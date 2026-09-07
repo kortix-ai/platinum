@@ -2008,11 +2008,46 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
               `${res?.count ?? res?.rowCount ?? '?'} live watermark(s) to now; the disabled period is not billed`);
 }
 
+/**
+ * 'accumulators' RECORDS USAGE NOWHERE ANY READER CAN SEE IT.
+ *
+ * The mode stops the per-minute rows and keeps metering into the accumulators.
+ * That half works — the watermark moves, the accrual lands, the wallet is
+ * debited. The other half was never built: `billing_usage_segments` has a
+ * schema, no writer and no reader, and every reader of metered usage still
+ * aggregates `billing_events`. So selecting it turns off, silently and at once:
+ *
+ *   • GET /v1/billing/usage, the usage series, and per-sandbox usage — a
+ *     customer sees $0.00 while their wallet is being debited;
+ *   • org spend limits and per-member caps, both of which read those same
+ *     aggregates, so NO limit can ever trigger again;
+ *   • the admin revenue, usage and P&L panels.
+ *
+ * Measured on a seeded sandbox: identical metering, 8400 µ$ accrued in both
+ * modes, and every reader reporting 0 in this one.
+ *
+ * 'dual' is the migration path — it writes both representations, which is what
+ * makes the eventual cutover provable — and stays available. This refuses to
+ * SET the value; it deliberately does not make it invalid, because a validator
+ * rejection would make loadConfig ignore an already-stored row and flip a live
+ * fleet into 'events' at the next refresh with no re-anchor.
+ */
+function refuseUnreadableWriteMode(key: string, value: unknown): void {
+  if (key !== K.BILLING_WRITE_MODE || value !== 'accumulators') return;
+  throw new Error(
+    "billing.write_mode='accumulators' is refused: nothing reads the accumulators yet. "
+    + 'Selecting it would report $0.00 usage to every customer whose wallet is still being debited, '
+    + 'and would silently stop every organization spend limit and per-member cap, which read the same '
+    + "aggregates. Use 'dual' to write both representations, or 'disabled' to stop metering.",
+  );
+}
+
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
+  refuseUnreadableWriteMode(key, value);
   const old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
   // on must not bill that week. Every live sandbox's watermark is stamped to the
@@ -2103,8 +2138,23 @@ export type BillingSinks = {
   mode: BillingWriteMode;
 };
 
+let warnedUnreadableMode = 0;
+
 export function billingSinks(): BillingSinks {
   const raw = String(cfgString(K.BILLING_WRITE_MODE) ?? 'events');
+  // A stored 'accumulators' is honoured rather than coerced — flipping a live
+  // fleet's mode at a config refresh would resume row writes with every
+  // watermark unmoved. It is not silent, though: see refuseUnreadableWriteMode
+  // for what is dark while it is set.
+  if (raw === 'accumulators' && Date.now() - warnedUnreadableMode > 300_000) {
+    warnedUnreadableMode = Date.now();
+    console.error(
+      "[billing] CRITICAL: billing.write_mode='accumulators' — usage is metered and wallets are "
+      + 'debited, but NOTHING reads it back. Customer usage endpoints, the usage series, per-sandbox '
+      + 'usage, organization spend limits, per-member caps and the admin revenue panels all report zero. '
+      + "Move to 'dual' (both representations) or 'disabled' (stop metering).",
+    );
+  }
   const mode: BillingWriteMode =
     raw === 'disabled' || raw === 'dual' || raw === 'accumulators' ? raw : 'events';
   const metering = mode !== 'disabled';

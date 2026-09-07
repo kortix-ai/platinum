@@ -15,7 +15,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
-import { setConfig, resetConfig, K } from './config';
+import { setConfig, resetConfig, loadConfig, K } from './config';
 import { periodStartMs } from './billingAccumulator';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -52,6 +52,18 @@ async function rig(secs = 200, opts: { funded?: boolean } = {}) {
 
 const rowsFor = async (id: string) => Number((await pg!`
   SELECT count(*) AS n FROM billing_events WHERE sandbox_id = ${id} AND event_type='sandbox.uptime'`)[0].n);
+// `accumulators` is REPRESENTABLE but not SELECTABLE: setConfig refuses it
+// because nothing reads the accumulators back yet (usageReaderConsistency.int
+// measures what goes dark). The kill switch itself is unchanged and still has to
+// be proven, so these tests write the row and reload the cache — the same state
+// a fleet already on that mode is in — instead of going through the admin path.
+async function forceMode(mode: string) {
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.BILLING_WRITE_MODE}, ${pg!.json(mode as any)}, 'test', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  await loadConfig();
+}
+
 const wmFor = async (id: string) => (await pg!`
   SELECT billed_through, life_cpu_secs, life_ram_gib_secs, life_sample_count
     FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`)[0] as any;
@@ -71,11 +83,22 @@ dbTest('the bad state is unrepresentable, not merely refused', async () => {
   //
   // One enum removes the state rather than guarding it. There is no value here
   // that records usage nowhere, so there is nothing left to bypass.
-  for (const mode of ['events', 'dual', 'accumulators']) {
+  for (const mode of ['events', 'dual']) {
     await setConfig(K.BILLING_WRITE_MODE, mode, 'test');
     const [row] = await pg!`SELECT value FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}` as any[];
     expect(row.value).toBe(mode);
   }
+  // 'accumulators' is a legal value of the enum and is still honoured when
+  // stored — coercing it at load would flip a live fleet's mode mid-refresh with
+  // every watermark unmoved. It is refused at the SELECTION point instead,
+  // because nothing reads the accumulators back yet.
+  let refused = '';
+  try { await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test'); }
+  catch (e: any) { refused = String(e?.message ?? e); }
+  expect(refused).toContain('nothing reads the accumulators yet');
+  await forceMode('accumulators');
+  const { billingSinks } = await import('./config');
+  expect(billingSinks()).toMatchObject({ mode: 'accumulators', metering: true, rows: false, accumulators: true });
 });
 
 dbTest('an unrecognised mode is refused rather than coerced', async () => {
@@ -90,7 +113,7 @@ dbTest('an unrecognised mode is refused rather than coerced', async () => {
 dbTest('resetting the mode lands on the safe default, not on a dead state', async () => {
   // The bypass that mattered: reset used to be able to produce both-off. Now the
   // only thing reset can produce is 'events' — today's behaviour.
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   await resetConfig(K.BILLING_WRITE_MODE, 'test');
   const { org, id } = await rig(200);
   try {
@@ -103,7 +126,7 @@ dbTest('resetting the mode lands on the safe default, not on a dead state', asyn
 
 dbTest('rows OFF: no billing_events row, but the watermark still advances', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   const { org, id } = await rig();
   try {
     const before = await wmFor(id);
@@ -136,7 +159,7 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
     await pg!`UPDATE sandbox_billing_watermark
                  SET billed_through = now() - interval '120 seconds' WHERE sandbox_id = ${id}`;
     const rowsBefore = await rowsFor(id);
-    await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+    await forceMode('accumulators');
     const mid = await wmFor(id);
     await sampleUptime();
     const withoutRows = await wmFor(id);
@@ -149,7 +172,7 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
 
 dbTest('rows OFF: the credit debit and the ledger row still happen', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   const { org, id } = await rig(200, { funded: true });
   try {
     // Enforcement is INJECTED and scoped to this org. Setting the global flag
@@ -169,7 +192,7 @@ dbTest('rows OFF: the credit debit and the ledger row still happen', async () =>
 
 dbTest('rows OFF: the stop flush also writes no row but still settles', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   const { org, id } = await rig(200);
   try {
     const before = await wmFor(id);
