@@ -200,6 +200,23 @@ describe('POST /v1/admin/juicefs/operations/:id/resolve', () => {
       const [volume] = await pg`SELECT write_locked,juicefs_quota_recovery_state FROM volumes WHERE id=${volumeId}`;
       expect(parent).toMatchObject({ state: 'pending', command_id: null, result: { conservativeInit: true, incidentId, quotaRepairLeaseId: leaseId } });
       expect(volume).toMatchObject({ write_locked: true, juicefs_quota_recovery_state: 'quiescing' });
+      const repairId = uniq('cmd_repair');
+      const repairResult = { volumeId, organizationId:orgId, volumeGeneration:1, quotaBytes:1024 ** 3, inodeQuota:1000,
+        logicalBytes:0, logicalInodes:0, repaired:true, quotaRepairLeaseId:leaseId, quotaRepairIncidentId:incidentId,
+        agentGeneration:'3', previousRootGeneration:'1', rootGeneration:'2' };
+      await pg`UPDATE volumes SET juicefs_quota_recovery_state='repairing' WHERE id=${volumeId}`;
+      await pg`UPDATE juicefs_volume_operations SET state='dispatched',command_id=${repairId} WHERE id=${parentId}`;
+      await pg`INSERT INTO host_commands(id,host_id,op,payload,status,result) VALUES
+        (${repairId},${hostId},'volume.juicefs_quota_repair',${pg.json({ operationId:`${parentId}-repair` })},'done',${pg.json(repairResult)})`;
+      await reconcileJuicefsVolumeOperations();
+      const [ack] = await pg`SELECT id,payload FROM host_commands WHERE host_id=${hostId} AND op='volume.juicefs_quota_repair_ack' ORDER BY created_at DESC LIMIT 1`;
+      expect(ack).toBeDefined();
+      await pg`UPDATE host_commands SET status='done',result=${pg.json({ ...repairResult, acknowledged:true })} WHERE id=${ack!.id}`;
+      await reconcileJuicefsVolumeOperations();
+      const [afterAck] = await pg`SELECT state,command_id,result FROM juicefs_volume_operations WHERE id=${parentId}`;
+      expect(afterAck).toMatchObject({ state:'pending', command_id:null,
+        result:{ conservativeInit:true, incidentId, quotaRepairLeaseId:leaseId, acknowledged:true } });
+
     } finally {
       await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace='development' AND incident_id=${incidentId}`;
     }

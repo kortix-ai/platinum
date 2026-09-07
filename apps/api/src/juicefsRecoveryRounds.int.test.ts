@@ -6,13 +6,15 @@ import {
   certifyJuicefsFilesystemRecoveryHeartbeatIntake,
   juicefsFilesystemRecoveryHeartbeatIntakeToken,
   recordJuicefsFilesystemRecoveryIncident,
+  recordJuicefsQuotaRecoverySignals,
   sealJuicefsFilesystemRecoveryRound,
 } from './juicefsQuotaRecovery';
 import { DB_READY, dbTest, intPg } from './test/integration';
-import { makeHost } from './test/factories';
+import { cleanupOrg, makeHost, makeOrg } from './test/factories';
 
 let pg: ReturnType<typeof postgres>;
 let hostA = '', hostB = '';
+const madeOrgs: string[] = [];
 let sequence = 0;
 const suffix = `${process.pid}_${Date.now().toString(36)}`;
 const id = (kind: string) => `jffrr_${kind}_${suffix}_${sequence++}`;
@@ -65,9 +67,23 @@ afterAll(async () => {
   await reset();
   await pg`DELETE FROM juicefs_host_enrollments WHERE host_id IN (${hostA},${hostB})`;
   await pg`DELETE FROM hosts WHERE id IN (${hostA},${hostB})`;
+  for (const orgId of madeOrgs) {
+    await pg`DELETE FROM juicefs_volume_operations WHERE org_id=${orgId}`;
+    await pg`DELETE FROM volumes WHERE org_id=${orgId}`;
+    await cleanupOrg(pg, orgId);
+  }
   await pg`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace='development' AND bootstrap_config_fingerprint=${bootstrap}`;
   await pg.end();
 });
+
+async function quotaObservation(hostId: string, value: ReturnType<typeof incident> | null, quotaSignals: any[]) {
+  const intake = { rootIncidentReported:true, incident:value, quotaSignals, rootSignals:[], gitSignals:[], gitManifestComplete:false };
+  await pg`UPDATE hosts SET metadata=${pg.json({
+    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:true, incident:value },
+    juicefsRecoveryIntake: { token:juicefsFilesystemRecoveryHeartbeatIntakeToken(intake), completedToken:null },
+  })}, last_heartbeat=now(), state='ready' WHERE id=${hostId}`;
+  return intake as any;
+}
 
 dbTest('A complete / B pending observation cannot seal or begin root work', async () => {
   await reset();
@@ -98,6 +114,69 @@ dbTest('an explicit healthy null incident is certified and seals with the source
   expect(await certifyObservation(hostA, a)).toBe(true);
   expect(await certifyObservation(hostB, null)).toBe(true);
   expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+});
+
+dbTest('a CP conservative journal arriving after an empty manifest remains raw audit evidence but never mutates the sealed source set', async () => {
+  await reset();
+  const orgId = await makeOrg(pg); madeOrgs.push(orgId);
+  const source = incident(id('conservative_echo'));
+  const volumeId = id('volume');
+  const parentId = id('parent');
+  await pg`INSERT INTO volumes(id,org_id,name,type,driver,size_gb,state,generation,inode_quota,storage_config_fingerprint,
+    write_locked,juicefs_quota_recovery_state,juicefs_quota_recovery_incident_id,juicefs_quota_recovery_host_id,juicefs_quota_recovery_lease_id,juicefs_quota_recovery_operation_id,juicefs_quota_recovery_started_at)
+    VALUES (${volumeId},${orgId},${volumeId},'shared','juicefs',1,'available',1,1000,${config},true,'quiescing',${source.incidentId},${hostA},'pending',${parentId},now())`;
+  await observation(hostA, source); await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, source);
+  await pg`UPDATE juicefs_filesystem_recovery_epochs SET state='repairing',roots_fenced_at=now() WHERE namespace='development'`;
+  const [active] = await pg`SELECT lease_id FROM juicefs_filesystem_recovery_epochs WHERE namespace='development'`;
+  await pg`UPDATE volumes SET juicefs_quota_recovery_lease_id=${active!.lease_id} WHERE id=${volumeId}`;
+  const expected = { conservative:true, volumeId, organizationId:orgId, volumeGeneration:1, quotaBytes:1024 ** 3, inodeQuota:1000,
+    namespaceFingerprint:config, sourceHostId:hostA, quotaRepairIncidentId:source.incidentId, quotaRepairLeaseId:active!.lease_id,
+    previousRootGeneration:'10', rootGeneration:'11', agentGeneration:'12' };
+  await pg`INSERT INTO juicefs_volume_operations(id,org_id,volume_id,host_id,kind,idempotency_key,request_hash,state,expected)
+    VALUES (${parentId},${orgId},${volumeId},${hostA},'quota_repair',${id('idem')},${digest(9)},'pending',${pg.json(expected)})`;
+  expect(await certifyObservation(hostA, source)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+  const [sealed] = await pg`SELECT id,obligation_set_digest FROM juicefs_filesystem_recovery_rounds WHERE state='sealed'`;
+  const signal = { volumeId, organizationId:orgId, volumeGeneration:'1', quotaBytes:1024 ** 3, inodeQuota:1000,
+    incidentId:source.incidentId, previousRootGeneration:'10', rootGeneration:'11', agentGeneration:'12', state:'required' as const };
+  const beforeInit = await quotaObservation(hostA, source, [signal]);
+  await recordJuicefsQuotaRecoverySignals(hostA, [signal]);
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, beforeInit as any)).toBe(false);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
+  expect(Array.from(await pg`SELECT state,obligation_set_digest FROM juicefs_filesystem_recovery_rounds WHERE id=${sealed!.id}`))
+    .toEqual([{ state:'sealed', obligation_set_digest:sealed!.obligation_set_digest }]);
+  await pg`UPDATE juicefs_volume_operations SET result=${pg.json({ conservativeInit:true, incidentId:source.incidentId, quotaRepairLeaseId:active!.lease_id })} WHERE id=${parentId}`;
+  const afterInit = await quotaObservation(hostA, source, [signal]);
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, afterInit as any)).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+  expect(Array.from(await pg`SELECT state,obligation_set_digest FROM juicefs_filesystem_recovery_rounds WHERE id=${sealed!.id}`))
+    .toEqual([{ state:'sealed', obligation_set_digest:sealed!.obligation_set_digest }]);
+
+  // A persisted row is an echo only while both its CP provenance and current
+  // resource fence remain exact.  Each negative intake gets its own token.
+  await pg`UPDATE juicefs_volume_operations SET result=${pg.json({ conservativeInit:true, incidentId:source.incidentId, quotaRepairLeaseId:id('wrong_lease') })} WHERE id=${parentId}`;
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, await quotaObservation(hostA, source, [signal]))).toBe(false);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
+  await pg`UPDATE juicefs_volume_operations SET result=${pg.json({ conservativeInit:true, incidentId:source.incidentId, quotaRepairLeaseId:active!.lease_id })} WHERE id=${parentId}`;
+  await pg`UPDATE volumes SET generation=2 WHERE id=${volumeId}`;
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, await quotaObservation(hostA, source, [signal]))).toBe(false);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
+  await pg`UPDATE volumes SET generation=1 WHERE id=${volumeId}`;
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, await quotaObservation(hostA, source, [signal]))).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+
+  // ACKed local children are intentionally omitted from later host beats;
+  // the raw row survives, while the effective original-manifest digest does
+  // not change.
+  await pg`UPDATE volumes SET juicefs_quota_recovery_state='acknowledged' WHERE id=${volumeId}`;
+  await pg`UPDATE juicefs_volume_operations SET result=${pg.json({ conservativeInit:true, incidentId:source.incidentId, quotaRepairLeaseId:active!.lease_id, acknowledged:true })} WHERE id=${parentId}`;
+  expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, await quotaObservation(hostA, source, []))).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
+  expect(Array.from(await pg`SELECT state,obligation_set_digest FROM juicefs_filesystem_recovery_rounds WHERE id=${sealed!.id}`))
+    .toEqual([{ state:'sealed', obligation_set_digest:sealed!.obligation_set_digest }]);
+  expect(await pg`SELECT id FROM juicefs_filesystem_recovery_resource_obligations WHERE resource_id=${volumeId}`).toHaveLength(1);
 });
 
 dbTest('null quota, root, and Git declarations are refused without throwing', async () => {

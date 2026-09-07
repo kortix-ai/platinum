@@ -1586,6 +1586,17 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           && Number.isSafeInteger(expectedQuotaBytes) && expectedQuotaBytes >= 1024 ** 3
           && Number.isSafeInteger(expectedInodeQuota) && expectedInodeQuota > 0
           && incidentId.length > 0 && repairLeaseId.length > 0 && sourceHostId === row.host_id;
+        // `conservativeInit` is CP provenance for the durable local journal,
+        // not mutable host progress. Keep it through repair/ACK result writes
+        // so a complete-empty source manifest cannot later reinterpret its
+        // own CP-created journal as a newly discovered source declaration.
+        const preserveConservativeInit = () => {
+          const prior = op.result && typeof op.result === 'object' && !Array.isArray(op.result)
+            ? op.result as Record<string, unknown> : null;
+          return prior?.conservativeInit === true && prior.incidentId === incidentId && prior.quotaRepairLeaseId === repairLeaseId
+            ? { ...safeResult!, conservativeInit: true, incidentId, quotaRepairLeaseId: repairLeaseId }
+            : safeResult!;
+        };
         const markManual = async (error: string) => {
           await tx.update(volumes).set({ writeLocked: true, juicefsQuotaRecoveryState: 'manual_required' }).where(and(
             eq(volumes.id, row.volume_id!), eq(volumes.juicefsQuotaRecoveryOperationId, row.id),
@@ -1686,7 +1697,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           } }, tx);
           const advanced = await tx.update(juicefsVolumeOperations).set({
             commandId: ackCommandId, state: 'dispatched', attempt: sql`${juicefsVolumeOperations.attempt} + 1`,
-            result: safeResult, error: null, updatedAt: new Date(),
+            result: preserveConservativeInit(), error: null, updatedAt: new Date(),
           }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
           if (!advanced.length) { await markManual('quota repair acknowledgement could not bind its durable parent operation'); return; }
           wakeHost(sourceHostId);
@@ -1711,7 +1722,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         )).returning({ id: volumes.id });
         if (!applied.length) { await markManual('quota recovery acknowledgement no longer matches the active volume fence'); return; }
         const released = await tx.update(juicefsVolumeOperations).set({
-          state: 'pending', commandId: null, result: safeResult, error: null, updatedAt: new Date(),
+          state: 'pending', commandId: null, result: preserveConservativeInit(), error: null, updatedAt: new Date(),
         }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
         if (!released.length) { await markManual('quota recovery acknowledgement could not enter global reattach barrier'); }
         return;

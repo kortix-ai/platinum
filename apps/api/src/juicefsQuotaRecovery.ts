@@ -631,6 +631,119 @@ function obligationRoundIdentity(row: typeof juicefsFilesystemRecoveryResourceOb
   };
 }
 
+type ConservativeQuotaEcho = {
+  participant: typeof juicefsFilesystemRecoveryParticipants.$inferSelect;
+  epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect;
+  organizationId: string;
+  volumeId: string;
+  canonicalDeclaration: Record<string, unknown>;
+  localTuple: Record<string, unknown>;
+};
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+// A complete empty source manifest is immutable physical evidence.  A later
+// local quota journal can nevertheless be produced by CP's all-volume
+// conservative initializer.  That journal is recovery progress, not a
+// retroactive source declaration.  This proof deliberately binds it to the
+// exact CP parent and receipt; anything less remains an obligation.
+function conservativeQuotaEchoParentMatches(parent: typeof juicefsVolumeOperations.$inferSelect, input: ConservativeQuotaEcho): boolean {
+  const expected = record(parent.expected);
+  const result = record(parent.result);
+  const canonical = input.canonicalDeclaration;
+  const tuple = input.localTuple;
+  return input.participant.hostId === input.epoch.sourceHostId && input.participant.localIncidentId === input.epoch.incidentId
+    && input.participant.quotaRecoveryManifestComplete && input.participant.quotaRecoveryCount === 0
+    && parent.kind === 'quota_repair' && parent.orgId === input.organizationId && parent.volumeId === input.volumeId
+    && parent.hostId === input.epoch.sourceHostId
+    && expected?.conservative === true && expected.volumeId === input.volumeId && expected.organizationId === input.organizationId
+    && expected.quotaRepairIncidentId === input.epoch.incidentId && expected.quotaRepairLeaseId === input.epoch.leaseId
+    && expected.sourceHostId === input.epoch.sourceHostId
+    && expected.volumeGeneration === Number(canonical.volumeGeneration)
+    && expected.quotaBytes === canonical.quotaBytes && expected.inodeQuota === canonical.inodeQuota
+    && expected.namespaceFingerprint === canonical.namespaceFingerprint
+    && expected.previousRootGeneration === input.epoch.previousRootGeneration && expected.rootGeneration === input.epoch.rootGeneration
+    && expected.agentGeneration === input.epoch.agentGeneration
+    && expected.previousRootGeneration === tuple.previousRootGeneration && expected.rootGeneration === tuple.rootGeneration
+    && expected.agentGeneration === tuple.agentGeneration && tuple.incidentId === input.epoch.incidentId
+    && tuple.agentGeneration === input.participant.originalAgentGeneration
+    && tuple.previousRootGeneration === input.participant.localPreviousRootGeneration
+    && tuple.rootGeneration === input.participant.localRootGeneration
+    && tuple.reportedVolumeGeneration === canonical.volumeGeneration
+    && tuple.reportedQuotaBytes === canonical.quotaBytes && tuple.reportedInodeQuota === canonical.inodeQuota
+    && result?.conservativeInit === true && result.incidentId === input.epoch.incidentId
+    && result.quotaRepairLeaseId === input.epoch.leaseId;
+}
+
+async function isPersistedConservativeQuotaEcho(tx: any, input: ConservativeQuotaEcho): Promise<boolean> {
+  const parents = await tx.select().from(juicefsVolumeOperations).where(and(
+    eq(juicefsVolumeOperations.kind, 'quota_repair'), eq(juicefsVolumeOperations.orgId, input.organizationId),
+    eq(juicefsVolumeOperations.volumeId, input.volumeId),
+  ));
+  const matching = [];
+  for (const parent of parents as Array<typeof juicefsVolumeOperations.$inferSelect>) {
+    if (!conservativeQuotaEchoParentMatches(parent, input)) continue;
+    const [volume] = await tx.select().from(volumes).where(and(
+      eq(volumes.id, input.volumeId), eq(volumes.orgId, input.organizationId), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+    )).limit(1);
+    if (!volume || !volume.writeLocked || volume.juicefsQuotaRecoveryIncidentId !== input.epoch.incidentId
+      || volume.juicefsQuotaRecoveryLeaseId !== input.epoch.leaseId || volume.juicefsQuotaRecoveryHostId !== input.epoch.sourceHostId
+      || volume.juicefsQuotaRecoveryOperationId !== parent.id
+      || !['quiescing', 'repairing', 'acknowledged', 'reattaching', 'manual_required'].includes(volume.juicefsQuotaRecoveryState ?? '')
+      || volume.generation !== Number(input.canonicalDeclaration.volumeGeneration)
+      || volume.sizeGb * JUICEFS_GIB !== input.canonicalDeclaration.quotaBytes || volume.inodeQuota !== input.canonicalDeclaration.inodeQuota
+      || volume.storageConfigFingerprint !== input.canonicalDeclaration.namespaceFingerprint) continue;
+    matching.push(parent.id);
+  }
+  return matching.length === 1;
+}
+
+function quotaSignalTuple(signal: JuicefsQuotaRecoverySignal): Record<string, unknown> {
+  return { incidentId: signal.incidentId, previousRootGeneration: signal.previousRootGeneration, rootGeneration: signal.rootGeneration,
+    agentGeneration: signal.agentGeneration, reportedVolumeGeneration: signal.volumeGeneration,
+    reportedQuotaBytes: signal.quotaBytes, reportedInodeQuota: signal.inodeQuota };
+}
+
+async function isCurrentConservativeQuotaEcho(tx: any, input: {
+  epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect;
+  participant: typeof juicefsFilesystemRecoveryParticipants.$inferSelect;
+  volume: typeof volumes.$inferSelect;
+  signal: JuicefsQuotaRecoverySignal;
+}): Promise<boolean> {
+  const { epoch, participant, volume, signal } = input;
+  if (volume.driver !== 'juicefs' || volume.deletedAt || !volume.writeLocked || volume.juicefsQuotaRecoveryIncidentId !== epoch.incidentId
+    || volume.juicefsQuotaRecoveryLeaseId !== epoch.leaseId || volume.juicefsQuotaRecoveryHostId !== epoch.sourceHostId
+    || !volume.juicefsQuotaRecoveryOperationId
+    || !['quiescing', 'repairing', 'acknowledged', 'reattaching', 'manual_required'].includes(volume.juicefsQuotaRecoveryState ?? '')) return false;
+  const [parent] = await tx.select().from(juicefsVolumeOperations)
+    .where(eq(juicefsVolumeOperations.id, volume.juicefsQuotaRecoveryOperationId)).limit(1);
+  if (!parent) return false;
+  return conservativeQuotaEchoParentMatches(parent, {
+    epoch, participant, organizationId: volume.orgId, volumeId: volume.id,
+    canonicalDeclaration: { volumeGeneration: String(volume.generation), quotaBytes: volume.sizeGb * JUICEFS_GIB,
+      inodeQuota: volume.inodeQuota, namespaceFingerprint: volume.storageConfigFingerprint },
+    localTuple: quotaSignalTuple(signal),
+  });
+}
+
+async function effectiveRecoveryObligations(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect,
+  participants: Array<typeof juicefsFilesystemRecoveryParticipants.$inferSelect>,
+  obligations: Array<typeof juicefsFilesystemRecoveryResourceObligations.$inferSelect>) {
+  const participantByKey = new Map(participants.map((participant) => [`${participant.hostId}\0${participant.localIncidentId}`, participant]));
+  const effective: Array<typeof juicefsFilesystemRecoveryResourceObligations.$inferSelect> = [];
+  for (const obligation of obligations) {
+    const participant = participantByKey.get(`${obligation.participantHostId}\0${obligation.participantLocalIncidentId}`);
+    if (obligation.resourceKind === 'volume_quota' && participant
+      && await isPersistedConservativeQuotaEcho(tx, { epoch, participant, organizationId: obligation.organizationId,
+        volumeId: obligation.resourceId, canonicalDeclaration: obligation.canonicalDeclaration as Record<string, unknown>,
+        localTuple: obligation.localTuple as Record<string, unknown> })) continue;
+    effective.push(obligation);
+  }
+  return effective;
+}
+
 /** Build a fresh, complete fleet answer.  Participant rows are immutable
  * historical facts and are deliberately insufficient by themselves: every
  * enrolled host must also provide a current authenticated heartbeat answer.
@@ -656,6 +769,7 @@ async function recoveryRoundSnapshot(tx: any, epoch: typeof juicefsFilesystemRec
     eq(juicefsFilesystemRecoveryResourceObligations.recoveryLeaseId, epoch.leaseId),
   )).orderBy(juicefsFilesystemRecoveryResourceObligations.participantHostId, juicefsFilesystemRecoveryResourceObligations.participantLocalIncidentId,
     juicefsFilesystemRecoveryResourceObligations.resourceKind, juicefsFilesystemRecoveryResourceObligations.resourceId).for('update');
+  const effectiveObligations = await effectiveRecoveryObligations(tx, epoch, participants, obligations);
   const freshAfter = Date.now() - 60_000;
   const fleet: RecoveryRoundSnapshot['fleet'] = [];
   for (const member of members) {
@@ -696,7 +810,7 @@ async function recoveryRoundSnapshot(tx: any, epoch: typeof juicefsFilesystemRec
     fleet,
     enrolledFleetDigest: sha256hex(canonicalJson(fleet.map(({ hostId, observationDigest }) => ({ hostId, observationDigest })))),
     participantSetDigest: sha256hex(canonicalJson(participants.map(participantRoundIdentity))),
-    obligationSetDigest: sha256hex(canonicalJson(obligations.map(obligationRoundIdentity))),
+    obligationSetDigest: sha256hex(canonicalJson(effectiveObligations.map(obligationRoundIdentity))),
   };
 }
 
@@ -812,10 +926,22 @@ export async function certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId: st
       )).for('update');
       const exact = (resourceKind: string, resourceId: string, localTuple: Record<string, unknown>) => obligations.some((row: typeof juicefsFilesystemRecoveryResourceObligations.$inferSelect) => row.resourceKind === resourceKind
         && row.resourceId === resourceId && canonicalJson(row.localTuple) === canonicalJson(localTuple));
-      const quotaTuple = (signal: JuicefsQuotaRecoverySignal) => ({ incidentId: signal.incidentId, previousRootGeneration: signal.previousRootGeneration, rootGeneration: signal.rootGeneration, agentGeneration: signal.agentGeneration, reportedVolumeGeneration: signal.volumeGeneration, reportedQuotaBytes: signal.quotaBytes, reportedInodeQuota: signal.inodeQuota });
+      const quotaTuple = quotaSignalTuple;
       const rootTuple = (signal: JuicefsRootRecoverySignal) => ({ incidentId: signal.incidentId, previousRootGeneration: signal.previousRootGeneration, rootGeneration: signal.rootGeneration, agentGeneration: signal.agentGeneration, volumeId: signal.volumeId, reportedVolumeGeneration: signal.volumeGeneration, attachmentId: signal.attachmentId, attachEpoch: signal.attachEpoch });
       const gitTuple = (signal: JuicefsGitQuotaRecoverySignal) => ({ incidentId: signal.incidentId, previousRootGeneration: signal.previousRootGeneration, rootGeneration: signal.rootGeneration, agentGeneration: signal.agentGeneration, projectId: signal.projectId, reportedProjectQuotaBytes: signal.projectQuotaBytes, reportedProjectInodeQuota: signal.projectInodeQuota, namespaceFingerprint: signal.namespaceFingerprint });
-      if (!input.quotaSignals.every((signal) => exact('volume_quota', signal.volumeId, quotaTuple(signal)))
+      const effectiveObligations = await effectiveRecoveryObligations(tx, epoch, [participant], obligations);
+      let exactQuotaSignals = true;
+      for (const signal of input.quotaSignals) {
+        if (exact('volume_quota', signal.volumeId, quotaTuple(signal))) continue;
+        const [volume] = await tx.select().from(volumes).where(and(
+          eq(volumes.id, signal.volumeId), eq(volumes.orgId, signal.organizationId),
+        )).limit(1);
+        if (!volume || !(await isCurrentConservativeQuotaEcho(tx, { epoch, participant, volume, signal }))) {
+          exactQuotaSignals = false;
+          break;
+        }
+      }
+      if (!exactQuotaSignals
         || !input.rootSignals.every((signal) => exact('root_transport', signal.attachmentId, rootTuple(signal)))
         || !input.gitSignals.every((signal) => exact('git_project_quota', signal.projectId, gitTuple(signal)))) return false;
       const declared = [
@@ -827,7 +953,7 @@ export async function certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId: st
       // durably, even if the host now omits terminal/acknowledged entries from
       // its current beat. An incomplete original manifest remains incomplete;
       // this certification never promotes it into physical-absence authority.
-      if (declared.some(([kind, complete, count]) => complete && obligations.filter((row: typeof juicefsFilesystemRecoveryResourceObligations.$inferSelect) => row.resourceKind === kind).length !== count)) return false;
+      if (declared.some(([kind, complete, count]) => complete && effectiveObligations.filter((row: typeof juicefsFilesystemRecoveryResourceObligations.$inferSelect) => row.resourceKind === kind).length !== count)) return false;
     }
     const updated = await tx.update(hosts).set({
       metadata: sql`jsonb_set(COALESCE(${hosts.metadata}, '{}'::jsonb), '{juicefsRecoveryIntake,completedToken}', to_jsonb(${token}::text), true)`,
@@ -1254,6 +1380,11 @@ export async function recordJuicefsQuotaRecoverySignals(hostId: string, signals:
         await markFilesystemEpochManual(tx, epoch.incidentId);
         return;
       }
+      // The host reports every durable local quota fence.  A fence created by
+      // our own all-volume conservative initializer is progress under the
+      // already-captured empty manifest, not a newly discovered physical
+      // source child.  Require the exact CP parent+receipt before omitting it.
+      if (await isCurrentConservativeQuotaEcho(tx, { epoch, participant, volume, signal })) return;
       const obligation = await captureJuicefsRecoveryResourceObligation(tx, {
         epoch, participant, resourceKind: 'volume_quota', resourceId: volume.id, organizationId: volume.orgId,
         canonicalDeclaration: { volumeGeneration: String(volume.generation), quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota, namespaceFingerprint: volume.storageConfigFingerprint },
