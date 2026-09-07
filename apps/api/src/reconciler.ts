@@ -34,7 +34,7 @@ import { reapExpiredHostCommands } from './hostCommandReaper';
 import { dispatchDeletedSandboxJuicefsDetaches } from './juicefsOperationRecovery';
 import { hasUnmaterializedCreateDependencies, safeUnmaterializedCreateResult } from './juicefsUnmaterializedCreate';
 import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsGitProjects, juicefsGitWorkspaces, juicefsGitCheckpoints, juicefsGitMerges } from './db/schema';
-import { sql, eq, and, or, inArray, isNull, type SQL } from 'drizzle-orm';
+import { sql, eq, and, or, inArray, isNull, ne, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -2431,11 +2431,33 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
       }
       if (row.kind === 'delete' && row.volume_id) {
         const expectedGeneration = Number(row.expected?.volumeGeneration);
+        const historicalTombstoneProof = row.payload?.historicalTombstoneProof === true;
         if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration <= 0) {
           await fenceLifecycleCompletion('delete operation is missing its volume generation fence');
           return;
         }
         if (done) {
+          if (historicalTombstoneProof) {
+            // This is proof for an already tombstoned legacy original
+            // operation, not a second delete. Keep every tombstone timestamp
+            // and projection untouched while CAS-binding completion to the
+            // same deleted resource generation.
+            const [owner] = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations)
+              .where(and(eq(juicefsVolumeOperations.volumeId, row.volume_id), ne(juicefsVolumeOperations.id, row.id),
+                inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']))).limit(1).for('update');
+            if (owner) { await fenceLifecycleCompletion('historical delete proof acquired a newer lifecycle owner'); return; }
+            const [tombstone] = await tx.select({ id: volumes.id }).from(volumes)
+              .where(and(eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+                eq(volumes.orgId, row.org_id), eq(volumes.state, 'deleted'), eq(volumes.generation, expectedGeneration),
+                eq(volumes.storageConfigFingerprint, String(row.payload?.namespaceFingerprint)),
+                isNull(volumes.snapshottingAt), isNull(volumes.juicefsQuotaRecoveryLeaseId), sql`${volumes.deletedAt} IS NOT NULL`)).limit(1).for('update');
+            if (!tombstone) {
+              await fenceLifecycleCompletion('historical delete proof no longer matches its tombstone');
+              return;
+            }
+            await finish('succeeded', null, safeResult);
+            return;
+          }
           // DESTROY(juicefs-volume-delete)
           const applied = await tx.update(volumes).set({ state: 'deleted', deletedAt: new Date(), deletionCompletedAt: new Date(), deletionError: null })
             .where(and(
@@ -2649,6 +2671,15 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
       .where(eq(volumeAttachments.id, row.attachment_id)).for('update');
     const [op] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
     if (!op || op.state !== 'uncertain' || op.manualRequiredAt || op.commandId !== row.command_id || op.hostId !== row.host_id) return;
+    const historicalTombstoneProof = op.kind === 'delete' && row.payload?.historicalTombstoneProof === true;
+    if (historicalTombstoneProof) {
+      const expected = (op.expected as Record<string, unknown> | null) ?? {};
+      const fingerprint = await readyJuicefsConfigFingerprint();
+      const [volume] = op.volumeId ? await tx.select().from(volumes).where(eq(volumes.id, op.volumeId)).limit(1).for('update') : [];
+      const [owner] = op.volumeId ? await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations)
+        .where(and(eq(juicefsVolumeOperations.volumeId, op.volumeId), ne(juicefsVolumeOperations.id, op.id), inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']))).limit(1).for('update') : [];
+      if (!fingerprint || !volume || owner || volume.orgId !== op.orgId || volume.driver !== 'juicefs' || !volume.deletedAt || volume.snapshottingAt || volume.juicefsQuotaRecoveryLeaseId || volume.storageConfigFingerprint !== fingerprint || String(volume.generation) !== String(expected.volumeGeneration) || row.payload?.organizationId !== op.orgId || row.payload?.volumeId !== op.volumeId || row.payload?.namespaceFingerprint !== fingerprint || String(row.payload?.volumeGeneration) !== String(expected.volumeGeneration)) return;
+    }
     let attachmentEpoch: number | null = null;
     let deletedDetachCleanup = false;
     let retainedDetachCleanup = false;
@@ -2735,6 +2766,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     const hostOperationId = typeof row.payload?.operationId === 'string' ? row.payload.operationId : row.id;
     const commandId = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: 'volume.juicefs_status', payload: {
       operationId: hostOperationId, kind: retainedCheckpointCancellation ? 'checkpoint_resume' : row.kind, ...(retainedDetachCleanup || retainedCheckpointCancellation ? { resumeManual: true } : {}), ...(deletedCheckpointWriter && !retainedCheckpointCancellation ? { checkpointDeletedAttachment: true } : {}),
+      ...(historicalTombstoneProof ? { resumeManual: true, historicalTombstoneProof: true, organizationId: op.orgId, volumeId: op.volumeId, volumeGeneration: (op.expected as Record<string, unknown>)?.volumeGeneration, namespaceFingerprint: row.payload.namespaceFingerprint } : {}),
       ...(retainedCheckpointCancellation ? { retainedCheckpointCancellation: true } : {}),
       ...(deletedDetachCleanup ? { deletedDetachCleanup: true } : {}),
       ...(retainedDetachCleanup ? { retainedDetachCleanup: true } : {}),

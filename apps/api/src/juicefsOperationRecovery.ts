@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
@@ -413,6 +413,19 @@ export async function resumeJuicefsOperation(operationId: string) {
       && receipt.operationId === operation.id && receipt.organizationId === operation.orgId
       && receipt.volumeId === operation.volumeId && receipt.attachmentId === operation.attachmentId
       && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
+    const historicalDeleteIntent = payload.operationId === operation.id && payload.organizationId === operation.orgId && payload.volumeId === operation.volumeId
+      && payload.namespaceFingerprint === fingerprint && String(payload.volumeGeneration) === String(expected.volumeGeneration);
+    const historicalManualDeleteStatus = command?.status === 'done' && command.op === 'volume.juicefs_status' && historicalDeleteIntent
+      && receipt.kind === 'delete' && receipt.commandOp === 'volume.juicefs_delete' && receipt.state === 'manual_required'
+      && receipt.resolution === 'attachment_transport' && receipt.result === undefined && receipt.operationId === operation.id
+      && receipt.organizationId === operation.orgId && receipt.volumeId === operation.volumeId
+      && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
+    const historicalFailedDeleteCommand = command?.status === 'failed' && command.op === 'volume.juicefs_delete' && historicalDeleteIntent
+      && Number.isSafeInteger(payload.quotaBytes) && (payload.quotaBytes as number) >= JUICEFS_GIB && (payload.quotaBytes as number) % JUICEFS_GIB === 0
+      && Number.isSafeInteger(payload.inodeQuota) && (payload.inodeQuota as number) > 0;
+    const historicalTombstoneDelete = operation.kind === 'delete' && operation.state === 'failed' && Boolean(volume?.deletedAt)
+      && (historicalManualDeleteStatus || historicalFailedDeleteCommand)
+      && !volume?.snapshottingAt && !volume?.juicefsQuotaRecoveryLeaseId;
     // A September legacy CP path recorded the parent detach as failed after
     // its authenticated status receipt had already fenced host cleanup as
     // manual_required. Its attachment is deliberately already tombstoned: a
@@ -441,14 +454,20 @@ export async function resumeJuicefsOperation(operationId: string) {
     const legacyIncompleteSucceededDetach = operation.state === 'succeeded' && operation.result === null
       && (exactManualDetachReceipt || exactStartedDetachReceipt);
     const retainedDetachRecovery = legacyManualDetach || legacyIncompleteSucceededDetach || exactFailedDetachCommand;
-    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota && !retainedDetachRecovery) {
+    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota && !retainedDetachRecovery && !historicalTombstoneDelete) {
       return refuse('juicefs_operation_not_manual', 'operation is not awaiting manual recovery');
     }
-    if (!volume || volume.driver !== 'juicefs' || (!retainedDetachRecovery && !retainedCheckpointResume && volume.deletedAt) || volume.orgId !== operation.orgId
+    if (!volume || volume.driver !== 'juicefs' || (!retainedDetachRecovery && !retainedCheckpointResume && !historicalTombstoneDelete && volume.deletedAt) || volume.orgId !== operation.orgId
       || volume.storageConfigFingerprint !== fingerprint || expected.volumeGeneration !== volume.generation) {
       return refuse('juicefs_operation_fence_changed', 'the original volume generation or filesystem no longer matches');
     }
     if (!operation.hostId) return refuse('juicefs_host_incompatible', 'operation has no original host');
+    if (historicalTombstoneDelete) {
+      const [owner] = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations)
+        .where(and(eq(juicefsVolumeOperations.volumeId, operation.volumeId!), ne(juicefsVolumeOperations.id, operation.id),
+          inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']))).limit(1).for('update');
+      if (owner) return refuse('juicefs_operation_fence_changed', 'another lifecycle operation owns this tombstoned volume');
+    }
     const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, operation.hostId), eq(hosts.state, 'ready'),
       sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`, juicefsRecoveryHostSqlGate(fingerprint))).limit(1);
     if (!host) return refuse('juicefs_host_incompatible', 'the original host must be fresh and enrolled in this filesystem');
@@ -544,11 +563,14 @@ export async function resumeJuicefsOperation(operationId: string) {
         };
       }
     } else if (operation.kind === 'delete') {
-      if (!command || volume.state !== 'deleting' || !volume.deletionStartedAt
+      if (historicalTombstoneDelete) {
+        statusPayload.historicalTombstoneProof = true;
+      } else if (!command || volume.state !== 'deleting' || !volume.deletionStartedAt
         || (command.op !== 'volume.juicefs_status' && payload.deleteLeaseId !== operation.id)) {
         return refuse('juicefs_operation_fence_changed', 'the original volume delete lease no longer matches');
+      } else {
+        statusPayload.deleteLeaseId = operation.id;
       }
-      statusPayload.deleteLeaseId = operation.id;
     } else {
       if (!command || !snapshot || snapshot.volumeId !== volume.id || snapshot.driver !== 'juicefs' || snapshot.deletedAt
         || snapshot.state !== 'deleting' || (command.op !== 'volume.juicefs_status' && payload.checkpointLeaseId !== operation.id)) {

@@ -7,6 +7,25 @@ import (
 	"testing"
 )
 
+func TestJuiceFSHistoricalTombstoneProofFailedAbsenceNeverCallsGenericReconstructor(t *testing.T) {
+	f := newJuiceFSDeleteFixture(t)
+	r := f.receipt()
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	old := juicefsStartedReceiptReconstructor
+	called := false
+	juicefsStartedReceiptReconstructor = func(juicefsOperationReceipt) (map[string]any, error) {
+		called = true
+		return nil, errors.New("generic reconstruction must not run")
+	}
+	t.Cleanup(func() { juicefsStartedReceiptReconstructor = old })
+	status, err := juicefsOperationStatusWithResume(juicefsOperationStatusRequest{OperationID: r.OperationID, ResumeManual: true, HistoricalTombstoneProof: true, Kind: r.Kind, OrganizationID: r.OrganizationID, VolumeID: r.VolumeID, VolumeGeneration: json.RawMessage(`3`), NamespaceFingerprint: r.NamespaceFingerprint})
+	if err != nil || called || status["state"] != "started" || f.deletes != 0 || f.flushes != 0 || f.removals != 0 {
+		t.Fatalf("failed tombstone proof crossed generic mutation path: status=%#v err=%v called=%v fixture=%+v", status, err, called, f)
+	}
+}
+
 func TestJuiceFSManualStatusRequiresExplicitExactRecoveryIdentity(t *testing.T) {
 	oldRoot, oldReconstructor := juicefsOperationStateRoot, juicefsStartedReceiptReconstructor
 	juicefsOperationStateRoot = t.TempDir()

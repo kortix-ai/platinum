@@ -198,6 +198,32 @@ func TestJuiceFSLegacyDeleteNeedsExplicitLeaseToResumeMutation(t *testing.T) {
 	}
 }
 
+func TestJuiceFSHistoricalTombstoneDeleteProofNeverMutates(t *testing.T) {
+	f := newJuiceFSDeleteFixture(t)
+	f.exists, f.quota, f.recoveryFenced = false, false, true
+	r := f.receipt()
+	r.State, r.Resolution = "started", ""
+	result, err := juicefsProveHistoricalTombstonedVolumeDelete(r)
+	if err != nil || result["deleted"] != true || f.preconditions != 0 || f.deletes != 0 || f.flushes != 0 || f.removals != 0 {
+		t.Fatalf("historical proof ran a delete effect: result=%+v err=%v fixture=%+v", result, err, f)
+	}
+	for name, mutate := range map[string]func(*juicefsDeleteFixture){
+		"directory_present": func(f *juicefsDeleteFixture) { f.exists = true },
+		"quota_present":     func(f *juicefsDeleteFixture) { f.quota = true },
+		"writer_present":    func(f *juicefsDeleteFixture) { f.writer = true },
+		"root_changed":      func(f *juicefsDeleteFixture) { f.rootChanged = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newJuiceFSDeleteFixture(t)
+			f.exists, f.quota, f.recoveryFenced = false, false, true
+			mutate(f)
+			if _, err := juicefsProveHistoricalTombstonedVolumeDelete(r); err == nil || f.deletes != 0 || f.flushes != 0 || f.removals != 0 {
+				t.Fatal("historical proof accepted missing evidence or ran a delete effect")
+			}
+		})
+	}
+}
+
 func TestJuiceFSDeleteNeverCompletesAcrossRootGenerationChange(t *testing.T) {
 	f := newJuiceFSDeleteFixture(t)
 	f.rootChanged = true

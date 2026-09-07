@@ -390,6 +390,79 @@ dbTest('retained detach permits only its immutable tombstone when the volume is 
   expect(after).toMatchObject({ state:'detached',detached_at:before.detached_at });
 });
 
+dbTest('historical tombstoned delete proves only its original failed command and preserves the tombstone', async () => {
+  const orgId = await org(), hostId = await host(), volumeId = await juicefsVolume(orgId), opId = uniq('jfop_historical_delete'), commandId = uniq('cmd_historical_delete');
+  await pg`UPDATE volumes SET state='deleted',deleted_at=now(),deletion_started_at=now(),deletion_completed_at=now(),deletion_error='old failure' WHERE id=${volumeId}`;
+  const [before] = await pg`SELECT state,deleted_at,deletion_started_at,deletion_completed_at,deletion_error FROM volumes WHERE id=${volumeId}`;
+  const payload = { operationId: opId, organizationId: orgId, volumeId, namespaceFingerprint: '0'.repeat(64), volumeGeneration: 1, quotaBytes: 2147483648, inodeQuota: 50000, deleteLeaseId: opId };
+  await pg`INSERT INTO host_commands (id,host_id,op,status,payload,error_message) VALUES (${commandId},${hostId},'volume.juicefs_delete','failed',${pg.json(payload)},'lost response')`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,host_id,command_id,kind,idempotency_key,request_hash,state,expected)
+           VALUES (${opId},${orgId},${volumeId},${hostId},${commandId},'delete',${uniq('idem')},${'e'.repeat(64)},'failed',${pg.json({ volumeId, priorState:'available', volumeGeneration:1 })})`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [dispatched] = await pg`SELECT command_id,state FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [proof] = await pg`SELECT op,payload FROM host_commands WHERE id=${dispatched.command_id}`;
+  expect(proof).toMatchObject({ op:'volume.juicefs_status', payload:{ operationId:opId,resumeManual:true,historicalTombstoneProof:true } });
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded',kind:'delete',commandOp:'volume.juicefs_delete',operationId:opId,organizationId:orgId,volumeId,volumeGeneration:1,namespaceFingerprint:'0'.repeat(64),result:{ volumeId,volumeGeneration:1,deleted:true } })} WHERE id=${dispatched.command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [operation] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [after] = await pg`SELECT state,deleted_at,deletion_started_at,deletion_completed_at,deletion_error FROM volumes WHERE id=${volumeId}`;
+  expect(operation.state).toBe('succeeded'); expect(after).toEqual(before);
+});
+
+dbTest('historical tombstoned delete cannot finalize after a newer owner appears', async () => {
+  const orgId = await org(), hostId = await host(), volumeId = await juicefsVolume(orgId), opId = uniq('jfop_historical_race'), commandId = uniq('cmd_historical_race');
+  await pg`UPDATE volumes SET state='deleted',deleted_at=now() WHERE id=${volumeId}`;
+  const [before] = await pg`SELECT state,deleted_at,deletion_started_at,deletion_completed_at,deletion_error FROM volumes WHERE id=${volumeId}`;
+  const payload = { operationId: opId, organizationId: orgId, volumeId, namespaceFingerprint: '0'.repeat(64), volumeGeneration: 1, quotaBytes: 2147483648, inodeQuota: 50000, deleteLeaseId: opId };
+  await pg`INSERT INTO host_commands (id,host_id,op,status,payload) VALUES (${commandId},${hostId},'volume.juicefs_delete','failed',${pg.json(payload)})`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,host_id,command_id,kind,idempotency_key,request_hash,state,expected) VALUES (${opId},${orgId},${volumeId},${hostId},${commandId},'delete',${uniq('idem')},${'2'.repeat(64)},'failed',${pg.json({ volumeId, priorState:'available', volumeGeneration:1 })})`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [dispatched] = await pg`SELECT command_id FROM juicefs_volume_operations WHERE id=${opId}`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,kind,idempotency_key,request_hash,state) VALUES (${uniq('jfop_new_owner')},${orgId},${volumeId},'delete',${uniq('idem')},${'3'.repeat(64)},'pending')`;
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded',kind:'delete',commandOp:'volume.juicefs_delete',operationId:opId,organizationId:orgId,volumeId,volumeGeneration:1,namespaceFingerprint:'0'.repeat(64),result:{ volumeId,volumeGeneration:1,deleted:true } })} WHERE id=${dispatched.command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [operation] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [after] = await pg`SELECT state,deleted_at,deletion_started_at,deletion_completed_at,deletion_error FROM volumes WHERE id=${volumeId}`;
+  expect(operation.state).not.toBe('succeeded'); expect(after).toEqual(before);
+});
+
+dbTest('historical tombstoned delete lost response reissues the same proof tuple', async () => {
+  const orgId = await org(), hostId = await host(), volumeId = await juicefsVolume(orgId), opId = uniq('jfop_historical_replay'), commandId = uniq('cmd_historical_replay');
+  await pg`UPDATE volumes SET state='deleted',deleted_at=now() WHERE id=${volumeId}`;
+  const [before] = await pg`SELECT state,deleted_at,deletion_started_at,deletion_completed_at,deletion_error FROM volumes WHERE id=${volumeId}`;
+  const payload = { operationId: opId, organizationId: orgId, volumeId, namespaceFingerprint: '0'.repeat(64), volumeGeneration: 1, quotaBytes: 2147483648, inodeQuota: 50000, deleteLeaseId: opId };
+  await pg`INSERT INTO host_commands (id,host_id,op,status,payload) VALUES (${commandId},${hostId},'volume.juicefs_delete','failed',${pg.json(payload)})`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,host_id,command_id,kind,idempotency_key,request_hash,state,expected) VALUES (${opId},${orgId},${volumeId},${hostId},${commandId},'delete',${uniq('idem')},${'4'.repeat(64)},'failed',${pg.json({ volumeId, priorState:'available', volumeGeneration:1 })})`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [first] = await pg`SELECT command_id FROM juicefs_volume_operations WHERE id=${opId}`;
+  await pg`UPDATE host_commands SET status='timeout' WHERE id=${first.command_id}`;
+  await pg`UPDATE juicefs_volume_operations SET state='uncertain',updated_at=now()-interval '20 seconds' WHERE id=${opId}`;
+  await replayUncertainJuicefsOperations();
+  const [replayed] = await pg`SELECT command_id FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [proof] = await pg`SELECT op,payload FROM host_commands WHERE id=${replayed.command_id}`;
+  expect(proof).toMatchObject({ op:'volume.juicefs_status', payload:{ operationId:opId,kind:'delete',resumeManual:true,historicalTombstoneProof:true,organizationId:orgId,volumeId,volumeGeneration:1,namespaceFingerprint:'0'.repeat(64) } });
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded',kind:'delete',commandOp:'volume.juicefs_delete',operationId:opId,organizationId:orgId,volumeId,volumeGeneration:1,namespaceFingerprint:'0'.repeat(64),result:{ volumeId,volumeGeneration:1,deleted:true } })} WHERE id=${replayed.command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [operation] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${opId}`;
+  const [after] = await pg`SELECT state,deleted_at,deletion_started_at,deletion_completed_at,deletion_error FROM volumes WHERE id=${volumeId}`;
+  expect(operation.state).toBe('succeeded'); expect(after).toEqual(before);
+});
+
+for (const changed of ['host', 'org', 'namespace', 'owner'] as const) dbTest(`historical tombstoned delete refuses changed ${changed}`, async () => {
+  const orgId = await org(), hostId = await host(), volumeId = await juicefsVolume(orgId), opId = uniq('jfop_historical_negative'), commandId = uniq('cmd_historical_negative');
+  await pg`UPDATE volumes SET state='deleted',deleted_at=now() WHERE id=${volumeId}`;
+  const payload = { operationId: opId, organizationId: orgId, volumeId, namespaceFingerprint: '0'.repeat(64), volumeGeneration: 1, quotaBytes: 2147483648, inodeQuota: 50000, deleteLeaseId: opId };
+  await pg`INSERT INTO host_commands (id,host_id,op,status,payload) VALUES (${commandId},${hostId},'volume.juicefs_delete','failed',${pg.json(payload)})`;
+  await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,host_id,command_id,kind,idempotency_key,request_hash,state,expected) VALUES (${opId},${orgId},${volumeId},${hostId},${commandId},'delete',${uniq('idem')},${'f'.repeat(64)},'failed',${pg.json({ volumeId, priorState:'available', volumeGeneration:1 })})`;
+  if (changed === 'host') await pg`UPDATE host_commands SET host_id=${await host()} WHERE id=${commandId}`;
+  if (changed === 'org') await pg`UPDATE host_commands SET payload=${pg.json({ ...payload, organizationId:'org_other' })} WHERE id=${commandId}`;
+  if (changed === 'namespace') await pg`UPDATE host_commands SET payload=${pg.json({ ...payload, namespaceFingerprint:'f'.repeat(64) })} WHERE id=${commandId}`;
+  if (changed === 'owner') await pg`INSERT INTO juicefs_volume_operations (id,org_id,volume_id,kind,idempotency_key,request_hash,state) VALUES (${uniq('jfop_owner')},${orgId},${volumeId},'delete',${uniq('idem')},${'1'.repeat(64)},'pending')`;
+  expect((await call(`/juicefs/operations/${opId}/resolve`, { body:{ action:'resume' } })).status).toBe(409);
+  const [op] = await pg`SELECT state,command_id FROM juicefs_volume_operations WHERE id=${opId}`;
+  expect(op).toMatchObject({ state:'failed',command_id:commandId });
+});
+
 dbTest('contradictory retained detach success never terminalizes its tombstone', async () => {
   const f = await retainedFailedStartDetachFixture();
   expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);

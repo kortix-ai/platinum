@@ -123,7 +123,9 @@ func TestJuiceFSClosureHistoricalRetirementSkipsOnlyProvenRetainedNoFreezeQuiesc
 		t.Fatalf("reader-side retained exclusion mutated original receipt: %#v, %v", got, err)
 	}
 	other := juicefsOperationReceipt{OperationID: "op_retire_other", Kind: "unknown", CommandOp: "volume.juicefs_unknown", State: "started"}
-	if err := juicefsWriteOperationReceipt(other); err != nil {
+	// This is deliberately an unresolved journal, not a completion receipt.
+	// Completion receipt writes only admit succeeded operations with a result.
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(other.OperationID), other); err != nil {
 		t.Fatal(err)
 	}
 	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {

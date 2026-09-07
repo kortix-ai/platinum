@@ -32,6 +32,7 @@ type juicefsOperationStatusRequest struct {
 	QuiesceOperationID           string          `json:"quiesceOperationId"`
 	SnapshotID                   string          `json:"snapshotId"`
 	DeleteLeaseID                string          `json:"deleteLeaseId"`
+	HistoricalTombstoneProof     bool            `json:"historicalTombstoneProof"`
 	QuotaRepairLeaseID           string          `json:"quotaRepairLeaseId"`
 	// Transport-closure commands use originalIncidentId so a status lookup
 	// cannot accidentally borrow an unrelated generic incidentId field.
@@ -109,8 +110,43 @@ func juicefsOperationStatusWithResume(p juicefsOperationStatusRequest) (map[stri
 	if p.CheckpointProtocolVersion != r.CheckpointProtocolVersion {
 		return nil, errors.New("JuiceFS manual recovery checkpoint protocol differs from its receipt")
 	}
-	if err != nil || p.OperationID != r.OperationID || p.Kind == "" || p.Kind != r.Kind || p.OrganizationID == "" || p.OrganizationID != r.OrganizationID || p.VolumeID == "" || p.VolumeID != r.VolumeID || p.NamespaceFingerprint == "" || p.NamespaceFingerprint != r.NamespaceFingerprint || generation != r.VolumeGeneration || p.AttachmentID != r.AttachmentID || p.AttachEpoch != r.AttachEpoch || p.CheckpointLeaseID != r.CheckpointLeaseID || p.QuiesceOperationID != r.QuiesceOperationID || p.QuotaRepairLeaseID != r.QuotaRepairLeaseID || p.SnapshotID != r.SnapshotID {
+	if err != nil || p.OperationID != r.OperationID || p.Kind == "" || p.Kind != r.Kind || p.OrganizationID == "" || p.OrganizationID != r.OrganizationID || p.VolumeID == "" || p.VolumeID != r.VolumeID || p.NamespaceFingerprint == "" || p.NamespaceFingerprint != r.NamespaceFingerprint || generation != r.VolumeGeneration || p.AttachmentID != r.AttachmentID || p.AttachEpoch != r.AttachEpoch || p.CheckpointLeaseID != r.CheckpointLeaseID || p.QuiesceOperationID != r.QuiesceOperationID || p.QuotaRepairLeaseID != r.QuotaRepairLeaseID || p.SnapshotID != r.SnapshotID || (p.HistoricalTombstoneProof && p.DeleteLeaseID != "") {
 		return nil, errors.New("JuiceFS manual recovery identity does not match its receipt")
+	}
+	if p.HistoricalTombstoneProof {
+		if r.CommandOp != "volume.juicefs_delete" || r.Kind != "delete" {
+			return nil, errors.New("JuiceFS historical delete proof receipt is not an exact unresolved delete")
+		}
+		if r.State == "succeeded" && juicefsHistoricalDeleteProofResultValid(r.Result, r) {
+			return map[string]any{"operationId": r.OperationID, "kind": r.Kind, "state": r.State, "commandOp": r.CommandOp, "volumeId": r.VolumeID, "organizationId": r.OrganizationID, "volumeGeneration": r.VolumeGeneration, "namespaceFingerprint": r.NamespaceFingerprint, "result": r.Result}, nil
+		}
+		if (r.State != "started" && r.State != "manual_required") || (r.State == "manual_required" && r.Resolution != "attachment_transport") || r.Result != nil {
+			return nil, errors.New("JuiceFS historical delete proof receipt is not an exact unresolved delete")
+		}
+		result, reconstructErr := juicefsProveHistoricalTombstonedVolumeDelete(r)
+		if reconstructErr == nil {
+			completed := r
+			completed.State, completed.Result, completed.Resolution = "succeeded", result, ""
+			if err := juicefsWriteOperationReceipt(completed); err != nil {
+				return nil, errors.New("JuiceFS manual recovery completion receipt is unavailable")
+			}
+		} else {
+			juicefsLogManualRecoveryFailure(r.OperationID, r.Kind, juicefsRecoveryFailurePhase(reconstructErr))
+		}
+		// Generic status may reconstruct a started delete and has mutation
+		// authority. This selector returns only its own durable proof receipt.
+		current := r
+		if reconstructErr == nil {
+			current.State, current.Result, current.Resolution = "succeeded", result, ""
+		}
+		status := map[string]any{"operationId": current.OperationID, "kind": current.Kind, "state": current.State, "commandOp": current.CommandOp, "volumeId": current.VolumeID, "organizationId": current.OrganizationID, "volumeGeneration": current.VolumeGeneration, "namespaceFingerprint": current.NamespaceFingerprint}
+		if current.State == "succeeded" {
+			status["result"] = current.Result
+		}
+		if current.State == "manual_required" {
+			status["resolution"] = current.Resolution
+		}
+		return status, nil
 	}
 	if r.State != "manual_required" {
 		return juicefsOperationStatus(p.OperationID)

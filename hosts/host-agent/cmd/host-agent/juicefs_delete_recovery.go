@@ -310,6 +310,66 @@ func juicefsReconstructVolumeDelete(r juicefsOperationReceipt) (map[string]any, 
 	return map[string]any{"volumeId": r.VolumeID, "volumeGeneration": r.VolumeGeneration, "deleted": true}, nil
 }
 
+// juicefsProveHistoricalTombstonedVolumeDelete is deliberately proof-only.
+// It serves an already tombstoned CP volume whose original manual receipt
+// survived an old response loss; it cannot create a delete lease or repeat a
+// flush, quota mutation, directory removal, cache eviction, or progress write.
+func juicefsProveHistoricalTombstonedVolumeDelete(r juicefsOperationReceipt) (map[string]any, error) {
+	if juicefsOperationReceiptStateValid(r, r.OperationID) != nil || r.Kind != "delete" || r.CommandOp != "volume.juicefs_delete" ||
+		(r.State != "started" && r.State != "manual_required") || (r.State == "manual_required" && r.Resolution != "attachment_transport") || r.Result != nil {
+		return nil, errors.New("JuiceFS historical delete proof receipt is not exact")
+	}
+	p := juicefsDeleteRequestFromReceipt(r)
+	if p.validated(false) != nil {
+		return nil, errors.New("JuiceFS historical delete proof identity is invalid")
+	}
+	unlock := juicefsAttachmentLock("volume-delete/" + p.VolumeID)
+	defer unlock()
+	if progressErr := juicefsHistoricalDeleteProgressMatches(p); progressErr != nil {
+		return nil, progressErr
+	}
+	runtime := juicefsDeleteRuntimeOperations
+	c, err := runtime.namespace(p, true)
+	if err != nil {
+		return nil, err
+	}
+	before, err := runtime.rootGeneration(c)
+	if err != nil {
+		return nil, errors.New("JuiceFS historical delete proof root generation is unavailable")
+	}
+	if err := runtime.fences(c, p); err != nil {
+		return nil, err
+	}
+	absent, err := runtime.absent(c, p)
+	if err != nil || !absent {
+		return nil, errors.New("JuiceFS historical delete proof cannot prove canonical directory absence")
+	}
+	if err := runtime.quotaRemoved(c, p); err != nil {
+		return nil, errors.New("JuiceFS historical delete proof cannot prove quota absence")
+	}
+	after, err := runtime.rootGeneration(c)
+	if err != nil || after != before {
+		return nil, errors.New("JuiceFS historical delete proof root generation changed")
+	}
+	return map[string]any{"volumeId": r.VolumeID, "volumeGeneration": r.VolumeGeneration, "deleted": true}, nil
+}
+
+func juicefsHistoricalDeleteProgressMatches(p juicefsVolumeRequest) error {
+	var progress juicefsDeleteProgress
+	err := readJuiceFSJSON(juicefsDeleteProgressPath(p.OperationID), &progress)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !juicefsDeleteProgressMatches(progress, p) || (progress.Stage != "prepared" && progress.Stage != "quota_removed" && progress.Stage != "complete") {
+		return errors.New("JuiceFS historical delete proof progress identity is not exact")
+	}
+	return nil
+}
+
+func juicefsHistoricalDeleteProofResultValid(result map[string]any, r juicefsOperationReceipt) bool {
+	return result != nil && result["deleted"] == true && result["volumeId"] == r.VolumeID && result["volumeGeneration"] == r.VolumeGeneration
+}
+
 func juicefsResumeManualVolumeDelete(r juicefsOperationReceipt, deleteLeaseID string) (map[string]any, error) {
 	p := juicefsDeleteRequestFromReceipt(r)
 	p.DeleteLeaseID = deleteLeaseID
