@@ -601,6 +601,10 @@ function participantMatchesIncident(row: typeof juicefsFilesystemRecoveryPartici
  * the host's mutable metadata timestamps: an older handler may certify only
  * the token it observed, never a newer heartbeat it did not persist. */
 export type JuicefsFilesystemRecoveryHeartbeatIntake = {
+  // This distinguishes an explicit healthy `null` from an older agent that
+  // omitted the envelope. Both decode to incident:null, but only the former
+  // is a fresh authenticated recovery witness.
+  rootIncidentReported: boolean;
   incident: JuicefsFilesystemRecoveryIncident | null;
   quotaSignals: JuicefsQuotaRecoverySignal[];
   rootSignals: JuicefsRootRecoverySignal[];
@@ -610,6 +614,7 @@ export type JuicefsFilesystemRecoveryHeartbeatIntake = {
 
 export function juicefsFilesystemRecoveryHeartbeatIntakeToken(input: JuicefsFilesystemRecoveryHeartbeatIntake): string {
   return sha256hex(canonicalJson({
+    rootIncidentReported: input.rootIncidentReported,
     incident: input.incident,
     quotaSignals: input.quotaSignals,
     rootSignals: input.rootSignals,
@@ -661,9 +666,9 @@ async function recoveryRoundSnapshot(tx: any, epoch: typeof juicefsFilesystemRec
     const incident = observation?.incident;
     if (member.state !== 'ready' || !member.lastHeartbeat || member.lastHeartbeat.getTime() <= freshAfter
       || !Number.isFinite(observedAt.getTime()) || observedAt.getTime() <= freshAfter || observedAt.getTime() > Date.now()
-      || typeof reported !== 'boolean' || (reported ? !validFilesystemIncident(incident as JuicefsFilesystemRecoveryIncident) : incident !== null)) return null;
+      || reported !== true || (incident !== null && !validFilesystemIncident(incident as JuicefsFilesystemRecoveryIncident))) return null;
     const semanticIncident = incident as Record<string, unknown> | null;
-    if (reported) {
+    if (incident !== null) {
       const local = incident as JuicefsFilesystemRecoveryIncident;
       const matching = participants.some((participant: typeof juicefsFilesystemRecoveryParticipants.$inferSelect) => participant.hostId === member.id
         && participantMatchesIncident(participant, local));
@@ -780,7 +785,7 @@ function matchingHeartbeatChildDeclarations(input: JuicefsFilesystemRecoveryHear
  * It proves declared CP rows, not an unreported physical inventory. */
 export async function certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId: string, input: JuicefsFilesystemRecoveryHeartbeatIntake): Promise<boolean> {
   const token = juicefsFilesystemRecoveryHeartbeatIntakeToken(input);
-  if (!matchingHeartbeatChildDeclarations(input)) return false;
+  if (!input.rootIncidentReported || !matchingHeartbeatChildDeclarations(input)) return false;
   return db.transaction(async (tx) => {
     // Match sealing's global epoch -> enrolled host order.  Taking the host
     // first here used to form host -> epoch against seal's epoch -> host.
@@ -790,7 +795,7 @@ export async function certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId: st
     const metadata = (host?.metadata ?? {}) as Record<string, unknown>;
     const intake = metadata.juicefsRecoveryIntake as Record<string, unknown> | undefined;
     const observation = metadata.juicefsRootRecoveryObservation as Record<string, unknown> | undefined;
-    if (intake?.token !== token || observation?.reported !== (input.incident !== null)
+    if (intake?.token !== token || observation?.reported !== input.rootIncidentReported
       || canonicalJson(observation?.incident ?? null) !== canonicalJson(input.incident)) return false;
     if (input.incident) {
       if (!epoch) return false;

@@ -26,15 +26,15 @@ function incident(incidentId: string) {
   return { incidentId, previousRootGeneration:'10', rootGeneration:'11', agentGeneration:'12', quotaRecoveryManifestComplete:true, rootTransportRecoveryManifestComplete:true, gitQuotaRecoveryManifestComplete:true, quotaRecoveryCount:0, rootTransportRecoveryCount:0, gitQuotaRecoveryCount:0, quotaRecoveryDigest:digest(1), rootTransportRecoveryDigest:digest(2), gitQuotaRecoveryDigest:digest(3) };
 }
 async function heartbeat(hostId: string, value: ReturnType<typeof incident> | null) {
-  const intake = { incident:value, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false };
+  const intake = { rootIncidentReported:true, incident:value, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false };
   const metadata: Record<string, unknown> = {
-    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:value !== null, incident:value },
+    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:true, incident:value },
     juicefsRecoveryIntake: { token:juicefsFilesystemRecoveryHeartbeatIntakeToken(intake), completedToken:null },
   };
   await pg`UPDATE hosts SET metadata=${pg.json(metadata as any)},last_heartbeat=now(),state='ready' WHERE id=${hostId}`;
 }
 async function certify(hostId: string, value: ReturnType<typeof incident> | null) {
-  return certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId, { incident:value, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false });
+  return certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId, { rootIncidentReported:true, incident:value, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false });
 }
 async function sqlRejects(query: Promise<unknown>) {
   let rejected = false;

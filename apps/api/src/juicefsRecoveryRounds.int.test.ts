@@ -30,16 +30,16 @@ function incident(incidentId: string, generation = ['10', '11', '12']) {
 }
 
 async function observation(hostId: string, value: ReturnType<typeof incident> | null | undefined) {
-  const intake = { incident:value ?? null, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false };
+  const intake = { rootIncidentReported:value !== undefined, incident:value ?? null, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false };
   const root: Record<string, unknown> = value === undefined ? {} : {
-    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:value !== null, incident:value },
+    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:true, incident:value },
   };
   root.juicefsRecoveryIntake = { token:juicefsFilesystemRecoveryHeartbeatIntakeToken(intake), completedToken:null };
   await pg`UPDATE hosts SET metadata=${pg.json(root as any)}, last_heartbeat=now(), state='ready' WHERE id=${hostId}`;
 }
 
 const certifyObservation = (hostId: string, value: ReturnType<typeof incident> | null | undefined) =>
-  certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId, { incident:value ?? null, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false });
+  certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostId, { rootIncidentReported:value !== undefined, incident:value ?? null, quotaSignals:[], rootSignals:[], gitSignals:[], gitManifestComplete:false });
 
 async function reset() {
   await pg`DELETE FROM juicefs_filesystem_recovery_round_observations`;
@@ -76,6 +76,7 @@ dbTest('A complete / B pending observation cannot seal or begin root work', asyn
   await observation(hostB, undefined); // omitted heartbeat recovery answer is unknown, not healthy
   await recordJuicefsFilesystemRecoveryIncident(hostA, a);
   expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, undefined)).toBe(false);
   expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(0);
   const rounds = await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`;
   expect(rounds).toHaveLength(0);
@@ -88,16 +89,15 @@ dbTest('A complete / B pending observation cannot seal or begin root work', asyn
   expect(round!.work_issued_at).not.toBeNull();
 });
 
-dbTest('a null incident in a reported legacy heartbeat is refused without aborting reconciliation', async () => {
+dbTest('an explicit healthy null incident is certified and seals with the source witness', async () => {
   await reset();
-  const a = incident(id('null_guard'));
+  const a = incident(id('healthy_null'));
   await observation(hostA, a);
-  await pg`UPDATE hosts SET metadata=${pg!.json({
-    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:true, incident:null },
-  })}, last_heartbeat=now(), state='ready' WHERE id=${hostB}`;
+  await observation(hostB, null);
   await recordJuicefsFilesystemRecoveryIncident(hostA, a);
-  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
-  expect(await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`).toHaveLength(0);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
 });
 
 dbTest('null quota, root, and Git declarations are refused without throwing', async () => {
@@ -106,9 +106,9 @@ dbTest('null quota, root, and Git declarations are refused without throwing', as
   await observation(hostA, a);
   await recordJuicefsFilesystemRecoveryIncident(hostA, a);
   for (const malformed of [
-    { incident:a, quotaSignals:[null], rootSignals:[], gitSignals:[], gitManifestComplete:false },
-    { incident:a, quotaSignals:[], rootSignals:[null], gitSignals:[], gitManifestComplete:false },
-    { incident:a, quotaSignals:[], rootSignals:[], gitSignals:[null], gitManifestComplete:false },
+    { rootIncidentReported:true, incident:a, quotaSignals:[null], rootSignals:[], gitSignals:[], gitManifestComplete:false },
+    { rootIncidentReported:true, incident:a, quotaSignals:[], rootSignals:[null], gitSignals:[], gitManifestComplete:false },
+    { rootIncidentReported:true, incident:a, quotaSignals:[], rootSignals:[], gitSignals:[null], gitManifestComplete:false },
   ]) expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, malformed as any)).toBe(false);
 });
 

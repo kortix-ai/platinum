@@ -86,9 +86,9 @@ function incident(incidentId: string) {
 }
 
 async function heartbeat(hostId: string, value: ReturnType<typeof incident> | null) {
-  const intake = { incident: value, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
+  const intake = { rootIncidentReported: true, incident: value, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
   const metadata = {
-    juicefsRootRecoveryObservation: { observedAt: new Date().toISOString(), reported: value !== null, incident: value },
+    juicefsRootRecoveryObservation: { observedAt: new Date().toISOString(), reported: true, incident: value },
     juicefsRecoveryIntake: { token: juicefsFilesystemRecoveryHeartbeatIntakeToken(intake), completedToken: null },
   };
   await pg!`UPDATE hosts SET metadata=${pg!.json(metadata)},last_heartbeat=now(),state='ready' WHERE id=${hostId}`;
@@ -102,10 +102,10 @@ async function prepareCertifiedRecoveryParent(): Promise<void> {
   await heartbeat(hostB, null);
   await recordJuicefsFilesystemRecoveryIncident(hostA, local);
   expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, {
-    incident: local, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false,
+    rootIncidentReported: true, incident: local, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false,
   })).toBe(true);
   expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostB, {
-    incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false,
+    rootIncidentReported: true, incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false,
   })).toBe(true);
   expect(await sealJuicefsFilesystemRecoveryRound()).toBe(true);
   const [round] = await pg!`SELECT id,global_incident_id,recovery_lease_id,

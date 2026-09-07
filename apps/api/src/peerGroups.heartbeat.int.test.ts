@@ -192,12 +192,22 @@ dbTest('the withdrawal preserves unrelated metadata while recording legacy recov
   expect(observation.reported).toBe(false);
   expect(observation.incident).toBeNull();
   expect(Number.isFinite(Date.parse(observation.observedAt))).toBe(true);
-  // Every authenticated heartbeat persists the exact bounded intake it just
-  // certified. Legacy omission is an explicit no-incident intake, not an
-  // absent/healthy shortcut; both tokens must bind that same canonical view.
-  const intake = { incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
+  // Omission is explicitly unknown, not a healthy no-incident witness. It
+  // remains recorded for diagnostics, but may never complete the intake.
+  const intake = { rootIncidentReported: false, incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
   const token = juicefsFilesystemRecoveryHeartbeatIntakeToken(intake);
-  expect(juicefsRecoveryIntake).toEqual({ token, completedToken: token });
+  expect(juicefsRecoveryIntake).toEqual({ token, completedToken: null });
+});
+
+dbTest('an explicit null root incident is a certified healthy recovery witness', async () => {
+  const { status } = await beat(hostId, { juicefsRootRecoveryIncident: null });
+  expect(status).toBe(200);
+  const [row] = await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`;
+  const metadata = (row as any).metadata;
+  expect(metadata.juicefsRootRecoveryObservation).toMatchObject({ reported: true, incident: null });
+  const intake = { rootIncidentReported: true, incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
+  const token = juicefsFilesystemRecoveryHeartbeatIntakeToken(intake);
+  expect(metadata.juicefsRecoveryIntake).toEqual({ token, completedToken: token });
 });
 
 dbTest('and the statement itself carries the existence guard', async () => {

@@ -1955,6 +1955,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // explicit no-incident report. Omission is unknown, not healthy. Commit it
     // with this heartbeat's capability before intake takes the epoch lock.
     const recoveryIntake: JuicefsFilesystemRecoveryHeartbeatIntake = {
+      rootIncidentReported: body.juicefsRootRecoveryIncident !== undefined,
       incident: body.juicefsRootRecoveryIncident ?? null,
       quotaSignals: (body.juicefsQuotaRecovery ?? []) as JuicefsQuotaRecoverySignal[],
       rootSignals: (body.juicefsRootRecovery ?? []) as JuicefsRootRecoverySignal[],
