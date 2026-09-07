@@ -81,7 +81,8 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
       continue;
     }
     expect(parsed.juicefsTransportClosureV).toBe(1);
-    expect(parsed.juicefsTransportClosure?.state ?? null).toBe(name === 'inactive' ? null : name);
+    const expectedState: 'proved' | 'released' | null = name === 'inactive' ? null : name === 'proved' ? 'proved' : 'released';
+    expect(parsed.juicefsTransportClosure?.state ?? null).toBe(expectedState);
     if (name === 'inactive') expect(parsed.juicefsTransportClosure?.activeFence).toBe(false);
   }
 

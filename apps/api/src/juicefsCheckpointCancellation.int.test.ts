@@ -87,7 +87,9 @@ function app() {
   return app;
 }
 
-async function seedRetainedLegacyCheckpoint(mutateReceipt?: (receipt: Record<string, unknown>) => void) {
+type CheckpointStatusReceipt = Record<string, postgres.JSONValue>;
+
+async function seedRetainedLegacyCheckpoint(mutateReceipt?: (receipt: CheckpointStatusReceipt) => void) {
   const seeded = await seedCheckpoint(true, true);
   const detachId = unique('retained_detach'), detachCommandId = unique('retained_detach_cmd');
   await pg`UPDATE volumes SET deleted_at=now(),snapshotting_at=NULL,snapshot_operation=NULL,snapshot_operation_id=NULL,snapshot_operation_run_id=NULL WHERE id=${seeded.volumeId}`;
@@ -95,7 +97,7 @@ async function seedRetainedLegacyCheckpoint(mutateReceipt?: (receipt: Record<str
   await pg`UPDATE sandboxes SET state='failed-start',deleted_at=NULL WHERE id=${sandboxId}`;
   await pg`UPDATE juicefs_volume_operations SET state='failed',command_id=NULL WHERE id=${seeded.parentId}`;
   await pg`UPDATE juicefs_volume_operations SET state='failed' WHERE id=${seeded.childId}`;
-  const receipt: Record<string, unknown> = { operationId: seeded.childId, commandOp:'volume.juicefs_checkpoint_quiesce',state:'manual_required',resolution:'attachment_transport',
+  const receipt: CheckpointStatusReceipt = { operationId: seeded.childId, commandOp:'volume.juicefs_checkpoint_quiesce',state:'manual_required',resolution:'attachment_transport',
     organizationId:orgId,volumeId:seeded.volumeId,attachmentId:seeded.attachmentId,volumeGeneration:1,attachEpoch:1,
     namespaceFingerprint:fingerprint,checkpointLeaseId:seeded.parentId };
   mutateReceipt?.(receipt);
@@ -192,12 +194,12 @@ for (const omitted of [['attachEpoch', 'checkpointLeaseId'], ['attachEpoch'], ['
 });
 
 for (const [name, mutate] of [
-  ['null epoch', (r: Record<string, unknown>) => { r.attachEpoch = null; }],
-  ['array epoch', (r: Record<string, unknown>) => { r.attachEpoch = [1]; }],
-  ['boolean epoch', (r: Record<string, unknown>) => { r.attachEpoch = true; }],
-  ['wrong epoch', (r: Record<string, unknown>) => { r.attachEpoch = 2; }],
-  ['null lease', (r: Record<string, unknown>) => { r.checkpointLeaseId = null; }],
-  ['wrong lease', (r: Record<string, unknown>) => { r.checkpointLeaseId = 'other_lease'; }],
+  ['null epoch', (r: CheckpointStatusReceipt) => { r.attachEpoch = null; }],
+  ['array epoch', (r: CheckpointStatusReceipt) => { r.attachEpoch = [1]; }],
+  ['boolean epoch', (r: CheckpointStatusReceipt) => { r.attachEpoch = true; }],
+  ['wrong epoch', (r: CheckpointStatusReceipt) => { r.attachEpoch = 2; }],
+  ['null lease', (r: CheckpointStatusReceipt) => { r.checkpointLeaseId = null; }],
+  ['wrong lease', (r: CheckpointStatusReceipt) => { r.checkpointLeaseId = 'other_lease'; }],
 ] as const) dbTest(`retained legacy checkpoint rejects explicit ${name}`, async () => {
   const seeded = await seedRetainedLegacyCheckpoint(mutate);
   const [before] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${seeded.attachmentId}`;
