@@ -33,7 +33,7 @@ afterAll(async () => {
 });
 
 dbTest('three requests become one sandbox.requests event of quantity 3 at the configured unit price', async () => {
-  bumpRequests(sbxId); bumpRequests(sbxId); bumpRequests(sbxId);
+  bumpRequests(sbxId, orgId); bumpRequests(sbxId, orgId); bumpRequests(sbxId, orgId);
   expect(pendingRequests().get(sbxId)).toBe(3);
   const written = await flushRequestUsage();
   expect(written).toEqual([{ sandboxId: sbxId, quantity: 3 }]);
@@ -52,6 +52,7 @@ dbTest('the sandbox usage view shows the requests and their cost', async () => {
   const u = await getSandboxUsage(orgId, sbxId);
   expect(u.requests).toBe(3);
   expect(u.cost_breakdown_usd.requests).toBeCloseTo(21 / 1_000_000, 9);
+  expect(u.cost_usd).toBeCloseTo(21 / 1_000_000, 9);
 });
 
 dbTest('and the usage time series carries them per bucket — the dashboard chart has a Requests metric to draw', async () => {
@@ -63,14 +64,15 @@ dbTest('and the usage time series carries them per bucket — the dashboard char
 dbTest('with billing disabled nothing accumulates — not even in memory, so re-enabling cannot bill the gap', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'requestMeter.int');
   try {
-    bumpRequests(sbxId); bumpRequests(sbxId);
+    bumpRequests(sbxId, orgId); bumpRequests(sbxId, orgId);
     expect(pendingRequests().get(sbxId)).toBeUndefined();
     expect(await flushRequestUsage()).toEqual([]);
   } finally { await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.int'); }
   expect((await rows()).length).toBe(1);                      // still only the earlier event
 });
 
-dbTest('a sandbox that does not exist bills no one', async () => {
-  bumpRequests('sbx_NOSUCH00000000000000000');
-  expect(await flushRequestUsage()).toEqual([]);
+dbTest('attribution survives sandbox deletion before settlement', async () => {
+  const deletedId = 'sbx_DELETED' + Date.now();
+  bumpRequests(deletedId, orgId);
+  expect(await flushRequestUsage()).toEqual([{ sandboxId: deletedId, quantity: 1 }]);
 });
