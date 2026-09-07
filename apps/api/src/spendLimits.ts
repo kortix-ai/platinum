@@ -24,6 +24,7 @@ import { getOrgUsage } from './billing';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
+import { GATE_MAX_AGE_MS } from './spendGatePolicy';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
 // Order matters only for which subject line is chosen when several cross at once.
@@ -43,7 +44,48 @@ const LIMIT_THRESHOLDS: { pct: number; bit: number }[] = [
 // tenant delete that removed the account) the sweep simply stops seeing the org,
 // and before the eviction below the stale `true` sat in this map for the life of
 // the process — permanently 402-ing an org that no longer has a limit at all.
-const overLimitCache = new Map<string, boolean>();
+type GateEntry = {
+  over: boolean;
+  /** The period this verdict was computed FOR. */
+  periodStart: number;
+  /** When it was computed. */
+  at: number;
+};
+const overLimitCache = new Map<string, GateEntry>();
+
+export { GATE_MAX_AGE_MS } from './spendGatePolicy';
+
+// Observability for the two ways a verdict stops counting. Silent staleness is
+// the failure mode this replaces: a `true` with no period stamp kept 402-ing an
+// org into the next month for as long as the sweep kept failing, and every
+// failure in that sweep is swallowed per-org.
+const gateCounters = { staleAge: 0, stalePeriod: 0 };
+
+/** Bounded-cardinality gate health, for /metrics. Never per-org. */
+export function spendGateDiagnostics(now = Date.now()) {
+  const period = monthStartMs(now);
+  let blocked = 0, stale = 0, oldestMs = 0;
+  for (const e of overLimitCache.values()) {
+    if (e.over) blocked++;
+    if (e.periodStart !== period || now - e.at > GATE_MAX_AGE_MS) stale++;
+    oldestMs = Math.max(oldestMs, now - e.at);
+  }
+  return {
+    entries: overLimitCache.size,
+    blocked,
+    stale,
+    oldestMs,
+    staleOpenedByAge: gateCounters.staleAge,
+    staleOpenedByPeriod: gateCounters.stalePeriod,
+  };
+}
+
+/** Test seam. Nothing in production may clear the gate. */
+export function __resetSpendGate(): void {
+  overLimitCache.clear();
+  gateCounters.staleAge = 0;
+  gateCounters.stalePeriod = 0;
+}
 
 /**
  * Interpret a stored `usage_limit_micros` as an effective HARD limit.
@@ -83,9 +125,27 @@ export function monthStartMs(now = Date.now()): number {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
 }
 
-// The request gate's check. True ONLY when the org is known-over its hard limit.
-export function isOverLimit(orgId: string): boolean {
-  return overLimitCache.get(orgId) === true;
+/**
+ * The request gate's check. True ONLY when the org is known-over its hard limit
+ * FOR THE CURRENT PERIOD, on a verdict computed recently enough to mean it.
+ *
+ * The entry used to be a bare boolean. It carried no period and no timestamp, so
+ * a `true` computed on the 31st kept 402-ing every mutating request on the 1st —
+ * the org's spend had reset to zero and the cache could not tell. The only thing
+ * that cleared it was the next successful sweep, and evaluateSpendLimits
+ * swallows its per-org errors, so an evaluator that was failing left the block
+ * in place indefinitely with nothing logged.
+ *
+ * Both staleness checks fail OPEN, which is this cache's documented contract
+ * everywhere else (a missing key has always meant "no limit, never block"). They
+ * are counted, so the condition is visible in /metrics rather than silent.
+ */
+export function isOverLimit(orgId: string, now = Date.now()): boolean {
+  const e = overLimitCache.get(orgId);
+  if (!e || !e.over) return false;
+  if (e.periodStart !== monthStartMs(now)) { gateCounters.stalePeriod++; return false; }
+  if (now - e.at > GATE_MAX_AGE_MS) { gateCounters.staleAge++; return false; }
+  return true;
 }
 
 // Read an org's limits + its spend so far this period. Used by GET /limits.
@@ -152,9 +212,10 @@ export async function setUsageLimits(
   if (effective == null) {
     overLimitCache.delete(orgId);
   } else {
-    const usage = await getOrgUsage(orgId, monthStartMs()).catch(() => null);
+    const startMs = monthStartMs();
+    const usage = await getOrgUsage(orgId, startMs).catch(() => null);
     const spend = Math.round(Number(usage?.total_micros ?? 0));
-    overLimitCache.set(orgId, spend >= effective);
+    overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
   }
 }
 
@@ -243,8 +304,10 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
   const usage = await getOrgUsage(orgId, periodStartMs, ex);
   const spend = Math.round(Number(usage.total_micros ?? 0));
 
-  // Refresh the gate cache (only meaningful when a hard limit exists).
-  if (limit != null) overLimitCache.set(orgId, spend >= limit);
+  // Refresh the gate cache (only meaningful when a hard limit exists). The
+  // verdict is stamped with the period it was computed for, so it cannot be
+  // served against a different one.
+  if (limit != null) overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
   else overLimitCache.delete(orgId);
 
   // Everything past this point is a side effect that must happen exactly once
@@ -355,7 +418,8 @@ export async function refreshOrgOverLimit(orgId: string): Promise<void> {
   `)) as any[];
   const effective = effectiveHardLimit(rows[0]?.usage_limit_micros);
   if (effective == null) { overLimitCache.delete(orgId); return; }
-  const usage = await getOrgUsage(orgId, monthStartMs()).catch(() => null);
+  const startMs = monthStartMs();
+  const usage = await getOrgUsage(orgId, startMs).catch(() => null);
   const spend = Math.round(Number(usage?.total_micros ?? 0));
-  overLimitCache.set(orgId, spend >= effective);
+  overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
 }

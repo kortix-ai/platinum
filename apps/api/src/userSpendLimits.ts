@@ -21,6 +21,7 @@ import { getUserSpendMicros } from './billing';
 import { usageEvents } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
+import { GATE_MAX_AGE_MS } from './spendGatePolicy';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 
@@ -34,8 +35,31 @@ const LIMIT_THRESHOLDS: { pct: number; bit: number }[] = [
 // Gate cache: "orgId:userId" → over-limit flag. Only capped users ever land here
 // (the sweep + setUserLimit populate it), so a missing key == "no cap, never
 // block". Same fail-open contract as spendLimits.overLimitCache.
-const userOverLimitCache = new Map<string, boolean>();
+type GateEntry = { over: boolean; periodStart: number; at: number };
+const userOverLimitCache = new Map<string, GateEntry>();
 const ck = (orgId: string, userId: string) => `${orgId}:${userId}`;
+
+/** Bounded-cardinality gate health, for /metrics. Never per-member. */
+export function userSpendGateDiagnostics(now = Date.now()) {
+  const period = monthStartMs(now);
+  let blocked = 0, stale = 0, oldestMs = 0;
+  for (const e of userOverLimitCache.values()) {
+    if (e.over) blocked++;
+    if (e.periodStart !== period || now - e.at > GATE_MAX_AGE_MS) stale++;
+    oldestMs = Math.max(oldestMs, now - e.at);
+  }
+  return { entries: userOverLimitCache.size, blocked, stale, oldestMs,
+           staleOpenedByAge: gateCounters.staleAge, staleOpenedByPeriod: gateCounters.stalePeriod };
+}
+
+const gateCounters = { staleAge: 0, stalePeriod: 0 };
+
+/** Test seam. Nothing in production may clear the gate. */
+export function __resetUserSpendGate(): void {
+  userOverLimitCache.clear();
+  gateCounters.staleAge = 0;
+  gateCounters.stalePeriod = 0;
+}
 
 export interface UserLimit {
   usageLimitMicros: number | null;
@@ -43,9 +67,22 @@ export interface UserLimit {
   periodStart: string;
 }
 
-// The request gate's check. True ONLY when this user is known-over their cap.
-export function isUserOverLimit(orgId: string, userId: string): boolean {
-  return userOverLimitCache.get(ck(orgId, userId)) === true;
+/**
+ * The request gate's check. True ONLY when this member is known-over their cap
+ * FOR THE CURRENT PERIOD, on a verdict computed recently enough to mean it.
+ *
+ * Same defect and same fix as the org gate (spendLimits.isOverLimit): a bare
+ * boolean carried neither the period it was computed for nor when, so a `true`
+ * from the 31st kept 402-ing that member on the 1st, and an evaluator that was
+ * failing left it in place indefinitely. Both staleness checks fail OPEN — the
+ * documented contract for this cache — and are counted so it is visible.
+ */
+export function isUserOverLimit(orgId: string, userId: string, now = Date.now()): boolean {
+  const e = userOverLimitCache.get(ck(orgId, userId));
+  if (!e || !e.over) return false;
+  if (e.periodStart !== monthStartMs(now)) { gateCounters.stalePeriod++; return false; }
+  if (now - e.at > GATE_MAX_AGE_MS) { gateCounters.staleAge++; return false; }
+  return true;
 }
 
 // Read a user's cap + their spend so far this period.
@@ -120,8 +157,9 @@ export async function refreshUserOverLimit(
     limit = rows[0]?.usage_limit_micros == null ? null : Number(rows[0].usage_limit_micros);
   }
   if (limit == null) { userOverLimitCache.delete(ck(orgId, userId)); return; }
-  const spend = await getUserSpendMicros(orgId, userId, monthStartMs()).catch(() => 0);
-  userOverLimitCache.set(ck(orgId, userId), spend >= limit);
+  const startMs = monthStartMs();
+  const spend = await getUserSpendMicros(orgId, userId, startMs).catch(() => 0);
+  userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: startMs, at: Date.now() });
 }
 
 /**
@@ -277,7 +315,9 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
   }
 
   const spend = await getUserSpendMicros(orgId, userId, periodStartMs, ex);
-  userOverLimitCache.set(ck(orgId, userId), spend >= limit);
+  // Stamped with the period it was computed for, so it cannot be served against
+  // a different one.
+  userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
 
   // The gate cache above is what every process needs; the emails below are
   // once-per-fleet side effects.
