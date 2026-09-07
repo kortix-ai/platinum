@@ -89,6 +89,61 @@ func TestJuiceFSClosureHistoricalRetirementPreservesOldRootIdentityAndBlocksRepl
 	}
 }
 
+func TestJuiceFSClosureHistoricalRetirementSkipsOnlyProvenRetainedNoFreezeQuiesce(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldBarriers, oldAttachments, oldScopes, oldMount, oldConfig, oldRoot := juicefsCheckpointQuiesceStateRoot, juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration
+	juicefsCheckpointQuiesceStateRoot, juicefsAttachmentRoot = t.TempDir(), t.TempDir()
+	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
+	juicefsAttachmentExportMountState = func(string) (string, string, bool, error) { return "", "", false, nil }
+	juicefsClosureCanonicalConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	t.Cleanup(func() {
+		juicefsCheckpointQuiesceStateRoot, juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration = oldBarriers, oldAttachments, oldScopes, oldMount, oldConfig, oldRoot
+	})
+	state := juicefsCheckpointQuiesceState{OperationID: "op_retire_quiesce", ResumeOperationID: "op_retire_resume", CheckpointLeaseID: "lease_retire", AttachmentID: "att_retire", VolumeID: "vol_retire", OrganizationID: "org_retire", SandboxID: "sbx_retire", MountPath: "/mnt/retire", Mode: "rw", NamespaceFingerprint: p.NamespaceFingerprint, VolumeGeneration: "1", AttachEpoch: 1, State: "resumed", NoFreeze: true, RetainedCancellation: true, UpdatedAt: time.Now().UTC()}
+	original := juicefsOperationReceipt{OperationID: state.OperationID, Kind: "checkpoint_quiesce", CommandOp: "volume.juicefs_checkpoint_quiesce", State: "manual_required", Resolution: "attachment_transport", VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID, MountPath: state.MountPath, Mode: state.Mode, NamespaceFingerprint: state.NamespaceFingerprint, VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, CheckpointLeaseID: state.CheckpointLeaseID}
+	resume := juicefsOperationReceipt{OperationID: state.ResumeOperationID, Kind: "checkpoint_resume", CommandOp: "volume.juicefs_checkpoint_resume", State: "succeeded", RetainedCheckpointCancellation: true, VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID, MountPath: state.MountPath, Mode: state.Mode, NamespaceFingerprint: state.NamespaceFingerprint, VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, CheckpointLeaseID: state.CheckpointLeaseID, QuiesceOperationID: state.OperationID, Result: map[string]any{"resumed": true, "checkpointCancelled": true, "guestTransportAbsent": true, "attachmentId": state.AttachmentID, "volumeId": state.VolumeID, "volumeGeneration": state.VolumeGeneration, "attachEpoch": state.AttachEpoch, "checkpointLeaseId": state.CheckpointLeaseID}}
+	detach := juicefsOperationReceipt{OperationID: "op_retire_detach", Kind: "detach", CommandOp: "volume.juicefs_detach", State: "succeeded", VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID, MountPath: state.MountPath, NamespaceFingerprint: state.NamespaceFingerprint, VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, Result: map[string]any{"detached": true, "attachmentId": state.AttachmentID, "volumeId": state.VolumeID, "volumeGeneration": state.VolumeGeneration, "attachEpoch": state.AttachEpoch}}
+	if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(state.AttachmentID), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(original.OperationID), original); err != nil {
+		t.Fatal(err)
+	}
+	for _, receipt := range []juicefsOperationReceipt{resume, detach} {
+		if err := juicefsWriteOperationReceipt(receipt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+		t.Fatalf("proven retained manual quiesce was treated as unsupported: %v", err)
+	}
+	got, err := juicefsReadOperationReplayReceipt(original.OperationID)
+	if err != nil || got.State != "manual_required" {
+		t.Fatalf("reader-side retained exclusion mutated original receipt: %#v, %v", got, err)
+	}
+	other := juicefsOperationReceipt{OperationID: "op_retire_other", Kind: "unknown", CommandOp: "volume.juicefs_unknown", State: "started"}
+	if err := juicefsWriteOperationReceipt(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+		t.Fatal("unrelated unresolved operation was hidden by retained cancellation")
+	}
+	if err := os.Remove(juicefsOperationReceiptPath(other.OperationID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(detach.OperationID), detach); err != nil {
+		t.Fatal(err)
+	}
+	detach.OperationID = "op_retire_detach_2"
+	if err := juicefsWriteOperationReceipt(detach); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+		t.Fatal("ambiguous retained detach evidence was accepted")
+	}
+}
+
 func TestJuiceFSClosureCurrentBootstrapRequiresCanonicalBootstrapFingerprint(t *testing.T) {
 	c, p, _ := withClosureHistoricalFixture(t)
 	var journal juicefsBootstrapCommandState

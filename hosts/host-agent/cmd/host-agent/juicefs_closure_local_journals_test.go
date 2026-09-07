@@ -134,6 +134,183 @@ func TestJuiceFSClosureCheckpointJournalsAcceptsOnlyStableDeletedGuestResumeEvid
 	}
 }
 
+func closureRetainedCheckpointFixture(t *testing.T) juicefsCheckpointQuiesceState {
+	t.Helper()
+	oldBarriers, oldOperations, oldAttachments, oldScopes, oldMount, oldConfig, oldRoot := juicefsCheckpointQuiesceStateRoot, juicefsOperationStateRoot, juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration
+	juicefsCheckpointQuiesceStateRoot, juicefsOperationStateRoot, juicefsAttachmentRoot = t.TempDir(), t.TempDir(), t.TempDir()
+	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
+	juicefsAttachmentExportMountState = func(string) (string, string, bool, error) { return "", "", false, nil }
+	c := closureHistoricalConfig(t)
+	fingerprint, err := juicefsConfigFingerprint(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	juicefsClosureCanonicalConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-retained", nil }
+	t.Cleanup(func() {
+		juicefsCheckpointQuiesceStateRoot, juicefsOperationStateRoot, juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentExportMountState, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration = oldBarriers, oldOperations, oldAttachments, oldScopes, oldMount, oldConfig, oldRoot
+	})
+	state := juicefsCheckpointQuiesceState{OperationID: "op_retained_quiesce", ResumeOperationID: "op_retained_resume", CheckpointLeaseID: "lease_retained", AttachmentID: "att_retained", VolumeID: "vol_retained", OrganizationID: "org_retained", SandboxID: "sbx_retained", MountPath: "/mnt/shared", Mode: "rw", NamespaceFingerprint: fingerprint, VolumeGeneration: "1", AttachEpoch: 1, State: "resumed", NoFreeze: true, RetainedCancellation: true, UpdatedAt: time.Now().UTC()}
+	original := juicefsOperationReceipt{OperationID: state.OperationID, Kind: "checkpoint_quiesce", CommandOp: "volume.juicefs_checkpoint_quiesce", State: "manual_required", Resolution: "attachment_transport", VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID, MountPath: state.MountPath, Mode: state.Mode, NamespaceFingerprint: state.NamespaceFingerprint, VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, CheckpointLeaseID: state.CheckpointLeaseID}
+	resume := juicefsOperationReceipt{OperationID: state.ResumeOperationID, Kind: "checkpoint_resume", CommandOp: "volume.juicefs_checkpoint_resume", State: "succeeded", RetainedCheckpointCancellation: true, VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID, MountPath: state.MountPath, Mode: state.Mode, NamespaceFingerprint: state.NamespaceFingerprint, VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, CheckpointLeaseID: state.CheckpointLeaseID, QuiesceOperationID: state.OperationID, Result: map[string]any{"resumed": true, "checkpointCancelled": true, "guestTransportAbsent": true, "attachmentId": state.AttachmentID, "volumeId": state.VolumeID, "volumeGeneration": state.VolumeGeneration, "attachEpoch": state.AttachEpoch, "checkpointLeaseId": state.CheckpointLeaseID}}
+	detach := juicefsOperationReceipt{OperationID: "op_retained_detach", Kind: "detach", CommandOp: "volume.juicefs_detach", State: "succeeded", VolumeID: state.VolumeID, OrganizationID: state.OrganizationID, AttachmentID: state.AttachmentID, SandboxID: state.SandboxID, MountPath: state.MountPath, NamespaceFingerprint: state.NamespaceFingerprint, VolumeGeneration: state.VolumeGeneration, AttachEpoch: state.AttachEpoch, Result: map[string]any{"detached": true, "attachmentId": state.AttachmentID, "volumeId": state.VolumeID, "volumeGeneration": state.VolumeGeneration, "attachEpoch": state.AttachEpoch}}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(original.OperationID), original); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []any{state, resume, detach} {
+		switch x := v.(type) {
+		case juicefsCheckpointQuiesceState:
+			if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(x.AttachmentID), x); err != nil {
+				t.Fatal(err)
+			}
+		case juicefsOperationReceipt:
+			if err := juicefsWriteOperationReceipt(x); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return state
+}
+
+func TestJuiceFSClosureRetainedCheckpointCancellationRequiresExactEvidence(t *testing.T) {
+	state := closureRetainedCheckpointFixture(t)
+	if _, err := juicefsClosureTerminalCheckpointBarrier(state); err != nil {
+		t.Fatalf("exact retained no-freeze cancellation was rejected: %v", err)
+	}
+	for _, mutate := range []func(*juicefsCheckpointQuiesceState){
+		func(s *juicefsCheckpointQuiesceState) { s.NoFreeze = false },
+		func(s *juicefsCheckpointQuiesceState) { s.RuntimeFence = &juicefsRuntimeCheckpointFence{} },
+		func(s *juicefsCheckpointQuiesceState) { s.CheckpointLeaseID = "lease_other" },
+	} {
+		current := state
+		mutate(&current)
+		if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(current.AttachmentID), current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := juicefsClosureTerminalCheckpointBarrier(current); err == nil {
+			t.Fatal("mutated retained cancellation evidence was accepted")
+		}
+		if err := writeJuiceFSJSON(juicefsCheckpointQuiesceStatePath(state.AttachmentID), state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(juicefsOperationReceiptPath("op_retained_detach")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsClosureTerminalCheckpointBarrier(state); err == nil {
+		t.Fatal("retained cancellation without detach evidence was accepted")
+	}
+}
+
+func TestJuiceFSClosureRetainedCheckpointCancellationRejectsEachReceiptIdentity(t *testing.T) {
+	state := closureRetainedCheckpointFixture(t)
+	for _, operationID := range []string{state.OperationID, state.ResumeOperationID, "op_retained_detach"} {
+		var receipt juicefsOperationReceipt
+		if err := readJuiceFSJSON(juicefsOperationReceiptPath(operationID), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		original := receipt
+		receipt.AttachmentID = "att_other"
+		if err := writeJuiceFSJSON(juicefsOperationReceiptPath(operationID), receipt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := juicefsClosureTerminalCheckpointBarrier(state); err == nil {
+			t.Fatalf("retained cancellation accepted changed %s receipt tuple", operationID)
+		}
+		if err := writeJuiceFSJSON(juicefsOperationReceiptPath(operationID), original); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var detach juicefsOperationReceipt
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath("op_retained_detach"), &detach); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*juicefsOperationReceipt){
+		func(r *juicefsOperationReceipt) { r.Mode = "ro" },
+		func(r *juicefsOperationReceipt) { r.Subpath = "unexpected" },
+	} {
+		changed := detach
+		mutate(&changed)
+		if err := writeJuiceFSJSON(juicefsOperationReceiptPath(changed.OperationID), changed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := juicefsClosureTerminalCheckpointBarrier(state); err == nil {
+			t.Fatal("legacy detach with explicit conflicting omitted field was accepted")
+		}
+		if err := writeJuiceFSJSON(juicefsOperationReceiptPath(detach.OperationID), detach); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestJuiceFSClosureRetainedCheckpointCancellationRejectsPhysicalArtifactAndChangedEvidence(t *testing.T) {
+	state := closureRetainedCheckpointFixture(t)
+	c, err := juicefsClosureCanonicalConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerDir := filepath.Join(juicefsVolumeDir(c, state.OrganizationID, state.VolumeID), juicefsRWAttachmentMarkerDir)
+	if err := os.MkdirAll(markerDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(markerDir, "att_other"), []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsClosureTerminalCheckpointBarrier(state); err == nil {
+		t.Fatal("retained cancellation accepted a writer marker artifact")
+	}
+	if err := os.RemoveAll(markerDir); err != nil {
+		t.Fatal(err)
+	}
+	oldRoot := juicefsClosureRootGeneration
+	reads := 0
+	juicefsClosureRootGeneration = func(juicefsConfig) (string, error) {
+		reads++
+		if reads == 1 {
+			return "root-before", nil
+		}
+		return "root-after", nil
+	}
+	t.Cleanup(func() { juicefsClosureRootGeneration = oldRoot })
+	if _, err := juicefsClosureTerminalCheckpointBarrier(state); err == nil {
+		t.Fatal("retained cancellation accepted changed evidence during absence proof")
+	}
+}
+
+func TestJuiceFSClosureRetainedCheckpointCancellationRefusesActiveExecutor(t *testing.T) {
+	state := closureRetainedCheckpointFixture(t)
+	unlock, locked := juicefsQuotaCommandExecutionTryLock(state.VolumeID)
+	if !locked {
+		t.Fatal("fixture executor lock was unexpectedly unavailable")
+	}
+	defer unlock()
+	if _, err := juicefsClosureTerminalCheckpointBarrier(state); err == nil {
+		t.Fatal("retained cancellation waited for or accepted an active executor")
+	}
+}
+
+func TestJuiceFSClosureLocalJournalsAcceptsOnlyRetainedNoFreezeOriginalReceipt(t *testing.T) {
+	state := closureRetainedCheckpointFixture(t)
+	oldQuota, oldRoot, oldIncidents := juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot
+	juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = t.TempDir(), t.TempDir(), t.TempDir()
+	t.Cleanup(func() {
+		juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = oldQuota, oldRoot, oldIncidents
+	})
+	p := juicefsTransportClosureRequest{IncidentID: "incident_retained", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "agent_retained"}
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), juicefsRootRecoveryIncidentState{IncidentID: p.IncidentID, PreviousRootGeneration: p.PreviousRootGeneration, RootGeneration: p.RootGeneration, AgentGeneration: p.AgentGeneration, State: "required", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsClosureLocalJournals(p); err != nil {
+		t.Fatalf("retained original manual quiesce blocked local closure journals: %v", err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(state.ResumeOperationID), juicefsOperationReceipt{OperationID: state.ResumeOperationID, Kind: "checkpoint_resume", CommandOp: "volume.juicefs_checkpoint_resume", State: "succeeded", Result: map[string]any{"resumed": true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsClosureLocalJournals(p); err == nil {
+		t.Fatal("retained local journal accepted an incomplete retained resume receipt")
+	}
+}
+
 func TestJuiceFSClosureLocalJournalsIgnoreOnlyRecognizedWriterScratch(t *testing.T) {
 	oldAttachments, oldCheckpoints, oldQuota, oldRoot, oldOperations, oldIncidents := juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsOperationStateRoot, juicefsRootRecoveryIncidentStateRoot
 	juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot = t.TempDir(), t.TempDir()

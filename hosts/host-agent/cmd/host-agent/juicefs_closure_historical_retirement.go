@@ -223,6 +223,12 @@ func juicefsRetireClosureHistoricalExecutors(c juicefsConfig, p juicefsTransport
 			if juicefsClosureExcludeUnrelatedConservativeInit(p, receipt) {
 				continue
 			}
+			// A retained no-freeze cancellation is already durably completed;
+			// recognize its original manual quiesce before classifying unknown
+			// historical commands as unsupported executors.
+			if juicefsClosureRetainedCheckpointReceipt(receipt) {
+				continue
+			}
 			if err := juicefsClosureHistoricalCandidate(receipt, successor); err != nil {
 				return err
 			}
