@@ -37,6 +37,8 @@
 import type { Context } from 'hono';
 import { getStripe, stripeWebhookSecret } from '../stripe';
 import { applyCreditAdjustment } from '../credits';
+import { ledgerDedupReady, ledgerGuardReport } from '../billingGuard';
+import { describeBreach } from '../billingLedgerGuards';
 import {
   billingAudit, getOrderById, getOrderBySession, markOrderState, type BillingOrder,
 } from '../billingOrders';
@@ -52,6 +54,24 @@ import {
 /** Stripe's own event payloads top out well under this; the largest documented
  *  objects are a few tens of KiB. 1 MiB is generous and still bounded. */
 export const MAX_WEBHOOK_BYTES = 1_048_576;
+
+/**
+ * The event types whose handlers write a credit_ledger row, and are therefore
+ * safe ONLY while the ledger's uniqueness keys are enforcing. Everything else
+ * this switch handles (card capture, invoice mirroring, order bookkeeping, the
+ * types we ignore) is either idempotent by its own key or writes no money.
+ */
+export const MONEY_EVENTS: ReadonlySet<string> = new Set([
+  'checkout.session.completed',
+  'checkout.session.async_payment_succeeded',
+  'payment_intent.succeeded',
+  'refund.created',
+  'refund.updated',
+  'charge.dispute.created',
+  'charge.dispute.funds_withdrawn',
+  'charge.dispute.funds_reinstated',
+  'charge.dispute.closed',
+]);
 
 // Postgres error codes that are PERMANENT for a given payload — retrying with the
 // same event will never succeed. Return 200 so Stripe stops hammering; log +
@@ -445,6 +465,41 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
   } catch (e: any) {
     console.warn(`[stripe] signature verification failed: ${e?.message ?? e}`);
     return c.json({ error: 'invalid signature', code: 'bad_request' }, 400);
+  }
+
+  // THE REPLAY GUARD HAS TO BE ENFORCING BEFORE WE MOVE MONEY.
+  //
+  // Every grant and every clawback below is made idempotent by ONE thing: a
+  // targetless ON CONFLICT DO NOTHING hitting a unique key on credit_ledger.
+  // Stripe redelivers — that is its recovery mechanism, and it is the normal
+  // case, not the exception. If those keys are absent, or present but not
+  // enforcing (an interrupted CREATE INDEX CONCURRENTLY leaves exactly that),
+  // a redelivery grants the same purchase again with no error anywhere.
+  //
+  // Refuse with a 5xx instead and let Stripe's ~72h ladder redeliver once an
+  // operator has repaired the index: the money is already collected, so
+  // deferring the grant is recoverable and granting it twice is not.
+  //
+  // SCOPED TO THE EVENTS THAT ACTUALLY WRITE THE LEDGER. A card capture, an
+  // invoice mirror or an event we ignore has no replay hazard, and 503-ing
+  // those would turn a repairable index into a stream of Stripe retries for
+  // work that was never at risk.
+  //
+  // Deliberately AFTER signature verification, so an unauthenticated caller
+  // cannot use this to probe our schema state.
+  // checkout.session.completed carries BOTH the purchase and the "add a card"
+  // (mode:'setup') flow. The setup half writes no ledger row, so it is excluded
+  // by hand — the type alone is not a fine enough signal here.
+  const movesMoney = MONEY_EVENTS.has(event.type)
+    && !(event.type === 'checkout.session.completed' && (event.data?.object as any)?.mode === 'setup');
+  if (movesMoney && !(await ledgerDedupReady())) {
+    const report = ledgerGuardReport();
+    console.error(
+      `[stripe] REFUSING ${event.type} ${event.id}: the ledger replay guard is not enforcing. `
+      + (report ? describeBreach(report).join('; ') : 'the guard has not been probed yet')
+      + ' — Stripe will redeliver; repair the index.',
+    );
+    return c.json({ error: 'billing replay protection unavailable', code: 'service_unavailable' }, 503);
   }
 
   try {

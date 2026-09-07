@@ -16,6 +16,7 @@
 // Runs after loadConfig() so the cache reflects the live DB row.
 
 import { cfgBool, cfgNumber, cfgJson, K } from './config';
+import { describeBreach, probeLedgerGuards, type GuardReport } from './billingLedgerGuards';
 
 // Kept for import compatibility with older callers/tests. No longer thrown.
 export class BillingEnforcementNotWiredError extends Error {
@@ -44,69 +45,73 @@ export function guardBillingEnforcement(
 }
 
 /**
- * Boot check for the ledger's dedup index.
+ * Boot check for the uniqueness keys the money path claims through.
  *
- * credit_ledger_idempotency_key_key is built CONCURRENTLY from the hand-written
- * migrations dir (apps/api/migrations/2026-07-25-credit-ledger-indexes.sql),
- * because a plain CREATE INDEX on that hot table blocks writers for the whole
- * build. The cost of splitting it out is that a deploy which skips step 2 gets
- * code whose idempotency silently does not work: applyCreditAdjustment claims its
- * ledger row with a targetless ON CONFLICT DO NOTHING, and with no unique index
- * there is nothing to conflict with, so a redelivered Stripe event or a retried
- * admin grant applies TWICE.
+ * WHAT CHANGED AND WHY. This used to ask pg_indexes whether
+ * credit_ledger_idempotency_key_key was listed, which cannot distinguish an
+ * index that enforces uniqueness from one that does not. An interrupted
+ * CREATE INDEX CONCURRENTLY leaves indisready = false: still listed, still
+ * skipped by CREATE ... IF NOT EXISTS, and NOT usable as an ON CONFLICT
+ * arbiter — so the probe said "ready" while every money write applied on every
+ * replay. The real state lives in pg_index; see billingLedgerGuards.ts, which
+ * also covers the other keys the same targetless claim dedups against.
  *
- * Logged loudly rather than thrown: refusing to boot would turn a missed ops step
- * into an outage, and this same file used to hard-refuse on a billing flag for
- * exactly that reason. Never throws.
+ * Logged loudly rather than thrown: refusing to boot would turn a missed ops
+ * step into an outage, and this file used to hard-refuse on a billing flag for
+ * exactly that reason. The refusal happens per-write instead — see
+ * ledgerDedupReady, which the automated debit paths now consult.
+ * Never throws.
  */
-// Cached result of the dedup-index probe. A customer-visible balance grant
-// (promo redemption, and any future one-shot grant) MUST NOT rely only on the
-// boot-time warning: if the index is absent, applyCreditAdjustment's targetless
-// ON CONFLICT dedups against nothing, so a double-submit double-grants real
-// money. ledgerDedupReady() lets a request fail CLOSED with 503 instead. It is a
-// cached boolean refreshed on a timer, so the gate costs a map read, not a query.
-let dedupReady = false;
-let dedupCheckedAt = 0;
+let guardReport: GuardReport | null = null;
+let guardCheckedAt = 0;
 
-async function probeDedupIndex(): Promise<boolean> {
+async function probeGuards(): Promise<GuardReport> {
   const { db } = await import('./db/client');
-  const { sql } = await import('drizzle-orm');
-  const rows = await db.execute(sql`
-    SELECT 1 FROM pg_indexes
-     WHERE tablename = 'credit_ledger'
-       AND indexname = 'credit_ledger_idempotency_key_key'
-     LIMIT 1
-  `) as any[];
-  return rows.length > 0;
+  return probeLedgerGuards(db);
 }
 
 export async function assertLedgerDedupIndex(): Promise<void> {
   try {
-    dedupReady = await probeDedupIndex();
-    dedupCheckedAt = Date.now();
-    if (!dedupReady) {
+    guardReport = await probeGuards();
+    guardCheckedAt = Date.now();
+    if (!guardReport.ok) {
       console.error(
-        '[billing] CRITICAL: credit_ledger_idempotency_key_key is MISSING. Credit ' +
-        'grants and debits are NOT idempotent right now — a redelivered Stripe event ' +
-        'or a retried grant will apply twice. Apply ' +
-        'apps/api/migrations/2026-07-25-credit-ledger-indexes.sql with psql immediately.',
+        '[billing] CRITICAL: the money path is running without replay protection. '
+        + 'Credit grants and debits are NOT idempotent right now.\n'
+        + describeBreach(guardReport).map((l) => `  - ${l}`).join('\n')
+        + '\n  Apply apps/api/migrations/2026-07-25-credit-ledger-indexes.sql with psql '
+        + '(and DROP any index reported as NOT ENFORCING first — IF NOT EXISTS will skip it).',
       );
+    } else if (guardReport.degraded.length) {
+      console.warn(`[billing] ledger index repair owed:\n${describeBreach(guardReport).map((l) => `  - ${l}`).join('\n')}`);
     }
   } catch (e: any) {
-    console.warn(`[billing] dedup-index check skipped: ${e?.message ?? e}`);
+    console.warn(`[billing] ledger-guard check skipped: ${e?.message ?? e}`);
   }
 }
 
 /**
- * True when the ledger's idempotency index is present, so a one-shot grant is
- * safe to apply. Re-probes at most once every 60s; between probes it serves the
- * cached value (fresh at boot via assertLedgerDedupIndex). A probe error leaves
- * the last-known value untouched rather than flapping the gate.
+ * True when every silent-failure uniqueness key is actually enforcing, so a
+ * money write is safe to apply. Re-probes at most once every 60s; between
+ * probes it serves the cached value (fresh at boot via assertLedgerDedupIndex).
+ * A probe error leaves the last-known value untouched rather than flapping the
+ * gate.
+ *
+ * UNINITIALISED IS NOT READY. Before the first successful probe this is false,
+ * so a caller that gates on it fails closed until the database has actually
+ * answered. That is the deliberate direction for a replay guard: refusing a
+ * grant is recoverable, charging twice is not.
  */
 export async function ledgerDedupReady(): Promise<boolean> {
-  if (Date.now() - dedupCheckedAt > 60_000) {
-    try { dedupReady = await probeDedupIndex(); dedupCheckedAt = Date.now(); }
+  if (Date.now() - guardCheckedAt > 60_000) {
+    try { guardReport = await probeGuards(); guardCheckedAt = Date.now(); }
     catch { /* keep last-known value */ }
   }
-  return dedupReady;
+  return guardReport?.ok === true;
 }
+
+/** The last probe, for /metrics and the admin health surface. Null before the first probe. */
+export function ledgerGuardReport(): GuardReport | null { return guardReport; }
+
+/** Test seam: drop the cached probe so the next call re-reads the catalogue. */
+export function resetLedgerGuardCache(): void { guardReport = null; guardCheckedAt = 0; }

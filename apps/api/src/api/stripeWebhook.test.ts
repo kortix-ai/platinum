@@ -46,6 +46,9 @@ const state: any = {
   refundCalls: [] as any[],
   refundImpl: (async () => {}) as (e: any) => Promise<void>,
   disputeCalls: [] as any[],
+  // The ledger's uniqueness keys are enforcing unless a test says otherwise.
+  // The handler refuses money events when they are not — see the 503 tests.
+  dedupReady: true,
 };
 
 mock.module('../stripe', () => ({
@@ -77,6 +80,15 @@ mock.module('../db/client', () => ({
 // (which imports addCredits from the mocked ../credits below) isn't loaded here.
 mock.module('../tierUpgrade', () => ({
   maybeEvaluateOrg: async () => {},
+}));
+
+// The replay guard reads pg_index; the db mock above answers every query with
+// [], which would read as "no keys at all". Drive it explicitly instead so the
+// money-safety tests below run against an enforcing ledger, and the two 503
+// tests can turn it off.
+mock.module('../billingGuard', () => ({
+  ledgerDedupReady: async () => state.dedupReady,
+  ledgerGuardReport: () => (state.dedupReady ? { guards: [], breached: [], degraded: [], ok: true } : null),
 }));
 
 mock.module('../credits', () => ({
@@ -754,4 +766,68 @@ test('unknown event type → 200, nothing done', async () => {
   expect(r.status).toBe(200);
   expect(state.adjustCalls).toHaveLength(0);
   expect(state.queries).toHaveLength(0);
+});
+
+// ── the replay guard gates money, and only money ───────────────────────────
+// Stripe redelivery is the recovery mechanism, so every grant below is
+// idempotent by one thing: a targetless ON CONFLICT hitting a unique key on
+// credit_ledger. When that key is not enforcing, applying the event grants the
+// same purchase again — silently. Refusing with a 5xx defers a grant whose money
+// is already collected; applying it takes the customer's money twice.
+
+test('a money event is REFUSED with 503 while the ledger replay guard is not enforcing', async () => {
+  state.dedupReady = false;
+  state.order = { id: 'bo_1', orgId: 'org_a', quotedChargeCents: 5000, quotedCreditMicros: 60_000_000, currency: 'usd' };
+  state.event = {
+    id: 'evt_guard', type: 'checkout.session.completed',
+    data: { object: { id: 'cs_1', mode: 'payment', payment_status: 'paid', amount_total: 5000, currency: 'usd',
+                      payment_intent: 'pi_1', metadata: { org_id: 'org_a' } } },
+  };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(503);
+  // The refusal must happen BEFORE any ledger write is attempted.
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.markCalls).toHaveLength(0);
+  state.dedupReady = true;
+});
+
+test('a clawback is refused too — acking one we cannot dedup is worse than deferring it', async () => {
+  state.dedupReady = false;
+  state.event = { id: 'evt_rf', type: 'refund.created', data: { object: { id: 're_1', payment_intent: 'pi_1', amount: 5000 } } };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(503);
+  expect(state.refundCalls).toHaveLength(0);
+  state.dedupReady = true;
+});
+
+test('an event that writes no ledger row is unaffected — a repairable index is not an outage', async () => {
+  state.dedupReady = false;
+  // A card capture: idempotent by its own key, no credit_ledger row.
+  state.event = { id: 'evt_setup', type: 'checkout.session.completed', data: { object: { id: 'cs_s', mode: 'setup' } } };
+  expect((await post(makeApp(), '{}')).status).toBe(200);
+  // An ignored type.
+  state.event = { id: 'evt_unk2', type: 'customer.updated', data: { object: {} } };
+  expect((await post(makeApp(), '{}')).status).toBe(200);
+  state.dedupReady = true;
+});
+
+test('the guard runs AFTER signature verification, so it cannot be used to probe schema state', async () => {
+  state.dedupReady = false;
+  state.verifyThrows = new Error('bad sig');
+  state.event = { id: 'evt_x', type: 'checkout.session.completed', data: { object: { id: 'cs_x', mode: 'payment' } } };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(400);           // not 503 — an unauthenticated caller learns nothing
+  state.verifyThrows = null;
+  state.dedupReady = true;
+});
+
+test('MONEY_EVENTS names every handled type that writes a credit_ledger row', async () => {
+  const { MONEY_EVENTS } = await import('./stripeWebhook');
+  const src = await Bun.file(new URL('./stripeWebhook.ts', import.meta.url)).text();
+  // Every `case '<type>'` the switch handles.
+  const handled = [...src.matchAll(/^      case '([a-z_.]+)':/gm)].map((m) => m[1]);
+  expect(handled.length).toBeGreaterThan(15);
+  for (const t of MONEY_EVENTS) {
+    expect(handled, `${t} is gated but no longer handled — the set has drifted`).toContain(t);
+  }
 });
