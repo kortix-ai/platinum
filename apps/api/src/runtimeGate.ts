@@ -2,11 +2,14 @@
 //
 // Every lifecycle route in api/sandboxes.ts was written when every sandbox was a
 // microVM, so each one assumes a shell, a filesystem and a vsock agent. A cell
-// has none of those: it declares exec/pty/files/snapshot false (see runtimes.ts,
-// measured against celld v0.3.0). Without this gate, POST /:id/exec on a cell
-// would issue a vsock call into a guest running no invm-agent — a timeout, or a
-// hang, in place of an answer, and the caller would have no way to learn that
-// the operation was never possible.
+// offers none of those: it declares exec/pty/files/snapshot false (see
+// runtimes.ts, measured against celld v0.3.0). Without this gate, POST /:id/exec
+// on a cell would hand a tenant a shell inside a runner whose only product
+// surface is HTTP, and the caller would have no way to learn that the operation
+// was never part of the runtime. (The guest itself does run invm-agent —
+// template-from-docker.sh injects it into every rootfs, and it answers the
+// reconciler's ping for a cell — which is what lets /:id/logs read a fixed file
+// through the same transport without being /exec. See src/sandboxLogs.ts.)
 //
 // ONE TABLE, not fifteen route edits. A per-route check is fifteen chances to
 // forget one, and the one that gets forgotten is the one that hangs.
@@ -36,9 +39,10 @@ export interface GatedRoute {
 
 // Ordered: the first match wins, so the more specific patterns come first.
 //
-// Only routes that ACT ON THE GUEST are here. /:id itself, /:id/logs, /:id/state
-// and the billing/metadata routes read control-plane rows and are meaningful for
-// every runtime, so gating them would refuse things that work.
+// Only routes that let the CALLER act on the guest are here. /:id itself,
+// /:id/state and the billing/metadata routes read control-plane rows; /:id/logs
+// reads a platform-chosen file through invm-agent (src/sandboxLogs.ts). All are
+// meaningful for every runtime, so gating them would refuse things that work.
 export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
   { test: /^\/[^/]+\/(exec|run-code)$/,        cap: 'exec',     what: 'running a command' },
   { test: /^\/[^/]+\/terminal(\/|$)/,          cap: 'pty',      what: 'an interactive terminal' },

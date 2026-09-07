@@ -56,6 +56,7 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
+import { flushRequestUsage } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
@@ -90,6 +91,8 @@ import {
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { tlsAsk } from './tlsAsk';
+import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
@@ -1058,6 +1061,11 @@ fi
 // endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
 let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
 const HEALTH_TTL_MS = 500;
+// Caddy's on-demand TLS asks here before issuing a certificate for a preview
+// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
+// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+app.get('/internal/tls-ask', tlsAsk);
+
 app.get('/health', async (c) => {
   const now = Date.now();
   if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
@@ -1583,6 +1591,13 @@ app.use('/v1/*', async (c: any, next: any) => {
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
+  // to. Its allowlist is hostConfinement (above): a /v1 route that reached
+  // this point with a host credential is one confinement admitted — today only
+  // the host edge's auto-resume — so the resource-scope check does not apply.
+  // Measured on dev 2026-09-05: with the route allowlisted, the edge's wake
+  // was still 403'd here and every request to a stopped sandbox ended 404.
+  if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
   // Refuse a path this gate and Hono's router could read differently, BEFORE
@@ -1703,6 +1718,7 @@ app.route('/v1/sandboxes', sandboxesRoute);
 // apps is off. The rest of /v1/templates stays open. MUST precede the route.
 app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
+app.route('/v1/workers', workersRoute);
 // Persistent volumes (flags.volumes_enabled). When the master flag is OFF the
 // whole namespace 404s — invisible, not fingerprintable, no volumes code runs.
 // The gate MUST precede the route registration so it wins.
@@ -3184,6 +3200,12 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Flush the REQUEST METER too. It lives in memory and the billing sampler
+  // writes it every 60 s; without this every blue-green swap threw away up to
+  // a minute of billable requests — on a day with a dozen deploys (2026-09-05)
+  // that is a dozen silent gaps in sandbox.requests. Same place as the audit
+  // flush: after the drain, before the pool closes.
+  try { await flushRequestUsage(); } catch {}
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}

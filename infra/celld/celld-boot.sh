@@ -98,14 +98,10 @@ fi
 #     Platinum, where there is one host and the collision cannot arise.
 PREFIX="${CELLD_NODE_PREFIX:-$(echo "${GUEST_IP:-local}" | tr '.' '-')}"
 
-i=0
-PIDS=""
-while [ "$i" -lt "$NODES" ]; do
-  LP=$((BASE_PORT + i)); IP=$((INT_PORT + i))
-  # NODE_ID is a variable and not only a command prefix: a prefix is invisible to
-  # the echo below, so the boot log named every node "" — the one line an
-  # operator reads to find out which node this guest actually is.
-  NODE_ID="$PREFIX-$i"
+# ONE NODE, STARTED THE SAME WAY EVERY TIME — at boot and on every restart.
+start_node() {  # $1 = node index; sets NODE_PID
+  LP=$((BASE_PORT + $1)); IP=$((INT_PORT + $1))
+  NODE_ID="$PREFIX-$1"
   CELLD_NODE="$NODE_ID" \
   setsid celld --bucket "$CELLD_BUCKET" \
     ${CELLD_ENDPOINT:+--endpoint "$CELLD_ENDPOINT"} \
@@ -113,34 +109,46 @@ while [ "$i" -lt "$NODES" ]; do
     --listen "0.0.0.0:$LP" \
     --internal-listen "$INTERNAL_BIND:$IP" \
     --advertise "$ADVERTISE_HOST:$IP" \
-    >>"$LOG_DIR/celld-$i.log" 2>&1 </dev/null &
-  PIDS="$PIDS $!"
-  echo "[boot] node $NODE_ID listen=$LP internal=$INTERNAL_BIND:$IP advertise=$ADVERTISE_HOST:$IP"
-  i=$((i + 1))
-  sleep 2
+    >>"$LOG_DIR/celld-$1.log" 2>&1 </dev/null &
+  NODE_PID=$!
+  echo "[boot] node $NODE_ID pid=$NODE_PID listen=$LP internal=$INTERNAL_BIND:$IP advertise=$ADVERTISE_HOST:$IP"
+}
+
+i=0; PIDS=""
+while [ "$i" -lt "$NODES" ]; do
+  start_node "$i"; PIDS="$PIDS $NODE_PID"
+  i=$((i + 1)); sleep 2
 done
 
 echo "[boot] $NODES node(s) started; peers discovered through $CELLD_BUCKET"
 
-# SUPERVISE, do not sleep. This was `tail -f /dev/null`, and that made the
-# entrypoint outlive the thing it exists to run.
+# SUPERVISE AND RESTART. This used to `exit 1` on the first node exit "so the
+# platform sees a dead cell" — and the platform saw nothing. dev, 2026-09-05:
+# the host agent restarted for a deploy, its S3 gateway blinked for ~2 s, the
+# node-lease CAS came back ambiguous, the next renew was rejected and celld
+# SELF-FENCED (rc=3) at 00:12:10Z; the entrypoint exited; the sandbox stayed
+# `running` for 95 minutes with nothing listening on :8080 (edge: 502).
 #
-# celld starts in the BACKGROUND, so when it dies — a crash, an OOM, or the
-# ordinary case of a fleet with no deployment, where it exits with
-# `read s3://.../deploy/current.json: no such key` — the boot script went on
-# blocking, PID 1 stayed up, invm-agent kept answering vsock pings, and the
-# control plane reported the sandbox `running`. MEASURED ON DEV 2026-08-29:
-# two cells, both `state=running`, celld dead in both, nothing anywhere said so.
-#
-# A dead node has to take the entrypoint with it, because the entrypoint exiting
-# is the only signal the platform can see. POSIX sh has no `wait -n`, so poll:
-# `kill -0` costs nothing and 5s is far inside any reaper window.
+# A cell's state is in the bucket and a fenced node re-acquires its lease once
+# the TTL lapses, so the right answer is to start it again — with a backoff
+# that doubles to a 30 s cap and resets after a node has lived a minute, so a
+# crash loop is loud in celld-boot.log, never hot.
+BACKOFF=1; RESTARTS=0; STARTED_AT=$(date +%s)
 while :; do
+  NEW=""; j=0
   for p in $PIDS; do
     if ! kill -0 "$p" 2>/dev/null; then
-      echo "[boot] node pid $p EXITED — failing the entrypoint so the platform sees a dead cell"
-      exit 1
+      rc=0; wait "$p" 2>/dev/null || rc=$?
+      RESTARTS=$((RESTARTS + 1))
+      echo "[boot] $(date -Is) node $j (pid $p) EXITED rc=$rc — restarting in ${BACKOFF}s (restart #$RESTARTS; state is in the bucket, a fenced node re-acquires its lease after the TTL)"
+      sleep "$BACKOFF"
+      BACKOFF=$((BACKOFF * 2)); [ "$BACKOFF" -gt 30 ] && BACKOFF=30
+      start_node "$j"; p=$NODE_PID; STARTED_AT=$(date +%s)
     fi
+    NEW="$NEW $p"; j=$((j + 1))
   done
+  PIDS="$NEW"
+  # A node that has lived a minute earns the short backoff back.
+  if [ "$BACKOFF" -gt 1 ] && [ $(( $(date +%s) - STARTED_AT )) -ge 60 ]; then BACKOFF=1; fi
   sleep 5
 done

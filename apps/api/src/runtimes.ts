@@ -35,7 +35,7 @@ export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
 // that charges for what it does. Building it means counting at the gateway,
 // reporting on the heartbeat and metering in the CP, and none of that exists.
 // Until it does, no entry may claim it.
-export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram', 'storage'];
+export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram', 'storage', 'requests'];
 
 // The host-side executor that can run a runtime. A host advertises which
 // runnerKinds it supports (hostRunnerKinds); the scheduler places a sandbox
@@ -218,7 +218,12 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
   // host until one explicitly advertises that runner.
   //
   // Capabilities measured against celld v0.3.0, 2026-08-27:
-  //   pauseResume  hibernate → wake, 0.99 ms warm read
+  //   pauseResume  /stop keeps the disk, /start COLD-BOOTS: the host skips the
+  //                memory image for a cell (state is in the bucket, the Worker
+  //                version is read at boot). Measured on dev 2026-09-05: API
+  //                says running 1.5 s after /start, celld listening ≈ 2.9 s;
+  //                the "0.99 ms warm read" is celld's DO hibernation inside a
+  //                running node, not this transition.
   //   snapshot     FALSE on purpose — LTX replication already IS a continuous
   //                snapshot; a second VM-level one would be a stale duplicate
   //   exec/pty     a cell is not a shell
@@ -244,7 +249,7 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     // the right model for a runtime whose cells hibernate to nothing, and it is
     // one of the things that must be built before the operator flag is turned
     // on. It is not built.
-    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage', 'requests'] },
     capabilities: {
       exec: false, pty: false, files: false, snapshot: false, pauseResume: true,
       volumes: false, gpu: false, resize: false, customImage: false,

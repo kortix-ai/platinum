@@ -202,19 +202,28 @@ func TestElementArgs(t *testing.T) {
 // readback parsing / verification
 // ---------------------------------------------------------------------------
 
-const goodBridgeJSON = `{"nftables":[
+const bridgePeerAcceptRule = ` {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[
+   {"match":{"op":"==","left":{"concat":[{"meta":{"key":"iifname"}},{"meta":{"key":"oifname"}}]},"right":"@peer_pairs"}},
+   {"counter":"c_peer"},{"accept":null}]}}`
+
+const bridgeDropRule = ` {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[
+   {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-*"}},
+   {"counter":"c_xtenant"},{"drop":null}]}}`
+
+const goodBridgeHead = `{"nftables":[
  {"metainfo":{"version":"1.0.9"}},
  {"table":{"family":"bridge","name":"pt_l2_v1","handle":1}},
  {"set":{"family":"bridge","name":"tap_ip","table":"pt_l2_v1","type":["ifname","ipv4_addr"],
    "elem":[{"concat":["pt-tap-101","10.42.0.5"]},{"elem":{"val":{"concat":["pt-clo-260","10.42.1.4"]}}}]}},
  {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],
    "elem":[{"concat":["pt-tap-101","02:42:00:00:00:05"]}]}},
+ {"set":{"family":"bridge","name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]}},
  {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300,"policy":"accept"}},
  {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200,"policy":"accept"}},
- {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[
-   {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-*"}},
-   {"counter":"c_xtenant"},{"drop":null}]}}
-]}`
+`
+
+// The healthy table, rules in install order: peer accept, then the drop.
+var goodBridgeJSON = goodBridgeHead + bridgePeerAcceptRule + ",\n" + bridgeDropRule + "\n]}"
 
 func mustParse(t *testing.T, s string) *Doc {
 	t.Helper()
@@ -263,13 +272,21 @@ func TestNeedsRebuildOnSchemaDrift(t *testing.T) {
 	}
 }
 
-const goodFilterJSON = `{"nftables":[
+const filterPeerAcceptRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[
+   {"match":{"op":"==","left":{"concat":[{"payload":{"protocol":"ip","field":"saddr"}},{"payload":{"protocol":"ip","field":"daddr"}}]},"right":"@peer_ips"}},
+   {"counter":"c_peer_routed"},{"accept":null}]}}`
+
+const filterDropRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}`
+
+const goodFilterHead = `{"nftables":[
  {"table":{"family":"inet","name":"platinum_filter"}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
  {"chain":{"family":"inet","name":"forward","table":"platinum_filter","type":"filter","hook":"forward","prio":0,"policy":"accept"}},
  {"chain":{"family":"inet","name":"guard","table":"platinum_filter","type":"filter","hook":"forward","prio":-10,"policy":"accept"}},
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20,"policy":"accept"}},
- {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
-]}`
+`
+
+var goodFilterJSON = goodFilterHead + filterPeerAcceptRule + ",\n" + filterDropRule + "\n]}"
 
 func TestVerifyL3(t *testing.T) {
 	if err := VerifyL3(mustParse(t, goodFilterJSON)); err != nil {
@@ -299,8 +316,9 @@ func TestElementsParsesBothShapes(t *testing.T) {
 	if got[0] != (Elem{Tap: "pt-clo-260", Val: "10.42.1.4"}) || got[1] != (Elem{Tap: "pt-tap-101", Val: "10.42.0.5"}) {
 		t.Fatalf("unexpected elements: %v", got)
 	}
-	if n := d.RuleCount(FwdChain); n != 1 {
-		t.Fatalf("RuleCount(%s) = %d want 1", FwdChain, n)
+	// Peer accept + cross-tenant drop: the two rules the install script writes.
+	if n := d.RuleCount(FwdChain); n != 2 {
+		t.Fatalf("RuleCount(%s) = %d want 2", FwdChain, n)
 	}
 	if n := d.RuleCount(AntispoofChain); n != 0 {
 		t.Fatalf("RuleCount(antispoof) = %d want 0", n)
@@ -829,5 +847,88 @@ func TestDesiredPeerElemsDedupsRepeatedMembers(t *testing.T) {
 	}}, first.AddPairs, first.AddIPs)
 	if !second.Empty() {
 		t.Fatalf("a group with a repeated member never converges: %+v", second)
+	}
+}
+
+// DEV, 2026-09-04: a bridge table from before peering — tap sets, chains, the
+// drop, every check green — and `add element bridge pt_l2_v1 peer_pairs`
+// failing "No such file or directory" on every reconcile, forever, because
+// nothing required the set. VerifyL2 must fail on that table so the install
+// script (which flushes the chain and re-adds accept-then-drop) runs again.
+func TestVerifyL2RequiresPeerSet(t *testing.T) {
+	noSet := strings.Replace(goodBridgeJSON, `"name":"peer_pairs","table":"pt_l2_v1"`, `"name":"peer_pairs_old","table":"pt_l2_v1"`, 1)
+	err := VerifyL2(mustParse(t, noSet))
+	if err == nil || !strings.Contains(err.Error(), "peer_pairs missing") {
+		t.Fatalf("a table without peer_pairs must not verify, got %v", err)
+	}
+	// Missing is repaired by re-applying the script (`add set` creates it, the
+	// flush puts the accept ahead of the drop) — NOT by deleting the table,
+	// which would also throw away every tap_ip/tap_mac element.
+	if NeedsRebuild(mustParse(t, noSet)) {
+		t.Fatal("a missing peer set must re-apply the script, not rebuild the table")
+	}
+	// A peer set with the WRONG key type cannot be `add set`-ed over (nft
+	// errors); that one is a rebuild.
+	wrongType := strings.Replace(goodBridgeJSON, `"name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]`, `"name":"peer_pairs","table":"pt_l2_v1","type":["ifname"]`, 1)
+	if !NeedsRebuild(mustParse(t, wrongType)) {
+		t.Fatal("a peer set with the wrong key type must rebuild the table")
+	}
+	if err := VerifyL2(mustParse(t, wrongType)); err == nil {
+		t.Fatal("a peer set with the wrong key type must not verify")
+	}
+}
+
+// The set present, the accept rule present, and dead: it sits AFTER the drop,
+// which is what `add rule` onto an existing chain produces. Verification must
+// see the ORDER, not the inventory.
+func TestVerifyL2PeerAcceptMustPrecedeDrop(t *testing.T) {
+	reordered := goodBridgeHead + bridgeDropRule + ",\n" + bridgePeerAcceptRule + "\n]}"
+	err := VerifyL2(mustParse(t, reordered))
+	if err == nil || !strings.Contains(err.Error(), "ahead of the drop") {
+		t.Fatalf("an accept behind the drop must not verify, got %v", err)
+	}
+	// And a chain with the drop but no accept at all — the pre-peering shape.
+	noAccept := goodBridgeHead + bridgeDropRule + "\n]}"
+	if err := VerifyL2(mustParse(t, noAccept)); err == nil || !strings.Contains(err.Error(), "ahead of the drop") {
+		t.Fatalf("a drop-only chain must not verify, got %v", err)
+	}
+	if d := mustParse(t, goodBridgeJSON); !d.hasSetAcceptBeforeDrop(FwdChain, SetPeerPairs) {
+		t.Fatal("the healthy fixture must satisfy the order check (else every claim above is vacuous)")
+	}
+}
+
+// Same two claims for the routed chain: no peer_ips set, or the accept behind
+// the drop, and VerifyL3 must fail so L3Ruleset re-applies (it flushes too).
+func TestVerifyL3RequiresPeerSetAheadOfDrop(t *testing.T) {
+	noSet := strings.Replace(goodFilterJSON, `"name":"peer_ips","table":"platinum_filter"`, `"name":"peer_ips_old","table":"platinum_filter"`, 1)
+	if err := VerifyL3(mustParse(t, noSet)); err == nil || !strings.Contains(err.Error(), "peer_ips missing") {
+		t.Fatalf("a filter table without peer_ips must not verify, got %v", err)
+	}
+	reordered := goodFilterHead + filterDropRule + ",\n" + filterPeerAcceptRule + "\n]}"
+	if err := VerifyL3(mustParse(t, reordered)); err == nil || !strings.Contains(err.Error(), "ahead of the drop") {
+		t.Fatalf("a routed accept behind the drop must not verify, got %v", err)
+	}
+	wrongType := strings.Replace(goodFilterJSON, `"type":["ipv4_addr","ipv4_addr"]`, `"type":["ipv4_addr"]`, 1)
+	if err := VerifyL3(mustParse(t, wrongType)); err == nil || !strings.Contains(err.Error(), "key type") {
+		t.Fatalf("a peer_ips set with the wrong key type must not verify, got %v", err)
+	}
+}
+
+// The repair path itself: BOTH install scripts flush their chain before adding
+// accept-then-drop, so a re-apply onto an old chain yields the right order and
+// never a second drop. Pin it — remove the flush and the fixes above would
+// "fix" dev into a chain whose accept is dead.
+func TestRulesetsFlushBeforeReAddingRules(t *testing.T) {
+	for _, c := range []struct{ name, script, flush, accept, drop string }{
+		{"L2", L2Ruleset(), "flush chain bridge pt_l2_v1 xtenant", "@peer_pairs counter name c_peer accept", "counter name c_xtenant drop"},
+		{"L3", L3Ruleset(), "flush chain inet platinum_filter pt_xtenant", "@peer_ips counter name c_peer_routed accept", "counter name c_xtenant_routed drop"},
+	} {
+		f, a, d := strings.Index(c.script, c.flush), strings.Index(c.script, c.accept), strings.Index(c.script, c.drop)
+		if f < 0 || a < 0 || d < 0 {
+			t.Fatalf("%s: script lacks flush/accept/drop (%d %d %d):\n%s", c.name, f, a, d, c.script)
+		}
+		if !(f < a && a < d) {
+			t.Fatalf("%s: want flush < accept < drop, got %d %d %d", c.name, f, a, d)
+		}
 	}
 }

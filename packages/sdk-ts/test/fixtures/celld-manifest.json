@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "version": "e115aaf125a9b646",
+  "script_name": "ptagent",
+  "main_module": "index.js",
+  "do_classes": [
+    "AgentCell"
+  ],
+  "sqlite_classes": [
+    "AgentCell"
+  ],
+  "modules": [
+    {
+      "name": "index.js",
+      "bytes": 3075773,
+      "sha256": "b0baa03c00ee8339"
+    }
+  ],
+  "raw_metadata": {
+    "bindings": [
+      {
+        "class_name": "AgentCell",
+        "name": "AGENT",
+        "type": "durable_object_namespace"
+      },
+      {
+        "name": "MODEL_BASE_URL",
+        "text": "",
+        "type": "plain_text"
+      },
+      {
+        "name": "MODEL_ID",
+        "text": "gpt-5.6-luna",
+        "type": "plain_text"
+      },
+      {
+        "name": "MODEL_PROVIDER",
+        "text": "",
+        "type": "plain_text"
+      },
+      {
+        "name": "SCRIPT",
+        "text": "[{\"tool\":\"bash\",\"id\":\"call_fixed_1\",\"args\":{\"command\":\"echo AGENT_RAN_$((6*7)) > proof.txt && cat proof.txt\"}},{\"text\":\"I ran the command and wrote proof.txt\"}]",
+        "type": "plain_text"
+      },
+      {
+        "name": "TOOL_DAEMON_URL",
+        "text": "http://host.docker.internal:7070",
+        "type": "plain_text"
+      }
+    ],
+    "compatibility_date": "2025-01-01",
+    "main_module": "index.js",
+    "migrations": {
+      "new_sqlite_classes": [
+        "AgentCell"
+      ]
+    }
+  }
+}

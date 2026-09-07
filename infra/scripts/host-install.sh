@@ -509,6 +509,8 @@ EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
 EDGE_PORT=80
 EDGEENV
 chmod 0600 /etc/platinum/edge-proxy.env
+# CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
+"$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env
 install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
 # OnFailure alert unit for the edge-proxy (oneshot). Referenced by
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
@@ -584,7 +586,12 @@ systemctl restart platinum-host-agent
 # separately, swap it after first /register so the agent uses the long-lived
 # token from then on. (When the caller passes ADMIN_TOKEN already, this is
 # a no-op — the file already had the right value.)
-if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ]; then
+# …and ONLY when the file does not already carry it. Every deploy used to take
+# this branch and restart the agent a SECOND time 3 s after the first: two
+# S3-gateway blinks per deploy (dev, 2026-09-05: 22 restarts for 11 deploys),
+# and each blink can fence every running cell on the host.
+if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ] \
+   && ! grep -qxF "ADMIN_TOKEN=$PT_ADMIN_TOKEN" /etc/platinum/host.env; then
   sleep 3
   sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/platinum/host.env
   systemctl restart platinum-host-agent

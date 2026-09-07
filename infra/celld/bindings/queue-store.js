@@ -112,6 +112,9 @@ export class QueueStore {
     const maxBatch = config.maxBatchSize ?? 10;
     const maxRetries = config.maxRetries ?? 3;
     const name = config.name ?? "default";
+    // Cloudflare's `retry_delay`: how long a retried message stays invisible when
+    // the consumer gave no delay of its own — a thrown batch, or retry() bare.
+    const defaultDelay = config.retryDelaySeconds ?? 0;
 
     const due = [...this.sql.exec(
       "SELECT id, body, content_type, attempts, created_at FROM q WHERE visible_at <= ? ORDER BY visible_at, created_at LIMIT ?",
@@ -140,7 +143,7 @@ export class QueueStore {
     let outcome;
     try {
       const res = await this.self().fetch("http://queue/__queue", {
-        method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: deliveryToken(this.env) ?? "" }, body: JSON.stringify(batch),
+        method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: (await deliveryToken(this.env)) ?? "" }, body: JSON.stringify(batch),
       });
       outcome = res.ok ? await res.json() : { threw: `consumer returned ${res.status}` };
     } catch (e) {
@@ -152,7 +155,7 @@ export class QueueStore {
     // message it did not explicitly ack. Getting this backwards turns a crash
     // into silent data loss.
     const acked = new Set(outcome.acked ?? []);
-    const retried = new Map((outcome.retried ?? []).map((r) => [r.id, r.delaySeconds ?? 0]));
+    const retried = new Map((outcome.retried ?? []).map((r) => [r.id, r.delaySeconds ?? defaultDelay]));
     const threw = !!outcome.threw;
 
     let dead = 0;
@@ -170,7 +173,7 @@ export class QueueStore {
         dead++;
         continue;
       }
-      const delay = (explicitlyRetried ? retried.get(m.id) : (outcome.retryDelaySeconds ?? 0)) * 1000;
+      const delay = (explicitlyRetried ? retried.get(m.id) : defaultDelay) * 1000;
       this.sql.exec("UPDATE q SET visible_at = ? WHERE id = ?", now + delay, m.id);
     }
     await this.rearm();

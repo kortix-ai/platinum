@@ -9,7 +9,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=40
+// EXPECTED_PASSES=44
 
 import { KEY_SETS, MANIFEST_VAR, SELF_BINDING, STORE_BINDING, translate } from "../wrangler.js";
 import { parseJsonc } from "../build.mjs";
@@ -62,6 +62,12 @@ check("a config with NO queues gets no self-service binding — the plumbing is 
   JSON.stringify(noq.config.services ?? []));
 check("consumer defaults match Cloudflare's when unspecified",
   translate({ ...base, queues: { consumers: [{ queue: "q" }] } }).manifest.queues.consumers[0].maxBatchSize === 10);
+// retry_delay was DROPPED here until 2026-09-04: the store then read a field
+// nothing set, and every retried message came back immediately.
+check("a consumer's retry_delay is carried into the manifest — a retried message waits that long, as on Cloudflare",
+  translate({ ...base, queues: { consumers: [{ queue: "q", retry_delay: 45 }] } }).manifest.queues.consumers[0].retryDelaySeconds === 45);
+check("and defaults to 0, which is Cloudflare's default too",
+  translate({ ...base, queues: { consumers: [{ queue: "q" }] } }).manifest.queues.consumers[0].retryDelaySeconds === 0);
 
 // ── everything else survives untouched ──────────────────────────────────────
 const full = translate({
@@ -170,6 +176,17 @@ check("a block comment containing a comma and a bracket is removed whole",
   }
   check("no key appears in two of PASSTHROUGH / TRANSLATED / UNSUPPORTED, which is what makes their order irrelevant",
     overlap.length === 0, overlap.join("; "));
+}
+
+// A VERSION'S CONFIG IS DETERMINISTIC. The platform names a version by its
+// bundle and refuses the same bundle with a different manifest (409); a fresh
+// random delivery token per translation made the SECOND deploy of unchanged
+// code fail every time (dev, 2026-09-05). Two translations, one manifest.
+{
+  const cfg = { ...base, kv_namespaces: [{ binding: "S", id: "s" }], queues: { producers: [{ binding: "Q", queue: "q" }], consumers: [{ queue: "q" }] } };
+  const a = JSON.stringify(translate(cfg).manifest), b = JSON.stringify(translate(cfg).manifest);
+  check("translating the same config twice yields the same manifest — nothing random rides in a version's config", a === b, `${a}\n          ${b}`);
+  check("and it carries no delivery token at all — that is derived at runtime from the deployment's secret", !("token" in translate(cfg).manifest));
 }
 
 console.log(bad ? `\n  ${bad} failure(s) of ${claims}` : `\n  the translation is total: ${claims} claims`);

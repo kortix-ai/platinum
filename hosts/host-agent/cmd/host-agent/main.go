@@ -685,7 +685,8 @@ func main() {
 		log.Printf("[secrets] process hardening incomplete: %v — org secrets will not be armed on this host", err)
 	}
 	if publicIP == "" {
-		publicIP = detectPublicIP()
+		// Tried three times, then the last known address — see publicip.go.
+		publicIP = resolvePublicIP(detectPublicIP, filepath.Join(dataRoot, "public-ip"), 3, 2*time.Second)
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s family=%q", agentVersion, hostID, region, zone, publicIP, hostFamily)
 
@@ -1618,6 +1619,7 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
+			body["peering"] = peerStatsSnapshot()
 			// Aggregate counters only: no endpoint, token path, certificate path,
 			// object key, tenant, or hash is ever placed in heartbeat metadata.
 			// Field absence means the optional cache is disabled.
@@ -3803,8 +3805,10 @@ func handle(ctx context.Context, c hostCommand) {
 	case "sandbox.stop":
 		var p struct {
 			SandboxID string `json:"sandboxId"`
+			Runtime   string `json:"runtime,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteStopRuntime(p.SandboxID, p.Runtime)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,

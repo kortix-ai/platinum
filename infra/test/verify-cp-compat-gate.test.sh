@@ -156,11 +156,14 @@ want='apps/api/**
 packages/**
 infra/deploy-bundle.sh
 infra/cp-swap.sh
+infra/caddy/**
 infra/env.sh
 infra/systemd/platinum-control-plane@.service
 .github/workflows/deploy-cp.yml'
 # Pinned deliberately: adding a control-plane trigger path changes which host
 # rolls must wait for a control-plane deploy, so it should be a reviewed edit.
+# infra/caddy/** (2026-09-04): the sandbox edge installer runs inside the CP
+# deploy; it is not host protocol, and a host roll waiting on it is harmless.
 [ "$got" = "$want" ] || {
   echo 'deploy-cp.yml trigger paths changed — confirm the host gate should treat the new path as protocol-relevant, then update this list' >&2
   diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true

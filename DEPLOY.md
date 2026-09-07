@@ -387,6 +387,8 @@ sudo install -m 644 /opt/platinum/infra/caddy/Caddyfile /etc/caddy/Caddyfile
 # `https://<IP>` site address for `{$PT_DOMAIN}` and drop `tls internal`.
 # Caddy will auto-issue a Let's Encrypt cert once the domain resolves.
 sudo systemctl enable --now caddy
+
+The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`) is installed by every CP deploy: `infra/caddy/install-sbx-edge.sh` adds a site block with on-demand TLS (a certificate per preview hostname, issued on first handshake; Caddy asks `/internal/tls-ask` first so only hostnames of existing sandboxes get one), validates, and reloads — or restores the file untouched. A Caddyfile that already serves `*.<PT_SBX_DOMAIN>` (production's wildcard block) is left alone.
 ```
 
 ### What runs WHERE in split-box mode — quick reference

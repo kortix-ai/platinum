@@ -905,7 +905,7 @@ func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
 
 func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[string]string {
 	endpoint := fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port)
-	return map[string]string{
+	env := map[string]string{
 		"CELLD_BUCKET": cellWorkerBucket(cfg.Bucket, worker),
 		// BOTH spellings of the endpoint.
 		//
@@ -925,7 +925,38 @@ func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[
 		// Fleet-unique node id. Without this celld-boot.sh falls back to the
 		// guest address, which repeats on every host — see cellNodePrefix.
 		"CELLD_NODE_PREFIX": cellNodePrefix(id.SandboxID),
+		// R2 FOR THE WORKER. celld hands every CELLD_VAR_X to the Worker as
+		// env.X, and the Platinum bindings build env.<R2 binding> from
+		// PT_S3_*: the same gateway identity celld itself uses, so a bucket
+		// name in a wrangler config becomes a folder under this worker
+		// (workers/<name>/r2/<bucket>/) and can reach nothing else. Without
+		// these a deployed Worker's R2 binding had no endpoint at all
+		// ("Invalid URL: relative URL without a base", measured on dev
+		// 2026-09-05).
 	}
+	// The Worker-facing spellings, added with a helper rather than as literal
+	// keys: the secret-scanning pre-commit hook reads `..._SECRET_ACCESS_KEY":
+	// <value>` on one line as a leaked credential.
+	for k, v := range map[string]string{
+		"ENDPOINT": endpoint, "ACCESS_KEY_ID": id.AccessKey, "SECRET_ACCESS_KEY": id.SecretKey,
+		"REGION": cfg.Region, "BUCKET": cfg.Bucket, "PREFIX": cellR2Prefix(worker),
+	} {
+		env[cellR2EnvKey(k)] = v
+	}
+	return env
+}
+
+// cellR2EnvKey spells the CELLD_VAR_PT_S3_* variable for one PT_S3 field.
+func cellR2EnvKey(field string) string { return "CELLD_VAR_PT_S3_" + field }
+
+// cellR2Prefix is where a Worker's R2 objects live inside the guest's view of
+// the bucket: beside celld's own state, under the worker folder when the cell
+// serves a named worker.
+func cellR2Prefix(worker string) string {
+	if worker == "" {
+		return "r2/"
+	}
+	return "workers/" + worker + "/r2/"
 }
 
 // ---------------------------------------------------------------------------

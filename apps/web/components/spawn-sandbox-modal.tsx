@@ -176,6 +176,8 @@ export function SpawnSandboxModal({
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
   const [runtime, setRuntime] = useState<string>('microvm');
+  // A cell's Worker: its folder under the org prefix (workers/<name>). Only meaningful for runtime 'cell'.
+  const [worker, setWorker] = useState<string>('');
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
@@ -360,6 +362,7 @@ export function SpawnSandboxModal({
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
+        ...(runtime === 'cell' && worker.trim() ? { worker: worker.trim() } : {}),
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
@@ -505,6 +508,16 @@ export function SpawnSandboxModal({
           runtimes.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
             (r.label || r.key) + (r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
         ),
+      ) : null,
+      // ── 1c. Worker — only for a cell: the folder it boots from ───────────
+      runtime === 'cell' ? h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Worker'),
+        h('input', {
+          value: worker, onChange: (e: any) => setWorker(e.target.value),
+          placeholder: 'pi-agent — one plain segment, [a-z0-9-]', spellCheck: false,
+          className: fieldCls,
+          title: 'The Worker this cell serves: its own deploy/, cells/ and fleet/ under workers/<name>. Empty = the org root (one Worker per org).',
+        }),
       ) : null,
 
       // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same

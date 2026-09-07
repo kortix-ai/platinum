@@ -23,7 +23,8 @@ import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from '@/
 import { loadOccupiedVolumeMounts, settledMountPath } from '@/lib/volume-mount-lookup';
 import { formatFileCount, fileCountNotice } from '@/lib/file-count-usage';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { AppsTab } from './AppsTab';
+import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -714,6 +715,11 @@ const _icoSvg = (paths) => h('svg', {
   width: 16, height: 16, 'aria-hidden': 'true',
 }, ...paths);
 const Ico = {
+  // worker — a bolt: something that runs on demand, not a thing you store
+  worker: () => _icoSvg([
+    h('rect', { width: 18, height: 18, x: 3, y: 3, rx: 3 }),
+    h('path', { d: 'M13 6.5 9.5 12.5H12l-1 5 3.5-6H12l1-5z' }),
+  ]),
   // network-port (Lucide "Network") — three-pin chip, intuitive for "expose ports"
   ports: () => _icoSvg([
     h('rect', { width: 6, height: 6, x: 16, y: 16, rx: 1 }),
@@ -1659,6 +1665,8 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // is purely presentational.) The whole section only renders when
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
+    // Workers: what a cell boots from. Not flag-gated — GET /v1/workers answers for every org.
+    ['Workers', [['workers', 'Workers', 'worker']]],
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -1986,14 +1994,19 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // Client-side narrows the current PAGE by query — for full-corpus search
       // we'd need a server-side filter; the user dashboard list is small enough
       // that this is fine.
+      // CELLS ARE NOT SANDBOXES ON THIS PAGE. A cell belongs to a Worker and is
+      // shown there with its versions; under "all runtimes" it would read as a
+      // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
+      // runtime explicitly in the filter to see them here anyway.
+      const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
       const q = (debouncedQuery || '').trim().toLowerCase();
-      const visible = q ? r.rows.filter(s =>
+      const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
         (s.name || '').toLowerCase().includes(q) ||
         (s.templateName || s.template_name || s.template || '').toLowerCase().includes(q) ||
         (s.internalIp || '').toLowerCase().includes(q) ||
-        JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : r.rows;
-      setData({ rows: visible, total: r.total, has_more: r.has_more });
+        JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : rows;
+      setData({ rows: visible, total: r.total - (r.rows.length - rows.length), has_more: r.has_more });
       setErr('');
     } catch (e) {
       setErr(String(e?.message || e));
@@ -2195,7 +2208,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
       },
-        h('option', { value: 'all' }, 'all runtimes'),
+        h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
         runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
       ) : null,
       h('button', {
@@ -2293,6 +2306,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       className: 'badge border-violet-800 text-violet-300 ml-1',
                       title: 'runtime: ' + s.runtime,
                     }, s.runtime) : null,
+                    // A cell's Worker: the folder it boots from (workers/<name>).
+                    s.worker ? h('span', {
+                      className: 'badge border-violet-900 text-violet-400 ml-1 font-mono',
+                      title: 'worker: ' + s.worker,
+                    }, s.worker) : null,
                     (s.metadata && s.metadata.maintenance) ? h('span', {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
@@ -2317,7 +2335,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
                       : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, 'resume') }),
-                    h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
+                    // A cell has no terminal (501 by the runtime gate): its action is the log
+                    // read, which opens the drawer on Logs — readable stopped or running.
+                    (s.runtime === 'cell')
+                      ? h(IconBtn, { icon: 'scroll', label: 'logs', onClick: () => setDetailFor(s) })
+                      : h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
                     h(RowMenu, {
                       s, running,
                       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
@@ -2596,7 +2618,11 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // viewport's default is", resolved below without a layout-flashing effect.
   const [tabState, setTab] = useState(null);
   const mobile = useIsMobile();
-  const tab = tabState ?? (mobile ? 'overview' : 'terminal');
+  // A cell (runtime 'cell') has no terminal, files or snapshots — those routes
+  // answer 501 by the runtime gate — so its workspace opens on its logs, the one
+  // thing an operator opens a cell for (the Workers tab's log panel, reused).
+  const isCell = (s.runtime || 'microvm') === 'cell';
+  const tab = tabState ?? defaultDetailTab({ isCell, mobile });
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -2704,19 +2730,20 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // Mobile prepends Overview: the strip is then the ONLY way to reach the
   // terminal and friends, which used to be `hidden md:flex` — i.e. simply
   // absent on a phone, leaving the panel a read-only fact sheet.
-  const TABS = [
-    mobile ? { id: 'overview', label: 'Overview' } : null,
-    { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
-    volumesEnabled ? { id: 'volumes', label: 'Volumes' } : null,
-    { id: 'ports', label: 'Network' }, { id: 'snapshots', label: 'Snapshots' },
-    { id: 'settings', label: 'Settings' },
-  ].filter(Boolean);
+  // A cell gets Logs where Terminal would be and nothing that 501s (files,
+  // volumes, snapshots) — decided in detailTabs (WorkersTab.tsx), claimed there.
+  const TABS = detailTabs({ isCell, mobile, volumesEnabled: !!volumesEnabled });
+  // The Workers tab's log panel, at the drawer's width. It handles a stopped
+  // cell itself (409 → "start it to read its logs" with the start button), so
+  // it is not behind the running gate below.
+  const logsPanel = h('div', { className: 'flex-1 min-h-0 overflow-y-auto p-5', key: 'logs-' + s.id },
+    h(CellLogs, { api, ui: { Segmented, IconBtn }, cell: s, busy: '', onStart: () => act(s.id, 'resume'), onClose: () => setTab('settings') }));
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
       h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
         h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
-    h('div', { className: 'text-zinc-300 text-[13px]' }, 'Sandbox is not running'),
-    h('div', { className: 'text-zinc-600 text-[12px]' }, 'Start it to open a terminal or browse files.'),
+    h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
+    h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
     stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
@@ -2750,6 +2777,8 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       ? details
       : tab === 'settings'
         ? settingsPanel
+        : tab === 'logs'
+          ? logsPanel
         : tab === 'volumes'
           ? h(SandboxVolumesPanel, { api, sandbox: s, running, onChanged: onVolumesChanged })
         : !running
@@ -4746,6 +4775,9 @@ const USAGE_METRICS = [
   { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
+  { key: 'requests', label: 'Requests', field: 'requests', color: '#d97706',
+    axis: v => usageShortNum(v),
+    tip:  v => Number(v).toLocaleString() + ' requests' },
 ];
 function usageShortNum(v) {
   v = Number(v) || 0;
@@ -6458,6 +6490,7 @@ function BillingBySandboxTable({ rows }) {
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
     cost_usd: r.cost_usd || 0,
+    requests: r.requests || 0,
   })), [rows]);
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
@@ -6479,6 +6512,7 @@ function BillingBySandboxTable({ rows }) {
             h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
             h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu·h',    align: 'right' }),
             h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'ram gib·h', align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
             h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
           ),
         ),
@@ -6491,6 +6525,7 @@ function BillingBySandboxTable({ rows }) {
                 r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
               h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
               h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+              h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'external requests through the sandbox proxy' }, r.requests.toLocaleString()),
               h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
             ),
           ),
@@ -7942,7 +7977,15 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
       shared ? (driver === 'juicefs' ? 'This volume attaches only to hosts that can currently serve it. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no storage credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
     h('div', { className: 'text-[11px] text-zinc-500 mb-3', role: 'status' },
-      'This volume will be available at ', h('span', { className: 'font-mono text-zinc-400' }, mount)),
+      'This volume will be available at ',
+      // While the existing-mounts lookup is still in flight, `mount` is only
+      // a provisional guess (settledMountPath falls back to an id-derived
+      // path until `byVolume` resolves) — never advertise it as settled. A
+      // hung lookup now times out (see loadOccupiedVolumeMounts) and flips
+      // to the Retry banner instead of hanging this placeholder forever.
+      mountsLoading
+        ? h('span', { className: 'font-mono text-zinc-500 italic' }, 'verifying…')
+        : h('span', { className: 'font-mono text-zinc-400' }, mount)),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
         h('div', { className: 'label' }, shared ? 'sandbox' : `sandbox (${sameHostCount} on the same host)`),
@@ -10667,6 +10710,12 @@ function App() {
     } else {
       body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate } });
     }
+  }
+  else if (tab === 'workers') {
+    // The Sandboxes list's own primitives, handed over so the two lists cannot
+    // drift apart: search box, skeleton rows + remembered row count, the badge
+    // tone map, the client-side pager, and the shared Drawer.
+    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer, Segmented } });
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled

@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, juicefsVolumeOperations, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
@@ -14,6 +14,7 @@ import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFau
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
+import { canonicalJson, sha256hex } from '../idempotency';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
 import { getAdminOrgId } from '../auth';
@@ -567,6 +568,21 @@ const HeartbeatBody = z.object({
   // Aggregate regional-cache client counters. These are intentionally
   // bounded numbers only: no endpoint, grant, object key, tenant, or hash is
   // accepted into host metadata.
+  // The host's last peer-group reconciliation (l2iso): bounded counters and a
+  // timestamp, so "why can't cell B reach cell A" is answerable from here.
+  peering: z.object({
+    groupsWanted: HeartbeatCounter, groupsResolved: HeartbeatCounter, membersSkipped: HeartbeatCounter,
+    pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter, ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter,
+    failures: HeartbeatCounter, at: z.string().max(40).optional(),
+    lastError: z.string().max(300).optional(),   // the first nft failure, bounded on the host
+    // Monotonic since the agent started. The fields above are the LAST cycle's,
+    // zeros on a quiet beat — a grant and a withdrawal between two beats read
+    // as nothing on dev (2026-09-05). Optional: an older agent sends none.
+    totals: z.object({
+      reconciles: HeartbeatCounter, pairsAdded: HeartbeatCounter, pairsDeleted: HeartbeatCounter,
+      ipsAdded: HeartbeatCounter, ipsDeleted: HeartbeatCounter, failures: HeartbeatCounter,
+    }).optional(),
+  }).optional(),
   regionalCache: z.object({
     hits:          HeartbeatCounter,
     misses:        HeartbeatCounter,
@@ -1180,7 +1196,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
-        publicIp: body.publicIp, internalIp: body.internalIp,
+        // An EMPTY address never overwrites a known one. A host that could not
+        // learn its public IP at boot (PUBLIC_IP unset, one failed 5 s detection
+        // call) registers with '' — and used to blank the address the row
+        // already had, after which its vsock cert failed (SAN not within the
+        // registered IPs) and the fleet deploy's read-back gate found 0 rows
+        // for the host. Measured on the dev fleet 2026-09-05 12:30Z.
+        publicIp: sql`CASE WHEN ${body.publicIp ?? ''}::text = '' THEN ${hosts.publicIp} ELSE ${body.publicIp ?? ''}::text END`,
+        internalIp: sql`CASE WHEN ${body.internalIp ?? ''}::text = '' THEN ${hosts.internalIp} ELSE ${body.internalIp ?? ''}::text END`,
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
         // Transition installing → verifying when host-agent finally
@@ -1569,7 +1592,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined || body.juicefsMetrics !== undefined || body.agentInstanceId !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined || body.juicefsMetrics !== undefined || body.agentInstanceId !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1593,6 +1616,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.regionalCache !== undefined) {
         md.regionalCache = body.regionalCache;
         md.regionalCacheAt = new Date().toISOString();
+      }
+      if (body.peering !== undefined) {
+        md.peering = body.peering;
+        md.peeringAt = new Date().toISOString();
       }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
       // Per-VM cgroup isolation. Recorded always; enforced only when
@@ -3194,10 +3221,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (u.state === 'deleted' || failedInitialCreate) {
             await tx.update(volumes).set({ attachedTo: null, state: 'available' })
               .where(eq(volumes.attachedTo, u.sandboxId));
-            // Every live attachment lease must become terminal with the VM.
-            // Restricting this to pending rows left create-time Local rows as
-            // active ghosts after failed boot/deletion, permanently blocking
-            // reuse of their mount path.
+            // Every live LOCAL/OBJECT_FUSE attachment lease must become
+            // terminal with the VM. Restricting this to pending rows left
+            // create-time Local rows as active ghosts after failed boot/
+            // deletion, permanently blocking reuse of their mount path.
+            //
+            // JuiceFS is deliberately excluded (driver IS DISTINCT FROM
+            // 'juicefs' below): a sandbox delete never asks the host to run
+            // volume.juicefs_detach, so the host keeps the attachment state
+            // file, virtiofsd export, and cross-host RW marker live on the
+            // shared filesystem. Tombstoning the row here would make the CP
+            // believe the volume is free while the host still holds it,
+            // which then makes every future DELETE /v1/volumes/:id dispatch
+            // straight into a host-side "active attachment" refusal with no
+            // CP row left to explain or clear it. See the JuiceFS branch
+            // below for what happens to these rows instead.
             await tx.execute(sql`
               UPDATE ${volumeAttachments}
                  SET state = ${u.state === 'deleted' ? 'detached' : 'failed'},
@@ -3206,8 +3244,67 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                      updated_at = NOW()
                WHERE sandbox_id = ${u.sandboxId}
                  AND detached_at IS NULL
+                 AND driver IS DISTINCT FROM 'juicefs'
                  AND (${u.state === 'deleted'} OR state = 'pending')
             `);
+            if (u.state === 'deleted') {
+              // Leave every live JuiceFS attachment row live (detached_at
+              // stays NULL), which keeps DELETE /v1/volumes/:id's own
+              // "no live attachments" check correctly refusing the volume
+              // delete instead of silently permitting one whose host
+              // residue is still live (see volumes.ts, the JuiceFS delete
+              // route's `live` query). Pair it with a durable operation
+              // that is ALREADY `uncertain` + `manual_required_at` set, so
+              // the admin resolve escape hatch
+              // (POST /v1/admin/juicefs/operations/:id/resolve) has
+              // something to act on: `resume` re-drives a real host-side
+              // detach on a fresh host, `abandon` marks the CP side
+              // detached (for exactly this case: a detach whose sandbox is
+              // already deleted) while stating that host residue may
+              // remain.
+              const orphaned = await tx.select({
+                id: volumeAttachments.id,
+                volumeId: volumeAttachments.volumeId,
+                hostId: volumeAttachments.hostId,
+                mountPath: volumeAttachments.mountPath,
+                attachEpoch: volumeAttachments.attachEpoch,
+                orgId: volumes.orgId,
+                generation: volumes.generation,
+              }).from(volumeAttachments).innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
+                .where(and(
+                  eq(volumeAttachments.sandboxId, u.sandboxId),
+                  eq(volumeAttachments.driver, 'juicefs'),
+                  isNull(volumeAttachments.detachedAt),
+                ));
+              for (const a of orphaned) {
+                // Deterministic per attachment: a duplicate host report for
+                // the same delete must not mint a second stranded operation.
+                const idempotencyKey = `sandbox-deleted:${a.id}`;
+                const request = { volumeId: a.volumeId, sandboxId: u.sandboxId, mountPath: a.mountPath };
+                await tx.insert(juicefsVolumeOperations).values({
+                  id: `jfop_${ulid()}`,
+                  orgId: a.orgId,
+                  kind: 'detach',
+                  idempotencyKey,
+                  requestHash: sha256hex(canonicalJson(request)),
+                  expected: {
+                    ...request,
+                    attachmentId: a.id,
+                    volumeGeneration: a.generation,
+                    attachEpoch: a.attachEpoch,
+                    reason: 'sandbox_deleted_without_detach',
+                  },
+                  volumeId: a.volumeId,
+                  attachmentId: a.id,
+                  hostId: a.hostId,
+                  state: 'uncertain',
+                  manualRequiredAt: new Date(),
+                  error: 'sandbox deleted before a JuiceFS detach was ever issued; host-side attachment state may still be live',
+                }).onConflictDoNothing({
+                  target: [juicefsVolumeOperations.orgId, juicefsVolumeOperations.kind, juicefsVolumeOperations.idempotencyKey],
+                });
+              }
+            }
           } else if (u.state === 'failed-start' && origCmd) {
             // `attached` described the previous CH graph.  A failed start can
             // clean up the host's partial attachment metadata before a later
@@ -3623,6 +3720,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // for global S3) can spawn it. Clearing hostId is what flips the
         // scheduler from "must place on builder host" to "place anywhere".
         updateSet.hostId         = null;
+      } else if (isDone) {
+        // NO MANIFEST CAME BACK: the chunk upload failed or S3 is not
+        // configured, and the only copy of this rootfs is on the host that
+        // just completed. The comment above promised such a template "keeps
+        // working via the hostId pin" — but the build path never wrote a pin,
+        // so the row was ready, unpinned and placeable anywhere. Measured on
+        // dev 2026-09-05: kortix-ci-v11-…-base completed with every chunk PUT
+        // cancelled, host_id stayed NULL, and the template later vanished with
+        // a "rootfs missing on this host (not built here)" that nothing could
+        // have foreseen from the row. The completing host is the pin: the
+        // scheduler places on it while manifest_s3_key is NULL (sandboxes.ts).
+        updateSet.hostId = hostId;
       }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the

@@ -21,6 +21,7 @@ import { whoamiCommand } from './commands/whoami';
 import { sandboxCommand } from './commands/sandbox';
 import { templateCommand } from './commands/template';
 import { volumeCommand } from './commands/volume';
+import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
@@ -46,6 +47,7 @@ const main = defineCommand({
     sandbox: sandboxCommand,
     template: templateCommand,
     volume: volumeCommand,
+    worker: workerCommand,
     regions: regionsCommand,
     app: appCommand,
     key: keyCommand,

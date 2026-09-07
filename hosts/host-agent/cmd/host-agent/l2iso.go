@@ -33,6 +33,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
@@ -69,7 +70,64 @@ var (
 	// vms map, so a wrong or stale answer here can never name an interface the
 	// agent has not itself bound anti-spoof to. l2Mu guards it.
 	peerGroups []peerGroupWire
+	// peerStats is what the last reconciliation did, reported in the heartbeat
+	// as metadata.peering so "why can't cell B reach cell A" is answerable
+	// from the control plane instead of a host shell.
+	peerStats peerReconcileStats
 )
+
+// peerReconcileStats is the heartbeat's view of peer reconciliation.
+type peerReconcileStats struct {
+	GroupsWanted   int    `json:"groupsWanted"`   // groups the control plane sent
+	GroupsResolved int    `json:"groupsResolved"` // groups with >= 2 members this host could bind to a TAP
+	MembersSkipped int    `json:"membersSkipped"` // members with no VM / no TAP on this host
+	PairsAdded     int    `json:"pairsAdded"`
+	PairsDeleted   int    `json:"pairsDeleted"`
+	IPsAdded       int    `json:"ipsAdded"`
+	IPsDeleted     int    `json:"ipsDeleted"`
+	Failures       int    `json:"failures"`
+	At             string `json:"at,omitempty"`
+	// LastError is the first nft failure of the last reconciliation, verbatim
+	// but bounded: on dev every one of 12 element adds failed each beat and
+	// nothing outside the host's journal said why (measured 2026-09-05).
+	LastError string `json:"lastError,omitempty"`
+	// Totals are MONOTONIC since the agent started. Everything above is what the
+	// LAST reconciliation did, which on a quiet beat is zeros — so a grant and a
+	// withdrawal that both happened between two heartbeats showed as nothing on
+	// dev (2026-09-05: pairs granted in ≤10 s, withdrawn in 1 s, heartbeat
+	// "pairsAdded 0 pairsDeleted 0"). Totals cannot un-happen.
+	Totals *peerTotals `json:"totals,omitempty"`
+}
+
+type peerTotals struct {
+	Reconciles   int `json:"reconciles"`
+	PairsAdded   int `json:"pairsAdded"`
+	PairsDeleted int `json:"pairsDeleted"`
+	IPsAdded     int `json:"ipsAdded"`
+	IPsDeleted   int `json:"ipsDeleted"`
+	Failures     int `json:"failures"`
+}
+
+var peerTotalsAcc peerTotals
+
+// boundedErr keeps an nft failure short enough for a heartbeat.
+func boundedErr(err error, out []byte) string {
+	msg := err.Error() + ": " + string(bytes.TrimSpace(out))
+	if len(msg) > 240 {
+		msg = msg[:240]
+	}
+	return msg
+}
+
+// peerStatsSnapshot is safe to call from the heartbeat goroutine.
+func peerStatsSnapshot() peerReconcileStats {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	snap := peerStats
+	tot := peerTotalsAcc
+	snap.Totals = &tot
+	return snap
+}
 
 // peerGroupWire is the heartbeat's peerGroups element. ID is opaque (the CP
 // sends an org id) and is used only in this agent's logs.
@@ -234,6 +292,11 @@ func releaseTapBindings(tap string) {
 // delPeerElems withdraws every peer element that mentions a TAP, on both
 // layers. Caller holds l2Mu. Best effort in the same sense as the rest of this
 // file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+//
+// It COUNTS into the heartbeat totals: this is the path a cell's delete takes
+// (the withdrawal lands in ~1 s, long before the next reconcile), and totals
+// that only saw reconcile-driven deletes read pairsDeleted 0 forever on dev
+// (2026-09-05 09:02Z, measured right after the totals shipped).
 func delPeerElems(tap string) {
 	if tap == "" {
 		return
@@ -251,7 +314,10 @@ func delPeerElems(tap string) {
 			continue
 		}
 		if out, err := runNft(l2iso.DelPeerPairArgs(e)...); err != nil {
+			peerTotalsAcc.Failures++
 			log.Printf("[host-agent] WARN l2iso: unpair %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
+		} else {
+			peerTotalsAcc.PairsDeleted++
 		}
 	}
 	if len(ips) == 0 {
@@ -264,7 +330,10 @@ func delPeerElems(tap string) {
 			}
 		}
 		if out, err := runNft(l2iso.DelPeerIPArgs(e)...); err != nil {
+			peerTotalsAcc.Failures++
 			log.Printf("[host-agent] WARN l2iso: unpair ip %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
+		} else {
+			peerTotalsAcc.IPsDeleted++
 		}
 	}
 }
@@ -555,6 +624,7 @@ func resolvePeerGroups() []l2iso.PeerGroup {
 		for _, sid := range g.Sandboxes {
 			v := vms[sid]
 			if v == nil || v.tapName == "" {
+				peerStats.MembersSkipped++
 				continue
 			}
 			members = append(members, l2iso.Binding{Tap: v.tapName, IP: v.ip, MAC: v.mac})
@@ -596,12 +666,15 @@ func reconcilePeerSets() {
 	l2Mu.Lock()
 	defer l2Mu.Unlock()
 
+	peerStats = peerReconcileStats{GroupsWanted: len(peerGroups), At: time.Now().UTC().Format(time.RFC3339)}
 	groups := resolvePeerGroups()
+	peerStats.GroupsResolved = len(groups)
 	bdoc := listTable("bridge", l2iso.BridgeTable)
 	fdoc := listTable("inet", l2iso.FilterTable)
 	plan := l2iso.ReconcilePeers(groups,
 		bdoc.PeerElements(l2iso.SetPeerPairs),
 		fdoc.PeerElements(l2iso.SetPeerIPs))
+	peerTotalsAcc.Reconciles++
 	if plan.Empty() {
 		return
 	}
@@ -609,6 +682,9 @@ func reconcilePeerSets() {
 	run := func(args []string, what string) {
 		if out, err := runNft(args...); err != nil {
 			fail++
+			if peerStats.LastError == "" {
+				peerStats.LastError = what + ": " + boundedErr(err, out)
+			}
 			log.Printf("[host-agent] WARN l2iso: %s: %v: %s", what, err, bytes.TrimSpace(out))
 		}
 	}
@@ -624,6 +700,13 @@ func reconcilePeerSets() {
 	for _, e := range plan.AddIPs {
 		run(l2iso.AddPeerIPArgs(e), fmt.Sprintf("pair ip %s . %s", e.A, e.B))
 	}
+	peerStats.PairsAdded, peerStats.PairsDeleted = len(plan.AddPairs), len(plan.DelPairs)
+	peerStats.IPsAdded, peerStats.IPsDeleted, peerStats.Failures = len(plan.AddIPs), len(plan.DelIPs), fail
+	peerTotalsAcc.PairsAdded += len(plan.AddPairs)
+	peerTotalsAcc.PairsDeleted += len(plan.DelPairs)
+	peerTotalsAcc.IPsAdded += len(plan.AddIPs)
+	peerTotalsAcc.IPsDeleted += len(plan.DelIPs)
+	peerTotalsAcc.Failures += fail
 	log.Printf("[host-agent] l2iso: peers reconciled over %d group(s) (+%d/-%d pairs, +%d/-%d ips, %d failure(s))",
 		len(groups), len(plan.AddPairs), len(plan.DelPairs), len(plan.AddIPs), len(plan.DelIPs), fail)
 }

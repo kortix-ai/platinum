@@ -3,6 +3,7 @@
 # a SigV4 signature that is wrong by one character is a 403 with no explanation
 # and no mock would ever tell you.
 set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"   # resolved before any cd: `infra/celld/bindings/test/all.sh` from the repo root sourced a relative env.sh and died (sweep 62, 2026-09-05)
 cd "$(dirname "$0")/.."
 FAILED=0
 RESULTS=()
@@ -43,7 +44,21 @@ run() {
   # The suite's own file, so the count it declares can be read back.
   local SUITE_FILE=""
   for a in "$@"; do case "$a" in *test/*.sh|*test/*.mjs) SUITE_FILE="$a" ;; esac; done
-  if "$@" >"$log" 2>&1; then
+  # BOUNDED. A suite that hangs used to hang the whole sweep — measured
+  # 2026-09-05: a queue-store mutant that recorded an attempt only after the
+  # consumer returned made queue-logic's in-flight consumer hold two batches,
+  # the suite never printed its tail, and nothing here would ever have said so.
+  # SIGALRM ends it (exit 142) and that is a FAILED line, not a wait.
+  local rc=0
+  perl -e 'alarm shift; exec @ARGV' "${SUITE_TIMEOUT:-900}" "$@" >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 142 ]; then
+    kept="/tmp/celld-failures/binding-${name}-$(date +%Y%m%d-%H%M%S).log"
+    mkdir -p /tmp/celld-failures && cp "$log" "$kept" 2>/dev/null
+    RESULTS+=("  ${name}  TIMED OUT after ${SUITE_TIMEOUT:-900}s — $(grep -cE '^  ok|PASS' "$log") claims ran, then nothing  [kept: ${kept}]")
+    FAILED=$((FAILED + 1))
+    return
+  fi
+  if [ "$rc" -eq 0 ]; then
     # THE COUNT THE SUITE ITSELF DECLARES.
     #
     # A suite's own tail check catches a section that ran and produced nothing.
@@ -86,7 +101,7 @@ run runtime  node test/runtime-logic.mjs
 
 # R2 runs against the fleet's own MinIO. Skipped rather than failed when it is
 # not up: a suite that cannot reach its dependency has not found a bug.
-. "$(dirname "$0")/env.sh"
+. "$HERE/env.sh"
 # CLOCK SKEW BEFORE CREDENTIALS.
 #
 # SigV4 signs the request time, and S3 rejects a signature more than 900 seconds
@@ -113,6 +128,12 @@ fi
 # Skipped rather than failed when there is no celld to deploy to.
 # The Docker suites boot their own celld node from CELLD_IMAGE (test/env.sh); the
 # gate is the image, not a node somebody else left running.
+# The entrypoint's supervisor runs in a plain alpine container (needs docker, not the image).
+if docker info >/dev/null 2>&1; then
+  run boot ./test/boot-supervise.sh
+else
+  RESULTS+=("  boot  SKIPPED (docker not running)")
+fi
 if docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1; then
   run e2e ./test/e2e-wrangler.sh
   run durability ./test/e2e-durability.sh
@@ -136,9 +157,19 @@ fi
 
 if [ "$FAILED" -ne 0 ]; then
   echo "  ${FAILED} suite(s) failed"
+  exit "$FAILED"
 elif [ "$SKIPPED" -ne 0 ]; then
+  # The sentence above already says a skip is not a pass; the EXIT CODE now says
+  # it too. On 2026-09-05 OrbStack restarted mid-sweep, docker was gone for a
+  # minute, r2/boot/e2e were skipped, and this exited 0 in one second — a
+  # caller reading the code (a heartbeat loop, a CI step) saw a clean run of
+  # everything. Exit 2 unless the caller says skips are expected here
+  # (BINDINGS_ALLOW_SKIPS=1: a laptop with no docker, a CI lane without MinIO).
   echo "  every binding suite that RAN passed — ${SKIPPED} skipped, see above"
+  if [ "${BINDINGS_ALLOW_SKIPS:-0}" = "1" ]; then exit 0; fi
+  echo "  a skip is not a pass: exit 2 (set BINDINGS_ALLOW_SKIPS=1 if skips are expected here)"
+  exit 2
 else
   echo "  every binding suite passed."
 fi
-exit "$FAILED"
+exit 0

@@ -56,9 +56,14 @@ export function bindingsFor(env) {
     // R2 credentials are the PLATFORM's, not the user's: a Worker never sees an
     // access key, and a bucket name in a config cannot reach outside the
     // deployment's own storage identity.
+    // Inside a cell the platform hands the Worker its storage identity as
+    // PT_S3_* (the host sets CELLD_VAR_PT_S3_*): one real bucket, and a folder
+    // for R2 — PT_S3_PREFIX + <bucket name>/ — so a config's bucket name is a
+    // folder under this deployment, never a bucket of someone else's.
     out[b.binding] = r2Bucket({
       endpoint: env.PT_S3_ENDPOINT,
-      bucket: b.bucket,
+      bucket: env.PT_S3_BUCKET || b.bucket,
+      prefix: env.PT_S3_BUCKET ? `${env.PT_S3_PREFIX ?? ""}${b.bucket}/` : "",
       accessKeyId: env.PT_S3_ACCESS_KEY_ID,
       secretAccessKey: env.PT_S3_SECRET_ACCESS_KEY,
       region: env.PT_S3_REGION || "us-east-1",
@@ -76,6 +81,7 @@ export function bindingsFor(env) {
     out[p.binding] = queueProducer(scoped(store, "queue"), p.queue, {
       maxBatchSize: consumer.maxBatchSize,
       maxRetries: consumer.maxRetries,
+      retryDelaySeconds: consumer.retryDelaySeconds,
     });
   }
 
@@ -111,7 +117,9 @@ export function withPlatinumBindings(worker) {
         try { Object.defineProperty(globalThis, "HTMLRewriter", { value: HTMLRewriter, configurable: true }); } catch { /* frozen realm */ }
       }
       if (worker.queue) {
-        const delivered = await handleQueueDelivery(request, (batch) => worker.queue(batch, bound, ctx), bound, ctx);
+        // The RAW env: the token is derived from PT_S3_SECRET_ACCESS_KEY, which
+        // bindingsFor strips from the copy user code (and `bound`) receives.
+        const delivered = await handleQueueDelivery(request, (batch) => worker.queue(batch, bound, ctx), env, ctx);
         if (delivered) return delivered;
       }
       if (!worker.fetch) return new Response("no fetch handler", { status: 404 });
