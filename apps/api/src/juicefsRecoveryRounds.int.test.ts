@@ -88,6 +88,30 @@ dbTest('A complete / B pending observation cannot seal or begin root work', asyn
   expect(round!.work_issued_at).not.toBeNull();
 });
 
+dbTest('a null incident in a reported legacy heartbeat is refused without aborting reconciliation', async () => {
+  await reset();
+  const a = incident(id('null_guard'));
+  await observation(hostA, a);
+  await pg`UPDATE hosts SET metadata=${pg!.json({
+    juicefsRootRecoveryObservation: { observedAt:new Date().toISOString(), reported:true, incident:null },
+  })}, last_heartbeat=now(), state='ready' WHERE id=${hostB}`;
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await sealJuicefsFilesystemRecoveryRound()).toBe(false);
+  expect(await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`).toHaveLength(0);
+});
+
+dbTest('null quota, root, and Git declarations are refused without throwing', async () => {
+  await reset();
+  const a = incident(id('null_child_guard'));
+  await observation(hostA, a);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  for (const malformed of [
+    { incident:a, quotaSignals:[null], rootSignals:[], gitSignals:[], gitManifestComplete:false },
+    { incident:a, quotaSignals:[], rootSignals:[null], gitSignals:[], gitManifestComplete:false },
+    { incident:a, quotaSignals:[], rootSignals:[], gitSignals:[null], gitManifestComplete:false },
+  ]) expect(await certifyJuicefsFilesystemRecoveryHeartbeatIntake(hostA, malformed as any)).toBe(false);
+});
+
 dbTest('A/B captured incidents seal together; duplicate current observation is idempotent', async () => {
   await reset();
   const a = incident(id('a')), b = incident(id('b'), ['20', '21', '22']);

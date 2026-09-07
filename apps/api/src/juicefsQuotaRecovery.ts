@@ -94,41 +94,58 @@ export type JuicefsFilesystemRecoveryIncident = {
   gitQuotaRecoveryDigest: string;
 };
 
-function validSignal(value: JuicefsQuotaRecoverySignal): boolean {
-  return ID.test(value.volumeId) && ID.test(value.organizationId) && ID.test(value.incidentId)
-    && GENERATION.test(value.volumeGeneration) && GENERATION.test(value.agentGeneration)
-    && GENERATION.test(value.previousRootGeneration) && GENERATION.test(value.rootGeneration)
-    && Number.isSafeInteger(value.quotaBytes) && value.quotaBytes >= JUICEFS_GIB && value.quotaBytes % JUICEFS_GIB === 0
-    && Number.isSafeInteger(value.inodeQuota) && value.inodeQuota > 0
-    && RECOVERY_STATES.has(value.state);
+function recoveryRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : null;
 }
 
-function validRootSignal(value: JuicefsRootRecoverySignal): boolean {
-  return ID.test(value.incidentId) && ID.test(value.attachmentId) && ID.test(value.volumeId) && ID.test(value.organizationId)
-    && GENERATION.test(value.previousRootGeneration) && GENERATION.test(value.rootGeneration) && GENERATION.test(value.agentGeneration)
-    && GENERATION.test(value.volumeGeneration) && Number.isSafeInteger(value.attachEpoch) && value.attachEpoch > 0
-    && value.state === 'transport_required';
+function validSignal(value: unknown): boolean {
+  const record = recoveryRecord(value);
+  if (!record) return false;
+  const signal = record as JuicefsQuotaRecoverySignal;
+  return ID.test(signal.volumeId) && ID.test(signal.organizationId) && ID.test(signal.incidentId)
+    && GENERATION.test(signal.volumeGeneration) && GENERATION.test(signal.agentGeneration)
+    && GENERATION.test(signal.previousRootGeneration) && GENERATION.test(signal.rootGeneration)
+    && Number.isSafeInteger(signal.quotaBytes) && signal.quotaBytes >= JUICEFS_GIB && signal.quotaBytes % JUICEFS_GIB === 0
+    && Number.isSafeInteger(signal.inodeQuota) && signal.inodeQuota > 0
+    && RECOVERY_STATES.has(signal.state);
 }
 
-function validGitSignal(value: JuicefsGitQuotaRecoverySignal): boolean {
-  return ID.test(value.projectId) && ID.test(value.organizationId) && ID.test(value.incidentId)
-    && /^[0-9a-f]{64}$/.test(value.namespaceFingerprint)
-    && GENERATION.test(value.agentGeneration) && GENERATION.test(value.previousRootGeneration) && GENERATION.test(value.rootGeneration)
-    && Number.isSafeInteger(value.projectQuotaBytes) && value.projectQuotaBytes > 0
-    && Number.isSafeInteger(value.projectInodeQuota) && value.projectInodeQuota > 0
-    && ['required', 'repairing', 'ready', 'acknowledged', 'manual_required'].includes(value.state);
+function validRootSignal(value: unknown): boolean {
+  const record = recoveryRecord(value);
+  if (!record) return false;
+  const signal = record as JuicefsRootRecoverySignal;
+  return ID.test(signal.incidentId) && ID.test(signal.attachmentId) && ID.test(signal.volumeId) && ID.test(signal.organizationId)
+    && GENERATION.test(signal.previousRootGeneration) && GENERATION.test(signal.rootGeneration) && GENERATION.test(signal.agentGeneration)
+    && GENERATION.test(signal.volumeGeneration) && Number.isSafeInteger(signal.attachEpoch) && signal.attachEpoch > 0
+    && signal.state === 'transport_required';
 }
 
-function validFilesystemIncident(value: JuicefsFilesystemRecoveryIncident): boolean {
-  return ID.test(value.incidentId)
-    && GENERATION.test(value.previousRootGeneration)
-    && GENERATION.test(value.rootGeneration)
-    && GENERATION.test(value.agentGeneration)
-    && typeof value.quotaRecoveryManifestComplete === 'boolean'
-    && typeof value.rootTransportRecoveryManifestComplete === 'boolean'
-    && typeof value.gitQuotaRecoveryManifestComplete === 'boolean'
-    && [value.quotaRecoveryCount, value.rootTransportRecoveryCount, value.gitQuotaRecoveryCount].every((count) => Number.isSafeInteger(count) && count >= 0)
-    && [value.quotaRecoveryDigest, value.rootTransportRecoveryDigest, value.gitQuotaRecoveryDigest].every((digest) => /^[0-9a-f]{64}$/.test(digest));
+function validGitSignal(value: unknown): boolean {
+  const record = recoveryRecord(value);
+  if (!record) return false;
+  const signal = record as JuicefsGitQuotaRecoverySignal;
+  return ID.test(signal.projectId) && ID.test(signal.organizationId) && ID.test(signal.incidentId)
+    && /^[0-9a-f]{64}$/.test(signal.namespaceFingerprint)
+    && GENERATION.test(signal.agentGeneration) && GENERATION.test(signal.previousRootGeneration) && GENERATION.test(signal.rootGeneration)
+    && Number.isSafeInteger(signal.projectQuotaBytes) && signal.projectQuotaBytes > 0
+    && Number.isSafeInteger(signal.projectInodeQuota) && signal.projectInodeQuota > 0
+    && ['required', 'repairing', 'ready', 'acknowledged', 'manual_required'].includes(signal.state);
+}
+
+function validFilesystemIncident(value: unknown): boolean {
+  const record = recoveryRecord(value);
+  if (!record) return false;
+  const incident = record as JuicefsFilesystemRecoveryIncident;
+  return ID.test(incident.incidentId)
+    && GENERATION.test(incident.previousRootGeneration)
+    && GENERATION.test(incident.rootGeneration)
+    && GENERATION.test(incident.agentGeneration)
+    && typeof incident.quotaRecoveryManifestComplete === 'boolean'
+    && typeof incident.rootTransportRecoveryManifestComplete === 'boolean'
+    && typeof incident.gitQuotaRecoveryManifestComplete === 'boolean'
+    && [incident.quotaRecoveryCount, incident.rootTransportRecoveryCount, incident.gitQuotaRecoveryCount].every((count) => Number.isSafeInteger(count) && count >= 0)
+    && [incident.quotaRecoveryDigest, incident.rootTransportRecoveryDigest, incident.gitQuotaRecoveryDigest].every((digest) => /^[0-9a-f]{64}$/.test(digest));
 }
 
 function requestFor(signal: JuicefsQuotaRecoverySignal) {
