@@ -449,7 +449,7 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		"releaseStatus": releaseStatus,
 		"sourceAck":     juicefsRootRecoveryIncidentAckResult(ack),
 	}
-	b, err := json.Marshal(artifact)
+	b, err = json.Marshal(artifact)
 	if err != nil {
 		t.Fatal(err)
 	}

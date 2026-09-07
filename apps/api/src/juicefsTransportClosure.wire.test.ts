@@ -75,9 +75,13 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
   expect(validateJuicefsTransportClosureReceipt(configured, 'host_2', artifact.receipt, 'proved')).not.toBeNull();
   expect(artifact.receipt.closureProofDigest).toMatch(/^[0-9a-f]{64}$/);
   expect(artifact.receipt.perHostProofDigest).toMatch(/^[0-9a-f]{64}$/);
+  // The status-retry producer above is deliberately pre-aggregate. Bind a
+  // separate frozen expectation for this receipt's aggregate-negative check.
+  const frozenClosure = { ...configured, closureProofDigest: artifact.receipt.closureProofDigest };
+  expect(validateJuicefsTransportClosureReceipt(frozenClosure, 'host_2', artifact.receipt, 'proved')).not.toBeNull();
   const aggregateMismatch = structuredClone(artifact.receipt);
   aggregateMismatch.closureProofDigest = hashB;
-  expect(validateJuicefsTransportClosureReceipt(configured, 'host_2', aggregateMismatch, 'proved')).toBeNull();
+  expect(validateJuicefsTransportClosureReceipt(frozenClosure, 'host_2', aggregateMismatch, 'proved')).toBeNull();
   for (const key of ['namespaceFingerprint', 'recoveryLeaseId'] as const) {
     const missing = structuredClone(artifact.receipt); delete missing[key];
     expect(validateJuicefsTransportClosureReceipt(configured, 'host_2', missing, 'proved')).toBeNull();
