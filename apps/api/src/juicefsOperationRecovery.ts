@@ -291,7 +291,12 @@ export async function resumeJuicefsOperation(operationId: string) {
   if (!['detach', 'delete', 'snapshot_delete'].includes(candidate.kind) && !checkpointResume && !quotaQuiesce) {
     return refuse('juicefs_operation_kind_unsupported', 'this operation requires its specific recovery protocol');
   }
-  if (candidate.state !== 'uncertain' && candidate.state !== 'failed' && candidate.state !== 'dispatched') {
+  // A September control-plane build recorded a status lookup as succeeded
+  // before it persisted the lookup result. That is not a verified success:
+  // only the exact retained detach path below may recover its original
+  // receipt. Every other succeeded operation remains terminal.
+  const incompleteSucceededDetach = candidate.kind === 'detach' && candidate.state === 'succeeded' && candidate.result === null;
+  if (candidate.state !== 'uncertain' && candidate.state !== 'failed' && candidate.state !== 'dispatched' && !incompleteSucceededDetach) {
     const [previous] = candidate.commandId ? await db.select({ payload: hostCommands.payload }).from(hostCommands)
       .where(eq(hostCommands.id, candidate.commandId)).limit(1) : [];
     const payload = (previous?.payload ?? {}) as Record<string, unknown>;
@@ -312,7 +317,7 @@ export async function resumeJuicefsOperation(operationId: string) {
     const payload = (command?.payload ?? {}) as Record<string, unknown>;
     const expected = (operation.expected ?? {}) as Record<string, unknown>;
     const previousOperatorRequest = payload.resumeManual === true || payload.operatorRecovery === true;
-    if (previousOperatorRequest && ['dispatched', 'succeeded'].includes(operation.state)) {
+    if (previousOperatorRequest && (operation.state === 'dispatched' || (operation.state === 'succeeded' && operation.result !== null))) {
       return { operation, hostId: operation.hostId!, replayed: true };
     }
     // Older CPs prematurely finalized visibility expiry as failed and restored
@@ -335,21 +340,34 @@ export async function resumeJuicefsOperation(operationId: string) {
     // its authenticated status receipt had already fenced host cleanup as
     // manual_required. Its attachment is deliberately already tombstoned: a
     // status-only retry may finish the original receipt, never reattach it.
-    const exactManualDetachReceipt = operation.kind === 'detach' && command?.status === 'done'
+    const exactDetachStatusReceipt = operation.kind === 'detach' && command?.status === 'done'
       && command.op === 'volume.juicefs_status' && payload.operationId === operation.id
-      && receipt.state === 'manual_required' && receipt.resolution === 'attachment_transport'
       && receipt.kind === 'detach' && receipt.commandOp === 'volume.juicefs_detach'
       && receipt.operationId === operation.id && receipt.organizationId === operation.orgId
       && receipt.volumeId === operation.volumeId && receipt.attachmentId === operation.attachmentId
       && receipt.namespaceFingerprint === fingerprint && String(receipt.volumeGeneration) === String(expected.volumeGeneration);
+    const exactManualDetachReceipt = exactDetachStatusReceipt && receipt.result === undefined
+      && receipt.state === 'manual_required' && receipt.resolution === 'attachment_transport';
+    const exactStartedDetachReceipt = exactDetachStatusReceipt && receipt.result === undefined && receipt.state === 'started';
+    const exactFailedDetachCommand = operation.kind === 'detach' && operation.state === 'failed'
+      && command?.status === 'failed' && command.op === 'volume.juicefs_detach'
+      && payload.operationId === operation.id && payload.organizationId === operation.orgId
+      && payload.volumeId === operation.volumeId && payload.attachmentId === operation.attachmentId
+      && payload.sandboxId === expected.sandboxId && payload.mountPath === expected.mountPath
+      && String(payload.volumeGeneration) === String(expected.volumeGeneration)
+      && String(payload.attachEpoch) === String(expected.attachEpoch)
+      && payload.namespaceFingerprint === fingerprint;
     const legacyManualDetach = exactManualDetachReceipt && (
       operation.state === 'failed'
       || (operation.state === 'uncertain' && Boolean(operation.manualRequiredAt) && payload.retainedDetachCleanup === true)
     );
-    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota && !legacyManualDetach) {
+    const legacyIncompleteSucceededDetach = operation.state === 'succeeded' && operation.result === null
+      && (exactManualDetachReceipt || exactStartedDetachReceipt);
+    const retainedDetachRecovery = legacyManualDetach || legacyIncompleteSucceededDetach || exactFailedDetachCommand;
+    if (!(operation.state === 'uncertain' && operation.manualRequiredAt) && !legacyExpired && !legacyManualQuota && !retainedDetachRecovery) {
       return refuse('juicefs_operation_not_manual', 'operation is not awaiting manual recovery');
     }
-    if (!volume || volume.driver !== 'juicefs' || volume.deletedAt || volume.orgId !== operation.orgId
+    if (!volume || volume.driver !== 'juicefs' || (!retainedDetachRecovery && volume.deletedAt) || volume.orgId !== operation.orgId
       || volume.storageConfigFingerprint !== fingerprint || expected.volumeGeneration !== volume.generation) {
       return refuse('juicefs_operation_fence_changed', 'the original volume generation or filesystem no longer matches');
     }
@@ -370,9 +388,9 @@ export async function resumeJuicefsOperation(operationId: string) {
     // Older sandbox.delete completion prematurely tombstoned the attachment
     // while its already-admitted detach receipt remained uncertain. Retrying
     // that exact host receipt is cleanup, not authority to revive the row.
-    const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt) && !legacyManualDetach;
-    const retainedDetachCleanup = legacyManualDetach && Boolean(attachment?.detachedAt);
-    if (legacyManualDetach && !retainedDetachCleanup) {
+    const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt) && !retainedDetachRecovery;
+    const retainedDetachCleanup = retainedDetachRecovery && Boolean(attachment?.detachedAt);
+    if (retainedDetachRecovery && !retainedDetachCleanup) {
       return refuse('juicefs_operation_fence_changed', 'legacy manual detach admission requires its retained detached attachment');
     }
     if (quotaQuiesce) {

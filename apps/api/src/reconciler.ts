@@ -2115,14 +2115,24 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         }
         const deletedDetachCleanup = row.command_op === 'volume.juicefs_status' && row.payload?.deletedDetachCleanup === true;
         const retainedDetachCleanup = row.command_op === 'volume.juicefs_status' && row.payload?.retainedDetachCleanup === true;
-        const retainedFence = and(eq(volumeAttachments.state, 'detached'), eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.volumeId, row.volume_id!),
+        // Retained failed-start cleanup may outlive a volume tombstone. Its
+        // immutable operation tuple is the authority, not a revived volume:
+        // require the status-only manual marker and every current attachment
+        // and namespace fence, while deliberately preserving deleted_at.
+        const retainedStatusPayload = retainedDetachCleanup
+          && row.payload?.resumeManual === true && row.payload?.operationId === row.id
+          && row.payload?.organizationId === row.org_id && row.payload?.volumeId === row.volume_id
+          && String(row.payload?.volumeGeneration) === String(row.expected?.volumeGeneration)
+          && row.payload?.attachmentId === row.attachment_id
+          && String(row.payload?.attachEpoch) === String(row.expected?.attachEpoch);
+        const retainedFence = retainedStatusPayload ? and(eq(volumeAttachments.state, 'detached'), eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.volumeId, row.volume_id!),
           eq(volumeAttachments.sandboxId, String(row.expected?.sandboxId ?? '')),
           eq(volumeAttachments.mountPath, String(row.expected?.mountPath ?? '')), sql`${volumeAttachments.detachedAt} IS NOT NULL`,
           eq(volumeAttachments.hostId, row.host_id!), isNull(volumeAttachments.checkpointLeaseId), isNull(volumeAttachments.quotaRepairLeaseId),
           sql`EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = ${volumeAttachments.sandboxId} AND s.org_id = ${row.org_id} AND s.deleted_at IS NULL AND s.state = 'failed-start')`,
           sql`EXISTS (SELECT 1 FROM ${volumes} v WHERE v.id = ${volumeAttachments.volumeId} AND v.org_id = ${row.org_id} AND v.driver = 'juicefs'
             AND v.generation = ${Number(row.expected?.volumeGeneration)} AND v.storage_config_fingerprint = ${String(row.payload?.namespaceFingerprint ?? '')}
-            AND v.deleted_at IS NULL AND v.snapshotting_at IS NULL)`);
+            AND v.snapshotting_at IS NULL)`) : sql`FALSE`;
         if (done) {
           const applied = await tx.update(volumeAttachments).set(retainedDetachCleanup
             ? { state: 'detached', error: null, updatedAt: new Date() }
@@ -2627,6 +2637,9 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
           const [currentVolume] = op.volumeId ? await tx.select({ id: volumes.id, orgId: volumes.orgId, driver: volumes.driver, generation: volumes.generation, storageConfigFingerprint: volumes.storageConfigFingerprint, deletedAt: volumes.deletedAt, snapshottingAt: volumes.snapshottingAt })
             .from(volumes).where(eq(volumes.id, op.volumeId)).limit(1) : [];
           const fingerprint = await readyJuicefsConfigFingerprint();
+          const [currentHost] = fingerprint ? await tx.select({ id: hosts.id }).from(hosts).where(and(
+            eq(hosts.id, row.host_id!), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(fingerprint),
+          )).limit(1) : [];
           retainedDetachCleanup = Boolean(failedStart)
             && row.payload?.retainedDetachCleanup === true && row.payload?.resumeManual === true
             && row.payload?.organizationId === op.orgId && row.payload?.volumeId === op.volumeId
@@ -2634,7 +2647,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
             && row.payload?.attachmentId === op.attachmentId && String(row.payload?.attachEpoch) === String(expected.attachEpoch)
             && attachment.volumeId === op.volumeId && attachment.driver === 'juicefs'
             && attachment.sandboxId === expected.sandboxId && attachment.mountPath === expected.mountPath
-            && currentVolume?.orgId === op.orgId && currentVolume.driver === 'juicefs' && !currentVolume.deletedAt && !currentVolume.snapshottingAt
+            && Boolean(currentHost) && currentVolume?.orgId === op.orgId && currentVolume.driver === 'juicefs' && !currentVolume.snapshottingAt
             && String(currentVolume.generation) === String(expected.volumeGeneration) && currentVolume.storageConfigFingerprint === fingerprint
             && row.payload?.namespaceFingerprint === fingerprint;
           if (retainedDetachCleanup) replayableStates.push('detached');

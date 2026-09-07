@@ -219,6 +219,15 @@ async function retainedFailedStartDetachFixture() {
   return { ...f, commandId };
 }
 
+async function retainedFailedOriginalDetachFixture() {
+  const f = await retainedFailedStartDetachFixture();
+  await pg`UPDATE host_commands SET op='volume.juicefs_detach', status='failed', finished_at=now(), result=NULL,
+    payload=${pg.json({ operationId:f.operationId, organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId,
+      sandboxId:f.sandboxId, mountPath:'/mnt/resolve', volumeGeneration:1, attachEpoch:1, namespaceFingerprint:'0'.repeat(64) })}
+    WHERE id=${f.commandId}`;
+  return f;
+}
+
 async function otherFailedStartSandbox(f: { orgId: string; hostId: string }) {
   const templateId = await makeTemplate(pg, { hostId: f.hostId }); made.tpls.push(templateId);
   const sandboxId = await makeSandbox(pg, { orgId: f.orgId, templateId, hostId: f.hostId }, { state: 'failed-start' });
@@ -328,6 +337,68 @@ dbTest('failed-start retained detach resumes only its authenticated status recei
   const [sandbox] = await pg`SELECT state, deleted_at FROM sandboxes WHERE id=${f.sandboxId}`;
   expect(op.state).toBe('succeeded'); expect(final.state).toBe('detached'); expect(final.detached_at).toEqual(before.detached_at);
   expect(sandbox).toMatchObject({ state:'failed-start', deleted_at:null });
+});
+
+for (const state of ['manual_required', 'started'] as const) dbTest(`succeeded null-result retained detach reopens only its authenticated ${state} status`, async () => {
+  const f = await retainedFailedStartDetachFixture();
+  const receipt = { state, ...(state === 'manual_required' ? { resolution:'attachment_transport' } : {}), kind:'detach', commandOp:'volume.juicefs_detach', operationId:f.operationId,
+    organizationId:f.orgId, volumeId:f.volumeId, attachmentId:f.attachmentId, volumeGeneration:1, namespaceFingerprint:'0'.repeat(64) };
+  await pg`UPDATE host_commands SET result=${pg.json(receipt)} WHERE id=${f.commandId}`;
+  await pg`UPDATE juicefs_volume_operations SET state='succeeded',result=NULL,manual_required_at=NULL WHERE id=${f.operationId}`;
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } });
+  expect(response.status).toBe(202);
+  const [attachment] = await pg`SELECT state,detached_at,operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  const [command] = await pg`SELECT op,payload FROM host_commands WHERE id=${attachment.operation_command_id}`;
+  expect(attachment).toMatchObject({ state:'detached' }); expect(attachment.detached_at).not.toBeNull();
+  expect(command).toMatchObject({ op:'volume.juicefs_status',payload:{ operationId:f.operationId,resumeManual:true,retainedDetachCleanup:true } });
+  if (state === 'started') {
+    await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json(receipt)} WHERE id=${attachment.operation_command_id}`;
+    await reconcileJuicefsVolumeOperations();
+    const [op] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+    const [after] = await pg`SELECT state,detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+    expect(op.state).toBe('uncertain'); expect(after).toMatchObject({ state:'detached',detached_at:attachment.detached_at });
+  }
+});
+
+dbTest('failed original retained detach recovers only its original status receipt and repeats after a manual status', async () => {
+  const f = await retainedFailedOriginalDetachFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [first] = await pg`SELECT operation_command_id,detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  const [firstCommand] = await pg`SELECT op,payload FROM host_commands WHERE id=${first.operation_command_id}`;
+  expect(firstCommand).toMatchObject({ op:'volume.juicefs_status', payload:{ operationId:f.operationId,resumeManual:true,retainedDetachCleanup:true } });
+  expect(first.operation_command_id).not.toBe(f.commandId);
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'manual_required',resolution:'attachment_transport',kind:'detach',commandOp:'volume.juicefs_detach',operationId:f.operationId,organizationId:f.orgId,volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,namespaceFingerprint:'0'.repeat(64) })} WHERE id=${first.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [second] = await pg`SELECT operation_command_id,detached_at,state FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(second).toMatchObject({ state:'detached',detached_at:first.detached_at }); expect(second.operation_command_id).not.toBe(first.operation_command_id);
+});
+
+dbTest('retained detach permits only its immutable tombstone when the volume is deleted', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  await pg`UPDATE volumes SET deleted_at=now() WHERE id=${f.volumeId}`;
+  const [volumeBefore] = await pg`SELECT deleted_at FROM volumes WHERE id=${f.volumeId}`;
+  const [before] = await pg`SELECT detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [attachment] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded',operationId:f.operationId,kind:'detach',commandOp:'volume.juicefs_detach',organizationId:f.orgId,volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,result:{ volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,attachEpoch:1,detached:true } })} WHERE id=${attachment.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [op] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  const [volumeAfter] = await pg`SELECT deleted_at FROM volumes WHERE id=${f.volumeId}`;
+  const [after] = await pg`SELECT state,detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(op.state).toBe('succeeded'); expect(volumeAfter.deleted_at).toEqual(volumeBefore.deleted_at);
+  expect(after).toMatchObject({ state:'detached',detached_at:before.detached_at });
+});
+
+dbTest('contradictory retained detach success never terminalizes its tombstone', async () => {
+  const f = await retainedFailedStartDetachFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body:{ action:'resume' } })).status).toBe(202);
+  const [before] = await pg`SELECT operation_command_id,detached_at FROM volume_attachments WHERE id=${f.attachmentId}`;
+  await pg`UPDATE host_commands SET status='done',finished_at=now(),result=${pg.json({ state:'succeeded',operationId:f.operationId,kind:'detach',commandOp:'volume.juicefs_detach',organizationId:f.orgId,volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,result:{ volumeId:f.volumeId,attachmentId:f.attachmentId,volumeGeneration:1,attachEpoch:1,detached:false } })} WHERE id=${before.operation_command_id}`;
+  await reconcileJuicefsVolumeOperations();
+  const [op] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${f.operationId}`;
+  const [after] = await pg`SELECT state,detached_at,operation_command_id FROM volume_attachments WHERE id=${f.attachmentId}`;
+  expect(op.state).not.toBe('succeeded'); expect(after).toMatchObject({ state:'detached',detached_at:before.detached_at,operation_command_id:before.operation_command_id });
 });
 
 for (const changed of ['host', 'epoch', 'mount pointer', 'lease', 'checkpoint lease'] as const) dbTest(`failed-start retained detach refuses changed ${changed}`, async () => {
