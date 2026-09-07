@@ -147,21 +147,60 @@ export const MIN_INTERVAL_MS = 15 * 60_000;
  * Handovers allowed in any ROLLING 24 h before we stop and hand back to the
  * operator.
  *
- * The leak currently kills the CP about once per 10 h. Six is comfortably above
- * that and far below a loop. Past it we deliberately STOP self-healing: a CP
- * needing seven handovers a day is a leak that has outrun the mitigation, and
- * masking it further would hide exactly the signal that should escalate. The
- * cgroup OOM kill remains underneath, so exhausting the budget degrades us to
- * today's behaviour — never worse.
- *
  * ROLLING, not per calendar day. The first cut counted per UTC day and the
  * 24-hour composition test caught it immediately: with a calendar budget, six
  * handovers in the 75 minutes before midnight and six in the 75 minutes after
  * are both "within budget", so the real worst case was TWELVE in two and a half
  * hours — exactly the flap the cap exists to forbid. A rolling window has no
  * boundary to straddle.
+ *
+ * ── 2026-09-07: 6 -> 96, AND THE ARGUMENT FOR 6 IS NOW WRONG ────────────────
+ *
+ * Six was derived from "the leak currently kills the CP about once per 10 h",
+ * and the reasoning for stopping there was: "a CP needing seven handovers a day
+ * is a leak that has outrun the mitigation, and masking it further would hide
+ * exactly the signal that should escalate. The cgroup OOM kill remains
+ * underneath, so exhausting the budget degrades us to today's behaviour — never
+ * worse."
+ *
+ * Both halves failed on prod today. The leak now reaches the 3.0 GB line about
+ * every 30 minutes, so the budget was spent by 09:29 and the CP spent the rest
+ * of the day being OOM-killed roughly hourly — cp.memory.selfheal_exhausted
+ * re-raising at 09:30, 10:31, 11:30, 13:31, each one a fresh process crossing
+ * the line ~30 min after boot.
+ *
+ * "Never worse" is false. An OOM kill is not the same cost as a handover, and
+ * it is worse on EVERY axis this file cares about:
+ *
+ *   - a handover drains; SIGKILL severs in-flight requests mid-response;
+ *   - a handover closes WebSockets 1012 so they land on the peer; SIGKILL
+ *     resets them and terminal/preview sessions reconnect cold;
+ *   - a handover releases the leader lease; SIGKILL leaves it to expire on its
+ *     30 s TTL, stalling the reconciler and status sampler FLEET-WIDE;
+ *   - both lose up to 60 s of the in-memory request meter, so the graceful path
+ *     is not even paying a billing premium for the privilege.
+ *
+ * And "it would hide the signal that should escalate" no longer holds either:
+ * the signal HAS escalated, four times today, and stopping the mitigation
+ * produced no diagnostic information that the handover alerts did not already
+ * carry. What it produced was severed customer connections.
+ *
+ * So the cap stops being a policy limit and becomes what it should always have
+ * been: a backstop against a clock or state-file bug, set where the mechanism
+ * already bounds itself. MIN_INTERVAL_MS is 15 minutes, so 24 h / 15 min = 96
+ * is the most handovers that can physically occur. At 96 this refusal fires
+ * only if something is wrong with the budget arithmetic itself — the rate is
+ * bounded by the interval, the boot loop by MIN_UPTIME_MS, and arming inside
+ * the working set by handoverTrigger's HEALTHY_CEILING_BYTES refusal. None of
+ * those protections came from this number.
+ *
+ * This does NOT fix the leak, and the escalation it was masking is real: a CP
+ * replacing itself 48 times a day is a bug that must be found. handoverCountLast24h
+ * in every cp.memory.handover alert is still the number that says so. The
+ * change is only that we stop paying for that escalation in dropped customer
+ * requests.
  */
-export const MAX_PER_DAY = 6;
+export const MAX_PER_DAY = 96;
 
 /** The window MAX_PER_DAY is counted over. */
 export const BUDGET_WINDOW_MS = 24 * 3_600_000;

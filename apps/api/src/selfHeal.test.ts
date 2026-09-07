@@ -129,15 +129,26 @@ test('BOUND 2 — a second handover inside 15 minutes is refused', () => {
   expect(ask({ state: justHandedOver, now: T0 - 60_000 + MIN_INTERVAL_MS }).handover).toBe(true);
 });
 
-const spentState = (n: number, endingHoursAgo = 1): HandoverState => ({
-  // n attempts spaced an hour apart, the most recent `endingHoursAgo` back.
-  attempts: Array.from({ length: n }, (_, i) => T0 - (endingHoursAgo + (n - 1 - i)) * HOUR),
-});
+// n attempts inside the rolling window, the most recent `endingHoursAgo` back.
+//
+// Spacing SCALES with n rather than being a fixed hour. At MAX_PER_DAY = 6 an
+// hour apart fit comfortably; at 96 it would spread the attempts over four days
+// and all but the newest would age out of the 24 h window before the assertion
+// ran — the helper would quietly stop building the state its callers name.
+const spentState = (n: number, endingHoursAgo = 1): HandoverState => {
+  const newest = T0 - endingHoursAgo * HOUR;
+  // 11 h, not 23: the rolling-window test asserts the whole set is STILL in
+  // window half a day later, so the band has to fit inside 24 h counted from
+  // there too. It must also age out completely at T0 + BUDGET_WINDOW_MS.
+  const oldest = T0 - 11 * HOUR;
+  const gap = n > 1 ? (newest - oldest) / (n - 1) : 0;
+  return { attempts: Array.from({ length: n }, (_, i) => Math.round(oldest + i * gap)) };
+};
 
 test('BOUND 3 — the 24h budget stops the self-heal rather than masking a worse leak', () => {
   const r = ask({ state: spentState(MAX_PER_DAY) });
   expect(r.handover).toBe(false);
-  expect(r.reason).toContain('cap of 6');
+  expect(r.reason).toContain(`cap of ${MAX_PER_DAY}`);
   // The last one inside the budget is still allowed.
   expect(ask({ state: spentState(MAX_PER_DAY - 1) }).handover).toBe(true);
 });
@@ -376,5 +387,38 @@ test('the constants are the ones the derivation argues for', () => {
   expect(HEALTHY_CEILING_BYTES).toBe(2 * GB);
   expect(SUSTAIN_SAMPLES).toBe(2);
   expect(MIN_INTERVAL_MS).toBe(15 * 60_000);
-  expect(MAX_PER_DAY).toBe(6);
+  expect(MAX_PER_DAY).toBe(96);
+});
+
+test('the budget is the ceiling the minimum interval already imposes, not a policy limit', () => {
+  // 2026-09-07. At 6 the cap was a POLICY limit derived from a leak that reached
+  // the line once per 10 h. The leak now reaches it every ~30 min, so the budget
+  // was spent by 09:29 and prod spent the rest of the day being OOM-killed
+  // hourly — severed in-flight requests, WebSockets reset instead of closed
+  // 1012, and the leader lease left to expire on its 30 s TTL fleet-wide, all in
+  // exchange for a diagnostic the handover alerts already carried.
+  //
+  // So the cap is now pinned to the rate the mechanism can physically reach:
+  // one handover per MIN_INTERVAL_MS. Past that the refusal means the budget
+  // arithmetic itself is wrong, which is the only thing it is still guarding.
+  expect(MAX_PER_DAY).toBe(Math.floor(24 * 3_600_000 / MIN_INTERVAL_MS));
+
+  // The bounds that actually prevent a flap are untouched, and none of them was
+  // ever this number. Proved rather than asserted: at the new cap, a CP that is
+  // permanently over the line still cannot hand over more often than the
+  // interval allows.
+  const t0 = Date.UTC(2026, 8, 7, 12, 0, 0);
+  let state: HandoverState = { attempts: [] };
+  let handovers = 0;
+  for (let minute = 0; minute <= 24 * 60; minute++) {
+    const now = t0 + minute * 60_000;
+    const d = decideHandover({
+      usedBytes: 5 * GB, limitBytes: 6 * GB, now,
+      uptimeMs: 60 * 60_000, consecutiveOver: SUSTAIN_SAMPLES, state, inProgress: false,
+    });
+    if (d.handover) { handovers++; state = recordAttempt(state, now); }
+  }
+  // 24 h at one per 15 min, inclusive of the first — never a tighter loop.
+  expect(handovers).toBe(MAX_PER_DAY + 1);
+  expect(handovers).toBeLessThanOrEqual(24 * 60 / 15 + 1);
 });
