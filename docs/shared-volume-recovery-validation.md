@@ -6,10 +6,10 @@ This work is not a claim that the full live-writer lifecycle passes. It combines
 reproduced recovery fixes with a guarded two-host acceptance runner. Transparent
 live-RW checkpointing remains unproven on the tested virtio-fs stack; a rejected
 checkpoint and successful cancellation are different outcomes from a successful
-checkpoint. The experimental replacement is included in this source tree as a
-pinned patched client, but it is not installed on the real hosts and has not
-been verified by a real-client E2E run. It is therefore not part of the tested
-runtime evidence below.
+checkpoint. The pinned patched client binary is installed on both Development
+hosts, but their mounted clients still run the older build; no real-client E2E
+flush proof is claimed. It is therefore not part of the tested runtime evidence
+below.
 
 ## Real Development rig observations
 
@@ -20,6 +20,11 @@ storage. No bucket-wide cleanup or direct database fence clearing was used.
 The two hosts ran Cloud Hypervisor 52.0.0, virtiofsd 1.13.2, and JuiceFS
 1.4.1+2026-07-30.0b90c7d. Candidate installation was checked against the executable
 of the running agent process on each host, not just the file on disk.
+
+Current cleanup state: the two historical Jang attachment records are absent
+after the cross-host recovery bridge, and 40 original delete operations have
+succeeded. Three task volumes and five explicitly approved old volumes remain
+write-locked by the unresolved global recovery; they are not claimed deleted.
 
 | Scenario | Observed result |
 | --- | --- |
