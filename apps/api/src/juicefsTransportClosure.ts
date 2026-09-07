@@ -194,8 +194,15 @@ export async function admitJuicefsTransportClosure(input: { incidentId: string; 
       // enrolled fleet above, so reopen this closure as a fresh generation
       // with no inherited commands or proofs. The dead attempt is kept in
       // attempt_history rather than erased.
+      // Reopen through `superseding`, not straight to `proving`. Each host
+      // holds a durable closure journal pinned to the retired attempt's
+      // operation id, and the attempt number is derived from attempt_history,
+      // so a fresh prove arrives under an id the host rejects as "journal
+      // conflicts with proof". The supersede action is what retires those
+      // host journals; its handler then clears the command set and moves the
+      // closure to proving on its own.
       const [reopened] = await tx.update(juicefsTransportClosures).set({
-        state: 'proving', commands: {}, freezeCommands: {}, supersedeCommands: {}, statusCommands: {}, releaseCommands: {},
+        state: 'superseding', commands: {}, freezeCommands: {}, supersedeCommands: {}, statusCommands: {}, releaseCommands: {},
         proofs: {}, frozenProofs: {}, closureProofDigest: null,
         attemptHistory: [...existing.attemptHistory, { action: 'readmit', fromState: 'manual_required',
           commands: existing.commands, proofs: existing.proofs, at: new Date().toISOString() }],

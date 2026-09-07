@@ -395,20 +395,23 @@ dbTest('re-admitting a manual closure reopens it as a fresh generation instead o
 
   const reopened = await admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease });
   expect(reopened.id).toBe(closure.id);                       // the incident unique index keeps one row
-  expect(reopened.state).toBe('proving');
+  expect(reopened.state).toBe('superseding');   // retires the host journals first
   expect(reopened.commands).toEqual({});                      // no inherited commands
   expect(reopened.proofs).toEqual({});
   expect(reopened.closureProofDigest).toBeNull();
   expect(reopened.attemptHistory).toHaveLength(1);
   expect(reopened.attemptHistory[0]).toMatchObject({ action: 'readmit', fromState: 'manual_required', commands: dead });
 
-  // A reopened closure dispatches and completes normally.
+  // The supersede round retires each host journal, then the handler clears the
+  // command set and moves the closure to proving on its own.
   expect(await dispatchJuicefsTransportClosure()).toBe(2);
-  const [fresh] = await pg`SELECT * FROM juicefs_transport_closures WHERE id=${closure.id}`;
-  const commands = fresh!.commands as Record<string,string>;
-  expect(commands[source]).not.toBe(dead[source]);
-  await prove(fresh);
+  const [sup] = await pg`SELECT supersede_commands FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  const supCommands = sup!.supersede_commands as Record<string,string>;
+  for (const hostId of [source,peer]) {
+    await pg`UPDATE host_commands SET status='done',result=${pg.json(proof({ ...closure, fleet_digest:(closure as any).fleetDigest }, hostId,'proved'))},finished_at=now() WHERE id=${supCommands[hostId]}`;
+  }
   expect(await reconcileJuicefsTransportClosure()).toBe(1);
-  const [proved] = await pg`SELECT state FROM juicefs_transport_closures WHERE id=${closure.id}`;
-  expect(proved!.state).toBe('freezing');
+  const [afterSupersede] = await pg`SELECT state, commands FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  expect(afterSupersede!.state).toBe('proving');
+  expect(afterSupersede!.commands).toEqual({});
 });
