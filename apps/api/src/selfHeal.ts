@@ -278,21 +278,40 @@ export function decideHandover(args: {
     };
   }
   const recent = attemptsInWindow(state, now);
-  const last = recent.length ? Math.max(...recent) : null;
-  if (last !== null && now - last < MIN_INTERVAL_MS) {
-    const waited = Math.round((now - last) / 1000);
-    return {
-      handover: false,
-      reason: `last handover was ${waited}s ago, under the ${Math.round(MIN_INTERVAL_MS / 1000)}s minimum interval`,
-      triggerBytes: t.triggerBytes,
-    };
-  }
+  // BUDGET BEFORE INTERVAL, and the order is the whole point of this pair.
+  //
+  // Both refuse; only the `reason` differs, and the reason is what an operator
+  // reads at 03:00. The 15-minute interval CLEARS ITSELF in fifteen minutes. An
+  // exhausted budget does not — it holds until an attempt ages out of the 24h
+  // window, and for all of that time the mitigation is off and the cgroup OOM
+  // kill is the only thing underneath. So exhaustion is the more permanent
+  // constraint and this function's stated ordering rule ("most-permanent
+  // refusals first") puts it here.
+  //
+  // Checked the other way round until prod 2026-09-07. The handovers had
+  // collapsed to a ~30 minute cadence, so every sample that raised
+  // cp.memory.selfheal_exhausted ALSO had a handover inside the last 15 minutes
+  // — and memoryWatch passes this reason straight into that page. The page
+  // therefore led with "last handover was 30s ago, under the 900s minimum
+  // interval", which reads as a wait that ends by itself, while the budget line
+  // that actually bound sat far enough down the message for the alert transport
+  // to truncate it away. The page named a constraint that was not binding, for
+  // the one state the budget cap exists to escalate.
   if (recent.length >= MAX_PER_DAY) {
     return {
       handover: false,
       reason:
         `${recent.length} handovers in the last 24h, at the cap of ${MAX_PER_DAY} — the leak has outrun ` +
         `this mitigation and must be escalated, not masked further. The cgroup OOM kill is the backstop`,
+      triggerBytes: t.triggerBytes,
+    };
+  }
+  const last = recent.length ? Math.max(...recent) : null;
+  if (last !== null && now - last < MIN_INTERVAL_MS) {
+    const waited = Math.round((now - last) / 1000);
+    return {
+      handover: false,
+      reason: `last handover was ${waited}s ago, under the ${Math.round(MIN_INTERVAL_MS / 1000)}s minimum interval`,
       triggerBytes: t.triggerBytes,
     };
   }

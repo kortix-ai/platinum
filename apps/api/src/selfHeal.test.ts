@@ -254,6 +254,31 @@ test('the refusal names the constraint that actually bound, not the first one ch
   expect(ask({ state: spentState(MAX_PER_DAY), uptimeMs: 60_000 }).reason).toContain('boot-loop floor');
 });
 
+test('an exhausted budget outranks the minimum interval — the prod 2026-09-07 page', () => {
+  // The state prod was actually in. Handovers had collapsed to a ~30 minute
+  // cadence, so the budget was spent AND the last attempt was seconds old: both
+  // refusals were true at once and only one of them was worth waking someone
+  // for. memoryWatch gates cp.memory.selfheal_exhausted on the budget but takes
+  // its headline from THIS string, so naming the interval here published
+  // "last handover was 30s ago, under the 900s minimum interval" on a page whose
+  // whole subject is that the mitigation has stopped for hours.
+  const spentAndRecent: HandoverState = {
+    attempts: [...spentState(MAX_PER_DAY - 1).attempts, T0 - 30_000],
+  };
+  const r = ask({ state: spentAndRecent });
+  expect(r.handover).toBe(false);
+  expect(r.reason).toContain(`cap of ${MAX_PER_DAY}`);
+  expect(r.reason).toContain('escalated');
+  // The interval is still true; it is simply not the constraint worth naming.
+  expect(r.reason).not.toContain('minimum interval');
+  // And with a slot free, the recent attempt is once again the binding reason —
+  // the interval bound itself is untouched by the reordering.
+  const oneSlotFree: HandoverState = {
+    attempts: [...spentState(MAX_PER_DAY - 2).attempts, T0 - 30_000],
+  };
+  expect(ask({ state: oneSlotFree }).reason).toContain('minimum interval');
+});
+
 // ── The source-level guarantees ─────────────────────────────────────────────
 
 const SRC = readFileSync(join(import.meta.dir, 'selfHeal.ts'), 'utf8');
