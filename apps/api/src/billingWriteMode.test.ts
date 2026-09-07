@@ -55,10 +55,28 @@ test('metering is checked before anything is claimed or written', () => {
 
 test('re-enabling from disabled re-anchors live watermarks', () => {
   const CONFIG = read('config.ts');
-  expect(/old === 'disabled' && value !== 'disabled'/.test(CONFIG),
-    'setConfig must detect the disabled -> enabled transition').toBe(true);
+  expect(/oldValue !== 'disabled' \|\| newValue === 'disabled'/.test(CONFIG),
+    'the transition handler must detect disabled -> enabled').toBe(true);
   expect(/UPDATE sandbox_billing_watermark[\s\S]{0,400}finalized_at IS NULL/.test(CONFIG),
     're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor').toBe(true);
+});
+
+// THE RESET PATH IS A TRANSITION TOO. The enum's "safe default" argument below
+// has a hole: billing.write_mode defaults to 'events', not to 'disabled', so
+// DELETE /internal/admin/config/billing.write_mode RESUMES metering. It did so
+// without re-anchoring — every live watermark still frozen at the moment
+// metering stopped — which is exactly the retro-bill setConfig was written to
+// prevent. Both writers go through one handler now.
+test('resetConfig goes through the same transition handler as setConfig', () => {
+  const CONFIG = read('config.ts');
+  const calls = [...CONFIG.matchAll(/await reanchorIfMeteringResumes\(/g)];
+  expect(calls.length, 'both setConfig and resetConfig must call the transition handler').toBe(2);
+  const reset = CONFIG.slice(CONFIG.indexOf('export async function resetConfig'));
+  const body = reset.slice(0, reset.indexOf('\n}\n') + 3);
+  expect(/await reanchorIfMeteringResumes\(key, old, def\.default\)/.test(body),
+    'resetConfig must hand the handler the value it is reverting TO').toBe(true);
+  expect(body.indexOf('reanchorIfMeteringResumes') < body.indexOf('db.delete'),
+    'the re-anchor must land BEFORE the row is deleted, or another node samples on stale anchors').toBe(true);
 });
 
 test('insertRows takes the decision as a parameter, never reads config', () => {

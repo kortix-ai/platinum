@@ -1287,6 +1287,31 @@ export function startConfigRefresh(): void {
   setInterval(() => { void loadConfig(); }, REFRESH_MS).unref();
 }
 
+/**
+ * Has the configuration ever been read from the database?
+ *
+ * loadConfig never throws — on a DB error it keeps the last-known cache, or, if
+ * it has never succeeded, leaves the cache EMPTY, which reads as the shipped
+ * code defaults. For most keys that is the right fallback. For the billing
+ * controls it is not:
+ *
+ *   • billing.write_mode defaults to 'events'. An operator who set 'disabled'
+ *     because billing is not live would have the sampler start metering, write
+ *     rows and move watermarks for a period they declared unbillable.
+ *   • pricing.* default to the shipped rates. An operator's own prices would be
+ *     replaced by ours for the whole window — and those rates are FROZEN into
+ *     every row and every request receipt written while it lasts, so the damage
+ *     outlives the outage.
+ *
+ * "Never loaded" and "loaded, and the operator set nothing" are different
+ * states, and only the second one licenses a default. An empty app_config table
+ * is a successful load, so a genuinely fresh install is unaffected.
+ */
+export function configLoaded(): boolean { return everLoaded; }
+
+/** Test seam: drive the never-loaded state without a database. */
+export function __setConfigLoadedForTest(v: boolean): void { everLoaded = v; }
+
 function effective(key: string): number | boolean | string | object {
   const def = REGISTRY[key];
   if (!def) throw new Error(`config: unknown key '${key}' (not in REGISTRY)`); // programmer error; keys are constants
@@ -1946,6 +1971,43 @@ export async function patchOrgOverride(
 }
 
 // Validated write. Throws on unknown key or out-of-bounds value (caller -> 400).
+/**
+ * RE-ANCHOR ON RE-ENABLE, for EVERY path that can change billing.write_mode.
+ *
+ * Leaving billing off for a week and switching it back on must not bill that
+ * week. Every live sandbox's watermark is stamped to the moment of enablement,
+ * so the first cycle bills from NOW rather than from whenever metering stopped.
+ * Without it, MAX_SAMPLE_SECS bounds the damage to 15 minutes per sandbox —
+ * bounded, still wrong, and silent.
+ *
+ * IT IS A FUNCTION BECAUSE THERE ARE TWO WRITERS. This used to be inline in
+ * setConfig, so `DELETE /internal/admin/config/billing.write_mode` — which
+ * reverts the key to its shipped default of 'events' — resumed metering with
+ * every watermark still frozen at the moment metering stopped, reproducing
+ * exactly the retro-bill setConfig was written to prevent. The enum removed the
+ * two-boolean version of that hole; it did not remove this one, because the
+ * default this key reverts TO is a metering mode. A mode transition has one
+ * handler now, and both writers go through it.
+ *
+ * Called BEFORE the row changes, so a sampler on another node cannot start
+ * metering against stale anchors in the window between the two writes.
+ */
+async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValue: unknown): Promise<void> {
+  if (key !== K.BILLING_WRITE_MODE) return;
+  if (oldValue !== 'disabled' || newValue === 'disabled') return;
+  const res: any = await db.execute(sql`
+    UPDATE sandbox_billing_watermark w
+       SET billed_through = now(),
+           storage_billed_through = now(),
+           updated_at = now()
+      FROM sandboxes s
+     WHERE s.id = w.sandbox_id
+       AND w.finalized_at IS NULL
+       AND s.deleted_at IS NULL`);
+  console.log(`[billing] re-enabling metering (${oldValue} -> ${newValue}): re-anchored ` +
+              `${res?.count ?? res?.rowCount ?? '?'} live watermark(s) to now; the disabled period is not billed`);
+}
+
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
@@ -1960,19 +2022,7 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   //
   // Done BEFORE the config row lands, so a sampler on another node cannot start
   // metering against stale anchors in the window between the two writes.
-  if (key === K.BILLING_WRITE_MODE && old === 'disabled' && value !== 'disabled') {
-    const res: any = await db.execute(sql`
-      UPDATE sandbox_billing_watermark w
-         SET billed_through = now(),
-             storage_billed_through = now(),
-             updated_at = now()
-        FROM sandboxes s
-       WHERE s.id = w.sandbox_id
-         AND w.finalized_at IS NULL
-         AND s.deleted_at IS NULL`);
-    console.log(`[billing] re-enabling metering (${old} -> ${value}): re-anchored ` +
-                `${res?.count ?? res?.rowCount ?? '?'} live watermark(s) to now; the disabled period is not billed`);
-  }
+  await reanchorIfMeteringResumes(key, old, value);
   await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
     .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   await loadConfig();
@@ -2025,8 +2075,16 @@ export async function mergeJsonConfig(
 }
 
 // Revert a key to its default (deletes the override row).
+//
+// A reset is a mode TRANSITION like any other: reverting billing.write_mode
+// resumes metering at the shipped default of 'events'. It therefore goes through
+// the same handler setConfig does — see reanchorIfMeteringResumes for what a
+// resume that skipped it cost.
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
-  if (!REGISTRY[key]) throw new Error(`unknown config key: ${key}`);
+  const def = REGISTRY[key];
+  if (!def) throw new Error(`unknown config key: ${key}`);
+  const old = cache.has(key) ? cache.get(key) : def.default;
+  await reanchorIfMeteringResumes(key, old, def.default);
   await db.delete(appConfig).where(eq(appConfig.key, key));
   await loadConfig();
 }

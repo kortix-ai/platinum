@@ -21,7 +21,7 @@ import { billingEvents, sandboxes } from './db/schema';
 import { usageEvents } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, billingSinks, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, configLoaded, K } from './config';
 import { useCredits } from './credits';
 import type { GateFlags } from './billingGate';
 import { evaluateSpendLimits } from './spendLimits';
@@ -111,7 +111,36 @@ export function startBillingSampler(): void {
     : `[billing] uptime sampler NOT metering (mode=${boot.mode}) — no watermarks, no debits, no rows. ` +
       `Purchases, top-ups and balance notifications still run.`);
   (async () => {
+    let unconfiguredSince = 0;
     while (true) {
+      // NOTHING RUNS ON A CONFIGURATION WE HAVE NEVER READ.
+      //
+      // loadConfig never throws: if its first attempt fails, the cache is empty
+      // and every cfg* read returns the SHIPPED default. That would start the
+      // sampler in 'events' for an operator who set 'disabled', and price every
+      // metered second at our default rates rather than theirs — rates that are
+      // then frozen into the rows for good. Waiting is the only answer that
+      // cannot be wrong: loadConfig retries every 20s, so this self-heals, and
+      // an interval not billed this cycle is billed on the next (bounded by
+      // MAX_SAMPLE_SECS, the same bound a slow cycle already has).
+      //
+      // Top-ups and balance notifications wait too. They read their own safety
+      // limits — attempts per day, minimum gap, cooldown — from the same
+      // unloaded cache, and charging a card against limits the operator never
+      // set is worse than charging it a minute later.
+      if (!configLoaded()) {
+        if (!unconfiguredSince) {
+          unconfiguredSince = Date.now();
+          console.error('[billing] configuration has never loaded — the sampler is IDLE. '
+            + 'No metering, no debits, no top-ups, no notifications. Retrying with the config refresh.');
+        }
+        await Bun.sleep(10_000);
+        continue;
+      }
+      if (unconfiguredSince) {
+        console.log(`[billing] configuration loaded after ${Math.round((Date.now() - unconfiguredSince) / 1000)}s — sampler resuming`);
+        unconfiguredSince = 0;
+      }
       // Metering (uptime sampling and the spend-limit scans that read its rows)
       // is skipped wholesale in `disabled`. Purchases, top-ups and balance
       // notifications are NOT metering — they move real money in and must keep

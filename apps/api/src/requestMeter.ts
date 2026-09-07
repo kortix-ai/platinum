@@ -5,7 +5,7 @@ import { sql } from 'drizzle-orm';
 import { url } from './db/client';
 import { RequestSettlementDatabase } from './requestSettlementDb';
 import { billingEvents } from './db/schema';
-import { billingSinks, cfgNumber, cfgBool, cfgJson, K } from './config';
+import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './config';
 import { useCredits } from './credits';
 import { RequestBuffer, type RequestBatch, type RequestReservation } from './requestBuffer';
 export type { RequestBatch, RequestReservation } from './requestBuffer';
@@ -15,6 +15,12 @@ const buffer = new RequestBuffer(settleRequestBucket);
 const noop: RequestReservation = { served() {}, release() {} };
 export function reserveRequest(sandboxId: string, orgId: string, userId: string | null = null,
   internal = false): RequestReservation {
+  // A receipt freezes its price, its sinks and its enforcement scope for good.
+  // Capturing against a configuration that has never loaded would freeze the
+  // SHIPPED defaults into it — a price the operator never set, in a mode they
+  // may have turned off — and a frozen policy is not revisable. Admit nothing
+  // until the config has been read once; loadConfig retries every 20s.
+  if (!configLoaded()) return noop;
   const sinks = billingSinks();
   if (!sinks.metering) return noop;
   const allowlist = cfgJson<string[]>(K.ENFORCE_ORG_ALLOWLIST);
