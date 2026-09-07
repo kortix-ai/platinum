@@ -1978,6 +1978,10 @@ app.get('/metrics', async (c) => {
     juicefsUsageEvidenceOutbox: juicefsUsageEvidenceOutboxT,
   } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
+  // May be null on a box without cgroup v2, or in the first 30 s before the
+  // self-watch has sampled. An absent series beats a zeroed one: a graph
+  // reading 0 GB rss is indistinguishable from a healthy control plane.
+  const cpMem = (await import('./memoryWatch')).memorySnapshot();
   const hRows = await db.execute(sqlExpr`
     SELECT
       (SELECT count(*)::int FROM ${hostsT} WHERE last_heartbeat > NOW() - INTERVAL '60 seconds') AS hosts_healthy,
@@ -2260,6 +2264,36 @@ app.get('/metrics', async (c) => {
     juicefsHostLines.push(`platinum_juicefs_host_metrics_age_s${jlbl} ${juicefsAge}`);
   }
   const lines = [
+    // ── the control plane's own memory ──────────────────────────────────
+    // Measured every 30 s since 2026-08-08 and exported nowhere until now, which
+    // is why the leak has only ever been studied by someone SSH'd into a box
+    // while it happened. rss is what the cgroup kills on; heapUsed and anon say
+    // WHICH KIND of growth it is (flat heap under climbing anon = native arenas,
+    // and no JS-side queue bounding will touch that); handovers_24h is the
+    // health metric for the leak itself.
+    ...(cpMem ? [
+      `# HELP platinum_cp_memory_bytes Control-plane memory by kind. rss is the cgroup's number (what the OOM killer reads); heap_used is the JS heap; anonymous is non-file-backed rss from smaps_rollup (the allocator's arenas).`,
+      `# TYPE platinum_cp_memory_bytes gauge`,
+      `platinum_cp_memory_bytes{kind="rss"} ${cpMem.usedBytes}`,
+      `platinum_cp_memory_bytes{kind="limit"} ${Number.isFinite(cpMem.limitBytes) ? cpMem.limitBytes : 0}`,
+      `platinum_cp_memory_bytes{kind="heap_used"} ${cpMem.heapUsed}`,
+      `platinum_cp_memory_bytes{kind="heap_total"} ${cpMem.heapTotal}`,
+      `platinum_cp_memory_bytes{kind="external"} ${cpMem.external}`,
+      ...(cpMem.anonymous !== null ? [`platinum_cp_memory_bytes{kind="anonymous"} ${cpMem.anonymous}`] : []),
+      ...(cpMem.privateDirty !== null ? [`platinum_cp_memory_bytes{kind="private_dirty"} ${cpMem.privateDirty}`] : []),
+      `# HELP platinum_cp_memory_growth_mb_per_min Endpoint-to-endpoint rss growth over the last 5 minutes. Negative on the healthy sawtooth's down-stroke.`,
+      `# TYPE platinum_cp_memory_growth_mb_per_min gauge`,
+      `platinum_cp_memory_growth_mb_per_min ${cpMem.growthMbPerMin ?? 0}`,
+      `# HELP platinum_cp_handover_trigger_bytes The rss at which the self-heal hands over to the peer colour. 0 when disarmed.`,
+      `# TYPE platinum_cp_handover_trigger_bytes gauge`,
+      `platinum_cp_handover_trigger_bytes ${cpMem.handoverArmed && Number.isFinite(cpMem.handoverTriggerBytes) ? cpMem.handoverTriggerBytes : 0}`,
+      `# HELP platinum_cp_handovers_24h Blue-green handovers in the rolling 24h. A RISING value is the leak getting worse — this is the number to alert on.`,
+      `# TYPE platinum_cp_handovers_24h gauge`,
+      `platinum_cp_handovers_24h ${cpMem.handoversLast24h}`,
+      `# HELP platinum_cp_memory_sample_age_s Seconds since the last self-watch sample. Climbing means the sample loop is stuck — the gauges above are stale and must not be trusted.`,
+      `# TYPE platinum_cp_memory_sample_age_s gauge`,
+      `platinum_cp_memory_sample_age_s ${Math.round((Date.now() - cpMem.sampledAt) / 1000)}`,
+    ] : []),
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE aec_hosts_healthy gauge`,
     `aec_hosts_healthy ${m.hosts_healthy ?? 0}`,

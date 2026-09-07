@@ -235,6 +235,72 @@ export function readHeap(): { heapUsed: number; heapTotal: number; external: num
   }
 }
 
+/**
+ * The anon/file split of our own rss, from /proc/self/smaps_rollup.
+ *
+ * readHeap() distinguishes JS objects from everything else. This distinguishes
+ * the everything-else: ANONYMOUS memory (the allocator's arenas, thread stacks,
+ * anything mmap'd without a file) from file-backed pages (the binary, mapped
+ * libraries, page cache we touched).
+ *
+ * It is the measurement every previous investigation made BY HAND. The
+ * 2026-08-09 note — "four [anon] arenas of exactly 1 GiB re-sampled 58 s apart
+ * at the SAME addresses" — came from reading /proc/<pid>/smaps live during a
+ * climb, which requires someone to be logged in while it happens. Two climbs
+ * were measured that way in a month, and they disagree about the trigger.
+ * smaps_rollup is the pre-summed version of the same file: one read, no parse
+ * of thousands of mappings, cheap enough for the 30 s loop.
+ *
+ * Anonymous ≈ rss with a flat heapUsed is the native-arena signature. If a
+ * climb ever shows the growth in file-backed pages instead, that is a different
+ * bug with a different fix, and today nothing would tell us which we had.
+ */
+export function readSmapsRollup(text: string): { anonymous: number; privateDirty: number; rss: number } | null {
+  // Values are in kB, one "Key:   N kB" per line. Absent on non-Linux and on
+  // kernels before 4.14, so every caller must handle null rather than assume.
+  const kb = (key: string): number | null => {
+    const m = new RegExp(`^${key}:\\s+(\\d+) kB$`, 'm').exec(text);
+    return m ? Number(m[1]) * 1024 : null;
+  };
+  const anonymous = kb('Anonymous');
+  const rss = kb('Rss');
+  if (anonymous === null || rss === null) return null;
+  return { anonymous, privateDirty: kb('Private_Dirty') ?? 0, rss };
+}
+
+async function ownSmapsRollup(): Promise<{ anonymous: number; privateDirty: number; rss: number } | null> {
+  try {
+    return readSmapsRollup(await Bun.file('/proc/self/smaps_rollup').text());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The latest sample, for /metrics.
+ *
+ * memoryWatch has measured rss, heapUsed and the growth rate every 30 s since
+ * 2026-08-08 and exported NONE of it — the numbers reached a console.log and
+ * stopped there. That is why every investigation of this leak has been log
+ * archaeology on a box someone had to SSH into, and why the two climbs on
+ * record were caught only because a human happened to be watching.
+ *
+ * A gauge nobody has to be present for is the difference between "we know it
+ * climbs" and "we can see WHEN, under what load, and in which arena".
+ */
+export type MemorySnapshot = {
+  usedBytes: number; limitBytes: number;
+  heapUsed: number; heapTotal: number; external: number;
+  anonymous: number | null; privateDirty: number | null;
+  growthMbPerMin: number | null;
+  inFlight: number; inFlightPeak: number;
+  handoverTriggerBytes: number; handoverArmed: boolean;
+  handoversLast24h: number;
+  sampledAt: number;
+};
+let lastSnapshot: MemorySnapshot | null = null;
+export function memorySnapshot(): MemorySnapshot | null { return lastSnapshot; }
+
 const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
@@ -289,6 +355,7 @@ export function __resetMemoryWatch(): void {
   prevLevel = 'ok';
   consecutiveOver = 0;
   handoverInProgress = false;
+  lastSnapshot = null;
 }
 
 export function startMemoryWatch(): void {
@@ -361,8 +428,24 @@ export function startMemoryWatch(): void {
       // for it are the same event, and correlating them after the fact across
       // two log streams is how the cause stayed unidentified for eight OOMs.
       const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
+      const roll = await ownSmapsRollup();
+      const tNow = handoverTrigger(m.limitBytes);
+      lastSnapshot = {
+        usedBytes: m.usedBytes, limitBytes: m.limitBytes,
+        heapUsed: heap.heapUsed, heapTotal: heap.heapTotal, external: heap.external,
+        anonymous: roll?.anonymous ?? null, privateDirty: roll?.privateDirty ?? null,
+        growthMbPerMin: growthMbMin,
+        inFlight: q.now, inFlightPeak: q.peak,
+        handoverTriggerBytes: tNow.triggerBytes, handoverArmed: tNow.armed,
+        handoversLast24h: attemptsInWindow(state, Date.now()).length,
+        sampledAt: Date.now(),
+      };
+      // anon on the same line as rss and heapUsed. The three together say which
+      // of the two hypotheses a climb belongs to WITHOUT anyone being logged in:
+      // anon tracking rss while heapUsed stays flat is the native-arena shape.
       console.log(`[mem] rss=${gb(m.usedBytes)} heapUsed=${gb(heap.heapUsed)} ` +
         `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +
+        `anon=${roll ? gb(roll.anonymous) : '?'} ` +
         `inFlight=${q.now} peak=${q.peak} level=${level} ` +
         `growth=${growthMbMin === null ? '?' : growthMbMin.toFixed(0)}MB/min`);
       if (announce) {

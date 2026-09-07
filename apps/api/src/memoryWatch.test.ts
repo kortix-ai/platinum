@@ -10,7 +10,7 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { decideMemoryLevel, etaText, growthRateMbPerMin, type MemoryLevel } from './memoryWatch';
+import { decideMemoryLevel, etaText, growthRateMbPerMin, readSmapsRollup, type MemoryLevel } from './memoryWatch';
 
 const GB = 1024 ** 3;
 const at = (usedGb: number, prevLevel: MemoryLevel = 'ok') =>
@@ -183,4 +183,61 @@ test('a flat or falling sawtooth projects no ETA rather than a nonsense one', ()
 
 test('the projection matches the real climb: 3.0 GB at 214 MB/min is ~14 min from the cap', () => {
   expect(etaText({ usedBytes: 3 * GB, limitBytes: 6 * GB }, 214)).toBe('~14 min');
+});
+
+// ── the anon/file split: the measurement that tells the two climbs apart ─────
+
+// Real /proc/self/smaps_rollup output. Every previous look at this leak read
+// /proc/<pid>/smaps BY HAND during a climb — which needs a human logged in at
+// the moment it happens, and is why only two climbs were ever measured and they
+// disagree. The rollup is the pre-summed same thing, cheap enough to sample
+// every 30 s forever.
+const ROLLUP = `55a4f2e00000-7ffd3b9f1000 ---p 00000000 00:00 0                          [rollup]
+Rss:             3145728 kB
+Pss:             3140000 kB
+Shared_Clean:       2048 kB
+Private_Clean:      4096 kB
+Private_Dirty:   3139584 kB
+Referenced:      3145728 kB
+Anonymous:       3080192 kB
+LazyFree:              0 kB
+`;
+
+test('smaps_rollup gives the anon/file split in bytes', () => {
+  const r = readSmapsRollup(ROLLUP)!;
+  expect(r.rss).toBe(3145728 * 1024);
+  expect(r.anonymous).toBe(3080192 * 1024);
+  expect(r.privateDirty).toBe(3139584 * 1024);
+  // The signature that matters: at a 3.0 GB rss, essentially all of it is
+  // anonymous. Paired with a flat heapUsed that is the native-arena shape, and
+  // no amount of JS-side queue bounding will touch it.
+  expect(r.anonymous / r.rss).toBeGreaterThan(0.95);
+});
+
+test('an unreadable or pre-4.14 rollup is null, never a zero', () => {
+  // The kernel predates smaps_rollup, or we are not on Linux at all. A zero here
+  // would render as a healthy-looking flat line on the very graph this exists to
+  // provide, which is worse than an absent series.
+  expect(readSmapsRollup('')).toBeNull();
+  expect(readSmapsRollup('Rss:  100 kB\n')).toBeNull();        // no Anonymous
+  expect(readSmapsRollup('Anonymous:  100 kB\n')).toBeNull();  // no Rss
+  // Private_Dirty is the only optional field; absent it reads 0, not null.
+  expect(readSmapsRollup('Rss:  8 kB\nAnonymous:  4 kB\n')).toEqual({
+    rss: 8192, anonymous: 4096, privateDirty: 0,
+  });
+});
+
+test('/metrics omits the CP memory series entirely when there is no sample', () => {
+  // Not a zeroed series. A dashboard reading platinum_cp_memory_bytes{kind="rss"}
+  // = 0 looks like a control plane using no memory, which is indistinguishable
+  // from a healthy one and is exactly the wrong thing to show during a climb.
+  const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+  const i = src.indexOf("app.get('/metrics'");
+  expect(i).toBeGreaterThan(0);
+  const body = src.slice(i, i + 40000);
+  expect(body).toContain('memorySnapshot()');
+  expect(body).toContain('...(cpMem ? [');
+  // and the leak's own health metric is exported, since its RISE is the signal
+  expect(body).toContain('platinum_cp_handovers_24h');
+  expect(body).toContain('platinum_cp_memory_sample_age_s');
 });
