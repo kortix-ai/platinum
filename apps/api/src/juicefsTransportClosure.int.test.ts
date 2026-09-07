@@ -343,3 +343,42 @@ dbTest('a failed release-status cleanup is retried only through the exact releas
   const [completed] = await pg`SELECT state FROM juicefs_transport_closures WHERE id=${closure.id}`;
   expect(completed!.state).toBe('released');
 });
+
+dbTest('a terminally failed prove is re-issued, bounded, and recorded rather than stranding the closure', async () => {
+  const closure = await admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease });
+  expect(await dispatchJuicefsTransportClosure()).toBe(2);
+  const [dispatched] = await pg`SELECT commands FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  const first = { ...(dispatched!.commands as Record<string,string>) };
+
+  // A live command still blocks its host: only an explicit failure reopens it.
+  expect(await dispatchJuicefsTransportClosure()).toBe(0);
+  await pg`UPDATE host_commands SET status='done' WHERE id=${first[peer]}`;
+  expect(await dispatchJuicefsTransportClosure()).toBe(0);
+
+  // The source's only attempt fails the way a host does when its runtime
+  // client is not yet rolled. Before this was retryable the closure sat in
+  // 'proving' forever, polling a receipt no one would write.
+  await pg`UPDATE host_commands SET status='failed',error_message='JuiceFS command failed',finished_at=now() WHERE id=${first[source]}`;
+  expect(await dispatchJuicefsTransportClosure()).toBe(1);
+
+  const [reissued] = await pg`SELECT commands, attempt_history, state FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  const commands = reissued!.commands as Record<string,string>;
+  expect(reissued!.state).toBe('proving');
+  expect(commands[source]).not.toBe(first[source]);
+  expect(commands[peer]).toBe(first[peer]);          // an unrelated host is untouched
+  const history = reissued!.attempt_history as Record<string, unknown>[];
+  expect(history).toHaveLength(1);
+  expect(history[0]).toMatchObject({ hostId: source, action: 'prove', commandId: first[source], supersededBy: commands[source] });
+
+  // The retry is bounded: a host that can never prove stops being re-issued.
+  let last = commands[source];
+  for (let i = 0; i < 8; i++) {
+    await pg`UPDATE host_commands SET status='failed',finished_at=now() WHERE id=${last}`;
+    await dispatchJuicefsTransportClosure();
+    const [row] = await pg`SELECT commands FROM juicefs_transport_closures WHERE id=${closure.id}`;
+    last = (row!.commands as Record<string,string>)[source];
+  }
+  const [capped] = await pg`SELECT attempt_history FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  expect((capped!.attempt_history as unknown[]).length).toBeLessThanOrEqual(5);
+
+});

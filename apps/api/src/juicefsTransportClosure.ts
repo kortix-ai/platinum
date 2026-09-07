@@ -190,21 +190,59 @@ export async function admitJuicefsTransportClosure(input: { incidentId: string; 
   return out;
 }
 
+/** Per-host cap on re-issuing a closure step. A host that cannot prove is a
+ * real fault; retrying it forever would hide that behind a busy dispatcher. */
+const CLOSURE_STEP_MAX_ATTEMPTS = 5;
+
+/** Has this recorded closure command reached a terminal failure?
+ *
+ * A command id in `commands`/`freezeCommands`/`supersedeCommands` used to mean
+ * "this step is in flight for that host", full stop — so a step whose ONLY
+ * attempt failed was never re-issued, and the closure sat in `proving` while
+ * the reconciler polled a receipt no one would ever write. One transient
+ * failure (a host whose runtime client had not been rolled yet, say) stranded
+ * the whole closure permanently, and no operator route recovers it: supersede
+ * only admits a pre-ACK `freezing` closure.
+ *
+ * A terminally failed command is a dead end, not work in progress. Re-issue,
+ * bounded, and keep the dead attempt in attempt_history so the retry is
+ * auditable rather than silent. `done`/`pending`/`in_progress` are untouched:
+ * only an explicit failure reopens the step. */
+async function closureStepFailed(tx: any, commandId: string): Promise<boolean> {
+  const [command] = await tx.select({ status: hostCommands.status }).from(hostCommands)
+    .where(eq(hostCommands.id, commandId)).limit(1);
+  return command?.status === 'failed';
+}
+
+function closureStepAttempts(history: Record<string, unknown>[], hostId: string, action: string): number {
+  return history.filter((entry) => entry.hostId === hostId && entry.action === action).length;
+}
+
 export async function dispatchJuicefsTransportClosure(): Promise<number> {
   const rows = await db.select().from(juicefsTransportClosures).where(inArray(juicefsTransportClosures.state, ['proving', 'freezing', 'superseding'])).limit(4);
   let count = 0;
   for (const row of rows) for (const hostId of row.enrolledHostIds) {
     const action = row.state === 'superseding' ? 'supersede' as const : row.state === 'freezing' ? 'freeze' as const : 'prove' as const;
     const sent = action === 'supersede' ? row.supersedeCommands : action === 'freeze' ? row.freezeCommands : row.commands;
-    if (sent[hostId]) continue;
+    if (sent[hostId] && !(await closureStepFailed(db, sent[hostId]))) continue;
+    if (sent[hostId] && closureStepAttempts(row.attemptHistory, hostId, action) >= CLOSURE_STEP_MAX_ATTEMPTS) continue;
     const commandId = await db.transaction(async tx => {
       const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
       const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, row.id)).limit(1).for('update');
-      if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.state !== row.state || (action === 'supersede' ? c.supersedeCommands[hostId] : action === 'freeze' ? c.freezeCommands[hostId] : c.commands[hostId])) return null;
+      if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.state !== row.state) return null;
+      // Re-read the recorded attempt under the closure lock: a step is blocked
+      // only while its command is still live. A terminal failure reopens it,
+      // bounded and recorded, so a concurrent dispatcher cannot double-issue.
+      const recorded = action === 'supersede' ? c.supersedeCommands[hostId] : action === 'freeze' ? c.freezeCommands[hostId] : c.commands[hostId];
+      if (recorded && !(await closureStepFailed(tx, recorded))) return null;
+      if (recorded && closureStepAttempts(c.attemptHistory, hostId, action) >= CLOSURE_STEP_MAX_ATTEMPTS) return null;
       const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
       if (!host) return null;
       const id = await enqueueHostCommand({ hostId, sandboxId: null, op: OP, payload: juicefsTransportClosurePayload(c, hostId, action) }, tx);
-      await tx.update(juicefsTransportClosures).set(action === 'supersede' ? { supersedeCommands: { ...c.supersedeCommands, [hostId]: id }, updatedAt: new Date() } : action === 'freeze' ? { freezeCommands: { ...c.freezeCommands, [hostId]: id }, updatedAt: new Date() } : { commands: { ...c.commands, [hostId]: id }, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, row.state)));
+      const attemptHistory = recorded
+        ? [...c.attemptHistory, { hostId, action, commandId: recorded, supersededBy: id, at: new Date().toISOString() }]
+        : c.attemptHistory;
+      await tx.update(juicefsTransportClosures).set(action === 'supersede' ? { supersedeCommands: { ...c.supersedeCommands, [hostId]: id }, attemptHistory, updatedAt: new Date() } : action === 'freeze' ? { freezeCommands: { ...c.freezeCommands, [hostId]: id }, attemptHistory, updatedAt: new Date() } : { commands: { ...c.commands, [hostId]: id }, attemptHistory, updatedAt: new Date() }).where(and(eq(juicefsTransportClosures.id, c.id), eq(juicefsTransportClosures.state, row.state)));
       return id;
     });
     if (commandId) { wakeHost(hostId); count++; }
