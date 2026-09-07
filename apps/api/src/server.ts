@@ -56,22 +56,22 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
-import { drainRequestUsage, startRequestMeter } from './requestMeter';
+import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageEvents } from './usageSource';
-import { isOverLimit } from './spendLimits';
+import { isOverLimit, spendGateDiagnostics } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
-import { isUserOverLimit } from './userSpendLimits';
+import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
-import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
+import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
@@ -2060,6 +2060,51 @@ app.get('/metrics', async (c) => {
   `);
   const m = (hRows as any[])[0] ?? {};
   const sharedVolumeGatewayCounters = sharedVolumeWriteGatewayMetricSnapshot();
+  // ── billing health ────────────────────────────────────────────────────────
+  // Bounded cardinality by construction: fleet totals, never a series per
+  // organization. Everything here answers a question an operator currently has
+  // no way to ask — how far behind settlement is, how much work is buffered in
+  // process memory that a crash would lose, whether the replay guard is
+  // enforcing, and whether the accounting still adds up.
+  //
+  // The lag/size query reads catalogue estimates (reltuples) rather than
+  // counting rows: a count(*) over billing_events is a full scan of the largest
+  // table in the database, on a scrape interval.
+  const meter = requestMeterDiagnostics();
+  const orgGate = spendGateDiagnostics();
+  const userGate = userSpendGateDiagnostics();
+  // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
+  // probe is driven by ledgerDedupReady, which only the Stripe money path calls,
+  // so on a quiet control plane the gauge would report the state at boot for
+  // ever and an index that stopped enforcing at 03:00 would still read healthy.
+  // Awaiting the predicate here re-probes on its own 60s TTL: at most one
+  // catalogue query per minute regardless of scrape interval.
+  await ledgerDedupReady().catch(() => {});
+  const guard = ledgerGuardReport();
+  const [bh] = (await db.execute(sqlExpr`
+    SELECT
+      (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int, 0)
+         FROM sandbox_billing_watermark w
+         JOIN ${sbxT} s ON s.id = w.sandbox_id
+        WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
+          AND s.state IN ('running', 'stopping')) AS oldest_unsettled_compute_s,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(ts)))::int, 0)
+         FROM billing_request_watermarks) AS oldest_request_receipt_s,
+      -- GREATEST(...,0): since PG14 reltuples is -1 on a relation that has never
+      -- been analysed, and a gauge that reports -1 rows reads as a bug in the
+      -- exporter rather than as "not yet known".
+      (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
+        WHERE c.relname = 'billing_events' AND c.relkind = 'r') AS billing_events_rows_est,
+      (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
+        WHERE c.relname = 'billing_request_watermarks' AND c.relkind = 'r') AS request_receipt_rows_est,
+      (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
+        WHERE c.relname = 'credit_ledger' AND c.relkind = 'r') AS credit_ledger_rows_est,
+      COALESCE(pg_total_relation_size('billing_events'), 0)::bigint             AS billing_events_bytes,
+      COALESCE(pg_total_relation_size('billing_request_watermarks'), 0)::bigint AS request_receipt_bytes,
+      COALESCE(pg_total_relation_size('credit_ledger'), 0)::bigint              AS credit_ledger_bytes
+  `).catch(() => [{}])) as any[];
+  const bhm = bh ?? {};
+
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
@@ -2290,6 +2335,60 @@ app.get('/metrics', async (c) => {
     `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
     `# TYPE aec_billing_micros_last_hour counter`,
     `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    // ── billing settlement, admission and accounting health ────────────────
+    `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox. Climbs when the sampler stalls; MAX_SAMPLE_SECS caps what a single cycle can recover, so a sustained climb is lost revenue.`,
+    `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,
+    `platinum_billing_oldest_unsettled_compute_s ${Number(bhm.oldest_unsettled_compute_s ?? 0)}`,
+    `# HELP platinum_billing_oldest_request_receipt_s Age of the oldest request-settlement receipt.`,
+    `# TYPE platinum_billing_oldest_request_receipt_s gauge`,
+    `platinum_billing_oldest_request_receipt_s ${Number(bhm.oldest_request_receipt_s ?? 0)}`,
+    `# HELP platinum_request_meter_backlog Requests captured in PROCESS MEMORY and not yet settled. An abrupt termination loses exactly this (see #933), so it is the size of the accepted data-loss window, not a queue depth.`,
+    `# TYPE platinum_request_meter_backlog gauge`,
+    `platinum_request_meter_backlog{state="active"} ${meter.active}`,
+    `platinum_request_meter_backlog{state="pending"} ${meter.pending}`,
+    `platinum_request_meter_backlog{state="reserved"} ${meter.reserved}`,
+    `# HELP platinum_request_meter_streams Hourly request streams held in memory, and how many are in backoff.`,
+    `# TYPE platinum_request_meter_streams gauge`,
+    `platinum_request_meter_streams{state="total"} ${meter.streams}`,
+    `platinum_request_meter_streams{state="failing"} ${meter.failingStreams}`,
+    `# HELP platinum_request_meter_oldest_ms Age of the oldest unsettled capture in memory.`,
+    `# TYPE platinum_request_meter_oldest_ms gauge`,
+    `platinum_request_meter_oldest_ms ${meter.oldestMs}`,
+    `# HELP platinum_request_meter_admissions_total Settlement attempts, and requests refused because the in-memory backlog hit its cap.`,
+    `# TYPE platinum_request_meter_admissions_total counter`,
+    `platinum_request_meter_admissions_total{outcome="attempted"} ${meter.attempts}`,
+    `platinum_request_meter_admissions_total{outcome="rejected"} ${meter.rejected}`,
+    `# HELP platinum_spend_gate_entries Cached spend-limit verdicts, how many are blocking, and how many are too old or from another period to serve.`,
+    `# TYPE platinum_spend_gate_entries gauge`,
+    `platinum_spend_gate_entries{scope="org",state="cached"} ${orgGate.entries}`,
+    `platinum_spend_gate_entries{scope="org",state="blocking"} ${orgGate.blocked}`,
+    `platinum_spend_gate_entries{scope="org",state="stale"} ${orgGate.stale}`,
+    `platinum_spend_gate_entries{scope="user",state="cached"} ${userGate.entries}`,
+    `platinum_spend_gate_entries{scope="user",state="blocking"} ${userGate.blocked}`,
+    `platinum_spend_gate_entries{scope="user",state="stale"} ${userGate.stale}`,
+    `# HELP platinum_spend_gate_failopen_total Gate reads that fell open because the cached verdict was stale or belonged to another period. A climbing count means the evaluator is not running.`,
+    `# TYPE platinum_spend_gate_failopen_total counter`,
+    `platinum_spend_gate_failopen_total{scope="org",reason="age"} ${orgGate.staleOpenedByAge}`,
+    `platinum_spend_gate_failopen_total{scope="org",reason="period"} ${orgGate.staleOpenedByPeriod}`,
+    `platinum_spend_gate_failopen_total{scope="user",reason="age"} ${userGate.staleOpenedByAge}`,
+    `platinum_spend_gate_failopen_total{scope="user",reason="period"} ${userGate.staleOpenedByPeriod}`,
+    `# HELP platinum_billing_ledger_guard 1 when every uniqueness key the money path claims through is enforcing. 0 means grants and debits are NOT idempotent. -1 means the guard has not been probed yet.`,
+    `# TYPE platinum_billing_ledger_guard gauge`,
+    `platinum_billing_ledger_guard ${guard === null ? -1 : guard.ok ? 1 : 0}`,
+    `# HELP platinum_billing_ledger_guard_breached Uniqueness keys that are absent or not enforcing, by failure mode.`,
+    `# TYPE platinum_billing_ledger_guard_breached gauge`,
+    `platinum_billing_ledger_guard_breached{severity="silent"} ${guard?.breached.length ?? 0}`,
+    `platinum_billing_ledger_guard_breached{severity="degraded"} ${guard?.degraded.length ?? 0}`,
+    `# HELP platinum_billing_table_rows_estimated Planner row estimates for the billing tables. Estimates, not counts: a count(*) over billing_events is a full scan of the largest table in the database.`,
+    `# TYPE platinum_billing_table_rows_estimated gauge`,
+    `platinum_billing_table_rows_estimated{table="billing_events"} ${Number(bhm.billing_events_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="billing_request_watermarks"} ${Number(bhm.request_receipt_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="credit_ledger"} ${Number(bhm.credit_ledger_rows_est ?? 0)}`,
+    `# HELP platinum_billing_table_bytes Total relation size (heap plus indexes plus TOAST) of the billing tables. None of them is reaped today.`,
+    `# TYPE platinum_billing_table_bytes gauge`,
+    `platinum_billing_table_bytes{table="billing_events"} ${Number(bhm.billing_events_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="billing_request_watermarks"} ${Number(bhm.request_receipt_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="credit_ledger"} ${Number(bhm.credit_ledger_bytes ?? 0)}`,
     `# HELP platinum_shared_volume_used_bytes Logical bytes currently accounted to live Shared Volumes`,
     `# TYPE platinum_shared_volume_used_bytes gauge`,
     `platinum_shared_volume_used_bytes ${m.shared_volume_used_bytes ?? 0}`,

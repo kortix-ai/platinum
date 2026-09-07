@@ -30,6 +30,8 @@ import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
 import { usageEvents } from '../usageSource';
+import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
+         fetchProviderCashTxns } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
@@ -1081,6 +1083,81 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //         the gate exempts
   //   MINUS soft-deleted tenants (org_tombstones)
   //   SCOPED to billing.enforce_org_allowlist when it is non-empty.
+  // GET /internal/admin/billing/reconcile — does the accounting still add up?
+  //
+  // Read-only, and deliberately so. A repair is an auditable adjustment made
+  // through POST /internal/admin/credits with a reason, which lands as an
+  // `admin_adjustment` ledger row. A reconciler that could fix its own findings
+  // would erase the evidence of what it was fixing.
+  //
+  // The provider half is opt-in (?provider=stripe): it makes two outbound calls,
+  // one page each, and an admin endpoint that always reaches for the network is
+  // one that fails when the network does.
+  .get('/billing/reconcile', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '100'), 1), 1000);
+    const hours = Math.min(Math.max(parseInt(c.req.query('hours') ?? '168'), 1), 24 * 90);
+    const sinceMs = Date.now() - hours * 3_600_000;
+
+    const [wallets, accruals] = await Promise.all([
+      reconcileWallets(db, { limit }),
+      reconcileAccruals(db, { limit }),
+    ]);
+
+    let payments: any = null;
+    if (c.req.query('provider') === 'stripe') {
+      try {
+        const { getStripe, billingConfigured } = await import('../stripe');
+        if (!billingConfigured()) {
+          payments = { error: 'no payment provider is configured on this control plane' };
+        } else {
+          const ours = await cashLedgerRows(db, sinceMs, 500);
+          const theirs = await fetchProviderCashTxns(getStripe() as any, sinceMs, 100);
+          const cmp = reconcilePayments(theirs.txns, ours);
+          payments = {
+            window_hours: hours,
+            provider_transactions: theirs.txns.length,
+            provider_page_truncated: theirs.truncated,
+            provider_skipped_unkeyed: theirs.skippedUnkeyed,
+            ledger_cash_rows: ours.length,
+            unattributable_ledger_rows: cmp.unattributableLedgerRows,
+            matched: cmp.matched,
+            findings: cmp.findings,
+          };
+        }
+      } catch (e: any) {
+        // A provider outage must not fail the two checks that need no network.
+        payments = { error: String(e?.message ?? e) };
+      }
+    }
+
+    return c.json({
+      generated_at: new Date().toISOString(),
+      wallets: {
+        checked: wallets.checked,
+        finding_count: wallets.findingCount,
+        truncated: wallets.truncated,
+        findings: wallets.findings,
+      },
+      accruals: {
+        periods_checked: accruals.checked,
+        finding_count: accruals.findingCount,
+        truncated: accruals.truncated,
+        findings: accruals.findings,
+      },
+      payments,
+      // Stated rather than implied: a clean report is not proof of correctness
+      // for anything these three checks do not cover.
+      not_covered: [
+        'wallets with no ledger rows are reported as `unbacked`, not repaired — an account predating the ledger looks identical to one whose rows were removed',
+        'accrued-and-not-debited is not a finding: enforcement is scoped, so it is the normal state for most organizations',
+        'ledger rows with no external_ref cannot be matched to a provider transaction and are counted, not reported',
+        'the provider half reads one page per object type; a longer window can be truncated',
+      ],
+    });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
