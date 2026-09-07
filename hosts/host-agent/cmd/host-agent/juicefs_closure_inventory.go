@@ -24,6 +24,64 @@ var juicefsClosureInventoryScriptRead = os.ReadFile
 var juicefsClosureInventoryScriptStat = os.Stat
 var juicefsClosureInventoryService = juicefsClosureServiceIdentity
 
+// No read in this file may be unbounded. Reading /proc/<pid>/cmdline or
+// readlinking /proc/<pid>/exe takes the target task's mm lock, and reading
+// mountinfo takes namespace_sem. When the target is wedged in the kernel (a
+// task blocked on a busy FUSE client is the case that bit us) the READER is
+// parked in uninterruptible sleep too, indefinitely and unkillably.
+//
+// Measured on the dev host em-trusting-jang: every transport-closure prove ran
+// this scan, and each retry parked one more agent thread in D state: 1, then 3,
+// 4, 5. Load climbed from 0.4 to 6.1, the host stopped heartbeating and went
+// `lost`, and even `cat /proc/<pid>/stack` hung. Nothing was broken underneath
+// (`xfs_repair -n` clean, the array [2/2] [UU]), and a second host on the
+// identical stack survived only because it happened to have no stuck task at
+// scan time. That is luck, not correctness: any host with one stuck process
+// permanently wedges its agent the moment a closure runs.
+//
+// A blocking syscall cannot be cancelled by a context, so the only bound
+// available is to run the read in a goroutine and abandon it on timeout. An
+// abandoned reader stays wedged for as long as the kernel holds it, so a
+// timeout aborts the whole scan: one abandoned reader per scan at most, never a
+// pool that grows with the retry loop.
+var juicefsClosureInventoryReadTimeout = 3 * time.Second
+
+// PF_KTHREAD. A kernel thread has no mm, so its cmdline and exe answer
+// immediately whatever state it is parked in. The D-state gate below must not
+// fire on the md/xfsaild/kworker threads that legitimately sit in D on a
+// healthy host.
+const juicefsClosureKernelThreadFlag = 0x00200000
+
+// "I could not read this in bounded time" is uncertainty, and this scan exists
+// to prove physical emptiness. Uncertainty is therefore a failed proof: never a
+// silent skip, and never a hang.
+var errJuiceFSClosureUnprovable = errors.New("JuiceFS closure cannot prove absence")
+
+// juicefsClosureBounded runs one read under the scan deadline. The channel is
+// buffered so an abandoned reader can still publish and exit if the kernel ever
+// releases it; an unbuffered one would leak that goroutine for the life of the
+// process even after the block clears.
+func juicefsClosureBounded[T any](read func() (T, error)) (T, error) {
+	type outcome struct {
+		value T
+		err   error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		value, err := read()
+		done <- outcome{value: value, err: err}
+	}()
+	timer := time.NewTimer(juicefsClosureInventoryReadTimeout)
+	defer timer.Stop()
+	select {
+	case o := <-done:
+		return o.value, o.err
+	case <-timer.C:
+		var zero T
+		return zero, errJuiceFSClosureUnprovable
+	}
+}
+
 type juicefsClosureService struct {
 	mainPID      int
 	controlGroup string
@@ -106,18 +164,40 @@ func juicefsClosureExeIdentity(pid string) (string, uint64, uint64, error) {
 	return exe, uint64(st.Dev), st.Ino, nil
 }
 
+// The whole per-PID sequence runs inside one bounded reader, so a task that
+// wedges us costs a single abandoned goroutine and ends the scan, rather than
+// one abandonment per field read.
 func juicefsClosureReadProcess(pid int) (juicefsClosureProcess, error) {
+	return juicefsClosureBounded(func() (juicefsClosureProcess, error) {
+		return juicefsClosureReadProcessFields(pid)
+	})
+}
+
+// Order is load-bearing. /proc/<pid>/stat is served out of task_struct and
+// never takes the target's mm lock, so it answers even for a task stuck in the
+// kernel; cmdline and the exe link do take it. Learn the state from the cheap
+// field first and refuse a userspace task already in uninterruptible sleep,
+// instead of touching the fields that would park this thread beside it.
+//
+// A momentary D, an ordinary disk read, is a retryable false negative: the
+// closure caller simply proves again. A hung scan is a lost host. Fail closed
+// on the cheap signal.
+func juicefsClosureReadProcessFields(pid int) (juicefsClosureProcess, error) {
 	name := strconv.Itoa(pid)
-	cmd, err := juicefsClosureInventoryRead(filepath.Join("/proc", name, "cmdline"))
-	if err != nil {
-		return juicefsClosureProcess{}, err
-	}
 	state, parent, flags, err := juicefsClosureProcStat(name)
 	if err != nil {
 		return juicefsClosureProcess{}, err
 	}
+	kernelThread := flags&juicefsClosureKernelThreadFlag != 0
+	if !kernelThread && strings.HasPrefix(state, "D") {
+		return juicefsClosureProcess{}, fmt.Errorf("%w: pid %d is in uninterruptible sleep", errJuiceFSClosureUnprovable, pid)
+	}
+	cmd, err := juicefsClosureInventoryRead(filepath.Join("/proc", name, "cmdline"))
+	if err != nil {
+		return juicefsClosureProcess{}, err
+	}
 	if len(cmd) == 0 {
-		if flags&0x00200000 != 0 {
+		if kernelThread {
 			return juicefsClosureProcess{pid: pid, state: state, parent: parent, flags: flags}, nil
 		}
 		return juicefsClosureProcess{}, errors.New("empty-argv userspace process")
@@ -143,26 +223,39 @@ func juicefsClosureReadProcess(pid int) (juicefsClosureProcess, error) {
 	return juicefsClosureProcess{pid: pid, parent: parent, state: state, flags: flags, exe: exe, dev: dev, inode: inode, cgroup: string(cgroup), cmdline: string(cmd)}, nil
 }
 
+// /proc/<pid>/fd is served through the target task as well, so the descriptor
+// sweep carries the same wedge exposure as the identity read. One bounded
+// reader covers every descriptor of a PID.
 func juicefsClosureProcessEvidence(pid int) (bool, map[string]bool, error) {
-	entries, err := juicefsClosureInventoryReadDir(filepath.Join("/proc", strconv.Itoa(pid), "fd"))
+	type descriptors struct {
+		fuse  bool
+		pipes map[string]bool
+	}
+	found, err := juicefsClosureBounded(func() (descriptors, error) {
+		entries, err := juicefsClosureInventoryReadDir(filepath.Join("/proc", strconv.Itoa(pid), "fd"))
+		if err != nil {
+			return descriptors{}, err
+		}
+		pipes := map[string]bool{}
+		hasFuse := false
+		for _, entry := range entries {
+			link, err := juicefsClosureInventoryReadlink(filepath.Join("/proc", strconv.Itoa(pid), "fd", entry.Name()))
+			if err != nil {
+				return descriptors{}, err
+			}
+			if link == "/dev/fuse" {
+				hasFuse = true
+			}
+			if strings.HasPrefix(link, "pipe:[") && strings.HasSuffix(link, "]") {
+				pipes[link] = true
+			}
+		}
+		return descriptors{fuse: hasFuse, pipes: pipes}, nil
+	})
 	if err != nil {
 		return false, nil, err
 	}
-	pipes := map[string]bool{}
-	hasFuse := false
-	for _, entry := range entries {
-		link, err := juicefsClosureInventoryReadlink(filepath.Join("/proc", strconv.Itoa(pid), "fd", entry.Name()))
-		if err != nil {
-			return false, nil, err
-		}
-		if link == "/dev/fuse" {
-			hasFuse = true
-		}
-		if strings.HasPrefix(link, "pipe:[") && strings.HasSuffix(link, "]") {
-			pipes[link] = true
-		}
-	}
-	return hasFuse, pipes, nil
+	return found.fuse, found.pipes, nil
 }
 
 const (
@@ -241,7 +334,9 @@ func juicefsClosureVanished(err error) bool {
 // ancestors. A same-executable sibling is an alias, and any other task in the
 // mount service cgroup is an unaccounted actor. Both fail closure.
 func juicefsClosureProcInventory(_ juicefsConfig, rootPID int, service juicefsClosureService) error {
-	procs, err := juicefsClosureInventoryReadDir("/proc")
+	procs, err := juicefsClosureBounded(func() ([]os.DirEntry, error) {
+		return juicefsClosureInventoryReadDir("/proc")
+	})
 	if err != nil {
 		return errors.New("JuiceFS closure process inventory unreadable")
 	}
@@ -256,7 +351,9 @@ func juicefsClosureProcInventory(_ juicefsConfig, rootPID int, service juicefsCl
 			if juicefsClosureVanished(err) {
 				continue
 			}
-			return errors.New("JuiceFS closure process identity unreadable")
+			// Naming the PID is what the live incident lacked: the wedged agent
+			// gave no hint which task had swallowed the scan.
+			return fmt.Errorf("JuiceFS closure process identity unreadable for pid %d: %w", pid, err)
 		}
 		if p.exe == "" { // a kernel thread cannot be a guest or JuiceFS client
 			continue
@@ -326,7 +423,7 @@ func juicefsClosureProcInventory(_ juicefsConfig, rootPID int, service juicefsCl
 		sameExe := p.dev == client.dev && p.inode == client.inode
 		hasFuse, pipes, err := juicefsClosureProcessEvidence(pid)
 		if err != nil {
-			return errors.New("JuiceFS closure FUSE descriptor inventory is unreadable")
+			return fmt.Errorf("JuiceFS closure FUSE descriptor inventory is unreadable for pid %d: %w", pid, err)
 		}
 		if hasFuse && !allowed[pid] {
 			return fmt.Errorf("JuiceFS closure found foreign FUSE client pid %d", pid)
@@ -384,8 +481,16 @@ func juicefsClosureCanonicalMounts(data []byte, c juicefsConfig) ([]juicefsClosu
 	return found, nil
 }
 
+// Same class of exposure as the process scan, and the client whose mountinfo we
+// read is the JuiceFS client itself, precisely the task most likely to be
+// stuck. mountinfo is serialised by namespace_sem, which a hung umount of the
+// wedged root holds for write, so even /proc/self can park the reader forever.
+// Every read here is bounded, the generation probe included: it re-reads
+// mountinfo through the same lock.
 func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
-	b, err := juicefsClosureInventoryRead("/proc/self/mountinfo")
+	b, err := juicefsClosureBounded(func() ([]byte, error) {
+		return juicefsClosureInventoryRead("/proc/self/mountinfo")
+	})
 	if err != nil {
 		return errors.New("JuiceFS closure mount inventory unreadable")
 	}
@@ -393,7 +498,9 @@ func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
 	if err != nil {
 		return err
 	}
-	clientData, err := juicefsClosureInventoryRead(filepath.Join("/proc", strconv.Itoa(rootPID), "mountinfo"))
+	clientData, err := juicefsClosureBounded(func() ([]byte, error) {
+		return juicefsClosureInventoryRead(filepath.Join("/proc", strconv.Itoa(rootPID), "mountinfo"))
+	})
 	if err != nil {
 		return errors.New("JuiceFS closure client mount binding is unreadable")
 	}
@@ -401,16 +508,22 @@ func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
 	if err != nil || clientMounts[0] != canonical[0] {
 		return errors.New("JuiceFS closure probed client is not bound to canonical root mount")
 	}
-	if _, err := juicefsRootMountGeneration(c); err != nil {
+	if _, err := juicefsClosureBounded(func() (string, error) { return juicefsRootMountGeneration(c) }); err != nil {
 		return errors.New("JuiceFS closure root mount generation is unavailable")
 	}
 	return nil
 }
 
+// cgroupfs answers under cgroup_mutex rather than an mm lock, so the wedge is
+// less likely here than in /proc, but a stuck cgroup teardown holds that mutex,
+// the failure shape is identical, and this walk runs on the same thread that
+// the live incident wedged. Bound it the same way.
 func juicefsClosureCgroupInventory(root string) error {
 	var walk func(string, bool) error
 	walk = func(dir string, watched bool) error {
-		ents, err := juicefsClosureInventoryReadDir(dir)
+		ents, err := juicefsClosureBounded(func() ([]os.DirEntry, error) {
+			return juicefsClosureInventoryReadDir(dir)
+		})
 		if err != nil {
 			return errors.New("JuiceFS closure cgroup inventory unreadable")
 		}
@@ -426,7 +539,7 @@ func juicefsClosureCgroupInventory(root string) error {
 			if !watched || e.Name() != "cgroup.procs" {
 				continue
 			}
-			b, err := juicefsClosureInventoryRead(p)
+			b, err := juicefsClosureBounded(func() ([]byte, error) { return juicefsClosureInventoryRead(p) })
 			if err != nil || strings.TrimSpace(string(b)) != "" {
 				return errors.New("JuiceFS closure found populated or unreadable guest cgroup")
 			}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -66,6 +67,15 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 	juicefsClosureInventoryRead = func(path string) ([]byte, error) {
 		parts := strings.Split(path, "/")
 		pid, leaf := parts[2], parts[3]
+		// A task that exits between the /proc listing and the read answers
+		// ENOENT or ESRCH. That is a vanished process, not an unreadable one.
+		if pid == "40" && strings.HasPrefix(intruder, "vanished") {
+			gone := error(syscall.ENOENT)
+			if intruder == "vanished-esrch" {
+				gone = syscall.ESRCH
+			}
+			return nil, &fs.PathError{Op: "open", Path: path, Err: gone}
+		}
 		if leaf == "cmdline" {
 			switch pid {
 			case "10":
@@ -73,6 +83,12 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 			case "30":
 				return []byte("awk\x00" + juicefsClosureSafeProgram), nil
 			case "40":
+				switch intruder {
+				case "hypervisor":
+					return []byte("/usr/bin/cloud-hypervisor\x00--api-socket\x00/run/pt/vm.sock"), nil
+				case "kthread":
+					return nil, nil // kernel threads carry no argv
+				}
 				return []byte("innocuous-name\x00--quiet"), nil
 			default:
 				return []byte("/usr/local/bin/juicefs\x00mount"), nil
@@ -94,7 +110,18 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 			} else if pid == "12" || pid == "30" {
 				parent = "10"
 			}
-			return []byte(pid + " (juicefs) S " + parent + " 0 0 0 0 0 0 0"), nil
+			state, flags := "S", "0"
+			if pid == "40" {
+				switch intruder {
+				case "dstate":
+					state = "D"
+				case "kthread":
+					// D as well, but PF_KTHREAD: no mm, so nothing to block on.
+					state, flags = "D", strconv.Itoa(juicefsClosureKernelThreadFlag)
+				}
+			}
+			// state, ppid, pgrp, session, tty_nr, tpgid, flags.
+			return []byte(pid + " (juicefs) " + state + " " + parent + " 0 0 0 0 " + flags + " 0 0"), nil
 		}
 		return nil, errors.New("unexpected proc read")
 	}
@@ -116,6 +143,9 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 		}
 		if strings.Contains(path, "/40/") && intruder == "foreign" {
 			return "/opt/renamed-client", nil
+		}
+		if strings.Contains(path, "/40/") && intruder == "hypervisor" {
+			return "/usr/bin/cloud-hypervisor", nil
 		}
 		return "/usr/local/bin/juicefs", nil
 	}
@@ -167,5 +197,110 @@ func TestJuiceFSClosureInventoryAllowsDirectProbedClientWithoutGuardian(t *testi
 	juicefsClosureProcFixture(t, "direct", "")
 	if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureService{mainPID: 10, controlGroup: "/system.slice/platinum-juicefs-mount.service"}); err != nil {
 		t.Fatalf("direct configured client topology was rejected: %v", err)
+	}
+}
+
+func juicefsClosureShortReadBound(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := juicefsClosureInventoryReadTimeout
+	t.Cleanup(func() { juicefsClosureInventoryReadTimeout = old })
+	juicefsClosureInventoryReadTimeout = d
+}
+
+func juicefsClosureCanonicalService() juicefsClosureService {
+	return juicefsClosureService{mainPID: 10, controlGroup: "/system.slice/platinum-juicefs-mount.service"}
+}
+
+// The live wedge on em-trusting-jang: one task the scan could not read parked
+// the agent thread in D state forever. The scan must give up and fail the proof.
+func TestJuiceFSClosureInventoryFailsClosedWhenAProcessReadBlocks(t *testing.T) {
+	juicefsClosureProcFixture(t, "guardian", "stuck")
+	juicefsClosureShortReadBound(t, 20*time.Millisecond)
+	prompt := juicefsClosureInventoryRead
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	juicefsClosureInventoryRead = func(path string) ([]byte, error) {
+		if strings.HasPrefix(path, "/proc/40/") {
+			<-release // stands in for a reader taken by the target's mm lock
+			return nil, errors.New("released")
+		}
+		return prompt(path)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService())
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errJuiceFSClosureUnprovable) {
+			t.Fatalf("a process that could not be read in bounded time did not fail the proof: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the scan blocked on an unreadable process instead of failing closed")
+	}
+}
+
+// A userspace task already in uninterruptible sleep is refused from the cheap
+// stat field alone: touching cmdline or the exe link is what wedges the agent,
+// so the scan must never reach them.
+func TestJuiceFSClosureInventoryFailsClosedOnUninterruptibleProcess(t *testing.T) {
+	juicefsClosureProcFixture(t, "guardian", "dstate")
+	prompt := juicefsClosureInventoryRead
+	mmLocked := false
+	juicefsClosureInventoryRead = func(path string) ([]byte, error) {
+		if path == "/proc/40/cmdline" {
+			mmLocked = true
+		}
+		return prompt(path)
+	}
+	err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService())
+	if !errors.Is(err, errJuiceFSClosureUnprovable) {
+		t.Fatalf("a task in uninterruptible sleep did not fail the proof: %v", err)
+	}
+	if mmLocked {
+		t.Fatal("the scan read an mm-locked field of a task already known to be stuck")
+	}
+}
+
+// Kernel threads have no mm and sit in D routinely on a healthy host, so the
+// gate above must not turn every md/xfsaild thread into a failed proof.
+func TestJuiceFSClosureInventoryAllowsKernelThreadInUninterruptibleSleep(t *testing.T) {
+	juicefsClosureProcFixture(t, "guardian", "kthread")
+	if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService()); err != nil {
+		t.Fatalf("a kernel thread parked in D state failed the proof: %v", err)
+	}
+}
+
+func TestJuiceFSClosureInventoryAcceptsPromptReadsUnderTheBound(t *testing.T) {
+	juicefsClosureProcFixture(t, "guardian", "")
+	juicefsClosureShortReadBound(t, 2*time.Second)
+	if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService()); err != nil {
+		t.Fatalf("bounding the per-process reads rejected a canonical topology: %v", err)
+	}
+}
+
+// Bounding the reads must not open a path where a stuck guest transport is
+// skipped and the closure then certifies emptiness.
+func TestJuiceFSClosureInventoryRejectsLiveGuestTransport(t *testing.T) {
+	juicefsClosureProcFixture(t, "guardian", "hypervisor")
+	err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService())
+	if err == nil {
+		t.Fatal("a live guest transport was accepted as physical emptiness")
+	}
+	if !strings.Contains(err.Error(), "live guest transport") {
+		t.Fatalf("a live guest transport failed for the wrong reason: %v", err)
+	}
+}
+
+// A process that exits between the /proc listing and the read is absence, not
+// uncertainty, and must stay a skip.
+func TestJuiceFSClosureInventorySkipsProcessThatVanishesMidScan(t *testing.T) {
+	for _, mode := range []string{"vanished", "vanished-esrch"} {
+		t.Run(mode, func(t *testing.T) {
+			juicefsClosureProcFixture(t, "guardian", mode)
+			if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService()); err != nil {
+				t.Fatalf("a process that exited mid-scan failed the proof: %v", err)
+			}
+		})
 	}
 }
