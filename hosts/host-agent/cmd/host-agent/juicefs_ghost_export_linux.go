@@ -14,10 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// This is intentionally a sandbox-delete-only recovery for an old bind mount
-// whose mountinfo entry survived after its dentry disappeared. It is not a
-// generic ENOENT success path: the canonical root fd must prove it belongs to
-// the unchanged JuiceFS superblock before Syncfs is attempted.
+// This is intentionally limited to two explicit authorities (sandbox-delete
+// and retained original detach) for an old bind mount whose dentry disappeared.
+// It is not a generic ENOENT success path: the canonical root fd must prove it
+// belongs to the unchanged JuiceFS superblock before Syncfs is attempted.
 type juicefsGhostMount struct {
 	mountID, device, root, target, fstype, source string
 }
@@ -38,6 +38,12 @@ var (
 	juicefsGhostSandboxAbsent  = juicefsDetachSandboxAbsent
 	juicefsGhostScopeAbsent    = juicefsProveAttachmentScopeAbsent
 	juicefsGhostReadState      = readJuiceFSAttachmentState
+	juicefsGhostProcessDead    = sharedVolumeRecordedProcessConfirmedDead
+	juicefsGhostReadReceipt    = func(operationID string) (juicefsOperationReceipt, error) {
+		var receipt juicefsOperationReceipt
+		err := readJuiceFSJSON(juicefsOperationReceiptPath(operationID), &receipt)
+		return receipt, err
+	}
 )
 
 type juicefsGhostExportCall struct {
@@ -177,16 +183,9 @@ func juicefsGhostCallMatches(call *juicefsGhostExportCall, meta juicefsAttachmen
 	return juicefsAttachmentIdentityMatches(call.meta, meta) && call.export == export && call.fsUUID == c.FilesystemUUID && call.config == config && call.mountRoot == c.MountRoot
 }
 
-func juicefsFlushGhostExportForSandboxDelete(meta juicefsAttachmentMeta, export string, original error) error {
-	if !juicefsSyncFSOpenENOENT(original) {
-		return original
-	}
-	if !juicefsGhostSandboxAbsent(meta.SandboxID) {
-		return errors.New("JuiceFS ghost export sandbox absence is not proven")
-	}
-	if err := juicefsGhostScopeAbsent(meta.AttachmentID); err != nil {
-		return errors.New("JuiceFS ghost export scope absence is not proven")
-	}
+// juicefsFlushGhostExportCanonical is mechanical only: callers must establish
+// their own narrowly-scoped authority before this same-superblock Syncfs.
+func juicefsFlushGhostExportCanonical(meta juicefsAttachmentMeta, export string) error {
 	c, err := juicefsGhostConfig()
 	if err != nil || c.FilesystemUUID == "" || juicefsGhostNamespaceValid(c, meta.NamespaceFingerprint) != nil {
 		return errors.New("JuiceFS ghost export namespace cannot be verified")
@@ -226,4 +225,69 @@ func juicefsFlushGhostExportForSandboxDelete(meta juicefsAttachmentMeta, export 
 	case <-time.After(juicefsGhostCallerTimeout):
 		return fmt.Errorf("JuiceFS ghost export flush timed out; attachment remains fenced")
 	}
+}
+
+func juicefsFlushGhostExportForSandboxDelete(meta juicefsAttachmentMeta, export string, original error) error {
+	if !juicefsSyncFSOpenENOENT(original) {
+		return original
+	}
+	if !juicefsGhostSandboxAbsent(meta.SandboxID) {
+		return errors.New("JuiceFS ghost export sandbox absence is not proven")
+	}
+	if err := juicefsGhostScopeAbsent(meta.AttachmentID); err != nil {
+		return errors.New("JuiceFS ghost export scope absence is not proven")
+	}
+	return juicefsFlushGhostExportCanonical(meta, export)
+}
+
+func juicefsGhostRetainedDetachReceiptMatches(receipt juicefsOperationReceipt, p juicefsDetachRequest) bool {
+	if juicefsOperationReceiptStateValid(receipt, p.OperationID) != nil || receipt.CheckpointProtocolVersion != 0 || receipt.CheckpointLeaseID != "" || receipt.QuiesceOperationID != "" || receipt.QuotaRepairLeaseID != "" || receipt.QuotaRepairIncidentID != "" {
+		return false
+	}
+	if (receipt.State == "started" && receipt.Resolution != "") || (receipt.State == "manual_required" && receipt.Resolution != "attachment_transport") {
+		return false
+	}
+	return p.OperationID != "" && receipt.OperationID == p.OperationID &&
+		(receipt.State == "started" || receipt.State == "manual_required") &&
+		receipt.Kind == "detach" && receipt.CommandOp == "volume.juicefs_detach" &&
+		receipt.OrganizationID == p.OrganizationID && receipt.VolumeID == p.VolumeID &&
+		receipt.AttachmentID == p.AttachmentID && receipt.AttachEpoch == p.AttachEpoch &&
+		receipt.SandboxID == p.SandboxID && receipt.MountPath == p.MountPath &&
+		receipt.NamespaceFingerprint == p.NamespaceFingerprint && receipt.VolumeGeneration == p.VolumeGeneration
+}
+
+// This is deliberately not the sandbox-delete authority path. A retained
+// original detach may use the canonical-root fallback only after its own
+// started/manual receipt, durable attachment identity, absent guest, and
+// absent virtiofsd scope have all been independently reproved.
+func juicefsFlushGhostExportForRetainedDetach(m *juicefsVolumeMount, p juicefsDetachRequest, original error) error {
+	if !juicefsSyncFSOpenENOENT(original) {
+		return original
+	}
+	if m == nil || !juicefsDetachStateMatchesRequest(juicefsAttachmentState{Meta: m.meta}, p) {
+		return errors.New("JuiceFS retained detach attachment identity is not proven")
+	}
+	state, err := juicefsGhostReadState(p.AttachmentID)
+	if err != nil || !juicefsAttachmentIdentityMatches(state.Meta, m.meta) || !juicefsDetachStateMatchesRequest(state, p) || (state.RecoveryState != "active" && state.RecoveryState != "replay_required" && state.RecoveryState != "flush_uncertain") {
+		return errors.New("JuiceFS retained detach durable attachment identity is not proven")
+	}
+	dead, err := juicefsGhostProcessDead(state.VirtiofsPID, state.VirtiofsStart)
+	if err != nil || !dead {
+		return errors.New("JuiceFS retained detach recorded daemon absence is not proven")
+	}
+	receipt, err := juicefsGhostReadReceipt(p.OperationID)
+	// Historical detach receipts did not serialize subpath or mode. Their
+	// absence is not authority to change either: durable attachment metadata
+	// and the canonical export-root proof retain those exact fields. A newer
+	// receipt that does carry either field must agree.
+	if err != nil || !juicefsGhostRetainedDetachReceiptMatches(receipt, p) || (receipt.Subpath != "" && receipt.Subpath != state.Meta.Subpath) || (receipt.Mode != "" && receipt.Mode != state.Meta.Mode) {
+		return errors.New("JuiceFS retained detach original receipt is not proven")
+	}
+	if !juicefsGhostSandboxAbsent(p.SandboxID) {
+		return errors.New("JuiceFS retained detach sandbox absence is not proven")
+	}
+	if err := juicefsGhostScopeAbsent(p.AttachmentID); err != nil {
+		return errors.New("JuiceFS retained detach scope absence is not proven")
+	}
+	return juicefsFlushGhostExportCanonical(m.meta, m.export)
 }

@@ -14,12 +14,12 @@ import (
 
 func ghostExportFixture(t *testing.T) (juicefsAttachmentMeta, juicefsConfig, string) {
 	t.Helper()
-	meta := juicefsAttachmentMeta{AttachmentID: "att_ghost", VolumeID: "vol_ghost", OrganizationID: "org_ghost", SandboxID: "sbx_ghost", NamespaceFingerprint: "namespace", VolumeGeneration: "1", AttachEpoch: 1, Subpath: "team-x"}
+	meta := juicefsAttachmentMeta{AttachmentID: "att_ghost", VolumeID: "vol_ghost", OrganizationID: "org_ghost", SandboxID: "sbx_ghost", NamespaceFingerprint: "namespace", VolumeGeneration: "1", AttachEpoch: 1, Subpath: "team-x", OperationID: "op_ghost"}
 	c := juicefsConfig{MountRoot: "/jfs", FilesystemUUID: "uuid-ghost", FilesystemName: "dev"}
 	export := "/attachments/att_ghost/export"
 	oldConfig, oldFP, oldNS, oldRead := juicefsGhostConfig, juicefsGhostConfigFingerprint, juicefsGhostNamespaceValid, juicefsGhostReadMountInfo
 	oldOpen, oldClose, oldFstat, oldSync, oldGeneration, oldTimeout := juicefsGhostOpenRoot, juicefsGhostClose, juicefsGhostFstat, juicefsGhostSyncfs, juicefsGhostRootGeneration, juicefsGhostCallerTimeout
-	oldAbsent, oldScope, oldState := juicefsGhostSandboxAbsent, juicefsGhostScopeAbsent, juicefsGhostReadState
+	oldAbsent, oldScope, oldState, oldReceipt, oldDead := juicefsGhostSandboxAbsent, juicefsGhostScopeAbsent, juicefsGhostReadState, juicefsGhostReadReceipt, juicefsGhostProcessDead
 	juicefsGhostConfig = func() (juicefsConfig, error) { return c, nil }
 	juicefsGhostConfigFingerprint = func(juicefsConfig) (string, error) { return "fp", nil }
 	juicefsGhostNamespaceValid = func(juicefsConfig, string) error { return nil }
@@ -34,13 +34,23 @@ func ghostExportFixture(t *testing.T) (juicefsAttachmentMeta, juicefsConfig, str
 	juicefsGhostCallerTimeout = time.Second
 	juicefsGhostSandboxAbsent = func(string) bool { return true }
 	juicefsGhostScopeAbsent = func(string) error { return nil }
-	juicefsGhostReadState = func(string) (juicefsAttachmentState, error) { return juicefsAttachmentState{Meta: meta}, nil }
+	juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+		return juicefsAttachmentState{Meta: meta, RecoveryState: "flush_uncertain", VirtiofsPID: 77, VirtiofsStart: 88}, nil
+	}
+	juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) { return ghostRetainedDetachReceipt(meta), nil }
+	juicefsGhostProcessDead = func(pid int, start uint64) (bool, error) { return pid == 77 && start == 88, nil }
 	t.Cleanup(func() {
 		juicefsGhostConfig, juicefsGhostConfigFingerprint, juicefsGhostNamespaceValid, juicefsGhostReadMountInfo = oldConfig, oldFP, oldNS, oldRead
 		juicefsGhostOpenRoot, juicefsGhostClose, juicefsGhostFstat, juicefsGhostSyncfs, juicefsGhostRootGeneration, juicefsGhostCallerTimeout = oldOpen, oldClose, oldFstat, oldSync, oldGeneration, oldTimeout
-		juicefsGhostSandboxAbsent, juicefsGhostScopeAbsent, juicefsGhostReadState = oldAbsent, oldScope, oldState
+		juicefsGhostSandboxAbsent, juicefsGhostScopeAbsent, juicefsGhostReadState, juicefsGhostReadReceipt, juicefsGhostProcessDead = oldAbsent, oldScope, oldState, oldReceipt, oldDead
 	})
 	return meta, c, export
+}
+
+func ghostRetainedDetachReceipt(meta juicefsAttachmentMeta) juicefsOperationReceipt {
+	return juicefsOperationReceipt{OperationID: meta.OperationID, State: "manual_required", Resolution: "attachment_transport", Kind: "detach", CommandOp: "volume.juicefs_detach",
+		OrganizationID: meta.OrganizationID, VolumeID: meta.VolumeID, AttachmentID: meta.AttachmentID, AttachEpoch: meta.AttachEpoch,
+		SandboxID: meta.SandboxID, MountPath: meta.MountPath, Subpath: meta.Subpath, Mode: meta.Mode, NamespaceFingerprint: meta.NamespaceFingerprint, VolumeGeneration: meta.VolumeGeneration}
 }
 
 func ghostENOENT() error { return &juicefsSyncFSOpenError{err: unix.ENOENT} }
@@ -113,6 +123,215 @@ func TestJuiceFSGhostExportRefusesAnythingButTypedENOENT(t *testing.T) {
 			t.Fatalf("got %v, want original error", err)
 		}
 	}
+}
+
+func TestJuiceFSRetainedDetachGhostExportFlushesOnlyExactOriginalReceiptAfterGuestAndScopeAbsence(t *testing.T) {
+	meta, _, export := ghostExportFixture(t)
+	m := &juicefsVolumeMount{meta: meta, export: export}
+	p := juicefsDetachRequestForMeta(meta)
+	process := juicefsOwnedTestChild(t, m)
+	if err := stopJuiceFSVirtiofsProcess(process); err != nil {
+		t.Fatal(err)
+	}
+	juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+		return juicefsAttachmentState{Meta: meta, RecoveryState: "flush_uncertain", VirtiofsPID: process.pid, VirtiofsStart: process.start}, nil
+	}
+	juicefsGhostProcessDead = sharedVolumeRecordedProcessConfirmedDead
+	calls := 0
+	juicefsGhostSyncfs = func(int) error { calls++; return nil }
+	if err := juicefsFlushGhostExportForRetainedDetach(m, p, ghostENOENT()); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("canonical Syncfs calls = %d, want 1", calls)
+	}
+}
+
+func TestJuiceFSRetainedDetachGhostExportAcceptsHistoricalReceiptWithoutModeOrSubpath(t *testing.T) {
+	meta, _, export := ghostExportFixture(t)
+	m := &juicefsVolumeMount{meta: meta, export: export}
+	p := juicefsDetachRequestForMeta(meta)
+	juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) {
+		r := ghostRetainedDetachReceipt(meta)
+		r.Mode, r.Subpath = "", ""
+		return r, nil
+	}
+	if err := juicefsFlushGhostExportForRetainedDetach(m, p, ghostENOENT()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJuiceFSRetainedDetachGhostExportAllowsDistinctAttachAndDetachOperationIDs(t *testing.T) {
+	meta, _, export := ghostExportFixture(t)
+	meta.OperationID = "op_attach"
+	m := &juicefsVolumeMount{meta: meta, export: export}
+	p := juicefsDetachRequestForMeta(meta)
+	p.OperationID = "op_detach"
+	juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+		return juicefsAttachmentState{Meta: meta, RecoveryState: "flush_uncertain", VirtiofsPID: 77, VirtiofsStart: 88}, nil
+	}
+	juicefsGhostReadReceipt = func(operationID string) (juicefsOperationReceipt, error) {
+		if operationID != p.OperationID {
+			t.Fatalf("receipt lookup operation = %q, want %q", operationID, p.OperationID)
+		}
+		return juicefsOperationReceipt{OperationID: p.OperationID, State: "started", Kind: "detach", CommandOp: "volume.juicefs_detach",
+			OrganizationID: p.OrganizationID, VolumeID: p.VolumeID, AttachmentID: p.AttachmentID, AttachEpoch: p.AttachEpoch,
+			SandboxID: p.SandboxID, MountPath: p.MountPath, Subpath: meta.Subpath, Mode: meta.Mode, NamespaceFingerprint: p.NamespaceFingerprint, VolumeGeneration: p.VolumeGeneration}, nil
+	}
+	if err := juicefsFlushGhostExportForRetainedDetach(m, p, ghostENOENT()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJuiceFSRetainedDetachGhostExportRefusesUnauthorisedFallback(t *testing.T) {
+	for name, alter := range map[string]func(*juicefsVolumeMount, *juicefsDetachRequest){
+		"non ENOENT is preserved": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {},
+		"receipt terminal": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) {
+				r := ghostRetainedDetachReceipt(juicefsAttachmentMeta{OperationID: "op_ghost"})
+				r.State = "succeeded"
+				return r, nil
+			}
+		},
+		"receipt tuple differs": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) {
+				r := ghostRetainedDetachReceipt(juicefsAttachmentMeta{OperationID: "op_ghost"})
+				r.AttachmentID = "other"
+				return r, nil
+			}
+		},
+		"receipt checkpoint lease": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) {
+				r := ghostRetainedDetachReceipt(juicefsAttachmentMeta{OperationID: "op_ghost"})
+				r.CheckpointLeaseID = "checkpoint"
+				return r, nil
+			}
+		},
+		"quiesce receipt": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) {
+				r := ghostRetainedDetachReceipt(ghostRetainedDetachMeta())
+				r.CommandOp = "volume.juicefs_quiesce"
+				return r, nil
+			}
+		},
+		"receipt subpath differs": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadReceipt = func(string) (juicefsOperationReceipt, error) {
+				r := ghostRetainedDetachReceipt(ghostRetainedDetachMeta())
+				r.Subpath = "other"
+				return r, nil
+			}
+		},
+		"state metadata differs": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+				m := ghostRetainedDetachMeta()
+				m.Subpath = "other"
+				return juicefsAttachmentState{Meta: m, RecoveryState: "flush_uncertain"}, nil
+			}
+		},
+		"state recovery owner differs": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+				return juicefsAttachmentState{Meta: ghostRetainedDetachMeta(), RecoveryState: "other_transition"}, nil
+			}
+		},
+		"recorded daemon identity incomplete": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+				return juicefsAttachmentState{Meta: ghostRetainedDetachMeta(), RecoveryState: "flush_uncertain", VirtiofsPID: 99}, nil
+			}
+		},
+		"recorded daemon identity missing": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+				return juicefsAttachmentState{Meta: ghostRetainedDetachMeta(), RecoveryState: "flush_uncertain"}, nil
+			}
+		},
+		"recorded daemon proof unreadable": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+				return juicefsAttachmentState{Meta: ghostRetainedDetachMeta(), RecoveryState: "flush_uncertain", VirtiofsPID: 99, VirtiofsStart: 1}, nil
+			}
+			juicefsGhostProcessDead = func(int, uint64) (bool, error) { return false, errors.New("proc unavailable") }
+		},
+		"guest remains": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostSandboxAbsent = func(string) bool { return false }
+		},
+		"scope remains": func(_ *juicefsVolumeMount, _ *juicefsDetachRequest) {
+			juicefsGhostScopeAbsent = func(string) error { return errors.New("alive") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			meta, _, export := ghostExportFixture(t)
+			m, p := &juicefsVolumeMount{meta: meta, export: export}, juicefsDetachRequestForMeta(meta)
+			alter(m, &p)
+			original := ghostENOENT()
+			if name == "non ENOENT is preserved" {
+				original = &juicefsSyncFSOpenError{err: unix.EIO}
+			}
+			err := juicefsFlushGhostExportForRetainedDetach(m, p, original)
+			if err == nil || (name == "non ENOENT is preserved" && !errors.Is(err, original)) {
+				t.Fatalf("unsafe retained detach fallback result: %v", err)
+			}
+		})
+	}
+}
+
+func TestJuiceFSRetainedDetachGhostExportRefusesLiveRecordedDaemonWithoutScope(t *testing.T) {
+	meta, _, export := ghostExportFixture(t)
+	m := &juicefsVolumeMount{meta: meta, export: export}
+	process := juicefsOwnedTestChild(t, m)
+	juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+		return juicefsAttachmentState{Meta: meta, RecoveryState: "flush_uncertain", VirtiofsPID: process.pid, VirtiofsStart: process.start}, nil
+	}
+	calls := 0
+	juicefsGhostSyncfs = func(int) error { calls++; return nil }
+	if err := juicefsFlushGhostExportForRetainedDetach(m, juicefsDetachRequestForMeta(meta), ghostENOENT()); err == nil {
+		t.Fatal("live recorded daemon crossed retained-detach fallback")
+	}
+	if calls != 0 {
+		t.Fatalf("canonical Syncfs calls = %d, want 0", calls)
+	}
+}
+
+func TestJuiceFSDetachAfterGuestAbsenceUsesRetainedGhostFallbackOnlyAtProductionBoundary(t *testing.T) {
+	f := newJuiceFSDetachFixture(t)
+	juicefsFixtureRemoveGuest(f)
+	f.mount.meta.OperationID = "op_attach_ghost_boundary"
+	if err := writeJuiceFSAttachmentState(f.mount, "flush_uncertain", ""); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsDetachRequestForMeta(f.mount.meta)
+	p.OperationID = "op_detach_ghost_boundary"
+	_, c, _ := ghostExportFixture(t)
+	expectedRoot, err := juicefsGhostExpectedRoot(f.mount.meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	juicefsGhostReadMountInfo = func(string) ([]byte, error) {
+		return []byte("50 1 0:42 / " + c.MountRoot + " rw - fuse.juicefs JuiceFS:dev rw\n51 50 0:42 " + expectedRoot + " " + f.mount.export + " rw - fuse.juicefs JuiceFS:dev rw\n"), nil
+	}
+	juicefsGhostReadState = func(string) (juicefsAttachmentState, error) {
+		return juicefsAttachmentState{Meta: f.mount.meta, RecoveryState: "flush_uncertain", VirtiofsPID: 77, VirtiofsStart: 88}, nil
+	}
+	juicefsGhostReadReceipt = func(operationID string) (juicefsOperationReceipt, error) {
+		if operationID != p.OperationID {
+			t.Fatalf("receipt operation = %q, want %q", operationID, p.OperationID)
+		}
+		return juicefsOperationReceipt{OperationID: p.OperationID, State: "started", Kind: "detach", CommandOp: "volume.juicefs_detach",
+			OrganizationID: p.OrganizationID, VolumeID: p.VolumeID, AttachmentID: p.AttachmentID, AttachEpoch: p.AttachEpoch,
+			SandboxID: p.SandboxID, MountPath: p.MountPath, Subpath: f.mount.meta.Subpath, Mode: f.mount.meta.Mode, NamespaceFingerprint: p.NamespaceFingerprint, VolumeGeneration: p.VolumeGeneration}, nil
+	}
+	juicefsGhostSandboxAbsent = func(string) bool { return true }
+	juicefsGhostScopeAbsent = func(string) error { return nil }
+	canonicalCalls := 0
+	juicefsGhostSyncfs = func(int) error { canonicalCalls++; return nil }
+	juicefsSyncFS = func(string) error { return ghostENOENT() }
+	if err := juicefsDetachAfterGuestAbsence(f.mount, p); err != nil {
+		t.Fatal(err)
+	}
+	if canonicalCalls != 1 || f.markers != 1 {
+		t.Fatalf("production detach did not finish exact fallback: canonical=%d markers=%d", canonicalCalls, f.markers)
+	}
+}
+
+func ghostRetainedDetachMeta() juicefsAttachmentMeta {
+	return juicefsAttachmentMeta{AttachmentID: "att_ghost", VolumeID: "vol_ghost", OrganizationID: "org_ghost", SandboxID: "sbx_ghost", NamespaceFingerprint: "namespace", VolumeGeneration: "1", AttachEpoch: 1, Subpath: "team-x", OperationID: "op_ghost"}
 }
 
 func TestJuiceFSGhostExportRejectsIdentityAndDeviceDrift(t *testing.T) {

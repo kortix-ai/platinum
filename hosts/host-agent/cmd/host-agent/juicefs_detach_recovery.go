@@ -99,8 +99,14 @@ func juicefsDetachAfterGuestAbsence(m *juicefsVolumeMount, p juicefsDetachReques
 	m.stopping = true
 	m.mu.Unlock()
 	if err := juicefsFlushExportForCleanup(m.export); err != nil {
-		juicefsMarkRecovery(m, "flush_uncertain", err)
-		return err
+		// A retained original detach can prove a narrowly-authorized canonical
+		// root flush when only its old export dentry is gone. Never broaden this
+		// to generic cleanup or rollback: every other flush failure remains
+		// fenced as uncertain.
+		if recovered := juicefsFlushGhostExportForRetainedDetach(m, p, err); recovered != nil {
+			juicefsMarkRecovery(m, "flush_uncertain", recovered)
+			return recovered
+		}
 	}
 	if err := juicefsStopVirtiofsd(m); err != nil {
 		juicefsMarkRecovery(m, "replay_required", err)
