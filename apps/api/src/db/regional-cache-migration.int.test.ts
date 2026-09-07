@@ -350,7 +350,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // after the hand-authored 0070–0080 recovery authority chain. The assertions
   // above pin those new tables, immutable/deferred triggers, and closure state
   // transitions; only then may this tripwire advance to the metadata resync.
-  expect(finalMigration.folderMillis).toBe(1789670400000);
+  expect(finalMigration.folderMillis).toBe(1788733148000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
