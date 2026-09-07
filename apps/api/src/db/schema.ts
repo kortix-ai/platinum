@@ -2852,3 +2852,82 @@ export const orphanBackups = pgTable('orphan_backups', {
 }, (t) => ({
   sandboxIdx: index('orphan_backup_sandbox_idx').on(t.sandboxId),
 }));
+
+// ---------------------------------------------------------------------------
+// Shadow usage export (OpenMeter). Observe-only: this table carries physical
+// usage quantities to an external aggregator and never participates in
+// pricing, credit, wallet, or enforcement decisions.
+// ---------------------------------------------------------------------------
+
+/** Transactional outbox for shadow usage export.
+ *
+ * A row is written inside the SAME transaction as native settlement, after the
+ * cumulative claim advances, so an export record exists if and only if the
+ * usage it describes actually committed. A rolled-back settlement leaves no row.
+ *
+ * Everything is carried BY VALUE and there are deliberately no foreign keys.
+ * Native receipts (`billing_request_watermarks`) and raw rows (`billing_events`)
+ * are archived past a replay fence; an outbox row must stay meaningful, and
+ * stay deliverable, after its originating receipt is gone. It must also never
+ * hold a receipt alive or block that archival.
+ *
+ * `quantity` is a DELTA, never a cumulative watermark. `payload` is frozen at
+ * capture: a retry re-sends identical bytes and can never reprice, reattribute,
+ * or retimestamp usage that already happened. No price, micros, wallet, or
+ * ledger field belongs in this table. */
+export const billingUsageOutbox = pgTable('billing_usage_outbox', {
+  // The exported event identity, stable across every retry, and the dedup key
+  // the aggregator sees. Shape: `<meter>:<settlement_ref>:<from>:<to>`, mirroring
+  // the native credit idempotency key. The stream reference alone is NOT unique
+  // (one stream settles many times), so both bounds are part of the identity.
+  id:              text('id').primaryKey(),
+  // Payload contract version. Frozen per row so a later contract change cannot
+  // retroactively alter an event that is already pending delivery.
+  schemaVersion:   integer('schema_version').notNull(),
+  // Logical resource being metered ('requests'). Extensible to cpu/ram/storage
+  // once those producers have a stable native settlement boundary.
+  meter:           text('meter').notNull(),
+  orgId:           text('org_id').notNull(),
+  sandboxId:       text('sandbox_id').notNull(),
+  userId:          text('user_id'),
+  // Original usage time: the UTC hour the usage occurred in, not the time it
+  // settled and not the time it is delivered. Late settlement keeps this value.
+  usageTs:         timestamp('usage_ts', { withTimezone: true }).notNull(),
+  // The delta settled by this one transaction. Strictly positive: a zero-delta
+  // settlement short-circuits before the hook and writes nothing.
+  quantity:        bigint('quantity', { mode: 'number' }).notNull(),
+  unit:            text('unit').notNull(),
+  // Native settlement reference, by value: the stream id whose cumulative claim
+  // advanced from `settlementFrom` to `settlementTo` in this transaction.
+  settlementRef:   text('settlement_ref').notNull(),
+  settlementFrom:  bigint('settlement_from', { mode: 'number' }).notNull(),
+  settlementTo:    bigint('settlement_to', { mode: 'number' }).notNull(),
+  // The exact bytes to deliver, frozen at capture.
+  payload:         jsonb('payload').notNull(),
+  state:           text('state').notNull().default('pending'),
+  attempt:         integer('attempt').notNull().default(0),
+  lastError:       text('last_error'),
+  availableAt:     timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
+  // Recoverable lease. A worker that dies mid-flight leaves an expired lease
+  // that another worker may take over; no claim is permanent.
+  leaseOwner:      text('lease_owner'),
+  leaseExpiresAt:  timestamp('lease_expires_at', { withTimezone: true }),
+  deliveredAt:     timestamp('delivered_at', { withTimezone: true }),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // Delivery scan: pending/failed work that is due, oldest first.
+  deliveryIdx:     index('billing_usage_outbox_delivery_idx').on(t.state, t.availableAt, t.createdAt),
+  // Fair round-robin across tenants so one failing org cannot starve others.
+  orgDeliveryIdx:  index('billing_usage_outbox_org_delivery_idx').on(t.state, t.orgId, t.availableAt),
+  // Lease reaping: find claims whose owner died.
+  leaseIdx:        index('billing_usage_outbox_lease_idx').on(t.state, t.leaseExpiresAt),
+  // Reconciliation: native-vs-exported comparison by org and UTC period.
+  reconcileIdx:    index('billing_usage_outbox_reconcile_idx').on(t.orgId, t.meter, t.usageTs),
+  stateCk:         check('billing_usage_outbox_state_ck', sql`${t.state} in ('pending', 'delivering', 'delivered', 'quarantined')`),
+  attemptCk:       check('billing_usage_outbox_attempt_ck', sql`${t.attempt} >= 0`),
+  // A delta of zero carries no information and must never be exported.
+  quantityCk:      check('billing_usage_outbox_quantity_ck', sql`${t.quantity} > 0`),
+  // The delta must equal the advance of the native cumulative claim.
+  settlementCk:    check('billing_usage_outbox_settlement_ck', sql`${t.settlementFrom} >= 0 and ${t.settlementTo} > ${t.settlementFrom} and ${t.quantity} = ${t.settlementTo} - ${t.settlementFrom}`),
+}));
