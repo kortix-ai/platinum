@@ -1,0 +1,66 @@
+# OpenMeter configuration for the Platinum shadow-metering evaluation rig.
+# Pinned to v1.0.0-beta.232. Metering only: ingest and meter query.
+#
+# Entitlements, subscriptions, invoicing, notifications and webhooks are the
+# commercial billing surface and are deliberately not enabled. Platinum's own
+# billing stays authoritative; this stack aggregates physical usage and nothing
+# else. `credits.enabled: false` is what keeps the balance/billing workers out
+# of the picture rather than merely leaving their containers unstarted.
+
+ingest:
+  kafka:
+    broker: kafka:9092
+    brokerAddressFamily: v4
+    socketKeepAliveEnable: true
+    topicMetadataRefreshInterval: 10s
+
+aggregation:
+  clickhouse:
+    address: clickhouse:9000
+
+sink:
+  minCommitCount: 1
+  namespaceRefetch: 1s
+  namespaceRefetchTimeout: 1s
+  kafka:
+    brokers: kafka:9092
+    brokerAddressFamily: v4
+    socketKeepAliveEnable: true
+    topicMetadataRefreshInterval: 10s
+  # Deduplication is Redis-backed on purpose. The bare default is an in-process
+  # memory store that a restart erases, which would make replay tests lie.
+  # `expiration` is the hard bound on how long a replayed event id stays
+  # idempotent; past it the sink re-inserts and the aggregate double-counts,
+  # because the ClickHouse events table is plain MergeTree with no storage-level
+  # dedup. This value IS the exactly-once window, so it is set explicitly here
+  # rather than inherited.
+  dedupe:
+    enabled: true
+    driver: redis
+    config:
+      address: redis:6379
+      database: 0
+      expiration: 768h # 32d
+
+postgres:
+  url: postgres://postgres:postgres@postgres:5432/postgres?sslmode=disable
+  autoMigrate: migration
+
+# Commercial billing surface, off.
+credits:
+  enabled: false
+
+meters:
+  # Physical request counts exported from Platinum's native settlement.
+  # SUM, not COUNT: one event carries the delta settled by one transaction, so
+  # the meter must add quantities rather than count envelopes.
+  - slug: platinum_requests
+    description: Platinum sandbox requests (shadow)
+    eventType: platinum.usage.requests
+    aggregation: SUM
+    valueProperty: $.quantity
+    groupBy:
+      environment: $.environment
+      org_id: $.org_id
+      sandbox_id: $.sandbox_id
+      user_id: $.user_id
