@@ -148,6 +148,93 @@ var juicefsTransportClosureConfig = juicefsConfigFromEnv
 var juicefsTransportClosureBootstrapIdentity = readJuiceFSBootstrapIdentity
 var juicefsTransportClosureRootGeneration = juicefsRootMountGeneration
 var juicefsClosureLocalJournalCheck = juicefsClosureLocalJournals
+var juicefsTransportClosureBootID = func() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(b)), err
+}
+
+func juicefsTransportClosureHeartbeatID(value string) bool {
+	if len(value) == 0 || len(value) > 200 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func juicefsTransportClosureHeartbeatGeneration(value string) bool {
+	if len(value) == 0 || len(value) > 19 || (len(value) > 1 && value[0] == '0') {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// juicefsTransportClosureHeartbeatStateValid checks the complete active slice
+// that reaches CP's strict heartbeat parser. A malformed in-memory journal is
+// never a reason to reject an ordinary heartbeat; it simply withholds v1.
+func juicefsTransportClosureHeartbeatStateValid(s *juicefsTransportClosureState) bool {
+	if s == nil {
+		return true
+	}
+	return (s.State == "active" || s.State == "proved" || s.State == "released") &&
+		juicefsTransportClosureHeartbeatID(s.ClosureID) && juicefsRuntimeHex64(s.FleetDigest) &&
+		juicefsTransportClosureHeartbeatGeneration(s.PreviousRootGeneration) &&
+		juicefsTransportClosureHeartbeatGeneration(s.RootGeneration) &&
+		juicefsTransportClosureHeartbeatGeneration(s.AgentGeneration)
+}
+
+// juicefsTransportClosureCapabilityForBeat reports protocol support only after
+// the host can freshly bind it to the real Development carrier, boot, and
+// mounted JuiceFS client. It only observes an existing closure marker for the
+// heartbeat; capability is not readiness and never creates or arms a fence.
+func juicefsTransportClosureCapabilityForBeat() (int, map[string]any) {
+	if os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" || os.Getenv("PT_JUICEFS_ENVIRONMENT") != "development" || hostID == "" {
+		return 0, nil
+	}
+	c, err := juicefsTransportClosureConfig()
+	if err != nil || !juicefsRuntimeUUID(c.FilesystemUUID) {
+		return 0, nil
+	}
+	identity, err := juicefsTransportClosureBootstrapIdentity()
+	if err != nil || identity.Name != c.FilesystemName || identity.UUID != c.FilesystemUUID {
+		return 0, nil
+	}
+	fingerprint, err := juicefsBootstrapFingerprint(c)
+	if err != nil || identity.ConfigFingerprint != fingerprint {
+		return 0, nil
+	}
+	boot, err := juicefsTransportClosureBootID()
+	if err != nil || !juicefsTransportClosureHeartbeatID(boot) || !juicefsTransportClosureHeartbeatID(hostID) || !juicefsTransportClosureHeartbeatID(juicefsAgentRecoveryGeneration) {
+		return 0, nil
+	}
+	generation, err := juicefsTransportClosureRootGeneration(c)
+	if err != nil || generation == "" {
+		return 0, nil
+	}
+	// ENOENT is the normal inactive state. Any other inability to inspect the
+	// root-owned fence makes the local witness untrustworthy, not eligible.
+	_, err = os.Lstat(filepath.Join(juicefsClosureAdmissionRoot, "closed"))
+	if err != nil && !os.IsNotExist(err) {
+		return 0, nil
+	}
+	juicefsTransportClosureMu.RLock()
+	active := juicefsTransportClosureActive
+	if !juicefsTransportClosureHeartbeatStateValid(active) {
+		juicefsTransportClosureMu.RUnlock()
+		return 0, nil
+	}
+	beat := juicefsTransportClosureBeat(boot, juicefsAgentRecoveryGeneration, hostID, c.FilesystemUUID, generation, active, err == nil)
+	juicefsTransportClosureMu.RUnlock()
+	return 1, beat
+}
 
 // Caller holds juicefsTransportClosureMu for writing.  A completed release
 // may clear only the in-memory witness for its exact durable closure; a newer

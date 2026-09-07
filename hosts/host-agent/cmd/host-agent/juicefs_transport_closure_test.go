@@ -58,14 +58,19 @@ func withJuiceFSTransportClosureStatusFixture(t *testing.T) (juicefsConfig, stri
 	if err != nil {
 		t.Fatal(err)
 	}
+	bootstrapFingerprint, err := juicefsBootstrapFingerprint(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldState, oldAdmission, oldHost := juicefsTransportClosureStateRoot, juicefsClosureAdmissionRoot, hostID
-	oldConfig, oldBootstrap, oldGeneration, oldInventory := juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory
+	oldConfig, oldBootstrap, oldGeneration, oldInventory, oldBoot := juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory, juicefsTransportClosureBootID
 	juicefsTransportClosureStateRoot, juicefsClosureAdmissionRoot, hostID = t.TempDir(), t.TempDir(), "host_2"
 	juicefsTransportClosureConfig = func() (juicefsConfig, error) { return c, nil }
 	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) {
-		return juicefsBootstrapIdentity{Name: c.FilesystemName, UUID: c.FilesystemUUID, ConfigFingerprint: fingerprint}, nil
+		return juicefsBootstrapIdentity{Name: c.FilesystemName, UUID: c.FilesystemUUID, ConfigFingerprint: bootstrapFingerprint}, nil
 	}
 	juicefsTransportClosureRootGeneration = func(juicefsConfig) (string, error) { return "7", nil }
+	juicefsTransportClosureBootID = func() (string, error) { return "550e8400-e29b-41d4-a716-446655440000", nil }
 	juicefsClosureInventory = func(juicefsConfig) error { return nil }
 	juicefsTransportClosureActive = nil
 	juicefsClosureAdmission.Lock()
@@ -75,7 +80,7 @@ func withJuiceFSTransportClosureStatusFixture(t *testing.T) (juicefsConfig, stri
 	juicefsClosureAdmission.Unlock()
 	t.Cleanup(func() {
 		juicefsTransportClosureStateRoot, juicefsClosureAdmissionRoot, hostID = oldState, oldAdmission, oldHost
-		juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory = oldConfig, oldBootstrap, oldGeneration, oldInventory
+		juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory, juicefsTransportClosureBootID = oldConfig, oldBootstrap, oldGeneration, oldInventory, oldBoot
 		juicefsTransportClosureActive = nil
 		juicefsClosureAdmission.Lock()
 		juicefsClosureAdmission.closed, juicefsClosureAdmission.active, juicefsClosureAdmission.pins = false, 0, nil
@@ -84,6 +89,114 @@ func withJuiceFSTransportClosureStatusFixture(t *testing.T) (juicefsConfig, stri
 		juicefsClosureAdmission.Unlock()
 	})
 	return c, fingerprint
+}
+
+func TestJuiceFSTransportClosureCapabilityIsIndependentOfClosureReadiness(t *testing.T) {
+	c, _ := withJuiceFSTransportClosureStatusFixture(t)
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "development")
+	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "1")
+	body := func() map[string]any { b := map[string]any{}; addJuiceFSVolumeCapability(b); return b }
+	assertCapability := func(name string, state *juicefsTransportClosureState, wantV int, wantState any) {
+		juicefsTransportClosureMu.Lock()
+		juicefsTransportClosureActive = state
+		juicefsTransportClosureMu.Unlock()
+		got := body()
+		if got["juicefsTransportClosureV"] != wantV {
+			t.Fatalf("%s capability=%#v", name, got)
+		}
+		if wantV == 0 {
+			if got["juicefsTransportClosure"] != nil {
+				t.Fatalf("%s retained a closure witness: %#v", name, got)
+			}
+			return
+		}
+		witness, ok := got["juicefsTransportClosure"].(map[string]any)
+		if !ok || witness["filesystemUuid"] != c.FilesystemUUID || witness["state"] != wantState {
+			t.Fatalf("%s witness=%#v", name, got)
+		}
+	}
+	assertCapability("inactive", nil, 1, nil)
+	proved := &juicefsTransportClosureState{juicefsTransportClosureRequest: juicefsTransportClosureRequest{ClosureID: "closure_1", FleetDigest: strings.Repeat("a", 64), FilesystemUUID: c.FilesystemUUID, PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "3"}, State: "proved"}
+	assertCapability("proved", proved, 1, "proved")
+	released := *proved
+	released.State = "released"
+	assertCapability("released", &released, 1, "released")
+	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "0")
+	assertCapability("disabled", nil, 0, nil)
+	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "1")
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "production")
+	assertCapability("non-development", nil, 0, nil)
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "development")
+	oldBootstrap := juicefsTransportClosureBootstrapIdentity
+	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: "wrong"}, nil }
+	t.Cleanup(func() { juicefsTransportClosureBootstrapIdentity = oldBootstrap })
+	assertCapability("invalid", nil, 0, nil)
+	juicefsTransportClosureBootstrapIdentity = oldBootstrap
+	for name, mutate := range map[string]func(*juicefsTransportClosureState){
+		"bad closure id":       func(s *juicefsTransportClosureState) { s.ClosureID = "bad:id" },
+		"bad fleet digest":     func(s *juicefsTransportClosureState) { s.FleetDigest = "not-a-digest" },
+		"bad root generation":  func(s *juicefsTransportClosureState) { s.RootGeneration = "root-two" },
+		"bad agent generation": func(s *juicefsTransportClosureState) { s.AgentGeneration = "agent-three" },
+	} {
+		malformed := *proved
+		mutate(&malformed)
+		assertCapability(name, &malformed, 0, nil)
+	}
+	oldBoot := juicefsTransportClosureBootID
+	juicefsTransportClosureBootID = func() (string, error) { return "bad:boot", nil }
+	assertCapability("bad boot", nil, 0, nil)
+	juicefsTransportClosureBootID = oldBoot
+	oldHost := hostID
+	hostID = "bad:host"
+	assertCapability("bad host", nil, 0, nil)
+	hostID = oldHost
+	oldAgent := juicefsAgentRecoveryGeneration
+	juicefsAgentRecoveryGeneration = "bad:agent"
+	assertCapability("bad agent", nil, 0, nil)
+	juicefsAgentRecoveryGeneration = oldAgent
+	oldGeneration := juicefsTransportClosureRootGeneration
+	juicefsTransportClosureRootGeneration = func(juicefsConfig) (string, error) { return "", os.ErrNotExist }
+	assertCapability("missing mount", nil, 0, nil)
+	juicefsTransportClosureRootGeneration = oldGeneration
+	for name, identity := range map[string]juicefsBootstrapIdentity{
+		"bootstrap name": {Name: "wrong", UUID: c.FilesystemUUID},
+		"bootstrap uuid": {Name: c.FilesystemName, UUID: "550e8400-e29b-41d4-a716-446655440001"},
+		"bootstrap fp":   {Name: c.FilesystemName, UUID: c.FilesystemUUID, ConfigFingerprint: strings.Repeat("f", 64)},
+	} {
+		juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return identity, nil }
+		assertCapability(name, nil, 0, nil)
+	}
+	juicefsTransportClosureBootstrapIdentity = oldBootstrap
+	oldAdmissionRoot := juicefsClosureAdmissionRoot
+	badRoot := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(badRoot, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	juicefsClosureAdmissionRoot = badRoot
+	assertCapability("fence inspection", nil, 0, nil)
+	juicefsClosureAdmissionRoot = oldAdmissionRoot
+	// A root-client recovery fence denies mount readiness independently of this
+	// protocol capability. An inactive closure carrier must still report v1,
+	// without manufacturing a closure fence or durable admission owner.
+	juicefsRootMountState.Lock()
+	oldRecovering, oldFenced := juicefsRootMountState.recovering, juicefsRootMountState.fenced
+	juicefsRootMountState.recovering, juicefsRootMountState.fenced = false, true
+	juicefsRootMountState.Unlock()
+	t.Cleanup(func() {
+		juicefsRootMountState.Lock()
+		juicefsRootMountState.recovering, juicefsRootMountState.fenced = oldRecovering, oldFenced
+		juicefsRootMountState.Unlock()
+	})
+	if !juicefsRootMountFenced() {
+		t.Fatal("root recovery fence did not deny readiness")
+	}
+	got := body()
+	if got["juicefsTransportClosureV"] != 1 || got["juicefsTransportClosure"].(map[string]any)["activeFence"] != false {
+		t.Fatalf("root-fenced inactive capability became closure-ready: %#v", got)
+	}
+	if _, err := juicefsClosureAdmissionReadOwner("closure_closure_1"); err == nil {
+		t.Fatal("capability advertisement created a closure owner")
+	}
 }
 
 func TestJuiceFSTransportClosureStartedStatusRemeasuresStoredExactIntent(t *testing.T) {
@@ -358,6 +471,12 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 	// and dispatcher against a matching durable journal. A receipt-unavailable
 	// assertion would let the old originalIncidentId mapping bug false-green.
 	_, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	// The producer must observe the same real boot ID that the proof handler
+	// records; a fixture-only boot value would not exercise that binding.
+	juicefsTransportClosureBootID = func() (string, error) {
+		b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		return strings.TrimSpace(string(b)), err
+	}
 	var status juicefsOperationStatusRequest
 	if err := json.Unmarshal([]byte(statusRaw), &status); err != nil {
 		t.Fatalf("CP prove status payload did not decode: %v", err)
@@ -450,6 +569,48 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 	if err := ack.validated(); err != nil {
 		t.Fatalf("source ACK tuple invalid: %v", err)
 	}
+	// Exercise the production heartbeat producer, not a hand-written v1 map.
+	// These states intentionally vary only capability facts or the existing
+	// observation; none invokes transport-closure admission.
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "development")
+	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "1")
+	capabilityBody := func(active *juicefsTransportClosureState, closed bool) map[string]any {
+		if closed {
+			if err := os.WriteFile(filepath.Join(juicefsClosureAdmissionRoot, "closed"), []byte("test"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Remove(filepath.Join(juicefsClosureAdmissionRoot, "closed")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		juicefsTransportClosureMu.Lock()
+		juicefsTransportClosureActive = active
+		juicefsTransportClosureMu.Unlock()
+		out := map[string]any{}
+		addJuiceFSVolumeCapability(out)
+		return out
+	}
+	capabilities := map[string]any{
+		"inactive": capabilityBody(nil, false),
+		"proved":   capabilityBody(&s, true),
+	}
+	releasedCapability := s
+	releasedCapability.State = "released"
+	capabilities["released"] = capabilityBody(&releasedCapability, false)
+	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "0")
+	capabilities["disabled"] = capabilityBody(nil, false)
+	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "1")
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "production")
+	capabilities["nonDevelopment"] = capabilityBody(nil, false)
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "development")
+	oldBootstrap := juicefsTransportClosureBootstrapIdentity
+	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: "wrong"}, nil }
+	capabilities["invalid"] = capabilityBody(nil, false)
+	juicefsTransportClosureBootstrapIdentity = oldBootstrap
+	provedCapability := capabilities["proved"].(map[string]any)
+	provedWitness := provedCapability["juicefsTransportClosure"].(map[string]any)
+	if provedWitness["bootId"] != s.BootID || provedWitness["agentId"] != s.AgentID || provedWitness["localMountGeneration"] != s.LocalMountGeneration {
+		t.Fatalf("capability heartbeat drifted from measured closure proof: heartbeat=%#v proof=%#v", provedWitness, s)
+	}
 
 	dir := os.Getenv("PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_DIR")
 	if dir == "" {
@@ -459,7 +620,8 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifact := map[string]any{
-		"heartbeat":     map[string]any{"juicefsTransportClosureV": 1, "juicefsTransportClosure": beat},
+		"heartbeat":     capabilities["proved"],
+		"capabilities":  capabilities,
 		"receipt":       juicefsClosureReceiptMap(s.receipt(true)),
 		"status":        map[string]any{"kind": "juicefs_transport_closure", "commandOp": "volume.juicefs_transport_closure", "operationId": s.OperationID, "state": "succeeded", "result": juicefsClosureReceiptMap(s.receipt(true))},
 		"startedStatus": startedStatus,

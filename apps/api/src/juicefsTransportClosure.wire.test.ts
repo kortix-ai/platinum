@@ -59,6 +59,7 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
   // heartbeat schema that production uses. A second peer may have a different
   // local mount generation: it is per-host evidence, not fleet identity.
   const heartbeat = parseHostHeartbeatBody(artifact.heartbeat);
+  expect(heartbeat.juicefsTransportClosureV).toBe(1);
   expect(heartbeat.juicefsTransportClosure).toMatchObject({
     closureId: configured.id, sourceRootGeneration: '2', filesystemUuid: configured.filesystemUuid, activeFence: true,
   });
@@ -68,6 +69,21 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
   const extra = structuredClone(artifact.heartbeat);
   extra.juicefsTransportClosure.unrecognizedCarrierKey = true;
   expect(() => parseHostHeartbeatBody(extra)).toThrow();
+
+  // Every value comes from addJuiceFSVolumeCapability in the Go artifact.
+  // A disabled, non-Development, or invalid local carrier retracts only this
+  // capability; it must not make an ordinary host heartbeat unparsable.
+  for (const [name, raw] of Object.entries(artifact.capabilities as Record<string, any>)) {
+    const parsed = parseHostHeartbeatBody(raw);
+    if (['disabled', 'nonDevelopment', 'invalid'].includes(name)) {
+      expect(parsed.juicefsTransportClosureV).toBe(0);
+      expect(parsed.juicefsTransportClosure).toBeNull();
+      continue;
+    }
+    expect(parsed.juicefsTransportClosureV).toBe(1);
+    expect(parsed.juicefsTransportClosure?.state ?? null).toBe(name === 'inactive' ? null : name);
+    if (name === 'inactive') expect(parsed.juicefsTransportClosure?.activeFence).toBe(false);
+  }
 
   // Go's receipt is checked by the same validator that reconciles completed
   // host commands. Aggregate closure proof and per-host proof must remain

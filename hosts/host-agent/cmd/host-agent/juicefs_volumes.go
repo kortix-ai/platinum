@@ -2848,15 +2848,18 @@ func addJuiceFSVolumeCapability(body map[string]any) {
 	body["juicefsQuotaRecovery"] = juicefsQuotaRecoveryForBeat()
 	body["juicefsRootRecovery"] = juicefsRootRecoveryForBeat()
 	body["juicefsRootRecoveryIncident"] = juicefsRootRecoveryIncidentForBeat()
-	// Closure proof is independently re-measured by the command handler; the
-	// heartbeat only exposes active closure state and is never proof identity.
-	// Physical closure remains deliberately withheld until the complete
-	// cross-host receipt/ACK protocol is available.  The local fence and
-	// inventory code may run only behind a negotiated capability.
-	// Keep the carrier withheld until the cross-language closure contract has
-	// passed its serialized command/receipt tests; v0 is fail-closed.
-	body["juicefsTransportClosureV"] = 0
-	body["juicefsTransportClosure"] = nil
+	// Closure proof is independently re-measured by the command handler; this
+	// heartbeat capability only says the current host can speak that protocol.
+	// It neither proves closure nor admits, creates, or arms a root fence.
+	closureV, closure := juicefsTransportClosureCapabilityForBeat()
+	body["juicefsTransportClosureV"] = closureV
+	if closure == nil {
+		// A typed nil map in an interface is not JSON null. Keep v0 carriers
+		// unambiguously absent for direct callers as well as wire encoding.
+		body["juicefsTransportClosure"] = nil
+	} else {
+		body["juicefsTransportClosure"] = closure
+	}
 	body["juicefsGitQuotaRecovery"], body["juicefsGitRecoveryManifestComplete"] = juicefsGitQuotaRecoveryForBeat()
 	if bootstrapV == juicefsBootstrapWireVersion {
 		body["juicefsBootstrapConfigFingerprint"] = bootstrapFP
