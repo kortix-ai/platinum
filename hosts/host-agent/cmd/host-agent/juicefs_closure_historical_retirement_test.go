@@ -446,6 +446,10 @@ func TestJuiceFSTransportClosureProveExcludesOnlyValidatedAbsentForeignConservat
 	oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory := hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory
 	oldAttachments, oldCheckpoints, oldQuota, oldRoot, oldIncidents := juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot
 	oldAdmissionRoot, oldCanonical, oldClosureGeneration, oldCheck, oldActive := juicefsClosureAdmissionRoot, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration, juicefsClosureLocalJournalCheck, juicefsTransportClosureActive
+	juicefsClosureAdmission.Lock()
+	oldClosed, oldAdmissionActive := juicefsClosureAdmission.closed, juicefsClosureAdmission.active
+	juicefsClosureAdmission.closed, juicefsClosureAdmission.active = false, 0
+	juicefsClosureAdmission.Unlock()
 	hostID = p.SourceHostID
 	juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot = t.TempDir(), t.TempDir()
 	juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = t.TempDir(), t.TempDir(), t.TempDir()
@@ -462,6 +466,9 @@ func TestJuiceFSTransportClosureProveExcludesOnlyValidatedAbsentForeignConservat
 		hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory = oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory
 		juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot = oldAttachments, oldCheckpoints, oldQuota, oldRoot, oldIncidents
 		juicefsClosureAdmissionRoot, juicefsClosureCanonicalConfig, juicefsClosureRootGeneration, juicefsClosureLocalJournalCheck, juicefsTransportClosureActive = oldAdmissionRoot, oldCanonical, oldClosureGeneration, oldCheck, oldActive
+		juicefsClosureAdmission.Lock()
+		juicefsClosureAdmission.closed, juicefsClosureAdmission.active = oldClosed, oldAdmissionActive
+		juicefsClosureAdmission.Unlock()
 	})
 	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), juicefsRootRecoveryIncidentState{IncidentID: p.IncidentID, PreviousRootGeneration: p.PreviousRootGeneration, RootGeneration: p.RootGeneration, AgentGeneration: p.AgentGeneration, State: "required", UpdatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
@@ -478,6 +485,7 @@ func TestJuiceFSTransportClosureProveExcludesOnlyValidatedAbsentForeignConservat
 	if err := juicefsPersistOperationIntent("volume.juicefs_root_recovery_conservative_init", payload); err != nil {
 		t.Fatal(err)
 	}
+	scratch := leaveJuiceFSWriterScratch(t, juicefsOperationReceiptPath(init.OperationID))
 	p.Action, p.FleetDigest, p.OperationID = "prove", strings.Repeat("c", 64), "closure_prove_1"
 	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), juicefsTransportClosureState{juicefsTransportClosureRequest: p, State: "started", UpdatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
@@ -492,5 +500,8 @@ func TestJuiceFSTransportClosureProveExcludesOnlyValidatedAbsentForeignConservat
 	var closure juicefsTransportClosureState
 	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), &closure); err != nil || closure.State != "proved" {
 		t.Fatalf("real closure prove did not finish: %#v, %v", closure, err)
+	}
+	if _, err := os.Stat(scratch); err != nil {
+		t.Fatalf("retirement scan deleted non-authoritative writer scratch: %v", err)
 	}
 }

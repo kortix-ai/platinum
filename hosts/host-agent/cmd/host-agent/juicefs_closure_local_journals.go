@@ -17,6 +17,32 @@ var juicefsClosureAttachmentDevicePresent = juicefsCHDevicePresent
 var juicefsClosureCanonicalConfig = juicefsConfigFromEnv
 var juicefsClosureRootGeneration = juicefsRootMountGeneration
 
+// juicefsClosureWriterScratch recognizes only the regular, uncommitted name
+// shape made by writeJuiceFSJSON: <state-id>.json.<CreateTemp nonce>.tmp.
+// A scratch file is never evidence and is deliberately retained for ordinary
+// filesystem cleanup; all other names, including symlinks and malformed
+// committed .json records, remain a fail-closed closure blocker.
+func juicefsClosureWriterScratch(entry os.DirEntry) bool {
+	if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+		return false
+	}
+	stem, ok := strings.CutSuffix(entry.Name(), ".tmp")
+	if !ok {
+		return false
+	}
+	id, nonce, ok := strings.Cut(stem, ".json.")
+	if !ok || validateSharedID("JuiceFS closure scratch identity", id) != nil || nonce == "" {
+		return false
+	}
+	for _, digit := range nonce {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	info, err := entry.Info()
+	return err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0
+}
+
 func juicefsClosureTerminalAttachment(state juicefsAttachmentState, fileID string) error {
 	m := state.Meta
 	if state.RecoveryState != "detached" || state.Generation == 0 || m.AttachmentID != fileID ||
@@ -67,6 +93,9 @@ func juicefsClosureAttachmentJournals() error {
 	for _, e := range entries {
 		if e.IsDir() {
 			continue // paired plumbing is checked after its state record.
+		}
+		if juicefsClosureWriterScratch(e) {
+			continue
 		}
 		if !strings.HasSuffix(e.Name(), ".json") {
 			return errors.New("JuiceFS closure local journal is malformed")
@@ -183,6 +212,9 @@ func juicefsClosureCheckpointJournals() error {
 		return errors.New("JuiceFS closure local journal is unreadable")
 	}
 	for _, entry := range entries {
+		if juicefsClosureWriterScratch(entry) {
+			continue
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			return errors.New("JuiceFS closure local journal is malformed")
 		}
@@ -286,6 +318,9 @@ func juicefsClosureLocalJournals(p juicefsTransportClosureRequest) error {
 			return errors.New("JuiceFS closure local journal is unreadable")
 		}
 		for _, e := range entries {
+			if juicefsClosureWriterScratch(e) {
+				continue
+			}
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 				return errors.New("JuiceFS closure local journal is malformed")
 			}

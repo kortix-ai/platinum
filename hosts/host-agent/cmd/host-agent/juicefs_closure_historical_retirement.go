@@ -203,6 +203,9 @@ func juicefsRetireClosureHistoricalExecutors(c juicefsConfig, p juicefsTransport
 	candidates := make([]candidate, 0)
 	retired := make([]candidate, 0)
 	for _, entry := range entries {
+		if juicefsClosureWriterScratch(entry) {
+			continue
+		}
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			return errors.New("JuiceFS closure operation journal is malformed")
 		}
