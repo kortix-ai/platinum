@@ -129,6 +129,11 @@ describe('POST /v1/admin/juicefs/operations/:id/resolve', () => {
     expect(response.status).toBe(409);
     const json = await response.json() as any;
     expect(json.code).toBe('juicefs_operation_kind_unsupported');
+    // An 'attach' is a ROOT_RECOVERY_WRITER_KIND, so leaving this fixture
+    // uncertain would hold the filesystem-wide writer barrier for every later
+    // test in this file. The barrier is global by design (one JuiceFS root per
+    // namespace), so a fixture must retire its own in-flight writer.
+    await pg`DELETE FROM juicefs_volume_operations WHERE id=${opId}`;
   });
 
   dbTest('an exact failed conservative init retries its original receipt and only its matching status completion reopens quota recovery', async () => {
@@ -200,14 +205,17 @@ describe('POST /v1/admin/juicefs/operations/:id/resolve', () => {
       const [volume] = await pg`SELECT write_locked,juicefs_quota_recovery_state FROM volumes WHERE id=${volumeId}`;
       expect(parent).toMatchObject({ state: 'pending', command_id: null, result: { conservativeInit: true, incidentId, quotaRepairLeaseId: leaseId } });
       expect(volume).toMatchObject({ write_locked: true, juicefs_quota_recovery_state: 'quiescing' });
-      const repairId = uniq('cmd_repair');
+      // The global fence remains manual while this exact parent is resumed.
+      // A second root cannot be admitted through this resolve path: only the
+      // sealed parent proof below may re-enter its original repair stage.
+      await pg`UPDATE juicefs_filesystem_recovery_epochs SET state='manual_required',manual_required_at=now(),manual_resolution='namespace_mutation' WHERE namespace='development' AND incident_id=${incidentId}`;
+      const repair = await resumeJuicefsOperation(parentId);
+      const [repairCommand] = await pg`SELECT id,payload,status FROM host_commands WHERE id=${repair.operation.commandId}`;
+      expect(repairCommand).toMatchObject({ status: 'pending', payload: { operationId: `${parentId}-repair`, quotaRepairIncidentId: incidentId, quotaRepairLeaseId: leaseId } });
       const repairResult = { volumeId, organizationId:orgId, volumeGeneration:1, quotaBytes:1024 ** 3, inodeQuota:1000,
         logicalBytes:0, logicalInodes:0, repaired:true, quotaRepairLeaseId:leaseId, quotaRepairIncidentId:incidentId,
         agentGeneration:'3', previousRootGeneration:'1', rootGeneration:'2' };
-      await pg`UPDATE volumes SET juicefs_quota_recovery_state='repairing' WHERE id=${volumeId}`;
-      await pg`UPDATE juicefs_volume_operations SET state='dispatched',command_id=${repairId} WHERE id=${parentId}`;
-      await pg`INSERT INTO host_commands(id,host_id,op,payload,status,result) VALUES
-        (${repairId},${hostId},'volume.juicefs_quota_repair',${pg.json({ operationId:`${parentId}-repair` })},'done',${pg.json(repairResult)})`;
+      await pg`UPDATE host_commands SET status='done',result=${pg.json(repairResult)} WHERE id=${repairCommand!.id}`;
       await reconcileJuicefsVolumeOperations();
       const [ack] = await pg`SELECT id,payload FROM host_commands WHERE host_id=${hostId} AND op='volume.juicefs_quota_repair_ack' ORDER BY created_at DESC LIMIT 1`;
       expect(ack).toBeDefined();

@@ -1646,7 +1646,8 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
                   AND current_epoch.root_generation = ${String(expected.rootGeneration)}
                   AND current_epoch.agent_generation = ${String(expected.agentGeneration)}
                   AND current_epoch.roots_fenced_at IS NOT NULL
-                  AND current_epoch.state IN ('quiescing','repairing','reattaching'))`,
+                  AND (current_epoch.state IN ('quiescing','repairing','reattaching')
+                    OR (current_epoch.state = 'manual_required' AND current_epoch.manual_resolution = 'namespace_mutation')))`,
             )).returning({ id: volumes.id });
             if (recoveredVolume.length !== 1) {
               await markManual('conservative quota recovery retry lost its exact volume recovery fence');
@@ -1667,6 +1668,26 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           if (typeof row.payload?.operationId !== 'string' || row.payload.operationId !== repairStageOperationId) {
             await markManual('quota repair receipt does not match the repair stage identity');
             return;
+          }
+          const explicitRepairRetry = row.command_op === 'volume.juicefs_status'
+            && row.payload?.retryConservativeRepair === true && row.payload?.resumeManual === true
+            && row.payload?.quotaRepairLeaseId === repairLeaseId && row.payload?.quotaRepairIncidentId === incidentId;
+          if (row.command_op === 'volume.juicefs_status' && !explicitRepairRetry) {
+            await markManual('quota repair status retry lacks its exact immutable selector');
+            return;
+          }
+          if (explicitRepairRetry) {
+            const recovered = await tx.update(volumes).set({ juicefsQuotaRecoveryState: 'repairing' }).where(and(
+              eq(volumes.id, row.volume_id), eq(volumes.juicefsQuotaRecoveryState, 'manual_required'),
+              eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
+              eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId), eq(volumes.writeLocked, true),
+              sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
+                WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                  AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
+                  AND current_epoch.roots_fenced_at IS NOT NULL AND current_epoch.state = 'manual_required'
+                  AND current_epoch.manual_resolution = 'namespace_mutation')`,
+            )).returning({ id: volumes.id });
+            if (recovered.length !== 1) { await markManual('quota repair status retry lost its exact manual recovery fence'); return; }
           }
           const applied = await tx.update(volumes).set({
             usageBytes: Number(safeResult!.logicalBytes), usageInodes: Number(safeResult!.logicalInodes),
@@ -1704,6 +1725,26 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           return;
         }
         if (safeResult!.acknowledged !== true) { await markManual('quota recovery acknowledgement result is not affirmative'); return; }
+        const explicitAckRetry = row.command_op === 'volume.juicefs_status'
+          && row.payload?.retryConservativeAck === true && row.payload?.resumeManual === true
+          && row.payload?.quotaRepairLeaseId === repairLeaseId && row.payload?.quotaRepairIncidentId === incidentId;
+        if (row.command_op === 'volume.juicefs_status' && !explicitAckRetry) {
+          await markManual('quota repair acknowledgement status retry lacks its exact immutable selector');
+          return;
+        }
+        if (explicitAckRetry) {
+          const recovered = await tx.update(volumes).set({ juicefsQuotaRecoveryState: 'repairing' }).where(and(
+            eq(volumes.id, row.volume_id), eq(volumes.juicefsQuotaRecoveryState, 'manual_required'),
+            eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
+            eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId), eq(volumes.writeLocked, true),
+            sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
+              WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
+                AND current_epoch.roots_fenced_at IS NOT NULL AND current_epoch.state = 'manual_required'
+                AND current_epoch.manual_resolution = 'namespace_mutation')`,
+          )).returning({ id: volumes.id });
+          if (recovered.length !== 1) { await markManual('quota repair acknowledgement status retry lost its exact manual recovery fence'); return; }
+        }
         const activeWriters = await tx.select({ id: volumeAttachments.id }).from(volumeAttachments).where(and(
           eq(volumeAttachments.volumeId, row.volume_id), eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.mode, 'rw'),
           eq(volumeAttachments.quotaRepairLeaseId, repairLeaseId),

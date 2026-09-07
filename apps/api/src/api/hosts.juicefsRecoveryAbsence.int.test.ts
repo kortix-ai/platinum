@@ -7,7 +7,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
-import { DB_READY, intPg } from '../test/integration';
+import { DB_READY, intPg, isDisposableTestDatabaseUrl } from '../test/integration';
 import { makeHost, makeHostCommand } from '../test/factories';
 import { hostsRoute } from './hosts';
 import {
@@ -33,17 +33,12 @@ const id = (kind: string) => `jffroute_${kind}_${suffix}_${sequence++}`;
 const digest = (value: number) => value.toString(16).padStart(64, '0');
 const routeDbOptIn = process.env.PT_ABSENCE_ROUTE_DB_TEST === '1';
 const routeDbUrl = process.env.DATABASE_URL ?? '';
-let routeDbTarget = false;
-try {
-  const parsed = new URL(routeDbUrl);
-  routeDbTarget = parsed.hostname === '127.0.0.1'
-    && parsed.port === '5432'
-    && /^\/platinum_ci_absence_disarm_20260907_[a-z]+$/.test(parsed.pathname);
-} catch {
-  // The explicit guard below remains fail-closed for an unparsable URL.
-}
+// Disposability, not one hand-made database name. The previous guard pinned a
+// dated local database, so these route tests could never run in CI and skipped
+// in silence — the exact failure mode test/integration.ts warns about.
+const routeDbTarget = isDisposableTestDatabaseUrl(routeDbUrl);
 if (routeDbOptIn && !routeDbTarget) {
-  throw new Error('PT_ABSENCE_ROUTE_DB_TEST requires an explicit platinum_ci_absence_disarm_20260907_* loopback database');
+  throw new Error('PT_ABSENCE_ROUTE_DB_TEST requires a provably disposable loopback database');
 }
 const ROUTE_DB_READY = DB_READY && routeDbOptIn && routeDbTarget;
 const routeDbTest = (name: string, fn: () => void | Promise<void>) => test.skipIf(!ROUTE_DB_READY)(name, fn);

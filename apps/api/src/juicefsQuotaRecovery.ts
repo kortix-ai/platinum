@@ -1246,7 +1246,7 @@ export class JuicefsRecoveryResumeError extends Error {
 export async function resumeJuicefsFilesystemRecovery(input: {
   incidentId: string; sourceHostId: string; leaseId: string;
 }) {
-  return db.transaction(async tx => {
+  const admission = await db.transaction(async tx => {
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
       .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
     const refuse = (code: string, message: string): never => { throw new JuicefsRecoveryResumeError(code, message); };
@@ -1254,7 +1254,13 @@ export async function resumeJuicefsFilesystemRecovery(input: {
     if (epoch.incidentId !== input.incidentId || epoch.sourceHostId !== input.sourceHostId || epoch.leaseId !== input.leaseId) {
       return refuse('juicefs_recovery_identity_changed', 'recovery identity changed; read the current incident before retrying');
     }
-    if (['quiescing', 'repairing', 'reattaching'].includes(epoch.state)) return { state: epoch.state, resumed: false };
+    if (['quiescing', 'repairing', 'reattaching'].includes(epoch.state)) return { state: epoch.state, resumed: false, resumeAcknowledged: false };
+    // A global namespace-mutation fence can only be lifted by the ordinary
+    // all-ACK reattach transition below.  Do not reset the epoch here: the
+    // transition re-locks every resource and proves the sealed round again.
+    if (epoch.state === 'manual_required' && epoch.rootsFencedAt !== null && epoch.manualResolution === 'namespace_mutation') {
+      return { state: epoch.state, resumed: false, resumeAcknowledged: true };
+    }
     if (epoch.state !== 'manual_required' || epoch.rootsFencedAt !== null) {
       return refuse('juicefs_recovery_specific_resolution_required', 'this recovery requires resource-specific repair evidence');
     }
@@ -1336,8 +1342,18 @@ export async function resumeJuicefsFilesystemRecovery(input: {
       // not a switch that asks the coordinator for conservative repair.
     }).where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, input.incidentId),
       eq(juicefsFilesystemRecoveryEpochs.leaseId, input.leaseId), eq(juicefsFilesystemRecoveryEpochs.state, 'manual_required')));
-    return { state: 'quiescing', resumed: true };
+    return { state: 'quiescing', resumed: true, resumeAcknowledged: false };
   });
+  // resumeAcknowledged is an internal handoff between admission and the
+  // reattach transition below. It must never reach the caller: this value is
+  // the admin resume route's response body.
+  if (!admission.resumeAcknowledged) {
+    const { resumeAcknowledged: _internal, ...result } = admission;
+    return result;
+  }
+  const advanced = await advanceJuicefsFilesystemRecoveryReattach({ incidentId: input.incidentId, sourceHostId: input.sourceHostId, leaseId: input.leaseId });
+  if (!advanced) throw new JuicefsRecoveryResumeError('juicefs_recovery_specific_resolution_required', 'every exact recovery child must be acknowledged before the global fence can resume');
+  return { state: 'reattaching', resumed: true };
 }
 
 /** Record a host-root incident with no raw state map. The first compatible
@@ -1786,14 +1802,18 @@ export async function dispatchPendingJuicefsGitProjectQuotaRecovery(limit = 50):
 /** After every volume and project receives an exact ACK, release the desired
  * RW rows together. The global epoch remains active through reattach, so a
  * second unrelated attach/Git mutation still cannot race the recovery. */
-export async function advanceJuicefsFilesystemRecoveryReattach(): Promise<number> {
+export async function advanceJuicefsFilesystemRecoveryReattach(manualResume?: { incidentId: string; sourceHostId: string; leaseId: string }): Promise<number> {
+  const resumeManual = manualResume !== undefined;
   const [candidate] = await db.select().from(juicefsFilesystemRecoveryEpochs).where(and(
-    eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), inArray(juicefsFilesystemRecoveryEpochs.state, ['quiescing', 'repairing']),
+    eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), inArray(juicefsFilesystemRecoveryEpochs.state,
+      resumeManual ? ['quiescing', 'repairing', 'manual_required'] : ['quiescing', 'repairing']),
   )).limit(1);
   if (!candidate) return 0;
   return db.transaction(async (tx) => {
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
-    if (!epoch || !epoch.rootsFencedAt || epoch.state === 'manual_required' || epoch.state === 'completed') return 0;
+    if (!epoch || !epoch.rootsFencedAt || epoch.state === 'completed'
+      || (epoch.state === 'manual_required' && (!resumeManual || epoch.manualResolution !== 'namespace_mutation'))) return 0;
+    if (manualResume && (epoch.incidentId !== manualResume.incidentId || epoch.sourceHostId !== manualResume.sourceHostId || epoch.leaseId !== manualResume.leaseId)) return 0;
     if (!(await juicefsRecoveryRoundAllowsWork(tx, epoch))) return 0;
     // Host capability remains v0 until the final incident ACK. The only
     // exports permitted before that acknowledgement are exact
@@ -1820,10 +1840,36 @@ export async function advanceJuicefsFilesystemRecoveryReattach(): Promise<number
     if (barrier === 'manual') { await fenceFilesystemRecoveryManual(tx, epoch.incidentId, 'uncertain writer operation blocks filesystem recovery'); return 0; }
     if (barrier !== 'clear') return 0;
     if (recoveryVolumes.some((volume) => volume.juicefsQuotaRecoveryState === 'manual_required') || recoveryProjects.some((project) => project.quotaRepairState === 'manual_required')) {
-      await fenceFilesystemRecoveryManual(tx, epoch.incidentId, 'child recovery requires manual resolution');
+      if (!resumeManual) await fenceFilesystemRecoveryManual(tx, epoch.incidentId, 'child recovery requires manual resolution');
       return 0;
     }
     if (recoveryVolumes.some((volume) => volume.juicefsQuotaRecoveryState !== 'acknowledged') || recoveryProjects.some((project) => project.quotaRepairState !== 'acknowledged')) return 0;
+    // The state projection is not authority for the manual path: bind every
+    // local ACK to its immutable parent tuple before reopening desired exports.
+    // Git roots retain their own proof protocol; do not infer that proof from
+    // their projection while resolving this quota-only manual path.
+    if (resumeManual && recoveryProjects.length) return 0;
+    if (resumeManual) for (const volume of recoveryVolumes) {
+      const [parent] = await tx.select().from(juicefsVolumeOperations).where(and(
+        eq(juicefsVolumeOperations.id, volume.juicefsQuotaRecoveryOperationId!), eq(juicefsVolumeOperations.kind, 'quota_repair'),
+        eq(juicefsVolumeOperations.orgId, volume.orgId), eq(juicefsVolumeOperations.volumeId, volume.id),
+      )).limit(1).for('update');
+      const expected = (parent?.expected ?? {}) as Record<string, unknown>;
+      const result = (parent?.result ?? {}) as Record<string, unknown>;
+      if (!parent || parent.state !== 'pending' || parent.hostId !== epoch.sourceHostId || !volume.writeLocked
+        || expected.quotaRepairIncidentId !== epoch.incidentId
+        || expected.quotaRepairLeaseId !== epoch.leaseId || expected.sourceHostId !== epoch.sourceHostId
+        || String(expected.volumeGeneration) !== String(volume.generation) || expected.organizationId !== volume.orgId
+        || expected.volumeId !== volume.id || expected.namespaceFingerprint !== volume.storageConfigFingerprint
+        || expected.quotaBytes !== volume.sizeGb * JUICEFS_GIB || expected.inodeQuota !== volume.inodeQuota
+        || result.acknowledged !== true || result.volumeId !== volume.id || result.organizationId !== volume.orgId
+        || String(result.volumeGeneration) !== String(volume.generation)
+        || result.quotaBytes !== volume.sizeGb * JUICEFS_GIB || result.inodeQuota !== volume.inodeQuota
+        || result.repaired !== true || result.quotaRepairIncidentId !== epoch.incidentId || result.quotaRepairLeaseId !== epoch.leaseId
+        || String(result.agentGeneration) !== String(epoch.agentGeneration)
+        || String(result.previousRootGeneration) !== String(epoch.previousRootGeneration)
+        || String(result.rootGeneration) !== String(epoch.rootGeneration)) return 0;
+    }
     for (const volume of recoveryVolumes) {
       const advanced = await tx.update(volumes).set({ juicefsQuotaRecoveryState: 'reattaching' }).where(and(
         eq(volumes.id, volume.id), eq(volumes.juicefsQuotaRecoveryState, 'acknowledged'), eq(volumes.juicefsQuotaRecoveryIncidentId, epoch.incidentId),
@@ -1831,8 +1877,13 @@ export async function advanceJuicefsFilesystemRecoveryReattach(): Promise<number
       if (advanced.length !== 1) throw new Error('filesystem recovery volume acknowledgement fence changed');
       await releaseQuotaRecoveryAttachmentLeases(tx, { volumeId: volume.id, quotaRepairLeaseId: volume.juicefsQuotaRecoveryLeaseId! });
     }
-    const advanced = await tx.update(juicefsFilesystemRecoveryEpochs).set({ state: 'reattaching', updatedAt: new Date() })
-      .where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, epoch.incidentId), inArray(juicefsFilesystemRecoveryEpochs.state, ['quiescing', 'repairing'])))
+    const stateFence = resumeManual
+      ? and(inArray(juicefsFilesystemRecoveryEpochs.state, ['quiescing', 'repairing', 'manual_required']), eq(juicefsFilesystemRecoveryEpochs.manualResolution, 'namespace_mutation'),
+        eq(juicefsFilesystemRecoveryEpochs.incidentId, manualResume!.incidentId), eq(juicefsFilesystemRecoveryEpochs.sourceHostId, manualResume!.sourceHostId), eq(juicefsFilesystemRecoveryEpochs.leaseId, manualResume!.leaseId))
+      : inArray(juicefsFilesystemRecoveryEpochs.state, ['quiescing', 'repairing']);
+    const advanced = await tx.update(juicefsFilesystemRecoveryEpochs).set({ state: 'reattaching', manualRequiredAt: null, manualResolution: null, updatedAt: new Date() })
+      .where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, epoch.incidentId),
+        stateFence))
       .returning({ namespace: juicefsFilesystemRecoveryEpochs.namespace });
     return advanced.length;
   });
@@ -2094,7 +2145,7 @@ const ROOT_RECOVERY_WRITER_KINDS = [
 /** No strict repair starts while any pre-incident JuiceFS/Git mutation may
  * still write through the old root client. A `pending`/`dispatched` command is
  * allowed to converge first; an `uncertain` writer is an operator fence. */
-async function filesystemWriterBarrier(tx: any, incidentId: string): Promise<'clear' | 'wait' | 'manual'> {
+export async function filesystemWriterBarrier(tx: any, incidentId: string): Promise<'clear' | 'wait' | 'manual'> {
   // Detached writers alone do not prove that all canonical roots are owned
   // by this repair epoch. A prior lease must finish its durable all-host
   // retirement/handoff before any new filesystem-wide quota mutation starts.
@@ -2156,6 +2207,29 @@ export async function dispatchPendingJuicefsQuotaRecovery(limit = 20): Promise<n
       if (!epoch || !epoch.rootsFencedAt || epoch.state === 'manual_required' || epoch.state === 'completed') return null;
       if (!(await juicefsRecoveryRoundAllowsWork(tx, epoch))) return null;
       await lockAllFilesystemRecoveryOrgs(tx);
+      // Do not keep issuing independent filesystem-wide repairs once a
+      // sibling has become uncertain.  The later reattach coordinator would
+      // fence every peer, invalidating a receipt that is already in flight.
+      // Escalate before choosing another candidate; explicit recovery below
+      // remains receipt-derived and one parent at a time.
+      const [manualSibling] = await tx.select({ id: volumes.id }).from(volumes).where(and(
+        eq(volumes.juicefsQuotaRecoveryIncidentId, epoch.incidentId), eq(volumes.driver, 'juicefs'),
+        or(eq(volumes.juicefsQuotaRecoveryState, 'manual_required'), sql`EXISTS (SELECT 1 FROM ${juicefsVolumeOperations} sibling
+          WHERE sibling.id = ${volumes.juicefsQuotaRecoveryOperationId} AND sibling.state = 'uncertain')`),
+      )).limit(1).for('update');
+      if (manualSibling) {
+        await fenceFilesystemRecoveryManual(tx, epoch.incidentId, 'manual recovery child blocks additional strict quota repairs');
+        return null;
+      }
+      const [manualProjectSibling] = await tx.select({ id: juicefsGitProjects.id }).from(juicefsGitProjects).where(and(
+        eq(juicefsGitProjects.quotaRepairIncidentId, epoch.incidentId),
+        or(eq(juicefsGitProjects.quotaRepairState, 'manual_required'), sql`EXISTS (SELECT 1 FROM ${juicefsVolumeOperations} sibling
+          WHERE sibling.id = ${juicefsGitProjects.quotaRepairOperationId} AND sibling.state = 'uncertain')`),
+      )).limit(1).for('update');
+      if (manualProjectSibling) {
+        await fenceFilesystemRecoveryManual(tx, epoch.incidentId, 'manual Git recovery child blocks additional strict quota repairs');
+        return null;
+      }
       const [volume] = await tx.select().from(volumes).where(eq(volumes.id, candidate.id)).limit(1).for('update');
       if (!volume || volume.driver !== 'juicefs' || volume.deletedAt || !volume.writeLocked
         || !volume.juicefsQuotaRecoveryIncidentId || !volume.juicefsQuotaRecoveryLeaseId

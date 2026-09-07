@@ -4,7 +4,7 @@ import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemReco
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { juicefsRecoveryHostSqlGate, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
-import { juicefsRecoveryRoundAllowsWork } from './juicefsQuotaRecovery';
+import { filesystemWriterBarrier, juicefsRecoveryRoundAllowsWork } from './juicefsQuotaRecovery';
 import { wakeHost } from './commandWake';
 import { ulid } from 'ulid';
 import { canonicalJson, sha256hex } from './idempotency';
@@ -231,7 +231,7 @@ async function resumeConservativeJuicefsInit(operationId: string) {
   return db.transaction(async (tx) => {
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
       .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
-    if (!epoch || !epoch.rootsFencedAt || !['quiescing', 'repairing', 'reattaching'].includes(epoch.state)
+    if (!epoch || !epoch.rootsFencedAt || !['quiescing', 'repairing', 'reattaching', 'manual_required'].includes(epoch.state)
       || !(await juicefsRecoveryRoundAllowsWork(tx, epoch))) {
       return refuse('juicefs_operation_fence_changed', 'the active filesystem recovery epoch is not eligible');
     }
@@ -244,20 +244,37 @@ async function resumeConservativeJuicefsInit(operationId: string) {
     )).limit(1).for('update') : [];
     const [operation] = await tx.select().from(juicefsVolumeOperations).where(and(
       eq(juicefsVolumeOperations.id, operationId), eq(juicefsVolumeOperations.orgId, identity.orgId),
-      eq(juicefsVolumeOperations.kind, 'quota_repair'), eq(juicefsVolumeOperations.state, 'uncertain'),
-      sql`${juicefsVolumeOperations.manualRequiredAt} IS NOT NULL`,
+      eq(juicefsVolumeOperations.kind, 'quota_repair'),
     )).limit(1).for('update');
     const expected = (operation?.expected ?? {}) as Record<string, unknown>;
     const [command] = operation?.commandId ? await tx.select().from(hostCommands)
       .where(eq(hostCommands.id, operation.commandId)).limit(1).for('update') : [];
     const payload = (command?.payload ?? {}) as Record<string, unknown>;
     const initOperationId = operation ? juicefsHostStageOperationId(operation.id, 'conservative-init') : '';
+    const repairOperationId = operation ? juicefsHostStageOperationId(operation.id, 'repair') : '';
+    const ackOperationId = operation ? juicefsHostStageOperationId(operation.id, 'ack') : '';
     const originalFailedInit = command?.status === 'failed' && command.op === 'volume.juicefs_root_recovery_conservative_init'
       && payload.operationId === initOperationId;
     const lostRetry = command?.status === 'failed' && command.op === 'volume.juicefs_status'
       && payload.operationId === initOperationId && payload.retryConservativeInit === true && payload.resumeManual === true;
-    if (!operation || !volume || operation.volumeId !== volume.id || !command || (!originalFailedInit && !lostRetry) || command.hostId !== operation.hostId
-      || operation.manualResolution !== 'namespace_mutation'
+    const initialized = (operation?.result as Record<string, unknown> | null)?.conservativeInit === true
+      && (operation?.result as Record<string, unknown> | null)?.incidentId === epoch.incidentId
+      && (operation?.result as Record<string, unknown> | null)?.quotaRepairLeaseId === epoch.leaseId;
+    const repairReceipt = command?.op === 'volume.juicefs_quota_repair' && command.status === 'done'
+      && payload.operationId === repairOperationId;
+    const repairStatusRetry = command?.op === 'volume.juicefs_status' && command.status === 'failed'
+      && payload.operationId === repairOperationId && payload.retryConservativeRepair === true && payload.resumeManual === true;
+    const ackReceipt = command?.op === 'volume.juicefs_quota_repair_ack' && command.status === 'done'
+      && payload.operationId === ackOperationId;
+    const ackStatusRetry = command?.op === 'volume.juicefs_status' && command.status === 'failed'
+      && payload.operationId === ackOperationId && payload.retryConservativeAck === true && payload.resumeManual === true;
+    const retryInit = originalFailedInit || lostRetry;
+    const retryRepair = repairReceipt || repairStatusRetry;
+    const retryAck = ackReceipt || ackStatusRetry;
+    const queueRepair = initialized && operation?.state === 'pending' && epoch.state === 'manual_required';
+    if (!operation || !volume || operation.volumeId !== volume.id || (!command && !queueRepair) || (!retryInit && !retryRepair && !retryAck && !queueRepair) || (command && command.hostId !== operation.hostId)
+      || (!queueRepair && operation.manualResolution !== 'namespace_mutation')
+      || (queueRepair && epoch.manualResolution !== 'namespace_mutation')
       || expected.conservative !== true || expected.organizationId !== operation.orgId || expected.volumeId !== volume.id
       || expected.namespaceFingerprint !== fingerprint || String(expected.volumeGeneration) !== String(volume.generation)
       || expected.quotaBytes !== volume.sizeGb * JUICEFS_GIB || expected.inodeQuota !== volume.inodeQuota
@@ -265,26 +282,59 @@ async function resumeConservativeJuicefsInit(operationId: string) {
       || expected.sourceHostId !== epoch.sourceHostId || expected.previousRootGeneration !== epoch.previousRootGeneration
       || expected.rootGeneration !== epoch.rootGeneration || expected.agentGeneration !== epoch.agentGeneration
       || operation.hostId !== epoch.sourceHostId || volume.storageConfigFingerprint !== fingerprint
-      || !volume.writeLocked || volume.juicefsQuotaRecoveryState !== 'manual_required'
+      || !volume.writeLocked || volume.juicefsQuotaRecoveryState !== (queueRepair ? 'quiescing' : 'manual_required')
       || volume.juicefsQuotaRecoveryOperationId !== operation.id || volume.juicefsQuotaRecoveryIncidentId !== epoch.incidentId
       || volume.juicefsQuotaRecoveryLeaseId !== epoch.leaseId || volume.juicefsQuotaRecoveryHostId !== epoch.sourceHostId
       || volume.snapshottingAt) {
       return refuse('juicefs_operation_fence_changed', 'the original conservative recovery fence no longer matches');
     }
-    const exactPayload = payload.organizationId === operation.orgId && payload.volumeId === volume.id
+    const commonPayload = payload.organizationId === operation.orgId && payload.volumeId === volume.id
       && payload.namespaceFingerprint === fingerprint && String(payload.volumeGeneration) === String(volume.generation)
       && payload.quotaBytes === volume.sizeGb * JUICEFS_GIB && payload.inodeQuota === volume.inodeQuota
-      && payload.quotaRepairLeaseId === epoch.leaseId && payload.incidentId === epoch.incidentId
-      && payload.previousRootGeneration === epoch.previousRootGeneration && payload.rootGeneration === epoch.rootGeneration
-      && payload.agentGeneration === epoch.agentGeneration;
+      && payload.quotaRepairLeaseId === epoch.leaseId;
+    const exactPayload = queueRepair || (retryInit
+      ? commonPayload && payload.incidentId === epoch.incidentId
+        && payload.previousRootGeneration === epoch.previousRootGeneration && payload.rootGeneration === epoch.rootGeneration
+        && payload.agentGeneration === epoch.agentGeneration
+      : commonPayload && payload.quotaRepairIncidentId === epoch.incidentId);
     if (!exactPayload) return refuse('juicefs_operation_fence_changed', 'the original conservative-init receipt identity changed');
+    if (queueRepair) {
+      if ((await filesystemWriterBarrier(tx, epoch.incidentId)) !== 'clear') {
+        return refuse('juicefs_operation_fence_changed', 'the filesystem writer barrier is not clear for conservative repair');
+      }
+    }
     const [host] = await tx.select({ id: hosts.id }).from(hosts).where(and(eq(hosts.id, epoch.sourceHostId), eq(hosts.state, 'ready'),
       sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`, juicefsRecoveryHostSqlGate(fingerprint))).limit(1).for('update');
     if (!host) return refuse('juicefs_host_incompatible', 'the original recovery host must be fresh and enrolled');
-    const retryPayload = { operationId: initOperationId, kind: 'root_recovery_conservative_init', resumeManual: true, retryConservativeInit: true,
+    if (queueRepair) {
+      const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_quota_repair', payload: {
+        operationId: repairOperationId, volumeId: volume.id, organizationId: operation.orgId, volumeGeneration: volume.generation,
+        quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota, namespaceFingerprint: fingerprint,
+        quotaRepairLeaseId: epoch.leaseId, quotaRepairIncidentId: epoch.incidentId,
+      } }, tx);
+      const [claimed] = await tx.update(volumes).set({ juicefsQuotaRecoveryState: 'repairing' }).where(and(
+        eq(volumes.id, volume.id), eq(volumes.juicefsQuotaRecoveryState, 'quiescing'), eq(volumes.juicefsQuotaRecoveryOperationId, operation.id),
+        eq(volumes.juicefsQuotaRecoveryIncidentId, epoch.incidentId), eq(volumes.juicefsQuotaRecoveryLeaseId, epoch.leaseId),
+      )).returning({ id: volumes.id });
+      const [updated] = claimed ? await tx.update(juicefsVolumeOperations).set({ state: 'dispatched', commandId, error: null, updatedAt: new Date(), attempt: operation.attempt + 1 })
+        .where(and(eq(juicefsVolumeOperations.id, operation.id), eq(juicefsVolumeOperations.state, 'pending'), isNull(juicefsVolumeOperations.commandId))).returning() : [];
+      if (!updated) return refuse('juicefs_operation_fence_changed', 'conservative repair changed during manual admission');
+      return { operation: updated, hostId: host.id, replayed: false };
+    }
+    const retryPayload = retryInit
+      ? { operationId: initOperationId, kind: 'root_recovery_conservative_init', resumeManual: true, retryConservativeInit: true,
       organizationId: operation.orgId, volumeId: volume.id, volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
       quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota, quotaRepairLeaseId: epoch.leaseId,
-      incidentId: epoch.incidentId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration };
+      incidentId: epoch.incidentId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration }
+      : retryRepair
+        ? { operationId: repairOperationId, kind: 'quota_repair', resumeManual: true, retryConservativeRepair: true,
+          organizationId: operation.orgId, volumeId: volume.id, volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
+          quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota, quotaRepairLeaseId: epoch.leaseId,
+          quotaRepairIncidentId: epoch.incidentId }
+        : { operationId: ackOperationId, kind: 'quota_repair', resumeManual: true, retryConservativeAck: true,
+          organizationId: operation.orgId, volumeId: volume.id, volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
+          quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota, quotaRepairLeaseId: epoch.leaseId,
+          quotaRepairIncidentId: epoch.incidentId };
     const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_status', payload: retryPayload }, tx);
     const [updated] = await tx.update(juicefsVolumeOperations).set({ state: 'dispatched', commandId,
       manualRequiredAt: null, manualResolution: null, completedAt: null, error: null, updatedAt: new Date(), attempt: operation.attempt + 1 })

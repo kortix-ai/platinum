@@ -4,7 +4,7 @@ import type postgres from 'postgres';
 import { collectJuicefsRecoveryAbsenceCompletion } from './juicefsRecoveryAbsenceCollector';
 import { certifyJuicefsFilesystemRecoveryHeartbeatIntake, juicefsFilesystemRecoveryHeartbeatIntakeToken, recordJuicefsFilesystemRecoveryIncident, sealJuicefsFilesystemRecoveryRound } from './juicefsQuotaRecovery';
 import type { JuicefsRecoveryAbsenceReceipt, JuicefsRecoveryAbsenceRequest } from './juicefsRecoveryAbsenceEvidence';
-import { DB_READY, intPg } from './test/integration';
+import { DB_READY, intPg, isDisposableTestDatabaseUrl } from './test/integration';
 import { makeHost } from './test/factories';
 
 let pg: ReturnType<typeof postgres>;
@@ -17,9 +17,11 @@ const digest = (n: number) => n.toString(16).padStart(64, '0');
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const collectorOptIn = process.env.PT_ABSENCE_COLLECTOR_DB_TEST === '1';
 const collectorUrl = process.env.DATABASE_URL ?? '';
-let collectorTarget = false;
-try { const parsed = new URL(collectorUrl); collectorTarget = parsed.hostname === '127.0.0.1' && parsed.port === '5432' && /^\/platinum_ci_absence_disarm_20260907_[a-z]+$/.test(parsed.pathname); } catch { /* explicit guard below */ }
-if (collectorOptIn && !collectorTarget) throw new Error('PT_ABSENCE_COLLECTOR_DB_TEST requires an explicit platinum_ci_absence_disarm_20260907_* loopback database');
+// Disposability, not one hand-made database name. The previous guard pinned a
+// dated local database, so this suite could never run in CI and skipped in
+// silence — the exact failure mode test/integration.ts warns about.
+const collectorTarget = isDisposableTestDatabaseUrl(collectorUrl);
+if (collectorOptIn && !collectorTarget) throw new Error('PT_ABSENCE_COLLECTOR_DB_TEST requires a provably disposable loopback database');
 const COLLECTOR_DB_READY = DB_READY && collectorOptIn && collectorTarget;
 
 function incident(incidentId: string) {

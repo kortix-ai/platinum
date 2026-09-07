@@ -156,6 +156,10 @@ jobs:
       PT_INT_S3_BUCKET: pt-int
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
+      # The two JuiceFS absence-evidence suites run in their own databases
+      # below, not in this sweep's DB — see that step for why.
+      PT_ABSENCE_ROUTE_DB: platinum_test_absence_route
+      PT_ABSENCE_COLLECTOR_DB: platinum_test_absence_collector
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -191,6 +195,25 @@ jobs:
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
           find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
+      - name: absence-evidence suites (one empty database each)
+        working-directory: apps/api
+        # Both suites assert over recovery evidence that is immutable by design
+        # and never cleared by a test. The collector refuses to start unless its
+        # database has none; the route suite writes epochs and evidence rows that
+        # break nine downstream suites if left in a shared DB (measured: 22
+        # failures). So each gets its own database instead of a weakened guard.
+        # Until 2026-09-07 both were gated on a hand-made dated database name, so
+        # they skipped in silence and this intake path shipped with no CI cover.
+        run: |
+          set -euo pipefail
+          for db in "$PT_ABSENCE_ROUTE_DB" "$PT_ABSENCE_COLLECTOR_DB"; do
+            PGPASSWORD=platinum createdb -h localhost -U platinum "$db"
+            DATABASE_URL="postgres://platinum:platinum@localhost:5432/$db" bun run db:migrate
+          done
+          DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_ROUTE_DB" \
+            PT_ABSENCE_ROUTE_DB_TEST=1 bun test src/api/hosts.juicefsRecoveryAbsence.int.test.ts
+          DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_COLLECTOR_DB" \
+            PT_ABSENCE_COLLECTOR_DB_TEST=1 bun test src/juicefsRecoveryAbsenceCollector.int.test.ts
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
