@@ -819,6 +819,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.juicefs_snapshots_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY JuiceFS metadata-clone checkpoints. Requires the exact snapshot capability on the selected host.' },
   'flags.juicefs_git_workspaces_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY per-sandbox JuiceFS Git workspaces. Canonical bare repositories and worktrees remain host-only.' },
   'flags.juicefs_billing_evidence_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode JuiceFS logical-usage evidence. Writes replay-safe quota/status/clone samples and a non-financial outbox; it never prices, bills, settles credits, or measures cache/object allocation.' },
+  // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
+  // purpose. Capture OFF means the settlement transaction runs exactly as it
+  // does today -- no outbox row, no extra statement, no added failure mode.
+  // Delivery OFF means captured rows accumulate and nothing leaves the network;
+  // that is the safe way to pause an aggregator without losing usage, bounded
+  // by the backlog budget below. Neither gate can price, bill, settle credits,
+  // or influence enforcement, and turning either on changes no native total.
+  'flags.usage_export_capture_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode shadow usage capture. Writes a non-financial outbox row inside native settlement; it never prices, bills, settles credits, or gates enforcement. OFF adds no statement to the settlement transaction. Enabling covers new committed usage only; earlier usage needs an explicit backfill.' },
+  'flags.usage_export_delivery_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY shadow usage delivery to the external aggregator. OFF stops all polling and network calls while captured rows are retained, bounded by limits.usage_export_max_backlog. Pausing delivery never changes native billing.' },
   'flags.juicefs_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency JuiceFS write/checkpoint lock. Reads and safe detach remain available.' },
   // Local Volumes get their own gate for the same reason Shared Volumes do:
   // flags.volumes_enabled is an old, broadly-on switch, and Local Volume
@@ -827,6 +836,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   // opt-out, so turning the master switch on grants nobody anything by itself.
   'flags.local_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Local Volume creation and new attachments. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].localVolumes=true grant. OFF still allows list, detach, snapshot read, download and delete so no data is stranded.' },
   'flags.local_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Local Volume creation/snapshot switch. Reads, detaches and deletes remain available while disabled.' },
+  // Storage budget for the shadow outbox. This is a real trade-off, not a
+  // formality: the outbox INSERT lives inside the native settlement transaction,
+  // so a table that cannot accept a row would fail the billing write with it.
+  // At the backlog ceiling capture stops instead, native settlement continues
+  // untouched, and the skipped interval is recorded as a coverage gap rather
+  // than reported as parity. Shadow metering must never be the reason billing
+  // stops.
+  'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
+  'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
+  'limits.usage_export_max_attempts': { type: 'number', default: 12, min: 1, max: 100, category: 'limits', description: 'Delivery attempts before a shadow usage row is quarantined. Quarantined rows are retained and replayable, never deleted.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
@@ -1130,6 +1149,11 @@ export const K = {
   JUICEFS_GIT_WORKSPACES_ENABLED: 'flags.juicefs_git_workspaces_enabled',
   JUICEFS_BILLING_EVIDENCE_ENABLED: 'flags.juicefs_billing_evidence_enabled',
   JUICEFS_EMERGENCY_WRITE_LOCK: 'flags.juicefs_emergency_write_lock',
+  USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
+  USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
+  USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
+  USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
+  USAGE_EXPORT_MAX_ATTEMPTS:     'limits.usage_export_max_attempts',
   LOCAL_VOLUMES_ENABLED: 'flags.local_volumes_enabled',
   LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
