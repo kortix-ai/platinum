@@ -3681,7 +3681,34 @@ type juicefsOperationReceipt struct {
 	// contains a path, provider output, credential, or arbitrary error text.
 	Resolution string         `json:"resolution,omitempty"`
 	Result     map[string]any `json:"result,omitempty"`
-	UpdatedAt  time.Time      `json:"updatedAt"`
+	// Supersession is a terminal non-success answer for a historical executor
+	// that a source-host transport closure has independently retired. It is
+	// intentionally separate from Result: the old operation did not succeed
+	// merely because a later root owner is healthy.
+	Supersession *juicefsOperationSupersession `json:"supersession,omitempty"`
+	UpdatedAt    time.Time                     `json:"updatedAt"`
+}
+
+type juicefsOperationSupersession struct {
+	Reason                  string    `json:"reason"`
+	PriorState              string    `json:"priorState"`
+	PriorResolution         string    `json:"priorResolution,omitempty"`
+	ClosureID               string    `json:"closureId"`
+	IncidentID              string    `json:"incidentId"`
+	SourceHostID            string    `json:"sourceHostId"`
+	RecoveryLeaseID         string    `json:"recoveryLeaseId"`
+	NamespaceFingerprint    string    `json:"namespaceFingerprint"`
+	FilesystemUUID          string    `json:"filesystemUuid"`
+	PreviousRootGeneration  string    `json:"previousRootGeneration"`
+	RootGeneration          string    `json:"rootGeneration"`
+	AgentGeneration         string    `json:"agentGeneration"`
+	SuccessorOperationID    string    `json:"successorOperationId"`
+	SuccessorLeaseID        string    `json:"successorLeaseId"`
+	SuccessorFilesystemUUID string    `json:"successorFilesystemUuid"`
+	SuccessorBootstrapFP    string    `json:"successorBootstrapFingerprint"`
+	SuccessorConfigFP       string    `json:"successorConfigFingerprint"`
+	ProofDigest             string    `json:"proofDigest"`
+	RetiredAt               time.Time `json:"retiredAt"`
 }
 
 func juicefsOperationReceiptPath(operationID string) string {
@@ -3929,10 +3956,51 @@ func juicefsOperationReceiptStateValid(receipt juicefsOperationReceipt, expected
 		if !juicefsCancelledCreateReceiptValid(receipt) {
 			return errors.New("invalid JuiceFS create cancellation receipt")
 		}
+	case "superseded":
+		if !juicefsSupersededReceiptValid(receipt) {
+			return errors.New("invalid JuiceFS historical supersession receipt")
+		}
 	default:
 		return errors.New("invalid JuiceFS operation receipt state")
 	}
 	return nil
+}
+
+// juicefsSupersededReceiptValid is deliberately narrow. A closure may retire
+// only an incomplete root-establishment executor or an attachment already
+// proved terminal by its exact attachment journal. It never transforms an
+// arbitrary old operation into an absence claim.
+func juicefsSupersededReceiptValid(r juicefsOperationReceipt) bool {
+	s := r.Supersession
+	if s == nil || r.Result != nil || r.Resolution != "closure_historical_executor" ||
+		s.Reason != "source_transport_closure" || s.RetiredAt.IsZero() ||
+		(s.PriorState != "started" && s.PriorState != "manual_required") ||
+		(s.PriorState == "started" && s.PriorResolution != "") ||
+		(s.PriorState == "manual_required" && s.PriorResolution == "") {
+		return false
+	}
+	if validateJuiceFSIDs(map[string]string{
+		"closure_id": s.ClosureID, "incident_id": s.IncidentID,
+		"source_host_id": s.SourceHostID, "recovery_lease_id": s.RecoveryLeaseID,
+		"namespace_fingerprint": s.NamespaceFingerprint, "filesystem_uuid": s.FilesystemUUID,
+		"previous_root_generation": s.PreviousRootGeneration, "root_generation": s.RootGeneration, "agent_generation": s.AgentGeneration,
+		"successor_operation_id": s.SuccessorOperationID,
+		"successor_lease_id":     s.SuccessorLeaseID,
+	}) != nil || !juicefsRuntimeHex64(s.SuccessorBootstrapFP) ||
+		!juicefsRuntimeHex64(s.SuccessorConfigFP) || !juicefsRuntimeHex64(s.ProofDigest) ||
+		s.SuccessorFilesystemUUID == "" {
+		return false
+	}
+	switch r.CommandOp {
+	case "volume.juicefs_bootstrap":
+		return r.Kind == "bootstrap" && r.BootstrapFingerprint != ""
+	case "volume.juicefs_join":
+		return r.Kind == "join" && r.BootstrapFingerprint != "" && r.FilesystemUUID != ""
+	case "volume.juicefs_attach":
+		return r.Kind == "attach" && r.AttachmentID != "" && r.AttachEpoch > 0 && r.VolumeGeneration != "" && r.NamespaceFingerprint != ""
+	default:
+		return false
+	}
 }
 
 func juicefsManualResolution(commandOp string) string {
@@ -4020,6 +4088,9 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 	if err := readJuiceFSJSON(juicefsOperationReceiptPath(operationID), &r); err != nil || r.OperationID != operationID || r.Kind == "" || r.CommandOp == "" {
 		return nil, errors.New("JuiceFS operation receipt is unavailable")
 	}
+	if r.State == "superseded" && !juicefsSupersededReceiptValid(r) {
+		return nil, errors.New("JuiceFS historical supersession receipt is unavailable")
+	}
 	if err := juicefsQuotaLeaseNotRetired(r.VolumeID, r.QuotaRepairLeaseID); err != nil {
 		return nil, err
 	}
@@ -4091,7 +4162,7 @@ func juicefsOperationStatus(operationID string) (map[string]any, error) {
 		status["previousRootGeneration"] = r.PreviousRootGeneration
 		status["rootGeneration"] = r.RootGeneration
 	}
-	if r.State == "manual_required" {
+	if r.State == "manual_required" || r.State == "superseded" {
 		status["resolution"] = r.Resolution
 	}
 	return status, nil
@@ -4536,6 +4607,12 @@ func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map
 	}
 	if receipt.State == "cancelled" {
 		return nil, true, errJuiceFSCreateCancelled
+	}
+	if receipt.State == "superseded" {
+		// This is final for the original executor but intentionally is not a
+		// success-shaped reply. Keeping it handled prevents a redelivery from
+		// falling through to the old mutating handler after a closure release.
+		return nil, true, errors.New("JuiceFS historical operation was superseded by source transport closure")
 	}
 	startedOrManual := receipt.State == "started" || receipt.State == "manual_required"
 	if receipt.CheckpointProtocolVersion != raw.CheckpointProtocolVersion {
@@ -5079,7 +5156,7 @@ func (p juicefsJoinRecoveryContext) writeReady(c juicefsConfig, witness, statePa
 	return nil
 }
 
-func juicefsBootstrapCommandPath() string { return "/var/lib/platinum/juicefs/bootstrap-command.json" }
+var juicefsBootstrapCommandPath = func() string { return "/var/lib/platinum/juicefs/bootstrap-command.json" }
 
 var juicefsJoinCommandStatePath = func() string { return "/var/lib/platinum/juicefs/join-command.json" }
 var juicefsJoinConfigFromEnv = juicefsConfigFromEnv

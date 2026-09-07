@@ -144,19 +144,23 @@ func juicefsClosureReceiptMap(r juicefsTransportClosureReceipt) map[string]any {
 var juicefsTransportClosureMu sync.RWMutex
 var juicefsTransportClosureActive *juicefsTransportClosureState
 var juicefsClosureInventory = juicefsCompletePhysicalEmptyInventory
+var juicefsTransportClosureConfig = juicefsConfigFromEnv
+var juicefsTransportClosureBootstrapIdentity = readJuiceFSBootstrapIdentity
+var juicefsTransportClosureRootGeneration = juicefsRootMountGeneration
+var juicefsClosureLocalJournalCheck = juicefsClosureLocalJournals
 
 // This is deliberately non-mutating. It runs before the durable admission
 // fence so a forged namespace or stale source incident cannot strand normal
 // work behind a closure that has no receipt capable of releasing it.
 func juicefsTransportClosurePreflight(p juicefsTransportClosureRequest) (juicefsConfig, juicefsBootstrapIdentity, error) {
-	c, err := juicefsConfigFromEnv()
+	c, err := juicefsTransportClosureConfig()
 	if err != nil {
 		return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure canonical configuration unavailable")
 	}
 	if c.FilesystemUUID != p.FilesystemUUID || validateJuiceFSNamespace(c, p.NamespaceFingerprint) != nil {
 		return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure source namespace does not match host")
 	}
-	identity, err := readJuiceFSBootstrapIdentity()
+	identity, err := juicefsTransportClosureBootstrapIdentity()
 	if err != nil || identity.UUID != c.FilesystemUUID {
 		return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure bootstrap identity is unavailable")
 	}
@@ -335,7 +339,13 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 		return nil, err
 	}
 	if hostID == p.SourceHostID {
-		if err := juicefsClosureLocalJournals(p); err != nil {
+		// Historical executor retirement is part of this source-only proof. It
+		// runs after admission drained and the tuple was re-read, but before the
+		// local-journal and physical-empty witnesses are committed.
+		if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+			return nil, err
+		}
+		if err := juicefsClosureLocalJournalCheck(p); err != nil {
 			return nil, err
 		}
 	}
@@ -346,7 +356,7 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 	if err != nil || strings.TrimSpace(string(boot)) == "" {
 		return nil, errors.New("JuiceFS closure boot identity unavailable")
 	}
-	gen, err := juicefsRootMountGeneration(c)
+	gen, err := juicefsTransportClosureRootGeneration(c)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +365,7 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 	if err := juicefsClosureInventory(c); err != nil {
 		return nil, err
 	}
-	if now, err := juicefsRootMountGeneration(c); err != nil || now != gen {
+	if now, err := juicefsTransportClosureRootGeneration(c); err != nil || now != gen {
 		return nil, errors.New("JuiceFS closure root mount changed during proof")
 	}
 	// The CP's attempt-qualified operation ID is part of a measurement.  A

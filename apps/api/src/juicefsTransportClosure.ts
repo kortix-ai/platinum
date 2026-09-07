@@ -122,7 +122,7 @@ async function noUnresolvedTransportWork(tx: any): Promise<boolean> {
     inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
   )).limit(1).for('update');
   const [commands] = await tx.select({ id: hostCommands.id }).from(hostCommands).where(and(
-    inArray(hostCommands.op, ['sandbox.start', 'sandbox.resume', 'volume.juicefs_create', 'volume.juicefs_attach', 'volume.juicefs_detach', 'volume.juicefs_restore', 'volume.juicefs_root_recovery_attach', 'volume.juicefs_recovery_attach']),
+    inArray(hostCommands.op, ['sandbox.start', 'sandbox.resume', 'volume.juicefs_create', 'volume.juicefs_attach', 'volume.juicefs_detach', 'volume.juicefs_restore', 'volume.juicefs_root_recovery_attach', 'volume.juicefs_recovery_attach', 'volume.juicefs_bootstrap', 'volume.juicefs_join']),
     inArray(hostCommands.status, ['pending', 'in_progress']),
   )).limit(1).for('update');
   return !row && !commands;

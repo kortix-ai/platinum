@@ -1,0 +1,354 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func closureHistoricalConfig(t *testing.T) juicefsConfig {
+	t.Helper()
+	return juicefsConfig{MetaURL: "postgres://juicefs@metadata.example.test/juicefs_dev?sslmode=verify-ca&sslrootcert=/etc/platinum/juicefs-meta-ca.pem&max_open_conns=1&max_idle_conns=0&max_life_time=60", MetaTLSCAHash: strings.Repeat("a", 64), Endpoint: "https://s3.example.test", Region: "fr-par", Bucket: "platinum-test", Prefix: "platinum-test", StorageProjectID: "12345678-1234-1234-1234-123456789abc", MountRoot: t.TempDir(), CacheSizeMiB: 1024, FreeSpaceRatio: "0.10", FilesystemName: "platinum-test", FilesystemUUID: "550e8400-e29b-41d4-a716-446655440000"}
+}
+
+func withClosureHistoricalFixture(t *testing.T) (juicefsConfig, juicefsTransportClosureRequest, juicefsClosureBootstrapSuccess) {
+	t.Helper()
+	c := closureHistoricalConfig(t)
+	bootstrapFP, err := juicefsBootstrapFingerprint(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configFP, err := juicefsConfigFingerprint(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOperations, oldBootstrapPath, oldClosureRoot := juicefsOperationStateRoot, juicefsBootstrapCommandPath, juicefsTransportClosureStateRoot
+	oldConfig, oldGeneration, oldInventory := juicefsClosureHistoricalConfig, juicefsClosureHistoricalRootGeneration, juicefsClosureInventory
+	bootstrapPath := filepath.Join(t.TempDir(), "bootstrap-command.json")
+	juicefsOperationStateRoot = t.TempDir()
+	juicefsTransportClosureStateRoot = t.TempDir()
+	juicefsBootstrapCommandPath = func() string { return bootstrapPath }
+	juicefsClosureHistoricalConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsClosureHistoricalRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	juicefsClosureInventory = func(juicefsConfig) error { return nil }
+	t.Cleanup(func() {
+		juicefsOperationStateRoot, juicefsBootstrapCommandPath, juicefsTransportClosureStateRoot = oldOperations, oldBootstrapPath, oldClosureRoot
+		juicefsClosureHistoricalConfig, juicefsClosureHistoricalRootGeneration, juicefsClosureInventory = oldConfig, oldGeneration, oldInventory
+	})
+	current := juicefsOperationReceipt{OperationID: "jfop_current_bootstrap", Kind: "bootstrap", State: "succeeded", CommandOp: "volume.juicefs_bootstrap", LeaseID: "lease_current", BootstrapFingerprint: bootstrapFP, Result: map[string]any{"filesystemUuid": c.FilesystemUUID, "bootstrapConfigFingerprint": bootstrapFP, "configFingerprint": configFP}, UpdatedAt: time.Now().UTC()}
+	if err := juicefsWriteOperationReceipt(current); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsBootstrapCommandPath(), juicefsBootstrapCommandState{OperationID: current.OperationID, LeaseID: current.LeaseID, Fingerprint: bootstrapFP, UUID: c.FilesystemUUID, State: "ready", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	p := juicefsTransportClosureRequest{ClosureID: "closure_1", IncidentID: "incident_1", SourceHostID: "host_1", RecoveryLeaseID: "lease_1", NamespaceFingerprint: configFP, FilesystemUUID: c.FilesystemUUID, PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "agent_1", DurableGlobalAdmissionFence: true, FullPhysicalEmptyInventory: true}
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), juicefsTransportClosureState{juicefsTransportClosureRequest: p, State: "proved"}); err != nil {
+		t.Fatal(err)
+	}
+	successor, err := juicefsClosureCurrentBootstrapSuccess(c, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, p, successor
+}
+
+func TestJuiceFSClosureHistoricalRetirementPreservesOldRootIdentityAndBlocksReplay(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldBootstrap := juicefsOperationReceipt{OperationID: "jfop_old_bootstrap", Kind: "bootstrap", State: "started", CommandOp: "volume.juicefs_bootstrap", LeaseID: "lease_old", BootstrapFingerprint: strings.Repeat("b", 64), UpdatedAt: time.Now().UTC()}
+	oldJoin := juicefsOperationReceipt{OperationID: "jfop_old_join", Kind: "join", State: "manual_required", Resolution: "bootstrap_identity", CommandOp: "volume.juicefs_join", FilesystemUUID: "123e4567-e89b-12d3-a456-426614174111", BootstrapFingerprint: strings.Repeat("c", 64), ConfigFingerprint: strings.Repeat("d", 64), UpdatedAt: time.Now().UTC()}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(oldBootstrap.OperationID), oldBootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(oldJoin.OperationID), oldJoin); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []juicefsOperationReceipt{oldBootstrap, oldJoin} {
+		got, err := juicefsReadOperationReplayReceipt(want.OperationID)
+		if err != nil || got.State != "superseded" || got.Result != nil || got.Supersession == nil || got.Supersession.PriorState != want.State || got.Supersession.PriorResolution != want.Resolution || !juicefsClosureSupersessionOwnProofValid(got.Supersession) {
+			t.Fatalf("historical receipt was not exactly retired: %#v, %v", got, err)
+		}
+		payload, _ := json.Marshal(map[string]any{"operationId": want.OperationID, "filesystemUuid": want.FilesystemUUID, "leaseId": want.LeaseID, "bootstrapFingerprint": want.BootstrapFingerprint, "configFingerprint": want.ConfigFingerprint})
+		if _, handled, err := juicefsRecoverReceiptReplay(want.CommandOp, payload); !handled || err == nil {
+			t.Fatalf("superseded executor replay fell through: handled=%v err=%v", handled, err)
+		}
+		status, err := juicefsOperationStatus(want.OperationID)
+		if err != nil || status["state"] != "superseded" || status["result"] != nil || status["resolution"] != "closure_historical_executor" {
+			t.Fatalf("superseded status was success-shaped: %#v, %v", status, err)
+		}
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+		t.Fatalf("exact retirement retry failed: %v", err)
+	}
+}
+
+func TestJuiceFSClosureCurrentBootstrapRequiresCanonicalBootstrapFingerprint(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	var journal juicefsBootstrapCommandState
+	if err := readJuiceFSJSON(juicefsBootstrapCommandPath(), &journal); err != nil {
+		t.Fatal(err)
+	}
+	journal.Fingerprint = strings.Repeat("f", 64)
+	if err := writeJuiceFSJSON(juicefsBootstrapCommandPath(), journal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsClosureCurrentBootstrapSuccess(c, p); err == nil {
+		t.Fatal("tampered bootstrap journal fingerprint was accepted")
+	}
+	journal.Fingerprint, journal.UpdatedAt = strings.Repeat("f", 64), time.Now().UTC()
+	if err := writeJuiceFSJSON(juicefsBootstrapCommandPath(), journal); err != nil {
+		t.Fatal(err)
+	}
+	var receipt juicefsOperationReceipt
+	if err := readJuiceFSJSON(juicefsOperationReceiptPath(journal.OperationID), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	receipt.BootstrapFingerprint = journal.Fingerprint
+	receipt.Result["bootstrapConfigFingerprint"] = journal.Fingerprint
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(journal.OperationID), receipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsClosureCurrentBootstrapSuccess(c, p); err == nil {
+		t.Fatal("matching but noncanonical bootstrap fingerprints were accepted")
+	}
+}
+
+func TestJuiceFSClosureHistoricalRetirementKeepsPriorProofAcrossFutureClosureAndResyncsLostReply(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	old := juicefsOperationReceipt{OperationID: "jfop_old_bootstrap", Kind: "bootstrap", State: "started", CommandOp: "volume.juicefs_bootstrap", LeaseID: "lease_old", BootstrapFingerprint: strings.Repeat("b", 64), UpdatedAt: time.Now().UTC()}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(old.OperationID), old); err != nil {
+		t.Fatal(err)
+	}
+	oldWrite := juicefsClosureHistoricalWriteJSON
+	wrote := false
+	juicefsClosureHistoricalWriteJSON = func(path string, value any) error {
+		if err := writeJuiceFSJSON(path, value); err != nil {
+			return err
+		}
+		wrote = true
+		return errors.New("dir fsync lost after rename")
+	}
+	t.Cleanup(func() { juicefsClosureHistoricalWriteJSON = oldWrite })
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil || !wrote {
+		t.Fatalf("rename-success failure was not surfaced: %v", err)
+	}
+	retired, err := juicefsReadOperationReplayReceipt(old.OperationID)
+	if err != nil || retired.State != "superseded" {
+		t.Fatalf("post-rename receipt was not visible: %#v, %v", retired, err)
+	}
+	juicefsClosureHistoricalWriteJSON = oldWrite
+	// A later closure must validate the stored proof that justified retirement,
+	// not demand that it be rebound to the new closure tuple.
+	future := p
+	future.ClosureID, future.IncidentID, future.RecoveryLeaseID = "closure_2", "incident_2", "lease_2"
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, future.ClosureID), juicefsTransportClosureState{juicefsTransportClosureRequest: future, State: "proved"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, future); err != nil {
+		t.Fatalf("future closure could not resync prior retirement: %v", err)
+	}
+}
+
+func TestJuiceFSClosureHistoricalRetirementRequiresPhysicalProofBeforeWrite(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	old := juicefsOperationReceipt{OperationID: "jfop_old_bootstrap", Kind: "bootstrap", State: "started", CommandOp: "volume.juicefs_bootstrap", LeaseID: "lease_old", BootstrapFingerprint: strings.Repeat("b", 64), UpdatedAt: time.Now().UTC()}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(old.OperationID), old); err != nil {
+		t.Fatal(err)
+	}
+	oldInventory := juicefsClosureInventory
+	juicefsClosureInventory = func(juicefsConfig) error { return errors.New("physical inventory not empty") }
+	t.Cleanup(func() { juicefsClosureInventory = oldInventory })
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+		t.Fatal("retirement proceeded before physical proof")
+	}
+	got, err := juicefsReadOperationReplayReceipt(old.OperationID)
+	if err != nil || got.State != "started" {
+		t.Fatalf("failed proof mutated original receipt: %#v, %v", got, err)
+	}
+}
+
+func TestJuiceFSTransportClosureProveDoesNotRetireBeforePhysicalInventory(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory := hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory
+	oldIncidents := juicefsRootRecoveryIncidentStateRoot
+	hostID, juicefsRootRecoveryIncidentStateRoot = p.SourceHostID, t.TempDir()
+	juicefsTransportClosureConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: c.FilesystemUUID}, nil }
+	juicefsTransportClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	juicefsClosureInventory = func(juicefsConfig) error { return errors.New("physical inventory remains") }
+	t.Cleanup(func() {
+		hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory, juicefsRootRecoveryIncidentStateRoot = oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory, oldIncidents
+	})
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), juicefsRootRecoveryIncidentState{IncidentID: p.IncidentID, PreviousRootGeneration: p.PreviousRootGeneration, RootGeneration: p.RootGeneration, AgentGeneration: p.AgentGeneration, State: "required", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	old := juicefsOperationReceipt{OperationID: "jfop_old_bootstrap", Kind: "bootstrap", State: "started", CommandOp: "volume.juicefs_bootstrap", LeaseID: "lease_old", BootstrapFingerprint: strings.Repeat("b", 64), UpdatedAt: time.Now().UTC()}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(old.OperationID), old); err != nil {
+		t.Fatal(err)
+	}
+	p.Action, p.FleetDigest, p.OperationID = "prove", strings.Repeat("c", 64), "closure_prove_1"
+	if _, err := juicefsTransportClosure(p); err == nil {
+		t.Fatal("prove accepted failed physical inventory")
+	}
+	got, err := juicefsReadOperationReplayReceipt(old.OperationID)
+	if err != nil || got.State != "started" {
+		t.Fatalf("real prove mutated before inventory: %#v, %v", got, err)
+	}
+}
+
+func TestJuiceFSTransportClosureProveResyncsRetirementAfterLaterJournalFailure(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory, oldCheck := hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory, juicefsClosureLocalJournalCheck
+	oldIncidents, oldAdmissionRoot := juicefsRootRecoveryIncidentStateRoot, juicefsClosureAdmissionRoot
+	hostID, juicefsRootRecoveryIncidentStateRoot, juicefsClosureAdmissionRoot = p.SourceHostID, t.TempDir(), t.TempDir()
+	juicefsTransportClosureConfig = func() (juicefsConfig, error) { return c, nil }
+	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: c.FilesystemUUID}, nil }
+	juicefsTransportClosureRootGeneration = func(juicefsConfig) (string, error) { return "root-generation-1", nil }
+	juicefsClosureInventory = func(juicefsConfig) error { return nil }
+	juicefsClosureLocalJournalCheck = func(juicefsTransportClosureRequest) error { return errors.New("later local journal validation failed") }
+	juicefsClosureAdmission.Lock()
+	oldClosed, oldActive := juicefsClosureAdmission.closed, juicefsClosureAdmission.active
+	juicefsClosureAdmission.closed, juicefsClosureAdmission.active = false, 0
+	juicefsClosureAdmission.Unlock()
+	t.Cleanup(func() {
+		hostID, juicefsTransportClosureConfig, juicefsTransportClosureBootstrapIdentity, juicefsTransportClosureRootGeneration, juicefsClosureInventory, juicefsClosureLocalJournalCheck = oldHost, oldConfig, oldIdentity, oldGeneration, oldInventory, oldCheck
+		juicefsRootRecoveryIncidentStateRoot, juicefsClosureAdmissionRoot = oldIncidents, oldAdmissionRoot
+		juicefsClosureAdmission.Lock()
+		juicefsClosureAdmission.closed, juicefsClosureAdmission.active = oldClosed, oldActive
+		juicefsClosureAdmission.Unlock()
+	})
+	p.Action, p.FleetDigest, p.OperationID = "prove", strings.Repeat("c", 64), "closure_prove_1"
+	if err := writeJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), juicefsTransportClosureState{juicefsTransportClosureRequest: p, State: "started"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), juicefsRootRecoveryIncidentState{IncidentID: p.IncidentID, PreviousRootGeneration: p.PreviousRootGeneration, RootGeneration: p.RootGeneration, AgentGeneration: p.AgentGeneration, State: "required", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	old := juicefsOperationReceipt{OperationID: "jfop_old_bootstrap", Kind: "bootstrap", State: "started", CommandOp: "volume.juicefs_bootstrap", LeaseID: "lease_old", BootstrapFingerprint: strings.Repeat("b", 64), UpdatedAt: time.Now().UTC()}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(old.OperationID), old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsTransportClosure(p); err == nil {
+		t.Fatal("later journal failure did not stop proof")
+	}
+	got, err := juicefsReadOperationReplayReceipt(old.OperationID)
+	if err != nil || got.State != "superseded" {
+		t.Fatalf("first retirement was not durable before later failure: %#v, %v", got, err)
+	}
+	juicefsTransportClosureActive = nil // restart loses only volatile proof pointer
+	juicefsClosureLocalJournalCheck = func(juicefsTransportClosureRequest) error { return nil }
+	tampered := got
+	tampered.Supersession = &juicefsOperationSupersession{}
+	*tampered.Supersession = *got.Supersession
+	tampered.Supersession.ProofDigest = strings.Repeat("f", 64)
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(old.OperationID), tampered); err != nil {
+		t.Fatal(err)
+	}
+	tamperedBytes, err := os.ReadFile(juicefsOperationReceiptPath(old.OperationID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsTransportClosure(p); err == nil {
+		t.Fatal("digest-tampered partial retirement completed")
+	}
+	afterReject, err := os.ReadFile(juicefsOperationReceiptPath(old.OperationID))
+	if err != nil || string(afterReject) != string(tamperedBytes) {
+		t.Fatalf("rejected partial retry rewrote receipt: %v", err)
+	}
+	var closure juicefsTransportClosureState
+	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, p.ClosureID), &closure); err != nil || closure.State != "started" {
+		t.Fatalf("rejected partial retry completed closure: %#v, %v", closure, err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(old.OperationID), got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := juicefsTransportClosure(p); err != nil {
+		t.Fatalf("exact started retry could not resync retirement: %v", err)
+	}
+}
+
+func TestJuiceFSClosureHistoricalRetirementRejectsCurrentOwnerAndUnknownKind(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	current, err := juicefsReadOperationReplayReceipt("jfop_current_bootstrap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.State, current.Result = "started", nil
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(current.OperationID), current); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+		t.Fatal("current bootstrap owner was retired")
+	}
+	current.State, current.Result = "succeeded", map[string]any{"filesystemUuid": c.FilesystemUUID, "bootstrapConfigFingerprint": current.BootstrapFingerprint, "configFingerprint": p.NamespaceFingerprint}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(current.OperationID), current); err != nil {
+		t.Fatal(err)
+	}
+	unknown := juicefsOperationReceipt{OperationID: "jfop_unknown", Kind: "delete", State: "started", CommandOp: "volume.juicefs_delete", UpdatedAt: time.Now().UTC()}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(unknown.OperationID), unknown); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil || !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("unknown unresolved kind was accepted: %v", err)
+	}
+}
+
+func TestJuiceFSClosureHistoricalExecutorExclusionRefusesRetirementWhileCommandActive(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	unlock := juicefsClosureHistoricalExecutorLock("volume.juicefs_join")
+	defer unlock()
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil || !strings.Contains(err.Error(), "executor is active") {
+		t.Fatalf("active executor did not block retirement: %v", err)
+	}
+}
+
+func TestJuiceFSClosureHistoricalRetirementRequiresExactTerminalAttachment(t *testing.T) {
+	c, p, _ := withClosureHistoricalFixture(t)
+	oldRoot, oldScopes, oldGone, oldMount, oldAbsent := juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentScopeGone, juicefsAttachmentExportMountState, juicefsClosureSandboxAbsent
+	juicefsAttachmentRoot = t.TempDir()
+	juicefsAttachmentScopes = func(string) ([]string, error) { return nil, nil }
+	juicefsAttachmentScopeGone = func(string) (bool, sharedVolumeSystemdScopeState, error) {
+		return true, sharedVolumeSystemdScopeState{}, nil
+	}
+	juicefsAttachmentExportMountState = func(string) (string, string, bool, error) { return "", "", false, nil }
+	juicefsClosureSandboxAbsent = func(string) bool { return true }
+	t.Cleanup(func() {
+		juicefsAttachmentRoot, juicefsAttachmentScopes, juicefsAttachmentScopeGone, juicefsAttachmentExportMountState, juicefsClosureSandboxAbsent = oldRoot, oldScopes, oldGone, oldMount, oldAbsent
+	})
+	r := juicefsOperationReceipt{OperationID: "jfop_old_attach", Kind: "attach", State: "started", CommandOp: "volume.juicefs_attach", AttachmentID: "att_terminal", VolumeID: "vol_terminal", OrganizationID: "org_terminal", SandboxID: "sbx_terminal", MountPath: "/data", Mode: "rw", NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "1", AttachEpoch: 1, UpdatedAt: time.Now().UTC()}
+	state := juicefsAttachmentState{Meta: juicefsAttachmentMeta{AttachmentID: r.AttachmentID, VolumeID: r.VolumeID, OrganizationID: r.OrganizationID, SandboxID: r.SandboxID, MountPath: r.MountPath, Mode: r.Mode, NamespaceFingerprint: r.NamespaceFingerprint, VolumeGeneration: r.VolumeGeneration, AttachEpoch: r.AttachEpoch, OperationID: r.OperationID}, Generation: 1, RecoveryState: "detached"}
+	if err := writeJuiceFSJSON(juicefsAttachmentStatePath(r.AttachmentID), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := juicefsReadOperationReplayReceipt(r.OperationID)
+	if err != nil || got.State != "superseded" {
+		t.Fatalf("terminal attachment was not retired: %#v, %v", got, err)
+	}
+	// Recreate the original incomplete receipt and demonstrate that a live
+	// guest witness remains a blocker rather than being inferred absent.
+	r.OperationID = "jfop_live_attach"
+	state.Meta.OperationID = r.OperationID
+	if err := writeJuiceFSJSON(juicefsAttachmentStatePath(r.AttachmentID), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsOperationReceiptPath(r.OperationID), r); err != nil {
+		t.Fatal(err)
+	}
+	juicefsClosureSandboxAbsent = func(string) bool { return false }
+	if err := juicefsRetireClosureHistoricalExecutors(c, p); err == nil {
+		t.Fatal("live attachment was retired")
+	}
+}

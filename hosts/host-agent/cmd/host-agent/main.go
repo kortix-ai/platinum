@@ -2454,6 +2454,19 @@ func handle(ctx context.Context, c hostCommand) {
 	// explicit no-effect cancellation cannot race the original create executor.
 	defer juicefsCreateCommandExecutionLock(c.Op, c.Payload)()
 	defer juicefsQuotaCommandExecutionLock(c.Op, c.Payload)()
+	// A source transport closure can permanently retire only these historical
+	// executors. Hold the matching exclusion before replay or intent, through
+	// the handler and completion receipt, so it cannot race a delayed write.
+	defer juicefsClosureHistoricalExecutorLock(c.Op)()
+	if c.Op == "volume.juicefs_bootstrap" || c.Op == "volume.juicefs_join" {
+		leaveAdmission, admissionErr := juicefsClosureAdmissionBegin()
+		if admissionErr != nil {
+			juicefsOperationErr = admissionErr
+			errMsg = "JuiceFS transport closure admission fence is active"
+			goto commandCompletion
+		}
+		defer leaveAdmission()
+	}
 	if guardErr := juicefsQuotaCommandRetirementGuard(c.Op, c.Payload); guardErr != nil {
 		juicefsOperationErr = juicefsPostEffectUncertain("retired quota lease", guardErr)
 		errMsg = "JuiceFS retired quota lease cannot execute or replay"

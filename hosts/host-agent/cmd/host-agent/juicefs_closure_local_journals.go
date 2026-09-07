@@ -235,10 +235,27 @@ func juicefsClosureLocalJournals(p juicefsTransportClosureRequest) error {
 		s, _ := raw["state"].(string)
 		return s == "acknowledged" || s == "succeeded" || s == "complete" || s == "released"
 	}
-	for _, root := range []string{juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot, juicefsOperationStateRoot} {
+	for _, root := range []string{juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot} {
 		if err := check(root, terminal); err != nil {
 			return err
 		}
+	}
+	if err := check(juicefsOperationStateRoot, func(raw map[string]any) bool {
+		state, _ := raw["state"].(string)
+		if state != "superseded" {
+			return terminal(raw)
+		}
+		// Superseded is terminal only when it is our typed, durable
+		// non-success receipt. A bare state string cannot make an old executor
+		// disappear from the source closure inventory.
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return false
+		}
+		var receipt juicefsOperationReceipt
+		return json.Unmarshal(encoded, &receipt) == nil && receipt.OperationID != "" && juicefsOperationReceiptStateValid(receipt, receipt.OperationID) == nil
+	}); err != nil {
+		return err
 	}
 	return check(juicefsRootRecoveryIncidentStateRoot, func(raw map[string]any) bool {
 		id, _ := raw["incidentId"].(string)

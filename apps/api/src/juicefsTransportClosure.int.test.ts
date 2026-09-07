@@ -128,6 +128,17 @@ dbTest('missing or foreign host proof never binds a closure', async () => {
   expect(epoch!.transport_closure_id).toBeNull();
 });
 
+dbTest('pending bootstrap or join command blocks closure admission before any closure row is created', async () => {
+  const bootstrap = await makeHostCommand(pg, { hostId: source }, { op: 'volume.juicefs_bootstrap', status: 'pending' });
+  await expect(admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease })).rejects.toMatchObject({ code:'juicefs_transport_closure_fleet_unstable' });
+  expect(await pg`SELECT id FROM juicefs_transport_closures WHERE incident_id=${incident}`).toHaveLength(0);
+  await pg`UPDATE host_commands SET status='done',finished_at=now() WHERE id=${bootstrap}`;
+  const join = await makeHostCommand(pg, { hostId: peer }, { op: 'volume.juicefs_join', status: 'in_progress' });
+  await expect(admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease })).rejects.toMatchObject({ code:'juicefs_transport_closure_fleet_unstable' });
+  expect(await pg`SELECT id FROM juicefs_transport_closures WHERE incident_id=${incident}`).toHaveLength(0);
+  await pg`UPDATE host_commands SET status='done',finished_at=now() WHERE id=${join}`;
+});
+
 dbTest('source ACK stays blocked until every exact freeze receipt is durable', async () => {
   const closure = await admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease });
   await dispatchJuicefsTransportClosure(); const [c] = await pg`SELECT * FROM juicefs_transport_closures WHERE id=${closure.id}`;
