@@ -2862,6 +2862,11 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
       // desired enrollment as complete, but do not send it a redundant join
       // command or treat that completion as a fresh formatter signal.
       if (mounted) {
+        // A retained join owner can already be physically mounted after its
+        // journal reached ready but before the exact operation receipt reached
+        // CP. Keep its command lineage until the receipt-completion loop proves
+        // it; a heartbeat is availability evidence, not command completion.
+        if (enrollment.state === 'dispatched' && enrollment.commandId) return;
         if (enrollment.state !== 'succeeded') {
           await tx.update(juicefsHostEnrollments).set({
             state: 'succeeded', commandId: null, error: null, completedAt: new Date(), updatedAt: new Date(),
@@ -2986,6 +2991,14 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         eq(juicefsHostEnrollments.hostId, row.host_id),
       )).limit(1).for('update');
       if (!enrollment || enrollment.state !== 'dispatched' || enrollment.commandId !== row.command_id || enrollment.operationId !== row.operation_id) return;
+      const [currentHost] = await tx.select({ juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint })
+        .from(hosts).where(eq(hosts.id, row.host_id)).limit(1).for('share');
+      // A mounted host can publish its capability before the original join
+      // receipt is durable at CP. Retained retry/failure rows remain owned by
+      // that exact command for explicit replay; only a verified `done` receipt
+      // may transition this enrollment to succeeded.
+      if (row.command_op === 'volume.juicefs_join' && row.command_status !== 'done'
+        && hostSupportsJuicefs(currentHost, schedulerFingerprint)) return;
       const completion = juicefsJoinCompletion(row.command_op, row.command_status, row.result, row.operation_id);
       if (completion.kind === 'uncertain') {
         await tx.update(juicefsHostEnrollments).set({

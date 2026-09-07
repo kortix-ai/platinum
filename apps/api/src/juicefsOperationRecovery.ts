@@ -1,6 +1,6 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { hostCommands, hosts, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
+import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { juicefsRecoveryHostSqlGate, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
@@ -141,6 +141,87 @@ export async function resumeHistoricalDeletedCheckpoint(checkpointId: string) {
 
 export class JuicefsOperationRecoveryError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
+}
+
+/** Re-drive one retained Development join owner without changing its
+ * enrollment operation id. Membership is not completion: only the original
+ * host command's exact UUID/fingerprint payload may be replayed. The host
+ * remains responsible for the non-formatting join and authenticated receipt. */
+export async function resumeJuicefsHostJoin(hostId: string, operationId: string) {
+  return db.transaction(async (tx) => {
+    const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps)
+      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+    const [enrollment] = await tx.select().from(juicefsHostEnrollments).where(and(
+      eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, hostId),
+      eq(juicefsHostEnrollments.operationId, operationId),
+    )).limit(1).for('update');
+    const [host] = await tx.select().from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'),
+      sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
+    const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
+    if (!bootstrap || bootstrap.state !== 'ready' || !bootstrap.filesystemUuid || !bootstrap.bootstrapConfigFingerprint || !bootstrap.configFingerprint || !bootstrap.storageIdentityHash || !enrollment || !host) {
+      return refuse('juicefs_join_recovery_not_admitted', 'exact Development bootstrap, enrollment, and fresh host are required');
+    }
+    // The original host's local journal and fresh physical readback are the
+    // recovery authority. CP must not invent a local root incident from the
+    // global recovery lease: a fenced or recovering host rejects this payload.
+    const recovery = { retainedOwner: true };
+    const rows = await tx.select().from(hostCommands).where(and(eq(hostCommands.hostId, hostId), eq(hostCommands.op, 'volume.juicefs_join'), sql`${hostCommands.payload}->>'operationId' = ${operationId}`)).orderBy(hostCommands.createdAt, hostCommands.id).for('update');
+    // Older CPs emitted repeated retryable rows for the same stable join
+    // operation. Their count is not authority. Retain the first exact tuple
+    // as the deterministic owner, but refuse any divergent tuple or any live
+    // sibling rather than creating a concurrent recovery dispatch.
+    const original = rows[0];
+    const payload = (original?.payload ?? {}) as Record<string, unknown>;
+    const requestedPayload = { operationId, filesystemUuid: bootstrap.filesystemUuid,
+      bootstrapFingerprint: bootstrap.bootstrapConfigFingerprint, configFingerprint: bootstrap.configFingerprint,
+      recovery };
+    const originalPayload = { operationId, filesystemUuid: bootstrap.filesystemUuid,
+      bootstrapFingerprint: bootstrap.bootstrapConfigFingerprint, configFingerprint: bootstrap.configFingerprint };
+    const sameBaseTuple = (row: typeof hostCommands.$inferSelect) => {
+      const candidate = (row.payload ?? {}) as Record<string, unknown>;
+      return canonicalJson(candidate) === canonicalJson(originalPayload)
+        || canonicalJson(candidate) === canonicalJson(requestedPayload);
+    };
+    const priorRecovery = payload.recovery;
+    const priorRecoveryMatches = canonicalJson(priorRecovery) === canonicalJson(recovery);
+    if (!original || !rows.every(sameBaseTuple)
+      || payload.filesystemUuid !== bootstrap.filesystemUuid
+      || payload.bootstrapFingerprint !== bootstrap.bootstrapConfigFingerprint
+      || payload.configFingerprint !== bootstrap.configFingerprint
+      || (canonicalJson(payload) !== canonicalJson(originalPayload) && (!priorRecoveryMatches || canonicalJson(payload) !== canonicalJson(requestedPayload)))) {
+      return refuse('juicefs_join_recovery_identity_changed', 'retained join command lineage or bootstrap identity is ambiguous');
+    }
+    const active = rows.filter(row => ['pending', 'in_progress'].includes(row.status));
+    if (active.length) {
+      if (active.length === 1 && active[0]!.id === original.id && enrollment.state === 'dispatched'
+        && enrollment.commandId === original.id && priorRecoveryMatches) {
+        return { hostId, operationId, commandId: original.id, replayed: true };
+      }
+      return refuse('juicefs_join_recovery_changed', 'an exact retained join command is already active');
+    }
+    const completedResult = (original.result ?? {}) as Record<string, unknown>;
+    if (original.status === 'done') {
+      // A lost CP response after host completion must return the same durable
+      // command, never re-arm a completed join. Enrollment alone is not proof:
+      // require the host's exact non-secret identity readback as well.
+      if (enrollment.state === 'succeeded' && enrollment.commandId === original.id
+        && completedResult.filesystemUuid === bootstrap.filesystemUuid
+        && completedResult.bootstrapConfigFingerprint === bootstrap.bootstrapConfigFingerprint
+        && completedResult.configFingerprint === bootstrap.configFingerprint) {
+        return { hostId, operationId, commandId: original.id, replayed: true, completed: true };
+      }
+      return refuse('juicefs_join_recovery_changed', 'completed retained join receipt or enrollment identity changed');
+    }
+    if (!['retryable', 'failed'].includes(original.status)) return refuse('juicefs_join_recovery_not_admitted', 'the original join receipt is not retryable');
+    const [rearmed] = await tx.update(hostCommands).set({ status: 'pending', pickedAt: null, ackedAt: null, finishedAt: null,
+      result: null, errorMessage: null, attempts: original.attempts + 1, payload: requestedPayload })
+      .where(and(eq(hostCommands.id, original.id), eq(hostCommands.status, original.status))).returning({ id: hostCommands.id });
+    if (!rearmed) return refuse('juicefs_join_recovery_changed', 'original join receipt changed during recovery admission');
+    const [updated] = await tx.update(juicefsHostEnrollments).set({ state: 'dispatched', commandId: original.id, attempt: enrollment.attempt + 1, error: null, updatedAt: new Date() })
+      .where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, hostId), eq(juicefsHostEnrollments.operationId, operationId), eq(juicefsHostEnrollments.state, enrollment.state))).returning();
+    if (!updated) return refuse('juicefs_join_recovery_changed', 'enrollment changed during recovery admission');
+    return { hostId, operationId, commandId: original.id, replayed: false };
+  }).then(result => { wakeHost(result.hostId); return result; });
 }
 
 /**

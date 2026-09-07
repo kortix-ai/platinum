@@ -15,7 +15,7 @@ import { JuicefsFilesystemAckRecoveryError, verifyJuicefsFilesystemRecoveryAck }
 import { JuicefsRecoveryHandoffError, requestJuicefsQuotaRecoveryHandoff } from '../juicefsQuotaRecoveryHandoff';
 import { admitJuicefsTransportClosure, JuicefsTransportClosureError, supersedeJuicefsTransportClosure } from '../juicefsTransportClosure';
 import { juicefsRuntimeRecoveryAbortHostPayload } from '../juicefsRuntimeRecoveryWire';
-import { JuicefsOperationRecoveryError, retryDeletedSandboxCleanup } from '../juicefsOperationRecovery';
+import { JuicefsOperationRecoveryError, retryDeletedSandboxCleanup, resumeJuicefsHostJoin } from '../juicefsOperationRecovery';
 
 const identity = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/);
 const Resume = z.object({ incident_id: identity, source_host_id: identity, lease_id: identity }).strict();
@@ -27,6 +27,7 @@ const Probe = Resume.extend({ target_host_id: identity, checkpoint_operation_id:
   probe_refresh_id: identity.optional() }).strict();
 const Abort = Probe.extend({ probe_operation_id: identity }).strict();
 const SandboxCleanup = z.object({ sandbox_id: identity }).strict();
+const JoinRecovery = z.object({ operation_id: identity }).strict();
 const hash = /^[a-f0-9]{64}$/;
 
 type RecoveryEpoch = typeof juicefsFilesystemRecoveryEpochs.$inferSelect;
@@ -66,6 +67,19 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       await audit(c, 'juicefs.sandbox_delete_retry', { resourceType: 'sandbox', resourceId: sandboxId,
         metadata: { command_id: result.commandId, host_id: result.hostId, replayed: result.replayed } });
       return c.json(result, result.replayed ? 200 : 202);
+    } catch (error) {
+      if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
+      throw error;
+    }
+  })
+  .post('/juicefs/filesystem-recovery/hosts/:id/join-retry', async c => {
+    const hostId = c.req.param('id');
+    const parsed = JoinRecovery.safeParse(await c.req.json().catch(() => null));
+    if (!identity.safeParse(hostId).success || !parsed.success) return c.json({ error: 'exact host and original operation id are required', code: 'bad_request' }, 400);
+    try {
+      const result = await resumeJuicefsHostJoin(hostId, parsed.data.operation_id);
+      await audit(c, 'juicefs.host_join_retry', { resourceType: 'host', resourceId: hostId, metadata: result, sync: true });
+      return c.json(result, 202);
     } catch (error) {
       if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
       throw error;

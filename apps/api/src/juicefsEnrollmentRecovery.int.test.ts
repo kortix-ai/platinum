@@ -102,6 +102,20 @@ dbTest('an exact validated formatter receipt repairs membership that was origina
   expect(row.state).toBe('succeeded');
 });
 
+dbTest('a mounted heartbeat preserves the dispatched retained join owner until its exact receipt completes', async () => {
+  const f = await member('dispatched');
+  const commandId = unique('retained_join');
+  await pg`UPDATE hosts SET juicefs_volume_v = 3, juicefs_config_fingerprint = ${fingerprint}, last_heartbeat = now() WHERE id = ${f.hostId}`;
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, attempts, max_attempts)
+    VALUES (${commandId}, ${f.hostId}, 'volume.juicefs_join', ${pg.json({ operationId: f.operationId, filesystemUuid: uuid, bootstrapFingerprint: bootstrapHash, configFingerprint: fingerprint })}, 'retryable', 9, 1)`;
+  await pg`UPDATE juicefs_host_enrollments SET command_id = ${commandId} WHERE host_id = ${f.hostId} AND operation_id = ${f.operationId}`;
+  await reconcileJuicefsHostEnrollments();
+  const [enrollment] = await pg`SELECT state, command_id FROM juicefs_host_enrollments WHERE host_id = ${f.hostId}`;
+  expect(enrollment).toMatchObject({ state: 'dispatched', command_id: commandId });
+  const [command] = await pg`SELECT status, attempts FROM host_commands WHERE id = ${commandId}`;
+  expect(command).toMatchObject({ status: 'retryable', attempts: 9 });
+});
+
 dbTest('a carrier or mismatched/foreign receipt cannot establish recovery membership', async () => {
   const fresh = await member(), wrong = await member('uncertain'), foreign = await member('uncertain');
   await joinReceipt(wrong.hostId, wrong.operationId, 'd'.repeat(64));

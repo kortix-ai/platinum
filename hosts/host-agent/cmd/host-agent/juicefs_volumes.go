@@ -887,6 +887,12 @@ var juicefsSystemctl = func(ctx context.Context, args ...string) error {
 }
 var juicefsLookPath = exec.LookPath
 
+// These narrow recovery seams isolate only external observations in focused
+// tests; retained join journal and receipt replay always use production code.
+var juicefsJoinRecoverySystemctl = juicefsSystemctl
+var juicefsJoinRecoveryMountState = sharedVolumeMountState
+var juicefsJoinRecoveryCacheHasFreeFloor = juicefsCacheHasFreeFloor
+
 var juicefsMetadataProbe = func(ctx context.Context, c juicefsConfig) error {
 	// `status` is a bounded root-only metadata round trip. Its output is
 	// intentionally discarded because JuiceFS commonly prints the metadata
@@ -895,6 +901,8 @@ var juicefsMetadataProbe = func(ctx context.Context, c juicefsConfig) error {
 	_, err := juicefsCommand(ctx, c, "status", c.MetaURL)
 	return err
 }
+
+var juicefsJoinRecoveryMetadataProbe = juicefsMetadataProbe
 
 // juicefsObjectStoreProbe performs a descriptor-confined write/fsync/syncfs/
 // readback below the hidden system namespace.  It is implemented in the
@@ -946,9 +954,10 @@ func juicefsMetadataProbeSnapshot() (bool, int64) {
 
 var juicefsObjectProbeCache struct {
 	sync.Mutex
-	at      time.Time
-	healthy bool
-	running bool
+	at         time.Time
+	healthy    bool
+	running    bool
+	generation uint64
 }
 
 // juicefsObjectStoreHealthy keeps the positive probe bounded even when a
@@ -2339,6 +2348,85 @@ func juicefsRuntimeHealthyUnfenced(c juicefsConfig) bool {
 	}
 	return true
 }
+
+// A recovery owner must prove current dependency state, not reuse a probe
+// result captured before the root incident. This deliberately performs a new
+// bounded metadata command and only starts the existing single-flight object
+// probe after admission. A pre-existing object probe is ambiguous and fails
+// closed instead of letting a later cache reset borrow its result.
+func juicefsRuntimeHealthyUnfencedFresh(c juicefsConfig) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if juicefsJoinRecoverySystemctl(ctx, "is-active", "--quiet", "platinum-juicefs-mount.service") != nil {
+		cancel()
+		return false
+	}
+	cancel()
+	st, err := os.Stat(c.MountRoot)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	fstype, _, present, err := juicefsJoinRecoveryMountState(c.MountRoot)
+	if err != nil || !present || !strings.Contains(fstype, "juicefs") || !juicefsJoinRecoveryCacheHasFreeFloor(c) {
+		return false
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	err = juicefsJoinRecoveryMetadataProbe(ctx, c)
+	cancel()
+	if err != nil {
+		return false
+	}
+	return juicefsObjectStoreHealthyFresh(c)
+}
+
+// juicefsObjectStoreHealthyFresh owns the single-flight slot before releasing
+// its lock, so retained-owner recovery can never borrow a concurrent or cached
+// object observation. It retains the ordinary bounded-probe behavior: an
+// uninterruptible probe remains marked running until its own completion.
+func juicefsObjectStoreHealthyFresh(c juicefsConfig) bool {
+	juicefsObjectProbeCache.Lock()
+	if juicefsObjectProbeCache.running {
+		juicefsObjectProbeCache.Unlock()
+		return false
+	}
+	juicefsObjectProbeCache.generation++
+	generation := juicefsObjectProbeCache.generation
+	juicefsObjectProbeCache.at = time.Time{}
+	juicefsObjectProbeCache.healthy = false
+	juicefsObjectProbeCache.running = true
+	juicefsObjectProbeCache.Unlock()
+
+	done := make(chan bool, 1)
+	go func() {
+		err := juicefsObjectStoreProbe(c)
+		healthy := err == nil
+		juicefsObjectProbeCache.Lock()
+		if juicefsObjectProbeCache.generation == generation {
+			juicefsObjectProbeCache.at = time.Now()
+			juicefsObjectProbeCache.healthy = healthy
+			juicefsObjectProbeCache.running = false
+		}
+		juicefsObjectProbeCache.Unlock()
+		juicefsObjectStoreFreshPublished()
+		done <- healthy
+	}()
+	select {
+	case healthy := <-done:
+		return healthy
+	case <-time.After(3 * time.Second):
+		juicefsObjectProbeCache.Lock()
+		if juicefsObjectProbeCache.generation == generation && juicefsObjectProbeCache.running {
+			juicefsObjectProbeCache.at = time.Now()
+			juicefsObjectProbeCache.healthy = false
+		}
+		juicefsObjectProbeCache.Unlock()
+		return false
+	}
+}
+
+// Test-only scheduling seam for the instant after a fresh probe publishes its
+// cache result but before its caller receives the per-probe result. Production
+// leaves it as a no-op; it does not alter probe admission or evidence.
+var juicefsObjectStoreFreshPublished = func() {}
 
 var juicefsMountGenerationProbe = juicefsRootMountGeneration
 
@@ -4481,11 +4569,37 @@ func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map
 	case "succeeded":
 		return receipt.Result, true, nil
 	case "manual_required":
+		if commandOp == "volume.juicefs_join" {
+			if result, ok, err := juicefsJoinRecoveryReplay(raw.OperationID, raw.FilesystemUUID, raw.BootstrapFingerprint, raw.ConfigFingerprint, payload); ok {
+				if err != nil {
+					return nil, true, err
+				}
+				completed := receipt
+				completed.State, completed.Result = "succeeded", result
+				if err := juicefsJoinRecoveryWriteReceipt(completed); err != nil {
+					return nil, true, juicefsPostEffectUncertain("join recovery completion receipt", err)
+				}
+				return result, true, nil
+			}
+		}
 		// Status is the only CP-visible path for the bounded manual taxonomy.
 		// Returning retryable here prevents a later redelivery from being
 		// misclassified as an ordinary terminal failure and clearing its fence.
 		return nil, true, juicefsPostEffectUncertain("manual operation recovery", errors.New("JuiceFS operation requires manual recovery"))
 	case "started":
+		if commandOp == "volume.juicefs_join" {
+			if result, ok, err := juicefsJoinRecoveryReplay(raw.OperationID, raw.FilesystemUUID, raw.BootstrapFingerprint, raw.ConfigFingerprint, payload); ok {
+				if err != nil {
+					return nil, true, err
+				}
+				completed := receipt
+				completed.State, completed.Result = "succeeded", result
+				if err := juicefsJoinRecoveryWriteReceipt(completed); err != nil {
+					return nil, true, juicefsPostEffectUncertain("join recovery completion receipt", err)
+				}
+				return result, true, nil
+			}
+		}
 		result, reconstructErr := juicefsStartedReceiptReconstructor(receipt)
 		if reconstructErr != nil {
 			return nil, true, juicefsPostEffectUncertain("started operation read-only reconstruction", reconstructErr)
@@ -4499,6 +4613,17 @@ func juicefsRecoverReceiptReplay(commandOp string, payload json.RawMessage) (map
 	default:
 		return nil, true, juicefsPostEffectUncertain("durable operation receipt recovery", errors.New("JuiceFS operation receipt has an invalid state"))
 	}
+}
+
+func juicefsJoinRecoveryReplay(operationID, filesystemUUID, bootstrapFingerprint, configFingerprint string, payload json.RawMessage) (map[string]any, bool, error) {
+	var p struct {
+		Recovery *juicefsJoinRecoveryContext `json:"recovery"`
+	}
+	if json.Unmarshal(payload, &p) != nil || p.Recovery == nil {
+		return nil, false, nil
+	}
+	result, err := joinJuiceFS(operationID, filesystemUUID, bootstrapFingerprint, configFingerprint, p.Recovery)
+	return result, true, err
 }
 
 // juicefsReceiptReplay preserves the two-value helper used by focused receipt
@@ -4890,7 +5015,75 @@ type juicefsBootstrapCommandState struct {
 	UpdatedAt         time.Time `json:"updatedAt"`
 }
 
+// This marker is accepted only for replaying a retained join owner. It never
+// authorizes starting or replacing a mount: a fenced or recovering host is a
+// hard refusal, and the existing mount must survive fresh dependency probes.
+type juicefsJoinRecoveryContext struct {
+	RetainedOwner bool `json:"retainedOwner"`
+}
+
+func (p juicefsJoinRecoveryContext) validate(c juicefsConfig) error {
+	_, err := p.validateWitness(c)
+	return err
+}
+
+func (p juicefsJoinRecoveryContext) validateWitness(c juicefsConfig) (string, error) {
+	if !p.RetainedOwner {
+		return "", errors.New("invalid retained JuiceFS join recovery marker")
+	}
+	juicefsRootMountState.Lock()
+	fenced, recovering := juicefsRootMountState.fenced, juicefsRootMountState.recovering
+	juicefsRootMountState.Unlock()
+	if fenced || recovering {
+		return "", errors.New("JuiceFS retained join recovery requires an unfenced stable host")
+	}
+	before, err := juicefsMountGenerationProbe(c)
+	if err != nil || before == "" {
+		return "", errors.New("JuiceFS retained join recovery mount generation is unavailable")
+	}
+	if !juicefsRuntimeHealthyUnfencedFresh(c) {
+		return "", errors.New("JuiceFS join recovery readback is not healthy")
+	}
+	after, err := juicefsMountGenerationProbe(c)
+	if err != nil || after == "" || after != before {
+		return "", errors.New("JuiceFS retained join recovery mount generation changed")
+	}
+	juicefsRootMountState.Lock()
+	fenced, recovering = juicefsRootMountState.fenced, juicefsRootMountState.recovering
+	juicefsRootMountState.Unlock()
+	if fenced || recovering {
+		return "", errors.New("JuiceFS retained join recovery fence changed")
+	}
+	return after, nil
+}
+
+// writeReady holds the root-state lock only while re-reading the local mount
+// witness and fsyncing the retained journal. Fresh metadata/object probes have
+// already completed outside that lock. This closes the fence/write TOCTOU: a
+// root recovery cannot set its fence between the final witness and durable
+// ready evidence, including a retry after the previous receipt fsync failed.
+func (p juicefsJoinRecoveryContext) writeReady(c juicefsConfig, witness, statePath string, prior *juicefsBootstrapCommandState) error {
+	juicefsRootMountState.Lock()
+	defer juicefsRootMountState.Unlock()
+	if juicefsRootMountState.fenced || juicefsRootMountState.recovering {
+		return errors.New("JuiceFS retained join recovery fence changed")
+	}
+	current, err := juicefsMountGenerationProbe(c)
+	if err != nil || current == "" || current != witness {
+		return errors.New("JuiceFS retained join recovery mount generation changed")
+	}
+	prior.State, prior.UpdatedAt = "ready", time.Now().UTC()
+	if err := writeJuiceFSJSON(statePath, *prior); err != nil {
+		return juicefsPostEffectUncertain("join recovery durable evidence", err)
+	}
+	return nil
+}
+
 func juicefsBootstrapCommandPath() string { return "/var/lib/platinum/juicefs/bootstrap-command.json" }
+
+var juicefsJoinCommandStatePath = func() string { return "/var/lib/platinum/juicefs/join-command.json" }
+var juicefsJoinConfigFromEnv = juicefsConfigFromEnv
+var juicefsJoinRecoveryWriteReceipt = juicefsWriteOperationReceipt
 
 func juicefsBootstrapScriptEnv() []string {
 	env := make([]string, 0, len(os.Environ())+1)
@@ -5014,7 +5207,7 @@ func bootstrapJuiceFS(operationID, leaseID, expectedFingerprint string) (map[str
 // command after the single bootstrap lease is ready. Its carrier remains
 // owner=0 and the script is invoked without an override, so an absent metadata
 // filesystem can never be created by join.
-func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigFingerprint string) (map[string]any, error) {
+func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigFingerprint string, recovery *juicefsJoinRecoveryContext) (map[string]any, error) {
 	if err := validateJuiceFSIDs(map[string]string{"operation_id": operationID}); err != nil {
 		return nil, err
 	}
@@ -5024,9 +5217,16 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	if len(expectedConfigFingerprint) != 64 || strings.ContainsAny(expectedConfigFingerprint, "\r\n\x00") {
 		return nil, errors.New("JuiceFS join requires the expected configuration fingerprint")
 	}
-	c, err := juicefsConfigFromEnv()
+	c, err := juicefsJoinConfigFromEnv()
 	if err != nil {
 		return nil, err
+	}
+	var recoveryWitness string
+	if recovery != nil {
+		var recoveryErr error
+		if recoveryWitness, recoveryErr = recovery.validateWitness(c); recoveryErr != nil {
+			return nil, recoveryErr
+		}
 	}
 	if os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" || os.Getenv("PT_JUICEFS_BOOTSTRAP_OWNER") != "0" {
 		return nil, errors.New("JuiceFS join requires an enabled Development non-owner carrier")
@@ -5035,12 +5235,36 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	if err != nil || expectedFingerprint == "" || expectedFingerprint != actualFingerprint {
 		return nil, errors.New("JuiceFS join bootstrap fingerprint is stale or mismatched")
 	}
-	statePath := "/var/lib/platinum/juicefs/join-command.json"
+	statePath := juicefsJoinCommandStatePath()
 	var prior juicefsBootstrapCommandState
 	if err := readJuiceFSJSON(statePath, &prior); err == nil && (prior.OperationID != operationID || prior.Fingerprint != expectedFingerprint || prior.ConfigFingerprint != expectedConfigFingerprint || (prior.UUID != "" && prior.UUID != expectedUUID)) {
 		return nil, errors.New("JuiceFS join replay conflicts with durable host identity")
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	if recovery != nil {
+		// A crash can land after the physical readback and durable local state
+		// write but before the operation receipt fsync.  `ready` is not itself a
+		// success shortcut: the exact recovery context and all fresh readbacks
+		// below are still required before this redelivery may promote its receipt.
+		if (prior.State != "joining" && prior.State != "ready") || prior.OperationID != operationID || prior.UUID != expectedUUID {
+			return nil, errors.New("JuiceFS join recovery journal is not the retained operation")
+		}
+		if c.FilesystemUUID != expectedUUID {
+			return nil, errors.New("JuiceFS join recovery filesystem identity differs")
+		}
+		configFingerprint, err := juicefsConfigFingerprint(c)
+		if err != nil || configFingerprint != expectedConfigFingerprint {
+			return nil, errors.New("JuiceFS join recovery configuration readback differs")
+		}
+		storageIdentityHash, err := juicefsStorageIdentityHash(c)
+		if err != nil {
+			return nil, errors.New("JuiceFS join recovery storage identity readback failed")
+		}
+		if err := recovery.writeReady(c, recoveryWitness, statePath, &prior); err != nil {
+			return nil, err
+		}
+		return map[string]any{"filesystemUuid": c.FilesystemUUID, "bootstrapConfigFingerprint": expectedFingerprint, "configFingerprint": configFingerprint, "storageIdentityHash": storageIdentityHash, "recoveredRetainedOwner": true}, nil
 	}
 	intent := juicefsBootstrapCommandState{OperationID: operationID, Fingerprint: expectedFingerprint, ConfigFingerprint: expectedConfigFingerprint, UUID: expectedUUID, State: "joining", UpdatedAt: time.Now().UTC()}
 	if err := writeJuiceFSJSON(statePath, intent); err != nil {

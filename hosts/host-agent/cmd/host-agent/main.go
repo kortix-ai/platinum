@@ -4725,12 +4725,13 @@ func handle(ctx context.Context, c hostCommand) {
 	case "volume.juicefs_join":
 		var p struct {
 			OperationID, FilesystemUUID, BootstrapFingerprint, ConfigFingerprint string
+			Recovery                                                             *juicefsJoinRecoveryContext `json:"recovery,omitempty"`
 		}
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid JuiceFS join payload"
 			break
 		}
-		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint)
+		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint, p.Recovery)
 		if err != nil {
 			juicefsOperationErr = err
 			errMsg = err.Error()
