@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -634,6 +635,159 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(dir, "go-closure-wire.json"), b, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The durable admission fence is armed before several fallible prove steps and
+// nothing else in the agent ever removes its marker, so a prove that failed
+// after arming used to fence juicefsClosureAdmissionBegin — every VM start and
+// every bootstrap/join — for the life of the machine, across reboots. These
+// tests pin which failures hand that drain back and which must still hold it.
+//
+// hostID is "host_2" while SourceHostID is "source_1", so the source-only
+// incident, historical-retirement and local-journal steps stay out of the way.
+func closureAbandonmentRequest(c juicefsConfig, fingerprint, closureID, operationID string) juicefsTransportClosureRequest {
+	return juicefsTransportClosureRequest{Action: "prove", ClosureID: closureID, FleetDigest: "fleet_abandon", NamespaceFingerprint: fingerprint, FilesystemUUID: c.FilesystemUUID, IncidentID: "incident_abandon", SourceHostID: "source_1", RecoveryLeaseID: "lease_abandon", PreviousRootGeneration: "1", RootGeneration: "2", AgentGeneration: "3", OperationID: operationID}
+}
+
+func closureFenceHeld(t *testing.T, p juicefsTransportClosureRequest) bool {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(juicefsClosureAdmissionRoot, "closed")); err != nil {
+		return false
+	}
+	owner, err := juicefsClosureAdmissionReadOwner(p.admissionOwner())
+	return err == nil && owner.Token == p.admissionToken()
+}
+
+func closureIntent(t *testing.T, closureID string) juicefsTransportClosureState {
+	t.Helper()
+	var s juicefsTransportClosureState
+	if err := readJuiceFSJSON(juicefsStatePath(juicefsTransportClosureStateRoot, closureID), &s); err != nil {
+		t.Fatalf("closure journal unreadable: %v", err)
+	}
+	return s
+}
+
+func closureAdmissionOpen(t *testing.T) bool {
+	t.Helper()
+	leave, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return false
+	}
+	leave()
+	return true
+}
+
+func TestJuiceFSClosureTerminalProveFailureReturnsItsOwnFence(t *testing.T) {
+	c, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	// The pre-fence preflight passes and arms the drain; the post-fence one
+	// sees a namespace the immutable request tuple can never match again, so
+	// no exact retry of it will ever prove anything.
+	calls := 0
+	juicefsTransportClosureConfig = func() (juicefsConfig, error) {
+		if calls++; calls == 1 {
+			return c, nil
+		}
+		drifted := c
+		drifted.FilesystemUUID = "550e8400-e29b-41d4-a716-446655440099"
+		return drifted, nil
+	}
+	p := closureAbandonmentRequest(c, fingerprint, "closure_terminal", "closure_terminal_1_host_2_prove")
+	if _, err := juicefsTransportClosure(p); err == nil || !strings.Contains(err.Error(), "source namespace does not match host") {
+		t.Fatalf("post-fence namespace drift was not the terminal failure: %v", err)
+	}
+	if intent := closureIntent(t, p.ClosureID); intent.State != "abandoned" || intent.AbandonedReason == "" || intent.OperationID != p.OperationID {
+		t.Fatalf("terminal prove failure left no abandoned retry target: %#v", intent)
+	}
+	if closureFenceHeld(t, p) {
+		t.Fatal("terminal prove failure kept a fence no attempt will ever consume")
+	}
+	if !closureAdmissionOpen(t) {
+		t.Fatal("terminal prove failure left the host unable to start sandboxes")
+	}
+	// Replaying the abandoned attempt is not a retry: it must not re-arm.
+	if _, err := juicefsTransportClosure(p); err == nil || !strings.Contains(err.Error(), "was abandoned") {
+		t.Fatalf("abandoned attempt was replayed as a live prove: %v", err)
+	}
+	if closureFenceHeld(t, p) || !closureAdmissionOpen(t) {
+		t.Fatal("replaying an abandoned attempt re-armed the global drain")
+	}
+}
+
+func TestJuiceFSClosureRetryableProveFailureKeepsFenceForExactRetry(t *testing.T) {
+	c, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	empty := false
+	juicefsClosureInventory = func(juicefsConfig) error {
+		if empty {
+			return nil
+		}
+		return errors.New("JuiceFS closure physical inventory is not empty")
+	}
+	p := closureAbandonmentRequest(c, fingerprint, "closure_retryable", "closure_retryable_1_host_2_prove")
+	if _, err := juicefsTransportClosure(p); err == nil {
+		t.Fatal("a non-empty physical inventory proved a closure")
+	}
+	// A transport that has not drained yet is exactly what the fence exists
+	// for. The attempt is still live, so the drain stays held for its retry.
+	if !closureFenceHeld(t, p) {
+		t.Fatal("a retryable prove failure gave up a drain that is still owed")
+	}
+	if closureAdmissionOpen(t) {
+		t.Fatal("a retryable prove failure reopened admission mid-closure")
+	}
+	if intent := closureIntent(t, p.ClosureID); intent.State != "started" || intent.StartedAttempts != 1 || intent.OperationID != p.OperationID {
+		t.Fatalf("in-flight intent is not the exact retry target: %#v", intent)
+	}
+	empty = true
+	if _, err := juicefsTransportClosure(p); err != nil {
+		t.Fatalf("exact retry of the held intent failed: %v", err)
+	}
+	if proved := closureIntent(t, p.ClosureID); proved.State != "proved" || proved.OperationID != p.OperationID {
+		t.Fatalf("exact retry did not commit into its original receipt: %#v", proved)
+	}
+	if !closureFenceHeld(t, p) {
+		t.Fatal("a proved closure gave up its drain before release")
+	}
+}
+
+func TestJuiceFSClosureExhaustedProveBudgetAbandonsAndReopensAdmission(t *testing.T) {
+	c, fingerprint := withJuiceFSTransportClosureStatusFixture(t)
+	juicefsClosureInventory = func(juicefsConfig) error {
+		return errors.New("JuiceFS closure physical inventory is not empty")
+	}
+	p := closureAbandonmentRequest(c, fingerprint, "closure_budget", "closure_budget_1_host_2_prove")
+	for attempt := 1; attempt <= juicefsClosureProveAbandonAfterAttempts; attempt++ {
+		if _, err := juicefsTransportClosure(p); err == nil {
+			t.Fatalf("attempt %d proved an unprovable closure", attempt)
+		}
+		if !closureFenceHeld(t, p) {
+			t.Fatalf("attempt %d released a drain that is still within its budget", attempt)
+		}
+		if intent := closureIntent(t, p.ClosureID); intent.State != "started" || intent.StartedAttempts != attempt {
+			t.Fatalf("attempt %d did not durably record its entry: %#v", attempt, intent)
+		}
+	}
+	if _, err := juicefsTransportClosure(p); err == nil || !strings.Contains(err.Error(), "exhausted its prove budget") {
+		t.Fatalf("an intent that never converges was retried past its budget: %v", err)
+	}
+	if intent := closureIntent(t, p.ClosureID); intent.State != "abandoned" || intent.AbandonedReason == "" {
+		t.Fatalf("exhausted intent was not durably abandoned: %#v", intent)
+	}
+	if closureFenceHeld(t, p) || !closureAdmissionOpen(t) {
+		t.Fatal("an abandoned closure kept the host fenced against every sandbox start")
+	}
+	// Abandonment retires an attempt, never the closure: a fresh CP attempt
+	// carries a new operation ID and may arm the drain again.
+	next := p
+	next.OperationID = "closure_budget_2_host_2_prove"
+	if _, err := juicefsTransportClosure(next); err == nil {
+		t.Fatal("a fresh attempt proved an unprovable closure")
+	}
+	if !closureFenceHeld(t, next) {
+		t.Fatal("a fresh attempt could not re-arm the drain after abandonment")
+	}
+	if intent := closureIntent(t, next.ClosureID); intent.State != "started" || intent.StartedAttempts != 1 || intent.OperationID != next.OperationID {
+		t.Fatalf("fresh attempt did not start a new intent: %#v", intent)
 	}
 }
 

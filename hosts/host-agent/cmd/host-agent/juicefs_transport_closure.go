@@ -50,7 +50,12 @@ type juicefsTransportClosureState struct {
 	SupersededAggregates     []string                                 `json:"supersededAggregates,omitempty"`
 	SupersedeOperationID     string                                   `json:"supersedeOperationId,omitempty"`
 	SupersedeAggregateDigest string                                   `json:"supersedeAggregateDigest,omitempty"`
-	UpdatedAt                time.Time                                `json:"updatedAt"`
+	// StartedAttempts counts entries into this exact started intent, including
+	// the ones a crash never finished. AbandonedReason records why the intent
+	// stopped being retried; both are absent from every pre-existing journal.
+	StartedAttempts int       `json:"startedAttempts,omitempty"`
+	AbandonedReason string    `json:"abandonedReason,omitempty"`
+	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
 // Every reproof replaces the live witness but retains its prior measurement.
@@ -245,16 +250,41 @@ func juicefsClearMatchingTransportClosureActive(s juicefsTransportClosureState) 
 	}
 }
 
+// juicefsClosureProveTerminalError marks a post-fence prove failure that no
+// exact retry of the same immutable tuple can ever clear. The distinction is
+// load-bearing: the durable admission fence is retained for a failure a retry
+// can still consume, and only a terminal one may hand the drain back.
+type juicefsClosureProveTerminalError struct{ err error }
+
+func (e juicefsClosureProveTerminalError) Error() string { return e.err.Error() }
+func (e juicefsClosureProveTerminalError) Unwrap() error { return e.err }
+func juicefsClosureProveTerminal(err error) error        { return juicefsClosureProveTerminalError{err} }
+func juicefsClosureProveIsTerminal(err error) bool {
+	var terminal juicefsClosureProveTerminalError
+	return errors.As(err, &terminal)
+}
+
+// A started intent that is entered this many times without ever reaching
+// "proved" is abandoned rather than retried. Every entry before that keeps the
+// fence, so CP's exact status retry still finds the drain held; the bound only
+// exists so an attempt that cannot converge stops fencing the whole host.
+const juicefsClosureProveAbandonAfterAttempts = 8
+
 // This is deliberately non-mutating. It runs before the durable admission
 // fence so a forged namespace or stale source incident cannot strand normal
 // work behind a closure that has no receipt capable of releasing it.
+//
+// It also runs again after the fence is armed, so its failures are classified:
+// an inability to read local authority is transient and keeps the fence for an
+// exact retry, while a mismatch against the immutable request tuple is terminal
+// — that tuple never changes, so every future retry rejects identically.
 func juicefsTransportClosurePreflight(p juicefsTransportClosureRequest) (juicefsConfig, juicefsBootstrapIdentity, error) {
 	c, err := juicefsTransportClosureConfig()
 	if err != nil {
 		return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure canonical configuration unavailable")
 	}
 	if c.FilesystemUUID != p.FilesystemUUID || validateJuiceFSNamespace(c, p.NamespaceFingerprint) != nil {
-		return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure source namespace does not match host")
+		return juicefsConfig{}, juicefsBootstrapIdentity{}, juicefsClosureProveTerminal(errors.New("JuiceFS closure source namespace does not match host"))
 	}
 	identity, err := juicefsTransportClosureBootstrapIdentity()
 	if err != nil || identity.UUID != c.FilesystemUUID {
@@ -272,11 +302,64 @@ func juicefsTransportClosurePreflight(p juicefsTransportClosureRequest) (juicefs
 		// prove a closure. juicefs_root_recovery_witness.go reads this same
 		// file and already reduces the local value.
 		var incident juicefsRootRecoveryIncidentState
-		if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), &incident); err != nil || incident.IncidentID != p.IncidentID || incident.State != "required" || juicefsPublicRootGeneration(incident.PreviousRootGeneration) != juicefsPublicRootGeneration(p.PreviousRootGeneration) || juicefsPublicRootGeneration(incident.RootGeneration) != juicefsPublicRootGeneration(p.RootGeneration) || incident.AgentGeneration != p.AgentGeneration {
-			return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure original incident is not the exact unresolved incident")
+		if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), &incident); err != nil {
+			// Being unable to read the incident is an inability to check, never
+			// evidence: a transient read error must not abandon a live closure.
+			if !os.IsNotExist(err) {
+				return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure original incident is unreadable")
+			}
+			return juicefsConfig{}, juicefsBootstrapIdentity{}, juicefsClosureProveTerminal(errors.New("JuiceFS closure original incident is not the exact unresolved incident"))
+		}
+		if incident.IncidentID != p.IncidentID || incident.State != "required" || juicefsPublicRootGeneration(incident.PreviousRootGeneration) != juicefsPublicRootGeneration(p.PreviousRootGeneration) || juicefsPublicRootGeneration(incident.RootGeneration) != juicefsPublicRootGeneration(p.RootGeneration) || incident.AgentGeneration != p.AgentGeneration {
+			return juicefsConfig{}, juicefsBootstrapIdentity{}, juicefsClosureProveTerminal(errors.New("JuiceFS closure original incident is not the exact unresolved incident"))
 		}
 	}
 	return c, identity, nil
+}
+
+// juicefsAbandonStartedClosureProve hands back the durable global fence that a
+// started prove intent armed and will never consume.
+//
+// The fence is deliberately sticky so a post-fence crash or error keeps a
+// drain that CP's exact status retry can still finish. Stickiness is only
+// correct while an attempt is live, and nothing else in the agent ever removes
+// the marker: an intent that is terminal or out of attempts must retire its own
+// fence, or the host refuses to start any sandbox for the life of the machine.
+//
+// The abandoned tombstone is written before the owner is released, mirroring
+// the release path, so a crash in between leaves an attributable fence that the
+// next prove for this closure retires. A journal that has advanced past this
+// exact started attempt — proved, frozen, or superseded — is never rewritten
+// and never releases. Caller holds juicefsTransportClosureMu.
+func juicefsAbandonStartedClosureProve(path string, started juicefsTransportClosureState, cause error) error {
+	var current juicefsTransportClosureState
+	if err := readJuiceFSJSON(path, &current); err != nil || current.State != "started" ||
+		!current.identity().matches(started.juicefsTransportClosureRequest) || current.OperationID != started.OperationID ||
+		current.ProofDigest != "" || current.FrozenAggregateDigest != "" {
+		return cause
+	}
+	current.State, current.AbandonedReason, current.UpdatedAt = "abandoned", cause.Error(), time.Now().UTC()
+	if err := writeJuiceFSJSON(path, current); err != nil {
+		return cause
+	}
+	// Releasing removes only this closure's own owner; a marker another owner
+	// (an absence round, a second closure) still holds stays closed.
+	if err := juicefsReleaseClosureAdmissionOwner(current.admissionOwner(), current.admissionToken()); err != nil {
+		return cause
+	}
+	juicefsClearMatchingTransportClosureActive(current)
+	return cause
+}
+
+// juicefsFailedClosureProve decides whether a post-fence prove failure keeps
+// the durable global fence its intent armed. Retryable failures keep it: that
+// is the documented contract of the started intent and the drain must not
+// reopen while CP is still working this attempt.
+func juicefsFailedClosureProve(path string, started juicefsTransportClosureState, abandonable bool, cause error) error {
+	if !abandonable || !juicefsClosureProveIsTerminal(cause) {
+		return cause
+	}
+	return juicefsAbandonStartedClosureProve(path, started, cause)
 }
 
 func (p juicefsTransportClosureRequest) valid() error {
@@ -397,11 +480,35 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 	}
 	var prior *juicefsTransportClosureState
 	var durable juicefsTransportClosureState
+	reopened := false
 	if err := readJuiceFSJSON(path, &durable); err == nil {
 		if durable.State == "released" {
 			return nil, errors.New("JuiceFS transport closure was released and cannot be reproved")
 		}
-		if durable.State == "started" && durable.identity().matches(p) && durable.OperationID == p.OperationID {
+		if durable.State == "abandoned" {
+			if !durable.identity().matches(p) {
+				return nil, errors.New("JuiceFS transport closure journal conflicts with proof")
+			}
+			// The abandoned tombstone precedes owner cleanup, so a crash in
+			// between leaves exactly this closure's owner to retire. Finish that
+			// here rather than inheriting a global fence no attempt owns.
+			if owner, ownerErr := juicefsClosureAdmissionReadOwner(durable.admissionOwner()); ownerErr == nil && owner.Token == durable.admissionToken() {
+				if err := juicefsReleaseClosureAdmissionOwner(durable.admissionOwner(), durable.admissionToken()); err != nil {
+					return nil, err
+				}
+				juicefsClearMatchingTransportClosureActive(durable)
+			}
+			if durable.OperationID == p.OperationID {
+				// Replaying the abandoned attempt is not a retry: the intent it
+				// names was given up on and its drain was returned to the host.
+				// A fresh CP attempt carries a new operation ID and may re-arm.
+				return nil, errors.New("JuiceFS transport closure attempt was abandoned")
+			}
+			reopened, durable = true, juicefsTransportClosureState{}
+		}
+		if reopened {
+			// A distinct CP attempt for the same closure starts a fresh intent.
+		} else if durable.State == "started" && durable.identity().matches(p) && durable.OperationID == p.OperationID {
 			// Exact post-intent retry: the admission fence may already be held,
 			// but the incomplete measurement must never be mistaken for a proof.
 		} else if durable.State == "proved" && durable.identity().matches(p) {
@@ -425,53 +532,66 @@ func juicefsTransportClosure(p juicefsTransportClosureRequest) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	// A remeasure of an already-proved closure is never abandoned: CP may hold
+	// its aggregate, so that drain stays owed until an explicit release.
+	abandonable := prior == nil
+	if abandonable && durable.State == "started" && durable.StartedAttempts >= juicefsClosureProveAbandonAfterAttempts {
+		return nil, juicefsAbandonStartedClosureProve(path, durable, errors.New("JuiceFS transport closure attempt exhausted its prove budget"))
+	}
 	// Write the exact retry identity before closing admission. A post-fence
 	// crash/error therefore has a durable status/retry target and never leaves
-	// an anonymous global fence behind.
-	if durable.State != "started" {
-		started := juicefsTransportClosureState{juicefsTransportClosureRequest: p, State: "started", UpdatedAt: time.Now().UTC()}
-		if err := writeJuiceFSJSON(path, started); err != nil {
-			return nil, err
-		}
+	// an anonymous global fence behind. The attempt count rides that same
+	// write, so an intent entered but never proved is bounded even when every
+	// entry dies before it can record anything else.
+	started := durable
+	if started.State != "started" {
+		started = juicefsTransportClosureState{juicefsTransportClosureRequest: p, State: "started"}
+	}
+	started.StartedAttempts++
+	started.UpdatedAt = time.Now().UTC()
+	if err := writeJuiceFSJSON(path, started); err != nil {
+		return nil, err
 	}
 	if err := juicefsCloseClosureAdmissionOwner(p.admissionOwner(), p.admissionToken()); err != nil {
 		return nil, err
 	}
 	// Volatile authority is rechecked after the drain. Anything that changed
-	// now remains fenced under the started identity for exact retry/status.
+	// now remains fenced under the started identity for exact retry/status,
+	// unless it is terminal for this immutable tuple — see
+	// juicefsAbandonStartedClosureProve.
 	c, identity, err = juicefsTransportClosurePreflight(p)
 	if err != nil {
-		return nil, err
+		return nil, juicefsFailedClosureProve(path, started, abandonable, err)
 	}
 	if hostID == p.SourceHostID {
 		// Historical executor retirement is part of this source-only proof. It
 		// runs after admission drained and the tuple was re-read, but before the
 		// local-journal and physical-empty witnesses are committed.
 		if err := juicefsRetireClosureHistoricalExecutors(c, p); err != nil {
-			return nil, err
+			return nil, juicefsFailedClosureProve(path, started, abandonable, err)
 		}
 		if err := juicefsClosureLocalJournalCheck(p); err != nil {
-			return nil, err
+			return nil, juicefsFailedClosureProve(path, started, abandonable, err)
 		}
 	}
 	if err := juicefsClosureInventory(c); err != nil {
-		return nil, err
+		return nil, juicefsFailedClosureProve(path, started, abandonable, err)
 	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil || strings.TrimSpace(string(boot)) == "" {
-		return nil, errors.New("JuiceFS closure boot identity unavailable")
+		return nil, juicefsFailedClosureProve(path, started, abandonable, errors.New("JuiceFS closure boot identity unavailable"))
 	}
 	gen, err := juicefsTransportClosureRootGeneration(c)
 	if err != nil {
-		return nil, err
+		return nil, juicefsFailedClosureProve(path, started, abandonable, err)
 	}
 	// Re-read immediately before committing so proof cannot be based on a
 	// stale mount generation or a transport admitted during an earlier scan.
 	if err := juicefsClosureInventory(c); err != nil {
-		return nil, err
+		return nil, juicefsFailedClosureProve(path, started, abandonable, err)
 	}
 	if now, err := juicefsTransportClosureRootGeneration(c); err != nil || now != gen {
-		return nil, errors.New("JuiceFS closure root mount changed during proof")
+		return nil, juicefsFailedClosureProve(path, started, abandonable, errors.New("JuiceFS closure root mount changed during proof"))
 	}
 	// The CP's attempt-qualified operation ID is part of a measurement.  A
 	// superseded attempt that happens to observe the same boot and mount still
