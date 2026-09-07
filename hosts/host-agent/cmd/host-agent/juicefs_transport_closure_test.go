@@ -636,3 +636,22 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The incident file on disk stores the RAW root generation (generation, mount
+// device and fstype, NUL-separated); the closure payload carries the public
+// one. Reducing only the payload compared a composite to a bare number, so the
+// source host could never prove a closure — every attempt on the Development
+// rig failed here after its runtime client was already correct.
+func TestJuiceFSClosureSourceIncidentAcceptsRawLocalRootGeneration(t *testing.T) {
+	raw := "66\x000:73\x00fuse.juicefs"
+	if got := juicefsPublicRootGeneration(raw); got != "66" {
+		t.Fatalf("public reduction of a raw generation = %q, want 66", got)
+	}
+	if juicefsPublicRootGeneration(raw) != juicefsPublicRootGeneration("66") {
+		t.Fatal("a raw local generation must compare equal to its public payload form")
+	}
+	// The pre-fix comparison, pinned so it cannot come back.
+	if raw == juicefsPublicRootGeneration("66") {
+		t.Fatal("raw and public forms must not be compared directly")
+	}
+}

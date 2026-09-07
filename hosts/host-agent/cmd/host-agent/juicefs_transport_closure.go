@@ -264,8 +264,15 @@ func juicefsTransportClosurePreflight(p juicefsTransportClosureRequest) (juicefs
 		return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure executing host identity does not match")
 	}
 	if hostID == p.SourceHostID {
+		// The incident file stores the RAW root generation — generation, mount
+		// device and fstype, NUL-separated — while the payload carries the
+		// public generation the control plane holds. Reduce both sides before
+		// comparing: reducing only the payload compares a raw composite to a
+		// bare number, which never matches, so the source host could never
+		// prove a closure. juicefs_root_recovery_witness.go reads this same
+		// file and already reduces the local value.
 		var incident juicefsRootRecoveryIncidentState
-		if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), &incident); err != nil || incident.IncidentID != p.IncidentID || incident.State != "required" || incident.PreviousRootGeneration != juicefsPublicRootGeneration(p.PreviousRootGeneration) || incident.RootGeneration != juicefsPublicRootGeneration(p.RootGeneration) || incident.AgentGeneration != p.AgentGeneration {
+		if err := readJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(p.IncidentID), &incident); err != nil || incident.IncidentID != p.IncidentID || incident.State != "required" || juicefsPublicRootGeneration(incident.PreviousRootGeneration) != juicefsPublicRootGeneration(p.PreviousRootGeneration) || juicefsPublicRootGeneration(incident.RootGeneration) != juicefsPublicRootGeneration(p.RootGeneration) || incident.AgentGeneration != p.AgentGeneration {
 			return juicefsConfig{}, juicefsBootstrapIdentity{}, errors.New("JuiceFS closure original incident is not the exact unresolved incident")
 		}
 	}
