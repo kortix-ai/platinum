@@ -182,7 +182,27 @@ export async function admitJuicefsTransportClosure(input: { incidentId: string; 
       if (existing.fleetDigest !== digest || JSON.stringify(existing.enrolledHostIds) !== JSON.stringify(ids)
         || existing.namespaceFingerprint !== bootstrap.configFingerprint || existing.filesystemUuid !== bootstrap.filesystemUuid
         || existing.previousRootGeneration !== epoch.previousRootGeneration || existing.rootGeneration !== epoch.rootGeneration || existing.agentGeneration !== epoch.agentGeneration) fail('juicefs_transport_closure_fleet_changed', 'epoch, bootstrap identity, or enrolled fleet changed; do not replay an old closure');
-      return existing;
+      if (existing.state !== 'manual_required') return existing;
+      // manual_required is terminal: nothing transitions out of it, admit
+      // replayed the dead row, and supersede admits only a pre-ACK `freezing`
+      // closure. So one failed attempt blocked every future closure for this
+      // incident permanently — and the incident's unique index means a second
+      // row cannot be created either.
+      //
+      // An explicit re-admission is the operator saying the cause is fixed. It
+      // has just re-proven the epoch tuple, bootstrap identity and the exact
+      // enrolled fleet above, so reopen this closure as a fresh generation
+      // with no inherited commands or proofs. The dead attempt is kept in
+      // attempt_history rather than erased.
+      const [reopened] = await tx.update(juicefsTransportClosures).set({
+        state: 'proving', commands: {}, freezeCommands: {}, supersedeCommands: {}, statusCommands: {}, releaseCommands: {},
+        proofs: {}, frozenProofs: {}, closureProofDigest: null,
+        attemptHistory: [...existing.attemptHistory, { action: 'readmit', fromState: 'manual_required',
+          commands: existing.commands, proofs: existing.proofs, at: new Date().toISOString() }],
+        updatedAt: new Date(),
+      }).where(and(eq(juicefsTransportClosures.id, existing.id), eq(juicefsTransportClosures.state, 'manual_required'))).returning();
+      if (!reopened) fail('juicefs_transport_closure_fleet_changed', 'closure changed during re-admission');
+      return reopened;
     }
     const [created] = await tx.insert(juicefsTransportClosures).values({ id: `jftc_${ulid()}`, namespace: 'development', incidentId: epoch.incidentId, sourceHostId: epoch.sourceHostId, leaseId: epoch.leaseId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration, namespaceFingerprint: bootstrap.configFingerprint, filesystemUuid: bootstrap.filesystemUuid, fleetDigest: digest, enrolledHostIds: ids } as any).returning();
     return created!;

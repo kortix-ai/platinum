@@ -382,3 +382,33 @@ dbTest('a terminally failed prove is re-issued, bounded, and recorded rather tha
   expect((capped!.attempt_history as unknown[]).length).toBeLessThanOrEqual(5);
 
 });
+
+dbTest('re-admitting a manual closure reopens it as a fresh generation instead of blocking the incident forever', async () => {
+  const closure = await admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease });
+  expect(await dispatchJuicefsTransportClosure()).toBe(2);
+  const [dispatched] = await pg`SELECT commands FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  const dead = { ...(dispatched!.commands as Record<string,string>) };
+
+  // Drive it to the terminal state the way a rejected proof does.
+  await pg`UPDATE juicefs_transport_closures SET state='manual_required' WHERE id=${closure.id}`;
+  expect(await dispatchJuicefsTransportClosure()).toBe(0);   // terminal: never dispatched again
+
+  const reopened = await admitJuicefsTransportClosure({ incidentId:incident,sourceHostId:source,leaseId:lease });
+  expect(reopened.id).toBe(closure.id);                       // the incident unique index keeps one row
+  expect(reopened.state).toBe('proving');
+  expect(reopened.commands).toEqual({});                      // no inherited commands
+  expect(reopened.proofs).toEqual({});
+  expect(reopened.closureProofDigest).toBeNull();
+  expect(reopened.attemptHistory).toHaveLength(1);
+  expect(reopened.attemptHistory[0]).toMatchObject({ action: 'readmit', fromState: 'manual_required', commands: dead });
+
+  // A reopened closure dispatches and completes normally.
+  expect(await dispatchJuicefsTransportClosure()).toBe(2);
+  const [fresh] = await pg`SELECT * FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  const commands = fresh!.commands as Record<string,string>;
+  expect(commands[source]).not.toBe(dead[source]);
+  await prove(fresh);
+  expect(await reconcileJuicefsTransportClosure()).toBe(1);
+  const [proved] = await pg`SELECT state FROM juicefs_transport_closures WHERE id=${closure.id}`;
+  expect(proved!.state).toBe('freezing');
+});
