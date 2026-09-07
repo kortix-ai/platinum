@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
@@ -498,7 +498,16 @@ export async function resumeJuicefsOperation(operationId: string) {
     // Older sandbox.delete completion prematurely tombstoned the attachment
     // while its already-admitted detach receipt remained uncertain. Retrying
     // that exact host receipt is cleanup, not authority to revive the row.
-    const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt) && !retainedDetachRecovery;
+    const historicalDeletedSandboxDetach = operation.kind === 'detach'
+      && expected.reason === SANDBOX_DELETED_HISTORICAL_DETACH;
+    const projectionAttachEpoch = historicalDeletedSandboxDetach ? Number(expected.projectionAttachEpoch) : Number(expected.attachEpoch);
+    const projectionHostId = historicalDeletedSandboxDetach && typeof expected.projectionHostId === 'string'
+      ? expected.projectionHostId : null;
+    if (historicalDeletedSandboxDetach && (!Number.isSafeInteger(projectionAttachEpoch) || projectionAttachEpoch <= 0 || !projectionHostId || expected.cleanupHostId !== host.id)) {
+      return refuse('juicefs_operation_fence_changed', 'historical sandbox-delete cleanup is missing its projection epoch');
+    }
+    const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt)
+      && !retainedDetachRecovery && !historicalDeletedSandboxDetach;
     const retainedDetachCleanup = retainedDetachRecovery && Boolean(attachment?.detachedAt);
     if (retainedDetachRecovery && !retainedDetachCleanup) {
       return refuse('juicefs_operation_fence_changed', 'legacy manual detach admission requires its retained detached attachment');
@@ -538,21 +547,24 @@ export async function resumeJuicefsOperation(operationId: string) {
         ...(deletedCheckpointWriter && !retainedCheckpointCancellation ? { checkpointDeletedAttachment: true } : {}),
         ...(retainedCheckpointCancellation ? { retainedCheckpointCancellation: true } : {}) });
     } else if (operation.kind === 'detach') {
-      const [deletedGuest] = deletedDetach && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes)
+      const [deletedGuest] = (deletedDetach || historicalDeletedSandboxDetach) && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
       const [retainedGuest] = retainedDetachCleanup && attachment ? await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
       if (!attachment || attachment.volumeId !== volume.id || attachment.driver !== 'juicefs'
         || (deletedDetach && (!deletedGuest?.deletedAt || !command || attachment.state !== 'detached'))
+        || (historicalDeletedSandboxDetach && (!deletedGuest?.deletedAt || deletedGuest.orgId !== operation.orgId || attachment.state !== 'detached'))
         || (retainedDetachCleanup && (!retainedGuest || retainedGuest.orgId !== operation.orgId || retainedGuest.deletedAt || retainedGuest.state !== 'failed-start' || !command || attachment.state !== 'detached'))
-        || attachment.hostId !== host.id || attachment.attachEpoch !== expected.attachEpoch
+        || attachment.hostId !== (historicalDeletedSandboxDetach ? projectionHostId : host.id) || attachment.attachEpoch !== projectionAttachEpoch
         || expected.attachmentId !== attachment.id || expected.sandboxId !== attachment.sandboxId || expected.mountPath !== attachment.mountPath
-        || (!deletedDetach && !retainedDetachCleanup && !['attached', 'detaching'].includes(attachment.state)) || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.snapshottingAt) {
+        || (!deletedDetach && !historicalDeletedSandboxDetach && !retainedDetachCleanup && !['attached', 'detaching'].includes(attachment.state)) || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.snapshottingAt) {
         return refuse('juicefs_operation_fence_changed', 'the original attachment epoch, host, or checkpoint lease no longer matches');
       }
-      Object.assign(statusPayload, { attachmentId: attachment.id, attachEpoch: attachment.attachEpoch });
+      Object.assign(statusPayload, { attachmentId: attachment.id, attachEpoch: historicalDeletedSandboxDetach ? Number(expected.attachEpoch) : attachment.attachEpoch });
       if (deletedDetach) statusPayload.deletedDetachCleanup = true;
       if (retainedDetachCleanup) statusPayload.retainedDetachCleanup = true;
+      if (historicalDeletedSandboxDetach) Object.assign(statusPayload, { operatorRecovery: true, historicalDeletedSandboxCleanup: true,
+        projectionAttachEpoch, cleanupHostId: host.id, projectionHostId, namespaceFingerprint: fingerprint });
       if (command) {
         if (attachment.operationCommandId !== command.id) return refuse('juicefs_operation_fence_changed', 'another command owns this attachment');
       } else {
@@ -560,8 +572,28 @@ export async function resumeJuicefsOperation(operationId: string) {
         // has never submitted a detach receipt. Only this exact case may issue
         // a first mutation; every already-dispatched operation uses status.
         const [sandbox] = await tx.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes).where(eq(sandboxes.id, attachment.sandboxId)).limit(1);
-        if (expected.reason !== 'sandbox_deleted_without_detach' || !sandbox?.deletedAt) {
+        const ordinaryOrphan = expected.reason === SANDBOX_DELETED_ORPHAN_DETACH;
+        if ((!ordinaryOrphan && !historicalDeletedSandboxDetach) || !sandbox?.deletedAt) {
           return refuse('juicefs_operation_receipt_missing', 'there is no original host receipt to resume');
+        }
+        if (historicalDeletedSandboxDetach) {
+          const [deleteReceipt] = typeof expected.sandboxDeleteCommandId === 'string' ? await tx.select({ id: hostCommands.id, hostId: hostCommands.hostId, payload: hostCommands.payload })
+            .from(hostCommands).where(and(eq(hostCommands.id, expected.sandboxDeleteCommandId), eq(hostCommands.sandboxId, attachment.sandboxId),
+              eq(hostCommands.op, 'sandbox.delete'), eq(hostCommands.status, 'done'))).limit(1).for('update') : [];
+          const [attachReceipt] = typeof expected.historicalAttachOperationId === 'string' ? await tx.select().from(juicefsVolumeOperations)
+            .where(and(eq(juicefsVolumeOperations.id, expected.historicalAttachOperationId), eq(juicefsVolumeOperations.orgId, operation.orgId),
+              eq(juicefsVolumeOperations.volumeId, volume.id), eq(juicefsVolumeOperations.attachmentId, attachment.id),
+              eq(juicefsVolumeOperations.hostId, host.id), eq(juicefsVolumeOperations.kind, 'attach'),
+              eq(juicefsVolumeOperations.state, 'succeeded'))).limit(1).for('update') : [];
+          const deletePayload = (deleteReceipt?.payload ?? {}) as Record<string, unknown>;
+          const attachExpected = (attachReceipt?.expected ?? {}) as Record<string, unknown>;
+          if (!deleteReceipt || deleteReceipt.hostId !== expected.sandboxDeleteHostId || deletePayload.sandboxId !== attachment.sandboxId
+            || expected.cleanupHostId !== host.id || projectionHostId !== attachment.hostId
+            || !attachReceipt || attachExpected.attachmentId !== attachment.id || attachExpected.sandboxId !== attachment.sandboxId
+            || attachExpected.mountPath !== attachment.mountPath || String(attachExpected.volumeGeneration) !== String(volume.generation)
+            || String(attachExpected.attachEpoch) !== String(expected.attachEpoch) || expected.namespaceFingerprint !== fingerprint) {
+            return refuse('juicefs_operation_fence_changed', 'historical sandbox-delete cleanup authority no longer matches');
+          }
         }
         const [owner] = attachment.operationCommandId ? await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations)
           .where(and(eq(juicefsVolumeOperations.commandId, attachment.operationCommandId),
@@ -572,7 +604,8 @@ export async function resumeJuicefsOperation(operationId: string) {
           operationId: operation.id, operatorRecovery: true, organizationId: operation.orgId, volumeId: volume.id,
           sandboxId: attachment.sandboxId, attachmentId: attachment.id, mountPath: attachment.mountPath,
           quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota,
-          volumeGeneration: volume.generation, attachEpoch: attachment.attachEpoch, namespaceFingerprint: fingerprint,
+          volumeGeneration: volume.generation, attachEpoch: historicalDeletedSandboxDetach ? Number(expected.attachEpoch) : attachment.attachEpoch, namespaceFingerprint: fingerprint,
+          ...(historicalDeletedSandboxDetach ? { historicalDeletedSandboxCleanup: true, projectionAttachEpoch, cleanupHostId: host.id, projectionHostId } : {}),
         };
       }
     } else if (operation.kind === 'delete') {
@@ -599,9 +632,9 @@ export async function resumeJuicefsOperation(operationId: string) {
       .where(and(eq(juicefsVolumeOperations.id, operation.id), eq(juicefsVolumeOperations.state, operation.state))).returning();
     if (!updated) return refuse('juicefs_operation_fence_changed', 'operation changed during recovery admission');
     if (attachment) {
-      const applied = await tx.update(volumeAttachments).set({ state: deletedCheckpointWriter || deletedDetach || retainedDetachCleanup ? 'detached' : checkpointResume ? 'attached' : 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() })
-        .where(and(eq(volumeAttachments.id, attachment.id), eq(volumeAttachments.attachEpoch, attachment.attachEpoch),
-          eq(volumeAttachments.hostId, host.id), deletedCheckpointWriter || deletedDetach || retainedDetachCleanup ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
+      const applied = await tx.update(volumeAttachments).set({ state: deletedCheckpointWriter || deletedDetach || historicalDeletedSandboxDetach || retainedDetachCleanup ? 'detached' : checkpointResume ? 'attached' : 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() })
+        .where(and(eq(volumeAttachments.id, attachment.id), eq(volumeAttachments.attachEpoch, projectionAttachEpoch),
+          eq(volumeAttachments.hostId, historicalDeletedSandboxDetach ? projectionHostId! : host.id), deletedCheckpointWriter || deletedDetach || historicalDeletedSandboxDetach || retainedDetachCleanup ? sql`${volumeAttachments.detachedAt} IS NOT NULL` : isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
       if (applied.length !== 1) return refuse('juicefs_operation_fence_changed', 'attachment changed during recovery admission');
     }
     if (checkpointResume) {
@@ -635,14 +668,106 @@ export async function resumeManualCheckpointCancellation(checkpointId: string): 
 /** Sandbox deletion already requested host cleanup. Continue only synthetic
  * orphan-detach records that have never been dispatched; a real manual host
  * receipt still requires the explicit operator path above. */
+const SANDBOX_DELETED_ORPHAN_DETACH = 'sandbox_deleted_without_detach';
+const SANDBOX_DELETED_HISTORICAL_DETACH = 'sandbox_deleted_historical_attachment';
+
+/**
+ * A completed sandbox delete is authority to clean a JuiceFS export even
+ * after the attachment projection was already tombstoned.  This is distinct
+ * from the ordinary delete residue path: its only admissible evidence is the
+ * original completed sandbox.delete plus exactly one successful attach
+ * operation for this attachment's current historical host and epoch.
+ */
+async function mintHistoricalDeletedSandboxDetachOperations(limit: number): Promise<void> {
+  const candidates = await db.select({ id: volumeAttachments.id, volumeId: volumeAttachments.volumeId, orgId: volumes.orgId }).from(volumeAttachments)
+    .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
+    .innerJoin(sandboxes, eq(sandboxes.id, volumeAttachments.sandboxId))
+    .where(and(eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.state, 'detached'),
+      sql`${volumeAttachments.detachedAt} IS NOT NULL`, isNull(volumeAttachments.checkpointLeaseId),
+      isNull(volumeAttachments.quotaRepairLeaseId), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+      isNull(volumes.snapshottingAt), sql`${sandboxes.deletedAt} IS NOT NULL`,
+      sql`NOT EXISTS (SELECT 1 FROM juicefs_volume_operations prior
+        WHERE prior.org_id = ${volumes.orgId} AND prior.volume_id = ${volumeAttachments.volumeId}
+          AND prior.attachment_id = ${volumeAttachments.id}
+          AND prior.kind = 'detach' AND (prior.expected->>'projectionAttachEpoch' = ${volumeAttachments.attachEpoch}::text
+            OR prior.expected->>'attachEpoch' = ${volumeAttachments.attachEpoch}::text))`,
+      sql`EXISTS (SELECT 1 FROM juicefs_volume_operations attached
+        WHERE attached.org_id = ${volumes.orgId} AND attached.volume_id = ${volumeAttachments.volumeId}
+          AND attached.attachment_id = ${volumeAttachments.id}
+          AND attached.kind = 'attach' AND attached.state = 'succeeded'
+          AND attached.expected->>'attachmentId' = ${volumeAttachments.id}
+          AND attached.expected->>'sandboxId' = ${volumeAttachments.sandboxId}
+          AND attached.expected->>'mountPath' = ${volumeAttachments.mountPath}
+          AND attached.expected->>'volumeGeneration' = ${volumes.generation}::text)`))
+    .orderBy(volumeAttachments.updatedAt).limit(Math.max(0, Math.min(limit, 50)));
+  for (const candidate of candidates) {
+    await db.transaction(async (tx) => {
+      await lockJuicefsVolumeOrgInTransaction(tx, candidate.orgId);
+      const [volume] = await tx.select().from(volumes).where(and(eq(volumes.id, candidate.volumeId), eq(volumes.orgId, candidate.orgId), eq(volumes.driver, 'juicefs'))).limit(1).for('update');
+      if (!volume) return;
+      const [attachment] = await tx.select().from(volumeAttachments).where(and(eq(volumeAttachments.id, candidate.id), eq(volumeAttachments.volumeId, volume.id))).limit(1).for('update');
+      if (!attachment || !attachment.hostId) return;
+      const [sandbox] = await tx.select().from(sandboxes).where(and(eq(sandboxes.id, attachment.sandboxId), eq(sandboxes.orgId, volume.orgId))).limit(1).for('update');
+      if (!sandbox || !sandbox.deletedAt || attachment.driver !== 'juicefs' || attachment.state !== 'detached' || !attachment.detachedAt
+        || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.driver !== 'juicefs' || volume.deletedAt || volume.snapshottingAt) return;
+
+      const deleteCommands = await tx.select({ id: hostCommands.id, hostId: hostCommands.hostId, payload: hostCommands.payload })
+        .from(hostCommands).where(and(eq(hostCommands.sandboxId, sandbox.id), eq(hostCommands.op, 'sandbox.delete'), eq(hostCommands.status, 'done')))
+        .orderBy(asc(hostCommands.createdAt)).limit(1).for('update');
+      const deleteCommand = deleteCommands.length === 1 && (deleteCommands[0].payload as Record<string, unknown> | null)?.sandboxId === sandbox.id
+        ? deleteCommands[0] : null;
+      if (!deleteCommand) return;
+
+      const successfulAttaches = await tx.select().from(juicefsVolumeOperations).where(and(
+        eq(juicefsVolumeOperations.orgId, volume.orgId), eq(juicefsVolumeOperations.volumeId, volume.id),
+        eq(juicefsVolumeOperations.attachmentId, attachment.id),
+        eq(juicefsVolumeOperations.kind, 'attach'), eq(juicefsVolumeOperations.state, 'succeeded'),
+      )).limit(2).for('update');
+      const attachOperation = successfulAttaches.length === 1 ? successfulAttaches[0] : null;
+      const attachExpected = (attachOperation?.expected ?? {}) as Record<string, unknown>;
+      if (!attachOperation || !attachOperation.hostId || attachExpected.attachmentId !== attachment.id || attachExpected.sandboxId !== sandbox.id
+        || attachExpected.mountPath !== attachment.mountPath || String(attachExpected.volumeGeneration) !== String(volume.generation)
+        || !Number.isSafeInteger(Number(attachExpected.attachEpoch)) || Number(attachExpected.attachEpoch) <= 0) return;
+      const cleanupAttachEpoch = Number(attachExpected.attachEpoch);
+
+      const [existingDetach] = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+        eq(juicefsVolumeOperations.orgId, volume.orgId), eq(juicefsVolumeOperations.volumeId, volume.id),
+        eq(juicefsVolumeOperations.attachmentId, attachment.id),
+        eq(juicefsVolumeOperations.kind, 'detach'), or(
+          sql`${juicefsVolumeOperations.expected}->>'projectionAttachEpoch' = ${String(attachment.attachEpoch)}`,
+          sql`${juicefsVolumeOperations.expected}->>'attachEpoch' = ${String(attachment.attachEpoch)}`,
+        ),
+      )).limit(1).for('update');
+      if (existingDetach) return;
+
+      const request = { volumeId: volume.id, sandboxId: sandbox.id, mountPath: attachment.mountPath };
+      const idempotencyKey = `sandbox-deleted-historical:${attachment.id}:${attachment.attachEpoch}`;
+      await tx.insert(juicefsVolumeOperations).values({
+        id: ulid(), orgId: volume.orgId, volumeId: volume.id, attachmentId: attachment.id, hostId: attachOperation.hostId,
+        kind: 'detach', idempotencyKey, requestHash: sha256hex(canonicalJson(request)), state: 'uncertain', manualRequiredAt: new Date(),
+        expected: { ...request, attachmentId: attachment.id, volumeGeneration: volume.generation, attachEpoch: cleanupAttachEpoch,
+          projectionAttachEpoch: attachment.attachEpoch,
+          namespaceFingerprint: volume.storageConfigFingerprint, reason: SANDBOX_DELETED_HISTORICAL_DETACH,
+          sandboxDeleteCommandId: deleteCommand.id, sandboxDeleteHostId: deleteCommand.hostId, historicalAttachOperationId: attachOperation.id,
+          cleanupHostId: attachOperation.hostId, projectionHostId: attachment.hostId },
+        error: 'sandbox deleted after attachment was already detached; awaiting historical host export cleanup',
+      }).onConflictDoNothing();
+    });
+  }
+}
+
 export async function dispatchDeletedSandboxJuicefsDetaches(limit = 20): Promise<number> {
+  await mintHistoricalDeletedSandboxDetachOperations(limit);
   const candidates = await db.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations)
     .innerJoin(volumeAttachments, eq(volumeAttachments.id, juicefsVolumeOperations.attachmentId))
     .innerJoin(sandboxes, eq(sandboxes.id, volumeAttachments.sandboxId))
     .where(and(eq(juicefsVolumeOperations.kind, 'detach'), eq(juicefsVolumeOperations.state, 'uncertain'),
-      isNull(juicefsVolumeOperations.commandId), isNull(volumeAttachments.detachedAt), isNull(volumeAttachments.checkpointLeaseId),
-      sql`${sandboxes.deletedAt} IS NOT NULL`,
-      sql`${juicefsVolumeOperations.expected}->>'reason' = 'sandbox_deleted_without_detach'`))
+      isNull(juicefsVolumeOperations.commandId), isNull(volumeAttachments.checkpointLeaseId), sql`${sandboxes.deletedAt} IS NOT NULL`,
+      or(
+        and(isNull(volumeAttachments.detachedAt), sql`${juicefsVolumeOperations.expected}->>'reason' = ${SANDBOX_DELETED_ORPHAN_DETACH}`),
+        and(sql`${volumeAttachments.detachedAt} IS NOT NULL`, eq(volumeAttachments.state, 'detached'),
+          sql`${juicefsVolumeOperations.expected}->>'reason' = ${SANDBOX_DELETED_HISTORICAL_DETACH}`),
+      )))
     .orderBy(juicefsVolumeOperations.updatedAt).limit(Math.max(0, Math.min(limit, 50)));
   let dispatched = 0;
   for (const candidate of candidates) {
