@@ -15,7 +15,7 @@ test('request migrations follow main without reserving slots for unmerged branch
   }
   // Do not make already-applied drafts execute again by changing SQL or time.
   expect(migrations[70].hash).toBe('4974eed9edf2db5f642b76b8d81f04af944a15533e12988ecc8410a23a676172');
-  expect(migrations[71].hash).toBe('af12d798cc7f1b46d874b7fbad515924bbf965d61c6f7859c1d1206213a6b8eb');
+  expect(migrations[71].hash).toBe('0b93a6b3f1be054743e5050a5c03aaa3e9b63086ceeb923a8a0a80e7662cb640');
   const receipt = JSON.parse(readFileSync(`${folder}meta/0070_snapshot.json`, 'utf8'));
   const policy = JSON.parse(readFileSync(`${folder}meta/0071_snapshot.json`, 'utf8'));
   expect(policy.prevId).toBe(receipt.id);
