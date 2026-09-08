@@ -67,6 +67,8 @@ export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
 // Set by the host edge on every response it generates itself (apps/edge/src/verdict.ts).
 export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
+/** Positive edge protocol proof required before HTTP request metering. */
+export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
@@ -927,13 +929,10 @@ export function forwardOverTcp(opts: {
       });
       headersDone = true;
       resolved = true;
-      // The edge answered. Its own verdicts (no such sandbox, token required,
-      // upstream unreachable, …) are marked; anything else came from the
-      // sandbox — including a 404 or 500 the customer's app chose to send.
-      // A verdict is a 4xx/5xx the edge wrote itself. The edge also strips this
-      // header from what the sandbox sends back, but a 2xx/3xx is the sandbox's
-      // answer whatever headers it carries — it counts.
-      if (status < 400 || !respHeaders.has(EDGE_VERDICT_HEADER)) opts.onServed?.();
+      // Only a current edge can prove a guest answered. Old edges have no marker:
+      // preserve their response but never bill an ambiguous reply (including a
+      // genuine guest 502). The edge strips guest-forged markers before stamping.
+      if (respHeaders.get(EDGE_SERVED_HEADER) === '1') opts.onServed?.();
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {

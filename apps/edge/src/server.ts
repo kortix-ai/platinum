@@ -8,7 +8,7 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
+import { edgeVerdict, isEdgeOnlyResponseHeader, EDGE_SERVED_HEADER } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
@@ -454,6 +454,9 @@ async function forwardViaRawSocket(opts: {
       });
       headersDone = true;
       resolved = true;
+      // Only this proxy has established that the response came from the guest.
+      // Strip any guest forgery above, then stamp the reserved protocol marker.
+      respHeaders.set(EDGE_SERVED_HEADER, '1');
       resolve(new Response(body, { status, headers: respHeaders }));
       if (!chunked && identityRemaining === 0) {
         try { bodyController?.close(); } catch {}

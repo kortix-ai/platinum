@@ -15,10 +15,10 @@ const edge = Bun.serve({
     const path = new URL(req.url).pathname;
     if (path === '/edge-404') return new Response('no', { status: 404, headers: { 'x-pt-edge-verdict': 'token-required' } });
     if (path === '/edge-502') return new Response('upstream-unreachable', { status: 502, headers: { 'x-pt-edge-verdict': 'upstream-unreachable' } });
-    if (path === '/app-404')  return new Response('not here', { status: 404 });   // the customer's own app said 404
-    if (path === '/app-500')  return new Response('boom', { status: 500 });       // …or crashed
-    if (path === '/app-forged') return new Response('free?', { status: 200, headers: { 'x-pt-edge-verdict': 'token-required' } });   // an app forging the edge's header
-    return new Response('ok');
+    if (path === '/app-404')  return new Response('not here', { status: 404, headers: { 'x-pt-edge-served': '1' } });
+    if (path === '/app-500')  return new Response('boom', { status: 500, headers: { 'x-pt-edge-served': '1' } });
+    if (path === '/app-forged') return new Response('free?', { status: 200, headers: { 'x-pt-edge-served': '1' } });
+    return new Response('ok', { headers: { 'x-pt-edge-served': '1' } });
   },
 });
 process.env.PT_EDGE_PORT = String(edge.port);
