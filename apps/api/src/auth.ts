@@ -240,53 +240,6 @@ export async function authenticate(token: string | undefined, laneHint: AuthLane
   return withAuthSlot(lane, () => authenticateInner(token));
 }
 
-/**
- * WHY A BOOTSTRAP TOKEN WAS REFUSED, for the operator staring at a crash-loop.
- *
- * A host bootstrap token is single-use and short-lived, and authenticateInner
- * collapses unknown / already-used / expired into one `null` — which the auth
- * middleware renders as a bare `401 unauthorized`. That is the whole message a
- * host-agent gets, and it prints it once per restart forever:
- *
- *   ALERT where=register err=status=401 body={"error":"unauthorized"}
- *
- * There IS a good message for this situation — bootstrapClaimDenied's 409
- * explains that the host already holds a key and tells you to revoke it and
- * re-run the installer — but it lives in the /register HANDLER, and a consumed
- * token never authenticates, so it never gets there. Observed on a real host
- * whose api-key file was gone and whose install token had long since been
- * used: an unbounded restart loop with nothing anywhere saying "mint a new
- * token".
- *
- * Distinguishing these does not weaken anything. All three answers require the
- * caller to already hold the exact token, which is a 128-bit secret; knowing it
- * is spent tells an attacker who has it nothing they cannot already see by
- * using it. The value is entirely on the operator's side.
- */
-export type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
-
-export async function classifyBootstrapToken(token: string): Promise<BootstrapRejection | null> {
-  if (!token.startsWith('htok_')) return null;
-  let row: { usedAt: Date | null; expiresAt: Date } | undefined;
-  try {
-    const tokenHash = await sha256Hex(token);
-    [row] = await db.select({ usedAt: hostBootstrapTokens.usedAt, expiresAt: hostBootstrapTokens.expiresAt })
-      .from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
-  } catch {
-    return null;                       // a lookup failure must not invent a reason
-  }
-  if (!row) {
-    return { reason: 'unknown', hint: 'this bootstrap token is not recognised — mint a fresh one from the admin panel (Hosts → Add host) and re-run the installer' };
-  }
-  if (row.usedAt) {
-    return { reason: 'used', hint: 'this bootstrap token was already used to register a host and is single-use. If this host lost its credential, revoke its api key (or delete the host) and re-run the installer with a NEW token from Hosts → Add host' };
-  }
-  if (row.expiresAt.getTime() < Date.now()) {
-    return { reason: 'expired', hint: `this bootstrap token expired at ${row.expiresAt.toISOString()} — mint a fresh one from Hosts → Add host and re-run the installer` };
-  }
-  return null;                          // valid; the refusal came from somewhere else
-}
-
 async function authenticateInner(token: string): Promise<AuthCtx | null> {
   // Host bootstrap tokens (`htok_…`). Single-use, short-lived, minted by an
   // admin so a new sandbox host can self-register without the operator
