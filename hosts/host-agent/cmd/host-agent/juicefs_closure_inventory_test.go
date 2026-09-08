@@ -220,8 +220,16 @@ func juicefsClosureCanonicalService() juicefsClosureService {
 // the agent thread in D state forever. The scan must give up and fail the proof.
 func TestJuiceFSClosureInventoryFailsClosedWhenAProcessReadBlocks(t *testing.T) {
 	juicefsClosureProcFixture(t, "guardian", "stuck")
-	juicefsClosureShortReadBound(t, 20*time.Millisecond)
+	// Long enough that the four healthy PIDs cannot trip the bound on a loaded
+	// -race runner (a spurious timeout on the /proc listing fails the scan with
+	// an error that does not wrap the sentinel), short enough to stay quick.
+	juicefsClosureShortReadBound(t, 250*time.Millisecond)
 	prompt := juicefsClosureInventoryRead
+	// Released at cleanup, which runs before the fixture restores the readers,
+	// so the abandoned reader is not left parked for the life of the binary. It
+	// is still unjoinable: it holds the reader snapshot taken before it was
+	// spawned and touches no package state, which is what keeps it race-free
+	// once the fixture reassigns the stubs underneath it.
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	juicefsClosureInventoryRead = func(path string) ([]byte, error) {
