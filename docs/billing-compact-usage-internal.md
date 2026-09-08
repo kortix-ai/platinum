@@ -221,8 +221,34 @@ Acceptance thresholds were fixed **before** the design was chosen.
 |---|---|---|
 | T1 inserts per cycle | >= 10x fewer | 910 -> 0 in steady state |
 | T2 steady-state rows bounded | must not grow with cycles | 805 opened in cycle 1, **0 added over the next 24** |
+| T3 readers | none >2x baseline p95; the two worst must improve | see below |
 | T4 settlement p95 | <= 208 ms | 129.5 ms in `dual` (baseline `events`: 138.8 ms) |
 | T6 updates stay HOT | >= 95% | **99.8%** (17,672 of 17,710) |
+
+T3 needs its own measurement, because the obvious one is worthless: the rig's
+segments cover about an hour while its raw rows cover days, so timing "with the
+boundary set" would compare a multi-day raw scan against an hour of segments and
+flatter the new code for the wrong reason.
+
+Instead a synthetic compact history was built covering the SAME 30-day window as
+the raw rows, for the same fleet, and the two representations were timed head to
+head on identical questions — 3,888,000 raw rows against 2,400 segments, a ratio
+of 1620:1.
+
+| 30-day question | raw rows | segments |
+|---|---|---|
+| org rollup by size class | p50 2,784 ms / p95 10,612 ms | **p50 1.0 ms / p95 2.2 ms** |
+| by-sandbox, top 200 | p50 1,119 ms / p95 1,640 ms | **p50 2.3 ms / p95 2.8 ms** |
+
+The raw side of that fixture is sampled at one row per ten minutes rather than
+per minute, so it UNDERSTATES a real fleet's raw cost by about 10x. The
+comparison is therefore conservative in the compact side's favour, and the real
+gap is larger.
+
+With the boundary UNSET — the state every deploy of this change is in — the
+readers are byte-identical to what they were, verified by reconstructing the old
+fragment and diffing totals: identical to the micro-dollar. So T3 has no
+regression risk on deploy day; the numbers above are what the cutover buys.
 
 Parity over a 10-cycle dual window was exact to the micro-dollar across
 cpu-seconds, GiB-seconds of RAM, GiB-seconds of storage and money, and matched

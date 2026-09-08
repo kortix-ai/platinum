@@ -292,6 +292,11 @@ dbTest('the summary is bounded-cardinality totals, never a per-org series', asyn
   const s = await reconcileSummary(db);
   expect(Object.keys(s).sort()).toEqual([
     'accrualLedgerMismatches', 'accrualOverDebited', 'accrualPeriodsChecked',
+    // The compact-usage gate. Counts only: the per-(org, period) drift rows and
+    // the invariant breaches behind them are available from reconcileSegments,
+    // and putting them here would make the summary grow with the fleet -- the
+    // exact thing this test exists to prevent.
+    'segmentDrift', 'segmentInvariantBreaches', 'segmentPeriodsChecked',
     'walletDriftAbsMicros', 'walletsChecked', 'walletsMismatched', 'walletsUnbacked',
   ]);
   for (const v of Object.values(s)) expect(Number.isFinite(v)).toBe(true);
