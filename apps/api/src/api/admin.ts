@@ -29,6 +29,7 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
+import { usageEvents } from '../usageSource';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
@@ -833,7 +834,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
              SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                       ELSE quantity * unit_price_micros END)::bigint AS micros_total
-      FROM billing_events
+      FROM ${usageEvents} usage_events
       WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));

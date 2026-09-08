@@ -56,11 +56,12 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
-import { flushRequestUsage } from './requestMeter';
+import { drainRequestUsage, startRequestMeter } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
+import { usageEvents } from './usageSource';
 import { isOverLimit } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
@@ -2023,7 +2024,7 @@ app.get('/metrics', async (c) => {
       -- reader in billing.ts applies.
       (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                                 ELSE quantity * unit_price_micros END), 0)::bigint
-         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
+         FROM ${usageEvents} usage_events WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
       (SELECT COALESCE(SUM(usage_bytes), 0)::bigint
          FROM ${volumesT} WHERE driver = 'object_fuse' AND deleted_at IS NULL) AS shared_volume_used_bytes,
       (SELECT COALESCE(SUM(bytes), 0)::bigint
@@ -2627,6 +2628,7 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+startRequestMeter();
 // Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
 // path aren't wired — flipping that flag today would silently allow unbounded
 // negative balances and 402 every new signup. See src/billingGuard.ts.
@@ -3200,12 +3202,9 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
-  // Flush the REQUEST METER too. It lives in memory and the billing sampler
-  // writes it every 60 s; without this every blue-green swap threw away up to
-  // a minute of billable requests — on a day with a dozen deploys (2026-09-05)
-  // that is a dozen silent gaps in sandbox.requests. Same place as the audit
-  // flush: after the drain, before the pool closes.
-  try { await flushRequestUsage(); } catch {}
+  // Stop metering admission, join any running flush, and drain with a hard deadline.
+  // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
+  await drainRequestUsage(5_000);
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}
