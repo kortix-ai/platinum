@@ -935,7 +935,7 @@ export function forwardOverTcp(opts: {
       // preserve their response but never bill an ambiguous reply (including a
       // genuine guest 502). The edge strips guest-forged markers before stamping.
       if (respHeaders.get(EDGE_SERVED_HEADER) === '1') opts.onServed?.();
-      else ambiguousLegacyEdgeResponses++;
+      else if (!respHeaders.has(EDGE_VERDICT_HEADER)) ambiguousLegacyEdgeResponses++;
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {

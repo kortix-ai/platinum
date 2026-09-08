@@ -89,7 +89,7 @@ import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import { sharedVolumeS3Cfg } from './sharedVolumeStorage';
 import {
-  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
+  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
@@ -2074,6 +2074,7 @@ app.get('/metrics', async (c) => {
   // behind a 30s cache so the monitoring cost stops scaling with the scrape
   // rate; see that module for what it no longer computes and why.
   const meter = requestMeterDiagnostics();
+  const proxyMeter = sandboxProxyMeteringDiagnostics();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2336,6 +2337,9 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_request_meter_admissions_total counter`,
     `platinum_request_meter_admissions_total{outcome="attempted"} ${meter.attempts}`,
     `platinum_request_meter_admissions_total{outcome="rejected"} ${meter.rejected}`,
+    `# HELP platinum_request_meter_legacy_edge_responses_total Unmarked or invalid edge replies skipped during compatibility rollout.`,
+    `# TYPE platinum_request_meter_legacy_edge_responses_total counter`,
+    `platinum_request_meter_legacy_edge_responses_total ${proxyMeter.ambiguousLegacyEdgeResponses}`,
     `# HELP platinum_spend_gate_entries Cached spend-limit verdicts, how many are blocking, and how many are too old or from another period to serve.`,
     `# TYPE platinum_spend_gate_entries gauge`,
     `platinum_spend_gate_entries{scope="org",state="cached"} ${orgGate.entries}`,
