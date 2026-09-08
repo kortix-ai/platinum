@@ -1,0 +1,246 @@
+# Compact billing usage — internal notes
+
+Internal. Not published to the docs site, its search index, `/llms*.txt` or the
+Ask-AI corpus (see `apps/web/docs-site-exclude.txt`).
+
+## The problem
+
+`billing_events` gets one immutable row per resource dimension per sandbox per
+60-second cycle. Row count is therefore a function of **time**, not of activity:
+a fleet that does nothing at all still writes rows at a constant rate, and a
+stopped sandbox whose disk has not changed in a month writes 1,440 rows a day
+saying so.
+
+Measured on an isolated rig seeded to 700 sandboxes (105 running, 595 stopped
+with disks) — the shape a real fleet has:
+
+| | measured |
+|---|---|
+| rows per cycle | 910 (105 x cpu+ram, 700 x storage) |
+| rows per day | 1,310,400 |
+| bytes per day | ~434 MB heap + indexes |
+| one org, 30-day rollup | 310 ms, 83,538 shared buffers (~650 MB of I/O) to return 3 rows |
+
+Every read is a scan over that, which is why the two worst reader shapes were
+already at 616 ms p95 on 3.9 M rows.
+
+## The representation
+
+`billing_usage_segments`. One open row per **(sandbox, resource)**, extended in
+place by every settlement, closed at every billing discontinuity.
+
+`bill_state` names the resource — `'compute'` (cpu+ram) or `'storage'` — and NOT
+a lifecycle state. This is the one structural decision worth defending: compute
+and storage are billed against two independent watermarks that legitimately
+diverge (a stopped sandbox bills storage and no compute; on resume compute
+restarts from `max(anchor, started_at)` while storage restarts from its own
+anchor). One row covering both cannot be uniform for both at once, so
+apportioning it would be arithmetic over a span that was never true of either.
+A running sandbox therefore has two open rows; a stopped one has one; and a disk
+that is stopped and started repeatedly stays a single row across all of it,
+which is the dominant population.
+
+### The contract
+
+Quantities are accumulated by the settlements that moved the watermark. The span
+is metadata. Apportioning a segment across a window is exact only if accrual was
+uniform across it, so the writer closes at every discontinuity: stop, resume
+whose base moved, resize, price change, month rollover, flag change, terminal
+flush, re-anchor, and an interval that hit `MAX_SAMPLE_SECS`.
+
+That last one is the discontinuity with no other signal — a control-plane outage
+longer than the cap bills less wall-clock than it spans, and no state change
+marks it. A capped settlement is isolated into its own segment, opened and closed
+by that one settlement.
+
+Apportionment is **by span**:
+
+```
+effective_end = COALESCE(ended_at, settled_through)     -- never now()
+span          = effective_end - started_at
+share         = overlap / span
+```
+
+and `billed_secs` is a two-sided **uniformity bound**, not an equality:
+
+```
+uniform  iff  span > 0
+         and  close_reason is not 'cap'
+         and  0 <= span - billed_secs <= settle_count
+```
+
+A row failing it is attributed wholesale at `effective_end`, exactly the way a
+raw row is attributed wholesale at its `ts`.
+
+### Why a bound and not an equality
+
+`boundedSecs` floors each interval to whole seconds while the watermark advances
+to the full sample instant, so **every settlement discards a sub-second
+remainder**. A segment fed by N settlements is therefore short of its span by up
+to N seconds, and the equality the original schema comment asserted
+(`billed_secs == ended_at - started_at`) would have failed on every segment ever
+written.
+
+This is a real, pre-existing under-bill and it makes charges mildly
+cadence-dependent. **Fixing it would raise every customer's bill, so it is a
+pricing decision and is deliberately not made here.** The size of it depends on
+how long a sweep takes and should be measured from existing rows rather than
+quoted from a formula.
+
+Apportioning by span rather than by `billed_secs` means this representation
+neither depends on that behaviour nor entrenches it: change the watermark advance
+later and the bound simply tightens toward zero. Apportioning by `billed_secs`
+would have been strictly worse — the shares would sum to more than one, so every
+window would report seconds that were never billed.
+
+Two writer invariants the bound rests on are CHECK constraints, because they
+cannot be verified by reading the writer later:
+
+- `ended_at IS NULL OR ended_at = settled_through` — a segment ends where it last
+  **billed**, never at the instant something was noticed. Closing at the event
+  instant stretches the span over unbilled seconds and leaves the next segment
+  starting before its own first base, which passes a one-sided bound while
+  apportioning at several times the true rate.
+- `billed_secs <= span` — a theorem under continuity, so a violation is proof the
+  continuity rule was broken.
+
+## Exactly-once
+
+Segments are written only by the transaction that won the watermark
+compare-and-swap, so exactly-once is inherited rather than re-argued. A losing
+settlement writes no rows, no accrual and no segment. A retry after an unknown
+COMMIT re-reads the watermark, finds it moved, matches zero rows and writes
+nothing.
+
+The insert carries **no** `ON CONFLICT DO NOTHING`, against what the table
+comment originally required. Under that fence a duplicate cannot happen, so if
+one does it is a fence bug — and `DO NOTHING` would respond by keeping the
+watermark advance while discarding the evidence, leaving the watermark past
+seconds recorded in no segment. Raising rolls the batch back, which the sampler
+already treats as billed-next-cycle. The two unique indexes and the row-count
+assertions exist to turn a fence bug into a rollback instead of a corruption.
+
+Segment version is derived from the fence: a settlement bumps `open_ver` exactly
+once under a claim it had to win and opens at most one segment per resource, so
+`(won open_ver, resource)` is unique per sandbox by construction. `MAX(version)+1`
+would have been read-then-write with no atomicity — the same defect the watermark
+was introduced to fix.
+
+## Storage and churn — stated honestly
+
+Row growth becomes activity-driven. Update churn does **not** disappear: every
+settlement is an UPDATE, so a mostly-stopped fleet still does roughly one update
+per open row per cycle. That is the same order as the rows it replaces. What
+changes is where the tuple versions go.
+
+None of the accumulated columns is indexed, so the update is HOT-eligible — but
+HOT also needs free space on the same page. At the default fillfactor of 100 a
+freshly filled page has none and the first update of every row goes off-page:
+non-HOT, new index entries, heap growth that scales with cycles. That is exactly
+the time-driven growth this table exists to remove, reintroduced by a default.
+Hence `fillfactor = 50`, applied while the table is empty so it governs every
+page from the first.
+
+**No index may ever include `settled_through`, `settle_count`, `billed_secs`, or
+any accumulated column** — not as a key, not as an INCLUDE, not as a
+partial-index predicate. Indexing one of them turns every settlement update
+non-HOT.
+
+This does not claim constant storage. It claims: rows stop being a function of
+time, and the per-cycle updates stay on-page. Both are measured below.
+
+## Modes and rollout
+
+`billing.write_mode` is unchanged: `disabled | events | dual | accumulators`, and
+the default stays `events`. `billing.compact_read_from` (C) is the coverage
+boundary and defaults to unset, so **deploying this changes no write and no
+read.**
+
+1. `dual` — both representations written, segments read by nobody. Parity is
+   exact, not within a tolerance, because segment quantities are folded from the
+   very rows the same transaction inserts rather than re-metered from the shape.
+2. Cutover — sets C. One transaction, one clock: close every open segment (which
+   puts them all below C), bump every `open_ver` (so anything in flight loses its
+   claim and retries above C), record C. Preconditions are checked and reported
+   as a list.
+3. `accumulators` — the per-minute rows stop.
+
+Rollback: while C is set and the mode is `dual`, raw rows are still being
+written, so the boundary can be moved forward again. Once `accumulators` is
+selected that stops being true, which is why it is gated twice.
+
+## Known limitations
+
+- **No fleet version registry.** The cutover proves the *sampler* writes segments
+  (it runs under a single leader lease). The stop and delete flushes run on
+  whichever process served the request, and a process on an older build would, in
+  `accumulators`, advance a watermark while recording the interval neither as a
+  row nor as a segment. Nothing in the database can answer "is every process on
+  the new build". The refusal to select `accumulators` is therefore **narrowed,
+  not removed**: it now gates on C being set and having survived a full deploy
+  window. That age check is a proxy and is documented as one in the refusal text
+  itself. **This is the precise remaining blocker.**
+- **Apportionment is exact only to within one settlement per window edge.** Fine
+  for a usage chart and for an admin P&L that already says "approx". Not fine for
+  a spend limit, which is why every enforcement caller reads `usagePeriod`, whose
+  answer is a SUM over an equality on `period_start` with no arithmetic at all.
+- **A month-boundary segment carries up to one cycle of the previous period's
+  wall-clock in its span.** The 'period' close is lazy — it happens at the first
+  settlement of the new month, at `settled_through`. Charts therefore show up to
+  60 seconds per sandbox in the old period that the invoice counts in the new
+  one. This matches `billing_usage_period_org`, which keys on the settlement
+  instant, so the two agree.
+- **`sandbox.create` rows are still written in every mode**, including
+  `disabled`. They are activity-driven, so they are not the scaling problem, but
+  `billing_events` does not stop growing under `accumulators` — its growth merely
+  stops being a function of time.
+- **No historical backfill.** Raw history stays readable through the boundary
+  split; nothing rewrites it into segments. Shape (`cpu`, `ram_mb`) is not on the
+  raw rows, so a backfill could only approximate `billed_secs` and the segment
+  shape, and its only payoff would be archiving raw rows sooner.
+- **Long-lived snapshots defeat HOT pruning.** A long `pg_dump` or a REPEATABLE
+  READ reporting session blocks in-page reclamation for its duration and shows as
+  a dead-tuple ramp. It recovers; it is a scheduling concern, not a correctness
+  one.
+- **`billing_usage_segments` is not in `HOT_TABLES`.** It has no writer in the
+  default mode and is empty everywhere, so its indexes ship in the transactional
+  migrator. It must join that list in the change that enables segment writing in
+  production, so later indexes are routed to the concurrent hand-applied lane.
+
+## Test evidence
+
+All measurements on an isolated single-node rig, its own database, its own
+ports, synthetic tenants only. No production data or credentials were used.
+
+Fixture: 700 sandboxes across 25 orgs, 105 running and 595 stopped-with-disk,
+plus three days of generated history (3,935,750 rows / 1293 MB).
+
+Acceptance thresholds were fixed **before** the design was chosen.
+
+| | threshold | measured |
+|---|---|---|
+| T1 inserts per cycle | >= 10x fewer | 910 -> 0 in steady state |
+| T2 steady-state rows bounded | must not grow with cycles | 805 opened in cycle 1, **0 added over the next 24** |
+| T4 settlement p95 | <= 208 ms | 129.5 ms in `dual` (baseline `events`: 138.8 ms) |
+| T6 updates stay HOT | >= 95% | **99.8%** (17,672 of 17,710) |
+
+Parity over a 10-cycle dual window was exact to the micro-dollar across
+cpu-seconds, GiB-seconds of RAM, GiB-seconds of storage and money, and matched
+the period accumulators as well.
+
+Live invariants over the resulting segments: no misaligned closes, no segment
+billing more than it spans, no `(sandbox, resource)` pair with two open rows, and
+**zero non-uniform segments**.
+
+Unit coverage of the planner is exhaustive against a table of discontinuities,
+including the 899/900/901 cap edge, close-reason precedence, and a deterministic
+200-settlement property fold checking that totals are conserved, that at most one
+segment per resource is ever open, that versions never collide and that the
+uniformity bound holds throughout.
+
+### What the numbers do NOT show
+
+The growth harness ages the fixture backwards to simulate elapsed time, which
+rewrites indexed columns on every segment row. Index growth measured during
+those runs is the harness's own and is not attributable to the writer; only the
+HOT ratio, which is sampled around the sampler call alone, is.

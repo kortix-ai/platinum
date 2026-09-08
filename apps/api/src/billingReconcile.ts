@@ -453,6 +453,127 @@ export async function cashLedgerRows(
 }
 
 /** Bounded-cardinality totals for /metrics. Never per-org series. */
+export type SegmentFinding = {
+  orgId: string;
+  periodStart: string;
+  /**
+   * 'quantity_drift' — the segments and the per-minute rows disagree about how
+   *                    much was used in a period. This must be EXACTLY zero, not
+   *                    within a tolerance: the segment quantities are folded from
+   *                    the very rows the same transaction inserts, never
+   *                    re-metered from the shape, so parity is a tautology while
+   *                    dual-write is on. A difference is a bug in the fold, and
+   *                    it is the one finding that blocks the cutover outright.
+   * 'money_drift'    — the segments' accrued money and the period accumulator
+   *                    disagree. Same argument, same transaction.
+   */
+  kind: 'quantity_drift' | 'money_drift';
+  detail: string;
+};
+
+export type SegmentInvariant = {
+  kind: 'duplicate_open' | 'misaligned_close' | 'billed_over_span' | 'nonuniform';
+  count: number;
+  detail: string;
+};
+
+/**
+ * Does the compact representation say the same thing as the rows it replaces?
+ *
+ * THIS IS THE CUTOVER GATE. Nothing else can answer it: once the per-minute rows
+ * stop, there is no second record to compare against, so the window in which the
+ * question is answerable is exactly the window in which both are being written.
+ *
+ * Scoped to settlements from the first segment onward. Comparing whole periods
+ * would charge the segments with history that predates them and report drift for
+ * every org on the day dual-write is enabled.
+ */
+export async function reconcileSegments(
+  ex: Executor, opts: { limit?: number } = {},
+): Promise<{ checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[] }> {
+  const limit = Math.min(Math.max(1, opts.limit ?? 200), 1000);
+
+  const rows = (await ex.execute(sql`
+    WITH dual_start AS (SELECT min(created_at) AS t FROM billing_usage_segments),
+    seg AS (
+      SELECT org_id, period_start,
+             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
+             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
+        FROM billing_usage_segments GROUP BY 1, 2
+    ),
+    raw AS (
+      -- date_trunc('month', ts) truncates in the SESSION timezone, and the
+      -- writer's period_start is a UTC month start (billingAccumulator.periodStartMs
+      -- uses Date.UTC). On any server not set to UTC the two differ by the
+      -- offset -- measured at +05:30 on a rig, where every single (org, period)
+      -- pair failed to join and the reconciler reported "checked: 0", which
+      -- reads exactly like "nothing is wrong". Pin the zone explicitly.
+      SELECT be.org_id,
+             (date_trunc('month', be.ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS period_start,
+             COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'cpu'), 0)::numeric cpu,
+             COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'ram_gib'), 0)::numeric ram,
+             COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'storage'), 0)::numeric sto,
+             COALESCE(sum(CASE WHEN be.size_class = 'storage'
+                               THEN be.quantity * be.unit_price_micros / 3600.0
+                               ELSE be.quantity * be.unit_price_micros END), 0)::numeric micros
+        FROM billing_events be, dual_start d
+       WHERE be.event_type = 'sandbox.uptime' AND be.ts >= d.t
+       GROUP BY 1, 2
+    )
+    SELECT seg.org_id, seg.period_start::text AS period_start,
+           seg.cpu seg_cpu, raw.cpu raw_cpu, seg.ram seg_ram, raw.ram raw_ram,
+           seg.sto seg_sto, raw.sto raw_sto,
+           seg.micros seg_micros, raw.micros raw_micros
+      FROM seg JOIN raw ON raw.org_id = seg.org_id AND raw.period_start = seg.period_start
+     ORDER BY seg.period_start DESC, seg.org_id
+     LIMIT ${limit}`)) as any as any[];
+
+  const findings: SegmentFinding[] = [];
+  for (const r of rows) {
+    const q: string[] = [];
+    for (const [name, a, b] of [['cpu_secs', r.seg_cpu, r.raw_cpu],
+                                ['ram_gib_secs', r.seg_ram, r.raw_ram],
+                                ['storage_gib_secs', r.seg_sto, r.raw_sto]] as const) {
+      if (Number(a) !== Number(b)) q.push(`${name} segments=${a} rows=${b}`);
+    }
+    if (q.length > 0) {
+      findings.push({ orgId: r.org_id, periodStart: r.period_start, kind: 'quantity_drift', detail: q.join('; ') });
+    }
+    // Money is compared at micro-dollar resolution, which is the column's own
+    // scale. Both sides sum the same un-rounded per-row micros.
+    const segM = Number(r.seg_micros), rawM = Number(r.raw_micros);
+    if (Math.abs(segM - rawM) > 1e-6) {
+      findings.push({ orgId: r.org_id, periodStart: r.period_start, kind: 'money_drift',
+                      detail: `accrued_micros segments=${segM} rows=${rawM}` });
+    }
+  }
+
+  const [inv] = (await ex.execute(sql`
+    SELECT
+      (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
+         WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)::int AS duplicate_open,
+      (SELECT count(*) FROM billing_usage_segments
+        WHERE ended_at IS NOT NULL AND ended_at <> settled_through)::int AS misaligned_close,
+      (SELECT count(*) FROM billing_usage_segments
+        WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))::int AS billed_over_span,
+      (SELECT count(*) FROM billing_usage_segments
+        WHERE close_reason IS DISTINCT FROM 'cap'
+          AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
+              > settle_count)::int AS nonuniform`)) as any as any[];
+
+  const invariants: SegmentInvariant[] = [];
+  const push = (kind: SegmentInvariant['kind'], detail: string) => {
+    const n = Number((inv as any)?.[kind] ?? 0);
+    if (n > 0) invariants.push({ kind, count: n, detail });
+  };
+  push('duplicate_open', 'more than one open segment for a (sandbox, resource); every reader counts both');
+  push('misaligned_close', 'a segment ends somewhere other than its own settled_through, so its span covers seconds it never billed');
+  push('billed_over_span', 'a segment billed more seconds than it spans; apportioning it overstates usage');
+  push('nonuniform', 'a non-capped segment lost wall-clock it never billed; it will be attributed wholesale rather than apportioned');
+
+  return { checked: rows.length, findings, invariants };
+}
+
 export type ReconcileSummary = {
   walletsChecked: number;
   walletsUnbacked: number;
@@ -461,11 +582,15 @@ export type ReconcileSummary = {
   accrualPeriodsChecked: number;
   accrualLedgerMismatches: number;
   accrualOverDebited: number;
+  segmentPeriodsChecked: number;
+  segmentDrift: number;
+  segmentInvariantBreaches: number;
 };
 
 export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> {
   const wallets = await reconcileWallets(ex, { limit: 1000 });
   const accruals = await reconcileAccruals(ex, { limit: 1000 });
+  const segments = await reconcileSegments(ex, { limit: 1000 });
   return {
     walletsChecked: wallets.checked,
     walletsUnbacked: wallets.findings.filter((f) => f.kind === 'unbacked').length,
@@ -474,6 +599,9 @@ export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> 
     accrualPeriodsChecked: accruals.checked,
     accrualLedgerMismatches: accruals.findings.filter((f) => f.kind === 'ledger_mismatch').length,
     accrualOverDebited: accruals.findings.filter((f) => f.kind === 'over_debited').length,
+    segmentPeriodsChecked: segments.checked,
+    segmentDrift: segments.findings.length,
+    segmentInvariantBreaches: segments.invariants.reduce((a, i) => a + i.count, 0),
   };
 }
 
