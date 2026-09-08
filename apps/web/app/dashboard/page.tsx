@@ -4860,6 +4860,9 @@ function UsageHistoryChart({ api, authedAt }) {
   const tickEvery = Math.max(0, Math.floor(data.length / 8));
   const hasData = data.some(d => d.value > 0);
   const widerHint = rangeIdx < USAGE_RANGES.length - 1; // suggest a wider window unless already at max
+  const emptyHint = metric === 'requests'
+    ? 'No external requests were recorded in this window.'
+    : widerHint ? 'No usage recorded in this window — try a wider range.' : 'No usage recorded in this window yet.';
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
@@ -4880,8 +4883,7 @@ function UsageHistoryChart({ api, authedAt }) {
       : !series ? h('div', { className: 'skeleton skel-chart fade-in', style: { width: '100%', height: '100%' } })
       : !hasData ? h('div', { className: 'h-full flex flex-col items-center justify-center gap-1 text-center' },
           h('div', { className: 'text-zinc-400 text-[13px]' }, `No ${m.label.toLowerCase()} usage in the last ${range.key}`),
-          h('div', { className: 'text-zinc-600 text-[12px]' },
-            widerHint ? 'No sandboxes ran in this window — try a wider range.' : 'No usage recorded in this window yet.'),
+          h('div', { className: 'text-zinc-600 text-[12px]' }, emptyHint),
         )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
@@ -5801,7 +5803,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       toast.error(which === 'limit'
         // A 0 hard limit blocks every request while reading as "no limit", so the
         // server refuses to store it.
-        ? 'A limit of $0 is not accepted. Enter an amount above $0, or clear the field to remove the limit.'
+        ? 'A usage limit must be above $0. Enter a positive amount, or clear the field to remove the limit.'
         // A 0 alert is accepted but never fires, so it is not worth storing.
         : 'An alert at $0 never fires. Enter an amount above $0, or clear the field to remove the alert.');
       return;
@@ -6312,6 +6314,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const [sub, setSub] = useState(initialSub || 'overview');
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
+  const [bySandboxErr, setBySandboxErr] = useState('');
   const [err, setErr] = useState('');
   // Bumped whenever the panel below does something that can change whether a card
   // exists (Stripe add-card return, remove). BillingBanners re-checks on it, so
@@ -6329,12 +6332,29 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   useEffect(() => {
     setUsage(null);
     setBySandbox(null);
+    setBySandboxErr('');
+    setErr('');
     if (!canManage) return;
-    api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
+    let alive = true;
+    api.get('/v1/billing/usage').then(data => {
+      if (!alive) return;
+      setUsage(data);
+      setErr('');
+    }).catch(e => {
+      if (alive) setErr(String(e?.message || e));
+    });
+    return () => { alive = false; };
   }, [api, authedAt, canManage]);
   useEffect(() => {
     if (sub !== 'usage' || bySandbox) return;
-    api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
+    let alive = true;
+    setBySandboxErr('');
+    api.get('/v1/billing/usage?group=sandbox&limit=200').then(data => {
+      if (alive) setBySandbox(data);
+    }).catch(e => {
+      if (alive) setBySandboxErr(String(e?.message || e));
+    });
+    return () => { alive = false; };
   }, [api, authedAt, sub, bySandbox]);
 
   // A plain member gets ONE page, not a trimmed copy of the owner's three.
@@ -6461,6 +6481,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     banners,
     tabBar,
     h(UsageHistoryChart, { api, authedAt }),
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'usage totals · last 30 days'),
     h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4' },
       cards.map(([label, v]) =>
         h('div', { key: label, className: 'bg-black px-4 py-3.5' },
@@ -6470,7 +6491,9 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
       ),
     ),
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
-    h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null }),
+    bySandbox?.truncated && h('div', { className: 'text-[11px] text-amber-400/80 mb-2' },
+      'Showing the 200 highest-cost sandboxes in this window.'),
+    h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr }),
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
     h(BillingByEventTable, { byEvent }),
   );
@@ -6483,7 +6506,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 // Per-sandbox cost table — sortable, default cost desc. Driven by
 // GET /v1/billing/usage?group=sandbox. Lets an org see exactly which sandbox
 // burned what, not just the org total.
-function BillingBySandboxTable({ rows }) {
+function BillingBySandboxTable({ rows, error = '' }) {
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
     sandbox_name: r.sandbox_name || null,
@@ -6494,6 +6517,7 @@ function BillingBySandboxTable({ rows }) {
   })), [rows]);
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
+  if (error) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-2' }, error);
   if (rows == null) return h('table', { className: 'w-full data-table text-[12px] mb-2 fade-in' },
     h('tbody', { className: 'divide-y divide-zinc-900' },
       SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)));

@@ -8,16 +8,16 @@ Platinum billing is prepaid. You buy credits, and metered usage draws down the o
 
 ## What is billed
 
-Platinum samples usage every 60 seconds. It prices **vCPU-seconds**, **GiB-seconds of RAM**, and **GiB-hours of disk**. Volumes, snapshots, and GPU attachments are free.
+Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**. When request pricing is enabled, it meters each external request that the sandbox proxy serves. Volumes, snapshots, and GPU attachments are free.
 
 | Sandbox state | CPU | RAM | Disk |
 |---|---|---|---|
-| `running` | billed | billed | billed |
-| `stopped` | — | — | billed |
+| `running` | billed | billed | billed when storage billing is enabled |
+| `stopped` | — | — | billed when storage billing is enabled |
 | `archived` | — | — | — |
 | `deleted` | — | — | — |
 
-Compute charges stop when a sandbox stops. A stopped sandbox costs at most its disk. Set `auto_stop_minutes` ([Sandboxes](sandboxes.md)) to control idle cost.
+Compute charges stop when a sandbox stops. With storage billing enabled, a stopped sandbox costs at most its disk. Set `auto_stop_minutes` ([Sandboxes](sandboxes.md)) to control idle cost.
 
 ## Zero balance
 
@@ -34,7 +34,7 @@ Usage debits the org balance. At **balance ≤ 0**:
 
 New signups get a one-time **$10 trial credit** on the personal org. Later orgs start at $0.
 
-Only owners and admins can buy credits. Any member can read the balance, ledger, limits, and usage.
+Only owners and admins can buy credits. The API lets any member read the balance, ledger, limits, and usage; the dashboard shows members their own cap and spend rather than the organization-wide billing panels.
 
 To add credits:
 
@@ -42,7 +42,7 @@ To add credits:
 2. Pick a credit pack, or enter a custom amount.
 3. Complete the Stripe-hosted checkout.
 
-The balance updates when the payment clears, usually seconds after checkout. There is no API or CLI route to buy credits.
+The balance updates when the payment clears, usually seconds after checkout. The dashboard uses `POST /v1/billing/checkout`; there is no dedicated CLI billing command.
 
 ## Set spend limits
 

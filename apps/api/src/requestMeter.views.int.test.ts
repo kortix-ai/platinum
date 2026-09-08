@@ -43,3 +43,16 @@ dbTest('events, dual and accumulator-only agree across org, sandbox, chart, user
       .toEqual({ ledger: -36, balance: 999_964, accrued: accumulators ? 36 : 0 });
   }
 });
+
+dbTest('a bounded sandbox breakdown states when higher-cost rows were omitted', async () => {
+  const org = await makeOrg(pg!); made.push(org);
+  const older: RequestBatch = { id: `req_view_limit_a_${process.pid}`, sandbox_id: `sbx_view_limit_a_${process.pid}`,
+    org_id: org, user_id: null, ts: hour, from: 0, quantity: 1, unit: 9, rows_enabled: true, accumulators: false, enforced: false };
+  const newer: RequestBatch = { ...older, id: `req_view_limit_b_${process.pid}`, sandbox_id: `sbx_view_limit_b_${process.pid}`, quantity: 2 };
+  expect(await settleRequestBucket(older)).toBe(1);
+  expect(await settleRequestBucket(newer)).toBe(2);
+  const result = await getOrgUsageBySandbox(org, Date.now() - 3_600_000, 1);
+  expect(result).toMatchObject({ truncated: true });
+  expect(result.by_sandbox).toHaveLength(1);
+  expect(result.by_sandbox[0]).toMatchObject({ sandbox_id: newer.sandbox_id, requests: 2 });
+});
