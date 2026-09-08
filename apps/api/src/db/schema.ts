@@ -2912,6 +2912,12 @@ export const billingUsageOutbox = pgTable('billing_usage_outbox', {
   // that another worker may take over; no claim is permanent.
   leaseOwner:      text('lease_owner'),
   leaseExpiresAt:  timestamp('lease_expires_at', { withTimezone: true }),
+  // When this row was FIRST handed to the network. The aggregator's
+  // deduplication window starts here, not at the last attempt, so this is what
+  // bounds safe replay: past the window a resend is a known double count rather
+  // than an idempotent retry. `attempt` cannot stand in for it, because attempt
+  // deliberately does not advance on transport failures.
+  firstSentAt:     timestamp('first_sent_at', { withTimezone: true }),
   deliveredAt:     timestamp('delivered_at', { withTimezone: true }),
   createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -2926,8 +2932,40 @@ export const billingUsageOutbox = pgTable('billing_usage_outbox', {
   reconcileIdx:    index('billing_usage_outbox_reconcile_idx').on(t.orgId, t.meter, t.usageTs),
   stateCk:         check('billing_usage_outbox_state_ck', sql`${t.state} in ('pending', 'delivering', 'delivered', 'quarantined')`),
   attemptCk:       check('billing_usage_outbox_attempt_ck', sql`${t.attempt} >= 0`),
+  // The frozen payload must describe this row. jsonb does not preserve key
+  // order, so "identical bytes" really means "identical event"; pin the two
+  // fields a divergence would corrupt.
+  payloadCk:       check('billing_usage_outbox_payload_ck', sql`${t.payload}->>'id' = ${t.id} and (${t.payload}->'data'->>'quantity')::bigint = ${t.quantity}`),
   // A delta of zero carries no information and must never be exported.
   quantityCk:      check('billing_usage_outbox_quantity_ck', sql`${t.quantity} > 0`),
   // The delta must equal the advance of the native cumulative claim.
   settlementCk:    check('billing_usage_outbox_settlement_ck', sql`${t.settlementFrom} >= 0 and ${t.settlementTo} > ${t.settlementFrom} and ${t.quantity} = ${t.settlementTo} - ${t.settlementFrom}`),
+}));
+
+
+/** Shadow capture that was deliberately skipped, and why.
+ *
+ * The outbox insert shares the native settlement transaction, so a full outbox
+ * would fail the billing write with it. At the backlog ceiling capture sheds
+ * instead, and this table is what keeps that honest: an interval with a row
+ * here was NOT fully observed and must never be reported as matching, however
+ * well the numbers happen to line up.
+ *
+ * One row per organization, meter and usage hour rather than one per skipped
+ * settlement -- a per-settlement row would grow exactly like the thing being
+ * shed. Because the shed quantity is summed rather than discarded, a row here
+ * is also a coarse replayable source for the backfill that enabling the
+ * integration otherwise has no way to produce. */
+export const billingUsageExportGaps = pgTable('billing_usage_export_gaps', {
+  orgId:           text('org_id').notNull(),
+  meter:           text('meter').notNull(),
+  usageTs:         timestamp('usage_ts', { withTimezone: true }).notNull(),
+  shedQuantity:    bigint('shed_quantity', { mode: 'number' }).notNull(),
+  shedSettlements: integer('shed_settlements').notNull(),
+  reason:          text('reason').notNull(),
+  firstShedAt:     timestamp('first_shed_at', { withTimezone: true }).defaultNow().notNull(),
+  lastShedAt:      timestamp('last_shed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
+  quantityCk:      check('billing_usage_export_gaps_quantity_ck', sql`${t.shedQuantity} > 0 and ${t.shedSettlements} > 0`),
 }));
