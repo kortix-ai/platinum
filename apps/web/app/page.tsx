@@ -56,12 +56,12 @@ export default async function Home() {
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
-                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second, at a third of the price of other sandbox clouds.',
+                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
                 offers: {
                   '@type': 'Offer',
-                  price: '0.0168',
+                  price: '0.0324',
                   priceCurrency: 'USD',
-                  description: '$0.0168 per vCPU-hour + $0.0054 per GB RAM-hour, billed per second. $10 free credit at signup.',
+                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. $10 free credit at signup.',
                 },
                 provider: { '@id': `${SITE_ORIGIN}/#org` },
               },
@@ -234,7 +234,7 @@ export default async function Home() {
             <p className="text-[15px] leading-relaxed mt-4" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
               It&apos;s also how the price works. Platinum is{' '}
               <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>Kortix Web Services</strong>. We run this
-              infrastructure for ourselves anyway, and productizing it is what lets us charge a third of what the
+              infrastructure for ourselves anyway, and productizing it is what lets us charge a third less than the
               others do.
             </p>
             <div className="mt-7 flex flex-wrap gap-2">

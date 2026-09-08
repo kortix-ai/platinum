@@ -633,16 +633,19 @@ function validateBillingWriteMode(v: unknown): string | null {
 export const REGISTRY: Record<string, CfgDef> = {
   // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
   // Changing these is NOT retroactive: rows already billed keep their price.
-  // Defaults set to undercut the AI-sandbox market (competitors ≈ $0.05/vCPU-hr,
-  // $0.0162/GiB-hr, $0.000108/GiB-hr) by ~15–30%, cheaper but sustainable.
-  //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
-  //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
-  //   storage 90 µ$/GiB-h= $0.065/GiB-month (~17% under)
+  // Defaults set ONE THIRD UNDER the AI-sandbox market reference (Daytona/E2B:
+  // $0.0504/vCPU-hr = 14 µ$/s, $0.0162/GiB-hr = 4.5 µ$/s, $0.000108/GiB-hr =
+  // 108 µ$/GB-h), rounded to whole µ$ (see the validators below):
+  //   cpu 9 µ$/vCPU-s    = $0.0324/vCPU-hr  (−36%)
+  //   ram 3 µ$/GiB-s     = $0.0108/GiB-hr   (−33%)
+  //   storage 72 µ$/GB-h = $0.0526/GB-month (−33%)
+  // The public site (apps/web: economics.tsx, faq.tsx, page.tsx JSON-LD) quotes
+  // these same numbers — change both together.
   // NOTE the integer validators: the emit paths round these, so a fractional
   // rate silently bills FREE. min stays 0 (a free resource is a valid policy).
-  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
-  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
-  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
+  'pricing.cpu_second_micros':       { type: 'number', default: 9, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
+  'pricing.ram_gib_second_micros':   { type: 'number', default: 3,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
+  'pricing.storage_gb_hour_micros':  { type: 'number', default: 72, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
   // Per REQUEST, not per second — the unit a cell runtime is billed in. A
   // hibernated cell burns no CPU and no RAM, so cpu/ram/storage all meter it at
   // zero while it serves traffic; this is the only unit that charges for what it
@@ -656,7 +659,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s, $0.000108/GiB-hr=108µ$/GB-h.
   // Modeled Platinum "target" price = competitor reference × factor.
   'pricing.competitor_reference':         { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
-  'pricing.platinum_target_factor':       { type: 'number', default: 0.3333, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.3333 = ⅓). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
+  'pricing.platinum_target_factor':       { type: 'number', default: 0.67, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.67 = a third cheaper). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
   'pricing.infra_cost_per_host_hour_usd': { type: 'number', default: 1.0, min: 0, max: 1000, category: 'pricing', description: 'Fallback infra cost per host-hour (USD) for the profitability P&L when a host has no price_per_hour_cents set. Set real per-host cost via admin host pricing to override.' },
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
