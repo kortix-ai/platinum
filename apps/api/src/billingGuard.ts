@@ -112,6 +112,3 @@ export async function ledgerDedupReady(): Promise<boolean> {
 
 /** The last probe, for /metrics and the admin health surface. Null before the first probe. */
 export function ledgerGuardReport(): GuardReport | null { return guardReport; }
-
-/** Test seam: drop the cached probe so the next call re-reads the catalogue. */
-export function resetLedgerGuardCache(): void { guardReport = null; guardCheckedAt = 0; }
