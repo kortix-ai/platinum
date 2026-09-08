@@ -2,7 +2,7 @@
 // file alone — that is the whole reason it carries its own hash and its own
 // accounting totals — so these drive it as bytes.
 import { test, expect } from 'bun:test';
-import { ArchiveWriter, verifyArchive, archiveRows, CLASSES, RECEIPT_REPLAY_FENCE_DAYS,
+import { ArchiveWriter, verifyArchive, archiveRows, readbackMatches, CLASSES,
          type ArchiveHeader } from './billingArchive';
 
 const header = (): ArchiveHeader => ({
@@ -91,12 +91,49 @@ test('an empty but complete archive is valid', () => {
 });
 
 // The three classes are not interchangeable, and the refusals are the design.
-test('the financial record is not deletable and the receipts carry a replay fence', () => {
-  expect(CLASSES.credit_ledger.deletable).toBe(false);
+// Usage evidence is the ONLY class this tool deletes; the other two are
+// export-only, and for reasons that have nothing to do with each other.
+test('only usage evidence is deletable, and each refusal explains its own class', () => {
   expect(CLASSES.usage_events.deletable).toBe(true);
-  expect(CLASSES.request_receipts.deletable).toBe(true);
-  expect(RECEIPT_REPLAY_FENCE_DAYS).toBeGreaterThanOrEqual(7);
+  expect(CLASSES.credit_ledger.deletable).toBe(false);
+  expect(CLASSES.request_receipts.deletable).toBe(false);
+  // The two refusals must not be the same sentence: one is about a wallet being
+  // a materialised sum, the other about a retried settlement charging twice.
+  expect(CLASSES.credit_ledger.whyNotDeletable).toContain('wallet balance');
+  expect(CLASSES.request_receipts.whyNotDeletable).toContain('replay protection');
+  expect(CLASSES.request_receipts.whyNotDeletable).not.toBe(CLASSES.credit_ledger.whyNotDeletable);
   // Every class says what it is, so an operator reading the inventory is not
   // guessing from a table name.
   for (const c of Object.values(CLASSES)) expect(c.what.length).toBeGreaterThan(20);
+});
+
+// THE READBACK CHECK. verifyArchive proves a file is internally consistent; it
+// cannot prove it is OUR file, and the delete runs off the original selection's
+// ids either way.
+test('readbackMatches passes the archive that was written and catches one that merely verifies', () => {
+  const w = new ArchiveWriter(header());
+  w.add(row('bill_1'), { quantity: 60, micros: 600 });
+  w.add(row('bill_2', 30), { quantity: 30, micros: 300 });
+  const { text, trailer } = w.finish();
+
+  const same = verifyArchive(text);
+  expect(same.ok).toBe(true);
+  expect(readbackMatches({ header: w.header, trailer }, same)).toEqual([]);
+
+  // A DIFFERENT archive: same class, same cutoff, same row count, same ids, one
+  // quantity changed. It verifies perfectly — its own hash and its own totals
+  // agree — which is exactly the file the old count-only gate would have
+  // accepted before deleting the originals.
+  const other = new ArchiveWriter(header());
+  other.add(row('bill_1', 59), { quantity: 59, micros: 590 });
+  other.add(row('bill_2', 30), { quantity: 30, micros: 300 });
+  const otherText = other.finish().text;
+  const otherVerdict = verifyArchive(otherText);
+  expect(otherVerdict.ok).toBe(true);
+  expect(otherVerdict.rows).toBe(same.rows);
+
+  const problems = readbackMatches({ header: w.header, trailer }, otherVerdict).join(' | ');
+  expect(problems).toContain('sha256');
+  expect(problems).toContain('quantity');
+  expect(problems).toContain('micros');
 });

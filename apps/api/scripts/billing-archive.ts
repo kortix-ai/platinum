@@ -42,8 +42,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import {
-  CLASSES, inventory, runArchive, verifyArchive, restoreArchive,
-  RECEIPT_REPLAY_FENCE_DAYS, type ClassName,
+  CLASSES, inventory, runArchive, verifyArchive, restoreArchive, type ClassName,
 } from '../src/billingArchive';
 
 function arg(name: string): string | undefined {
@@ -106,9 +105,9 @@ try {
         + 'It is not a database config key on purpose: a destructive default that lives in the database '
         + 'can be turned on from a web form.');
     }
-    if (wantDelete && cls === 'request_receipts' && days < RECEIPT_REPLAY_FENCE_DAYS) {
-      die(`receipts may not be deleted inside the ${RECEIPT_REPLAY_FENCE_DAYS}-day replay fence.`);
-    }
+    // Which classes may be deleted at all is CLASSES.deletable, and runArchive
+    // refuses on it with the class's own reason. Nothing to re-state here: a
+    // second copy of that rule in the CLI is a second thing to keep in step.
     await mkdir(out, { recursive: true });
     // Named before the run so both callbacks agree, and so an interrupted run
     // leaves a file whose name says what it holds.

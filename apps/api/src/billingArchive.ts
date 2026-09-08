@@ -22,12 +22,43 @@
 //                               reconcileWallets would report the gap as drift
 //                               with nothing left to explain it.
 //   billing_request_watermarks— REPLAY PROTECTION, and simultaneously reporting
-//                               history. A receipt is what stops a retried
-//                               settlement charging twice, and receipts written
-//                               with the raw-row sink off are ALSO the only
-//                               record of that usage (usageSource unions them).
-//                               Deletable only behind a replay fence, and only
-//                               after the rows have been archived.
+//                               history. EXPORT-ONLY. A receipt is the only
+//                               thing that stops a retried settlement charging
+//                               twice, and receipts written with the raw-row
+//                               sink off are ALSO the only record of that usage
+//                               (usageSource unions them).
+//
+// WHY THE RECEIPTS ARE EXPORT-ONLY, and why the age-based fence that used to
+// guard them was a lie. The fence assumed a pending batch cannot outlive some
+// number of days. It can outlive any number of days: requestBuffer.sweep()
+// removes a stream only when it has NO batch, so a stream whose settlement keeps
+// failing holds its immutable pending batch for ever — simulated over 30 days,
+// one pending batch survived 721 retries and was never swept. Elapsed time
+// therefore proves nothing about whether a retry is still coming, and a fence
+// measured in days is a guess dressed as a guarantee.
+//
+// What the guess costs when it is wrong. settleRequestBucket re-INSERTs the
+// receipt at quantity 0 and then compares it to the batch's `from`:
+//   * b.from > 0  — the stream dies permanently on "request receipt sequence
+//     mismatch" and re-fires every <=60s for ever, each pass leaving a fresh
+//     quantity-0 row carrying an old ts.
+//   * b.from == 0 — it RE-SETTLES. The credit debit dedups on
+//     credit_ledger.idempotency_key, but the billing_events INSERT and the
+//     billing_usage_period_org accrual do NOT, so the usage is counted twice.
+// Neither outcome is repairable from the archive file, which is why this class
+// is exported and never deleted.
+//
+// HOW DELETION COULD BE RE-ENABLED, for whoever picks this up. It needs a
+// LIVENESS signal, not a date: a cp_process heartbeat table (process_id,
+// oldest_pending_batch_ts, seen_at) written on every flush tick, with the
+// archiver refusing while any heartbeat is stale (a process that may still be
+// holding a batch and is simply not reporting) or overlaps the cutoff. That is
+// fail-closed and it is a measurement. Nothing DB-side can substitute for it
+// today: a persisted receipt always has quantity >= 1 (settlement writes
+// b.quantity, which is strictly greater than b.from >= 0), so a quantity-0 row
+// only ever exists mid-transaction or after a deletion, and the dangerous
+// b.from == 0 case is byte-for-byte indistinguishable from the legitimate first
+// settlement of a brand-new stream id. There is no predicate to write.
 //
 // THE ANCHOR CONSTRAINT IS OBSOLETE, and saying so is load-bearing. billing.ts
 // still carries a comment calling it a HARD CONSTRAINT that a retention purge
@@ -48,9 +79,30 @@
 import { sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 
-export type Executor = { execute: (q: any) => Promise<any> };
+/**
+ * What this module needs from a database handle.
+ *
+ * `transaction` is optional in the TYPE and mandatory for a delete: the timeouts
+ * that bound a delete are SET LOCAL, which is a no-op outside a transaction, so
+ * an executor that cannot open one gets refused rather than silently running the
+ * delete unbounded (see runArchive). Drizzle satisfies this as-is. A raw
+ * `postgres` client does NOT — wrap it in drizzle() at the call site rather than
+ * growing a second adapter here; two shapes of executor is how one of them ends
+ * up untested.
+ */
+export type Executor = {
+  execute: (q: any) => Promise<any>;
+  transaction?: <T>(fn: (tx: { execute: (q: any) => Promise<any> }) => Promise<T>) => Promise<T>;
+};
 
-/** Everything this tool can be pointed at, and what it is allowed to do. */
+/**
+ * Everything this tool can be pointed at, and what it is allowed to do.
+ *
+ * `whyNotDeletable` is per-class on purpose. The two undeletable classes are
+ * undeletable for completely different reasons, and one shared sentence about
+ * the financial record told an operator asking about receipts something that was
+ * not true of receipts.
+ */
 export const CLASSES = {
   usage_events: {
     table: 'billing_events',
@@ -63,8 +115,17 @@ export const CLASSES = {
     table: 'billing_request_watermarks',
     tsColumn: 'ts',
     idColumn: 'id',
-    deletable: true,
-    what: 'request settlement receipts — replay protection AND, with the raw-row sink off, reporting history',
+    deletable: false,
+    what: 'request settlement receipts — EXPORT-ONLY: replay protection AND, with the raw-row sink off, '
+      + 'the only record of that usage',
+    whyNotDeletable:
+      'a receipt is replay protection and this tool never deletes it, at any cutoff. It is the only thing '
+      + 'that stops a retried settlement charging twice, and no age proves the retry has stopped coming: a '
+      + 'stream whose settlement keeps failing holds its pending batch in process memory indefinitely '
+      + '(requestBuffer.sweep only drops streams with no batch). If the receipt is gone when that retry '
+      + 'finally succeeds, the stream either wedges for ever on "request receipt sequence mismatch" or '
+      + 're-settles and double-counts the usage, because only the credit debit dedups. Export it; deletion '
+      + 'needs a process-liveness signal that does not exist yet (see the module header).',
   },
   credit_ledger: {
     table: 'credit_ledger',
@@ -72,29 +133,15 @@ export const CLASSES = {
     idColumn: 'id',
     deletable: false,
     what: 'the financial record — exportable, never deletable',
+    whyNotDeletable:
+      'this class is the financial record and is never deleted by this tool. A wallet balance is a '
+      + 'materialised sum of these rows; removing one makes the balance unverifiable for ever, and '
+      + 'reconcileWallets would report the gap as drift with nothing left to explain it. Export it if you '
+      + 'need it elsewhere.',
   },
 } as const;
 
 export type ClassName = keyof typeof CLASSES;
-
-/**
- * The receipt replay fence, in days.
- *
- * A receipt is the ONLY thing standing between a retried settlement and a second
- * charge: settleRequestBucket re-enters its transaction, reads the receipt FOR
- * UPDATE, and returns 0 when the cumulative quantity has already advanced. Delete
- * the row and that retry inserts a fresh receipt at quantity 0, the sequence
- * check passes, and the same requests are billed again.
- *
- * A pending batch lives in process memory, so the fence has to outlast any
- * process that might still hold one. There is no way to enumerate those, so this
- * is a floor rather than a measurement: the in-memory buffer sweeps a stream one
- * hour past its bucket, the shutdown drain is bounded at five seconds, and a
- * retry backs off to at most a minute. Seven days is orders of magnitude beyond
- * all of it and still leaves the table reapable. An operator may set a LONGER
- * cutoff; this is the shortest one accepted.
- */
-export const RECEIPT_REPLAY_FENCE_DAYS = 7;
 
 export type ClassInventory = {
   class: ClassName;
@@ -159,21 +206,9 @@ export async function inventory(
         FROM ${sql.raw(c.table)}
     `)) as any[];
 
-    const refusals: string[] = [];
-    if (!c.deletable) {
-      refusals.push(
-        'this class is the financial record and is never deleted by this tool. A wallet balance is a '
-        + 'materialised sum of these rows; removing one makes the balance unverifiable for ever. Export it if '
-        + 'you need it elsewhere.',
-      );
-    }
-    if (name === 'request_receipts' && days < RECEIPT_REPLAY_FENCE_DAYS) {
-      refusals.push(
-        `a receipt is what stops a retried settlement charging twice, so it may not be deleted inside the `
-        + `${RECEIPT_REPLAY_FENCE_DAYS}-day replay fence (asked for ${days}). A pending batch lives in process `
-        + 'memory and cannot be enumerated, so the fence is a floor, not a measurement.',
-      );
-    }
+    // The refusal is the class's own. A cutoff cannot lift it: both undeletable
+    // classes are undeletable for reasons that have nothing to do with age.
+    const refusals: string[] = c.deletable ? [] : [c.whyNotDeletable];
 
     out.push({
       class: name,
@@ -304,6 +339,47 @@ export function verifyArchive(text: string): ArchiveVerdict {
   return { ok: problems.length === 0, rows: data.length, header, trailer, problems };
 }
 
+/**
+ * Is the archive we just read back the archive we just WROTE?
+ *
+ * verifyArchive only proves a file is internally consistent — its own hash, its
+ * own totals, its own row count. A COMPLETELY DIFFERENT but equally valid
+ * archive of the same row count passes it. That matters because the delete is
+ * driven by the ids of the ORIGINAL selection, not by the file: trusting a
+ * readback that verifies is trusting that the sink handed back the same bytes,
+ * and nothing else checked it. A swapped file, a stale path reused by two runs,
+ * a sink that reads the previous archive — each one deletes rows whose only
+ * copy is somewhere else.
+ *
+ * Field by field, deliberately: a JSON.stringify comparison would pass or fail
+ * on key ORDER and would tell an operator only that "something" differs.
+ */
+export function readbackMatches(
+  written: { header: ArchiveHeader; trailer: ArchiveTrailer },
+  verdict: ArchiveVerdict,
+): string[] {
+  const problems: string[] = [];
+  const w = written.trailer, h = written.header;
+  const t = verdict.trailer, g = verdict.header;
+  if (!g) problems.push('the archive read back has no header');
+  if (!t) problems.push('the archive read back has no trailer');
+  if (t) {
+    if (t.sha256 !== w.sha256) problems.push(`trailer sha256 ${t.sha256} is not the ${w.sha256} that was written`);
+    if (t.rows !== w.rows) problems.push(`trailer rows ${t.rows} is not the ${w.rows} that were written`);
+    if (t.quantity !== w.quantity) problems.push(`trailer quantity ${t.quantity} is not the ${w.quantity} that was written`);
+    if (t.micros !== w.micros) problems.push(`trailer micros ${t.micros} is not the ${w.micros} that was written`);
+    if (t.lastId !== w.lastId) problems.push(`trailer lastId ${t.lastId} is not the ${w.lastId} that was written`);
+    if (t.finishedAt !== w.finishedAt) problems.push(`trailer finishedAt ${t.finishedAt} is not the ${w.finishedAt} that was written`);
+  }
+  if (g) {
+    if (g.class !== h.class) problems.push(`header class ${g.class} is not the ${h.class} that was written`);
+    if (g.table !== h.table) problems.push(`header table ${g.table} is not the ${h.table} that was written`);
+    if (g.cutoff !== h.cutoff) problems.push(`header cutoff ${g.cutoff} is not the ${h.cutoff} that was written`);
+    if (g.startedAt !== h.startedAt) problems.push(`header startedAt ${g.startedAt} is not the ${h.startedAt} that was written`);
+  }
+  return problems;
+}
+
 /** Rows from an archive, for a restore. */
 export function archiveRows(text: string): Record<string, unknown>[] {
   const lines = text.split('\n').filter((l) => l.length > 0);
@@ -328,6 +404,17 @@ export type RunOptions = {
    * always safe, and safety being the default is the point.
    */
   deleteAfterArchive?: boolean;
+  /**
+   * Per-chunk SET LOCAL statement_timeout, in milliseconds. Bounds how long one
+   * delete RUNS.
+   */
+  deleteStatementTimeoutMs?: number;
+  /**
+   * Per-chunk SET LOCAL lock_timeout, in milliseconds. Bounds how long one
+   * delete WAITS behind a row lock — i.e. how long this maintenance job can sit
+   * in front of the sampler's settlement.
+   */
+  deleteLockTimeoutMs?: number;
   /** Named so it appears in the audit trail rather than as "someone". */
   actor: string;
   clock?: () => number;
@@ -340,10 +427,16 @@ export type RunResult = {
   deleted: number;
   quantity: number;
   micros: number;
+  /**
+   * Where to resume from. When the DELETE loop ended early this is the last id
+   * of the last COMMITTED chunk, NOT the last id in the file: rows that were
+   * archived but not deleted must be re-selected by the next run, and a cursor
+   * past them would skip them for ever.
+   */
   lastId: string | null;
   /** More rows match the cutoff than this run took. Run it again. */
   more: boolean;
-  stoppedBecause: 'complete' | 'max_rows' | 'time_budget' | 'refused';
+  stoppedBecause: 'complete' | 'max_rows' | 'time_budget' | 'refused' | 'delete_timeout';
   refusals: string[];
   archive: string;
   verify: ArchiveVerdict;
@@ -370,15 +463,23 @@ export type ParityCheck = {
  * verification passed) delete exactly what was archived.
  *
  * THE ORDER IS THE SAFETY. Select by keyset, write the archive, read the archive
- * back and check it against its own hash and its own accounting totals, and only
- * then delete BY THE IDS THAT ARE IN THE FILE. Not by the predicate — re-running
- * the predicate could match a row written since, and deleting a row that was
- * never archived is the one outcome no later step can repair.
+ * back, check it against its own hash and its own accounting totals AND against
+ * the header and trailer that were written, and only then delete BY THE IDS THAT
+ * ARE IN THE FILE. Not by the predicate — re-running the predicate could match a
+ * row written since, and deleting a row that was never archived is the one
+ * outcome no later step can repair.
  *
- * Each delete batch is its own transaction with a statement and lock timeout, so
- * a run cannot park a lock waiter in front of the sampler's settlement. A batch
- * that times out ends the run; the archive and the cursor are still valid, and
- * the next run resumes from them.
+ * Each delete chunk is its own transaction carrying SET LOCAL statement_timeout
+ * and lock_timeout, so a run cannot park a lock waiter in front of the sampler's
+ * settlement. That is also why an executor with no transaction() is refused for
+ * a delete: SET LOCAL outside a transaction silently does nothing, and a delete
+ * whose advertised bounds do not exist is worse than one that never ran.
+ *
+ * A chunk that times out does NOT escape as a stack trace. It is recorded as a
+ * parity problem naming the SQLSTATE, ends the run at stoppedBecause
+ * 'delete_timeout', and the returned lastId is the last chunk that COMMITTED —
+ * so the archive file is still valid, and `--after lastId` re-selects everything
+ * that was archived but not deleted rather than stepping over it.
  */
 export async function runArchive(
   ex: Executor,
@@ -392,17 +493,25 @@ export async function runArchive(
   const batchSize = Math.min(Math.max(1, opts.batchSize ?? 5_000), 50_000);
   const maxRows = Math.max(1, opts.maxRows ?? 500_000);
   const deadline = clock() + Math.max(1_000, opts.maxMs ?? 10 * 60_000);
+  // Interpolated into SET LOCAL by sql.raw, so they are clamped to a positive
+  // integer here and nowhere else. Milliseconds: a bare integer is what
+  // statement_timeout/lock_timeout read as ms.
+  const stmtTimeoutMs = clampMs(opts.deleteStatementTimeoutMs, 30_000);
+  const lockTimeoutMs = clampMs(opts.deleteLockTimeoutMs, 2_000);
   const cutoffIso = new Date(clock() - days * 86_400_000).toISOString();
   const archiveName = `${opts.class}-${cutoffIso.slice(0, 10)}-${clock()}.jsonl`;
 
   const refusals: string[] = [];
   if (opts.deleteAfterArchive && !c.deletable) {
-    refusals.push(`${c.table} is the financial record; this tool never deletes it. Archive it if you need an export.`);
+    refusals.push(`${c.table}: ${c.whyNotDeletable}`);
   }
-  if (opts.deleteAfterArchive && opts.class === 'request_receipts' && days < RECEIPT_REPLAY_FENCE_DAYS) {
+  if (opts.deleteAfterArchive && typeof ex.transaction !== 'function') {
     refusals.push(
-      `receipts may not be deleted inside the ${RECEIPT_REPLAY_FENCE_DAYS}-day replay fence (asked for ${days}). `
-      + 'A receipt is what stops a retried settlement charging twice.',
+      'this executor cannot open a transaction, and a delete without one has no bounds: SET LOCAL '
+      + 'statement_timeout and lock_timeout apply to the enclosing transaction and do nothing outside one, so '
+      + 'the delete would run and wait unbounded in front of the sampler\'s settlement. Emitting BEGIN/COMMIT '
+      + 'through execute() is not a fallback — on a pool those statements can land on different connections. '
+      + 'Pass a drizzle handle (wrap a raw client with drizzle()).',
     );
   }
   if (opts.deleteAfterArchive && process.env.PT_BILLING_ARCHIVE_ALLOW_DELETE !== '1') {
@@ -463,32 +572,64 @@ export async function runArchive(
 
   // READ IT BACK. An export nobody read is a claim, and the moment it is trusted
   // is the moment the rows are deleted.
-  const verify = verifyArchive(await read());
+  const readback = verifyArchive(await read());
+  // ...and internally consistent is not the same as ours. Only checked when the
+  // readback verifies at all; a garbage readback has nothing to compare.
+  const mismatch = readback.ok ? readbackMatches({ header: writer.header, trailer }, readback) : [];
+  const verify: ArchiveVerdict = mismatch.length
+    ? { ...readback, ok: false, problems: [...readback.problems, ...mismatch] }
+    : readback;
 
   let deleted = 0;
+  // The last id of the last chunk that COMMITTED. This, not trailer.lastId, is
+  // the resume cursor when the loop ends early — see RunResult.lastId.
+  let deletedThrough: string | null = null;
+  let deleteStoppedEarly = false;
   const parityProblems: string[] = [];
   if (opts.deleteAfterArchive) {
-    if (!verify.ok) {
-      parityProblems.push(`archive failed verification, nothing deleted: ${verify.problems.join('; ')}`);
+    if (!readback.ok) {
+      parityProblems.push(`archive failed verification, nothing deleted: ${readback.problems.join('; ')}`);
+    } else if (mismatch.length) {
+      parityProblems.push(`archive read back is not the archive that was written, nothing deleted: ${mismatch.join('; ')}`);
     } else if (verify.rows !== writer.count) {
       parityProblems.push(`archive holds ${verify.rows} rows, ${writer.count} were selected — nothing deleted`);
     } else {
       for (let i = 0; i < ids.length; i += batchSize) {
         const chunk = ids.slice(i, i + batchSize);
-        // A bounded transaction with its own timeouts. lock_timeout bounds how
-        // long this WAITS; statement_timeout bounds how long it RUNS. Without
-        // both, a maintenance job can park in front of the sampler's settlement.
-        const [r] = (await ex.execute(sql`
-          WITH t AS (
-            SELECT set_config('statement_timeout', '30s', true),
-                   set_config('lock_timeout', '2s', true)
-          )
-          DELETE FROM ${sql.raw(c.table)}
-           WHERE ${sql.raw(c.idColumn)} = ANY(${'{' + chunk.map(quoteId).join(',') + '}'}::text[])
-          RETURNING 1
-        `).then((rows: any) => [{ n: (rows as any[]).length }])) as any[];
-        deleted += Number(r?.n ?? 0);
-        if (clock() >= deadline) { stopped = 'time_budget'; break; }
+        try {
+          // A bounded transaction with its own timeouts. lock_timeout bounds how
+          // long this WAITS; statement_timeout bounds how long it RUNS. Without
+          // both, a maintenance job can park in front of the sampler's
+          // settlement. SET LOCAL takes no bind parameter, hence sql.raw over an
+          // integer this function clamped itself.
+          deleted += await ex.transaction!(async (tx) => {
+            await tx.execute(sql`SET LOCAL statement_timeout = ${sql.raw(String(stmtTimeoutMs))}`);
+            await tx.execute(sql`SET LOCAL lock_timeout = ${sql.raw(String(lockTimeoutMs))}`);
+            const gone = (await tx.execute(sql`
+              DELETE FROM ${sql.raw(c.table)}
+               WHERE ${sql.raw(c.idColumn)} = ANY(${'{' + chunk.map(quoteId).join(',') + '}'}::text[])
+              RETURNING 1
+            `)) as any[];
+            return gone.length;
+          });
+          deletedThrough = chunk[chunk.length - 1] ?? deletedThrough;
+        } catch (e: any) {
+          // A timeout is the DESIGNED outcome of the bounds above, not a crash.
+          // Letting it escape gave the operator a stack trace and no cursor,
+          // which contradicts every resumability claim this module makes.
+          const code = String(e?.code ?? e?.cause?.code ?? '');
+          const what = code === '55P03' ? 'waited past lock_timeout for a row lock (55P03)'
+            : code === '57014' ? 'ran past statement_timeout (57014)'
+            : `failed${code ? ` (${code})` : ''}`;
+          parityProblems.push(
+            `delete stopped after ${deleted} rows: chunk starting at ${chunk[0]} ${what}: ${String(e?.message ?? e)}. `
+            + 'The archive file is complete and valid; resume from lastId.',
+          );
+          if (code === '55P03' || code === '57014') stopped = 'delete_timeout';
+          deleteStoppedEarly = true;
+          break;
+        }
+        if (clock() >= deadline) { stopped = 'time_budget'; deleteStoppedEarly = true; break; }
       }
     }
   }
@@ -507,9 +648,24 @@ export async function runArchive(
   return {
     class: opts.class, cutoff: cutoffIso, archived: writer.count, deleted,
     quantity: trailer.quantity ?? 0, micros: trailer.micros ?? 0,
-    lastId: trailer.lastId, more: Number(rest?.n ?? 0) > 0 || stopped !== 'complete',
+    // `more` stays on the SELECTION cursor — it answers "are there rows beyond
+    // what this run looked at" — while lastId falls back to what was actually
+    // deleted, so a resumed run re-covers the archived-but-undeleted tail.
+    lastId: deleteStoppedEarly ? deletedThrough : trailer.lastId,
+    more: Number(rest?.n ?? 0) > 0 || stopped !== 'complete',
     stoppedBecause: stopped, refusals: [], archive: archiveName, verify, parity,
   };
+}
+
+/**
+ * A timeout that is about to be interpolated into SET LOCAL, so it must be an
+ * integer and nothing else. Falls back to the default for anything unusable
+ * rather than throwing: a bad knob should not stop a run that would otherwise be
+ * correctly bounded.
+ */
+function clampMs(v: number | undefined, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 1) return fallback;
+  return Math.min(Math.floor(v), 10 * 60_000);
 }
 
 /** Ids are ULID-suffixed and generated by us; anything else is refused, not escaped. */
