@@ -5608,9 +5608,9 @@ const StuckBadge = ({ token }) => {
 // divider at the foot of the sidebar (Settings).
 // ── FINANCE · pricing vs competitor + profitability ───────────────────────
 // Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
-// "target" column modeling price at ⅓ of the competitor reference. The factor
+// "target" column modeling price at a factor (default 0.67) of the competitor reference. The factor
 // input edits the MODEL only; live billing rates are untouched (change those in
-// settings if you ever decide to actually apply ⅓-of-competitor pricing).
+// settings if you ever decide to actually apply the modeled factor).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   // 24h default and no 30d option: this view runs four aggregations over the raw
@@ -5686,7 +5686,7 @@ const ProfitabilityView = ({ token }) => {
         <div class="space-y-2">
           ${bar('competitor', usd(compV, 4), w(compV), 'bg-zinc-600')}
           ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
-          ${bar('target ⅓', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
+          ${bar('target', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
         </div>
       </div>`;
   };
@@ -5798,7 +5798,7 @@ const ProfitabilityView = ({ token }) => {
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         ${pnlCard('at current pricing', cur, false)}
-        ${pnlCard('at ⅓-of-competitor pricing', tgt, true)}
+        ${pnlCard('at target-of-competitor pricing', tgt, true)}
       </div>
 
       <div class="frame p-4 sm:p-5">

@@ -1191,7 +1191,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── finance: pricing-vs-competitor + profitability P&L. Read-only model — joins
   // revenue (billing_events, cluster-wide) with infra cost (hosts burn). Nothing
   // here touches live billing; the "target" column just models pricing.* =
-  // competitor reference × pricing.platinum_target_factor (default ⅓). ?hours
+  // competitor reference × pricing.platinum_target_factor (default 0.67). ?hours
   // window (default 30d).
   .get('/profitability.json', async (c) => {
     // WINDOW CAP. This handler runs FOUR separate aggregations over

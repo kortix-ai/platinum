@@ -1,9 +1,9 @@
 // Billing — emits events on lifecycle transitions + periodic uptime sampling.
 //
-// Pricing model (v1, $0.000NN per unit-second; tunable):
-//   - cpu-second:  $0.00001 per vCPU-second  ($0.036 / cpu-hour)
-//   - ram-mb-sec:  $0.0000001 per MB-second  (~$0.36 / GB-hour)
-//   - storage-gb-h: $0.0000002 per GB-hour   (~$0.000005 / hour for typical 1GB)
+// Pricing model (runtime config, whole µ$ per unit; defaults in config.ts):
+//   - cpu-second:   9 µ$ per vCPU-second  ($0.0324 / vCPU-hour)
+//   - ram-gib-sec:  3 µ$ per GiB-second   ($0.0108 / GiB-hour)
+//   - storage-gb-h: 72 µ$ per GB-hour     ($0.0526 / GB-month)
 //
 // Events written:
 //   - sandbox.create   one event with size class and starting timestamp
@@ -30,8 +30,8 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor } from './billingFinalize';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
-// REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
-// µ$/GB-h). Read at emit time, so a price change applies to future usage only,
+// REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
+// µ$/GB-h — one third under the Daytona/E2B reference). Read at emit time, so a price change applies to future usage only,
 // never retroactively (already-written rows keep their unit_price_micros).
 
 let started = false;
