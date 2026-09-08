@@ -8,7 +8,7 @@ Platinum billing is prepaid. You buy credits, and metered usage draws down the o
 
 ## What is billed
 
-Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**. When request pricing is enabled, it meters each external request that the sandbox proxy serves. Volumes, snapshots, and GPU attachments are free.
+Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**. External requests the sandbox proxy serves are metered whenever billing metering is enabled; their configured per-request price may be zero. Volumes, snapshots, and GPU attachments are free.
 
 | Sandbox state | CPU | RAM | Disk |
 |---|---|---|---|

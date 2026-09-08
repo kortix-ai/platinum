@@ -44,7 +44,7 @@ dbTest('events, dual and accumulator-only agree across org, sandbox, chart, user
   }
 });
 
-dbTest('a bounded sandbox breakdown states when higher-cost rows were omitted', async () => {
+dbTest('a bounded sandbox breakdown states when lower-cost rows were omitted', async () => {
   const org = await makeOrg(pg!); made.push(org);
   const older: RequestBatch = { id: `req_view_limit_a_${process.pid}`, sandbox_id: `sbx_view_limit_a_${process.pid}`,
     org_id: org, user_id: null, ts: hour, from: 0, quantity: 1, unit: 9, rows_enabled: true, accumulators: false, enforced: false };
@@ -55,4 +55,7 @@ dbTest('a bounded sandbox breakdown states when higher-cost rows were omitted', 
   expect(result).toMatchObject({ truncated: true });
   expect(result.by_sandbox).toHaveLength(1);
   expect(result.by_sandbox[0]).toMatchObject({ sandbox_id: newer.sandbox_id, requests: 2 });
+  const complete = await getOrgUsageBySandbox(org, Date.now() - 3_600_000, 2);
+  expect(complete).toMatchObject({ truncated: false });
+  expect(complete.by_sandbox).toHaveLength(2);
 });

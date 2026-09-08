@@ -6346,7 +6346,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     return () => { alive = false; };
   }, [api, authedAt, canManage]);
   useEffect(() => {
-    if (sub !== 'usage' || bySandbox) return;
+    if (!canManage || sub !== 'usage' || bySandbox) return;
     let alive = true;
     setBySandboxErr('');
     api.get('/v1/billing/usage?group=sandbox&limit=200').then(data => {
@@ -6355,7 +6355,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
       if (alive) setBySandboxErr(String(e?.message || e));
     });
     return () => { alive = false; };
-  }, [api, authedAt, sub, bySandbox]);
+  }, [api, authedAt, canManage, sub, bySandbox]);
 
   // A plain member gets ONE page, not a trimmed copy of the owner's three.
   // Every surface behind these sub-tabs is org money: Overview is the wallet +
