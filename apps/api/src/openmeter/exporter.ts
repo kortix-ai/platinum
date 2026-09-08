@@ -42,7 +42,8 @@ export type SendOutcome =
   | { kind: 'too_large' }
   | { kind: 'unauthorized'; status: number };
 
-export function classify(status: number, retryAfter: string | null): SendOutcome {
+export function classify(status: number, retryAfter: string | null, body = ''): SendOutcome {
+  const detail = body ? `http ${status}: ${body.slice(0, 300)}` : `http ${status}`;
   if (status === 204 || status === 200 || status === 201) return { kind: 'accepted' };
   if (status === 429) {
     const s = retryAfter ? Number(retryAfter) : NaN;
@@ -52,9 +53,13 @@ export function classify(status: number, retryAfter: string | null): SendOutcome
   if (status === 401 || status === 403) return { kind: 'unauthorized', status };
   // 5xx is UNKNOWN, not a rejection: the aggregator may have produced to its
   // log and then failed to answer.
-  if (status >= 500) return { kind: 'unknown', detail: `http ${status}` };
-  if (status >= 400) return { kind: 'rejected', status, detail: `http ${status}` };
-  return { kind: 'unknown', detail: `http ${status}` };
+  if (status >= 500) return { kind: 'unknown', detail };
+  // The rejection reason lives in the response body, not the status. A
+  // quarantined row that only records "http 400" tells an operator nothing
+  // about which field the aggregator refused, and quarantine is exactly the
+  // state a human has to resolve by hand.
+  if (status >= 400) return { kind: 'rejected', status, detail };
+  return { kind: 'unknown', detail };
 }
 
 /** Bind an id list as a real parameter list.
@@ -128,7 +133,10 @@ export async function sendBatch(deps: ExporterDeps, events: any[]): Promise<Send
       },
       body: JSON.stringify(events.length === 1 ? events[0] : events),
     });
-    return classify(res.status, res.headers.get('retry-after'));
+    // Only read a body we intend to use: a rejection needs its reason, and
+    // acceptance is a 204 with nothing in it.
+    const body = res.status >= 400 && res.status !== 429 ? await res.text().catch(() => '') : '';
+    return classify(res.status, res.headers.get('retry-after'), body);
   } catch (e: any) {
     // Timeout, reset, DNS failure, black hole. The aggregator may or may not
     // have the bytes; that is precisely the unknown case.

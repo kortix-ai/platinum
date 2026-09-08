@@ -203,6 +203,24 @@ raise the ceiling only if disk allows; if the aggregator will be down longer tha
 the backlog allows, accept shedding and expect `gap` periods for that window.
 Do not delete pending or quarantined rows to reclaim space.
 
+## Running the tests
+
+The integration suite needs a database with **both** migration lanes applied,
+not just `bun run db:migrate`. The hand-written lane in `apps/api/migrations/`
+builds `credit_ledger`'s unique idempotency key concurrently, and without it a
+replayed debit silently succeeds instead of collapsing. Several suites depend on
+that key without asserting it, so on a drizzle-only database they pass while
+proving nothing.
+
+This matters here specifically: the outbox insert shares the transaction whose
+replay safety that key underwrites. The outbox's own uniqueness is its primary
+key in `0072`, in the drizzle lane, so it does not inherit that gap -- and it
+must stay there rather than moving to the hand-written lane.
+
+Real-stack files (`e2e.int.test.ts`, `outage.e2e.int.test.ts`) skip unless
+`PT_USAGE_EXPORT_URL` is set, and the outage file also needs `PT_OM_RIG_SSH`
+because it stops and starts real containers.
+
 ## Limits
 
 * **Not exactly-once.** Delivery is at-least-once; ingest is idempotent on
