@@ -2612,6 +2612,24 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
     AND ${t.billedSecs} >= 0 AND ${t.settleCount} >= 0
     AND ${t.billState} IN ('compute', 'storage')
     AND ${t.settledThrough} >= ${t.startedAt}`),
+  // THE TWO WRITER INVARIANTS THE UNIFORMITY BOUND RESTS ON, as constraints
+  // rather than as prose. The bound (span - billed_secs <= settle_count) is only
+  // sound because of them, and both are cheap to state and impossible to check
+  // by reading the writer later.
+  //
+  // A segment must end where it last BILLED, never at the instant something was
+  // noticed. Closing at the event instant -- a resize at 12:01:45 on a segment
+  // last settled at 12:01:00 -- stretches the span over 45 unbilled seconds AND
+  // leaves the next segment starting after its own first settlement's base, so
+  // span < billed_secs and the one-sided bound silently passes while
+  // apportioning at several times the true rate.
+  closeAligned: check('billing_usage_segments_close_aligned_chk',
+    sql`${t.endedAt} IS NULL OR ${t.endedAt} = ${t.settledThrough}`),
+  // billed_secs can never exceed the span. Under continuity this is a theorem
+  // (each fold adds floor(dt) seconds to a span that grew by dt), so a violation
+  // is proof the continuity rule was broken somewhere.
+  billedWithinSpan: check('billing_usage_segments_billed_span_chk',
+    sql`${t.billedSecs} <= EXTRACT(EPOCH FROM (${t.settledThrough} - ${t.startedAt}))`),
   // NOTE: NO INDEX MAY EVER INCLUDE settled_through, settle_count, billed_secs,
   // cpu_secs, ram_gib_secs, storage_gib_secs OR accrued_micros — not as a key,
   // not as an INCLUDE, not as a partial-index predicate.

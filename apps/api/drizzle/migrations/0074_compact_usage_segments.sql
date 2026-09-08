@@ -40,3 +40,6 @@ ALTER TABLE "billing_usage_segments" SET (
   autovacuum_analyze_scale_factor = 0.05,
   autovacuum_analyze_threshold = 500
 );
+--> statement-breakpoint
+ALTER TABLE "billing_usage_segments" ADD CONSTRAINT "billing_usage_segments_close_aligned_chk" CHECK ("billing_usage_segments"."ended_at" IS NULL OR "billing_usage_segments"."ended_at" = "billing_usage_segments"."settled_through");--> statement-breakpoint
+ALTER TABLE "billing_usage_segments" ADD CONSTRAINT "billing_usage_segments_billed_span_chk" CHECK ("billing_usage_segments"."billed_secs" <= EXTRACT(EPOCH FROM ("billing_usage_segments"."settled_through" - "billing_usage_segments"."started_at")));
