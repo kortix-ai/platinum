@@ -505,6 +505,13 @@
       "when": 1788814428259,
       "tag": "0071_request_policy_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1788904428350,
+      "tag": "0074_compact_usage_segments",
+      "breakpoints": true
     }
   ]
 }

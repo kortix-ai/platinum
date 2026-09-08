@@ -2332,13 +2332,20 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   lifeStorageGibSecs: bigint('life_storage_gib_secs', { mode: 'number' }).notNull().default(0),
   lifeSampleCount:    bigint('life_sample_count',     { mode: 'number' }).notNull().default(0),
 
-  // The open bucket: exactly ONE staged hour of evidence, flushed to an
-  // immutable checkpoint when the hour rolls or the shape changes.
+  // DEAD — an abandoned second design, kept only because dropping a column is
+  // not expand-only.
   //
-  // `openBucketKey` is the cut discipline — hourISO|cpu|ram_mb|disk_gb plus the
-  // three prices. A change in ANY component forces a flush, so no stored
-  // segment can span a resize or a price change, and nothing is ever re-priced
-  // retroactively.
+  // These staged an hour of evidence to be flushed on the hour roll. That is
+  // the hourly-bucket shape billing_usage_segments explicitly rejects: bucketing
+  // on the hour leaves row count a function of TIME, which is the defect being
+  // removed. Nothing has ever written any of them (grep: only `open_ver` below
+  // is written, and only as a fence), and nothing reads them.
+  //
+  // NOT DROPPED IN THIS CHANGE, deliberately. A rolling deploy runs old CP
+  // processes whose sampler still SELECTs open_bucket_key; dropping the column
+  // under them breaks the whole fleet's metering, not just the new path. The
+  // DROP is a contract-phase migration for a later release, once no running
+  // process references them.
   openBucketStart:       timestamp('open_bucket_start', { withTimezone: true }),
   openBucketKey:         text('open_bucket_key'),
   openCpu:               integer('open_cpu'),
@@ -2422,60 +2429,102 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
 //
 // This is what replaces two immutable rows per sandbox per minute.
 //
-// A segment covers one continuous span during which NOTHING that affects price
-// changed: same vCPU, same RAM, same disk, same three prices, same billable
-// state. It is opened when a sandbox starts and closed the moment any of those
-// change — a resize, a price change, a stop, a delete. A sandbox that runs
-// unchanged for three months is therefore ONE row, not ~259,000.
+// A segment covers one continuous span, FOR ONE RESOURCE, during which nothing
+// that affects price changed: same shape, same price, same billable state. It
+// is opened by the first settlement that bills that resource and closed the
+// moment any of those change — a resize, a price change, a stop, a delete, a
+// month rollover. A sandbox that runs unchanged for three months is therefore
+// two rows (one compute, one storage), not ~259,000.
 //
 // Why this shape rather than an hourly bucket: the boundary is the thing that
 // actually matters. Splitting on the hour would still be a row count driven by
 // TIME, which is the defect being removed; splitting on CHANGE means the table
 // grows with what customers do, not with how long they wait.
 //
-// One row carries cpu, ram AND storage together. The per-minute scheme wrote
-// them as two or three separate rows that every reader then had to re-join by
-// size_class, which is most of why those readers were expensive.
+// ── WHY ONE RESOURCE PER ROW, and not cpu+ram+storage together ─────────────
+//
+// Because compute and storage are billed against TWO INDEPENDENT WATERMARKS
+// (billed_through and storage_billed_through) that legitimately diverge. A
+// stopped sandbox bills storage and no compute; on resume, compute restarts
+// from max(anchor, started_at) while storage restarts from its own anchor, and
+// the two differ by up to a cycle. A single row covering both cannot be
+// uniform for both at once, so apportioning it would be arithmetic over a
+// span that was never true of either resource. `bill_state` therefore names
+// the resource the row tracks — 'compute' (cpu+ram, one watermark) or
+// 'storage' (one watermark) — and a running sandbox has exactly two open rows.
+//
+// A stopped-and-restarted disk keeps ONE storage row across all of it, which is
+// the dominant population in a real fleet.
 //
 // ── THE WINDOWED-REPORTING CONTRACT, stated precisely ─────────────────────
 //
 // The quantities are ACCUMULATED by the settlements that moved the watermark.
 // They are the authoritative record of what was billed. The span
-// (started_at, ended_at) is metadata and is NOT, on its own, a basis for
-// apportioning them.
-//
-// Apportioning a segment across a window — usage_in_window = Q * overlap / span
-// — is exact ONLY if accrual was uniform across the span. So the writer MUST
-// close a segment at EVERY billing discontinuity, not merely at every change of
-// shape or price:
+// (started_at, effective_end) is metadata, and apportioning by it is exact ONLY
+// if accrual was uniform across the span. So the writer MUST close a segment at
+// EVERY billing discontinuity, not merely at every change of shape or price:
 //
 //   * a stop (compute stops accruing while storage continues)
-//   * a resume
+//   * a resume whose compute base moved past settled_through
 //   * a resize or a price change
+//   * a month rollover (so `period_start` stays exact — see below)
 //   * AN INTERVAL THAT HIT THE MAX_SAMPLE_SECS CAP — a control-plane outage
 //     longer than the cap bills less wall-clock than it spans, and no state
-//     change marks it. This is the discontinuity that has no other signal.
+//     change marks it. This is the discontinuity that has no other signal, so
+//     the writer isolates a capped settlement into its OWN segment, opened and
+//     closed by that one settlement.
 //
-// `billed_secs` exists so that rule is VERIFIABLE rather than assumed: a
-// uniform segment has billed_secs == (ended_at - started_at). A reader that
-// finds otherwise must refuse to apportion rather than quietly report usage that
-// was never billed — which is exactly what the earlier version of this comment
-// would have licensed, since it claimed exact overlap arithmetic while also
-// admitting the span could contain unbilled gaps.
+// APPORTIONMENT IS BY SPAN, NOT BY billed_secs:
+//
+//   effective_end = COALESCE(ended_at, settled_through)
+//   span_secs     = EXTRACT(EPOCH FROM effective_end - started_at)
+//   share         = overlap_secs / span_secs
+//
+// and `billed_secs` is the CHECKABLE UNIFORMITY BOUND rather than an equality:
+//
+//   uniform  iff  span_secs - billed_secs <= settle_count
+//
+// The bound, not `billed_secs == span`, is what is actually true of this
+// system. `boundedSecs` FLOORS each interval to whole seconds while the
+// watermark advances to the full sample instant, so every settlement discards a
+// sub-second remainder — under one second each, hence `<= settle_count`. A
+// segment that fails the bound lost real wall-clock (a cap, a gap) and is NOT
+// apportioned: it is attributed wholesale at effective_end, exactly the way a
+// raw billing_events row is attributed wholesale at its `ts` today.
+//
+// (The sub-second discard is a real, pre-existing under-bill of ~0.8% at a 60s
+// cadence and makes charges mildly cadence-dependent. Fixing it would RAISE
+// every customer's bill, so it is a pricing decision and deliberately NOT made
+// here. Apportioning by span rather than by billed_secs means this
+// representation neither depends on that bug nor entrenches it: change the
+// watermark advance later and the bound simply tightens to zero.)
 export const billingUsageSegments = pgTable('billing_usage_segments', {
   id:        text('id').primaryKey(),
   sandboxId: text('sandbox_id').notNull(),
   orgId:     text('org_id').notNull().references(() => bauthOrganization.id),
   userId:    text('user_id'),
 
-  // The span this segment covers. `endedAt` is null while it is still open.
+  // The span this segment covers. `endedAt` is null while it is still open; a
+  // reader must use COALESCE(ended_at, settled_through) as the effective end and
+  // NEVER now(), or a frozen segment (metering disabled, a stopped box under a
+  // flag flip) reads as though it were still accruing.
   startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
   endedAt:   timestamp('ended_at', { withTimezone: true }),
+
+  // THE EXACT ENFORCEMENT KEY. The UTC month the settlements folded into this
+  // segment landed in — the same period the spend-limit readers compute and the
+  // same one billing_usage_period_org is keyed by. The writer closes a segment
+  // when the period changes, so a segment belongs to exactly one period and a
+  // month-to-date read is a SUM over an equality predicate rather than
+  // apportionment across a boundary. Enforcement must never apportion: a spend
+  // limit that fires on an estimate is a limit that fires on the wrong number.
+  // Never rewritten after insert, so it is safe to index.
+  periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
 
   // What was true for the whole span. A change in ANY of these closes it, which
   // is what makes the segment safe to price with a single multiplication and
   // guarantees nothing is ever re-priced retroactively.
-  billState: text('bill_state').notNull(),          // 'compute' | 'storage_only'
+  billState: text('bill_state').notNull(),          // 'compute' | 'storage'
   cpu:       integer('cpu'),
   ramMb:     integer('ram_mb'),
   diskGb:    integer('disk_gb'),
@@ -2488,42 +2537,94 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   ramGibSecs:     bigint('ram_gib_secs',     { mode: 'number' }).notNull().default(0),
   storageGibSecs: bigint('storage_gib_secs', { mode: 'number' }).notNull().default(0),
   accruedMicros:  numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
-  // Wall-clock seconds this segment actually billed. Equal to its span when
-  // accrual was uniform; less when a capped interval or a gap intervened. This
-  // is what makes the apportionment contract above checkable at read time.
+  // Wall-clock seconds this segment actually billed. See the uniformity bound
+  // above: this is what makes the apportionment contract checkable at read time
+  // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
 
-  // 'resize' | 'price' | 'stop' | 'start' | 'delete' | 'period' — why it closed.
-  // Kept because "the shape changed" and "the customer stopped" produce
-  // identical numbers and completely different questions.
+  // The watermark value after the last settlement folded into this row, and how
+  // many settlements that was.
+  //
+  // `settledThrough` is three things at once: the effective end of an open
+  // segment, the CONTINUITY CHECK for the next settlement (its base must equal
+  // this, or something happened in between and the segment must be closed), and
+  // the read-side cutover discriminator (see billing.compact_read_from).
+  // `settleCount` is the slack term in the uniformity bound.
+  settledThrough: timestamp('settled_through', { withTimezone: true }).notNull(),
+  settleCount:    bigint('settle_count', { mode: 'number' }).notNull().default(0),
+
+  // 'resize' | 'price' | 'stop' | 'start' | 'delete' | 'period' | 'cap' |
+  // 'flag' | 'reanchor' | 'cutover' — why it closed. Kept because "the shape
+  // changed" and "the customer stopped" produce identical numbers and
+  // completely different questions.
   closeReason: text('close_reason'),
 
-  // Monotone per sandbox. This plus the unique constraint below is what makes a
-  // retried close idempotent: the second attempt collides and does nothing,
-  // rather than writing a duplicate segment that double-bills the span.
+  // Monotone per sandbox, DERIVED FROM THE WATERMARK FENCE rather than from a
+  // MAX()+1 subquery: a settlement bumps open_ver exactly once under the
+  // compare-and-swap, and opens at most one segment per resource, so
+  // (open_ver, resource) is unique per sandbox by construction and needs no
+  // second race to be won.
   segmentVersion: integer('segment_version').notNull(),
 
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-  // THE IDEMPOTENCY KEY. Every insert must use ON CONFLICT DO NOTHING against
-  // it. On a new table the constraint itself is free — there is no existing data
-  // to violate — but an insert WITHOUT the conflict clause turns a duplicate
-  // into a raise, and that raise happens inside the settlement transaction,
-  // rolling back the whole batch. The constraint is the safety; a missing
-  // ON CONFLICT is the hazard.
+  // A COLLISION HERE IS AN INVARIANT VIOLATION, NOT A RETRY.
+  //
+  // A segment is only ever written by the transaction that WON the watermark
+  // compare-and-swap, so exactly-once is already inherited from a fence that
+  // exists. That is why the insert must NOT carry ON CONFLICT DO NOTHING: under
+  // that fence a duplicate cannot happen, and if it does, DO NOTHING would
+  // keep the watermark advance while dropping the evidence — the watermark
+  // would move past seconds recorded in no segment, silently and permanently.
+  // Letting it raise rolls the whole batch back, which the sampler already
+  // treats as "deferred, retried next cycle". These two unique indexes exist to
+  // convert a fence BUG into a rollback instead of a corruption.
   sbxVersionUniq: uniqueIndex('billing_usage_segments_sbx_version_uniq').on(t.sandboxId, t.segmentVersion),
   // Customer usage for one sandbox, newest first.
   sbxTimeIdx: index('billing_usage_segments_sbx_time_idx').on(t.sandboxId, t.startedAt.desc().nullsFirst()),
-  // Windowed reporting: every segment overlapping [from, to) for an org.
-  orgTimeIdx: index('billing_usage_segments_org_time_idx').on(t.orgId, t.startedAt.desc().nullsFirst()),
-  // AT MOST ONE OPEN SEGMENT PER SANDBOX, enforced rather than documented.
+  // Windowed reporting: every segment overlapping [from, to) for an org. The
+  // window predicate leads on the END of the segment (a segment overlaps
+  // [from, to) iff effective_end >= from AND started_at < to), and open rows are
+  // bounded by 2x live sandboxes, so ended_at IS NULL is a cheap second arm.
+  orgEndIdx: index('billing_usage_segments_org_end_idx').on(t.orgId, t.endedAt),
+  sbxEndIdx: index('billing_usage_segments_sbx_end_idx').on(t.sandboxId, t.endedAt),
+  // Cluster-wide admin and /metrics reads, which have no org predicate.
+  endIdx:    index('billing_usage_segments_end_idx').on(t.endedAt),
+  // THE EXACT ENFORCEMENT READ: month-to-date for one org, and the per-member
+  // sweep that groups it by user.
+  orgPeriodIdx:  index('billing_usage_segments_org_period_idx').on(t.orgId, t.periodStart),
+  userPeriodIdx: index('billing_usage_segments_user_period_idx').on(t.orgId, t.userId, t.periodStart),
+  // AT MOST ONE OPEN SEGMENT PER SANDBOX PER RESOURCE, enforced rather than
+  // documented.
   //
   // A plain partial index would have left the invariant aspirational: the
   // (sandbox_id, segment_version) key permits two OPEN rows as long as their
   // versions differ, so a concurrent-open bug would create two live segments and
-  // every later reader would count both. On an empty table a partial UNIQUE
-  // costs nothing and makes that unrepresentable.
-  openUniq: uniqueIndex('billing_usage_segments_open_uniq').on(t.sandboxId).where(sql`${t.endedAt} is null`),
+  // every later reader would count both. This replaces the original
+  // billing_usage_segments_open_uniq, which was keyed on sandbox_id alone and
+  // is incompatible with the two-open-rows-per-running-sandbox shape above.
+  openUniq: uniqueIndex('billing_usage_segments_open_res_uniq').on(t.sandboxId, t.billState).where(sql`${t.endedAt} is null`),
+  // Sign errors only. A negative accumulator is the one corruption that would
+  // quietly under-bill forever, and bill_state is a two-value domain that the
+  // reader dispatches on.
+  sane: check('billing_usage_segments_sane_chk', sql`
+    ${t.cpuSecs} >= 0 AND ${t.ramGibSecs} >= 0 AND ${t.storageGibSecs} >= 0
+    AND ${t.billedSecs} >= 0 AND ${t.settleCount} >= 0
+    AND ${t.billState} IN ('compute', 'storage')
+    AND ${t.settledThrough} >= ${t.startedAt}`),
+  // NOTE: NO INDEX MAY EVER INCLUDE settled_through, settle_count, billed_secs,
+  // cpu_secs, ram_gib_secs, storage_gib_secs OR accrued_micros — not as a key,
+  // not as an INCLUDE, not as a partial-index predicate.
+  //
+  // Every settlement UPDATEs exactly those columns, ~1 per open row per cycle.
+  // While none of them is indexed the update is HOT: the new tuple version goes
+  // on the same page, no index entry is written, and single-page pruning
+  // reclaims the old version in place, so the heap stays the size of the live
+  // set instead of growing by a tuple per cycle. Index ONE of them and every
+  // one of those updates becomes non-HOT, which reinstates exactly the
+  // time-driven growth this table exists to remove. The table is created with
+  // fillfactor 50 so the free space HOT needs is there from the first page.
+  // Enforced by a test (billingSegmentSchema.test.ts), not by this comment.
 }));
 
 // ── Balance notification dedup ────────────────────────────────────────────
