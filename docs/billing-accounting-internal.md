@@ -122,6 +122,45 @@ Row 3 is the hole: one idempotency key, three claimed rows, three debits, nothin
 logged. Worse, once the duplicates exist the rebuild is **refused** — the damage
 blocks its own repair, which is why the guard fails closed rather than warning.
 
+**WHICH PATHS ARE ACTUALLY EXPOSED — corrected by live testing, 2026-09-08.**
+An earlier draft of this document and of the guard's own text claimed a
+redelivered Stripe event would grant twice without this key. That is **wrong**,
+and the live rig disproved it. `credit_ledger` carries two unique keys and the
+claim INSERT is targetless, so it dedups against *either*:
+
+| path | idempotency_key | stripe_event_id | exposed by this key alone |
+|---|---|---|---|
+| checkout / async purchase grant | yes | yes | **no** — the other key catches it |
+| trial grant | yes | yes (`trial:<org>`) | **no** |
+| sampler usage debit | yes | no | **YES** |
+| request settlement debit | yes | no | **YES** |
+| admin adjustment, promo redemption | yes | no | **YES** |
+
+Measured on a live control plane with the key set to `indisready = false`: a real
+paid `checkout.session.completed` replayed with the webhook gate removed reported
+`applied=false` and left the balance untouched — the `stripe_event_id` key held.
+Three usage debits of one interval under one key debited **three times**, balance
+$10.00 → $9.00 → $8.00 → $7.00, three ledger rows. With the key repaired, the
+same three calls produced one row and one debit.
+
+So the dangerous paths are the automated, high-frequency ones, which have no
+second key. The 503 gate on the Stripe webhook is belt-and-braces for the case
+where both keys are absent; it is not the primary protection for purchases, and
+this document no longer claims it is.
+
+**REPAIRING IT, for real.** `credit_ledger_idempotency_key_key` is owned by a
+CONSTRAINT, so `DROP INDEX` is refused and the rebuild then fails with "relation
+already exists" — this happened on the first repair attempt here. The sequence is:
+
+```sql
+ALTER TABLE credit_ledger DROP CONSTRAINT credit_ledger_idempotency_key_key;
+CREATE UNIQUE INDEX CONCURRENTLY credit_ledger_idempotency_key_key ON credit_ledger (idempotency_key);
+ALTER TABLE credit_ledger ADD CONSTRAINT credit_ledger_idempotency_key_key UNIQUE USING INDEX credit_ledger_idempotency_key_key;
+```
+
+Duplicates admitted while the key was down must be reconciled **before** the
+rebuild, or it fails on them.
+
 `billingLedgerGuards.ts` reads `pg_index` directly and covers every uniqueness key
 a money write claims through, classified by failure mode:
 

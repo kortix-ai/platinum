@@ -40,8 +40,15 @@ test('an index that exists but is not maintained on insert breaches', async () =
   expect(r.breached.map((g) => g.index)).toEqual(['credit_ledger_idempotency_key_key']);
   expect(r.breached[0].present).toBe(true);
   expect(describeBreach(r)[0]).toContain('NOT ENFORCING');
-  // The operator has to be told that a re-run will not fix it.
-  expect(describeBreach(r)[0]).toContain('IF NOT EXISTS will SKIP it');
+  // The operator has to be told that a re-run will not fix it, and HOW to fix it.
+  // Both halves were learned by running the repair for real: CREATE ... IF NOT
+  // EXISTS silently skips this state, and DROP INDEX is refused because a
+  // CONSTRAINT owns the index — the first attempt failed on exactly that.
+  const msg = describeBreach(r)[0];
+  expect(msg).toContain('IF NOT EXISTS SKIPS it');
+  expect(msg).toContain('DROP CONSTRAINT');
+  // And that duplicates admitted in the meantime block the rebuild.
+  expect(msg).toContain('reconciled first');
 });
 
 // indisvalid=false with indisready=true is a DIFFERENT and much milder state:

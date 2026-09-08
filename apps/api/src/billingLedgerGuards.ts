@@ -63,15 +63,25 @@ export const LEDGER_GUARDS: readonly LedgerGuard[] = Object.freeze([
     table: 'credit_ledger',
     index: 'credit_ledger_idempotency_key_key',
     protects:
-      'every credit grant and every usage debit — applyCreditAdjustment claims its ledger row with a '
-      + 'targetless ON CONFLICT DO NOTHING, so without this key a redelivered Stripe event, a retried '
-      + 'admin grant, a replayed sampler cycle and a re-settled request batch each apply again',
+      'every usage debit and every grant that carries no Stripe event id — the sampler debit, the request '
+      + 'settlement, an admin adjustment, a promo redemption. applyCreditAdjustment claims its ledger row '
+      + 'with a targetless ON CONFLICT DO NOTHING, so without this key each of those applies again on every '
+      + 'replay. MEASURED on a live control plane: three settlements of one interval under one key debited '
+      + 'three times (balance 10.00 -> 9.00 -> 8.00 -> 7.00) with the key not enforcing, and once with it '
+      + 'enforcing. Note that a Stripe-driven grant ALSO carries stripe_event_id and is therefore still '
+      + 'deduped by the key below when this one is broken — verified by replaying a real paid checkout '
+      + 'event with this key disabled: applied=false, balance unchanged. The automated debit paths have no '
+      + 'such second key, which is what makes this the dangerous one.',
     mode: 'silent',
   },
   {
     table: 'credit_ledger',
     index: 'credit_ledger_stripe_event_id_key',
-    protects: 'the legacy Stripe redelivery dedup domain that rows written by the old addCredits still live in',
+    protects:
+      'every Stripe-driven grant and clawback, plus the legacy dedup domain that rows written by the old '
+      + 'addCredits still live in. Because the claim INSERT is targetless, this key and the idempotency key '
+      + 'overlap for Stripe rows — losing either one alone still leaves the other. Losing BOTH is what makes '
+      + 'a redelivered purchase grant twice.',
     mode: 'silent',
   },
   {
@@ -193,7 +203,10 @@ export function describeBreach(report: GuardReport): string[] {
       : !g.unique
         ? 'exists but is NOT UNIQUE'
         : 'exists but is NOT ENFORCING (indisready/indislive false — an interrupted CREATE INDEX '
-          + 'CONCURRENTLY; CREATE ... IF NOT EXISTS will SKIP it, so it must be DROPped and rebuilt)';
+          + 'CONCURRENTLY). CREATE ... IF NOT EXISTS SKIPS it, so it must be dropped and rebuilt — and if a '
+          + 'CONSTRAINT owns it (credit_ledger_idempotency_key_key does), DROP INDEX is REFUSED: use '
+          + 'ALTER TABLE <table> DROP CONSTRAINT <name>, then rebuild. Duplicates admitted meanwhile must be '
+          + 'reconciled first or the rebuild fails on them.';
     out.push(`${g.table}.${g.index} ${why} — protects ${g.protects}`);
   }
   for (const g of report.degraded) {
