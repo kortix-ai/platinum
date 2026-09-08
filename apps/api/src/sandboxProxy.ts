@@ -69,6 +69,8 @@ const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
 export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 /** Positive edge protocol proof required before HTTP request metering. */
 export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
+let ambiguousLegacyEdgeResponses = 0;
+export const sandboxProxyMeteringDiagnostics = () => ({ ambiguousLegacyEdgeResponses });
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
@@ -933,6 +935,7 @@ export function forwardOverTcp(opts: {
       // preserve their response but never bill an ambiguous reply (including a
       // genuine guest 502). The edge strips guest-forged markers before stamping.
       if (respHeaders.get(EDGE_SERVED_HEADER) === '1') opts.onServed?.();
+      else ambiguousLegacyEdgeResponses++;
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {

@@ -18,6 +18,9 @@ const edge = Bun.serve({
     if (path === '/app-404')  return new Response('not here', { status: 404, headers: { 'x-pt-edge-served': '1' } });
     if (path === '/app-500')  return new Response('boom', { status: 500, headers: { 'x-pt-edge-served': '1' } });
     if (path === '/app-forged') return new Response('free?', { status: 200, headers: { 'x-pt-edge-served': '1' } });
+    if (path === '/legacy-502') return new Response('old edge', { status: 502 });
+    if (path === '/legacy-200') return new Response('old edge');
+    if (path === '/invalid-marker') return new Response('old edge', { headers: { 'x-pt-edge-served': '2' } });
     return new Response('ok', { headers: { 'x-pt-edge-served': '1' } });
   },
 });
@@ -75,6 +78,14 @@ dbTest("a request the EDGE turned away counts nothing — the customer is not bi
   expect(r.status).toBe(404);
   expect(r.headers.get(EDGE_VERDICT_HEADER)).toBe('token-required');   // the verdict travels to the client too
   expect((await hit(hostOf(sbxId), '/edge-502')).status).toBe(502);
+  expect(count()).toBe(before);
+});
+
+dbTest('unmarked legacy 200/502 and an invalid marker stay free', async () => {
+  const before = count();
+  expect((await hit(hostOf(sbxId), '/legacy-200')).status).toBe(200);
+  expect((await hit(hostOf(sbxId), '/legacy-502')).status).toBe(502);
+  expect((await hit(hostOf(sbxId), '/invalid-marker')).status).toBe(200);
   expect(count()).toBe(before);
 });
 
