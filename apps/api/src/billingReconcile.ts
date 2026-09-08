@@ -121,10 +121,20 @@ export type AccrualFinding = {
   /**
    * 'over_debited'   — charged MORE than was metered. The direction that costs a
    *                    customer money, so it is always a finding, exempt or not.
-   * 'ledger_mismatch'— the period's debited_micros and the usage rows in the
-   *                    ledger for that period disagree. One of the two counters
+   * 'ledger_mismatch'— the period's debited_micros and the usage rows that
+   *                    ACCRUED TO that period disagree. One of the two counters
    *                    is wrong; both are written in the same transaction, so
    *                    they should never differ.
+   *
+   *                    The match is by accrual period, not by when the ledger
+   *                    row was written: a settlement can run in the month after
+   *                    the usage it pays for, so created_at names the wrong
+   *                    period at every month boundary. Every usage row now
+   *                    carries its period in metadata->>'period'. Rows written
+   *                    before that stamp existed have no such key and fall back
+   *                    to created_at, so they can still false-positive — but
+   *                    only for usage settled across a month boundary, and only
+   *                    until those periods age out of the window.
    */
   kind: 'over_debited' | 'ledger_mismatch';
 };
@@ -151,17 +161,39 @@ export async function reconcileAccruals(
   const periods = Math.min(Math.max(1, opts.sincePeriods ?? 3), 36);
   const limit = Math.min(Math.max(1, opts.limit ?? 100), 1000);
   const rows = (await ex.execute(sql`
-    WITH p AS (
+    WITH led AS (
+      SELECT org_id,
+             COALESCE(
+               -- The stamped accrual period. A bare cast would be a denial of
+               -- service on the whole reconcile (and the admin endpoint behind
+               -- it): metadata is caller-supplied JSON, so one stray value in
+               -- one row would error the statement, and CASE short-circuits the
+               -- cast only for strings the guard REJECTS. So the guard has to
+               -- admit nothing the cast can choke on — month and year are
+               -- bounded, not just shaped: '2026-13-01T00:00:00.000Z' and
+               -- '0000-01-01T00:00:00.000Z' both match a lax \\d{4}-\\d{2}
+               -- pattern and both raise 22008. Anything outside the exact set
+               -- the producers emit falls back to created_at.
+               CASE WHEN metadata->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$'
+                    THEN (metadata->>'period')::timestamptz END,
+               -- Rows written before the stamp existed. AT TIME ZONE 'UTC' on
+               -- both sides so this truncates to a UTC month whatever the
+               -- session TimeZone is, matching how period_start was computed.
+               date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+             ) AS period_start,
+             -SUM(amount_micros)::bigint AS usage
+        FROM credit_ledger
+       WHERE type = 'usage'
+         -- Exact lower bound: a usage row is never created BEFORE the period it
+         -- pays for. Deliberately no upper bound — a settlement that lands in
+         -- the following month is exactly the case this rewrite exists for.
+         AND created_at >= date_trunc('month', now()) - (${periods} || ' months')::interval
+       GROUP BY 1, 2
+    ), p AS (
       SELECT o.org_id, o.period_start, o.accrued_micros, o.debited_micros, o.settle_count,
-             COALESCE((
-               SELECT -SUM(l.amount_micros)
-                 FROM credit_ledger l
-                WHERE l.org_id = o.org_id
-                  AND l.type = 'usage'
-                  AND l.created_at >= o.period_start
-                  AND l.created_at <  o.period_start + interval '1 month'
-             ), 0)::bigint AS ledger_usage
+             COALESCE(led.usage, 0)::bigint AS ledger_usage
         FROM billing_usage_period_org o
+        LEFT JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
        WHERE o.period_start >= date_trunc('month', now()) - (${periods} || ' months')::interval
     )
     SELECT org_id, period_start, accrued_micros, debited_micros, settle_count, ledger_usage,

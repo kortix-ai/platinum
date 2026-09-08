@@ -750,8 +750,14 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           // exact batch collapses to one ledger row.
           for (const [orgId, agg] of [...batchOwed.entries()].sort((a, b) => b[1].micros - a[1].micros)) {
             if (!enforced.get(orgId)) continue;
+            // `period` carries the accrual period onto the debit itself. The
+            // sampler's own exposure is practically nil (periodStart and the
+            // ledger's created_at both come from the same database-clock
+            // sample), but every usage row must carry the key uniformly or the
+            // reconciler has to guess which producer wrote a row before it can
+            // decide whether the absence of a stamp is meaningful.
             await debitCredits(tx, orgId, agg.micros,
-              { sampledSandboxes: agg.boxes, source: 'sampler' },
+              { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
               `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}`);
             const debited = Math.round(agg.micros);
             batchDebited += debited;

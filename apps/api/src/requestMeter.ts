@@ -101,9 +101,17 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
           settle_count = billing_usage_period_user.settle_count + 1, updated_at = now()`);
     }
     if (b.enforced && micros > 0) {
+      // `period` on the debit, not just on the accrual. The ledger row's
+      // created_at is when the settlement RAN, which is not the period it pays
+      // for: a request captured at 23:00 on the last day of a month and settled
+      // after midnight accrues to the old period and lands in the ledger under
+      // the new one. Without this stamp the reconciler compares an August
+      // accrual against September ledger rows and calls correct billing
+      // `ledger_mismatch`.
       await useCredits({ orgId: b.org_id, amountMicros: micros, tx,
         idempotencyKey: `requests:${b.id}:${claim.quantity}:${b.quantity}`,
-        description: 'sandbox requests', metadata: { sandboxId: b.sandbox_id, quantity: delta } });
+        description: 'sandbox requests',
+        metadata: { sandboxId: b.sandbox_id, quantity: delta, period } });
       if (b.accumulators) await tx.execute(sql`UPDATE billing_usage_period_org
         SET debited_micros = debited_micros + ${micros}, updated_at = now()
         WHERE org_id = ${b.org_id} AND period_start = ${period}::timestamptz`);

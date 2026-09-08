@@ -11,6 +11,13 @@ afterAll(async () => { await pg.end(); });
 
 const findFor = <T extends { orgId: string }>(fs: T[], orgId: string) => fs.filter((f) => f.orgId === orgId);
 
+// The fixtures below write period_start as a UTC month start because that is
+// what production writes: periodStartMs() is Date.UTC(y, m, 1). A bare
+// `date_trunc('month', now())` truncates in the SESSION time zone, so on a
+// non-UTC connection it produces 2026-08-31T18:30:00Z — a value no producer
+// ever emits, and one that only reconciled at all while the reconciler matched
+// the ledger by a created_at range instead of by period.
+
 dbTest('a wallet built by the real primitive reconciles exactly', async () => {
   const { applyCreditAdjustment, useCredits } = await import('./credits');
   const { db } = await import('./db/client');
@@ -72,7 +79,7 @@ dbTest('accrued-and-not-debited is not a finding', async () => {
   try {
     await makeCreditAccount(pg, orgId, 0);
     await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
-             VALUES (${orgId}, date_trunc('month', now()), 500000, 0, 10)`;
+             VALUES (${orgId}, date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', 500000, 0, 10)`;
     expect(findFor((await reconcileAccruals(db)).findings, orgId)).toEqual([]);
   } finally {
     await pg`DELETE FROM billing_usage_period_org WHERE org_id = ${orgId}`;
@@ -89,7 +96,7 @@ dbTest('a period counter that disagrees with the ledger it was written beside is
     await useCredits({ orgId, amountMicros: 400_000, idempotencyKey: `rec:${orgId}:usage` });
     // The counter says a different number from the ledger row beside it.
     await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
-             VALUES (${orgId}, date_trunc('month', now()), 500000, 123456, 5)`;
+             VALUES (${orgId}, date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', 500000, 123456, 5)`;
     const [f] = findFor((await reconcileAccruals(db)).findings, orgId);
     expect(f.kind).toBe('ledger_mismatch');
     expect(f.debitedMicros).toBe(123_456);
@@ -109,7 +116,7 @@ dbTest('charging more than was metered is reported even for an unenforced org', 
     await makeCreditAccount(pg, orgId, 0);
     await useCredits({ orgId, amountMicros: 900_000, idempotencyKey: `rec:${orgId}:over` });
     await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
-             VALUES (${orgId}, date_trunc('month', now()), 100000, 900000, 3)`;
+             VALUES (${orgId}, date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', 100000, 900000, 3)`;
     const [f] = findFor((await reconcileAccruals(db)).findings, orgId);
     expect(f).toBeDefined();
     expect(f.debitedMicros).toBeGreaterThan(f.accruedMicros);
@@ -129,8 +136,73 @@ dbTest('per-settlement rounding is not reported as over-debiting', async () => {
     await makeCreditAccount(pg, orgId, 0);
     await useCredits({ orgId, amountMicros: 1_004, idempotencyKey: `rec:${orgId}:round` });
     await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
-             VALUES (${orgId}, date_trunc('month', now()), 1000, 1004, 5)`;
+             VALUES (${orgId}, date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', 1000, 1004, 5)`;
     expect(findFor((await reconcileAccruals(db)).findings, orgId)).toEqual([]);
+  } finally {
+    await pg`DELETE FROM billing_usage_period_org WHERE org_id = ${orgId}`;
+    await cleanupOrg(pg, orgId);
+  }
+});
+
+// The false positive this fix exists for. The accrual is keyed by the hour the
+// usage happened; the ledger row is written when the settlement RAN. Those are
+// different months for anything captured in the last hour of a month and
+// settled after midnight, so matching the ledger by created_at reported correct
+// billing as `ledger_mismatch` — every month, on real traffic.
+dbTest('a settlement that lands in the month after its usage reconciles to the period it accrued to', async () => {
+  const { settleRequestBucket } = await import('./requestMeter');
+  const { db } = await import('./db/client');
+  const orgId = await makeOrg(pg);
+  try {
+    await makeCreditAccount(pg, orgId, 1_000_000);
+    // The last hour of the previous UTC month. settleRequestBucket rejects a ts
+    // that is not hour-aligned, so this is the real boundary bucket, not a
+    // hand-made timestamp.
+    const now = new Date();
+    const ts = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) - 3_600_000).toISOString();
+    const batch = { id: `req_rec_period_${orgId}`, sandbox_id: `sbx_rec_${orgId}`, org_id: orgId,
+      user_id: null, ts, from: 0, quantity: 3, unit: 7,
+      rows_enabled: false, accumulators: true, enforced: true };
+    expect(await settleRequestBucket(batch)).toBe(3);
+
+    const [led] = await pg`SELECT metadata->>'period' AS period,
+                                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM') AS created_month
+                             FROM credit_ledger WHERE org_id = ${orgId} AND type = 'usage'` as any[];
+    // Stamped with the period it accrued to …
+    expect(led.period).toBe(ts.slice(0, 7) + '-01T00:00:00.000Z');
+    // … while the row itself was written in the month after it.
+    expect(led.created_month).toBe(now.toISOString().slice(0, 7));
+    expect(led.created_month).not.toBe(ts.slice(0, 7));
+
+    expect(findFor((await reconcileAccruals(db, { sincePeriods: 3 })).findings, orgId)).toEqual([]);
+  } finally { await cleanupOrg(pg, orgId); }
+});
+
+// credit_ledger.metadata is caller-supplied JSON, and the reconciler now reads a
+// period out of it. A cast is the whole reconcile — and the admin endpoint that
+// serves it — so one bad value in one row must not take it down. The month and
+// the year matter, not just the shape: '2026-13-01T…' and '0000-01-01T…' are
+// well-formed to a lax pattern and both raise 22008 on cast.
+dbTest('a malformed period stamp falls back instead of erroring the whole reconcile', async () => {
+  const { db } = await import('./db/client');
+  const orgId = await makeOrg(pg);
+  try {
+    await makeCreditAccount(pg, orgId, 0);
+    const junk = ['not-a-timestamp', '2026-13-01T00:00:00.000Z', '0000-01-01T00:00:00.000Z',
+                  '2026-00-01T00:00:00.000Z', '2026-08-15T00:00:00.000Z', '', 42, null, { a: 1 }];
+    for (const [i, period] of junk.entries()) {
+      await pg`INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type,
+                                          idempotency_key, metadata, created_at)
+               VALUES (${`cl_junk_${orgId}_${i}`}, ${orgId}, -500, 0, 'usage',
+                       ${`junk:${orgId}:${i}`}, ${pg.json({ period })}, now())`;
+    }
+    // Every one of those falls back to created_at, so they land on this month.
+    await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
+             VALUES (${orgId}, date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+                     ${junk.length * 500}, ${junk.length * 500}, ${junk.length})`;
+    // Returning at all is half the assertion: an unguarded cast raises 22008
+    // here and the caller gets a 500 instead of a reconciliation.
+    expect(findFor((await reconcileAccruals(db, { sincePeriods: 3 })).findings, orgId)).toEqual([]);
   } finally {
     await pg`DELETE FROM billing_usage_period_org WHERE org_id = ${orgId}`;
     await cleanupOrg(pg, orgId);

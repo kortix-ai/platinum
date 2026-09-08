@@ -442,7 +442,13 @@ export async function finalizeInterval(args: {
         amountMicros: micros,
         idempotencyKey: key,
         description: 'sandbox usage',
-        metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush' },
+        // `period` is the accrual period this debit pays for, which is derived
+        // from endAt and NOT from when the row is written: a sandbox that stops
+        // at 23:59 on the last day of a month can be finalized after midnight,
+        // so created_at would put the debit in the wrong period. The reconciler
+        // matches on this key; without it, correct billing across a month
+        // boundary reads as `ledger_mismatch`.
+        metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period },
         tx,
       });
       debitedMicros = Math.round(micros);
