@@ -18,7 +18,7 @@ import { flushRequestUsage } from './requestMeter';
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
-import { usageEvents } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K } from './config';
@@ -987,9 +987,39 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                ELSE quantity * unit_price_micros END) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usageEvents} usage_events
+    FROM ${usageWindow(since, Date.now())} usage_events
     WHERE org_id = ${orgId}
-      AND ts >= ${since.toISOString()}::timestamptz
+    GROUP BY event_type, size_class
+    ORDER BY event_type, size_class
+  `);
+  const out: any = { since: since.toISOString(), by_event: {}, total_micros: 0 };
+  for (const r of (rows as any[])) {
+    const k = `${r.event_type}/${r.size_class ?? '-'}`;
+    out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
+    out.total_micros += Number(r.micros_total ?? 0);
+  }
+  out.total_usd = out.total_micros / 1_000_000;
+  return out;
+}
+
+// EXACT period-to-date usage — the enforcement/invoice counterpart of
+// getOrgUsage. `periodStartMs` MUST be a UTC period start (see usagePeriod in
+// usageSource.ts): the read is a SUM over an equality, not an apportionment, so
+// a limit built on this number never fires on an estimate. Same shape as
+// getOrgUsage so the two are interchangeable to a caller.
+export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
+  const since = new Date(periodStartMs);
+  const rows = await ex.execute(sql`
+    SELECT
+      event_type,
+      size_class,
+      SUM(quantity) AS units,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
+      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+               ELSE quantity * unit_price_micros END) AS micros_total,
+      COUNT(*)::int AS rows
+    FROM ${usagePeriod(since)} usage_events
+    WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
   `);
@@ -1014,10 +1044,9 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
       CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
            ELSE quantity * unit_price_micros END
     ), 0) AS micros
-    FROM ${usageEvents} usage_events
+    FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
-      AND ts >= ${since.toISOString()}::timestamptz
   `);
   return Math.round(Number((rows as any[])[0]?.micros ?? 0));
 }
@@ -1049,11 +1078,10 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     SELECT size_class,
            COALESCE(SUM(quantity), 0)                     AS units,
            COALESCE(SUM(quantity * unit_price_micros), 0) AS micros
-      FROM ${usageEvents} usage_events
+      FROM ${usageWindow(since, Date.now())} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
        AND event_type IN ('sandbox.uptime', 'sandbox.requests')
-       AND ts >= ${since.toISOString()}::timestamptz
      GROUP BY size_class
   `);
   let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0, requests = 0, reqMicros = 0;
@@ -1108,12 +1136,11 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
                              ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
-      FROM ${usageEvents} be
+      FROM ${usageWindow(since, Date.now())} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
        AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
-       AND be.ts >= ${since.toISOString()}::timestamptz
      GROUP BY be.sandbox_id, s.name
      ORDER BY micros DESC
      LIMIT ${lim + 1}
@@ -1158,9 +1185,8 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
            COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                              ELSE quantity * unit_price_micros END), 0) AS micros
-      FROM ${usageEvents} usage_events
+      FROM ${usageSeries(since, Date.now(), b)} usage_events
      WHERE org_id = ${orgId}
-       AND ts >= ${since.toISOString()}::timestamptz
      GROUP BY 1
      ORDER BY 1
   `);

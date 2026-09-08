@@ -20,7 +20,7 @@ import { db } from './db/client';
 import type { Executor } from './billingFinalize';
 import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
-import { getOrgUsage } from './billing';
+import { getOrgPeriodUsage } from './billing';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
@@ -156,7 +156,7 @@ export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
     .where(sql`${creditAccounts.orgId} = ${orgId}`)
     .limit(1);
   const startMs = monthStartMs();
-  const usage = await getOrgUsage(orgId, startMs);
+  const usage = await getOrgPeriodUsage(orgId, startMs);
   return {
     // A stored 0 reads back as null (see effectiveHardLimit): reporting it as a
     // real $0 cap would show a bricked org a "$0.00 limit" in the UI, and would
@@ -213,14 +213,14 @@ export async function setUsageLimits(
     overLimitCache.delete(orgId);
   } else {
     const startMs = monthStartMs();
-    const usage = await getOrgUsage(orgId, startMs).catch(() => null);
+    const usage = await getOrgPeriodUsage(orgId, startMs).catch(() => null);
     const spend = Math.round(Number(usage?.total_micros ?? 0));
     overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
   }
 }
 
 // Per-cycle sweep over every org that has a limit OR alert set. Cheap when few
-// orgs opt in (the WHERE filters to them); each does one getOrgUsage aggregate.
+// orgs opt in (the WHERE filters to them); each does one getOrgPeriodUsage aggregate.
 // Never throws — the caller is the billing sampler loop, which must not die.
 export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boolean; ex?: Executor }): Promise<void> {
   // `only` scopes the sweep to specific orgs. The sampler calls this with no
@@ -301,7 +301,7 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const usage = await getOrgUsage(orgId, periodStartMs, ex);
+  const usage = await getOrgPeriodUsage(orgId, periodStartMs, ex);
   const spend = Math.round(Number(usage.total_micros ?? 0));
 
   // Refresh the gate cache (only meaningful when a hard limit exists). The
@@ -419,7 +419,7 @@ export async function refreshOrgOverLimit(orgId: string): Promise<void> {
   const effective = effectiveHardLimit(rows[0]?.usage_limit_micros);
   if (effective == null) { overLimitCache.delete(orgId); return; }
   const startMs = monthStartMs();
-  const usage = await getOrgUsage(orgId, startMs).catch(() => null);
+  const usage = await getOrgPeriodUsage(orgId, startMs).catch(() => null);
   const spend = Math.round(Number(usage?.total_micros ?? 0));
   overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
 }

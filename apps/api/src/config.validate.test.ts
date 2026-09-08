@@ -270,6 +270,10 @@ describe('the validation hook itself', () => {
   test('every key carrying a validator is one of the known money/policy keys', () => {
     const withValidator = Object.entries(REGISTRY).filter(([, d]) => typeof (d as any).validate === 'function').map(([k]) => k).sort();
     expect(withValidator).toEqual([
+      // The coverage boundary between the per-minute rows and the compact
+      // segments. An unparseable instant would make every usage reader drop one
+      // side of the split with no error anywhere, so it is checked at write time.
+      'billing.compact_read_from',
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',

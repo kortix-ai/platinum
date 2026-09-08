@@ -18,7 +18,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
-import { usageEvents } from './usageSource';
+import { usagePeriod } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { GATE_MAX_AGE_MS } from './spendGatePolicy';
@@ -188,7 +188,6 @@ export interface UserLimitsBulk {
 
 export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> {
   const startMs = monthStartMs();
-  const since = new Date(startMs).toISOString();
   const [capRows, spendRows] = await Promise.all([
     db.execute(sql`
       SELECT user_id, usage_limit_micros FROM user_spend_limits
@@ -197,17 +196,18 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
     // MUST match billing.ts getUserSpendMicros exactly: storage rows hold
     // GiB-SECONDS at a per-GiB-HOUR price, so they are divided by 3600 while
     // cpu/ram rows are not. A reader that forgets the divisor over-counts storage
-    // by 3600x (see billing.storage.test.ts, which fences every reader).
+    // by 3600x (see billing.storage.test.ts, which fences every reader). This is
+    // enforcement (per-member cap), so it reads usagePeriod — EXACT, not
+    // apportioned — the same as getUserSpendMicros.
     db.execute(sql`
       SELECT user_id,
              COALESCE(SUM(
                CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                     ELSE quantity * unit_price_micros END
              ), 0) AS micros
-        FROM ${usageEvents} usage_events
+        FROM ${usagePeriod(startMs)} usage_events
        WHERE org_id = ${orgId}
          AND user_id IS NOT NULL
-         AND ts >= ${since}::timestamptz
        GROUP BY user_id
     `) as Promise<any[]>,
   ]);

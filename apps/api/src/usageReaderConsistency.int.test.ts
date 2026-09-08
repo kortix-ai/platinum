@@ -29,9 +29,15 @@ test('no module aggregates billing_events directly except the source itself', as
   // owned this sandbox" rather than "what did it cost" — a question the union
   // cannot answer any better and which must not follow the sink flag.
   const allowed = new Set([
-    'usageSource.ts',        // the fragment itself
+    'usageSource.ts',        // the three builders themselves
     'orphanBackups.ts',      // "who owned this sandbox", not "what did it cost"
     'test/factories.ts',     // fixture teardown
+    // The one reader that MUST see the raw table: reconciliation exists to
+    // compare the per-minute rows against the segments that will replace them.
+    // Routing it through the seam would make it compare the seam to itself and
+    // agree unconditionally -- the check would pass precisely when it matters
+    // least, and the cutover gate would be vacuous.
+    'billingReconcile.ts',
   ]);
   const offenders: string[] = [];
   // Prose must never trip this: "Sourced from billing_events" in a comment is
@@ -47,14 +53,15 @@ test('no module aggregates billing_events directly except the source itself', as
       if (!name.endsWith('.ts') || name.includes('.test.')) continue;
       if (allowed.has(path)) continue;
       const src = stripComments(readFileSync(abs, 'utf8'));
-      // The aggregate shape: a FROM against the raw table. `${usageEvents}` is
-      // the sanctioned form and does not match. A drizzle `.insert(billingEvents)`
-      // is a WRITE and does not match either — writers stay on the table.
+      // The aggregate shape: a FROM against the raw table. `${usagePeriod(...)}`,
+      // `${usageWindow(...)}` and `${usageSeries(...)}` are the sanctioned forms
+      // and do not match. A drizzle `.insert(billingEvents)` is a WRITE and does
+      // not match either — writers stay on the table.
       if (/\bFROM\s+billing_events\b/i.test(src)) offenders.push(path);
     }
   };
   walk(root);
-  expect(offenders, 'read metered usage through usageSource.usageEvents, not the table').toEqual([]);
+  expect(offenders, 'read metered usage through usageSource.usagePeriod/usageWindow/usageSeries, not the table').toEqual([]);
 });
 
 // ── the behavioural rule ───────────────────────────────────────────────────
@@ -79,16 +86,15 @@ dbTest('admin revenue and the customer usage endpoint report the same money for 
     expect(usage.total_micros).toBe(6_700);
 
     // The same two rows through the admin finance query's own shape.
-    const { usageEvents } = await import('./usageSource');
+    const { usageWindow } = await import('./usageSource');
     const { db } = await import('./db/client');
     const { sql } = await import('drizzle-orm');
     const [adm] = (await db.execute(sql`
       SELECT COALESCE(SUM(CASE WHEN size_class='cpu' THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
-        FROM ${usageEvents} usage_events
-       WHERE org_id = ${orgId} AND event_type IN ('sandbox.uptime','sandbox.requests')
-         AND ts > now() - interval '1 hour'`)) as any[];
+        FROM ${usageWindow(Date.now() - 3_600_000, Date.now())} usage_events
+       WHERE org_id = ${orgId} AND event_type IN ('sandbox.uptime','sandbox.requests')`)) as any[];
     expect(Number(adm.cpu_s)).toBe(600);
     // The number the panel could not see at all before: requests were metered,
     // priced, charged and shown to the customer, and reported here as nothing.

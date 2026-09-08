@@ -29,7 +29,7 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
-import { usageEvents } from '../usageSource';
+import { usageWindow, usageSeries } from '../usageSource';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
@@ -836,8 +836,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
              SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                       ELSE quantity * unit_price_micros END)::bigint AS micros_total
-      FROM ${usageEvents} usage_events
-      WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
+      FROM ${usageWindow(Date.now() - hours * 3600_000, Date.now())} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
     return c.json(camelizeAll(r as any[]));
@@ -1398,12 +1397,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `)) as any[];
     const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
       SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
-    // ${usageEvents}, not billing_events. It is the single fragment every reader
-    // of metered usage goes through (see usageSource.ts): the raw rows plus the
-    // request receipts captured with the raw-row sink off. Reading the table
-    // directly is how this panel came to be the only surface that could not see
-    // request revenue at all — requests were metered, priced, charged and shown
-    // on the customer's dashboard, and reported here as nothing.
+    // usageWindow(...)/usageSeries(...), not billing_events. Every reader of
+    // metered usage goes through one of usageSource.ts's three builders (see
+    // that file's header): the raw rows plus the request receipts captured with
+    // the raw-row sink off. Reading the table directly is how this panel came to
+    // be the only surface that could not see request revenue at all — requests
+    // were metered, priced, charged and shown on the customer's dashboard, and
+    // reported here as nothing.
+    const toMs = Date.now();
+    const fromMs = toMs - hours * 3600_000;
     const usageQ = (pred: any) => sql`
       SELECT
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
@@ -1416,9 +1418,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         -- are. The µ$ the receipt froze is the only honest figure, and it is
         -- summed here rather than modelled.
         COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
-      FROM ${usageEvents} usage_events
-      WHERE event_type IN ('sandbox.uptime','sandbox.requests')
-        AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${pred}`;
+      FROM ${usageWindow(fromMs, toMs)} usage_events
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
     const useOf = (r: any) => ({
@@ -1448,9 +1449,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
-        FROM ${usageEvents} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests')
-         AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${internalPred}
+        FROM ${usageWindow(fromMs, toMs)} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1468,9 +1468,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT date_trunc(${bucket}, ts) AS bucket,
              SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
                       ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
-        FROM ${usageEvents} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests')
-         AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND NOT ${internalPred}
+        FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`

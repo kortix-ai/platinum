@@ -303,6 +303,14 @@ export async function finalizeInterval(args: {
   const enforced = await debitEnabledFor(spec.orgId, args.flags);
 
   const run = async (tx: any): Promise<FinalizeResult> => {
+    // ONE snapshot for the WHOLE settlement, resolved before anything consults
+    // it. Not a tidiness point: resolving the mode twice lets a single
+    // settlement observe two generations of the config -- an old accumulator
+    // answer when it reads the open segments and a new rows answer when it
+    // writes -- and that interval advances the watermark while landing in
+    // neither sink. billingWriteMode.test.ts asserts the call count for exactly
+    // this reason, and caught it when the segment read added a second one.
+    const sinks = billingSinks();
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
     // top of the CAS below: it serializes two terminal flushes racing each other
     // (double DELETE, reaper vs user stop) so the loser sees the advanced value.
@@ -343,7 +351,7 @@ export async function finalizeInterval(args: {
     // Already closed out. A racing sampler or a second delete must bill nothing.
     if (wm.finalized_at) return NONE;
 
-    if (billingSinks().accumulators) {
+    if (sinks.accumulators) {
       const rowsSeg = await tx.execute(sql`
         SELECT id, bill_state, cpu, ram_mb, disk_gb,
                cpu_price_micros, ram_price_micros, storage_price_micros,
@@ -390,11 +398,6 @@ export async function finalizeInterval(args: {
     // the accumulators never saw, and the two representations would silently
     // diverge the first time any sandbox stopped — which is every sandbox.
     const rows = buildRows(spec, { computeSecs, storageSecs, prices });
-    // ONE snapshot, threaded into insertRows below. Re-reading the mode inside
-    // insertRows lets a single settlement observe two different generations of
-    // the config — an old accumulator answer and a new rows answer — and that
-    // interval advances the watermark while landing in neither sink.
-    const sinks = billingSinks();
     // A stop or delete must not try to settle anything while metering is off.
     // Returning NONE leaves the watermark untouched, which is exactly what the
     // re-enable path relies on: it re-anchors every live sandbox to the moment
