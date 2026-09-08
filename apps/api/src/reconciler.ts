@@ -51,9 +51,10 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds, billingSinks } from './config';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState } from './billingFinalize';
+import { closeOpenSegments } from './billingSegmentWriter';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
@@ -5423,16 +5424,32 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
   // matches rows that are deleted AND still open.
   try {
-    await db.execute(sql`
-      UPDATE sandbox_billing_watermark w
-         SET finalized_at = now(), updated_at = now()
-        FROM ${sandboxes} s
-       WHERE s.id = w.sandbox_id
-         AND s.deleted_at IS NOT NULL
-         AND w.finalized_at IS NULL
-         AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
-              OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
-    `);
+    // ONE snapshot for this whole stale close-out, not re-read per row: the
+    // set-based UPDATE below and the segment close it drives must agree on
+    // whether segments exist to close.
+    const accWrite = billingSinks().accumulators;
+    await db.transaction(async (tx) => {
+      const closed = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark w
+           SET finalized_at = now(), updated_at = now()
+          FROM ${sandboxes} s
+         WHERE s.id = w.sandbox_id
+           AND s.deleted_at IS NOT NULL
+           AND w.finalized_at IS NULL
+           AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+                OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
+         RETURNING w.sandbox_id
+      `) as any as any[];
+      // These sandboxes are stamped finalized with no settlement in between —
+      // the fenced close-out this file runs on the fast path never ran for
+      // them, so any segment still open would sit there forever, read by a
+      // windowed usage query as still accruing right up to whenever that query
+      // happens to run. Closing them here with the terminal reason is the only
+      // thing that ever will.
+      if (accWrite && closed.length > 0) {
+        await closeOpenSegments(tx, 'delete', { sandboxIds: closed.map((row: any) => row.sandbox_id) });
+      }
+    });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
 }
 

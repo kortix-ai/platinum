@@ -29,6 +29,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
+import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -37,7 +38,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -5119,12 +5120,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Re-open billing in the same transaction as resurrection. There is
         // never a committed live sandbox without a live billing watermark.
         if (undelete) {
+          // ONE snapshot for this undelete, used for both the open_ver bump
+          // and the segment close below.
+          const accWrite = billingSinks().accumulators;
+          const accSet = accWrite ? sqlExpr`, open_ver = open_ver + 1` : sqlExpr``;
           await tx.execute(sqlExpr`
             UPDATE sandbox_billing_watermark
                SET finalized_at = NULL, billed_through = now(),
-                   storage_billed_through = now(), updated_at = now()
+                   storage_billed_through = now(), updated_at = now()${accSet}
              WHERE sandbox_id = ${id} AND finalized_at IS NOT NULL
           `);
+          // Defence in depth, not the primary fence: a terminal flush normally
+          // leaves nothing open, so this is for whatever left a segment open
+          // anyway (a crash between the flush and the tombstone, a bug). The
+          // open_ver bump above already fences any in-flight settlement that
+          // read the old anchors; closing here stops a stray segment from
+          // being extended by the FIRST settlement after resurrection, whose
+          // base is the new anchor and has nothing to do with wherever that
+          // segment's own started_at was.
+          if (accWrite) {
+            await closeOpenSegments(tx, 'reanchor', { sandboxIds: [id] });
+          }
         }
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',

@@ -178,16 +178,19 @@ export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPla
 export async function closeOpenSegments(
   ex: Executor,
   reason: string,
-  where: { sandboxIds?: readonly string[]; all?: boolean },
+  where: { sandboxIds?: readonly string[]; all?: boolean; kinds?: readonly string[] },
 ): Promise<number> {
   if (!where.all && (!where.sandboxIds || where.sandboxIds.length === 0)) return 0;
   const scope = where.all
     ? sql``
     : sql` AND sandbox_id IN (${sql.raw(where.sandboxIds!.map(lit).join(','))})`;
+  const kinds = where.kinds && where.kinds.length > 0
+    ? sql` AND bill_state IN (${sql.raw(where.kinds.map(lit).join(','))})`
+    : sql``;
   const res = await ex.execute(sql`
     UPDATE billing_usage_segments
        SET ended_at = settled_through, close_reason = ${reason}
-     WHERE ended_at IS NULL${scope}
+     WHERE ended_at IS NULL${scope}${kinds}
     RETURNING id`) as any[];
   return res.length;
 }

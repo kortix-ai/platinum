@@ -19,6 +19,7 @@ import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { DEFAULT_REGIONS } from './regionsDefault';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
+import { closeOpenSegments } from './billingSegmentWriter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -609,6 +610,18 @@ export function validateMicrosPrice(unit: string): (v: unknown) => string | null
  * so a corrupt row can never silently stop metering, but that fallback is a last
  * line of defence — the value should never get into the table in the first place.
  */
+// The compact-read boundary is an INSTANT, and an unparseable one would make
+// every usage reader either drop the raw side or drop the segment side with no
+// error anywhere. Empty means unset, which is the default and the only value a
+// fresh deploy has.
+function validateCompactReadFrom(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (s === '') return null;
+  const t = Date.parse(s);
+  if (!Number.isFinite(t)) return `must be an ISO-8601 instant or empty, got ${JSON.stringify(v)}`;
+  return null;
+}
+
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
@@ -851,6 +864,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
   'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere, and a single enum makes those unrepresentable. Re-enabling from disabled re-anchors every live sandbox to the moment of enablement, so a disabled period is never retro-billed.' },
+  'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -1139,6 +1153,7 @@ export const K = {
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   BILLING_WRITE_MODE: 'billing.write_mode',
+  COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
@@ -1995,17 +2010,36 @@ export async function patchOrgOverride(
 async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValue: unknown): Promise<void> {
   if (key !== K.BILLING_WRITE_MODE) return;
   if (oldValue !== 'disabled' || newValue === 'disabled') return;
-  const res: any = await db.execute(sql`
-    UPDATE sandbox_billing_watermark w
-       SET billed_through = now(),
-           storage_billed_through = now(),
-           updated_at = now()
-      FROM sandboxes s
-     WHERE s.id = w.sandbox_id
-       AND w.finalized_at IS NULL
-       AND s.deleted_at IS NULL`);
+  // ONE snapshot, reused for both the open_ver bump and the segment close below.
+  // Resolving it twice risks observing this very transition as two generations.
+  const accWrite = billingSinks().accumulators;
+  const res = await db.transaction(async (tx) => {
+    // Every open segment still spans [started_at, ...) against the OLD anchor.
+    // If the re-anchor below moved billed_through without this, the NEXT
+    // settlement would extend that segment from its stale started_at straight
+    // through the forfeited disabled period to the new anchor and average
+    // accrual across a window that billed nothing for most of it — silently,
+    // since the segment's totals still sum to the right money. Bumping
+    // open_ver in the same statement is what makes the watermark's own CAS
+    // reject a settlement that read the segment before this closed it.
+    const accSet = accWrite ? sql`, open_ver = open_ver + 1` : sql``;
+    const r = await tx.execute(sql`
+      UPDATE sandbox_billing_watermark w
+         SET billed_through = now(),
+             storage_billed_through = now(),
+             updated_at = now()${accSet}
+        FROM sandboxes s
+       WHERE s.id = w.sandbox_id
+         AND w.finalized_at IS NULL
+         AND s.deleted_at IS NULL
+       RETURNING w.sandbox_id`) as any as any[];
+    if (accWrite && r.length > 0) {
+      await closeOpenSegments(tx, 'reanchor', { sandboxIds: r.map((row: any) => row.sandbox_id) });
+    }
+    return r;
+  });
   console.log(`[billing] re-enabling metering (${oldValue} -> ${newValue}): re-anchored ` +
-              `${res?.count ?? res?.rowCount ?? '?'} live watermark(s) to now; the disabled period is not billed`);
+              `${res.length} live watermark(s) to now; the disabled period is not billed`);
 }
 
 /**
@@ -2034,13 +2068,82 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
  */
 function refuseUnreadableWriteMode(key: string, value: unknown): void {
   if (key !== K.BILLING_WRITE_MODE || value !== 'accumulators') return;
+  const c = String(cfgString(K.COMPACT_READ_FROM) ?? '').trim();
+  if (c === '') {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: nothing reads the accumulators yet. "
+      + `${K.COMPACT_READ_FROM} is unset, so every usage reader is still reading the per-minute rows `
+      + 'that this mode stops writing. Selecting it would report $0.00 usage to every customer whose '
+      + 'wallet is still being debited, and would silently stop every organization spend limit and '
+      + "per-member cap, which read the same aggregates. Run the cutover action first, or use 'dual'.",
+    );
+  }
+  // C IS SET, SO THE SEGMENTS ARE READ. One blocker remains, and it is
+  // operational rather than structural: THERE IS NO FLEET VERSION REGISTRY.
+  //
+  // The sampler runs under a single fleet-wide leader lease, so the cutover's
+  // own staleness check does prove the SAMPLER writes segments. The stop and
+  // delete flushes do not — they run on whichever process served the request. A
+  // process still on a pre-segment build would, in 'accumulators', advance a
+  // watermark while writing neither a row nor a segment, and those seconds would
+  // be charged and recorded nowhere.
+  //
+  // Nothing in the database can answer "is every process on the new build", so
+  // this gates on the best available proxy: the boundary must have survived a
+  // full deploy window. It is a proxy, it is documented as one, and it is the
+  // reason this refusal is narrowed rather than deleted.
+  const setAt = Date.parse(c);
+  const age = Number.isFinite(setAt) ? Date.now() - setAt : 0;
+  if (age < ACCUMULATORS_MIN_BOUNDARY_AGE_MS) {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: the compact-read boundary was set "
+      + `${Math.round(age / 60_000)} minute(s) ago and must be at least `
+      + `${Math.round(ACCUMULATORS_MIN_BOUNDARY_AGE_MS / 3_600_000)}h old. The sampler runs under a `
+      + 'single leader lease and the cutover proved that leader writes segments, but the stop and '
+      + 'delete flushes run on any process, and a process still on a pre-segment build would advance '
+      + 'a watermark in this mode while recording the interval neither as a row nor as a segment. '
+      + 'There is no fleet version registry to check that directly, so the boundary surviving a full '
+      + "deploy window is the proxy. Stay on 'dual' until then.",
+    );
+  }
+}
+
+/**
+ * How long the compact-read boundary must have stood before the per-minute rows
+ * may be switched off. One deploy window, deliberately generous: the cost of
+ * waiting is a day of duplicate writes, and the cost of not waiting is usage
+ * that was charged for and recorded nowhere.
+ */
+export const ACCUMULATORS_MIN_BOUNDARY_AGE_MS = 24 * 60 * 60 * 1000;
+
+
+/**
+ * The coverage boundary may not be set by hand.
+ *
+ * Moving C is not a configuration change, it is a three-part atomic operation:
+ * close every open segment, bump every open_ver, then record C. Do only the last
+ * and a settlement already in flight — one that read the pre-cutover segments —
+ * still wins its claim and folds seconds whose raw rows are BEFORE C into a
+ * segment whose settled_through is AFTER it. Both sides then count those
+ * seconds, and the customer is billed for them twice in every report.
+ *
+ * Refused rather than validated away: making the value invalid would let
+ * loadConfig ignore an already-stored row and silently revert a cut-over fleet
+ * to reading raw rows that are no longer being written.
+ */
+function refuseFreeformCutover(key: string, updatedBy: string): void {
+  if (key !== K.COMPACT_READ_FROM) return;
+  if (updatedBy.startsWith(CUTOVER_ACTOR_PREFIX)) return;
   throw new Error(
-    "billing.write_mode='accumulators' is refused: nothing reads the accumulators yet. "
-    + 'Selecting it would report $0.00 usage to every customer whose wallet is still being debited, '
-    + 'and would silently stop every organization spend limit and per-member cap, which read the same '
-    + "aggregates. Use 'dual' to write both representations, or 'disabled' to stop metering.",
+    `${K.COMPACT_READ_FROM} cannot be set directly: it must be moved by the cutover action, `
+    + 'which closes every open segment and bumps every open_ver in the same transaction. '
+    + 'Setting it alone lets an in-flight settlement fold pre-boundary seconds into a '
+    + 'post-boundary segment, and both representations then count them.',
   );
 }
+
+/** Only a caller that identifies itself this way may move the boundary. */
+export const CUTOVER_ACTOR_PREFIX = 'cutover:';
 
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
@@ -2048,6 +2151,7 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
   refuseUnreadableWriteMode(key, value);
+  refuseFreeformCutover(key, updatedBy);
   const old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
   // on must not bill that week. Every live sandbox's watermark is stamped to the

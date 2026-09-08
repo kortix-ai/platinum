@@ -35,6 +35,8 @@
 // with it does not belong outside this transaction.
 
 import { db } from './db/client';
+import { planSegments, settlementsFromRows, type OpenSegment } from './billingSegments';
+import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -317,6 +319,14 @@ export async function finalizeInterval(args: {
        FOR UPDATE
     `) as any[];
 
+    // The open segments, read AFTER the FOR UPDATE above and therefore behind the
+    // same row lock. The sampler needs open_ver in its compare-and-swap to fence
+    // this read; the flush does not, because holding the watermark row lock from
+    // the SELECT to the UPDATE serialises it against every other biller by
+    // itself. That is also why a separate statement is safe here and would not
+    // be in the sampler.
+    const openSegs: OpenSegment[] = [];
+
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
     // anchored, and bill nothing (we cannot know the real base, and guessing
@@ -332,6 +342,29 @@ export async function finalizeInterval(args: {
     }
     // Already closed out. A racing sampler or a second delete must bill nothing.
     if (wm.finalized_at) return NONE;
+
+    if (billingSinks().accumulators) {
+      const rowsSeg = await tx.execute(sql`
+        SELECT id, bill_state, cpu, ram_mb, disk_gb,
+               cpu_price_micros, ram_price_micros, storage_price_micros,
+               period_start::text AS period_start, settled_through::text AS settled_through
+          FROM billing_usage_segments
+         WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as any[];
+      for (const g of rowsSeg) {
+        if (g.bill_state !== 'compute' && g.bill_state !== 'storage') continue;
+        openSegs.push({
+          id: String(g.id), kind: g.bill_state,
+          cpu: g.cpu == null ? null : Number(g.cpu),
+          ramMb: g.ram_mb == null ? null : Number(g.ram_mb),
+          diskGb: g.disk_gb == null ? null : Number(g.disk_gb),
+          cpuPriceMicros: g.cpu_price_micros == null ? null : Number(g.cpu_price_micros),
+          ramPriceMicros: g.ram_price_micros == null ? null : Number(g.ram_price_micros),
+          storagePriceMicros: g.storage_price_micros == null ? null : Number(g.storage_price_micros),
+          periodStartMs: new Date(g.period_start).getTime(),
+          settledThroughMs: new Date(g.settled_through).getTime(),
+        });
+      }
+    }
 
     const computeBaseMs = new Date(wm.billed_through).getTime();
     const storageBaseMs = wm.storage_billed_through
@@ -391,7 +424,7 @@ export async function finalizeInterval(args: {
        WHERE sandbox_id = ${spec.sandboxId}
          AND billed_through = ${String(wm.billed_txt)}::timestamptz
          AND finalized_at IS NULL
-       RETURNING sandbox_id
+       RETURNING sandbox_id, open_ver
     `) as any[];
     // Lost the race. Roll back rather than write rows against a stale interval.
     if (claimed.length === 0) return NONE;
@@ -402,6 +435,63 @@ export async function finalizeInterval(args: {
     const period = new Date(periodStartMs(endAt.getTime())).toISOString();
     await insertRows(tx, rows, endAt, sinks.rows);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
+
+    if (accWrite) {
+      // A terminal flush closes BOTH resources: after finalized_at is stamped no
+      // further interval is ever billed for this sandbox, so a segment left open
+      // would sit there for good, read as still accruing by every windowed
+      // reader (which uses settled_through as the effective end) and block the
+      // partial unique index if the sandbox id were ever reused.
+      //
+      // A stop flush closes compute only. Storage keeps accruing: a stopped
+      // rootfs still occupies NVMe, which is the whole reason the two watermarks
+      // are separate.
+      const billable = terminal
+        ? { compute: false, storage: false }
+        : { compute: !computeUntil, storage: billStorage && num(spec.diskGb) > 0 };
+      const plan = planSegments({
+        sandboxId: spec.sandboxId,
+        orgId: spec.orgId,
+        userId: spec.userId ?? null,
+        open: openSegs,
+        settlements: settlementsFromRows({
+          rows,
+          // Both bases are the watermarks observed above. The flush has no
+          // started_at clamp of its own: computeUntil already decides whether
+          // compute is billed at all.
+          computeFromMs: computeBaseMs, computeSecs,
+          storageFromMs: storageBaseMs, storageSecs,
+          toMs: endMs,
+          shape: { cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb },
+          prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
+        }),
+        billable,
+        newOpenVer: Number(claimed[0]?.open_ver ?? 0),
+      });
+      // The terminal close is stamped with 'delete' rather than the planner's
+      // 'stop'/'flag', because which of the two it would have said is an
+      // accident of which resource stopped first and the question a reader
+      // actually asks of a closed segment is whether the sandbox is gone.
+      if (terminal) for (const c of plan.close) c.reason = 'delete';
+      await applySegmentPlans(tx, [plan]);
+
+      // SETTLE, THEN CLOSE. The plan above folds this flush's final seconds into
+      // the segment -- which is right, those seconds were billed -- but the
+      // planner only closes a resource that produced NO settlement. A stop
+      // flush produces one and then compute stops for good, so without this the
+      // compute segment would be left open across the stop, keep its slot in the
+      // partial unique index, and read as still accruing to every windowed
+      // reader (which takes settled_through as the effective end). The same
+      // applies to both resources on a terminal flush.
+      //
+      // Idempotent by construction: it closes only rows that are still open, so
+      // when the planner already closed them this matches nothing.
+      const done = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
+      if (done.length > 0) {
+        await closeOpenSegments(tx, terminal ? 'delete' : 'stop',
+          { sandboxIds: [spec.sandboxId], kinds: done });
+      }
+    }
 
     // Period accrual, same transaction, winners only (we hold the claim).
     if (accWrite && micros > 0) {
