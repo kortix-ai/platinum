@@ -159,7 +159,7 @@ export async function startFakeAggregator(opts: FakeAggregatorOptions = {}): Pro
         writeStatus(res, 413, 'payload too large (scripted)');
         return;
       case '429': {
-        const headers = script.retryAfterSec !== undefined ? { 'retry-after': String(script.retryAfterSec) } : {};
+        const headers: Record<string, string> = script.retryAfterSec !== undefined ? { 'retry-after': String(script.retryAfterSec) } : {};
         writeStatus(res, 429, 'too many requests (scripted)', headers);
         return;
       }
@@ -167,7 +167,7 @@ export async function startFakeAggregator(opts: FakeAggregatorOptions = {}): Pro
         writeStatus(res, 500, 'internal error (scripted)');
         return;
       case 'status': {
-        const headers = script.retryAfterSec !== undefined ? { 'retry-after': String(script.retryAfterSec) } : {};
+        const headers: Record<string, string> = script.retryAfterSec !== undefined ? { 'retry-after': String(script.retryAfterSec) } : {};
         writeStatus(res, script.status, script.body ?? 'scripted', headers);
         return;
       }
