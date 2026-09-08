@@ -19,7 +19,17 @@ aggregation:
     address: clickhouse:9000
 
 sink:
-  minCommitCount: 1
+  # The upstream quickstart ships minCommitCount: 1, which commits a Kafka
+  # offset per event. Measured on this rig that caps the sink at roughly one
+  # event per second and a burst of 26k events needs hours to become queryable,
+  # while the sink worker sits at ~1% CPU: the bottleneck is the commit round
+  # trip, not processing. Batch the commits.
+  #
+  # The trade-off is the crash window. A sink crash can re-process up to this
+  # many events since the last commit; that is safe here only because Redis
+  # deduplication is on, which is a second reason it is not optional.
+  minCommitCount: 500
+  minCommitWaitTime: 1s
   namespaceRefetch: 1s
   namespaceRefetchTimeout: 1s
   kafka:
@@ -52,15 +62,22 @@ credits:
 
 meters:
   # Physical request counts exported from Platinum's native settlement.
+  #
   # SUM, not COUNT: one event carries the delta settled by one transaction, so
   # the meter must add quantities rather than count envelopes.
-  - slug: platinum_requests
+  #
+  # The version is in the eventType, not only in the payload. A meter binds to
+  # exactly one eventType, so versioning the type is what forces a change in
+  # value semantics to become a new meter instead of silently reinterpreting
+  # history under the old one.
+  #
+  # groupBy carries sandbox only. Organization is already the subject, and
+  # user is deliberately absent: a request served for no particular member has
+  # no user, and an explicit null under a grouped path is rejected at ingest.
+  - slug: platinum_requests_v1
     description: Platinum sandbox requests (shadow)
-    eventType: platinum.usage.requests
+    eventType: platinum.usage.requests.v1
     aggregation: SUM
     valueProperty: $.quantity
     groupBy:
-      environment: $.environment
-      org_id: $.org_id
       sandbox_id: $.sandbox_id
-      user_id: $.user_id

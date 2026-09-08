@@ -36,8 +36,12 @@ export function setBacklogEstimate(pending: number): void {
   if (ceiling <= 0) { shedding = false; return; }
   // Hysteresis. A single threshold flaps on and off around the ceiling and
   // would scatter one interval across both covered and shed states.
+  // The release band is at least one row wide. A percentage alone degenerates
+  // at small ceilings -- at a ceiling of 1, 90% rounds to a band that can never
+  // be entered, so shedding would latch on forever.
+  const release = Math.min(ceiling - 1, Math.floor(ceiling * 0.9));
   if (!shedding && pending >= ceiling) shedding = true;
-  else if (shedding && pending < ceiling * 0.9) shedding = false;
+  else if (shedding && pending <= release) shedding = false;
 }
 
 export function backlogShedding(): boolean { return shedding; }

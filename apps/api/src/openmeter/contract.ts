@@ -113,7 +113,13 @@ export function buildUsageEvent(input: UsageEventInput): UsageCloudEvent {
   const environment = input.environment ?? exportEnvironment();
   if (!Number.isSafeInteger(input.quantity) || input.quantity <= 0) throw new Error('usage quantity must be a positive integer');
   if (input.settlementTo - input.settlementFrom !== input.quantity) throw new Error('usage quantity must equal the settlement advance');
-  if (new Date(input.usageTs).toISOString() !== input.usageTs) throw new Error('usage timestamp must be a normalized ISO instant');
+  // Parsed before normalising: `toISOString()` on an unparsable string throws
+  // its own RangeError, which would escape ahead of this check and give a
+  // caller a different error for what is the same mistake.
+  const parsed = Date.parse(input.usageTs);
+  if (!Number.isFinite(parsed) || new Date(parsed).toISOString() !== input.usageTs) {
+    throw new Error('usage timestamp must be a normalized ISO instant');
+  }
   return Object.freeze({
     specversion: '1.0',
     id: usageEventId(input.meter, input.settlementRef, input.settlementFrom, input.settlementTo),
