@@ -18,6 +18,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
+import { usageEvents } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { sendEmail, appBaseUrl } from './email/client';
@@ -165,7 +166,7 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
                CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                     ELSE quantity * unit_price_micros END
              ), 0) AS micros
-        FROM billing_events
+        FROM ${usageEvents} usage_events
        WHERE org_id = ${orgId}
          AND user_id IS NOT NULL
          AND ts >= ${since}::timestamptz

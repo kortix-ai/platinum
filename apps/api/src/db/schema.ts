@@ -1164,6 +1164,23 @@ export const hostEvents = pgTable('host_events', {
   kindTimeIdx:    index('host_events_kind_time_idx').on(t.kind, t.ts),
 }));
 
+export const billingRequestWatermarks = pgTable('billing_request_watermarks', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  userId: text('user_id'),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+  unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
+  rowsEnabled: boolean('rows_enabled').notNull(),
+  accumulatorsEnabled: boolean('accumulators_enabled'),
+  enforced: boolean('enforced'),
+  quantity: bigint('quantity', { mode: 'number' }).notNull(),
+}, t => ({
+  orgTs: index('billing_request_watermarks_org_ts').on(t.orgId, t.ts),
+  nonnegativePrice: check('billing_request_watermarks_unit_price_micros_check', sql`${t.unitPriceMicros} >= 0`),
+  nonnegativeQuantity: check('billing_request_watermarks_quantity_check', sql`${t.quantity} >= 0`),
+}));
+
 export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),

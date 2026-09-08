@@ -1,4 +1,5 @@
-import { bumpRequests } from './requestMeter';
+import { reserveRequest } from './requestMeter';
+import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
@@ -154,12 +155,14 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   try {
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, s.org_id AS org_id,
+             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
         FROM apps a
         JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
         LEFT JOIN hosts h ON h.id = s.host_id
+        LEFT JOIN bauth_organization o ON o.id = s.org_id
        WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
        LIMIT 2
     `;
@@ -187,7 +190,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
-    orgId: r.org_id,
+    orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
     // Force the app's fixed port + mark it public (apps are public by default).
     exposedPorts: [Number(r.app_port)],
     exposures: { [String(r.app_port)]: { public: true, has_token: false } },
@@ -210,7 +213,8 @@ export function matchProxyHost(hostHeader: string): boolean {
 // req when the cache flushes.
 type RouteRow = {
   sbxId: string; publicIp: string | null; state: string | null;
-  internalIp: string | null; orgId: string;
+  internalIp: string | null; orgId: string; userId: string | null;
+  internalOrg: boolean;
   exposedPorts: number[]; exposures: Record<string, { public: boolean; has_token: boolean }>;
   deleted: boolean;
 };
@@ -299,11 +303,13 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
   try {
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, s.org_id AS org_id,
+             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at
         FROM sandboxes s
         LEFT JOIN hosts h ON h.id = s.host_id
+        LEFT JOIN bauth_organization o ON o.id = s.org_id
        WHERE lower(s.id) = lower(${full})
        LIMIT 1
     `;
@@ -316,7 +322,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
-    orgId: r.org_id,
+    orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
     exposedPorts: r.exposed_ports ?? [],
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
@@ -401,6 +407,9 @@ export type SandboxProxyWSData = {
   kind: 'sandbox-proxy';
   upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
   sbxId: string;                // metered once the edge accepts the upgrade (src/requestMeter.ts)
+  orgId: string;
+  userId: string | null;
+  internalOrg?: boolean;
   upstreamHeaders: Record<string, string>;
   // Buffered client→upstream messages that arrive before the upstream WS
   // handshake completes. Drained in upstream's `onopen`. `pendingBytes`
@@ -516,6 +525,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
       kind: 'sandbox-proxy',
       upstreamUrl,
       sbxId: route.sbxId,
+      orgId: route.orgId,
+      userId: route.userId,
+      internalOrg: route.internalOrg,
       upstreamHeaders: fwd,
       pendingFromClient: [],
       pendingBytes: 0,
@@ -535,6 +547,23 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
  */
 export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
   const data = ws.data;
+  // Reserve before the WebSocket constructor initiates its TCP handshake. A
+  // refused reservation is an explicit overload response, never a connection
+  // we later cannot account for. `finish` is idempotent because onerror and
+  // onclose can arrive in either order.
+  let reservation: RequestReservation;
+  try {
+    reservation = reserveRequest(data.sbxId, data.orgId, data.userId, !!data.internalOrg);
+  } catch (e: any) {
+    try { ws.close(1013, 'request meter overloaded'); } catch {}
+    return;
+  }
+  let finished = false;
+  const finish = (served: boolean) => {
+    if (finished) return;
+    finished = true;
+    if (served) reservation.served(); else reservation.release();
+  };
   // Synchronous WebSocket ctor failure (bad URL, refused TCP) would otherwise
   // crash the CP — catch + close the client cleanly with 1011.
   let upstream: WebSocket;
@@ -542,6 +571,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any);
   } catch (e: any) {
     console.log(`[sbx-proxy-ws] upstream ctor failed: ${e?.message ?? e}`);
+    finish(false);
     try { ws.close(1011, 'upstream unavailable'); } catch {}
     return;
   }
@@ -551,7 +581,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   upstream.onopen = () => {
     // The edge accepted the upgrade: one WebSocket connection is one request,
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
-    bumpRequests(data.sbxId);
+    finish(true);
     for (const msg of data.pendingFromClient) {
       try { upstream.send(msg as any); } catch {}
     }
@@ -565,10 +595,12 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     } catch {}
   };
   upstream.onclose = (e: CloseEvent) => {
+    finish(false);
     const c = relayedClose(e.code, e.reason);
     try { ws.close(c.code, c.reason); } catch {}
   };
   upstream.onerror = () => {
+    finish(false);
     try { ws.close(1011, 'upstream error'); } catch {}
   };
 }
@@ -720,14 +752,31 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
 
-  return forwardOverTcp({
-    hostname: route.publicIp!,
-    port: EDGE_PORT,
-    onServed: () => bumpRequests(route.sbxId),
-    reqBytes,
-    reqBodyBytes,
-    signal,
-  });
+  // Reserve before any upstream contact. Capacity failures are visible to the
+  // caller and do not create a served-but-untracked request. The reservation
+  // is released for edge verdicts, refused dials, client aborts, and every
+  // other non-guest outcome; `served` wins exactly once when guest headers
+  // arrive below.
+  let reservation: RequestReservation;
+  try {
+    reservation = reserveRequest(route.sbxId, route.orgId, route.userId, route.internalOrg);
+  } catch (e: any) {
+    return new Response('Sandbox request meter is temporarily overloaded.', {
+      status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
+    });
+  }
+  try {
+    return await forwardOverTcp({
+      hostname: route.publicIp!,
+      port: EDGE_PORT,
+      onServed: () => reservation.served(),
+      reqBytes,
+      reqBodyBytes,
+      signal,
+    });
+  } finally {
+    reservation.release();
+  }
 }
 
 /**
@@ -745,7 +794,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
  * host CPU load: the timer itself was the slop. Do not re-add one.
  */
 export function forwardOverTcp(opts: {
-  /** Called once the upstream answered WITHOUT an edge verdict — i.e. the sandbox itself served the request. */
+  /** Called once guest response headers arrive. Edge verdicts are never served. */
   onServed?: () => void;
   hostname: string;
   port: number;
