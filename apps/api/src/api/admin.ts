@@ -31,7 +31,7 @@ import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits }
 import { billingEnforcedFor } from '../billingGate';
 import { usageEvents } from '../usageSource';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
-         fetchProviderCashTxns } from '../billingReconcile';
+         fetchProviderCashTxns, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
@@ -1090,9 +1090,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // `admin_adjustment` ledger row. A reconciler that could fix its own findings
   // would erase the evidence of what it was fixing.
   //
-  // The provider half is opt-in (?provider=stripe): it makes two outbound calls,
-  // one page each, and an admin endpoint that always reaches for the network is
-  // one that fails when the network does.
+  // The provider half is opt-in (?provider=stripe): it walks a bounded number of
+  // pages per object type, and an admin endpoint that always reaches for the
+  // network is one that fails when the network does.
+  //
+  // It reports its own coverage rather than implying it. A comparison between
+  // two samples can only accuse the rows it actually read on BOTH sides; where
+  // either side stopped short, the answer is `unknown`, not missing money.
   .get('/billing/reconcile', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -1113,16 +1117,38 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payments = { error: 'no payment provider is configured on this control plane' };
         } else {
           const ours = await cashLedgerRows(db, sinceMs, 500);
-          const theirs = await fetchProviderCashTxns(getStripe() as any, sinceMs, 100);
-          const cmp = reconcilePayments(theirs.txns, ours);
+          const theirs = await fetchProviderCashTxns(getStripe() as any, sinceMs,
+            { pageSize: 100, maxPages: 10 });
+          // Coverage is an input to the comparison, not a note on the output.
+          // A verdict of "unbacked"/"ungranted" is only meaningful where the
+          // OTHER side was read to the end; where it was not, the comparator
+          // returns `unknown` instead of accusing an unread page.
+          const coverage = {
+            kinds: COMPARED_KINDS,
+            providerComplete: theirs.complete.charge && theirs.complete.refund,
+            ledgerComplete: ours.complete,
+          };
+          const cmp = reconcilePayments(theirs.txns, ours.rows, coverage);
+          const counts = { ungranted: 0, unbacked: 0, amount: 0, duplicated: 0, unknown: 0 };
+          for (const f of cmp.findings) counts[f.kind]++;
           payments = {
             window_hours: hours,
+            covered_kinds: [...coverage.kinds].sort(),
             provider_transactions: theirs.txns.length,
+            provider_complete: theirs.complete,
+            provider_pages_read: theirs.pagesRead,
             provider_page_truncated: theirs.truncated,
             provider_skipped_unkeyed: theirs.skippedUnkeyed,
-            ledger_cash_rows: ours.length,
+            ledger_cash_rows: ours.rows.length,
+            ledger_complete: ours.complete,
+            not_covered_ledger_rows: cmp.notCoveredLedgerRows,
+            not_covered_provider_transactions: cmp.notCoveredProviderTxns,
             unattributable_ledger_rows: cmp.unattributableLedgerRows,
             matched: cmp.matched,
+            // `unknown` is listed alongside the rest and counted apart from
+            // them: it is the absence of evidence, not evidence of loss, and
+            // summing it into the others would restore the false alarm.
+            finding_counts: counts,
             findings: cmp.findings,
           };
         }
@@ -1153,7 +1179,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         'wallets with no ledger rows are reported as `unbacked`, not repaired — an account predating the ledger looks identical to one whose rows were removed',
         'accrued-and-not-debited is not a finding: enforcement is scoped, so it is the normal state for most organizations',
         'ledger rows with no external_ref cannot be matched to a provider transaction and are counted, not reported',
-        'the provider half reads one page per object type; a longer window can be truncated',
+        'the provider half walks up to 10 pages of 100 per object type; a longer window reports `provider_complete: false` and every unmatched row becomes `unknown` rather than `unbacked`',
+        'the ledger half reads at most 500 cash rows; a busier window reports `ledger_complete: false` and every unmatched provider transaction becomes `unknown` rather than `ungranted`',
+        'disputes are excluded from the payment comparison: one dispute writes two ledger rows — the withdrawal and the reinstatement — under a single `dp_` external_ref, which no one-ref-one-transaction comparison can read as anything but a duplicate. That the two halves net to zero is asserted where they are written, in refunds.test.ts ("withdrawn + reinstated NET TO ZERO under two distinct keys")',
       ],
     });
   })

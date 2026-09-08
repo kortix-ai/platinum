@@ -17,7 +17,14 @@
 //      scoped, so "accrued and not debited" is the normal state for most orgs
 //      and is not drift.
 //   3. PROVIDER vs GRANTS. Real cash that moved at the payment provider must
-//      have exactly one ledger row, and the amounts must match.
+//      have exactly one ledger row, and the amounts must match — but ONLY over
+//      the ground both sides actually cover. Both sides of this one are samples
+//      (a paginated provider listing, a LIMITed ledger read) over a set of
+//      object kinds, so "no match on the other side" means either a real
+//      discrepancy or an unread page. Coverage is therefore an input to the
+//      comparison, not a footnote on it: what is not covered is never a
+//      finding, and what is covered but incomplete is `unknown`, not missing
+//      money. See ProviderCoverage.
 //
 // READ-ONLY BY CONSTRUCTION. This module issues no writes. A repair is an
 // auditable adjustment made by a human through the admin credit endpoint, with
@@ -235,28 +242,114 @@ export type ProviderTxn = {
 /** One cash row as our ledger holds it. */
 export type LedgerCashRow = { ref: string | null; cents: number; type: string; orgId: string; id: string };
 
+/** The provider object kinds this comparison is able to judge. */
+export type ComparedKind = 'charge' | 'refund';
+
+/**
+ * What the two samples handed to reconcilePayments actually cover.
+ *
+ * Neither side is the whole truth. The provider listing is paginated and capped;
+ * the ledger read is LIMITed. So "this row has no counterpart" is ambiguous by
+ * construction — it means either a real discrepancy or a page nobody fetched —
+ * and no amount of looking at the rows can separate the two. The caller is the
+ * only one that knows, so it says, and the comparator refuses to render the
+ * verdicts its inputs cannot support.
+ */
+export type ProviderCoverage = {
+  /**
+   * The provider object kinds actually listed. A ledger row of any other kind is
+   * out of scope and is never compared.
+   *
+   * DISPUTES ARE NOT IN HERE, and not by omission. Two reasons, either one
+   * sufficient. First, nothing lists them: fetchProviderCashTxns reads charges
+   * and refunds, so comparing dispute rows against it makes every dispute an
+   * `unbacked` alarm about money that was never missing. Second, a dispute does
+   * not fit one-ref-one-transaction at all: the withdrawal and the reinstatement
+   * are two ledger rows under the SAME `dp_` external_ref (refunds.ts, the
+   * `dispute:<id>:withdrawn` / `:reinstated` pair), so even a complete dispute
+   * listing would make a healthy pair look `duplicated`. That the pair nets to
+   * zero cash is asserted where it is written, in refunds.test.ts.
+   */
+  kinds: ReadonlySet<ComparedKind>;
+  /** Every provider transaction in the window was read — no page cap was hit. */
+  providerComplete: boolean;
+  /** Every ledger cash row in the window was read — no LIMIT was hit. */
+  ledgerComplete: boolean;
+};
+
+/** The kinds the provider reader below can actually produce, hence the kinds the
+ *  comparison covers. Exported so the route and the tests name one set. */
+export const COMPARED_KINDS: ReadonlySet<ComparedKind> = new Set<ComparedKind>(['charge', 'refund']);
+
+/**
+ * Which provider object a cash ledger row claims to be backed by.
+ *
+ * `topup` and `purchase` are both a charge — different products, one PaymentIntent
+ * each. An unrecognised type returns null and is treated as out of scope: a row
+ * type this module has never heard of cannot be judged against anything, and
+ * guessing is how a new ledger type ships as a fleet-wide accounting alarm.
+ */
+function ledgerKind(type: string): ComparedKind | 'dispute' | null {
+  switch (type) {
+    case 'purchase': case 'topup': return 'charge';
+    case 'refund': return 'refund';
+    case 'dispute': return 'dispute';
+    default: return null;
+  }
+}
+
+const WHY_PROVIDER_INCOMPLETE =
+  'the provider listing did not reach the end of the window, so the matching transaction may be on a page that was never read';
+const WHY_LEDGER_INCOMPLETE =
+  'the ledger read hit its row limit, so the matching ledger row may be outside the sample';
+
 export type PaymentFinding = {
   ref: string;
   providerCents: number | null;
   ledgerCents: number | null;
   /**
    * 'ungranted'  — the provider moved money we have no ledger row for. The
-   *                customer paid and received nothing.
+   *                customer paid and received nothing. Only ever emitted when
+   *                the LEDGER side is complete; otherwise the row we would be
+   *                accusing may simply be past the limit.
    * 'unbacked'   — a ledger cash row with no provider transaction behind it.
+   *                Only ever emitted when the PROVIDER side is complete.
    * 'amount'     — both exist and disagree.
    * 'duplicated' — more than one ledger row claims the same provider object.
+   * 'unknown'    — one side matched nothing and the other side was incomplete,
+   *                so the absence proves nothing. NOT missing money: it is the
+   *                honest answer where the two above would have been a guess.
+   *                `why` names the side that was short.
    */
-  kind: 'ungranted' | 'unbacked' | 'amount' | 'duplicated';
+  kind: 'ungranted' | 'unbacked' | 'amount' | 'duplicated' | 'unknown';
   ledgerIds: string[];
+  /** Set on 'unknown' only: which incompleteness made the verdict unsafe. */
+  why?: string;
+};
+
+export type PaymentReconciliation = {
+  findings: PaymentFinding[];
+  matched: number;
+  /** Ledger rows with no external_ref: nothing to match on, so not compared. */
+  unattributableLedgerRows: number;
+  /** Ledger rows of a kind outside `coverage.kinds` — disputes, mostly. */
+  notCoveredLedgerRows: number;
+  /** Provider transactions of a kind outside `coverage.kinds`. */
+  notCoveredProviderTxns: number;
 };
 
 /**
- * Compare a provider transaction list against our cash ledger rows.
+ * Compare a provider transaction list against our cash ledger rows, over the
+ * ground the caller says both samples cover.
  *
  * PURE, and that is the point: the comparison is the part that has to be right,
  * and it is exhaustively testable without a network. The caller supplies both
  * sides — from a fake adapter in tests, from a read-only provider listing in the
  * admin endpoint — so the same logic covers both.
+ *
+ * `coverage` is REQUIRED rather than defaulted to "complete". A caller that
+ * forgets it should fail to compile, not quietly get back the accusation that
+ * every unfetched page is stolen money.
  *
  * Rows with a NULL external_ref are excluded rather than reported: they are the
  * historical grants a backfill could not attribute, and calling every one of
@@ -264,11 +357,17 @@ export type PaymentFinding = {
  * the blind spot is stated rather than hidden.
  */
 export function reconcilePayments(
-  provider: readonly ProviderTxn[], ledger: readonly LedgerCashRow[],
-): { findings: PaymentFinding[]; matched: number; unattributableLedgerRows: number } {
+  provider: readonly ProviderTxn[], ledger: readonly LedgerCashRow[], coverage: ProviderCoverage,
+): PaymentReconciliation {
   const byRef = new Map<string, LedgerCashRow[]>();
   let unattributable = 0;
+  let notCoveredLedgerRows = 0;
   for (const row of ledger) {
+    const kind = ledgerKind(row.type);
+    // Scope before key. A dispute row is out of scope whether or not it carries
+    // a ref, and counting it as unattributable would blame a missing reference
+    // for a row that would not have been compared with one.
+    if (kind === null || !coverage.kinds.has(kind as ComparedKind)) { notCoveredLedgerRows++; continue; }
     if (!row.ref) { unattributable++; continue; }
     const list = byRef.get(row.ref) ?? [];
     list.push(row);
@@ -276,15 +375,26 @@ export function reconcilePayments(
   }
   const findings: PaymentFinding[] = [];
   let matched = 0;
+  let notCoveredProviderTxns = 0;
   const seen = new Set<string>();
 
   for (const txn of provider) {
+    if (!coverage.kinds.has(txn.kind as ComparedKind)) { notCoveredProviderTxns++; continue; }
     seen.add(txn.ref);
     const rows = byRef.get(txn.ref) ?? [];
     if (rows.length === 0) {
-      findings.push({ ref: txn.ref, providerCents: txn.cents, ledgerCents: null, kind: 'ungranted', ledgerIds: [] });
+      // The dangerous direction: `ungranted` reads as "they paid and got
+      // nothing", which an operator acts on immediately. A truncated ledger read
+      // produces it for every perfectly-granted payment past the limit.
+      findings.push(coverage.ledgerComplete
+        ? { ref: txn.ref, providerCents: txn.cents, ledgerCents: null, kind: 'ungranted', ledgerIds: [] }
+        : { ref: txn.ref, providerCents: txn.cents, ledgerCents: null, kind: 'unknown',
+            ledgerIds: [], why: WHY_LEDGER_INCOMPLETE });
       continue;
     }
+    // Both of the next two are safe under incompleteness: they are decided by
+    // rows that are present on both sides, and more rows can only add findings,
+    // never retract these.
     if (rows.length > 1) {
       findings.push({ ref: txn.ref, providerCents: txn.cents,
         ledgerCents: rows.reduce((a, r) => a + r.cents, 0), kind: 'duplicated',
@@ -300,26 +410,46 @@ export function reconcilePayments(
   }
   for (const [ref, rows] of byRef) {
     if (seen.has(ref)) continue;
-    findings.push({ ref, providerCents: null, ledgerCents: rows.reduce((a, r) => a + r.cents, 0),
-      kind: 'unbacked', ledgerIds: rows.map((r) => r.id) });
+    const ledgerCents = rows.reduce((a, r) => a + r.cents, 0);
+    const ledgerIds = rows.map((r) => r.id);
+    // Symmetric to the above: a provider listing that stopped at its page cap
+    // has not shown that these rows are unbacked, only that it did not reach them.
+    findings.push(coverage.providerComplete
+      ? { ref, providerCents: null, ledgerCents, kind: 'unbacked', ledgerIds }
+      : { ref, providerCents: null, ledgerCents, kind: 'unknown', ledgerIds, why: WHY_PROVIDER_INCOMPLETE });
   }
-  return { findings, matched, unattributableLedgerRows: unattributable };
+  return { findings, matched, unattributableLedgerRows: unattributable,
+           notCoveredLedgerRows, notCoveredProviderTxns };
 }
 
-/** Our side of check 3: cash rows in a window, newest first. Read-only. */
+/**
+ * Our side of check 3: cash rows in a window, newest first. Read-only.
+ *
+ * Reports whether the window was exhausted, because the caller cannot infer it:
+ * `rows.length === limit` is equally consistent with "exactly that many exist"
+ * and "that many were taken off the front of a longer list". So fetch limit + 1
+ * and return the extra row's existence instead of the row. Without this the
+ * comparator has no way to know it is looking at a prefix, and every legitimate
+ * payment whose grant fell past the limit is reported as money the customer
+ * never received.
+ */
 export async function cashLedgerRows(
   ex: Executor, sinceMs: number, limit = 500,
-): Promise<LedgerCashRow[]> {
+): Promise<{ rows: LedgerCashRow[]; complete: boolean }> {
+  const lim = Math.min(Math.max(1, limit), 5000);
   const rows = (await ex.execute(sql`
     SELECT id, org_id, external_ref, type, COALESCE(cash_delta_cents, 0)::int AS cents
       FROM credit_ledger
      WHERE type IN ('purchase', 'topup', 'refund', 'dispute')
        AND created_at >= ${new Date(sinceMs).toISOString()}::timestamptz
      ORDER BY created_at DESC
-     LIMIT ${Math.min(Math.max(1, limit), 5000)}
+     LIMIT ${lim + 1}
   `)) as any[];
-  return rows.map((r) => ({ id: r.id, orgId: r.org_id, ref: r.external_ref ?? null,
-                            type: r.type, cents: Number(r.cents) }));
+  return {
+    rows: rows.slice(0, lim).map((r) => ({ id: r.id, orgId: r.org_id, ref: r.external_ref ?? null,
+                                           type: r.type, cents: Number(r.cents) })),
+    complete: rows.length <= lim,
+  };
 }
 
 /** Bounded-cardinality totals for /metrics. Never per-org series. */
@@ -357,6 +487,47 @@ export type StripeCashLister = {
   refunds: { list(p: any): Promise<{ data: any[]; has_more?: boolean }> };
 };
 
+export type ProviderCashTxns = {
+  txns: ProviderTxn[];
+  skippedUnkeyed: number;
+  /** Shorthand for "at least one listing stopped short of the end". */
+  truncated: boolean;
+  /** Per kind: the listing reached a page that said has_more === false. */
+  complete: { charge: boolean; refund: boolean };
+  pagesRead: { charge: number; refund: number };
+};
+
+/**
+ * Walk one provider listing to its end, or to `maxPages`, whichever comes first.
+ *
+ * `complete` is true ONLY when a page told us has_more === false. Exhausting the
+ * cap, or being unable to advance, both return false — a caller that treats
+ * "I stopped" as "there was nothing more" is exactly the bug this exists to fix.
+ */
+async function listPaged(
+  list: (p: any) => Promise<{ data: any[]; has_more?: boolean }>,
+  created: { gte: number }, pageSize: number, maxPages: number,
+): Promise<{ objects: any[]; complete: boolean; pages: number }> {
+  const objects: any[] = [];
+  let startingAfter: string | undefined;
+  let pages = 0;
+  while (pages < maxPages) {
+    const page = await list({ created, limit: pageSize, ...(startingAfter ? { starting_after: startingAfter } : {}) });
+    pages++;
+    const data = page.data ?? [];
+    objects.push(...data);
+    if (!page.has_more) return { objects, complete: true, pages };
+    // Cursoring needs the last object's OWN id — the charge id, not the
+    // payment_intent we key transactions by. A page that claims more but hands
+    // back nothing to cursor from cannot be advanced, and re-requesting it would
+    // spin forever against a live provider, so stop and report the gap.
+    const last = data[data.length - 1]?.id;
+    if (typeof last !== 'string' || !last) return { objects, complete: false, pages };
+    startingAfter = last;
+  }
+  return { objects, complete: false, pages };
+}
+
 /**
  * List real cash movements from the payment provider, as ProviderTxn.
  *
@@ -367,22 +538,30 @@ export type StripeCashLister = {
  * cannot match — a finding we invented is worse than one we missed, and the
  * count is returned so the gap is stated.
  *
- * Bounded by construction: one page each, capped, no auto-pagination. This runs
- * behind an admin request, and an unbounded provider walk on a request path is
- * how a reconciliation becomes an outage.
+ * Bounded but no longer single-page. One page of 100 against a ledger window of
+ * hundreds guaranteed a truncated provider sample, and a truncated sample is
+ * indistinguishable from missing rows unless it is either finished or declared —
+ * so this finishes the walk where it can (maxPages × pageSize) and declares it
+ * where it cannot. Still capped: this runs behind an admin request, and an
+ * unbounded provider walk on a request path is how a reconciliation becomes an
+ * outage.
+ *
+ * DISPUTES ARE NOT LISTED, deliberately — see ProviderCoverage.kinds.
  */
 export async function fetchProviderCashTxns(
-  stripe: StripeCashLister, sinceMs: number, limit = 100,
-): Promise<{ txns: ProviderTxn[]; skippedUnkeyed: number; truncated: boolean }> {
+  stripe: StripeCashLister, sinceMs: number,
+  opts: { pageSize?: number; maxPages?: number } = {},
+): Promise<ProviderCashTxns> {
   const created = { gte: Math.floor(sinceMs / 1000) };
-  const lim = Math.min(Math.max(1, limit), 100);
+  const pageSize = Math.min(Math.max(1, opts.pageSize ?? 100), 100);
+  const maxPages = Math.min(Math.max(1, opts.maxPages ?? 10), 100);
   const [charges, refunds] = await Promise.all([
-    stripe.charges.list({ created, limit: lim }),
-    stripe.refunds.list({ created, limit: lim }),
+    listPaged((p) => stripe.charges.list(p), created, pageSize, maxPages),
+    listPaged((p) => stripe.refunds.list(p), created, pageSize, maxPages),
   ]);
   const txns: ProviderTxn[] = [];
   let skippedUnkeyed = 0;
-  for (const ch of charges.data ?? []) {
+  for (const ch of charges.objects) {
     // Uncaptured or failed charges moved no money.
     if (ch.paid !== true || ch.status !== 'succeeded') continue;
     const ref = typeof ch.payment_intent === 'string' ? ch.payment_intent : ch.payment_intent?.id;
@@ -391,10 +570,15 @@ export async function fetchProviderCashTxns(
     // number, and that is the number the ledger row was written for.
     txns.push({ ref, cents: Number(ch.amount_captured ?? ch.amount ?? 0), kind: 'charge' });
   }
-  for (const re of refunds.data ?? []) {
+  for (const re of refunds.objects) {
     if (re.status !== 'succeeded') continue;
     if (!re.id) { skippedUnkeyed++; continue; }
     txns.push({ ref: re.id, cents: -Number(re.amount ?? 0), kind: 'refund' });
   }
-  return { txns, skippedUnkeyed, truncated: !!(charges.has_more || refunds.has_more) };
+  return {
+    txns, skippedUnkeyed,
+    truncated: !(charges.complete && refunds.complete),
+    complete: { charge: charges.complete, refund: refunds.complete },
+    pagesRead: { charge: charges.pages, refund: refunds.pages },
+  };
 }

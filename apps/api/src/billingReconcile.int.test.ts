@@ -4,7 +4,11 @@ import { expect, afterAll } from 'bun:test';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
 import { reconcileWallets, reconcileAccruals, reconcileSummary, cashLedgerRows,
-         reconcilePayments } from './billingReconcile';
+         reconcilePayments, COMPARED_KINDS, type ProviderCoverage } from './billingReconcile';
+
+// Both samples read to the end — the only state in which an absence on one side
+// is evidence about the other. Stated per call rather than assumed.
+const COMPLETE: ProviderCoverage = { kinds: COMPARED_KINDS, providerComplete: true, ledgerComplete: true };
 
 const pg = intPg(2);
 afterAll(async () => { await pg.end(); });
@@ -216,16 +220,70 @@ dbTest('the cash reader feeds the comparator the shape it expects', async () => 
   try {
     await applyCreditAdjustment({ orgId, amountMicros: 6_000_000, type: 'purchase',
       idempotencyKey: `rec:${orgId}:cash`, externalRef: `pi_cash_${orgId}`, cashDeltaCents: 500 });
-    const rows = (await cashLedgerRows(db, Date.now() - 3_600_000, 500))
+    const rows = (await cashLedgerRows(db, Date.now() - 3_600_000, 500)).rows
       .filter((r) => r.orgId === orgId);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ ref: `pi_cash_${orgId}`, cents: 500, type: 'purchase' });
 
     // Reconciled against what the provider says, the pair is clean.
-    expect(reconcilePayments([{ ref: `pi_cash_${orgId}`, cents: 500, kind: 'charge' }], rows).findings).toEqual([]);
+    expect(reconcilePayments([{ ref: `pi_cash_${orgId}`, cents: 500, kind: 'charge' }], rows, COMPLETE).findings)
+      .toEqual([]);
     // And a provider amount that disagrees is caught end to end.
-    expect(reconcilePayments([{ ref: `pi_cash_${orgId}`, cents: 400, kind: 'charge' }], rows).findings[0].kind)
+    expect(reconcilePayments([{ ref: `pi_cash_${orgId}`, cents: 400, kind: 'charge' }], rows, COMPLETE).findings[0].kind)
       .toBe('amount');
+  } finally { await cleanupOrg(pg, orgId); }
+});
+
+// The reader's own claim about its coverage, against real rows. `complete` is
+// what licenses the comparator to call an unmatched provider transaction
+// `ungranted`, so a reader that reports a prefix as complete reintroduces the
+// alarm this check exists to avoid — and `rows.length === limit` cannot tell the
+// two apart on its own.
+dbTest('the cash reader reports a truncated window as incomplete', async () => {
+  const { applyCreditAdjustment } = await import('./credits');
+  const { db } = await import('./db/client');
+  const orgId = await makeOrg(pg);
+  try {
+    for (let i = 0; i < 3; i++) {
+      await applyCreditAdjustment({ orgId, amountMicros: 1_000_000, type: 'purchase',
+        idempotencyKey: `rec:${orgId}:cov:${i}`, externalRef: `pi_cov_${orgId}_${i}`, cashDeltaCents: 100 });
+    }
+    const short = await cashLedgerRows(db, Date.now() - 3_600_000, 2);
+    expect(short.rows).toHaveLength(2);          // limit + 1 is fetched, limit is returned
+    expect(short.complete).toBe(false);
+
+    // A limit no smaller than the window is honestly complete.
+    const full = await cashLedgerRows(db, Date.now() - 3_600_000, 5000);
+    expect(full.complete).toBe(true);
+    expect(full.rows.filter((r) => r.orgId === orgId)).toHaveLength(3);
+  } finally { await cleanupOrg(pg, orgId); }
+});
+
+// A dispute writes two ledger rows under one `dp_` ref, by design — so the pair
+// must never reach the comparator. Written by the real primitive, not a fixture,
+// because the shape is the whole finding.
+dbTest('a real dispute pair is not covered by the payment comparison', async () => {
+  const { applyCreditAdjustment } = await import('./credits');
+  const { db } = await import('./db/client');
+  const orgId = await makeOrg(pg);
+  const disputeId = `dp_int_${orgId}`;
+  try {
+    await applyCreditAdjustment({ orgId, amountMicros: -5_000_000, type: 'dispute',
+      idempotencyKey: `dispute:${disputeId}:withdrawn`, externalRef: disputeId, cashDeltaCents: -500 });
+    await applyCreditAdjustment({ orgId, amountMicros: 5_000_000, type: 'dispute',
+      idempotencyKey: `dispute:${disputeId}:reinstated`, externalRef: disputeId, cashDeltaCents: 500 });
+
+    const rows = (await cashLedgerRows(db, Date.now() - 3_600_000, 5000)).rows
+      .filter((r) => r.orgId === orgId);
+    // Two rows, one reference: exactly what a one-ref-one-transaction comparison
+    // cannot read as anything but a duplicate.
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.ref))).toEqual(new Set([disputeId]));
+    expect(rows.reduce((a, r) => a + r.cents, 0)).toBe(0);
+
+    const cmp = reconcilePayments([], rows, COMPLETE);
+    expect(cmp.findings).toEqual([]);
+    expect(cmp.notCoveredLedgerRows).toBe(2);
   } finally { await cleanupOrg(pg, orgId); }
 });
 
