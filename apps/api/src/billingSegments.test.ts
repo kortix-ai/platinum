@@ -162,8 +162,8 @@ describe('closeReasonFor: one reason at a time', () => {
       fromMs: open.settledThroughMs, secs, toMs: open.settledThroughMs + secs * 1000,
     });
     expect(closeReasonFor(open, mk(899))).toBeNull();
-    expect(closeReasonFor(open, mk(900))).toBe('cap');
-    expect(closeReasonFor(open, mk(901))).toBe('cap');
+    expect(closeReasonFor(open, mk(900))).toBe('cap_next');
+    expect(closeReasonFor(open, mk(901))).toBe('cap_next');
     expect(MAX_SAMPLE_SECS).toBe(900); // pin the constant the whole suite assumes
   });
 
@@ -263,7 +263,7 @@ describe('closeReasonFor: precedence gap > cap > period > resize > price', () =>
     const open = mkOpenCompute({ settledThroughMs: fromMs, periodStartMs: periodStartMs(fromMs) });
     const s = mkComputeSettlement({ fromMs, toMs, secs, cpu: 8, cpuPriceMicros: 99 });
     expect(periodStartMs(toMs)).not.toBe(open.periodStartMs);
-    expect(closeReasonFor(open, s)).toBe('cap');
+    expect(closeReasonFor(open, s)).toBe('cap_next');
   });
 
   test('period-crossing AND resized AND repriced (no gap, no cap) => period wins', () => {
@@ -294,7 +294,7 @@ describe('closeReasonFor: precedence gap > cap > period > resize > price', () =>
     const capped = mkStorageSettlement({
       fromMs, secs: 950, toMs: fromMs + 950 * 1000, diskGb: 999, storagePriceMicros: 1,
     });
-    expect(closeReasonFor(cappedOpen, capped)).toBe('cap');
+    expect(closeReasonFor(cappedOpen, capped)).toBe('cap_next');
   });
 });
 
@@ -431,8 +431,14 @@ describe('planSegments: capped settlement opens and closes in one shot', () => {
       newOpenVer: 5,
     });
     expect(plan.close).toHaveLength(1);
-    expect(plan.close[0]).toEqual({ id: open.id, endedAtMs: open.settledThroughMs, reason: 'cap' });
+    // The OLD segment accrued uniformly right up to its settled_through, so it
+    // must NOT be stamped 'cap' -- the reader excludes 'cap' from apportionment
+    // outright, and marking a healthy span non-apportionable dumps all of it
+    // into whichever bucket happens to contain its end.
+    expect(plan.close[0]).toEqual({ id: open.id, endedAtMs: open.settledThroughMs, reason: 'cap_next' });
     expect(plan.open).toHaveLength(1);
+    // The capped interval belongs to the segment this settlement OPENS, and that
+    // one is genuinely non-uniform: it spans more wall-clock than it billed.
     expect(plan.open[0].endedAtMs).toBe(s.toMs);
     expect(plan.open[0].closeReason).toBe('cap');
   });

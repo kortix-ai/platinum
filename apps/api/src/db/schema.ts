@@ -2553,8 +2553,14 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   settledThrough: timestamp('settled_through', { withTimezone: true }).notNull(),
   settleCount:    bigint('settle_count', { mode: 'number' }).notNull().default(0),
 
-  // 'resize' | 'price' | 'stop' | 'start' | 'delete' | 'period' | 'cap' |
-  // 'flag' | 'reanchor' | 'cutover' — why it closed. Kept because "the shape
+  // 'resize' | 'price' | 'stop' | 'gap' | 'delete' | 'period' | 'cap' |
+  // 'cap_next' | 'flag' | 'reanchor' | 'cutover' — why it closed.
+  //
+  // 'cap' and 'gap' are the two that mark a NON-UNIFORM span, and a reader must
+  // refuse to apportion those. 'cap_next' exists to keep that set honest: it
+  // means "this span is uniform, but the settlement AFTER it was capped and had
+  // to be isolated". Stamping such a segment 'cap' made the reader attribute a
+  // whole healthy span wholesale to one bucket. Kept because "the shape
   // changed" and "the customer stopped" produce identical numbers and
   // completely different questions.
   closeReason: text('close_reason'),

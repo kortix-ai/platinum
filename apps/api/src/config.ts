@@ -1276,6 +1276,13 @@ function isValid(def: CfgDef, v: unknown): boolean {
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
+let boundaryWrittenAtMs: number | null = null;
+
+/** When `billing.compact_read_from` was last written, or null if it is unset. */
+export function boundarySetAtMs(): number | null {
+  return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
+}
+
 export async function loadConfig(): Promise<void> {
   try {
     const rows = await db.select().from(appConfig);
@@ -1290,6 +1297,16 @@ export async function loadConfig(): Promise<void> {
     }
     cache.clear();
     for (const [k, v] of next) cache.set(k, v);
+    // WHEN the coverage boundary was written, kept alongside the value.
+    //
+    // The gate that decides whether the per-minute rows may be switched off asks
+    // "has this boundary survived a deploy window", and the boundary's own value
+    // cannot answer that: a deliberately backdated boundary would satisfy it the
+    // moment it was written. app_config already records the write time; this is
+    // the only place it is in scope, so it is captured here rather than fetched
+    // from a synchronous refusal.
+    const bRow = rows.find((r) => r.key === K.COMPACT_READ_FROM);
+    boundaryWrittenAtMs = bRow?.updatedAt ? new Date(bRow.updatedAt).getTime() : null;
     everLoaded = true;
   } catch (e: any) {
     console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
@@ -2067,8 +2084,31 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
  * fleet into 'events' at the next refresh with no re-anchor.
  */
 function refuseUnreadableWriteMode(key: string, value: unknown): void {
-  if (key !== K.BILLING_WRITE_MODE || value !== 'accumulators') return;
+  if (key !== K.BILLING_WRITE_MODE) return;
   const c = String(cfgString(K.COMPACT_READ_FROM) ?? '').trim();
+
+  // THE OTHER UNREADABLE COMBINATION, and the easier one to reach by accident.
+  //
+  // With the boundary set, the readers count raw uptime rows only BELOW it and
+  // segments only above it. In 'events' no segment is ever written, so nothing
+  // records the usage above the boundary and NOBODY counts it -- including the
+  // enforcement reads. Measured: 600 minutes of uptime with the boundary at the
+  // 300-minute mark reported 49.8% of the true month-to-date figure, growing
+  // without bound the longer it stands, while wallets kept being debited.
+  //
+  // 'events' is the default value and the obvious way to back out of 'dual',
+  // which is exactly why it needs refusing rather than documenting.
+  if (value === 'events' && c !== '') {
+    throw new Error(
+      `billing.write_mode='events' is refused while ${K.COMPACT_READ_FROM} is set: the readers count `
+      + 'raw rows only below the boundary and segments only above it, so in this mode the usage above '
+      + 'it would be recorded by neither and counted by neither -- including the organization spend '
+      + "limits and per-member caps. Stay on 'dual', or clear the boundary first (which is itself "
+      + 'refused while the raw rows are off, for the mirror-image reason).',
+    );
+  }
+
+  if (value !== 'accumulators') return;
   if (c === '') {
     throw new Error(
       "billing.write_mode='accumulators' is refused: nothing reads the accumulators yet. "
@@ -2092,8 +2132,12 @@ function refuseUnreadableWriteMode(key: string, value: unknown): void {
   // this gates on the best available proxy: the boundary must have survived a
   // full deploy window. It is a proxy, it is documented as one, and it is the
   // reason this refusal is narrowed rather than deleted.
-  const setAt = Date.parse(c);
-  const age = Number.isFinite(setAt) ? Date.now() - setAt : 0;
+  // WHEN THE BOUNDARY WAS WRITTEN, not what instant it names. Reading the value
+  // let a backdated boundary -- "cut over from the start of the month", which is
+  // a reasonable thing to want -- satisfy a deploy-window check instantly. The
+  // write time is already stored, so use it.
+  const setAt = boundarySetAtMs();
+  const age = setAt == null ? 0 : Date.now() - setAt;
   if (age < ACCUMULATORS_MIN_BOUNDARY_AGE_MS) {
     throw new Error(
       "billing.write_mode='accumulators' is refused: the compact-read boundary was set "
@@ -2222,6 +2266,20 @@ export async function mergeJsonConfig(
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
+  // A RESET IS A WRITE. It was not going through either refusal, so
+  // `DELETE /internal/admin/config/billing.compact_read_from` -- the ordinary
+  // "put billing config back to defaults" gesture -- unset the coverage boundary
+  // on a fleet that had already stopped writing raw rows. Every builder then
+  // degenerates to the raw side, which is empty from the boundary onward:
+  // customers see $0.00, and usagePeriod (the ENFORCEMENT read for org spend
+  // limits and per-member caps) returns 0, so no limit ever fires while the
+  // sampler keeps debiting wallets.
+  //
+  // This is the same shape as the incident at reanchorIfMeteringResumes above,
+  // which was fixed by having both writers call one function. Repeating the
+  // mistake one key over is why the refusals are called from here too.
+  refuseUnreadableWriteMode(key, def.default);
+  refuseFreeformCutover(key, _updatedBy);
   const old = cache.has(key) ? cache.get(key) : def.default;
   await reanchorIfMeteringResumes(key, old, def.default);
   await db.delete(appConfig).where(eq(appConfig.key, key));

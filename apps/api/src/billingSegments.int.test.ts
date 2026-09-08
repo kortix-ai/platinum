@@ -457,7 +457,11 @@ dbTest('7. a >900s gap opens AND closes its own capped segment; the prior span i
   for (const [oldSeg, kind] of [[firstCompute, 'compute'], [firstStorage, 'storage']] as const) {
     const closedOld = after.find((s) => s.id === oldSeg.id)!;
     expect(closedOld).toBeTruthy();
-    expect(closedOld.close_reason).toBe('cap');
+    // 'cap_next', not 'cap'. The prior span accrued uniformly right up to its
+    // settled_through; it is the span this settlement OPENS that is capped. The
+    // reader excludes 'cap' from apportionment entirely, so stamping it here
+    // would dump a whole healthy segment into one reporting bucket.
+    expect(closedOld.close_reason).toBe('cap_next');
     expect(closedOld.ended_at).not.toBeNull();
     // untouched -- the capped interval did NOT fold into the neighbouring span
     expect(closedOld.billed_secs).toBe(oldSeg.billed_secs);

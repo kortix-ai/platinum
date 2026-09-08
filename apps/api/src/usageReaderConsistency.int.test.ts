@@ -93,7 +93,7 @@ dbTest('admin revenue and the customer usage endpoint report the same money for 
       SELECT COALESCE(SUM(CASE WHEN size_class='cpu' THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
-        FROM ${usageWindow(Date.now() - 3_600_000, Date.now())} usage_events
+        FROM ${usageWindow(Date.now() - 3_600_000)} usage_events
        WHERE org_id = ${orgId} AND event_type IN ('sandbox.uptime','sandbox.requests')`)) as any[];
     expect(Number(adm.cpu_s)).toBe(600);
     // The number the panel could not see at all before: requests were metered,

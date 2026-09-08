@@ -115,17 +115,44 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
   }
 
   const res = await db.transaction(async (tx) => {
-    const [{ c }] = await tx.execute(sql`SELECT now()::text AS c`) as any[];
-
-    // Every existing segment moves to the RAW side: closed at its own
-    // settled_through, which is necessarily below the boundary taken above.
-    const segmentsClosed = await closeOpenSegments(tx, 'cutover', { all: true });
-
-    // Anything mid-settlement now loses its claim and retries after C.
+    // ── ORDER IS THE WHOLE CORRECTNESS ARGUMENT. FENCE, THEN CLOSE, THEN STAMP.
+    //
+    // 1. FENCE FIRST. This UPDATE takes a row lock on every watermark, so it
+    //    BLOCKS behind any settlement that has already won its claim and is
+    //    mid-commit, and it invalidates the open_ver of any settlement that read
+    //    one earlier and has not claimed yet -- that one's compare-and-swap then
+    //    matches zero rows and it writes nothing.
+    //
+    //    Closing first, as this originally did, is wrong in a way that reads as
+    //    safe: `closeOpenSegments` is a single UPDATE, so under READ COMMITTED
+    //    its snapshot is taken at statement start and it CANNOT SEE a segment a
+    //    concurrent settlement INSERTs afterwards. Reproduced with two
+    //    connections: the accumulated segment closed correctly (the statement
+    //    blocked on its row lock) while a newly inserted one survived the
+    //    cutover entirely, leaving verifyCutover().straddling = 1 and 120 GiB-s
+    //    counted by both representations in every report from then on.
     const fenced = await tx.execute(sql`
       UPDATE sandbox_billing_watermark SET open_ver = open_ver + 1, updated_at = now()
        WHERE finalized_at IS NULL
       RETURNING sandbox_id`) as any[];
+
+    // 2. CLOSE SECOND, on a snapshot taken after the fence committed those
+    //    writers, so every segment that existed is closed at its own
+    //    settled_through -- which is where it last BILLED.
+    const segmentsClosed = await closeOpenSegments(tx, 'cutover', { all: true });
+
+    // 3. STAMP LAST, and with clock_timestamp() rather than now().
+    //
+    //    now() is the TRANSACTION start time, so taking the boundary first --
+    //    which is the obvious thing to do -- yields an instant EARLIER than the
+    //    settlements this transaction then waited for. A segment that had
+    //    absorbed settlements on both sides of that instant would end above the
+    //    boundary (counted as a segment) while its earlier settlements' raw rows
+    //    sat below it (counted as rows), and the same seconds would be billed
+    //    twice, permanently. Read after the close, the boundary is strictly
+    //    greater than every settled_through just stamped, which is exactly the
+    //    invariant verifyCutover checks.
+    const [{ c }] = await tx.execute(sql`SELECT clock_timestamp()::text AS c`) as any[];
 
     await tx.execute(sql`
       INSERT INTO app_config (key, value, updated_by, updated_at)
@@ -155,6 +182,9 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
 export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = db): Promise<{ boundary: string | null; straddling: number }> {
   const c = cfgString(K.COMPACT_READ_FROM);
   if (!c) return { boundary: null, straddling: 0 };
+  // A segment that COUNTS (settled_through >= C) but was CREATED before it must
+  // have absorbed settlements from both sides, and those settlements' raw rows
+  // are being counted too. Zero is the only acceptable answer.
   const [r] = await ex.execute(sql`
     SELECT count(*)::int AS n FROM billing_usage_segments
      WHERE settled_through >= ${c}::timestamptz AND created_at < ${c}::timestamptz`) as any[];

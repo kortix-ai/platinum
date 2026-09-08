@@ -207,6 +207,71 @@ selected that stops being true, which is why it is gated twice.
   migrator. It must join that list in the change that enables segment writing in
   production, so later indexes are routed to the concurrent hand-applied lane.
 
+## Adversarial review
+
+Two independent red-team passes were run against the implementation before it was
+proposed, one on the writer and one on the readers and rollout. They agreed on
+several findings, which is the main reason to believe the rest.
+
+**What survived attack**, stated because it is the load-bearing part: exactly-once
+(no path writes or mutates a segment without winning the watermark
+compare-and-swap, and none wins and skips it); the uniformity contract (no
+sequence of start/stop/resize/price/outage/re-anchor/undelete/rollover/flag-flip
+produced a non-uniform segment that passes the guard); dual-write parity (proven
+equal across six flush scenarios, not argued); HOT eligibility; and literal
+safety (`lit()` admits no quote, backslash or comment introducer and throws
+rather than sanitising, and every value reaching it is a ULID, an ISO timestamp
+or a closed set of reason literals).
+
+**What did not survive, and is fixed here:**
+
+- The cutover closed segments BEFORE fencing `open_ver`. `closeOpenSegments` is
+  one statement, so under READ COMMITTED its snapshot cannot see a segment a
+  concurrent settlement inserts afterwards; that segment survived the cutover and
+  straddled the boundary permanently. Reproduced with two connections. Fixed by
+  fencing first, closing second, and taking the boundary LAST with
+  `clock_timestamp()` — a boundary read first is the transaction's start time and
+  therefore EARLIER than the settlements the transaction then waits for, which
+  reintroduces the same straddle by a different route.
+- `resetConfig` went through neither refusal, so the ordinary "reset billing
+  config to defaults" gesture could unset the boundary on a fleet that had already
+  stopped writing raw rows: $0.00 reported to every customer while wallets kept
+  being debited, and every spend limit reading zero. Same shape as an incident
+  this repo already documents one key over.
+- `write_mode='events'` was accepted while the boundary was set. Usage above the
+  boundary is then recorded by neither representation and counted by neither.
+  Measured at 49.8% of the true month-to-date figure, growing without bound.
+- `usageSeries` had three independent off-by-ones (the bucket at exactly `to` was
+  generated and given a full share; the first bucket was not clipped to `from`;
+  the wholesale branch leaked past `to`) and bucketed in the SESSION timezone
+  while the raw side buckets in UTC. On a `+05:30` session a full day of spend was
+  reported against the previous calendar day. Measured errors up to +48.9%.
+- A capped settlement stamped `close_reason = 'cap'` on the PREVIOUS, perfectly
+  uniform segment, which the reader then refused to apportion — dropping hours of
+  usage into a single chart bucket while totals stayed correct.
+- The deploy-window gate read the boundary's VALUE, so a backdated boundary
+  satisfied it instantly. It now reads when the row was written.
+- The migrated readers had gained a `ts < now()` upper bound from the APPLICATION
+  clock while `ts` is stamped by the DATABASE clock. Two readers on the same org
+  disagreed by 2x. The "up to now" readers now pass no upper bound at all, as
+  they did before.
+- `usagePeriod` was a `>=` on `period_start` where its own docstring promised an
+  equality, so a closed month counted every later month too.
+- The window predicate used `COALESCE(ended_at, settled_through)`, which is not
+  sargable, so the `ended_at` indexes were never chosen and the cluster-wide
+  admin and `/metrics` reads sequentially scanned the table. Split into two
+  arms. `settled_through` itself can never be indexed — every settlement
+  rewrites it.
+
+Each fix was re-verified against the original reproduction.
+
+**Still open, deliberately:** the hour-series query joins each segment against
+every bucket it overlaps, so its cost grows with segment lifetime — which is the
+property the table exists to have. At 500 month-long segments an hour series over
+30 days measured ~1.5s against ~8ms for the equivalent window query. The default
+dashboard call (hour buckets over 24h) is unaffected. A per-org hourly rollup
+would remove it and is not built here.
+
 ## Test evidence
 
 All measurements on an isolated single-node rig, its own database, its own

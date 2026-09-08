@@ -836,7 +836,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
              SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                       ELSE quantity * unit_price_micros END)::bigint AS micros_total
-      FROM ${usageWindow(Date.now() - hours * 3600_000, Date.now())} usage_events
+      FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
     return c.json(camelizeAll(r as any[]));
@@ -1418,7 +1418,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         -- are. The µ$ the receipt froze is the only honest figure, and it is
         -- summed here rather than modelled.
         COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
-      FROM ${usageWindow(fromMs, toMs)} usage_events
+      FROM ${usageWindow(fromMs)} usage_events
       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
@@ -1449,7 +1449,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
-        FROM ${usageWindow(fromMs, toMs)} usage_events
+        FROM ${usageWindow(fromMs)} usage_events
        WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
        GROUP BY org_id
     `)) as any[];

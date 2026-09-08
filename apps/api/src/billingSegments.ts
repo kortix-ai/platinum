@@ -49,6 +49,7 @@ export type CloseReason =
   | 'period'    // the UTC month rolled; keeps period_start exact
   | 'gap'       // this settlement's base is not where the last one ended
   | 'cap'       // the interval hit MAX_SAMPLE_SECS: it spans more than it billed
+  | 'cap_next'  // uniform, but the NEXT interval was capped and had to be isolated
   | 'stop'      // compute stopped accruing (the sandbox left a compute state)
   | 'flag'      // storage stopped accruing (bill_storage off, or disk gone)
   | 'delete'    // terminal flush
@@ -182,7 +183,16 @@ function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReas
  */
 export function closeReasonFor(open: OpenSegment, s: ResourceSettlement): CloseReason | null {
   if (open.settledThroughMs !== s.fromMs) return 'gap';
-  if (s.secs >= MAX_SAMPLE_SECS) return 'cap';
+  // 'cap_next', NOT 'cap'. The capped interval belongs to the segment this
+  // settlement is about to OPEN, not to the one it is closing -- that one accrued
+  // uniformly right up to its settled_through and is perfectly apportionable.
+  //
+  // Stamping 'cap' here made the reader refuse to apportion it, because the
+  // uniformity guard excludes 'cap' outright: a six-hour uniform segment
+  // followed by one twenty-minute control-plane outage was attributed WHOLESALE
+  // to the single bucket containing its end, dropping six hours of usage into
+  // one bar of a chart. Totals stayed correct, which is why it survived review.
+  if (s.secs >= MAX_SAMPLE_SECS) return 'cap_next';
   if (open.periodStartMs !== periodStartMs(s.toMs)) return 'period';
   return shapeOrPriceReason(open, s);
 }
