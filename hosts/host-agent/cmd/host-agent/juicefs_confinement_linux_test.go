@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -496,16 +499,62 @@ func TestJuiceFSVolumeDeleteFencesCrossHostReadWriteAttachment(t *testing.T) {
 	}
 }
 
+// The sentinel name this host must choose. Spelled out rather than taken from
+// the probe so the scheme itself is pinned: a change back to one fleet-wide
+// name has to break this test.
+func juicefsObjectHealthSentinelFor(host string) string {
+	digest := sha256.Sum256([]byte(host))
+	return ".platinum-object-health-v1." + hex.EncodeToString(digest[:8])
+}
+
 func TestJuiceFSObjectStoreProbeUsesHiddenPinnedSentinel(t *testing.T) {
 	c, _, _ := juicefsConfinementFixture(t)
+	restore := hostID
+	t.Cleanup(func() { hostID = restore })
+	hostID = "host_probe_a"
+
 	if err := juicefsObjectStoreHealthProbe(c); err != nil {
 		t.Fatalf("confined object-store probe failed on a local filesystem fixture: %v", err)
 	}
-	path := filepath.Join(c.MountRoot, "system", "health", ".platinum-object-health-v1")
-	info, err := os.Lstat(path)
+	health := filepath.Join(c.MountRoot, "system", "health")
+	sentinel := juicefsObjectHealthSentinelFor(hostID)
+	info, err := os.Lstat(filepath.Join(health, sentinel))
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("object-store probe did not create a root-only regular sentinel: info=%#v err=%v", info, err)
 	}
+	// The name must be derived from this host and nothing else: the probe
+	// truncates, writes and fsyncs on a 60s timer, so one shared name is one
+	// inode whose write lock serialises the whole fleet and which a single
+	// wedged host wedges for everyone.
+	entries, err := os.ReadDir(health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != sentinel {
+		t.Fatalf("object-store probe did not name its sentinel after this host alone: %v", entries)
+	}
+	// ...and derived, not disclosed: a directory listing must not carry the
+	// host identity, the same reason the contents are a fixed digest.
+	if strings.Contains(sentinel, hostID) {
+		t.Fatalf("object-store sentinel name leaks the host identity: %q", sentinel)
+	}
+
+	// A second host on the same filesystem gets its own inode.
+	hostID = "host_probe_b"
+	peer := juicefsObjectHealthSentinelFor(hostID)
+	if peer == sentinel {
+		t.Fatal("two hosts derived the same object-health sentinel")
+	}
+	if err := juicefsObjectStoreHealthProbe(c); err != nil {
+		t.Fatalf("confined object-store probe failed for a second host: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(health, peer)); err != nil {
+		t.Fatalf("a second host did not get its own object-health sentinel: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(health, sentinel)); err != nil {
+		t.Fatalf("a second host's probe disturbed the first host's sentinel: %v", err)
+	}
+
 	if _, err := os.Lstat(filepath.Join(c.MountRoot, "orgs", "org_a", "volumes", "vol_a", "live", "system")); !os.IsNotExist(err) {
 		t.Fatalf("object-store probe escaped hidden system namespace: %v", err)
 	}
