@@ -10,6 +10,7 @@ export type WsProxyData = {
   upstream?: WebSocket;
   pendingFromClient: Array<string | Uint8Array | ArrayBuffer | Buffer>;
   pendingBytes: number;
+  prepared?: PreparedWsProxy;
 };
 
 export type ClientSocket = {
@@ -17,6 +18,88 @@ export type ClientSocket = {
   send(data: string | Uint8Array | ArrayBuffer): unknown;
   close(code?: number, reason?: string): unknown;
 };
+
+function closeUpstream(upstream: WebSocket, code?: number, reason?: string): void {
+  // 1005/1006 are report-only codes and Bun throws when asked to send them.
+  // Closing without a frame is the only reliable teardown in that case.
+  if (code === undefined || code === 1005 || code === 1006) upstream.close();
+  else upstream.close(code, reason ?? '');
+}
+
+export type PreparedWsProxy = {
+  attach(ws: ClientSocket): void;
+  close(code?: number, reason?: string): void;
+};
+
+/**
+ * Establish the guest leg before the edge sends HTTP 101 to its client.
+ * A refused/failed guest handshake is therefore an ordinary edge 502 rather
+ * than a misleading successful upgrade followed by 1011. Guest frames that
+ * arrive in the tiny open→upgrade window are bounded and flushed on attach.
+ */
+export function prepareWsProxy(data: WsProxyData, opts: { pendingBufferBytes: number; log?: (line: string) => void }, signal?: AbortSignal): Promise<PreparedWsProxy> {
+  const log = opts.log ?? ((l: string) => console.log(l));
+  return new Promise((resolve, reject) => {
+    let client: ClientSocket | undefined;
+    let settled = false;
+    let attached = false;
+    let terminal: { code: number; reason: string } | undefined;
+    let guestBytes = 0;
+    const guestPending: Array<string | Uint8Array> = [];
+    let upstream: WebSocket;
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', abort);
+      try { upstream?.close(); } catch {}
+      reject(error);
+    };
+    const abort = () => fail(new Error('client aborted before WebSocket acceptance'));
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    try { upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any); }
+    catch (e: any) { fail(new Error(`guest WebSocket constructor failed: ${e?.message ?? e}`)); return; }
+    data.upstream = upstream;
+    upstream.binaryType = 'arraybuffer';
+    upstream.addEventListener('open', () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', abort);
+      resolve({
+        attach(ws) {
+          client = ws; attached = true; ws.data.upstream = upstream;
+          for (const message of guestPending) { try { ws.send(message); } catch {} }
+          guestPending.length = 0; guestBytes = 0;
+          if (terminal) try { ws.close(terminal.code, terminal.reason); } catch {}
+        },
+        close(code, reason) { try { closeUpstream(upstream, code, reason); } catch {} },
+      });
+    });
+    upstream.addEventListener('message', (ev: MessageEvent) => {
+      const message = typeof ev.data === 'string' ? ev.data : new Uint8Array(ev.data as ArrayBuffer);
+      if (attached && client) { try { client.send(message); } catch {} return; }
+      const size = typeof message === 'string' ? message.length : message.byteLength;
+      if (guestBytes + size > opts.pendingBufferBytes) {
+        log('[edge-ws] guest pre-accept buffer cap reached');
+        try { upstream.close(1009, 'edge pre-accept buffer overflow'); } catch {}
+        return;
+      }
+      guestPending.push(message); guestBytes += size;
+    });
+    upstream.addEventListener('close', (ev: CloseEvent) => {
+      if (!settled) { fail(new Error(`guest WebSocket closed before acceptance (${ev.code})`)); return; }
+      const c = relayedClose(ev.code, ev.reason, 'upstream closed');
+      if (client) {
+        try { client.close(c.code, c.reason); } catch {}
+      } else terminal = c;
+    });
+    upstream.addEventListener('error', (ev: any) => {
+      if (!settled) fail(new Error(`guest WebSocket error: ${ev?.message ?? 'unknown'}`));
+      else if (client) try { client.close(1011, 'upstream error'); } catch {}
+      else terminal = { code: 1011, reason: 'upstream error' };
+    });
+  });
+}
 
 /**
  * What a proxy sends the client when its upstream closed with `code`.
@@ -45,6 +128,10 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
   return {
     open(ws: ClientSocket) {
       const data = ws.data;
+      if (data.prepared) {
+        data.prepared.attach(ws);
+        return;
+      }
       log(`[edge-ws] open → ${data.upstreamUrl}`);
       let upstream: WebSocket;
       try {
@@ -91,7 +178,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
         catch (e: any) { log(`[edge-ws] upstream send err: ${e.message}`); }
         return;
       }
-      const size = typeof message === 'string' ? message.length : (message as any).byteLength;
+      const size = typeof message === 'string' ? new TextEncoder().encode(message).byteLength : (message as any).byteLength;
       if (ws.data.pendingBytes + size > opts.pendingBufferBytes) {
         // A client that floods before the upstream exists is closed, not buffered
         // without bound — and its half-made upstream goes with it.
@@ -108,9 +195,13 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
       // connecting. An upstream that outlived its client would be one guest
       // socket per reconnect, and a control-plane swap makes every client
       // reconnect at once.
+      if (ws.data.prepared) {
+        ws.data.prepared.close(code, reason);
+        return;
+      }
       const u = ws.data.upstream;
       if (u && u.readyState <= WebSocket.OPEN) {
-        try { u.close(code || 1000, reason || 'client closed'); } catch {}
+        try { closeUpstream(u, code, reason || 'client closed'); } catch {}
       }
       log(`[edge-ws] close ${code} ${reason}`);
     },
