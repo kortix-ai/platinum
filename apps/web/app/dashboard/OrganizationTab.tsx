@@ -9,6 +9,7 @@
 // than the untyped JS primitives, and receives api/me/toast/confirm as props so
 // it stays decoupled from that file.
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { DatePicker } from '@/components/date-picker';
@@ -307,7 +308,7 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
 
   return (
     <span className="flex items-center gap-1.5">
-      <select
+      <PlatinumSelect
         value={role}
         onChange={(e) => setRole(e.target.value)}
         aria-label="Invite role"
@@ -315,7 +316,7 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
       >
         <option value="member">member</option>
         <option value="admin">admin</option>
-      </select>
+      </PlatinumSelect>
       {/* clearable={false}: an expiry is required here — save() would build
           `new Date('T23:59:59.000Z')` from an empty value and throw on
           .toISOString(). Nothing else in this editor offers a "no expiry". */}
@@ -709,7 +710,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       title: 'Make this member an owner?',
       body: 'Owners can manage billing, members, and other owners. This is hard to undo.',
       confirmLabel: 'Make owner', danger: true,
-    })) { refreshMembers(); return; }   // refresh resets the <select> back
+    })) { refreshMembers(); return; }   // refresh resets the <PlatinumSelect> back
     try {
       await api.patch('/v1/auth/orgs/members/' + userId, { role });
       refreshMembers();
@@ -1069,7 +1070,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                       <div className="flex items-center justify-end gap-2">
                       {isOwner && !self
                         ? (
-                          <select
+                          <PlatinumSelect
                             value={m.role}
                             onChange={(e) => changeRole(m.userId, e.target.value)}
                             className="input !h-auto py-0 px-1 text-[11px]"
@@ -1077,7 +1078,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                             <option value="member">member</option>
                             <option value="admin">admin</option>
                             <option value="owner">owner</option>
-                          </select>
+                          </PlatinumSelect>
                         )
                         : <Chip accent={self}>{m.role}</Chip>}
                       {canManage && (

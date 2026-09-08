@@ -9,6 +9,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
@@ -129,8 +130,8 @@ function Pager({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25,
     ),
     h('div', { className: 'flex items-center gap-3' },
       h('div', { className: 'text-zinc-600' }, 'page size'),
-      h('select', {
-        value: limit, onChange: e => onLimit(parseInt(e.target.value)),
+      h(PlatinumSelect, {
+        'aria-label': 'Rows per page', value: limit, onChange: e => onLimit(parseInt(e.target.value)),
         className: 'frame bg-black px-1.5 py-0.5 text-[12px]',
       }, sizes.map(s => h('option', { key: s, value: s }, s))),
       h('div', { className: 'text-zinc-600 tabular-nums ml-3' }, `page ${page} / ${pages}`),
@@ -218,8 +219,8 @@ function TablePager({ page, pages, total, size, setSize, setPage, noun = 'item',
   }, glyph);
   return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
     h('div', { className: 'flex items-center gap-3' },
-      h('select', {
-        value: size, onChange: e => setSize(Number(e.target.value)),
+      h(PlatinumSelect, {
+        'aria-label': 'Rows per page', value: size, onChange: e => setSize(Number(e.target.value)),
         className: 'input text-[12px]',
         style: { width: 'auto', height: '28px', lineHeight: '26px', paddingTop: 0, paddingBottom: 0 },
       }, [10, 25, 50, 100].map(n => h('option', { key: n, value: n }, `${n} / page`))),
@@ -519,7 +520,7 @@ function ConfirmHost() {
     opts.input && h('div', { className: 'mt-4 flex flex-col gap-1' },
       opts.input.label && h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, opts.input.label),
       opts.input.options
-        ? h('select', {
+        ? h(PlatinumSelect, {
             autoFocus: true,
             value: typed,
             onChange: e => setTyped(e.target.value),
@@ -2195,7 +2196,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('div', { className: 'flex-1 min-w-[260px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search sandboxes…' }),
       ),
-      h('select', {
+      h(PlatinumSelect, {
         value: stateFilter, onChange: e => setStateFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 140 },
         title: 'filter by state',
@@ -2203,7 +2204,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
       // Only shown once a second runtime exists: a filter with one choice is noise.
-      runtimes.length > 1 ? h('select', {
+      runtimes.length > 1 ? h(PlatinumSelect, {
         value: runtimeFilter, onChange: e => setRuntimeFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
@@ -8013,7 +8014,7 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
         h('div', { className: 'label' }, shared ? 'sandbox' : `sandbox (${sameHostCount} on the same host)`),
-        h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
+        h(PlatinumSelect, { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
           sandboxes.length === 0
             ? h('option', { value: '', disabled: true }, 'no running sandboxes')
             : sandboxes.map(s => {
@@ -8031,7 +8032,7 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
           h('span', null, 'Couldn’t verify existing mounts. Retry before attaching.'),
           h('button', { type: 'button', className: 'btn-ghost text-[11px]', onClick: () => setMountsLoadRevision(n => n + 1) }, 'retry')),
         shared && h('div', { className: 'grid grid-cols-[96px] gap-3 mb-4' },
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h('select', { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h(PlatinumSelect, { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
         ),
         h('div', { className: 'flex justify-end gap-2' },
           h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
@@ -8229,9 +8230,9 @@ function JuicefsGitWorkspacePanel({ api, volume, juicefsScope, onOperation, onCh
       h('div', { className: 'frame p-3 mb-3' },
         h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Create project workspace'),
         h('div', { className: 'grid sm:grid-cols-2 gap-2' },
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'existing project'), h('select', { className: 'input', value: projectId, onChange: e => { setProjectId(e.target.value); setNewProjectId(''); } }, h('option', { value: '' }, 'new project below'), ...(projects || []).map(p => h('option', { key: p.id, value: p.id }, `${p.id} · ${p.state}`)))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'existing project'), h(PlatinumSelect, { className: 'input', value: projectId, onChange: e => { setProjectId(e.target.value); setNewProjectId(''); } }, h('option', { value: '' }, 'new project below'), ...(projects || []).map(p => h('option', { key: p.id, value: p.id }, `${p.id} · ${p.state}`)))),
           h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'new project ID'), h('input', { className: 'input font-mono', maxLength: 128, placeholder: 'project-id', value: newProjectId, onChange: e => { setNewProjectId(e.target.value); if (e.target.value) setProjectId(''); } })),
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'running sandbox'), h('select', { className: 'input', value: sandboxId, onChange: e => setSandboxId(e.target.value) }, h('option', { value: '' }, 'select sandbox'), ...sandboxes.map(s => h('option', { key: s.id, value: s.id }, `${s.name || s.id} · ${(s.hostId || s.host_id || '').slice(0, 16)}`)))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'running sandbox'), h(PlatinumSelect, { className: 'input', value: sandboxId, onChange: e => setSandboxId(e.target.value) }, h('option', { value: '' }, 'select sandbox'), ...sandboxes.map(s => h('option', { key: s.id, value: s.id }, `${s.name || s.id} · ${(s.hostId || s.host_id || '').slice(0, 16)}`)))),
           h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'branch (optional)'), h('input', { className: 'input font-mono', maxLength: 255, placeholder: 'independent branch', value: branch, onChange: e => setBranch(e.target.value) })),
           h('label', { className: 'flex flex-col gap-1 sm:col-span-2' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'guest mount path'), h('input', { className: 'input font-mono', value: mountPath, onChange: e => setMountPath(e.target.value) })),
         ),
@@ -8897,8 +8898,8 @@ function AuditLog({ api, me, authedAt }) {
     h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
       h('div', { className: 'flex-1' }),
       h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
-      h('select', {
-        value: status, onChange: e => setStatus(e.target.value),
+      h(PlatinumSelect, {
+        'aria-label': 'Filter by status', value: status, onChange: e => setStatus(e.target.value),
         className: 'frame bg-black px-2 py-1.5 text-[13px]',
       }, ['all', 'ok', 'denied', 'error'].map(sv => h('option', { key: sv, value: sv }, sv === 'all' ? 'all statuses' : sv))),
     ),
@@ -9933,7 +9934,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         label: 'Sandbox',
         hint: 'Open, restricted, and custom network policies are supported. Stopped is fine.',
       },
-        h('select', {
+        h(PlatinumSelect, {
           value: target, onChange: e => { setTarget(e.target.value); setBindErr(''); },
           className: 'input w-full',
         },
