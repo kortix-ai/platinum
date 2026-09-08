@@ -4034,11 +4034,11 @@ function Templates({ api, me, authedAt }) {
     // be read.
     if (!await confirm({
       title: `Delete template "${name}"?`,
-      body: 'Sandboxes already running on it keep working; new ones can no longer use it.',
+      body: 'This removes the template from your list. Delete any sandboxes using it first.',
       confirmWord: name, confirmLabel: 'Delete', danger: true,
       action: () => api.del(`/v1/templates/${id}`),
     })) return;
-    setTick(x => x + 1);
+    sel.clear(); setOffset(0); setTick(x => x + 1);
   };
 
   const isAdmin = me?.role === 'admin';
@@ -4062,11 +4062,11 @@ function Templates({ api, me, authedAt }) {
   const bulkDelete = async () => {
     const targets = sorted.filter(t => sel.isSel(tid(t)) && canMutate(t) && t.state !== 'deprecated');
     if (!targets.length) { sel.clear(); return; }
-    if (!await confirm({ title: `Delete ${targets.length} template${targets.length === 1 ? '' : 's'}?`, body: 'Sandboxes already running on them keep working; new ones can no longer use them.', confirmWord: 'delete', confirmLabel: `Delete ${targets.length}`, danger: true })) return;
+    if (!await confirm({ title: `Delete ${targets.length} template${targets.length === 1 ? '' : 's'}?`, body: 'This removes the templates from your list. Delete any sandboxes using them first.', confirmWord: 'delete', confirmLabel: `Delete ${targets.length}`, danger: true })) return;
     let ok = 0, fail = 0;
     await runPool(targets, 6, async (t) => { try { await api.del(`/v1/templates/${t.id}`); ok++; } catch { fail++; } });
     toast.success(`deleted ${ok} template${ok === 1 ? '' : 's'}${fail ? ` · ${fail} failed` : ''}`);
-    sel.clear(); setTick(x => x + 1);
+    sel.clear(); setOffset(0); setTick(x => x + 1);
   };
 
   return h(React.Fragment, null,
