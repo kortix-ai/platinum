@@ -72,6 +72,7 @@ import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
+import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
@@ -2069,7 +2070,9 @@ app.get('/metrics', async (c) => {
   //
   // The lag/size query reads catalogue estimates (reltuples) rather than
   // counting rows: a count(*) over billing_events is a full scan of the largest
-  // table in the database, on a scrape interval.
+  // table in the database, on a scrape interval. It lives in billingHealth.ts
+  // behind a 30s cache so the monitoring cost stops scaling with the scrape
+  // rate; see that module for what it no longer computes and why.
   const meter = requestMeterDiagnostics();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
@@ -2081,29 +2084,7 @@ app.get('/metrics', async (c) => {
   // catalogue query per minute regardless of scrape interval.
   await ledgerDedupReady().catch(() => {});
   const guard = ledgerGuardReport();
-  const [bh] = (await db.execute(sqlExpr`
-    SELECT
-      (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int, 0)
-         FROM sandbox_billing_watermark w
-         JOIN ${sbxT} s ON s.id = w.sandbox_id
-        WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
-          AND s.state IN ('running', 'stopping')) AS oldest_unsettled_compute_s,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(ts)))::int, 0)
-         FROM billing_request_watermarks) AS oldest_request_receipt_s,
-      -- GREATEST(...,0): since PG14 reltuples is -1 on a relation that has never
-      -- been analysed, and a gauge that reports -1 rows reads as a bug in the
-      -- exporter rather than as "not yet known".
-      (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
-        WHERE c.relname = 'billing_events' AND c.relkind = 'r') AS billing_events_rows_est,
-      (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
-        WHERE c.relname = 'billing_request_watermarks' AND c.relkind = 'r') AS request_receipt_rows_est,
-      (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
-        WHERE c.relname = 'credit_ledger' AND c.relkind = 'r') AS credit_ledger_rows_est,
-      COALESCE(pg_total_relation_size('billing_events'), 0)::bigint             AS billing_events_bytes,
-      COALESCE(pg_total_relation_size('billing_request_watermarks'), 0)::bigint AS request_receipt_bytes,
-      COALESCE(pg_total_relation_size('credit_ledger'), 0)::bigint              AS credit_ledger_bytes
-  `).catch(() => [{}])) as any[];
-  const bhm = bh ?? {};
+  const bhm = await readBillingHealth(db);
 
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
@@ -2339,9 +2320,6 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox. Climbs when the sampler stalls; MAX_SAMPLE_SECS caps what a single cycle can recover, so a sustained climb is lost revenue.`,
     `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,
     `platinum_billing_oldest_unsettled_compute_s ${Number(bhm.oldest_unsettled_compute_s ?? 0)}`,
-    `# HELP platinum_billing_oldest_request_receipt_s Age of the oldest request-settlement receipt.`,
-    `# TYPE platinum_billing_oldest_request_receipt_s gauge`,
-    `platinum_billing_oldest_request_receipt_s ${Number(bhm.oldest_request_receipt_s ?? 0)}`,
     `# HELP platinum_request_meter_backlog Requests captured in PROCESS MEMORY and not yet settled. An abrupt termination loses exactly this (see #933), so it is the size of the accepted data-loss window, not a queue depth.`,
     `# TYPE platinum_request_meter_backlog gauge`,
     `platinum_request_meter_backlog{state="active"} ${meter.active}`,

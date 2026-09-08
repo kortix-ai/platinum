@@ -29,6 +29,7 @@ export const HOT_TABLES = new Set([
   'sandboxes', // updated on every lifecycle transition and every reconciler pass
   'webhook_deliveries', // one row per delivery attempt, plus retries
   'credit_ledger', // one row per billing draw
+  'billing_request_watermarks', // one upsert per settled request stream, every flush tick
   'bauth_session', // written on every sign-in and session refresh
 ]);
 
