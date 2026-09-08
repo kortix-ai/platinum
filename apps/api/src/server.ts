@@ -57,6 +57,7 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { drainRequestUsage, startRequestMeter } from './requestMeter';
+import { startUsageExport, drainUsageExport } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
@@ -2645,6 +2646,11 @@ globalLeader.runAsLeader(() => {
   startStatusSampler();
   startWebhookRetryLoop();
   startCasChunkGc();
+  // Shadow usage delivery. Leader-gated because two exporters delivering the
+  // same rows is wasted work, not because correctness depends on it: claims
+  // are lease-based and acknowledgements are conditional, so the brief overlap
+  // a blue-green swap creates is already safe.
+  startUsageExport(db, `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`);
 });
 regionLeader.runAsLeader(() => {
   startSeedBaker();
@@ -3205,6 +3211,9 @@ async function gracefulShutdown(signal: string) {
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
+  // Shadow delivery drains after native settlement, never before: an abandoned
+  // export lease is reclaimed by the next worker, but unsettled usage is money.
+  try { await drainUsageExport(5_000); } catch {}
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}
