@@ -134,21 +134,46 @@ behaviour and stays correct if a future beta changes its mind.
 
 ## Measured cost
 
+Measured on one 8 vCPU / 15 GiB evaluation host running the six-service stack.
+These are single-host evaluation numbers, not a capacity model, and not a
+production sizing.
+
+| Phase | Stack CPU | Stack RSS | Notes |
+| --- | --- | --- | --- |
+| Idle | ~10 % of one core | ~980 MiB | ClickHouse and Kafka dominate both |
+| Normal (17 events/s) | ~17 % of one core | ~1 070 MiB | ingest p50 310 ms, p95 396 ms |
+| Burst (50 000 events) | Kafka peaks ~1.6 cores | ~1 280 MiB | ingest 17 s, drained in 39 s |
+
+* **Visibility lag**: ~0.2 s for a single event, ~0.4 s under steady 17 events/s.
+* **Sustained sink throughput**: ~1 300–1 900 events/s after commit batching.
+* **Disk**: 4.7 GB of images plus ~1.5 GB of volumes; ~76 000 events moved the
+  root filesystem by ~0.1 GB. Retention, not ingest rate, will dominate growth,
+  and there is no built-in TTL.
+* **Native settlement overhead**: +0.11 ms p50, +0.06 ms p95 per settlement with
+  capture on (0.55 → 0.66 ms p50), against a 3 s transaction deadline. One
+  extra INSERT on a connection that is already open.
+* **Native Postgres**: no new connection and no new pool. Capture reuses the
+  settlement transaction; the exporter and sampler use the ordinary pool.
+
 Sink throughput is a configuration cliff, not a capacity limit. The upstream
 quickstart ships `minCommitCount: 1`, committing a Kafka offset per event; on
 this rig that caps the sink near **1 event/second** with the worker at ~1 % CPU,
-so a burst needs hours to become queryable. Batching commits raises it to
-roughly **1 900 events/second** on 8 vCPU. The trade-off is the crash window: a
-sink crash can reprocess up to `minCommitCount` events, which is safe only
-because dedup is on.
+so a 26 000-event burst needed hours to become queryable. Batching commits
+raised it by roughly three orders of magnitude. The trade-off is the crash
+window: a sink crash can reprocess up to `minCommitCount` events, which is safe
+only because dedup is on.
 
 Volume assumption: Platinum meters aggregate streams, not guest requests. One
 stream is one (sandbox, org, user, UTC hour, price, policy) and settles about
 once a minute, so the exported event rate tracks **active streams per minute**,
 not request rate. A fleet of 1 000 concurrent sandboxes produces on the order of
-1 000 events/minute (~17/s), independent of whether those sandboxes serve 100 or
-100 000 requests/second. Any capacity claim must state which of these two
-numbers it refers to.
+1 000 events/minute (~17/s) whether those sandboxes serve 100 or 100 000
+requests/second. Any capacity claim must say which of those two numbers it
+means. The measured burst rate is roughly two orders of magnitude above that
+steady figure, so headroom is not the near-term constraint; retention is.
+
+The evaluation host is not an approved deployment target and nothing here
+establishes production capacity.
 
 ## Storage budget and the honest trade-off
 
