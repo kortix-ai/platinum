@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
-import { K, setConfig } from './config';
+import { K, setConfig, loadConfig } from './config';
 import { bumpRequests, flushRequestUsage, pendingRequests, reserveRequest } from './requestMeter';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeCreditAccount, makeOrg, makeSandbox, makeTemplate } from './test/factories';
@@ -28,10 +28,22 @@ afterAll(async () => {
   await pg.end();
 });
 
+// `accumulators` is REPRESENTABLE but not SELECTABLE — setConfig refuses it
+// because nothing reads the accumulators back (see usageReaderConsistency.int).
+// The freezing behaviour under a mode change is unrelated to that and still has
+// to be proven, so this writes the row and reloads the cache: the same state a
+// fleet already on that mode is in.
+async function forceMode(mode: string) {
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.BILLING_WRITE_MODE}, ${pg!.json(mode as any)}, 'requestMeter.mode.int', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  await loadConfig();
+}
+
 dbTest('capture freezes price and event mode; a later mode/price change affects only later requests', async () => {
   bumpRequests(sandbox, org);
   await setConfig(K.REQUESTS_PRICE, 99, 'requestMeter.mode.int');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'requestMeter.mode.int');
+  await forceMode('accumulators');
   expect(await flushRequestUsage()).toEqual([{ sandboxId: sandbox, quantity: 1 }]);
   bumpRequests(sandbox, org);
   expect(await flushRequestUsage()).toEqual([{ sandboxId: sandbox, quantity: 1 }]);
