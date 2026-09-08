@@ -102,6 +102,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       requestWatermarkColumns: number;
       requestWatermarkIndex: boolean;
       requestWatermarkChecks: number;
+      segmentCompactColumns: number;
+      segmentOpenPerResource: boolean;
+      segmentLegacyOpenIndexGone: boolean;
+      segmentInvariantChecks: number;
+      segmentFillfactor: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
