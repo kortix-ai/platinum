@@ -102,6 +102,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       requestWatermarkColumns: number;
       requestWatermarkIndex: boolean;
       requestWatermarkChecks: number;
+      usageOutbox: boolean;
+      usageOutboxColumns: number;
+      usageOutboxIndexes: number;
+      usageOutboxChecks: number;
+      usageExportGaps: boolean;
+      usageExportGapsPk: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -262,7 +268,17 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and conname in (
               'billing_request_watermarks_unit_price_micros_check',
               'billing_request_watermarks_quantity_check'
-            )) as "requestWatermarkChecks"`;
+            )) as "requestWatermarkChecks",
+        to_regclass('public.billing_usage_outbox') is not null as "usageOutbox",
+        (select count(*)::int from information_schema.columns
+          where table_name = 'billing_usage_outbox') as "usageOutboxColumns",
+        (select count(*)::int from pg_indexes
+          where schemaname = 'public' and tablename = 'billing_usage_outbox') as "usageOutboxIndexes",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_outbox'::regclass and contype = 'c') as "usageOutboxChecks",
+        to_regclass('public.billing_usage_export_gaps') is not null as "usageExportGaps",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_export_gaps'::regclass and contype = 'p') as "usageExportGapsPk"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -300,6 +316,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
       requestWatermarkChecks: 2,
+      // Shadow usage export. The constraint count is the load-bearing part:
+      // the delta-equals-claim-advance and payload-matches-row checks are what
+      // stop a cumulative watermark or a rewritten payload from being stored,
+      // and dropping one would leave the table looking correct.
+      usageOutbox: true,
+      usageOutboxColumns: 23,
+      usageOutboxIndexes: 5,
+      usageOutboxChecks: 5,
+      usageExportGaps: true,
+      usageExportGapsPk: 1,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -329,7 +355,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788814428259);
+  expect(finalMigration.folderMillis).toBe(1788826011061);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
