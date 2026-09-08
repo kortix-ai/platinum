@@ -18,7 +18,7 @@ import { flushRequestUsage } from './requestMeter';
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries, compactReadFrom } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K } from './config';
@@ -552,6 +552,11 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
            WHERE g.sandbox_id = s.id AND g.ended_at IS NULL
         ) seg ON true` : sql``;
   const segRead = sinks.accumulators ? sql`seg.segs AS open_segs,` : sql``;
+  // ONE boundary read for the whole cycle, from the same config generation as
+  // the sinks. A settlement that observed two different boundaries could open a
+  // segment against one and extend it against the other.
+  const boundaryRaw = compactReadFrom();
+  const boundaryMs = boundaryRaw ? Date.parse(boundaryRaw) : null;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
   // not live, a per-minute accounting loop over usage nobody is charged for is
@@ -759,7 +764,12 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                    life_ram_gib_secs     = w.life_ram_gib_secs     + v.ram_gib_secs::bigint,
                    life_storage_gib_secs = w.life_storage_gib_secs + v.storage_gib_secs::bigint,
                    life_sample_count     = w.life_sample_count     + 1,
-                   open_ver              = w.open_ver              + 1` : sql``;
+                   open_ver              = w.open_ver              + 1,
+                   -- The fleet-readiness signal. A build without the segment
+                   -- writer advances updated_at and leaves this behind, which is
+                   -- how the cutover can tell that every process settling is
+                   -- one that writes segments -- not merely that some writer is.
+                   seg_writer_at         = now()` : sql``;
           // THE STAGED-BUCKET FENCE. billed_through alone stops being sufficient
           // the moment a writer changes open_* without advancing it — closing a
           // staged bucket into a segment is exactly that writer. Without this,
@@ -836,6 +846,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                 }),
                 billable: ctx.billable,
                 newOpenVer: wonVer.get(id) ?? 0,
+                boundaryMs: Number.isFinite(boundaryMs as number) ? boundaryMs : null,
               }));
             }
             await applySegmentPlans(tx, plans);

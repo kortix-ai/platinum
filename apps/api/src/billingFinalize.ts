@@ -36,6 +36,7 @@
 
 import { db } from './db/client';
 import { planSegments, settlementsFromRows, type OpenSegment } from './billingSegments';
+import { compactReadFrom } from './usageSource';
 import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
@@ -311,6 +312,9 @@ export async function finalizeInterval(args: {
     // neither sink. billingWriteMode.test.ts asserts the call count for exactly
     // this reason, and caught it when the segment read added a second one.
     const sinks = billingSinks();
+    const boundaryRaw = compactReadFrom();
+    const boundaryMs = boundaryRaw && Number.isFinite(Date.parse(boundaryRaw))
+      ? Date.parse(boundaryRaw) : null;
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
     // top of the CAS below: it serializes two terminal flushes racing each other
     // (double DELETE, reaper vs user stop) so the loser sees the advanced value.
@@ -319,7 +323,7 @@ export async function finalizeInterval(args: {
     // back to the column silently never matches and every interval is dropped as a
     // lost race. Comparing the DB's own text to itself is exact by construction.
     const [wm] = await tx.execute(sql`
-      SELECT billed_through, storage_billed_through, finalized_at,
+      SELECT billed_through, storage_billed_through, finalized_at, open_ver,
              billed_through::text         AS billed_txt,
              storage_billed_through::text AS storage_txt
         FROM sandbox_billing_watermark
@@ -334,6 +338,13 @@ export async function finalizeInterval(args: {
     // itself. That is also why a separate statement is safe here and would not
     // be in the sampler.
     const openSegs: OpenSegment[] = [];
+    // The flush holds this row's lock from the SELECT through the UPDATE, so the
+    // fence is belt-and-braces against the sampler -- but it is NOT redundant
+    // against the CUTOVER, which bumps open_ver on every watermark without
+    // touching billed_through. Without it a flush that read its anchors before
+    // the cutover still wins afterwards and settles against a boundary that
+    // moved underneath it.
+    const observedOpenVer = Number((wm as any)?.open_ver ?? 0);
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -413,7 +424,8 @@ export async function finalizeInterval(args: {
              life_ram_gib_secs     = life_ram_gib_secs     + ${d.ramGibSecs},
              life_storage_gib_secs = life_storage_gib_secs + ${d.storageGibSecs},
              life_sample_count     = life_sample_count     + 1,
-             open_ver              = open_ver              + 1,` : sql``;
+             open_ver              = open_ver              + 1,
+             seg_writer_at         = now(),` : sql``;
     const claimed = await tx.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
@@ -426,7 +438,7 @@ export async function finalizeInterval(args: {
              updated_at = now()
        WHERE sandbox_id = ${spec.sandboxId}
          AND billed_through = ${String(wm.billed_txt)}::timestamptz
-         AND finalized_at IS NULL
+         AND finalized_at IS NULL${accWrite ? sql` AND open_ver = ${observedOpenVer}` : sql``}
        RETURNING sandbox_id, open_ver
     `) as any[];
     // Lost the race. Roll back rather than write rows against a stale interval.
@@ -470,6 +482,12 @@ export async function finalizeInterval(args: {
         }),
         billable,
         newOpenVer: Number(claimed[0]?.open_ver ?? 0),
+        // Resolved once, from the same config generation as `sinks` above. A
+        // delayed flush -- one whose endAt was captured before the cutover but
+        // which settles after it -- must not extend a segment across the
+        // boundary, or its seconds are counted as raw rows AND inside the
+        // segment.
+        boundaryMs,
       });
       // The terminal close is stamped with 'delete' rather than the planner's
       // 'stop'/'flag', because which of the two it would have said is an

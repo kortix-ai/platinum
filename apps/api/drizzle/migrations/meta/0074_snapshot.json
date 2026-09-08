@@ -1,5 +1,5 @@
 {
-  "id": "11503d6c-0cd3-499c-91f0-9063f20b8ac8",
+  "id": "cf60011c-d40c-4110-9392-063cbdce5048",
   "prevId": "2de8c11d-7bb4-40bb-8a96-2f77590cf581",
   "version": "7",
   "dialect": "postgresql",
@@ -8172,6 +8172,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "seg_writer_at": {
+          "name": "seg_writer_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},

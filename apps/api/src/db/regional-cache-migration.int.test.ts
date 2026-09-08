@@ -107,6 +107,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentLegacyOpenIndexGone: boolean;
       segmentInvariantChecks: number;
       segmentFillfactor: boolean;
+      watermarkSegWriterStamp: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -303,7 +304,15 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
         -- off-page and the table regains the time-driven growth it exists to
         -- remove, silently. This is the only thing that would catch its loss.
         (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
-           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor"`;
+           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- The fleet-readiness stamp. Without it the cutover cannot tell that
+        -- every process settling writes segments -- only that some writer does --
+        -- and an older control plane would keep writing raw rows that nobody
+        -- counts once the boundary is set.
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'sandbox_billing_watermark'
+            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -346,6 +355,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentLegacyOpenIndexGone: true,
       segmentInvariantChecks: 2,
       segmentFillfactor: true,
+      watermarkSegWriterStamp: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -375,7 +385,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788909101646);
+  expect(finalMigration.folderMillis).toBe(1788911087543);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -43,10 +43,18 @@ test('the internal compact-usage notes carry no infrastructure identifiers or se
 test('the internal notes still name the blockers that keep accumulators refused', () => {
   const doc = readFileSync(new URL('../../docs/billing-compact-usage-internal.md', root), 'utf8');
   for (const claim of [
-    'No fleet version registry',
-    'precise remaining blocker',
+    // Fleet readiness is now MEASURED rather than assumed, but the measurement
+    // only sees processes that actually settled — an old, idle one is invisible
+    // to it. That caveat is the whole reason the operator sequence still says
+    // "finish the rollout, drain, then check", and dropping it would make the
+    // notes read as though the transition were proven safe.
+    'evidence, not proof',
+    'deploy-window age check',
     'No historical backfill',
     'does not claim constant storage',
+    // A single settlement straddling the boundary is legitimate and isolated;
+    // more than one is the defect. Losing this sentence loses the invariant.
+    'settle_count > 1',
   ]) {
     expect(doc, `the notes must keep stating: ${claim}`).toContain(claim);
   }

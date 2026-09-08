@@ -3,6 +3,7 @@ DROP INDEX IF EXISTS "billing_usage_segments_open_uniq";--> statement-breakpoint
 ALTER TABLE "billing_usage_segments" ADD COLUMN "period_start" timestamp with time zone NOT NULL;--> statement-breakpoint
 ALTER TABLE "billing_usage_segments" ADD COLUMN "settled_through" timestamp with time zone NOT NULL;--> statement-breakpoint
 ALTER TABLE "billing_usage_segments" ADD COLUMN "settle_count" bigint DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "sandbox_billing_watermark" ADD COLUMN "seg_writer_at" timestamp with time zone;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "billing_usage_segments_org_end_idx" ON "billing_usage_segments" USING btree ("org_id","ended_at");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "billing_usage_segments_sbx_end_idx" ON "billing_usage_segments" USING btree ("sandbox_id","ended_at");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "billing_usage_segments_end_idx" ON "billing_usage_segments" USING btree ("ended_at");--> statement-breakpoint
@@ -32,14 +33,10 @@ ALTER TABLE "billing_usage_segments" ADD CONSTRAINT "billing_usage_segments_bill
 -- Applied here, on an empty table, so it governs every page from the first.
 --
 -- Not expressible in schema.ts: drizzle does not model storage parameters, so
--- this stanza is hand-written and is invisible to the db:gen drift check.
+-- this stanza is hand-written and is invisible to the db:gen drift check. The
+-- migration-chain tripwire asserts it for that reason.
 ALTER TABLE "billing_usage_segments" SET (
   fillfactor = 50,
-  -- The defaults are a 20% scale factor, which on a table whose live set is a
-  -- few thousand rows means autovacuum waits for hundreds of dead tuples that a
-  -- HOT workload should never accumulate -- and then has nothing to do. These
-  -- make it wake early and cheaply, which is what keeps a transient dead-tuple
-  -- ramp (a long-running snapshot blocks pruning) from persisting.
   autovacuum_vacuum_scale_factor = 0.02,
   autovacuum_vacuum_threshold = 500,
   autovacuum_analyze_scale_factor = 0.05,

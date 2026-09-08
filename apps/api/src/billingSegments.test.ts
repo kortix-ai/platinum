@@ -886,3 +886,59 @@ test('property: ~200-settlement fold preserves totals, uniqueness, and the unifo
   expect(finished.some((s) => s.closeReason === 'cap')).toBe(true);
   expect(finished.some((s) => s.closeReason === 'gap')).toBe(true);
 });
+
+describe('closeReasonFor: the coverage boundary is a hard cut', () => {
+  const B = 1_760_000_000_000;
+  test('a settlement that lands above the boundary cannot extend a segment from below it', () => {
+    // Continuity is INTACT here -- the settlement's base is exactly the
+    // segment's settled_through -- and nothing about the shape or the price
+    // changed. Only the boundary separates them, and without this rule the span
+    // extends cleanly across it and its lower half is then counted twice: once
+    // as raw rows below the boundary, once inside the segment above it.
+    const open = mkOpenCompute({ settledThroughMs: B - 60_000, periodStartMs: periodStartMs(B) });
+    const s = mkComputeSettlement({ fromMs: B - 60_000, secs: 120, toMs: B + 60_000 });
+    expect(closeReasonFor(open, s, B)).toBe('cutover');
+    // and with no boundary configured it is an ordinary clean extension
+    expect(closeReasonFor(open, s, null)).toBeNull();
+  });
+
+  test('both sides below the boundary extend normally', () => {
+    const open = mkOpenCompute({ settledThroughMs: B - 120_000, periodStartMs: periodStartMs(B) });
+    const s = mkComputeSettlement({ fromMs: B - 120_000, secs: 60, toMs: B - 60_000 });
+    expect(closeReasonFor(open, s, B)).toBeNull();
+  });
+
+  test('both sides above the boundary extend normally', () => {
+    const open = mkOpenCompute({ settledThroughMs: B + 60_000, periodStartMs: periodStartMs(B) });
+    const s = mkComputeSettlement({ fromMs: B + 60_000, secs: 60, toMs: B + 120_000 });
+    expect(closeReasonFor(open, s, B)).toBeNull();
+  });
+
+  test('the boundary outranks every other reason', () => {
+    // A crossing that is ALSO a gap and a resize still reports 'cutover': the
+    // other reasons close the segment too, but only this one explains why the
+    // two halves must never share a row.
+    const open = mkOpenCompute({ settledThroughMs: B - 60_000, cpu: 1, periodStartMs: periodStartMs(B) });
+    const s = mkComputeSettlement({ fromMs: B - 30_000, secs: 90, toMs: B + 60_000, cpu: 4 });
+    expect(closeReasonFor(open, s, B)).toBe('cutover');
+  });
+
+  test('planSegments closes and reopens rather than spanning', () => {
+    const open = mkOpenCompute({ settledThroughMs: B - 60_000, periodStartMs: periodStartMs(B) });
+    const s = mkComputeSettlement({ fromMs: B - 60_000, secs: 120, toMs: B + 60_000 });
+    const plan = planSegments({
+      sandboxId: 'sbx-1', orgId: 'org-1', userId: null,
+      open: [open], settlements: [s],
+      billable: { compute: true, storage: true },
+      newOpenVer: 9, boundaryMs: B,
+    });
+    expect(plan.accumulate).toHaveLength(0);
+    expect(plan.close).toEqual([{ id: open.id, endedAtMs: open.settledThroughMs, reason: 'cutover' }]);
+    expect(plan.open).toHaveLength(1);
+    // The new segment starts at this settlement's base, which is BELOW the
+    // boundary -- that is correct and harmless: what matters is that no single
+    // row now holds settlements from both sides.
+    expect(plan.open[0].startedAtMs).toBe(s.fromMs);
+    expect(plan.open[0].settledThroughMs).toBe(s.toMs);
+  });
+});

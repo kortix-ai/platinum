@@ -2372,6 +2372,31 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   // predicate a settlement holding the pre-close bucket still wins its claim and
   // flushes stale staged seconds into a second segment, counting them twice.
   openVer: bigint('open_ver', { mode: 'number' }).notNull().default(0),
+
+  // THE FLEET-READINESS SIGNAL, and the only one available without a process
+  // registry.
+  //
+  // Stamped with now() by every settlement that writes segments, on the SAME
+  // compare-and-swap that advances the watermark. A control-plane build that
+  // predates segments advances `updated_at` and leaves this alone, so
+  //
+  //     updated_at > seg_writer_at
+  //
+  // means THIS row's last settlement came from a process that does not write
+  // segments -- which is exactly the question the cutover has to answer and
+  // could not.
+  //
+  // Why it matters at the cutover and not only at 'accumulators': once the
+  // coverage boundary is set, readers ignore raw uptime rows above it. An older
+  // process still settling in 'dual' writes those rows and no segment, so its
+  // usage is counted by NEITHER side while its wallet is still debited. The
+  // sampler runs under a single leader lease, but the stop and delete flushes
+  // run on whichever process served the request, so "a writer is working" was
+  // never evidence that every writer is.
+  //
+  // Not indexed, and must never be: it is rewritten by every settlement, and an
+  // index on it would make all of them non-HOT.
+  segWriterAt: timestamp('seg_writer_at', { withTimezone: true }),
 }, (t) => ({
   // CHECK cannot express monotonicity (no OLD/NEW), but it makes a sign error
   // impossible — and a negative accumulator is the one corruption that would

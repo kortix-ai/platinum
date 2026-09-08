@@ -192,15 +192,26 @@ call the same three functions in `billingCutover.ts`, so they can't disagree.
 
 ## Known limitations
 
-- **No fleet version registry.** The cutover proves the *sampler* writes segments
-  (it runs under a single leader lease). The stop and delete flushes run on
-  whichever process served the request, and a process on an older build would, in
-  `accumulators`, advance a watermark while recording the interval neither as a
-  row nor as a segment. Nothing in the database can answer "is every process on
-  the new build". The refusal to select `accumulators` is therefore **narrowed,
-  not removed**: it now gates on C being set and having survived a full deploy
-  window. That age check is a proxy and is documented as one in the refusal text
-  itself. **This is the precise remaining blocker.**
+- **Fleet readiness is measured, not assumed — but only for processes that have
+  actually settled.** Every settlement that writes segments stamps
+  `sandbox_billing_watermark.seg_writer_at` on the same compare-and-swap that
+  advances the watermark. A build without the writer advances `updated_at` and
+  leaves the stamp behind, so `updated_at > seg_writer_at` identifies a watermark
+  last settled by a control plane that does not write segments, and the cutover
+  refuses while any such settlement has happened in the last 30 minutes.
+
+  This closes the reader-cutover hole (an older process in `dual` writing raw
+  rows that nobody counts above the boundary) but it is **evidence, not proof**:
+  it can only see processes that settled during the window. A process that is up,
+  old, and idle is invisible to it. The operator sequence is still finish the
+  rollout, drain, then check. The `accumulators` refusal keeps its additional
+  deploy-window age check on top.
+- **A single settlement may straddle the boundary, and is isolated when it does.**
+  The interval that was open when the boundary arrived is opened and closed by
+  that one settlement, exactly as a capped one is. It is counted once (its raw
+  row is above the boundary and therefore excluded), and isolating it is what
+  makes the invariant exact: a segment with `started_at < C <= settled_through`
+  AND `settle_count > 1` is a defect, and nothing else is.
 - **Apportionment is exact only to within one settlement per window edge.** Fine
   for a usage chart and for an admin P&L that already says "approx". Not fine for
   a spend limit, which is why every enforcement caller reads `usagePeriod`, whose
@@ -292,6 +303,35 @@ property the table exists to have. At 500 month-long segments an hour series ove
 30 days measured ~1.5s against ~8ms for the equivalent window query. The default
 dashboard call (hour buckets over 24h) is unaffected. A per-org hourly rollup
 would remove it and is not built here.
+
+### Review findings, and what they changed
+
+A source/CI review after the adversarial passes found two transition defects that
+the red teams had not:
+
+- **A delayed stop flush could pull a segment across the boundary.** A stop
+  captures its timestamp before the cutover and may settle after it. Its own
+  segment sits below the boundary, which looks correct — but a stop closes
+  compute and leaves STORAGE open, and the next sampler's storage base equals
+  that segment's `settled_through` exactly, so continuity is intact and the span
+  extends cleanly across. Its lower half was then counted as raw rows AND inside
+  the segment: not a duplicate wallet debit, but wrong reported spend and wrong
+  enforcement. The `created_at` verifier could not see it, because the segment is
+  created AFTER the cutover. Fixed by making the boundary a hard cut in the
+  planner, isolating a settlement that straddles it, and checking the SPAN rather
+  than creation time. Both halves have a regression test that fails with the rule
+  removed.
+- **The cutover proved a writer, not the fleet.** Recent segments show the
+  sampler-lease holder writes them; the stop and delete flushes run anywhere. An
+  older process in `dual` writes raw rows above the boundary that no reader
+  counts, and the `accumulators` age gate is too late to catch it — the damage
+  starts at the reader cutover. Fixed with the `seg_writer_at` stamp above.
+
+Two further hardenings came out of the same review: the flush now fences on
+`open_ver` as the sampler does (the cutover bumps it without touching
+`billed_through`, so a flush that read its anchors beforehand would otherwise
+still win), and the boundary is set a short way in the FUTURE so every process
+has refreshed its config before any settlement can reach it.
 
 ## Test evidence
 

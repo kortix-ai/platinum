@@ -36,6 +36,21 @@ import { closeOpenSegments } from './billingSegmentWriter';
 export type CutoverBlocker = { code: string; detail: string };
 
 /**
+ * How far back to look for a settlement made by a process without the segment
+ * writer. Long enough to span a rolling deploy's drain, short enough that a
+ * fleet which finished upgrading an hour ago is not held back by history.
+ */
+export const FLEET_READY_WINDOW_MS = 30 * 60_000;
+
+/**
+ * How far ahead of the cutover commit the boundary is placed, so that every
+ * process has picked the new config up before any settlement can reach it.
+ * Comfortably more than the config refresh interval, because being early here
+ * costs nothing and being late double-counts.
+ */
+export const BOUNDARY_LEAD_MS = 120_000;
+
+/**
  * Everything that must be true before the boundary may move.
  *
  * Deliberately returns ALL blockers rather than the first: an operator running
@@ -72,6 +87,32 @@ export async function cutoverBlockers(ex: { execute: (q: any) => Promise<any> } 
   if (running > 0 && staleMs > 5 * 60_000) {
     out.push({ code: 'writer_stale', detail: `${running} sandbox(es) are running but the newest segment settlement is ${Number.isFinite(lastSettled) ? `${Math.round(staleMs / 1000)}s old` : 'absent'}; the process holding the sampler lease is not writing segments` });
   }
+  // FLEET READINESS, not "a writer is alive".
+  //
+  // Recent segments prove the process holding the SAMPLER lease writes them.
+  // They prove nothing about the stop and delete flushes, which run on
+  // whichever process served the request. That distinction is not academic:
+  // the moment the boundary is set, readers ignore raw uptime rows above it, so
+  // an older process still settling in 'dual' writes rows that nobody counts
+  // while its wallet is still debited. The 'accumulators' gate is too late to
+  // catch this -- the damage starts at the cutover.
+  //
+  // Every settlement that writes segments stamps seg_writer_at on the same
+  // compare-and-swap that advances the watermark. A build without the writer
+  // advances updated_at and leaves the stamp behind, so a row whose updated_at
+  // is newer than its seg_writer_at was last settled by a process that does not
+  // write segments.
+  const [stale] = await ex.execute(sql`
+    SELECT count(*)::int AS n,
+           max(updated_at)::text AS newest
+      FROM sandbox_billing_watermark
+     WHERE finalized_at IS NULL
+       AND updated_at > now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}
+       AND (seg_writer_at IS NULL OR updated_at > seg_writer_at + interval '5 seconds')`) as any[];
+  if (Number(stale?.n ?? 0) > 0) {
+    out.push({ code: 'writer_not_upgraded', detail: `${stale.n} watermark(s) were last settled by a control plane that does not write segments (newest ${stale.newest}); those settlements would be counted by neither representation once the boundary is set. Finish the rollout and drain older processes, then re-check` });
+  }
+
   if (Number(live?.segs ?? 0) === 0) {
     out.push({ code: 'no_segments', detail: 'no segments have ever been written; run in dual mode long enough to build a parity record before cutting over' });
   }
@@ -152,7 +193,22 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
     //    twice, permanently. Read after the close, the boundary is strictly
     //    greater than every settled_through just stamped, which is exactly the
     //    invariant verifyCutover checks.
-    const [{ c }] = await tx.execute(sql`SELECT clock_timestamp()::text AS c`) as any[];
+    // THE BOUNDARY IS SET SLIGHTLY IN THE FUTURE, and that margin is the point.
+    //
+    // Config propagates to other processes on a refresh tick, so for a short
+    // window after this commits some process is still settling with no boundary
+    // and would happily extend a segment across it. Placing the boundary beyond
+    // that window means every settlement that could still be ignorant of it
+    // lands strictly BELOW it -- where the raw rows are authoritative and the
+    // segment is excluded -- and by the time the boundary actually arrives,
+    // every process knows to cut its segments at it.
+    //
+    // clock_timestamp(), not now(): now() is the transaction's start time, which
+    // is earlier than the settlements this transaction just waited for on the
+    // fence, and a boundary below one of those would put its lower half on both
+    // sides at once.
+    const [{ c }] = await tx.execute(sql`
+      SELECT (clock_timestamp() + ${sql.raw(`interval '${Math.round(BOUNDARY_LEAD_MS / 1000)} seconds'`)})::text AS c`) as any[];
 
     await tx.execute(sql`
       INSERT INTO app_config (key, value, updated_by, updated_at)
@@ -182,12 +238,27 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
 export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = db): Promise<{ boundary: string | null; straddling: number }> {
   const c = cfgString(K.COMPACT_READ_FROM);
   if (!c) return { boundary: null, straddling: 0 };
-  // A segment that COUNTS (settled_through >= C) but was CREATED before it must
-  // have absorbed settlements from both sides, and those settlements' raw rows
+  // A segment that COUNTS (settled_through >= C) but STARTED below the boundary
+  // absorbed settlements from both sides, and the raw rows for its lower half
   // are being counted too. Zero is the only acceptable answer.
+  //
+  // The obvious check -- created_at < C -- is NOT sufficient and was the
+  // original mistake here. The dangerous segment is created AFTER the cutover,
+  // by a stop flush whose endAt was captured before it, and is only pulled
+  // across the boundary later when the next settlement extends it. Creation time
+  // says nothing about that; the span says everything.
+  //
+  // `settle_count > 1` is what makes this exact rather than merely suggestive.
+  // ONE settlement may legitimately straddle the boundary -- the interval that
+  // was open when it arrived -- and the writer isolates that one, closing it
+  // immediately so it can never absorb anything else. Its raw row sits above the
+  // boundary and is excluded, so it is counted once. A span that crosses the
+  // boundary AND absorbed more than one settlement is the real defect.
   const [r] = await ex.execute(sql`
     SELECT count(*)::int AS n FROM billing_usage_segments
-     WHERE settled_through >= ${c}::timestamptz AND created_at < ${c}::timestamptz`) as any[];
+     WHERE settled_through >= ${c}::timestamptz
+       AND started_at < ${c}::timestamptz
+       AND settle_count > 1`) as any[];
   return { boundary: String(c), straddling: Number(r?.n ?? 0) };
 }
 

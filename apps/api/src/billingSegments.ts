@@ -54,7 +54,7 @@ export type CloseReason =
   | 'flag'      // storage stopped accruing (bill_storage off, or disk gone)
   | 'delete'    // terminal flush
   | 'reanchor'  // metering was disabled and resumed; anchors moved
-  | 'cutover';  // the compact-read boundary was set
+  | 'cutover';  // this settlement is on the far side of the compact-read boundary
 
 /** An open segment as read back with the watermark. Only these fields decide. */
 export type OpenSegment = {
@@ -181,7 +181,24 @@ function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReas
  *   'period' / 'resize' / 'price' are ordinary boundaries: the span stays
  *          uniform, it simply must not be shared across a month or a price.
  */
-export function closeReasonFor(open: OpenSegment, s: ResourceSettlement): CloseReason | null {
+export function closeReasonFor(
+  open: OpenSegment, s: ResourceSettlement, boundaryMs?: number | null,
+): CloseReason | null {
+  // THE COVERAGE BOUNDARY IS A HARD CUT, checked before anything else.
+  //
+  // Readers count raw rows below the boundary and segments above it. A segment
+  // that absorbed settlements from BOTH sides is therefore counted twice for its
+  // lower half: once as raw rows, once inside the segment.
+  //
+  // Continuity does not prevent this, which is what makes it easy to miss. A
+  // stop flush that captured its timestamp before the cutover but settles after
+  // it leaves a segment whose settled_through is below the boundary; the next
+  // sampler's base equals that settled_through exactly, so the span extends
+  // cleanly past the boundary and nothing looks wrong. Nor does the cutover's
+  // open_ver fence help: that segment is created AFTER the cutover, so a
+  // creation-time check cannot see it either.
+  if (boundaryMs != null
+      && (open.settledThroughMs >= boundaryMs) !== (s.toMs >= boundaryMs)) return 'cutover';
   if (open.settledThroughMs !== s.fromMs) return 'gap';
   // 'cap_next', NOT 'cap'. The capped interval belongs to the segment this
   // settlement is about to OPEN, not to the one it is closing -- that one accrued
@@ -218,6 +235,11 @@ export function planSegments(args: {
   billable: { compute: boolean; storage: boolean };
   /** `open_ver` AFTER the winning compare-and-swap (observed + 1). */
   newOpenVer: number;
+  /**
+   * The compact-read boundary, or null when it is unset. Resolved ONCE per
+   * settlement by the caller, from the same config snapshot as the sinks.
+   */
+  boundaryMs?: number | null;
 }): SegmentPlan {
   const plan: SegmentPlan = { accumulate: [], close: [], open: [] };
 
@@ -234,7 +256,7 @@ export function planSegments(args: {
       continue;
     }
 
-    const reason = cur ? closeReasonFor(cur, s) : null;
+    const reason = cur ? closeReasonFor(cur, s, args.boundaryMs) : null;
     if (cur && reason === null) {
       plan.accumulate.push({
         id: cur.id,
@@ -255,6 +277,22 @@ export function planSegments(args: {
     // (span - billed_secs > settle_count) and attribute wholesale instead of
     // apportioning. Every other segment stays uniform.
     const capped = s.secs >= MAX_SAMPLE_SECS;
+    // A settlement that itself STRADDLES the boundary is isolated too, for the
+    // same reason a capped one is: so that every other segment sits wholly on
+    // one side and the invariant is stateable rather than approximate.
+    //
+    // It is not double-counted -- its raw row carries ts = toMs, which is above
+    // the boundary and therefore excluded, while the segment is included -- but
+    // if it were left OPEN it would go on absorbing settlements from above the
+    // boundary, and then no property of the row would distinguish "one
+    // settlement that happens to cross" from "a segment that swallowed usage
+    // from both sides". Closing it immediately makes
+    //
+    //     started_at < C <= settled_through  AND  settle_count > 1
+    //
+    // an exact statement of the defect, which is what verifyCutover checks.
+    const crossesBoundary = args.boundaryMs != null
+      && s.fromMs < args.boundaryMs && s.toMs >= args.boundaryMs;
     plan.open.push({
       sandboxId: args.sandboxId,
       orgId: args.orgId,
@@ -263,8 +301,8 @@ export function planSegments(args: {
       startedAtMs: s.fromMs,
       settledThroughMs: s.toMs,
       periodStartMs: periodStartMs(s.toMs),
-      endedAtMs: capped ? s.toMs : null,
-      closeReason: capped ? 'cap' : null,
+      endedAtMs: capped || crossesBoundary ? s.toMs : null,
+      closeReason: capped ? 'cap' : crossesBoundary ? 'cutover' : null,
       cpu: s.cpu, ramMb: s.ramMb, diskGb: s.diskGb,
       cpuPriceMicros: s.cpuPriceMicros,
       ramPriceMicros: s.ramPriceMicros,
