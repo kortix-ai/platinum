@@ -262,7 +262,43 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and conname in (
               'billing_request_watermarks_unit_price_micros_check',
               'billing_request_watermarks_quantity_check'
-            )) as "requestWatermarkChecks"`;
+            )) as "requestWatermarkChecks",
+        -- 0074: the compact usage representation. Columns, the per-resource open
+        -- key, and BOTH new CHECKs -- the two writer invariants the windowed
+        -- readers rest on (a segment ends where it last billed; billed_secs never
+        -- exceeds its span). Asserted on fresh AND upgraded databases because an
+        -- upgraded one is where an ADD COLUMN ... NOT NULL would fail if the
+        -- table were ever non-empty.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_usage_segments'
+            and (
+              (column_name in ('period_start', 'settled_through')
+                 and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'settle_count' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "segmentCompactColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_res_uniq') as "segmentOpenPerResource",
+        -- The single-open-row-per-sandbox index this replaced permits only ONE
+        -- open segment, which the two-resources-per-sandbox shape violates.
+        not exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_uniq') as "segmentLegacyOpenIndexGone",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_segments'::regclass
+            and conname in (
+              'billing_usage_segments_close_aligned_chk',
+              'billing_usage_segments_billed_span_chk'
+            )) as "segmentInvariantChecks",
+        -- fillfactor is not expressible in schema.ts and is therefore invisible
+        -- to the db:gen drift check. Without it every settlement update goes
+        -- off-page and the table regains the time-driven growth it exists to
+        -- remove, silently. This is the only thing that would catch its loss.
+        (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
+           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -300,6 +336,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
       requestWatermarkChecks: 2,
+      segmentCompactColumns: 3,
+      segmentOpenPerResource: true,
+      segmentLegacyOpenIndexGone: true,
+      segmentInvariantChecks: 2,
+      segmentFillfactor: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -329,7 +370,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788814428259);
+  expect(finalMigration.folderMillis).toBe(1788909101646);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

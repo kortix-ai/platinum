@@ -1,5 +1,5 @@
 {
-  "id": "138cf17b-9246-4ed5-8982-72021f1c5ddc",
+  "id": "11503d6c-0cd3-499c-91f0-9063f20b8ac8",
   "prevId": "2de8c11d-7bb4-40bb-8a96-2f77590cf581",
   "version": "7",
   "dialect": "postgresql",
@@ -2710,6 +2710,14 @@
         "billing_usage_segments_sane_chk": {
           "name": "billing_usage_segments_sane_chk",
           "value": "\n    \"billing_usage_segments\".\"cpu_secs\" >= 0 AND \"billing_usage_segments\".\"ram_gib_secs\" >= 0 AND \"billing_usage_segments\".\"storage_gib_secs\" >= 0\n    AND \"billing_usage_segments\".\"billed_secs\" >= 0 AND \"billing_usage_segments\".\"settle_count\" >= 0\n    AND \"billing_usage_segments\".\"bill_state\" IN ('compute', 'storage')\n    AND \"billing_usage_segments\".\"settled_through\" >= \"billing_usage_segments\".\"started_at\""
+        },
+        "billing_usage_segments_close_aligned_chk": {
+          "name": "billing_usage_segments_close_aligned_chk",
+          "value": "\"billing_usage_segments\".\"ended_at\" IS NULL OR \"billing_usage_segments\".\"ended_at\" = \"billing_usage_segments\".\"settled_through\""
+        },
+        "billing_usage_segments_billed_span_chk": {
+          "name": "billing_usage_segments_billed_span_chk",
+          "value": "\"billing_usage_segments\".\"billed_secs\" <= EXTRACT(EPOCH FROM (\"billing_usage_segments\".\"settled_through\" - \"billing_usage_segments\".\"started_at\"))"
         }
       },
       "isRLSEnabled": false
