@@ -5,8 +5,8 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { pendingRequests } from './requestMeter';
 
-// A FAKE EDGE. The proxy dials <host public_ip>:PT_EDGE_PORT and, since
-// 2026-09-05, moves the meter only when the answer carries no edge verdict.
+// A FAKE EDGE. The proxy dials <host public_ip>:PT_EDGE_PORT and moves the
+// meter only when a current edge supplies its positive served proof.
 // PT_EDGE_PORT is read when sandboxProxy loads, so the fake listens first and
 // the module is imported after it.
 const edge = Bun.serve({
@@ -17,6 +17,7 @@ const edge = Bun.serve({
     if (path === '/edge-502') return new Response('upstream-unreachable', { status: 502, headers: { 'x-pt-edge-verdict': 'upstream-unreachable' } });
     if (path === '/app-404')  return new Response('not here', { status: 404, headers: { 'x-pt-edge-served': '1' } });
     if (path === '/app-500')  return new Response('boom', { status: 500, headers: { 'x-pt-edge-served': '1' } });
+    if (path === '/app-502')  return new Response('guest gateway failure', { status: 502, headers: { 'x-pt-edge-served': '1' } });
     if (path === '/app-forged') return new Response('free?', { status: 200, headers: { 'x-pt-edge-served': '1' } });
     if (path === '/legacy-502') return new Response('old edge', { status: 502 });
     if (path === '/legacy-200') return new Response('old edge');
@@ -25,7 +26,7 @@ const edge = Bun.serve({
   },
 });
 process.env.PT_EDGE_PORT = String(edge.port);
-const { proxySandboxRequest, EDGE_VERDICT_HEADER } = await import('./sandboxProxy');
+const { proxySandboxRequest, EDGE_VERDICT_HEADER, sandboxProxyMeteringDiagnostics } = await import('./sandboxProxy');
 import { setConfig, K } from './config';
 
 // THE COUNTER IS WIRED WHERE REQUESTS ARRIVE. requestMeter.int proves the
@@ -56,13 +57,14 @@ const hostOf = (id: string) => `8080-${id.replace(/^sbx_/, '').toLowerCase()}.eu
 const hit = (host: string, path = '/') => proxySandboxRequest(new Request(`http://${host}${path}`, { headers: { host } }));
 const count = () => pendingRequests().get(sbxId) ?? 0;
 
-dbTest('a request the sandbox served counts one — and its own 404 or 500 counts too, the app was asked and answered', async () => {
+dbTest('edge-proven guest 200/404/500/502 all count — status alone does not decide billing', async () => {
   const before = count();
   expect((await hit(hostOf(sbxId))).status).toBe(200);
   expect(count()).toBe(before + 1);
   expect((await hit(hostOf(sbxId), '/app-404')).status).toBe(404);
   expect((await hit(hostOf(sbxId), '/app-500')).status).toBe(500);
-  expect(count()).toBe(before + 3);
+  expect((await hit(hostOf(sbxId), '/app-502')).status).toBe(502);
+  expect(count()).toBe(before + 4);
 });
 
 dbTest("a 200 that carries a forged verdict header still counts — only the edge's own 4xx/5xx are free", async () => {
@@ -83,10 +85,12 @@ dbTest("a request the EDGE turned away counts nothing — the customer is not bi
 
 dbTest('unmarked legacy 200/502 and an invalid marker stay free', async () => {
   const before = count();
+  const diagnosticsBefore = sandboxProxyMeteringDiagnostics().ambiguousLegacyEdgeResponses;
   expect((await hit(hostOf(sbxId), '/legacy-200')).status).toBe(200);
   expect((await hit(hostOf(sbxId), '/legacy-502')).status).toBe(502);
   expect((await hit(hostOf(sbxId), '/invalid-marker')).status).toBe(200);
   expect(count()).toBe(before);
+  expect(sandboxProxyMeteringDiagnostics().ambiguousLegacyEdgeResponses).toBe(diagnosticsBefore + 3);
 });
 
 dbTest('an edge that cannot be reached counts nothing either — the sandbox was never asked (this claim used to assert the opposite)', async () => {

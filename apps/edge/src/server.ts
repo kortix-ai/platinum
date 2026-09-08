@@ -8,7 +8,7 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { edgeVerdict, isEdgeOnlyResponseHeader, EDGE_SERVED_HEADER } from './verdict';
+import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
@@ -443,8 +443,7 @@ async function forwardViaRawSocket(opts: {
           if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
         }
         if (EDGE_HOP_BY_HOP.has(k)) continue;
-        if (isEdgeOnlyResponseHeader(k)) continue;   // the app cannot vote itself free at the meter
-        respHeaders.append(k, v);
+        appendGuestResponseHeader(respHeaders, k, v); // guest cannot forge edge protocol facts
       }
       chunked = upstreamChunked;
       if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
@@ -456,7 +455,7 @@ async function forwardViaRawSocket(opts: {
       resolved = true;
       // Only this proxy has established that the response came from the guest.
       // Strip any guest forgery above, then stamp the reserved protocol marker.
-      respHeaders.set(EDGE_SERVED_HEADER, '1');
+      stampGuestResponse(respHeaders);
       resolve(new Response(body, { status, headers: respHeaders }));
       if (!chunked && identityRemaining === 0) {
         try { bodyController?.close(); } catch {}
