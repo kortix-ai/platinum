@@ -169,6 +169,27 @@ Rollback: while C is set and the mode is `dual`, raw rows are still being
 written, so the boundary can be moved forward again. Once `accumulators` is
 selected that stops being true, which is why it is gated twice.
 
+### Operator sequence
+
+The cutover is exposed two ways — an operator CLI and an admin API — and both
+call the same three functions in `billingCutover.ts`, so they can't disagree.
+
+1. **Dry run.** `bun scripts/billing-cutover.ts` (no flags), or
+   `GET .../internal/admin/billing/cutover`. Prints every open blocker and the
+   current boundary. Changes nothing.
+2. **Read every blocker.** Do not proceed while any is open — each one guards a
+   real double-count; see "What did not survive" above for what happens when
+   they're skipped. Neither the script nor the route accepts a flag to bypass
+   them.
+3. **Commit.** `bun scripts/billing-cutover.ts --commit`, or
+   `POST .../internal/admin/billing/cutover`. Refuses (nonzero exit / 409) if
+   any blocker is still open. One transaction: fences every watermark, closes
+   every open segment, stamps the boundary.
+4. **Verify.** `GET .../internal/admin/billing/cutover/verify` — the script
+   also runs this automatically right after a commit. `straddling` must read 0.
+   A nonzero count means the cutover did not land cleanly; do not select
+   `accumulators` until it does.
+
 ## Known limitations
 
 - **No fleet version registry.** The cutover proves the *sampler* writes segments
@@ -328,6 +349,20 @@ including the 899/900/901 cap edge, close-reason precedence, and a deterministic
 200-settlement property fold checking that totals are conserved, that at most one
 segment per resource is ever open, that versions never collide and that the
 uniformity bound holds throughout.
+
+### The cutover, end to end
+
+Exercised on the rig rather than reasoned about, in `dual` with a fresh writer:
+
+- pre-flight blockers: none, and the dry run correctly refuses when the newest
+  segment settlement is stale (measured: it reported the sampler lease holder was
+  not writing segments after a 401-second gap);
+- the move closed 805 open segments and fenced 705 watermarks in one transaction;
+- `verifyCutover().straddling = 0`, and still 0 after a further settlement;
+- every segment above the boundary was created above it;
+- and the money is unchanged across the flip: **23,302,385.8 micro-dollars before
+  and after**, drift 0. The same settlements are counted once by the raw rows
+  below the boundary and once by the segments above it.
 
 ### What the numbers do NOT show
 

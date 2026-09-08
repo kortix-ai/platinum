@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
 import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
 import { JuicefsHeartbeatMetrics } from './hosts';
 import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
@@ -33,6 +33,7 @@ import { usageWindow, usageSeries } from '../usageSource';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { proveBackupObject } from '../s3';
@@ -1292,6 +1293,77 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       already_negative: negativeRows.map(shape),
       already_negative_truncated: negativeRows.length >= limit,
     });
+  })
+
+  // GET /internal/admin/billing/cutover — the pre-flight read: everything an
+  // operator needs before deciding to move billing.compact_read_from (see
+  // billingCutover.ts for why the move itself cannot go through PUT
+  // /config/:key). Read-only, safe to poll at any time.
+  .get('/billing/cutover', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const [blockers, verify] = await Promise.all([cutoverBlockers(), verifyCutover()]);
+    return c.json({
+      blockers,
+      boundary: cfgString(K.COMPACT_READ_FROM) || null,
+      verify,
+    });
+  })
+
+  // POST /internal/admin/billing/cutover — moves the boundary. One atomic
+  // transaction (fence watermarks, close open segments, stamp the boundary);
+  // see billingCutover.ts's header for why the order is the whole correctness
+  // argument. `force` is deliberately NOT accepted on this route: it would let
+  // any admin-token holder skip the invariant checks (misaligned segments,
+  // over-span billing, duplicate opens, a stale writer) with a bare JSON flag
+  // and no confirmation step, for an operation that is expensive to reverse.
+  // An operator who has actually verified a blocker is safe to override runs
+  // `bun scripts/billing-cutover.ts --commit --force` by hand, where the
+  // blockers are printed first and the flag has to be typed, not toggled.
+  .post('/billing/cutover', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
+
+    let res: Awaited<ReturnType<typeof performCutover>>;
+    try {
+      res = await performCutover(cutoverActor(actorId));
+    } catch (e: any) {
+      // performCutover only throws for blockers (see cutoverBlockers) when force
+      // is not passed — this route never passes force, so every throw here is a
+      // caller-facing refusal, not a fault. Anything else keeps its 500.
+      const m = String(e?.message ?? e);
+      if (m.startsWith('cutover refused:')) return c.json({ error: m, code: 'cutover_refused' }, 409);
+      throw e;
+    }
+
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId: null, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'billing.cutover_performed',
+      resourceType: 'config', resourceId: K.COMPACT_READ_FROM, status: 'ok',
+      metadata: {
+        boundary: res.boundary, segments_closed: res.segmentsClosed, watermarks_fenced: res.watermarksFenced,
+        actor_id: actorId, actor_role: auth.role ?? null,
+      },
+    }, { sync: true });
+
+    return c.json({
+      ok: true,
+      boundary: res.boundary,
+      segments_closed: res.segmentsClosed,
+      watermarks_fenced: res.watermarksFenced,
+    });
+  })
+
+  // GET /internal/admin/billing/cutover/verify — just the post-cutover
+  // invariant check (no segment with settled_through >= C created before C),
+  // for a monitor that wants to poll this alone without paying for
+  // cutoverBlockers()'s heavier queries.
+  .get('/billing/cutover/verify', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    return c.json(await verifyCutover());
   })
 
   // ── finance: pricing-vs-competitor + profitability P&L. Read-only model — joins
