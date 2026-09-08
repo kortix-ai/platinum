@@ -943,6 +943,9 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
 export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   const lim = Math.min(Math.max(1, limit), 1000);
+  // Read one extra group so callers can say that a bounded response is partial
+  // instead of presenting the first page as the organisation's whole history.
+  // The extra row is never returned, keeping the public limit exact.
   // LEFT JOIN sandboxes for the human display name. LEFT (not INNER) because
   // billing rows outlive their sandbox — the reconciler hard-deletes sandbox
   // rows ~30d after soft-delete while these usage rows stay for audit, so
@@ -965,11 +968,13 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
        AND be.ts >= ${since.toISOString()}::timestamptz
      GROUP BY be.sandbox_id, s.name
      ORDER BY micros DESC
-     LIMIT ${lim}
+     LIMIT ${lim + 1}
   `);
+  const truncated = (rows as any[]).length > lim;
   return {
     since: since.toISOString(),
-    by_sandbox: (rows as any[]).map((r) => ({
+    truncated,
+    by_sandbox: (rows as any[]).slice(0, lim).map((r) => ({
       sandbox_id: r.sandbox_id,
       sandbox_name: r.sandbox_name ?? null,
       cpu_seconds: Number(r.cpu_seconds),
