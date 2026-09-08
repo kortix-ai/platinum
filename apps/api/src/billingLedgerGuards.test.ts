@@ -92,3 +92,21 @@ test('every declared guard names what it protects and how it fails', () => {
   expect(ledger.map((g) => g.index).sort()).toEqual(
     ['credit_ledger_idempotency_key_key', 'credit_ledger_stripe_event_id_key']);
 });
+
+// The harness says it once, up front, so the person who runs any other suite
+// against a half-migrated database gets a diagnosis instead of a cryptic
+// `Expected: false / Received: true` three files away. Two people lost an
+// afternoon to that before it existed.
+test('the integration harness warns when the money path has no replay protection', async () => {
+  const src = await Bun.file(new URL('./test/integration.ts', import.meta.url)).text();
+  expect(src).toContain('credit_ledger_idempotency_key_key');
+  expect(src).toContain('indisready');           // presence is not the question
+  expect(src).toContain('migrations/*.sql');     // and it names the fix
+  // A warning, never a throw: the harness is loaded by every int suite, most of
+  // which never touch money.
+  const fn = src.slice(src.indexOf('async function warnIfMoneyPathUnprotected'));
+  const body = fn.slice(0, fn.indexOf('\n}\n') + 3);
+  expect(body).toContain('console.warn');
+  expect(/\bthrow\b/.test(body), 'the harness must not fail suites over a local database state').toBe(false);
+  expect(body).toContain('catch');
+});
