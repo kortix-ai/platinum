@@ -322,6 +322,49 @@ Stated plainly, because a clean test run is not a proof of any of these.
 
 ---
 
+## 7a. What was proven on real hardware
+
+A microVM on a live Linux host (Cloud Hypervisor on KVM), driven by an isolated
+control plane against its own database. Template built ON the host from
+`python:3.12-slim` via podman; the guest answered `exec` over the vsock RPC and
+returned the marker file the build step wrote, so the thing being metered was a
+real guest, not a row.
+
+**Uptime metering, four cycles.** Each 60s cycle billed exactly 60 cpu-seconds
+and 30 GiB-seconds (`round(60 * 512 / 1024)`). Over the run, wall-clock 193s
+against billed 193s — no drift in either direction.
+
+**Stop flush.** Watermark 18:26:03.425, stop at 18:26:36.54, residual 33s; the
+flush row billed cpu 33 and ram_gib 17 (`round(33 * 512 / 1024)`). Across the
+whole first life, 287s wall against 286s billed: exactly one second lost to the
+`floor` at the first partial sample. Customer-favourable and documented, not a
+defect.
+
+**Resume.** Stopped 18:26:36, restarted 18:27:07, first sample 18:28:03 billed
+55s — measured from `started_at`, not 87s from the stop. The stopped gap is not
+billed for compute.
+
+**Enforcement.** With the flag on, the debit matched the rows to the micro-dollar
+on every cycle: 55x10 + 28x4 = 662 debited 662; 60x10 + 30x4 = 720 debited 720.
+
+**Terminal flush.** Delete at 18:29:41, watermark finalized 18:29:40.83, flush row
+cpu 37 and ram_gib 19, debit 446 = 37x10 + 19x4. Exactly one flush ledger row, and
+the Cloud Hypervisor process was gone from the host.
+
+**Whole-run invariants.** 438 cpu-seconds and 221 GiB-seconds over 18 uptime rows
+across two sandboxes. Metered-while-enforced 7198 micro-dollars, debited 7198 —
+exact equality. Zero duplicate (ts, size_class) rows, so no interval settled
+twice. Zero accrual findings from the reconciler. The 9436 micro-dollars metered
+BEFORE enforcement was switched on stayed correctly un-debited, and the
+reconciler did not report it — which is the deliberate exemption, working.
+
+**Request metering, the negative half.** Five requests that reached the preview
+gateway but could not reach the guest returned 502 and moved the meter by ZERO.
+A failed guest connection is not billed. The positive half could not be driven on
+this rig: the edge proxy is not running on that host, and standing one up would
+have meant exposing the control plane's database to it. It stays covered by the
+local chain tests that run a real edge and a real guest server in-process.
+
 ## 8. Owed before this is production-ready
 
 - Representative-load measurement: settlement latency, connection pressure, row
