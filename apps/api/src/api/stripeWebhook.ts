@@ -84,8 +84,10 @@ export const MONEY_EVENTS: ReadonlySet<string> = new Set([
 const PERMANENT_PG_CODES = new Set(['23503', '22P02', '22001']);
 function isPermanent(err: any): boolean {
   // An unattributable clawback is explicitly NOT permanent — the whole point is
-  // that Stripe retries until the purchase grant it reverses has landed.
-  if (err?.name === 'UnresolvedChargeError') return false;
+  // that Stripe retries until the purchase grant it reverses has landed. Same for
+  // a refund that arrived BEFORE its grant: acking it would drop the clawback for
+  // ever, which was measured costing a customer's refund on a live rig.
+  if (err?.name === 'UnresolvedChargeError' || err?.name === 'GrantNotYetAppliedError') return false;
   const code = err?.code ?? err?.cause?.code;
   if (code && PERMANENT_PG_CODES.has(code)) return true;
   const msg = String(err?.message ?? '');

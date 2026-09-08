@@ -381,6 +381,64 @@ test('a charge that granted NOTHING is not clawed back at all, and is audited', 
   expect(state.audits.map((a: any) => a.action)).toContain('billing.refund_nothing_granted');
 });
 
+// THE GAP THE HEADER CLAIMED WAS CLOSED AND WAS NOT. The test above covers a
+// charge that granted nothing AND NEVER WILL — unusable metadata, a mismatch we
+// refused, a clawback that already landed. Acking those is right. It does not
+// cover the refund that merely OVERTOOK its own grant, which resolves fine,
+// finds granted == 0, and used to ack 200 — after which Stripe never redelivers
+// and the grant lands unopposed.
+//
+// MEASURED end to end on a live control plane with real test-mode events before
+// this was fixed: pay $5, refund it, deliver refund.created before
+// checkout.session.completed. The refund acked "nothing to claw back", the grant
+// then applied, and the org finished +$5.00 in credit for money that had already
+// gone back to the customer's card. The audit row said status=error and nothing
+// acted on it. After the fix the same sequence returns 500, and once the grant
+// has landed the redelivery claws it back to net zero.
+test('a refund that OVERTOOK its grant throws so Stripe redelivers, and does not ack', async () => {
+  resolvableViaLedger();
+  state.granted = 0;
+  for (const pending of ['quoted', 'paid']) {
+    state.audits = [];
+    state.adjustCalls = [];
+    state.sessionList = async () => ({ data: [{ id: 'cs_1' }] });
+    state.order = { id: 'bo_1', orgId: 'org_a', stripeSessionId: 'cs_1', state: pending,
+                    quotedChargeCents: 500, quotedCreditMicros: 5_000_000, currency: 'usd' };
+    await expect(handleRefund(refundEvent())).rejects.toThrow(/arrived before its grant/);
+    expect(state.adjustCalls, `${pending}: nothing may move`).toHaveLength(0);
+    // Audited under its OWN action, so an operator can tell "we will retry this"
+    // from "we gave up on this".
+    expect(state.audits.map((a: any) => a.action)).toContain('billing.refund_before_grant');
+    expect(state.audits.map((a: any) => a.action)).not.toContain('billing.refund_nothing_granted');
+  }
+});
+
+test('an order that is already settled still acks — retrying could never change the answer', async () => {
+  resolvableViaLedger();
+  state.granted = 0;
+  for (const settled of ['granted', 'refunded', 'canceled', 'expired']) {
+    state.audits = [];
+    state.sessionList = async () => ({ data: [{ id: 'cs_1' }] });
+    state.order = { id: 'bo_1', orgId: 'org_a', stripeSessionId: 'cs_1', state: settled,
+                    quotedChargeCents: 500, quotedCreditMicros: 5_000_000, currency: 'usd' };
+    await handleRefund(refundEvent());                       // must NOT throw
+    expect(state.audits.map((a: any) => a.action),
+      `${settled} must ack`).toContain('billing.refund_nothing_granted');
+  }
+  state.order = null;
+  state.sessionList = undefined;
+});
+
+test('the webhook treats a refund-before-grant as TRANSIENT, so it becomes a 5xx', async () => {
+  // isPermanent() decides 200-and-drop vs 5xx-and-retry. A new error class that
+  // it does not know about would default to transient today, but that is an
+  // accident of the default rather than a decision — pin it.
+  const src = await Bun.file(new URL('./api/stripeWebhook.ts', import.meta.url)).text();
+  expect(src).toContain("err?.name === 'GrantNotYetAppliedError'");
+  const fn = src.slice(src.indexOf('function isPermanent'));
+  expect(fn.slice(0, fn.indexOf('\n}\n'))).toContain('return false');
+});
+
 test('a REDELIVERY of an already-applied clawback is silent, not a "nothing granted" alarm', async () => {
   resolvableViaLedger();
   state.granted = 0;                       // fully reversed by the first delivery

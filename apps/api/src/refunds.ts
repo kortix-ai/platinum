@@ -62,6 +62,32 @@ import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState
  * Thrown when a refund/dispute cannot be attributed to an org. The webhook lets
  * this escape so Hono renders a 500 and Stripe retries — never ack-and-forget.
  */
+/**
+ * The refund resolved to an org, but the purchase it reverses has not been
+ * granted YET. Distinct from UnresolvedChargeError (which means we cannot tell
+ * WHOSE money this is) and, like it, deliberately NOT permanent: the webhook
+ * rethrows, Stripe redelivers, and by then the grant has landed.
+ *
+ * WHY THIS EXISTS. Webhook order is not guaranteed, and a refund really does
+ * overtake its own purchase. The `clawback <= 0` branch below used to ack that
+ * case 200 with an audit row, which drops the clawback for ever because Stripe
+ * never redelivers a 200. MEASURED end to end on a live control plane against
+ * real test-mode events: pay $5, refund it, deliver refund.created BEFORE
+ * checkout.session.completed — the refund acked "nothing to claw back", the
+ * grant then landed unopposed, and the org finished +$5.00 in credit for money
+ * that had already gone back to the card. The audit row said status=error and
+ * nothing acted on it.
+ */
+export class GrantNotYetAppliedError extends Error {
+  readonly refundId: string;
+  constructor(refundId: string, paymentIntentId: string | null, orderState: string) {
+    super(`refund ${refundId} arrived before its grant (pi=${paymentIntentId ?? '-'}, order state=${orderState}) `
+      + '— returning 5xx so Stripe redelivers once the purchase has been applied');
+    this.name = 'GrantNotYetAppliedError';
+    this.refundId = refundId;
+  }
+}
+
 export class UnresolvedChargeError extends Error {
   readonly chargeId: string | null;
   readonly paymentIntentId: string | null;
@@ -368,6 +394,30 @@ export async function handleRefund(event: any): Promise<void> {
     if (await alreadyApplied(`refund:${refundId}`)) {
       console.log(`[refunds] ${refundId}: clawback already applied — redelivery, nothing to do`);
       return;
+    }
+    // IS THE GRANT MERELY LATE? Two very different situations end up here with
+    // clawback == 0, and acking both is what loses money:
+    //   - nothing was granted and nothing ever will be (unusable metadata, an
+    //     order/amount mismatch we correctly refused, a clawback that already
+    //     landed). Acking is right; retrying could never change the answer.
+    //   - the purchase simply has not been applied yet, because this refund
+    //     overtook it. Acking drops the clawback for ever.
+    // The order state tells them apart: a quoted/paid order is one we still owe
+    // a grant for, so refuse to ack and let Stripe's ladder bring the refund
+    // back after the grant lands.
+    const pendingGrant = res.order && (res.order.state === 'quoted' || res.order.state === 'paid');
+    if (pendingGrant) {
+      await billingAudit({
+        orgId: res.orgId, action: 'billing.refund_before_grant', resourceType: 'refund',
+        resourceId: refundId,
+        metadata: {
+          refundMicros: amountMicros, paymentIntent: res.paymentIntentId,
+          session: res.sessionId, orderId: res.orderId, orderState: res.order!.state,
+          event: event.id,
+        },
+        status: 'error',
+      });
+      throw new GrantNotYetAppliedError(refundId, res.paymentIntentId, res.order!.state);
     }
     console.warn(
       `[refunds] ${refundId}: nothing to claw back (net granted=${granted}µ$ for ` +
