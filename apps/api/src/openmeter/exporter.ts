@@ -5,7 +5,7 @@
 // enforcement decision, and an aggregator outage must never change what
 // Platinum charges.
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { cfgBool, cfgNumber, K } from '../config';
 import { setBacklogEstimate } from './capture';
 
@@ -57,6 +57,15 @@ export function classify(status: number, retryAfter: string | null): SendOutcome
   return { kind: 'unknown', detail: `http ${status}` };
 }
 
+/** Bind an id list as a real parameter list.
+ *
+ * `= ANY(${ids})` looks right and is not: a JS array reaches the driver as one
+ * scalar and Postgres rejects it as a malformed array literal, which only shows
+ * up on the paths that batch ids -- exactly the outage and retry paths. */
+function idList(ids: string[]): SQL {
+  return sql.join(ids.map(id => sql`${id}`), sql`, `);
+}
+
 export function backoffMs(attempt: number): number {
   const base = Math.min(BACKOFF_CAP_MS, 1000 * 2 ** Math.min(attempt, 9));
   // Jitter, so a fleet that failed together does not retry together.
@@ -84,7 +93,12 @@ export async function claimBatch(deps: ExporterDeps, owner: string, limit: numbe
        WHERE (state = 'pending' AND available_at <= now())
           OR (state = 'delivering' AND lease_expires_at < now())
     ), fair AS (
-      SELECT id FROM due ORDER BY rn, available_at, created_at LIMIT ${limit}
+      -- SKIP LOCKED, not a plain lock: a second exporter must move on to other
+      -- work rather than block behind the first and then re-evaluate onto the
+      -- same rows. Blue-green rollout runs two control planes at once.
+      SELECT id FROM billing_usage_outbox
+       WHERE id IN (SELECT id FROM due ORDER BY rn, available_at, created_at LIMIT ${limit})
+       FOR UPDATE SKIP LOCKED
     )
     UPDATE billing_usage_outbox o
        SET state = 'delivering', lease_owner = ${owner},
@@ -129,7 +143,7 @@ export async function markDelivered(deps: ExporterDeps, owner: string, ids: stri
   const r: any = await deps.db.execute(sql`UPDATE billing_usage_outbox
     SET state = 'delivered', delivered_at = now(), lease_owner = NULL,
         lease_expires_at = NULL, last_error = NULL, updated_at = now()
-    WHERE id = ANY(${ids}) AND lease_owner = ${owner} AND state = 'delivering'`);
+    WHERE id IN (${idList(ids)}) AND lease_owner = ${owner} AND state = 'delivering'`);
   return r?.count ?? r?.rowCount ?? 0;
 }
 
@@ -144,7 +158,7 @@ export async function releaseUnknown(deps: ExporterDeps, owner: string, ids: str
         last_error = ${detail.slice(0, 500)},
         available_at = now() + ${backoffMs(attempt) / 1000} * interval '1 second',
         updated_at = now()
-    WHERE id = ANY(${ids}) AND lease_owner = ${owner}`);
+    WHERE id IN (${idList(ids)}) AND lease_owner = ${owner}`);
 }
 
 /** A payload the aggregator will never accept. Retained and replayable; never
