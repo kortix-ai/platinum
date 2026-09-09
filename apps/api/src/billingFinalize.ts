@@ -35,8 +35,7 @@
 // with it does not belong outside this transaction.
 
 import { db } from './db/client';
-import { planSegments, settlementsFromRows, type OpenSegment } from './billingSegments';
-import { compactReadFrom } from './usageSource';
+import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
 import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
@@ -312,9 +311,18 @@ export async function finalizeInterval(args: {
     // neither sink. billingWriteMode.test.ts asserts the call count for exactly
     // this reason, and caught it when the segment read added a second one.
     const sinks = billingSinks();
-    const boundaryRaw = compactReadFrom();
-    const boundaryMs = boundaryRaw && Number.isFinite(Date.parse(boundaryRaw))
-      ? Date.parse(boundaryRaw) : null;
+    // Read from the database inside this transaction, never from the config
+    // cache. loadConfig keeps the last-known map when a refresh fails, so a
+    // process with a wedged refresh would otherwise hold a stale boundary
+    // indefinitely and extend a segment across one it has never heard of. The
+    // flush is the likelier offender of the two writers: it runs on whichever
+    // process served the request, not on the single sampler leader.
+    let boundaryMs: number | null = null;
+    if (sinks.accumulators) {
+      const [b] = await tx.execute(sql`
+        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as any[];
+      boundaryMs = parseBoundaryText(b?.txt);
+    }
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
     // top of the CAS below: it serializes two terminal flushes racing each other
     // (double DELETE, reaper vs user stop) so the loser sees the advanced value.

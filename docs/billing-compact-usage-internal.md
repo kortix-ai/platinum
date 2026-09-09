@@ -192,20 +192,29 @@ call the same three functions in `billingCutover.ts`, so they can't disagree.
 
 ## Known limitations
 
-- **Fleet readiness is measured, not assumed — but only for processes that have
-  actually settled.** Every settlement that writes segments stamps
-  `sandbox_billing_watermark.seg_writer_at` on the same compare-and-swap that
-  advances the watermark. A build without the writer advances `updated_at` and
-  leaves the stamp behind, so `updated_at > seg_writer_at` identifies a watermark
-  last settled by a control plane that does not write segments, and the cutover
-  refuses while any such settlement has happened in the last 30 minutes.
+- **Fleet readiness rests on append-only evidence, not on a mutable stamp.**
+  `sandbox_billing_watermark.seg_writer_at` is stamped by every settlement that
+  writes segments, and it is necessary but badly insufficient on its own, in two
+  ways that each hide exactly the case it exists to catch. It is **overwritten**:
+  one mutable column on a row rewritten every settlement, so an older process's
+  flush at T is erased when the sampler settles that sandbox at T+60s — real
+  retention is about a minute, not the window length. And it is **excluded**: a
+  check scoped to `finalized_at IS NULL` drops the terminal flush, which is the
+  path most likely to run somewhere other than the sampler leader.
 
-  This closes the reader-cutover hole (an older process in `dual` writing raw
-  rows that nobody counts above the boundary) but it is **evidence, not proof**:
-  it can only see processes that settled during the window. A process that is up,
-  old, and idle is invisible to it. The operator sequence is still finish the
-  rollout, drain, then check. The `accumulators` refusal keeps its additional
-  deploy-window age check on top.
+  So the gate is coverage of `billing_events`, which is append-only: in `dual`
+  every settlement writes rows AND a segment spanning the instant those rows
+  carry, so an uptime row with no segment covering its own `ts` is durable proof
+  that a process without the writer is still settling. The coverage test is
+  **strict** on `started_at` — a genuine settlement's segment always begins
+  strictly before its rows' `ts`, while the settlement following an orphaned one
+  begins exactly at it, so a non-strict test would let that later span
+  retroactively hide the orphan.
+
+  It remains **evidence, not proof**: it can only see processes that actually
+  settled. A process that is up, old and idle is invisible to it. The operator
+  sequence is still finish the rollout, drain, then check, and the
+  `accumulators` refusal keeps its additional deploy-window age check on top.
 - **A single settlement may straddle the boundary, and is isolated when it does.**
   The interval that was open when the boundary arrived is opened and closed by
   that one settlement, exactly as a capped one is. It is counted once (its raw
@@ -332,6 +341,26 @@ Two further hardenings came out of the same review: the flush now fences on
 `billed_through`, so a flush that read its anchors beforehand would otherwise
 still win), and the boundary is set a short way in the FUTURE so every process
 has refreshed its config before any settlement can reach it.
+
+A follow-up review found the two above were still reachable:
+
+- **Readiness evidence was overwritten and excluded** — the mutable-stamp problem
+  described in the limitations. Replaced with the append-only coverage gate.
+- **The boundary could be stale beyond any lead time.** `loadConfig` deliberately
+  swallows a failed refresh and keeps the last-known map, so a process whose
+  refresh is wedged holds a stale boundary *indefinitely* and the two-minute lead
+  protects nothing. **Both writers now read the boundary from the database**, in
+  the same snapshot as the settlement they are about to make: the sampler as a
+  subquery on its candidate scan, the flush inside its own transaction. Staleness
+  is unrepresentable rather than unlikely. Readers may keep the cache — a stale
+  reader reports a consistent older split; a stale writer corrupts the record.
+
+  A related fail-open went with it: an unparseable boundary was read as *no*
+  boundary. It now throws, which defers the batch. That matters because
+  `app_config.value` is jsonb and the extracted text is bare or quoted depending
+  on which driver wrote it — drizzle binds the parameter as text, `postgres.js`
+  JSON-encodes it a second time. Both encodings are accepted; neither is guessed
+  at.
 
 ## Test evidence
 

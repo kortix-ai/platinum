@@ -18,7 +18,7 @@ import { flushRequestUsage } from './requestMeter';
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries, compactReadFrom } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K } from './config';
@@ -313,7 +313,8 @@ async function debitCredits(
 export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
 import { deltaFor, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
          type SandboxDelta } from './billingAccumulator';
-import { planSegments, settlementsFromRows, type SegmentPlan, type OpenSegment } from './billingSegments';
+import { planSegments, settlementsFromRows, parseBoundaryText,
+         type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, computeSampleSecs, num,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
@@ -552,11 +553,25 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
            WHERE g.sandbox_id = s.id AND g.ended_at IS NULL
         ) seg ON true` : sql``;
   const segRead = sinks.accumulators ? sql`seg.segs AS open_segs,` : sql``;
-  // ONE boundary read for the whole cycle, from the same config generation as
-  // the sinks. A settlement that observed two different boundaries could open a
-  // segment against one and extend it against the other.
-  const boundaryRaw = compactReadFrom();
-  const boundaryMs = boundaryRaw ? Date.parse(boundaryRaw) : null;
+  // THE BOUNDARY IS READ FROM THE DATABASE, NOT FROM THE CONFIG CACHE.
+  //
+  // The cache is refreshed on a timer, and loadConfig SWALLOWS a failed refresh
+  // and keeps the last-known map -- deliberately, so a database blip cannot
+  // reconfigure a live fleet. The consequence here is that a process whose
+  // refresh is wedged holds a stale boundary FOREVER, and no amount of lead time
+  // before the boundary fixes that. Such a process would extend a segment
+  // straight across a boundary it has never heard of, and the lower half of that
+  // span is then counted as raw rows AND inside the segment.
+  //
+  // So the writer asks the database, in the same statement and therefore the
+  // same snapshot as the candidates it is about to settle. It costs one
+  // uncorrelated subquery per batch, and it makes staleness unrepresentable
+  // rather than merely unlikely. Readers may keep using the cache: a reader with
+  // a stale boundary reports a consistent older split, which is wrong-ish; a
+  // writer with one corrupts the record.
+  const segBoundary = sinks.accumulators
+    ? sql`(SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt,`
+    : sql``;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
   // not live, a per-minute accounting loop over usage nobody is charged for is
@@ -594,7 +609,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
              -- a segment close moves open_* WITHOUT moving billed_through, so
              -- billed_through alone stops being a sufficient fence.
              w.open_ver               AS open_ver,
-             ${segRead}
+             ${segRead}${segBoundary}
              now()                    AS sampled_at
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
@@ -610,6 +625,10 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
     if (found.length === 0) break;
     cursor = found[found.length - 1].id;
     candidates += found.length;
+
+    // From the query above, so it is the database's answer at the instant these
+    // candidates were read -- never this process's cached idea of it.
+    const boundaryMs = parseBoundaryText(found[0]?.boundary_txt);
 
     const pending: SampleRow[] = [];
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a
@@ -846,7 +865,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                 }),
                 billable: ctx.billable,
                 newOpenVer: wonVer.get(id) ?? 0,
-                boundaryMs: Number.isFinite(boundaryMs as number) ? boundaryMs : null,
+                boundaryMs,
               }));
             }
             await applySegmentPlans(tx, plans);

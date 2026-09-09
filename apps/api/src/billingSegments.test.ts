@@ -8,6 +8,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
   segmentVersionFor, closeReasonFor, planSegments, settlementsFromRows,
+  parseBoundaryText,
   type OpenSegment, type ResourceSettlement, type CloseReason,
 } from './billingSegments';
 import { MAX_SAMPLE_SECS } from './billingMeter';
@@ -940,5 +941,34 @@ describe('closeReasonFor: the coverage boundary is a hard cut', () => {
     // row now holds settlements from both sides.
     expect(plan.open[0].startedAtMs).toBe(s.fromMs);
     expect(plan.open[0].settledThroughMs).toBe(s.toMs);
+  });
+});
+
+describe('parseBoundaryText: an unreadable boundary must refuse, never read as absent', () => {
+  test('unset reads as no boundary', () => {
+    expect(parseBoundaryText(null)).toBeNull();
+    expect(parseBoundaryText('')).toBeNull();
+    expect(parseBoundaryText('   ')).toBeNull();
+  });
+
+  test('accepts both jsonb encodings this repo actually produces', () => {
+    const ms = Date.UTC(2026, 8, 9);
+    // drizzle binds the parameter as text and the cast yields a jsonb string,
+    // so `value #>> \'{}\'` extracts it bare.
+    expect(parseBoundaryText('2026-09-09T00:00:00.000Z')).toBe(ms);
+    // postgres.js infers jsonb from the cast and JSON-encodes the string AGAIN,
+    // so the extraction still carries its quotes. Both appear in this repo.
+    expect(parseBoundaryText('"2026-09-09T00:00:00.000Z"')).toBe(ms);
+  });
+
+  test('THROWS on a value it cannot parse, rather than returning null', () => {
+    // This is the whole point. Returning null would be a fail-open: the writer
+    // would go on extending segments across a boundary that is really set, and
+    // every second below it would be counted as raw rows AND inside a segment.
+    // Throwing defers the batch, which the settlement path already treats as
+    // "billed next cycle".
+    for (const bad of ['not-a-date', '""', '"nope"', '2026-13-45T99:99:99Z']) {
+      expect(() => parseBoundaryText(bad)).toThrow(/unparseable compact-read boundary/);
+    }
   });
 });

@@ -138,6 +138,37 @@ export type SegmentPlan = { accumulate: AccumulateOp[]; close: CloseOp[]; open: 
 export const EMPTY_PLAN: SegmentPlan = Object.freeze({ accumulate: [], close: [], open: [] });
 
 /**
+ * The coverage boundary as the WRITER must read it: from the database, strictly.
+ *
+ * The critical property is that an unparseable value REFUSES rather than reading
+ * as "no boundary". Treating it as absent is a fail-open: the writer would go on
+ * extending segments across a boundary that is really set, and the seconds below
+ * it would be counted as raw rows and inside the segment both. Throwing defers
+ * the batch, which the settlement path already handles as "billed next cycle".
+ *
+ * The quote-stripping is not cosmetic. `app_config.value` is jsonb, and whether
+ * `value #>> '{}'` yields a bare string depends on how the writer encoded it:
+ * drizzle binds the parameter as text and the cast produces a jsonb string,
+ * while postgres.js infers jsonb from the cast and JSON-encodes the JS string
+ * again, storing a DOUBLE-encoded value whose extraction still carries its
+ * quotes. Both appear in this repo. Accepting either is right; silently
+ * accepting neither is what would corrupt the record.
+ */
+export function parseBoundaryText(raw: unknown): number | null {
+  const txt = raw == null ? '' : String(raw).trim();
+  if (txt === '') return null;
+  const unquoted = txt.length >= 2 && txt.startsWith('"') && txt.endsWith('"')
+    ? txt.slice(1, -1) : txt;
+  const ms = Date.parse(unquoted);
+  if (!Number.isFinite(ms)) {
+    throw new Error(
+      `billing: refusing to settle segments against an unparseable compact-read boundary ${JSON.stringify(txt)}; ` +
+      'reading it as "no boundary" would let a segment span it and double-count everything below it');
+  }
+  return ms;
+}
+
+/**
  * Segment version, DERIVED FROM THE WATERMARK FENCE rather than from MAX()+1.
  *
  * A settlement bumps `open_ver` exactly once, inside the compare-and-swap it had

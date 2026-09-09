@@ -38,6 +38,13 @@ test('no module aggregates billing_events directly except the source itself', as
     // agree unconditionally -- the check would pass precisely when it matters
     // least, and the cutover gate would be vacuous.
     'billingReconcile.ts',
+    // The cutover's readiness gate, for the same reason: it asks whether every
+    // metered row has a segment covering it, which is a question about the RAW
+    // table and cannot be asked through a seam that already unions the two
+    // representations together. Routed through the seam it would compare the
+    // seam to itself and pass unconditionally, at exactly the moment that
+    // matters most.
+    'billingCutover.ts',
   ]);
   const offenders: string[] = [];
   // Prose must never trip this: "Sourced from billing_events" in a comment is

@@ -32,6 +32,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
+import { lit } from './billingAccumulator';
 
 export type CutoverBlocker = { code: string; detail: string };
 
@@ -87,30 +88,23 @@ export async function cutoverBlockers(ex: { execute: (q: any) => Promise<any> } 
   if (running > 0 && staleMs > 5 * 60_000) {
     out.push({ code: 'writer_stale', detail: `${running} sandbox(es) are running but the newest segment settlement is ${Number.isFinite(lastSettled) ? `${Math.round(staleMs / 1000)}s old` : 'absent'}; the process holding the sampler lease is not writing segments` });
   }
-  // FLEET READINESS, not "a writer is alive".
-  //
-  // Recent segments prove the process holding the SAMPLER lease writes them.
-  // They prove nothing about the stop and delete flushes, which run on
-  // whichever process served the request. That distinction is not academic:
-  // the moment the boundary is set, readers ignore raw uptime rows above it, so
-  // an older process still settling in 'dual' writes rows that nobody counts
-  // while its wallet is still debited. The 'accumulators' gate is too late to
-  // catch this -- the damage starts at the cutover.
-  //
-  // Every settlement that writes segments stamps seg_writer_at on the same
-  // compare-and-swap that advances the watermark. A build without the writer
-  // advances updated_at and leaves the stamp behind, so a row whose updated_at
-  // is newer than its seg_writer_at was last settled by a process that does not
-  // write segments.
+  // FLEET READINESS, and it must rest on evidence that CANNOT BE ERASED.
+  // See uncoveredMeteredRows below for why the obvious signal is not enough.
+  const gap = await uncoveredMeteredRows(ex);
+  if (gap.count > 0) {
+    out.push({ code: 'writer_not_upgraded', detail: `${gap.count} metered row(s) in the readiness window have no segment covering them (newest ${gap.newest}); a control plane that does not write segments is still settling, and once the boundary is set its rows would be counted by neither representation. Finish the rollout and drain older processes, then re-check` });
+  }
+
+  // The mutable stamp, kept only for what it can still see: a settlement so
+  // recent that nothing has overwritten it yet. Never a substitute for the
+  // check above -- reported separately so the two are not confused.
   const [stale] = await ex.execute(sql`
-    SELECT count(*)::int AS n,
-           max(updated_at)::text AS newest
+    SELECT count(*)::int AS n, max(updated_at)::text AS newest
       FROM sandbox_billing_watermark
-     WHERE finalized_at IS NULL
-       AND updated_at > now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}
+     WHERE updated_at > now() - interval '5 minutes'
        AND (seg_writer_at IS NULL OR updated_at > seg_writer_at + interval '5 seconds')`) as any[];
   if (Number(stale?.n ?? 0) > 0) {
-    out.push({ code: 'writer_not_upgraded', detail: `${stale.n} watermark(s) were last settled by a control plane that does not write segments (newest ${stale.newest}); those settlements would be counted by neither representation once the boundary is set. Finish the rollout and drain older processes, then re-check` });
+    out.push({ code: 'writer_stamp_missing', detail: `${stale.n} watermark(s) were settled in the last 5 minutes without the segment-writer stamp (newest ${stale.newest})` });
   }
 
   if (Number(live?.segs ?? 0) === 0) {
@@ -133,6 +127,71 @@ export async function cutoverBlockers(ex: { execute: (q: any) => Promise<any> } 
   if (Number(inv?.dup_open ?? 0) > 0) out.push({ code: 'duplicate_open', detail: `${inv.dup_open} (sandbox, resource) pair(s) have more than one open segment` });
 
   return out;
+}
+
+/**
+ * Metered rows with no segment covering them: durable proof that a control plane
+ * which does not write segments is still settling.
+ *
+ * WHY NOT THE OBVIOUS SIGNAL. `sandbox_billing_watermark.seg_writer_at` is
+ * stamped by every settlement that writes segments, so a missing stamp looks
+ * like the answer. It is not, in two ways that both hide precisely the case it
+ * exists to catch:
+ *
+ *   OVERWRITTEN. It is one mutable column on a row rewritten by every
+ *   settlement. An older process flushes a stop at T and leaves the stamp
+ *   behind; the sampler settles that same sandbox at T+60s and stamps it. The
+ *   evidence is gone after ONE CYCLE, so a 30-minute window is fiction -- real
+ *   retention is about a minute, and on a busy fleet essentially every
+ *   old-writer settlement is erased before anyone looks.
+ *
+ *   EXCLUDED. Scoping to `finalized_at IS NULL` drops the terminal flush
+ *   entirely, and the delete path is the one MOST likely to run somewhere other
+ *   than the sampler leader. An older process deleting sandboxes would be
+ *   invisible by construction.
+ *
+ * `billing_events` is append-only: nothing rewrites a row and a delete does not
+ * remove one. In `dual` every settlement writes rows AND a segment spanning the
+ * instant those rows carry, so an uptime row with no segment covering its own
+ * `ts` is evidence that outlives both problems.
+ *
+ * `sandboxIds` scopes the check; the cutover uses it unscoped, and tests use it
+ * to assert on their OWN evidence rather than on a fleet-wide count that other
+ * activity could satisfy.
+ */
+export async function uncoveredMeteredRows(
+  ex: { execute: (q: any) => Promise<any> } = db,
+  opts: { sandboxIds?: readonly string[] } = {},
+): Promise<{ count: number; newest: string | null }> {
+  // An inlined, VALIDATED IN list rather than `= ANY(${ids})`: drizzle binds a JS
+  // array as a single text parameter, which Postgres then rejects as a malformed
+  // array literal. Same reason and same `lit()` the segment writer uses.
+  const scope = opts.sandboxIds && opts.sandboxIds.length > 0
+    ? sql` AND be.sandbox_id IN (${sql.raw(opts.sandboxIds.map(lit).join(','))})`
+    : sql``;
+  const [r] = await ex.execute(sql`
+    WITH dual_start AS (SELECT min(created_at) AS t FROM billing_usage_segments)
+    SELECT count(*)::int AS n, max(be.ts)::text AS newest
+      FROM billing_events be, dual_start d
+     WHERE be.event_type = 'sandbox.uptime'
+       AND be.ts > GREATEST(now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}, d.t)${scope}
+       AND NOT EXISTS (
+         SELECT 1 FROM billing_usage_segments g
+          WHERE g.sandbox_id = be.sandbox_id
+            AND g.bill_state = CASE WHEN be.size_class = 'storage' THEN 'storage' ELSE 'compute' END
+            -- STRICTLY before, and that is the whole discriminator.
+            --
+            -- A genuine settlement bills a nonzero interval, so its segment's
+            -- started_at is always strictly below the ts its rows carry. When
+            -- an OLD process settles at T, the next healthy settlement starts
+            -- from T -- its segment's started_at is exactly T -- and a
+            -- non-strict test would let that later, wider span retroactively
+            -- "cover" the orphaned row, hiding the very settlement being looked
+            -- for. Measured: with a non-strict test the check reported zero
+            -- uncovered rows one cycle after the very settlement it exists to catch.
+            AND g.started_at < be.ts
+            AND COALESCE(g.ended_at, g.settled_through) >= be.ts)`) as any[];
+  return { count: Number(r?.n ?? 0), newest: r?.newest ?? null };
 }
 
 export type CutoverResult = {
