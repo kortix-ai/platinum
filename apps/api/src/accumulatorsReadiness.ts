@@ -56,13 +56,48 @@ export const FENCE_TRIGGER = 'trg_billing_refuse_unstamped_settlement';
 export type Ex = { execute: (q: any) => Promise<any> };
 
 export type ReadinessCode =
-  | 'fence_armed' | 'fence_live' | 'writer_fenced' | 'stamping';
+  | 'boundary_reached' | 'fence_armed' | 'fence_live' | 'writer_fenced' | 'stamping';
 
 export interface ReadinessCheck {
   code: ReadinessCode;
   ok: boolean;
   /** Actionable on failure: what is wrong AND what to do about it. */
   detail: string;
+}
+
+/**
+ * G0. THE BOUNDARY HAS TO HAVE ARRIVED, and this one was hidden by the timer
+ * rather than checked by it.
+ *
+ * The cutover does not stamp C at the current instant -- it stamps
+ * clock_timestamp() + BOUNDARY_LEAD_MS, 120 seconds ahead, so that settlements
+ * already in flight land unambiguously on the old side of the cut. Readers then
+ * count raw rows only BELOW C and segments only ABOVE it.
+ *
+ * So activating while now() < C switches the raw rows off while the readers are
+ * still on the raw side: every segment settled in [activation, C) is below the
+ * boundary, counted by nobody, and the wallet is debited for all of it. Up to
+ * two minutes per sandbox, invisible in every usage view and every spend limit.
+ *
+ * The 24h wait made this unreachable by accident -- a day is not two minutes --
+ * which is exactly why removing the wait has to make it explicit. Compared
+ * against the DATABASE clock, not the process clock: C was written by the
+ * database and a skewed control plane must not be able to talk itself past it.
+ */
+async function boundaryReached(ex: Ex, boundary: string): Promise<ReadinessCheck> {
+  const [r] = await ex.execute(sql`
+    SELECT (clock_timestamp() >= ${boundary}::timestamptz) AS reached,
+           GREATEST(0, EXTRACT(EPOCH FROM (${boundary}::timestamptz - clock_timestamp())))::int AS wait_s
+  `) as any[];
+  if (!r?.reached) {
+    return { code: 'boundary_reached', ok: false, detail:
+      `the compact-read boundary ${boundary} is ${r?.wait_s ?? '?'} second(s) in the future. `
+      + 'The cutover stamps it a short way ahead so in-flight settlements land on the old side, '
+      + 'and until it arrives the readers are still counting raw rows -- so this mode would stop '
+      + 'writing them while every segment settled before the boundary is counted by nobody and the '
+      + `wallet is debited anyway. Retry in ${r?.wait_s ?? '?'} second(s).` };
+  }
+  return { code: 'boundary_reached', ok: true, detail: `boundary ${boundary} has passed` };
 }
 
 /**
@@ -161,13 +196,36 @@ async function fenceLive(ex: Ex): Promise<ReadinessCheck> {
       RETURNING sandbox_id`) as any[];
     if (storage.length !== 0) return fail('An UNSTAMPED advance of the STORAGE watermark was ALLOWED.');
 
+    // AND THE STORAGE ARM FROM NULL, which is a different comparison and used to
+    // be a different answer. The column is nullable, and `NEW > OLD` with OLD
+    // NULL is NULL rather than false, so the WHEN clause evaluated to NULL and
+    // the trigger did not fire at all -- an unstamped build advanced the arm from
+    // NULL and debited the GiB-hours with no evidence whatsoever. Fixed by 0084's
+    // COALESCE, and probed here because a catalog check cannot see a three-valued
+    // logic bug.
+    await ex.execute(sql`
+      UPDATE sandbox_billing_watermark SET storage_billed_through = NULL,
+             seg_writer_at = NULL WHERE sandbox_id = ${id}`);
+    const fromNull = await ex.execute(sql`
+      UPDATE sandbox_billing_watermark
+         SET storage_billed_through = now(), open_ver = open_ver + 1, updated_at = now()
+       WHERE sandbox_id = ${id}
+      RETURNING sandbox_id`) as any[];
+    if (fromNull.length !== 0) {
+      return fail('An UNSTAMPED advance of the STORAGE watermark FROM NULL was ALLOWED '
+        + '(the WHEN clause is not NULL-safe; migration 0084 fixes this).');
+    }
+
     const [ev] = await ex.execute(sql`
       SELECT count(*)::int AS n FROM billing_writer_fence_hits WHERE sandbox_id = ${id}`) as any[];
-    if (Number(ev?.n ?? 0) < 2) {
-      return fail(`The refusals happened but only ${ev?.n ?? 0} of 2 evidence rows were recorded.`);
+    if (Number(ev?.n ?? 0) < 3) {
+      return fail(`The refusals happened but only ${ev?.n ?? 0} of 3 evidence rows were recorded.`);
     }
 
     // THE NEGATIVE CONTROL, in production, every time the gate runs.
+    await ex.execute(sql`
+      UPDATE sandbox_billing_watermark SET storage_billed_through = now() - interval '5 minutes'
+       WHERE sandbox_id = ${id}`);
     const stamped = await ex.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = now(), seg_writer_at = clock_timestamp(),
@@ -180,7 +238,8 @@ async function fenceLive(ex: Ex): Promise<ReadinessCheck> {
     }
 
     return { code: 'fence_live', ok: true, detail:
-      'probed: unstamped compute refused, unstamped storage refused, both recorded, stamped allowed' };
+      'probed: unstamped compute refused, unstamped storage refused, unstamped storage-from-NULL '
+      + 'refused, all three recorded, stamped advance allowed' };
   } finally {
     // On every path, including a thrown error: the probe must never leave a row.
     await ex.execute(sql`ROLLBACK TO SAVEPOINT pt_fence_probe`);
@@ -260,11 +319,14 @@ async function stamping(ex: Ex, windowMs: number): Promise<ReadinessCheck> {
  * new mode. `writer_fenced` is evaluated by the caller, which already owns that
  * query and its window constant.
  */
-export async function accumulatorsReadiness(ex: Ex, windowMs: number): Promise<ReadinessCheck[]> {
+export async function accumulatorsReadiness(
+  ex: Ex, windowMs: number, boundary: string,
+): Promise<ReadinessCheck[]> {
+  const reached = await boundaryReached(ex, boundary);
   const armed = await fenceArmed(ex);
   // The probe is meaningless if the trigger is absent or inert, and running it
   // then would report a second, derivative failure that hides the first.
   const live = armed.ok ? await fenceLive(ex) : null;
   const stamp = await stamping(ex, windowMs);
-  return live ? [armed, live, stamp] : [armed, stamp];
+  return live ? [reached, armed, live, stamp] : [reached, armed, stamp];
 }

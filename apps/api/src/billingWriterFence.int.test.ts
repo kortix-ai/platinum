@@ -571,3 +571,81 @@ dbTest('a compatible writer settling the same watermark twice in one transaction
   expect((await fenceRows(id)).length,
     'a compatible writer must produce no evidence row; each one blocks the cutover').toBe(0);
 });
+
+// ── 9. the storage arm, from a value it never had ───────────────────────────
+
+dbTest('an unstamped advance of the storage arm FROM NULL is refused, and a stamped one is not', async () => {
+  // storage_billed_through is nullable, and `NEW > OLD` with OLD NULL is NULL --
+  // not false. `(false OR NULL) AND ...` is NULL, so the trigger did not fire at
+  // all and an unstamped build advanced the arm from NULL, debited the
+  // GiB-hours, and left no evidence. Every INSERT site sets the column, so no
+  // migrated row is exposed today; nothing enforces that, and the readiness gate
+  // now leans on this fence as proof rather than as a helpful extra.
+  const id = sbxId('nullstor');
+  await insertSandbox(id, new Date(Date.now() - 600_000));
+  await pg!`UPDATE sandbox_billing_watermark SET storage_billed_through = NULL,
+                   seg_writer_at = NULL WHERE sandbox_id = ${id}`;
+  await setBoundary(new Date(Date.now() - 300_000));
+
+  await oldCp!`
+    UPDATE sandbox_billing_watermark
+       SET storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), now()),
+           open_ver = open_ver + 1, updated_at = now()
+     WHERE sandbox_id = ${id}`;
+  const [refused] = await pg!`SELECT storage_billed_through FROM sandbox_billing_watermark
+                               WHERE sandbox_id = ${id}` as any;
+  expect(refused.storage_billed_through,
+    'an unstamped advance from NULL must be refused, not waved through by three-valued logic')
+    .toBeNull();
+  const ev = await fenceRows(id);
+  expect(ev.length, 'and recorded').toBe(1);
+  expect(ev[0].old_storage_billed_through,
+    'the evidence must carry the STORAGE arm -- logged against the compute arm a storage-only '
+    + 'refusal shows two equal timestamps and reads as a no-op').toBeNull();
+  expect(ev[0].new_storage_billed_through, 'including what it tried to move to').not.toBeNull();
+
+  // THE NEGATIVE CONTROL. A fence that refuses every advance from NULL would
+  // pass the assertion above and permanently freeze the storage arm of any row
+  // that has one.
+  await pg!`UPDATE sandbox_billing_watermark
+               SET storage_billed_through = now(), seg_writer_at = clock_timestamp(),
+                   open_ver = open_ver + 1, updated_at = now()
+             WHERE sandbox_id = ${id}`;
+  const [allowed] = await pg!`SELECT storage_billed_through FROM sandbox_billing_watermark
+                               WHERE sandbox_id = ${id}` as any;
+  expect(allowed.storage_billed_through, 'a STAMPED advance from NULL must still be allowed')
+    .not.toBeNull();
+  expect((await fenceRows(id)).length, 'and must add no evidence').toBe(1);
+});
+
+// ── 10. the boundary the cutover has not reached yet ────────────────────────
+
+dbTest('accumulators is refused while the compact-read boundary is still in the future', async () => {
+  // The cutover stamps C at clock_timestamp() + BOUNDARY_LEAD_MS so in-flight
+  // settlements land unambiguously on the old side. Readers count raw rows below
+  // C and segments above it, so activating before C arrives switches the raw
+  // rows off while the readers are still on the raw side: everything settled in
+  // [activation, C) is counted by nobody and the wallet is debited for all of
+  // it. The 24h wait made this unreachable by accident, which is exactly why
+  // removing the wait has to check it on purpose.
+  // The fence-hit check is fleet-wide and runs FIRST -- deliberately, since a
+  // writer settling unrecorded right now outranks an unproven one. Earlier cases
+  // in this file left evidence, so age it out to isolate the check under test.
+  // Rows are MOVED, never deleted; they are the financial record.
+  const windowMin10 = String(Math.round(WRITER_FENCE_WINDOW_MS / 60_000));
+  await pg!`UPDATE billing_writer_fence_hits
+               SET refused_at = refused_at - (${windowMin10} || ' minutes')::interval
+             WHERE refused_at > now() - (${windowMin10} || ' minutes')::interval`;
+
+  await setBoundary(new Date(Date.now() + 120_000));
+  try {
+    await expect(setConfig(K.BILLING_WRITE_MODE, 'accumulators', ACTOR))
+      .rejects.toThrow(/boundary_reached/);
+    const [still] = await pg!`SELECT value #>> '{}' AS txt FROM app_config
+                               WHERE key = ${K.BILLING_WRITE_MODE}` as any;
+    expect(String(still.txt), 'and nothing may have been written').toBe('dual');
+  } finally {
+    await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR);
+    await loadConfig();
+  }
+});
