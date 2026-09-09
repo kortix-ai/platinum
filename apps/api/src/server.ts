@@ -2406,6 +2406,14 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_billing_cutover_straddling_segments Segments spanning the boundary that absorbed more than one settlement, so the seconds below it are counted as raw rows AND inside the segment. Zero is the only acceptable value. -1 = not scanned.`,
     `# TYPE platinum_billing_cutover_straddling_segments gauge`,
     `platinum_billing_cutover_straddling_segments ${sentinel.at === 0 ? -1 : sentinel.straddling}`,
+    // The one gauge above that is not an inference. The two before it read what a
+    // writer LEFT BEHIND, so neither can see a build in 'accumulators' mode with
+    // no segment writer: it writes no raw row and no segment, so there is nothing
+    // to count. This counts settlements the database itself refused, which is the
+    // writer caught in the act.
+    `# HELP platinum_billing_writer_fence_hits Settlements REFUSED by the database fence in the last 30 minutes, i.e. a control plane advancing the billing watermark without writing a segment while the compact-read boundary is set. The intervals are retained (the watermark stays open and the next compatible settlement bills them), but nothing that process meters is being recorded — find it and drain it. -1 = not scanned.`,
+    `# TYPE platinum_billing_writer_fence_hits gauge`,
+    `platinum_billing_writer_fence_hits ${sentinel.at === 0 ? -1 : sentinel.writerFenceHits}`,
     `# HELP platinum_billing_segment_invariant_breaches Segment rows breaching a writer invariant every reader's apportionment rests on (duplicate open, misaligned close, billed over span, non-uniform). -1 = not scanned.`,
     // Transitions whose residual nobody settled. Climbing means either the
     // ledger dedup index is missing (deferred) or the settlement threw (failed);

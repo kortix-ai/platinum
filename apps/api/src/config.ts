@@ -2163,7 +2163,10 @@ const BILLING_PAIRED_KEYS = new Set<string>([K.BILLING_WRITE_MODE, K.COMPACT_REA
  * rejection would make loadConfig ignore an already-stored row and flip a live
  * fleet into 'events' at the next refresh with no re-anchor.
  */
-function refuseUnreadableWriteMode(key: string, value: unknown, now: BoundaryNow): void {
+async function refuseUnreadableWriteMode(
+  key: string, value: unknown, now: BoundaryNow,
+  ex: { execute: (q: any) => Promise<any> },
+): Promise<void> {
   if (key !== K.BILLING_WRITE_MODE) return;
   const c = now.text;
 
@@ -2230,13 +2233,77 @@ function refuseUnreadableWriteMode(key: string, value: unknown, now: BoundaryNow
       + "deploy window is the proxy. Stay on 'dual' until then.",
     );
   }
+
+  // AND THE ONE PIECE OF DIRECT EVIDENCE THERE IS.
+  //
+  // Everything above this line is a proxy, because there is no fleet version
+  // registry. This is not a proxy: a row in billing_writer_fence_hits is a
+  // settlement the DATABASE refused, from a process that advanced a watermark
+  // without the segment-writer stamp while the boundary was set. It names the
+  // offender's application_name, address and backend pid. If one arrived inside
+  // the readiness window, an incompatible control plane is not hypothetical —
+  // it is settling right now, and 'accumulators' is precisely the mode in which
+  // its intervals stop being recorded anywhere at all.
+  //
+  // Queried on `ex`, the same transaction that holds the billing-config lock, so
+  // the evidence and the write are ONE decision — the same reasoning that put
+  // the boundary read under the lock rather than in the cache.
+  const [hit] = await ex.execute(sql`
+    SELECT count(*)::int AS n, max(refused_at)::text AS newest,
+           string_agg(DISTINCT coalesce(application, '?') || ' @ '
+             || coalesce(host(client_addr::inet), 'unix-socket'), ', ') AS who
+      FROM billing_writer_fence_hits
+     WHERE refused_at > now() - ${sql.raw(`interval '${Math.round(WRITER_FENCE_WINDOW_MS / 60000)} minutes'`)}
+  `) as any[];
+  if (Number(hit?.n ?? 0) > 0) {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: the database has fenced "
+      + `${hit.n} settlement(s) in the last ${Math.round(WRITER_FENCE_WINDOW_MS / 60_000)} minutes `
+      + `(newest ${hit.newest}) from ${hit.who}. Those came from a control plane that advances the `
+      + 'watermark without writing a segment, which in this mode would debit the wallet and record the '
+      + 'interval neither as a row nor as a segment. This is direct evidence, not the deploy-window proxy: '
+      + 'drain or upgrade the process(es) named above, confirm GET /internal/admin/billing/cutover reports '
+      + 'no writer_fenced blocker, and retry.',
+    );
+  }
 }
+
+/**
+ * How far back a fenced settlement counts as evidence that an incompatible
+ * control plane is LIVE.
+ *
+ * The same 30 minutes as the cutover's fleet-readiness window, and for the same
+ * reason: long enough to span a rolling deploy's drain, short enough that a
+ * fleet which finished upgrading an hour ago is not held back by history.
+ *
+ * It lives here rather than beside that window in billingCutover so the config
+ * refusal and the cutover blocker can share one number without an import cycle —
+ * billingCutover imports this module, never the reverse.
+ */
+export const WRITER_FENCE_WINDOW_MS = 30 * 60_000;
 
 /**
  * How long the compact-read boundary must have stood before the per-minute rows
  * may be switched off. One deploy window, deliberately generous: the cost of
  * waiting is a day of duplicate writes, and the cost of not waiting is usage
  * that was charged for and recorded nowhere.
+ *
+ * THE DATABASE FENCE DOES NOT REPLACE THIS TIMER, and shortening it because the
+ * fence exists would be exactly the wrong reading of what the fence proves.
+ * They are the only two signals here that do not depend on the old build's
+ * cooperation, and they answer different halves of the question:
+ *
+ *   • this timer is the only one that can say anything about a process that is
+ *     up, OLD and IDLE. Such a process settles nothing, so it trips no fence
+ *     and leaves no evidence anywhere — the boundary simply having survived a
+ *     full deploy window is what makes it unlikely to still exist;
+ *   • the fence (trg_billing_refuse_unstamped_settlement, migration 0082) is
+ *     the only one that can say anything about a process that IS settling. It
+ *     needs no registry and no heartbeat, because it binds the writer from the
+ *     other side of its own connection.
+ *
+ * Neither subsumes the other. Absence of fence evidence is not evidence of
+ * absence; a survived deploy window is not proof that every process turned over.
  */
 export const ACCUMULATORS_MIN_BOUNDARY_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -2300,7 +2367,7 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
       await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
       await tx.execute(sql`SET LOCAL statement_timeout = '15s'`);
       const now = (await lockBillingConfig(tx))!;
-      refuseUnreadableWriteMode(key, value, now);
+      await refuseUnreadableWriteMode(key, value, now, tx);
       if (key === K.BILLING_WRITE_MODE) {
         old = now.mode;
         reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, value, updatedBy);
@@ -2396,7 +2463,7 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
       await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
       await tx.execute(sql`SET LOCAL statement_timeout = '15s'`);
       const now = (await lockBillingConfig(tx))!;
-      refuseUnreadableWriteMode(key, def.default, now);
+      await refuseUnreadableWriteMode(key, def.default, now, tx);
       if (key === K.BILLING_WRITE_MODE) {
         old = now.mode;
         reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, def.default, _updatedBy);
@@ -2433,7 +2500,18 @@ export function billingSinks(): BillingSinks {
   // fleet's mode at a config refresh would resume row writes with every
   // watermark unmoved. It is not silent, though: see refuseUnreadableWriteMode
   // for what is dark while it is set.
-  if (raw === 'accumulators' && Date.now() - warnedUnreadableMode > 300_000) {
+  //
+  // ONLY WHILE THE BOUNDARY IS UNSET, and that condition is the whole point of
+  // the line. What follows is true of 'accumulators' BEFORE a cutover: nothing
+  // reads segments, so the accumulators are written into the dark. After a
+  // legitimate cutover it is simply false — the readers count segments above the
+  // boundary, which is the state refuseUnreadableWriteMode permits this mode in
+  // and nothing else. Unconditional, it fired every five minutes forever on a
+  // correctly cut-over fleet, contradicting the refusal that let the mode be
+  // selected, and teaching an operator to read a CRITICAL from this subsystem as
+  // noise — which is the one thing a money-path alarm must never become.
+  const boundarySet = String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() !== '';
+  if (raw === 'accumulators' && !boundarySet && Date.now() - warnedUnreadableMode > 300_000) {
     warnedUnreadableMode = Date.now();
     console.error(
       "[billing] CRITICAL: billing.write_mode='accumulators' — usage is metered and wallets are "

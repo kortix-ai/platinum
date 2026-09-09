@@ -30,7 +30,8 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK, lockBillingConfig } from './config';
+import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK,
+         lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import { reconcileSegments, reconcileSummary, segmentInvariants, SEGMENT_PARITY_PERIODS,
@@ -117,6 +118,33 @@ export async function cutoverBlockers(ex: { execute: (q: any) => Promise<any> } 
   const gap = await uncoveredMeteredRows(ex);
   if (gap.count > 0) {
     out.push({ code: 'writer_not_upgraded', detail: `${gap.count} metered row(s) in the readiness window have no segment covering them (newest ${gap.newest}); a control plane that does not write segments is still settling, and once the boundary is set its rows would be counted by neither representation. Finish the rollout and drain older processes, then re-check` });
+  }
+
+  // THE ONE SIGNAL THAT IS NOT A PROXY.
+  //
+  // Both checks above infer an incompatible writer from what it LEFT BEHIND, so
+  // both can only see a writer that produced raw rows. In 'accumulators' it does
+  // not: it writes no row (the mode says not to) and no segment (it cannot), so
+  // uncoveredMeteredRows has nothing to count and the gap it exists to find is
+  // invisible. A fence hit is the settlement itself, refused by the database and
+  // recorded with the offender's own identity — see
+  // trg_billing_refuse_unstamped_settlement (migration 0082).
+  //
+  // It blocks the boundary MOVE as well as the accumulators transition (which
+  // refuseUnreadableWriteMode refuses on the same evidence) because reaching a
+  // second cutover with such a process still live means the first one's rollback
+  // window is the only thing that has been protecting the money.
+  const fence = await writerFenceHits(ex);
+  if (fence.count > 0) {
+    out.push({ code: 'writer_fenced', detail:
+      `${fence.count} settlement(s) in the last ${Math.round(WRITER_FENCE_WINDOW_MS / 60_000)} minutes were `
+      + `REFUSED by the database fence (newest ${fence.newest}) — a control plane that advances the watermark `
+      + `without writing a segment is live and settling, from ${fence.who}. The intervals themselves are safe `
+      + `(a fenced settlement writes nothing and leaves the watermark open, so the next compatible settlement `
+      + `bills them in full), but the process is not: drain or upgrade it, then re-check once `
+      + `${Math.round(WRITER_FENCE_WINDOW_MS / 60_000)} minutes have passed with no further hits. `
+      + `SELECT application, client_addr, backend_pid, count(*) FROM billing_writer_fence_hits `
+      + `WHERE refused_at > now() - interval '${Math.round(WRITER_FENCE_WINDOW_MS / 60_000)} minutes' GROUP BY 1,2,3;` });
   }
 
   // The mutable stamp, kept only for what it can still see: a settlement so
@@ -270,6 +298,47 @@ export async function uncoveredMeteredRows(
             AND g.started_at < be.ts
             AND COALESCE(g.ended_at, g.settled_through) >= be.ts)`) as any[];
   return { count: Number(r?.n ?? 0), newest: r?.newest ?? null };
+}
+
+/**
+ * Settlements the DATABASE refused, inside the readiness window.
+ *
+ * The only check in this file that does not infer a writer from its leavings.
+ * `trg_billing_refuse_unstamped_settlement` fires on the watermark UPDATE itself
+ * — before the row is written and whatever else the settlement did or did not
+ * write — so it sees the one writer every other check here is blind to: a build
+ * in 'accumulators' that has no segment writer, produces no raw row, and would
+ * otherwise advance a watermark and debit a wallet with the interval recorded
+ * nowhere at all.
+ *
+ * `who` is what an operator acts on. application_name is set by the app pool and
+ * not by psql, and a NULL client_addr means the connection came over a unix
+ * socket, i.e. from the database host itself — both are the tell for which box
+ * to drain.
+ *
+ * `sandboxIds` scopes it, for the same reason uncoveredMeteredRows takes one:
+ * this table is fleet-wide, and a test must be able to assert on its OWN
+ * evidence rather than on a count any sibling suite could satisfy.
+ */
+export async function writerFenceHits(
+  ex: { execute: (q: any) => Promise<any> } = db,
+  opts: { sandboxIds?: readonly string[]; windowMs?: number } = {},
+): Promise<{ count: number; newest: string | null; who: string }> {
+  const windowMin = Math.round((opts.windowMs ?? WRITER_FENCE_WINDOW_MS) / 60_000);
+  // Inlined, VALIDATED ids — drizzle binds a JS array as one text parameter,
+  // which Postgres rejects as a malformed array literal. Same lit() the segment
+  // writer, performCutover and uncoveredMeteredRows use.
+  const scope = opts.sandboxIds && opts.sandboxIds.length > 0
+    ? sql` AND sandbox_id IN (${sql.raw(opts.sandboxIds.map(lit).join(','))})`
+    : sql``;
+  const [r] = await ex.execute(sql`
+    SELECT count(*)::int AS n, max(refused_at)::text AS newest,
+           string_agg(DISTINCT coalesce(application, '?') || ' @ '
+             || coalesce(host(client_addr::inet), 'unix-socket'), ', ') AS who
+      FROM billing_writer_fence_hits
+     WHERE refused_at > now() - ${sql.raw(`interval '${windowMin} minutes'`)}${scope}
+  `) as any[];
+  return { count: Number(r?.n ?? 0), newest: r?.newest ?? null, who: String(r?.who ?? 'an unnamed process') };
 }
 
 export type CutoverResult = {
@@ -519,8 +588,15 @@ export type SentinelFinding = {
    *                        segment. The invariant verifyCutover checks.
    * 'segment_invariant'  — the writer's own invariants, which every reader's
    *                        apportionment rests on.
+   * 'writer_fenced'      — the database REFUSED a settlement from a process that
+   *                        advances the watermark without writing a segment. The
+   *                        only finding here that is direct evidence rather than
+   *                        an inference from what a writer left behind, and the
+   *                        only one that can see an 'accumulators'-mode offender
+   *                        at all — that one writes no raw row, so
+   *                        'uncovered_rows' has nothing to count.
    */
-  code: 'uncovered_rows' | 'straddling' | 'segment_invariant';
+  code: 'uncovered_rows' | 'straddling' | 'segment_invariant' | 'writer_fenced';
   count: number;
   detail: string;
 };
@@ -535,6 +611,8 @@ export type SentinelReport = {
   uncoveredNewest: string | null;
   straddling: number;
   invariantBreaches: number;
+  /** Settlements the database fence refused inside the readiness window. */
+  writerFenceHits: number;
   findings: SentinelFinding[];
   /** Refreshed on the slow sub-cadence; null until the first one completes. */
   summary: ReconcileSummary | null;
@@ -546,7 +624,7 @@ export type SentinelReport = {
  *  zero — see the -1 gauges in server.ts. */
 const NEVER: SentinelReport = {
   at: 0, boundary: null, uncoveredRows: 0, uncoveredNewest: null, straddling: 0,
-  invariantBreaches: 0, findings: [], summary: null, summaryAt: 0,
+  invariantBreaches: 0, writerFenceHits: 0, findings: [], summary: null, summaryAt: 0,
 };
 
 let lastReport: SentinelReport = NEVER;
@@ -591,10 +669,16 @@ export async function boundarySentinelScan(
   const cMs = Date.parse(c);
   const notBefore = Number.isFinite(cMs) ? new Date(cMs) : undefined;
 
-  const [uncovered, straddle, inv] = await Promise.all([
+  const [uncovered, straddle, inv, fence] = await Promise.all([
     uncoveredMeteredRows(ex, { notBefore }),
     verifyCutover(ex),
     segmentInvariants(ex),
+    // Bounded by the same 30-minute window and driven by an index on refused_at,
+    // over a table that is EMPTY on a healthy fleet. It is the cheapest of the
+    // four by a wide margin and the only one that can see an 'accumulators'-mode
+    // offender at all, which is why it runs on every tick rather than on the
+    // slow summary sub-cadence.
+    writerFenceHits(ex),
   ]);
 
   const findings: SentinelFinding[] = [];
@@ -610,6 +694,21 @@ export async function boundarySentinelScan(
       `${straddle.straddling} segment(s) span the boundary and absorbed more than one settlement, so the `
       + `seconds below ${c} are counted as raw rows AND inside the segment` });
   }
+  if (fence.count > 0) {
+    // THE ONE THAT NEEDS NO INFERENCE. Above the boundary an 'accumulators'-mode
+    // process without the segment writer leaves nothing at all behind — no raw
+    // row for 'uncovered_rows' to count, no segment for 'straddling' to test —
+    // so before the fence existed this state was reported by nobody. The
+    // intervals are safe (a refused settlement writes nothing and leaves the
+    // watermark open, so the next compatible one bills them in full); the
+    // process is what has to be found.
+    findings.push({ code: 'writer_fenced', count: fence.count, detail:
+      `${fence.count} settlement(s) were REFUSED by the database fence in the last `
+      + `${Math.round(WRITER_FENCE_WINDOW_MS / 60_000)}m (newest ${fence.newest ?? 'unknown'}), from `
+      + `${fence.who}. A control plane that advances the watermark without writing a segment is live and `
+      + `settling above ${c}; the money is retained, but nothing this process meters is being recorded `
+      + `until it is drained` });
+  }
   for (const i of inv.invariants) {
     findings.push({ code: 'segment_invariant', count: i.count, detail: `${i.kind}: ${i.detail} (${i.count})` });
   }
@@ -621,6 +720,7 @@ export async function boundarySentinelScan(
     uncoveredNewest: uncovered.newest,
     straddling: straddle.straddling,
     invariantBreaches: inv.breaches,
+    writerFenceHits: fence.count,
     findings,
     summary: lastReport.summary,
     summaryAt: lastReport.summaryAt,

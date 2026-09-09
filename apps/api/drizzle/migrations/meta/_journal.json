@@ -512,6 +512,13 @@
       "when": 1788911087543,
       "tag": "0074_compact_usage_segments",
       "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1788985307403,
+      "tag": "0082_billing_writer_fence",
+      "breakpoints": true
     }
   ]
 }

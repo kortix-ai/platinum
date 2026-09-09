@@ -224,6 +224,11 @@ export interface Metrics {
   /** Segment rows breaching a writer invariant every reader's apportionment
    *  rests on. Post-cutover these are the only usage record there is. */
   segmentInvariantBreaches: number;
+  /** Settlements the database fence REFUSED in the last 30 min: a control plane
+   *  advancing the watermark with no segment writer, caught in the act rather
+   *  than inferred from what it left behind. The only one of these four that can
+   *  see an 'accumulators'-mode offender, which leaves nothing behind at all. */
+  writerFenceHits: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1024,10 +1029,24 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
               AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
                   > settle_count)
         FROM b), 0)::int AS n`],
+    // THE ONE CHECK HERE THAT IS NOT AN INFERENCE, and the only one that can see
+    // an 'accumulators'-mode offender at all: that build writes no raw row and no
+    // segment, so the three above have nothing to count. This counts settlements
+    // the DATABASE refused — see trg_billing_refuse_unstamped_settlement.
+    //
+    // NOT driven by `b` like the others, and deliberately so: the trigger already
+    // arms itself on the boundary, so a row here can only exist above one, and
+    // making the alert depend on the boundary a second time would silence it in
+    // exactly the state a rollback creates (boundary withdrawn, offending process
+    // still live and about to be re-armed). On a fleet that never cut over the
+    // table is empty and this is one index-only scan of nothing.
+    ['writerFenceHits', sql`
+      SELECT count(*)::int AS n FROM billing_writer_fence_hits
+       WHERE refused_at > now() - interval '30 minutes'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1297,6 +1316,20 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + ` (more than one open segment for a resource, a close misaligned with its own settled_through, more seconds billed than the segment spans, or wall-clock lost without a cap).`
         + ` Past the cutover the segments ARE the usage record, so this is not a reporting artefact — it is the number the invoice is built from.`
         + ` GET /internal/admin/billing/reconcile names the rows.` });
+  // Same threshold of one, and for a stronger reason than the three above: this
+  // is not a count of wrong numbers, it is a count of times the DATABASE had to
+  // stop a control plane from taking money for usage it could not record. The
+  // money itself is safe — a refused settlement writes nothing and leaves the
+  // watermark open, so the next compatible settlement bills the interval in full
+  // — which is exactly why this must page: nothing else will ever notice, and the
+  // offending process keeps metering into a void until somebody drains it.
+  if (m.writerFenceHits > 0)
+    alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
+      message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`
+        + ` — a control plane that advances the billing watermark WITHOUT writing a segment is live and settling above the compact-read boundary.`
+        + ` In 'accumulators' mode that process would debit wallets while recording the interval neither as a raw row nor as a segment, which no other check can see:`
+        + ` it leaves nothing behind to be found. The intervals are retained (the watermark stays open and the next compatible settlement bills them in full), so this is not lost revenue — it is an incompatible build that must be drained.`
+        + ` Name it: SELECT application, client_addr, backend_pid, count(*), max(refused_at) FROM billing_writer_fence_hits WHERE refused_at > now() - interval '30 minutes' GROUP BY 1,2,3 ORDER BY 4 DESC;` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
