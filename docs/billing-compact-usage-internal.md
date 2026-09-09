@@ -213,8 +213,19 @@ call the same three functions in `billingCutover.ts`, so they can't disagree.
 
   It remains **evidence, not proof**: it can only see processes that actually
   settled. A process that is up, old and idle is invisible to it. The operator
-  sequence is still finish the rollout, drain, then check, and the
-  `accumulators` refusal keeps its additional deploy-window age check on top.
+  sequence is still finish the rollout, drain, then check.
+
+  **The 24h deploy-window wait is gone.** It was a proxy for "every process has
+  turned over", chosen because no fleet version registry exists, and it was weak
+  in both directions: a fleet that rolled in nine minutes waited a day for
+  nothing, and a process up for 25 hours satisfied it completely. Its cost was a
+  full day of duplicate writes to the hottest table in the system. It is replaced
+  by conditions the database enforces rather than estimates — see
+  `accumulatorsReadiness`. The idle-old-process case that the wait was kept for is
+  invisible to *both*, and the difference is what happens when such a process
+  finally settles: the wait had nothing left to say, while the fence refuses the
+  settlement, moves no watermark, debits no wallet, leaves the interval owed for
+  the next compatible writer, and records a row naming the process to drain.
 
   **What is now DETECTED after the fact, rather than merely admitted.** The
   failure the sentence above describes — an old process that was idle during the
@@ -334,7 +345,21 @@ or a closed set of reason literals).
   uniform segment, which the reader then refused to apportion — dropping hours of
   usage into a single chart bucket while totals stayed correct.
 - The deploy-window gate read the boundary's VALUE, so a backdated boundary
-  satisfied it instantly. It now reads when the row was written.
+  satisfied it instantly. It was fixed to read when the row was written, and has
+  since been removed entirely in favour of the readiness conditions.
+- The gate never required the boundary to have ARRIVED. The cutover stamps it
+  120s ahead so in-flight settlements land on the old side; activating before it
+  arrives stops the raw rows while the readers are still reading them, so
+  everything settled in that window is counted by neither and the wallet is
+  debited anyway. The 24h wait had been hiding this by accident.
+- The fence's storage arm compared `NEW > OLD` on a NULLABLE column, so with OLD
+  NULL the predicate was NULL and the trigger did not fire at all — an unstamped
+  build advanced the arm from NULL and debited the GiB-hours with no evidence.
+- The fence was created ENABLE ORIGIN, so `session_replication_role='replica'` —
+  what a restore and a logical-replication apply worker run under — skipped it.
+- Both `seg_writer_at` stamps used `now()`, which is transaction-constant, so a
+  second settlement of one watermark in one transaction looked exactly like a
+  build that cannot stamp and was refused.
 - The migrated readers had gained a `ts < now()` upper bound from the APPLICATION
   clock while `ts` is stamped by the DATABASE clock. Two readers on the same org
   disagreed by 2x. The "up to now" readers now pass no upper bound at all, as

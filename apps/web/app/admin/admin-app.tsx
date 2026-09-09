@@ -4185,7 +4185,15 @@ const BILLING_WRITE_MODES = {
   disabled: 'Stop usage metering. Time while disabled is not billed on resume.',
   events: 'Record usage in per-minute billing events.',
   dual: 'Write both billing events and accumulators for reconciliation.',
-  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read cutover.',
+  // The conditions are named rather than summarised as "cutover checks": this
+  // used to say a completed cutover was the requirement, which was true and
+  // useless -- the transition was then refused for a 24h wait the operator had
+  // no way to see coming. The wait is gone; these four are what the server
+  // actually evaluates, and it returns the failing ones verbatim.
+  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read '
+    + 'cutover whose boundary has passed, the database writer fence installed and armed and proven to '
+    + 'refuse an unstamped settlement, no fenced settlement in the last 30 minutes, and recent '
+    + 'segment-writing settlements on every arm that has work.',
 };
 const fetchBlastRadius = async (token) => {
   try { return await apiJSON('/internal/admin/billing/blast-radius', token); }

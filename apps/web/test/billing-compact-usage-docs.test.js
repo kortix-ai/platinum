@@ -49,7 +49,13 @@ test('the internal notes still name the blockers that keep accumulators refused'
     // "finish the rollout, drain, then check", and dropping it would make the
     // notes read as though the transition were proven safe.
     'evidence, not proof',
-    'deploy-window age check',
+    // The 24h deploy-window wait is GONE, replaced by conditions the database
+    // enforces. The pin moved with it rather than being dropped: what the notes
+    // must not lose is the reason removing it was safe -- that a refused
+    // settlement retains the money instead of losing it. Pinning the dead check
+    // would have forced the prose to keep describing a gate that no longer runs.
+    'The 24h deploy-window wait is gone.',
+    'debits no wallet,',
     'No historical backfill',
     'does not claim constant storage',
     // A single settlement straddling the boundary is legitimate and isolated;

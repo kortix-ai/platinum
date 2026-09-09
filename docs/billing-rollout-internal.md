@@ -84,8 +84,32 @@ one "looked fine"; it begins on its evidence.
 ### 5. Accumulators only
 
 - **Action:** `billing.write_mode = 'accumulators'`. The per-minute rows stop.
-- **Prerequisite:** the boundary set, and standing for at least a full deploy
-  window. The refusal enforces both.
+- **Prerequisite:** four conditions, all enforced by the refusal, all evaluated
+  inside the transaction that holds the billing-config lock and performs the
+  write — so none of them can go stale between the check and the switch. There is
+  **no longer a 24-hour wait**; the wait was a proxy for these, and a weak one.
+
+  | check | what it requires | if it fails |
+  |---|---|---|
+  | `boundary_reached` | the compact-read boundary has actually arrived, by the database clock | wait the stated number of seconds and retry — the cutover stamps it ~120s ahead on purpose |
+  | `fence_armed` | `trg_billing_refuse_unstamped_settlement` exists on `sandbox_billing_watermark`, is BEFORE UPDATE FOR EACH ROW, and is `ENABLE ALWAYS` | apply migrations 0082–0084 |
+  | `fence_live` | an unstamped advance is *actually attempted and refused* on the compute arm, the storage arm, and the storage arm from NULL — and a **stamped** advance still succeeds | do not activate; the fence is present but not discriminating |
+  | `stamping` | segment-writing settlements seen recently on every arm that has work; an arm with nothing to settle passes **vacuously and says so** | confirm the sampler leader is settling, wait one cycle, retry |
+
+  Ahead of those, the existing `writer_fenced` check refuses if the database has
+  fenced any settlement in the last 30 minutes — a live incompatible writer
+  outranks an unproven one, so it is reported first.
+
+- **What this does and does not claim.** It does not claim no stale process
+  exists; nothing can, and the wait did not either. It claims the *outcome* is
+  removed rather than made unlikely: an unstamped settlement is refused, so no
+  watermark moves and no wallet is debited, the interval stays owed and the next
+  compatible settlement bills it in full, and an evidence row names the process
+  to drain. For a process that is up, old and idle, both the wait and the fence
+  are blind — but only the fence is still there when it wakes up and settles.
+- **Bounded cost, not an observation window.** Nothing here asks you to wait a
+  fixed period. `stamping` needs one settlement per working arm, which at the 60s
+  sampler cadence is a minute, not a day.
 - **THIS IS THE POINT OF NO RETURN FOR A SIMPLE ROLLBACK.** From here the raw
   uptime rows are no longer written, so reverting the readers to them reports
   zero for everything above the boundary. Reverting after this requires
