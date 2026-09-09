@@ -74,6 +74,11 @@ afterAll(async () => {
   await pg`DELETE FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`;
   await loadConfig();
   if (IDS.length > 0) {
+    // oldWriterSettlement's watermark UPDATE is refused by the database fence
+    // while a boundary is set, so this suite now mints evidence rows of its own.
+    // Left behind they would raise a writer_fenced blocker for the next 30
+    // minutes of whatever runs next on this database.
+    await pg`DELETE FROM billing_writer_fence_hits WHERE sandbox_id = ANY(${IDS})`;
     await pg`DELETE FROM billing_events            WHERE sandbox_id = ANY(${IDS})`;
     await pg`DELETE FROM billing_usage_segments    WHERE sandbox_id = ANY(${IDS})`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${IDS})`;
@@ -153,6 +158,15 @@ async function boundaryJustAbove(id: string): Promise<Date> {
  * those rows carry. Exactly what an older process in `dual` produces — and the
  * process the readiness gate is allowed to miss, because it was idle when the
  * gate looked.
+ *
+ * NOTE, since this suite plants a boundary before calling it: the watermark half
+ * of this fixture is now REFUSED by trg_billing_refuse_unstamped_settlement
+ * (migration 0082) whenever the boundary is set, so the UPDATE affects zero rows
+ * and leaves a row in billing_writer_fence_hits. That is the fence doing its job,
+ * and it changes nothing here — every assertion below rests on the append-only
+ * `billing_events` row, which is the evidence uncoveredMeteredRows reads and the
+ * whole reason this check does not depend on the mutable stamp.
+ * billingWriterFence.int.test.ts owns the fence's own behaviour.
  */
 async function oldWriterSettlement(id: string, at: Date): Promise<void> {
   await pg!`INSERT INTO billing_events

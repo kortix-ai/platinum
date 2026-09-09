@@ -108,6 +108,9 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentInvariantChecks: number;
       segmentFillfactor: boolean;
       watermarkSegWriterStamp: boolean;
+      writerFenceTable: boolean;
+      writerFenceIndexes: number;
+      writerFenceCondition: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -312,7 +315,38 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
         exists(select 1 from information_schema.columns
           where table_schema = 'public'
             and table_name = 'sandbox_billing_watermark'
-            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp"`;
+            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp",
+        -- 0082's evidence table and its two read paths (the readiness window,
+        -- and "which sandbox is this process settling"). Born with the table, so
+        -- the hot-table index lint does not apply.
+        exists(select 1 from pg_class
+          where relname = 'billing_writer_fence_hits' and relkind = 'r') as "writerFenceTable",
+        (select count(*)::int from pg_indexes
+          where schemaname = 'public' and tablename = 'billing_writer_fence_hits'
+            and indexname in ('bill_wfence_refused_idx', 'bill_wfence_sandbox_idx')) as "writerFenceIndexes",
+        -- THE FENCE ITSELF, and its exact condition. Neither is expressible in
+        -- schema.ts, so db:gen is blind to both: this is the only thing that
+        -- would catch the trigger being dropped, or -- far worse, because it
+        -- fails silently and in the safe-looking direction -- its WHEN clause
+        -- being widened. Each clause is load-bearing and is pinned separately:
+        -- drop the billed_through comparison and the cutover's own open_ver bump
+        -- gets fenced; drop the finalized_at test and an undelete leaves a live
+        -- sandbox with a closed watermark, i.e. running free; drop the
+        -- seg_writer_at test and every settlement in the fleet stops.
+        (select pg_get_triggerdef(t.oid) ~ 'BEFORE UPDATE ON public\.sandbox_billing_watermark'
+            and pg_get_triggerdef(t.oid) ~ 'new\.billed_through > old\.billed_through'
+            -- The storage arm, pinned separately. Compute and storage advance
+            -- INDEPENDENT watermarks, and a stopped box billing storage never
+            -- touches billed_through -- most of a real fleet. A fence that lost
+            -- this clause would still read as though it covered every writer.
+            and pg_get_triggerdef(t.oid) ~ 'new\.storage_billed_through > old\.storage_billed_through'
+            and pg_get_triggerdef(t.oid) ~ 'old\.finalized_at IS NULL'
+            and pg_get_triggerdef(t.oid) ~ 'new\.seg_writer_at IS DISTINCT FROM old\.seg_writer_at'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceCondition"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -356,6 +390,9 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentInvariantChecks: 2,
       segmentFillfactor: true,
       watermarkSegWriterStamp: true,
+      writerFenceTable: true,
+      writerFenceIndexes: 2,
+      writerFenceCondition: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -385,7 +422,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788911087543);
+  expect(finalMigration.folderMillis).toBe(1788985307403);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

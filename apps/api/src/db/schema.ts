@@ -2339,6 +2339,83 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   // column blocks HOT updates on the hottest row in the system.
 }));
 
+// Every settlement the database REFUSED, and who tried to make it.
+//
+// THE HOLE. A control plane built between 2026-08-11 and 2026-09-08 understands
+// `billing.write_mode='accumulators'` and has no segment writer, so it does not
+// stamp seg_writer_at. In that mode it advances billed_through and DEBITS THE
+// WALLET while recording the interval nowhere any reader can see: it writes no
+// raw row (the mode says not to) and no segment (it cannot). Every existing
+// detector is blind to it by construction — uncoveredMeteredRows looks for raw
+// rows with no covering segment, and in this mode there are no rows.
+//
+// It is not bounded by one flush either. leader.ts's lease claim carries no
+// version predicate, so such a build can win the sampler lease after the current
+// leader dies and become the writer for the WHOLE FLEET, with 100% of usage
+// unrecorded and undetected for as long as that process lives.
+//
+// NOTHING IN THE APPLICATION CAN FENCE THIS, and that is why the fence is a
+// trigger. A heartbeat registry cannot: an old build never registers, and the
+// absence of a heartbeat is not evidence of absence. The advisory generation
+// lock cannot: an old build never takes it. Only the database binds code that
+// does not cooperate, because only the database is on the other side of the
+// connection from every writer there will ever be.
+//
+// Written ONLY by trg_billing_refuse_unstamped_settlement (migration 0082), and
+// only on a refusal, so on a healthy fleet this table stays empty forever and
+// costs one WHEN-clause evaluation per settlement. A row here is read by
+// cutoverBlockers (it refuses the accumulators transition), by the boundary
+// sentinel (it publishes the gauge and fires the alert) and by a human, who
+// needs `application`/`client_addr`/`backend_pid` to name the box to drain.
+export const billingWriterFenceHits = pgTable('billing_writer_fence_hits', {
+  // bigserial for the same reason sandbox_deletions uses it: the row is
+  // INSERTed by a trigger that supplies no id.
+  id:               bigserial('id', { mode: 'number' }).primaryKey(),
+  sandboxId:        text('sandbox_id').notNull(),
+  // The claim that was refused, both ends. new > old is half the trigger
+  // condition, and the difference is the interval the offender would have
+  // charged for and recorded nowhere.
+  oldBilledThrough: timestamp('old_billed_through', { withTimezone: true }).notNull(),
+  newBilledThrough: timestamp('new_billed_through', { withTimezone: true }).notNull(),
+  // The stamp that did NOT move, which is the whole tell. NULL means the row has
+  // never been settled by a build with the segment writer at all.
+  segWriterAt:      timestamp('seg_writer_at', { withTimezone: true }),
+  // True when the refused UPDATE was also stamping finalized_at, i.e. a terminal
+  // (delete/reap) flush rather than a sampler or stop flush. Worth separating:
+  // the delete path is the one most likely to run somewhere other than the
+  // sampler leader, and a fenced delete will be retried by the reconciler's
+  // close-out sweep rather than lost.
+  terminal:         boolean('terminal').notNull().default(false),
+  // The state the fence was armed by, captured at refusal time because both are
+  // mutable and an operator reading this row a day later cannot recover either.
+  // A NULL write_mode means there was no override row at all, i.e. the shipped
+  // default — which is itself worth knowing, because with a boundary set that
+  // combination is the OTHER unreadable one.
+  boundary:         text('boundary'),
+  writeMode:        text('write_mode'),
+  // WHO. Same set and the same reasoning as sandbox_deletions: the app pool sets
+  // application_name and psql does not, which is itself the tell; inet_client_addr
+  // is NULL over a unix socket, which says the offender is on the database host.
+  dbUser:           text('db_user').notNull(),
+  application:      text('application'),
+  clientAddr:       text('client_addr'),
+  clientPort:       integer('client_port'),
+  backendPid:       integer('backend_pid').notNull(),
+  txid:             bigint('txid', { mode: 'number' }).notNull(),
+  statementStart:   timestamp('statement_start', { withTimezone: true }).notNull(),
+  query:            text('query'),
+  refusedAt:        timestamp('refused_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // The readiness window is a time range over the whole table — that is the only
+  // question the gate and the sentinel ask — so the time index is the one that
+  // matters. Born with the table, so the hot-table index lint does not apply and
+  // never will: nothing writes here on a healthy fleet.
+  refusedIdx: index('bill_wfence_refused_idx').on(t.refusedAt),
+  // "Which sandbox is this process settling" — the second question, asked once a
+  // hit exists.
+  sandboxIdx: index('bill_wfence_sandbox_idx').on(t.sandboxId, t.refusedAt),
+}));
+
 // ── Period accumulators — the enforcement read path ────────────────────────
 // What turns a spend-limit decision from a month-long GROUP BY over a
 // multi-hundred-megabyte table, run per limited org per cycle on every CP
