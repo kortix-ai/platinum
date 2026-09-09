@@ -471,6 +471,15 @@ export type SegmentFinding = {
   detail: string;
 };
 
+/**
+ * How many accrual months the rows-vs-segments parity check examines by default.
+ *
+ * Two: the current period and the one before it, so a cutover run in the first
+ * minutes of a month still compares the month that actually holds the traffic.
+ * It is a bound on a scan of `billing_events`, not a policy — see reconcileSegments.
+ */
+export const SEGMENT_PARITY_PERIODS = 2;
+
 export type SegmentInvariant = {
   kind: 'duplicate_open' | 'misaligned_close' | 'billed_over_span' | 'nonuniform';
   count: number;
@@ -487,19 +496,100 @@ export type SegmentInvariant = {
  * Scoped to settlements from the first segment onward. Comparing whole periods
  * would charge the segments with history that predates them and report drift for
  * every org on the day dual-write is enabled.
+ *
+ * BOUNDED IN WHAT IT SCANS, not just in what it returns. `limit` caps the rows
+ * that come BACK; on its own that is not a bound at all, because both sides are
+ * aggregates and the aggregate is computed before the LIMIT ever applies. The
+ * raw side reads `billing_events` — the largest table in the database, and the
+ * one that grows for every minute of every sandbox for as long as dual-write is
+ * on — so an unwindowed version of this becomes a full scan of it, on a request
+ * path (the admin endpoint) and on a 60s tick (the sentinel).
+ *
+ * So `sincePeriods` bounds it to the last N accrual months, and the SAME bound
+ * is applied to BOTH sides. That symmetry is the whole reason it is safe: a
+ * segment's period_start IS the UTC month of every raw row folded into it, so
+ * filtering raw rows at a UTC month start excludes exactly the (org, period)
+ * pairs the segment filter excludes. Cut only one side and the comparison would
+ * report drift for every org whose earlier months were half-excluded, which is
+ * the failure mode of a naive time window on a parity check.
+ *
+ * What the window costs is stated rather than hidden: drift in a period older
+ * than the window is NOT looked at. In `dual` that is not a gap in practice —
+ * dual-write is a rollout state measured in days, not months — and `sincePeriods`
+ * is there for the case where it is.
+ *
+ * AND WHAT IT STILL COSTS, MEASURED, because "bounded" is not "cheap". On a
+ * fleet-shaped fixture (700 sandboxes, 60s cadence, 3 rows each, 3.02M uptime
+ * rows in the window against 1,400 segments) this plans as an index scan on
+ * billing_ts_idx and runs in 1.40 s — roughly 0.46 µs per in-window row, so a
+ * full month of that fleet is tens of seconds. That is why this is on the
+ * operator's pre-flight, the admin endpoint and a slow background pass, and NOT
+ * on the leader's 60s tick: segmentInvariants below is what runs there.
  */
 export async function reconcileSegments(
-  ex: Executor, opts: { limit?: number } = {},
-): Promise<{ checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[] }> {
+  ex: Executor, opts: { limit?: number; sincePeriods?: number } = {},
+): Promise<{
+  checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[];
+  /** Accrual months examined, and the instant they start at — so a caller can
+   *  say what a clean answer actually covered rather than implying "everything". */
+  periodsScanned: number; windowStart: string | null;
+  /** The row cap was reached, so `findings` is a prefix of a longer list. */
+  truncated: boolean;
+}> {
   const limit = Math.min(Math.max(1, opts.limit ?? 200), 1000);
+  const periods = Math.min(Math.max(1, opts.sincePeriods ?? SEGMENT_PARITY_PERIODS), 36);
 
   const rows = (await ex.execute(sql`
-    WITH dual_start AS (SELECT min(created_at) AS t FROM billing_usage_segments),
+    -- WHERE EACH SANDBOX'S DUAL-WRITE ERA BEGINS, per sandbox — NOT one global
+    -- min(created_at) over the segment table, which is what this used to be
+    -- and which is wrong in both directions.
+    --
+    -- created_at is when the segment ROW WAS INSERTED; the raw row it was
+    -- written alongside carries the settlement INSTANT, which the writer
+    -- captured a few milliseconds earlier. Measured on a rig: raw ts
+    -- 01:55:59.115, segment created_at 01:55:59.119. So the very first
+    -- settlement's rows sat 4 ms BELOW the bound and were dropped from the raw
+    -- side while their seconds stayed on the segment side.
+    --
+    -- On a fleet with exactly one settlement that produced NO finding and no
+    -- alarm — the raw CTE emitted no row for the pair, the inner join dropped
+    -- it, and the gate reported checked: 0, which reads exactly like "nothing
+    -- is wrong". On a fleet with several it produced the opposite: seg > raw for
+    -- the earliest period, i.e. a permanent false segment_drift that no
+    -- operator could ever clear. Both were invisible while nothing called this.
+    --
+    -- A segment's own started_at is the instant its coverage begins, and a
+    -- settlement's raw row carries the END of the interval it bills — so
+    -- ts > min(started_at) for THAT sandbox admits every dual-era row and
+    -- excludes every pre-dual one, exactly. Per sandbox rather than global
+    -- because dual-write does not begin at the same instant for every box: with
+    -- one global bound, a sandbox whose first segment came later contributed
+    -- pre-dual rows to a period whose segments do not cover them.
+    --
+    -- A sandbox with NO segments at all is excluded here rather than reported.
+    -- That is deliberate division of labour, not a blind spot: rows with no
+    -- segment are exactly what uncoveredMeteredRows exists to find, and folding
+    -- them in here would report one defect as two, under a name (drift) that
+    -- points at the fold rather than at the process that wrote them.
+    WITH first_seg AS (
+      SELECT sandbox_id, min(started_at) AS t0 FROM billing_usage_segments GROUP BY 1
+    ),
+    -- The UTC month start N-1 months back, computed the same way period_start
+    -- was (billingAccumulator.periodStartMs uses Date.UTC), so the bound lands
+    -- ON a period boundary on any server whatever its TimeZone is. A bound in
+    -- the middle of a month would split one (org, period) pair across the
+    -- filter and manufacture drift out of the window itself.
+    win AS (
+      SELECT (date_trunc('month', now() AT TIME ZONE 'UTC')
+              - ${sql.raw(String(periods - 1))} * interval '1 month') AT TIME ZONE 'UTC' AS t
+    ),
     seg AS (
       SELECT org_id, period_start,
              sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
              sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
-        FROM billing_usage_segments GROUP BY 1, 2
+        FROM billing_usage_segments, win w
+       WHERE period_start >= w.t
+       GROUP BY 1, 2
     ),
     raw AS (
       -- date_trunc('month', ts) truncates in the SESSION timezone, and the
@@ -516,8 +606,12 @@ export async function reconcileSegments(
              COALESCE(sum(CASE WHEN be.size_class = 'storage'
                                THEN be.quantity * be.unit_price_micros / 3600.0
                                ELSE be.quantity * be.unit_price_micros END), 0)::numeric micros
-        FROM billing_events be, dual_start d
-       WHERE be.event_type = 'sandbox.uptime' AND be.ts >= d.t
+        FROM billing_events be
+        JOIN first_seg f ON f.sandbox_id = be.sandbox_id
+        CROSS JOIN win w
+       WHERE be.event_type = 'sandbox.uptime'
+         AND be.ts > f.t0                 -- this sandbox's dual-write era
+         AND be.ts >= w.t                 -- and inside the scanned months
        GROUP BY 1, 2
     )
     SELECT seg.org_id, seg.period_start::text AS period_start,
@@ -548,8 +642,42 @@ export async function reconcileSegments(
     }
   }
 
+  const inv = await segmentInvariants(ex, periods);
+
+  return {
+    checked: rows.length, findings, invariants: inv.invariants,
+    periodsScanned: periods,
+    windowStart: inv.windowStart,
+    truncated: rows.length >= limit,
+  };
+}
+
+/**
+ * The segment table's own invariants, WITHOUT the parity aggregate.
+ *
+ * Split out because the two halves of reconcileSegments have wildly different
+ * costs and wildly different cadences. Parity reads `billing_events` — the
+ * largest table there is — so it belongs on an operator's pre-flight and on a
+ * slow background pass. These four read `billing_usage_segments` alone, which is
+ * bounded by construction (one row per sandbox, resource and period: the whole
+ * point of the compact representation), so they are cheap enough to run on the
+ * leader's 60s tick and that is where the post-cutover sentinel runs them.
+ *
+ * Deliberately NOT windowed. They are properties of the table, one breach
+ * anywhere means apportionment is already unsound, and windowing a scan that is
+ * already bounded would trade a real bound for a decorative one.
+ */
+export async function segmentInvariants(
+  ex: Executor, periods = SEGMENT_PARITY_PERIODS,
+): Promise<{ invariants: SegmentInvariant[]; breaches: number; windowStart: string | null }> {
+  const p = Math.min(Math.max(1, periods), 36);
   const [inv] = (await ex.execute(sql`
     SELECT
+      -- Carried here rather than off the parity rows: those can legitimately be
+      -- empty, and a coverage statement that disappears exactly when the check
+      -- finds nothing is the one that gets misread as "everything is fine".
+      ((date_trunc('month', now() AT TIME ZONE 'UTC')
+        - ${sql.raw(String(p - 1))} * interval '1 month') AT TIME ZONE 'UTC')::text AS window_start,
       (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
          WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)::int AS duplicate_open,
       (SELECT count(*) FROM billing_usage_segments
@@ -571,7 +699,11 @@ export async function reconcileSegments(
   push('billed_over_span', 'a segment billed more seconds than it spans; apportioning it overstates usage');
   push('nonuniform', 'a non-capped segment lost wall-clock it never billed; it will be attributed wholesale rather than apportioned');
 
-  return { checked: rows.length, findings, invariants };
+  return {
+    invariants,
+    breaches: invariants.reduce((a, i) => a + i.count, 0),
+    windowStart: (inv as any)?.window_start ? String((inv as any).window_start) : null,
+  };
 }
 
 export type ReconcileSummary = {

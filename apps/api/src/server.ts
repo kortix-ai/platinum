@@ -61,7 +61,7 @@ import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
-import { usageWindow } from './usageSource';
+import { usageWindow, compactReadFrom } from './usageSource';
 import { isOverLimit, spendGateDiagnostics } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
@@ -72,6 +72,7 @@ import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
+import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
@@ -2086,6 +2087,12 @@ app.get('/metrics', async (c) => {
   await ledgerDedupReady().catch(() => {});
   const guard = ledgerGuardReport();
   const bhm = await readBillingHealth(db);
+  // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
+  // path. The three checks behind it are bounded but they are still three
+  // statements against the accounting tables, and running them per scrape would
+  // put the monitoring cost back on an interval nobody here chooses.
+  const sentinel = sentinelReport();
+  const rsum = sentinel.summary;
 
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
@@ -2366,11 +2373,60 @@ app.get('/metrics', async (c) => {
     `platinum_billing_table_rows_estimated{table="billing_events"} ${Number(bhm.billing_events_rows_est ?? 0)}`,
     `platinum_billing_table_rows_estimated{table="billing_request_watermarks"} ${Number(bhm.request_receipt_rows_est ?? 0)}`,
     `platinum_billing_table_rows_estimated{table="credit_ledger"} ${Number(bhm.credit_ledger_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="billing_usage_segments"} ${Number(bhm.usage_segment_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="sandbox_billing_watermark"} ${Number(bhm.watermark_rows_est ?? 0)}`,
     `# HELP platinum_billing_table_bytes Total relation size (heap plus indexes plus TOAST) of the billing tables. None of them is reaped today.`,
     `# TYPE platinum_billing_table_bytes gauge`,
     `platinum_billing_table_bytes{table="billing_events"} ${Number(bhm.billing_events_bytes ?? 0)}`,
     `platinum_billing_table_bytes{table="billing_request_watermarks"} ${Number(bhm.request_receipt_bytes ?? 0)}`,
     `platinum_billing_table_bytes{table="credit_ledger"} ${Number(bhm.credit_ledger_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="billing_usage_segments"} ${Number(bhm.usage_segment_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="sandbox_billing_watermark"} ${Number(bhm.watermark_bytes ?? 0)}`,
+    // ── the compact-read boundary, and what watches it ────────────────────
+    //
+    // Read from CONFIG, not from the sentinel, so every process answers it:
+    // whether the cutover has happened is a fact about the fleet, and a
+    // follower that reported 0 here would make "is the boundary set" depend on
+    // which process the scraper hit.
+    `# HELP platinum_billing_cutover_boundary_set 1 once billing.compact_read_from is set, i.e. once readers count segments above the boundary instead of raw rows. 0 before the cutover.`,
+    `# TYPE platinum_billing_cutover_boundary_set gauge`,
+    `platinum_billing_cutover_boundary_set ${compactReadFrom() ? 1 : 0}`,
+    // Everything below comes from the leader's sentinel loop as a SNAPSHOT.
+    // -1 is "this process has not scanned", never "clean": the loop is
+    // leader-only, so on a follower — or on a leader in the first seconds after
+    // an election — a confident 0 would be a claim nobody measured. Same
+    // convention as platinum_billing_ledger_guard above. Alert on max() across
+    // the fleet and -1 can never mask a real finding.
+    `# HELP platinum_billing_cutover_sentinel_age_s Seconds since the post-cutover sentinel last completed a scan. -1 when this process has never scanned (follower, or no boundary set). A climbing value means the watcher itself is dead.`,
+    `# TYPE platinum_billing_cutover_sentinel_age_s gauge`,
+    `platinum_billing_cutover_sentinel_age_s ${sentinel.at === 0 ? -1 : Math.round((Date.now() - sentinel.at) / 1000)}`,
+    `# HELP platinum_billing_cutover_uncovered_rows Metered uptime rows ABOVE the boundary with no segment covering them, over the last 30 minutes. Nonzero means a control plane without the segment writer is still settling: that usage is counted by NEITHER representation while the wallet is still debited for it. -1 = not scanned.`,
+    `# TYPE platinum_billing_cutover_uncovered_rows gauge`,
+    `platinum_billing_cutover_uncovered_rows ${sentinel.at === 0 ? -1 : sentinel.uncoveredRows}`,
+    `# HELP platinum_billing_cutover_straddling_segments Segments spanning the boundary that absorbed more than one settlement, so the seconds below it are counted as raw rows AND inside the segment. Zero is the only acceptable value. -1 = not scanned.`,
+    `# TYPE platinum_billing_cutover_straddling_segments gauge`,
+    `platinum_billing_cutover_straddling_segments ${sentinel.at === 0 ? -1 : sentinel.straddling}`,
+    `# HELP platinum_billing_segment_invariant_breaches Segment rows breaching a writer invariant every reader's apportionment rests on (duplicate open, misaligned close, billed over span, non-uniform). -1 = not scanned.`,
+    `# TYPE platinum_billing_segment_invariant_breaches gauge`,
+    `platinum_billing_segment_invariant_breaches ${sentinel.at === 0 ? -1 : sentinel.invariantBreaches}`,
+    // Fixed label set, eight series, never a series per organization — the same
+    // rule the reconcile summary itself is built around.
+    `# HELP platinum_billing_reconcile_findings Reconciliation findings by check, from the sentinel's slower summary pass. -1 = no summary has completed on this process.`,
+    `# TYPE platinum_billing_reconcile_findings gauge`,
+    `platinum_billing_reconcile_findings{check="wallet_unbacked"} ${rsum ? rsum.walletsUnbacked : -1}`,
+    `platinum_billing_reconcile_findings{check="wallet_mismatch"} ${rsum ? rsum.walletsMismatched : -1}`,
+    `platinum_billing_reconcile_findings{check="accrual_ledger_mismatch"} ${rsum ? rsum.accrualLedgerMismatches : -1}`,
+    `platinum_billing_reconcile_findings{check="accrual_over_debited"} ${rsum ? rsum.accrualOverDebited : -1}`,
+    `platinum_billing_reconcile_findings{check="segment_drift"} ${rsum ? rsum.segmentDrift : -1}`,
+    `platinum_billing_reconcile_findings{check="segment_invariant"} ${rsum ? rsum.segmentInvariantBreaches : -1}`,
+    `# HELP platinum_billing_reconcile_checked Rows compared by the reconcile summary, by check. Coverage for the findings above: a zero finding count over zero checked rows is not a clean bill of health.`,
+    `# TYPE platinum_billing_reconcile_checked gauge`,
+    `platinum_billing_reconcile_checked{check="wallets"} ${rsum ? rsum.walletsChecked : -1}`,
+    `platinum_billing_reconcile_checked{check="accrual_periods"} ${rsum ? rsum.accrualPeriodsChecked : -1}`,
+    `platinum_billing_reconcile_checked{check="segment_periods"} ${rsum ? rsum.segmentPeriodsChecked : -1}`,
+    `# HELP platinum_billing_wallet_drift_abs_micros Absolute micro-dollars of drift between wallet balances and the signed sum of their own ledgers. -1 = no summary has completed on this process.`,
+    `# TYPE platinum_billing_wallet_drift_abs_micros gauge`,
+    `platinum_billing_wallet_drift_abs_micros ${rsum ? rsum.walletDriftAbsMicros : -1}`,
     `# HELP platinum_shared_volume_used_bytes Logical bytes currently accounted to live Shared Volumes`,
     `# TYPE platinum_shared_volume_used_bytes gauge`,
     `platinum_shared_volume_used_bytes ${m.shared_volume_used_bytes ?? 0}`,
@@ -2727,6 +2783,23 @@ globalLeader.runAsLeader(() => {
   startWebhookRetryLoop();
   startCasChunkGc();
 });
+// The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
+// it issues NO queries at all until billing.compact_read_from is set.
+//
+// It exists because the cutover pre-flight is honest about a failure it cannot
+// prevent: fleet readiness is evidence, not proof — it can only see control
+// planes that actually settled inside the readiness window, so one that is up,
+// old and IDLE passes every check and then starts settling after the boundary
+// is stamped. Its raw rows land above the boundary with no segment, no reader
+// counts them, and the wallet is debited anyway. Nothing watched for that;
+// uncoveredMeteredRows and verifyCutover both ran only when a human typed the
+// command. See startBoundarySentinel.
+//
+// Started OUTSIDE runAsLeader's callback with the predicate injected, the way
+// startSpendLimitRefresher is: the callback fires once on election, and this
+// loop has to keep its own leadership check so a lost lease stops the scans
+// rather than leaving two processes asking the same question.
+startBoundarySentinel(() => globalLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();

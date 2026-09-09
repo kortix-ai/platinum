@@ -64,9 +64,29 @@ export async function readBillingHealth(
           WHERE c.relname = 'billing_request_watermarks' AND c.relkind = 'r') AS request_receipt_rows_est,
         (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
           WHERE c.relname = 'credit_ledger' AND c.relkind = 'r') AS credit_ledger_rows_est,
+        -- THE TWO TABLES THE COMPACT REPRESENTATION IS JUDGED ON, and they were
+        -- both missing. The whole argument for segments is that they replace a
+        -- per-minute row with one row per (sandbox, resource, period) — a claim
+        -- about SIZE — and nothing here measured either side of it. Without
+        -- billing_usage_segments there is no way to see the compaction working,
+        -- or failing; without sandbox_billing_watermark there is no way to see
+        -- the row the settlement path rewrites on every cycle, which is the one
+        -- most exposed to bloat (see the HOT fillfactor change) and the one
+        -- whose growth is a function of sandboxes ever created, not of activity.
+        (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
+          WHERE c.relname = 'billing_usage_segments' AND c.relkind = 'r') AS usage_segment_rows_est,
+        (SELECT COALESCE(GREATEST(MAX(c.reltuples), 0), 0)::bigint FROM pg_class c
+          WHERE c.relname = 'sandbox_billing_watermark' AND c.relkind = 'r') AS watermark_rows_est,
         COALESCE(pg_total_relation_size('billing_events'), 0)::bigint             AS billing_events_bytes,
         COALESCE(pg_total_relation_size('billing_request_watermarks'), 0)::bigint AS request_receipt_bytes,
-        COALESCE(pg_total_relation_size('credit_ledger'), 0)::bigint              AS credit_ledger_bytes
+        COALESCE(pg_total_relation_size('credit_ledger'), 0)::bigint              AS credit_ledger_bytes,
+        -- to_regclass, not a bare name: pg_total_relation_size('missing') raises
+        -- and the whole health row would then be served from a stale cache (or
+        -- empty on a fresh process), taking the SIX gauges above down with it.
+        -- These two tables exist in every migrated database, but a metrics query
+        -- that fails closed on one absent relation is a cost nobody would choose.
+        COALESCE(pg_total_relation_size(to_regclass('billing_usage_segments')), 0)::bigint    AS usage_segment_bytes,
+        COALESCE(pg_total_relation_size(to_regclass('sandbox_billing_watermark')), 0)::bigint AS watermark_bytes
     `)) as any[];
     const row = (rows?.[0] ?? {}) as BillingHealthRow;
     cache = { at: t, row };

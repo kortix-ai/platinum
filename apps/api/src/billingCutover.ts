@@ -33,6 +33,8 @@ import { db } from './db/client';
 import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
+import { reconcileSegments, reconcileSummary, segmentInvariants, SEGMENT_PARITY_PERIODS,
+         type ReconcileSummary } from './billingReconcile';
 
 /**
  * The boundary as a bare string, comparable across the two encodings this repo
@@ -61,6 +63,17 @@ export const FLEET_READY_WINDOW_MS = 30 * 60_000;
  * costs nothing and being late double-counts.
  */
 export const BOUNDARY_LEAD_MS = 120_000;
+
+/**
+ * How many (org, period) parity rows the cutover gate asks for.
+ *
+ * It only ever needs to know whether the number is zero, so this is a cap on how
+ * much detail an operator is handed, not on the judgement: the count of rows
+ * returned is compared against the cap and reported as truncated when it is hit,
+ * so "200 orgs disagree" is never rendered as "200 orgs disagree, and that is
+ * all of them". The scan itself is bounded by SEGMENT_PARITY_PERIODS.
+ */
+export const SEGMENT_PARITY_LIMIT = 200;
 
 /**
  * Everything that must be true before the boundary may move.
@@ -137,6 +150,47 @@ export async function cutoverBlockers(ex: { execute: (q: any) => Promise<any> } 
   if (Number(inv?.over_span ?? 0) > 0) out.push({ code: 'billed_over_span', detail: `${inv.over_span} segment(s) billed more seconds than they span` });
   if (Number(inv?.dup_open ?? 0) > 0) out.push({ code: 'duplicate_open', detail: `${inv.dup_open} (sandbox, resource) pair(s) have more than one open segment` });
 
+  // AND FINALLY: DO THE TWO REPRESENTATIONS SAY THE SAME THING?
+  //
+  // Every check above is STRUCTURAL — the writer is running, its invariants
+  // hold, segments exist. None of them compares a segment against the rows it
+  // was folded from, and that is the only question the cutover actually turns
+  // on: after the boundary the raw rows stop being read, so a quantity the
+  // segments got wrong becomes the only quantity there is, permanently and
+  // silently. reconcileSegments is the check that answers it, its own header
+  // calls itself THE CUTOVER GATE, and until now nothing outside a test ever
+  // called it — so an operator could pass every pre-flight and cut over with
+  // the two representations disagreeing.
+  //
+  // Parity is an EXACT equality while dual-write is on, not a tolerance: the
+  // segment quantities are folded from the very rows the same transaction
+  // inserts, never re-metered from the shape. Any difference at all is a bug in
+  // the fold, and it is the one finding that must stop the move outright.
+  //
+  // Bounded to SEGMENT_PARITY_PERIODS accrual months on BOTH sides, because
+  // this is a pre-flight an operator runs at a maintenance window and the raw
+  // side reads the largest table in the database — see reconcileSegments. The
+  // window is stated in the blocker text rather than implied, so nobody reads a
+  // clean pre-flight as a statement about a period it never looked at.
+  //
+  // Only the PARITY findings are read here. reconcileSegments also returns the
+  // segment invariants, and the three above already report those under their own
+  // codes — deliberately, because a blocker list is what an operator acts on one
+  // line at a time, and one invariant reported twice under two names costs more
+  // than the ~3 ms the second query takes.
+  const parity = await reconcileSegments(ex, { limit: SEGMENT_PARITY_LIMIT, sincePeriods: SEGMENT_PARITY_PERIODS });
+  if (parity.findings.length > 0) {
+    const shown = parity.findings.slice(0, 3)
+      .map((f) => `${f.orgId} ${f.periodStart}: ${f.detail}`).join('; ');
+    out.push({ code: 'segment_drift', detail:
+      `${parity.findings.length}${parity.truncated ? '+' : ''} (org, period) pair(s) where the segments and the `
+      + `raw rows disagree, over ${parity.checked} pair(s) compared since ${parity.windowStart ?? 'the first segment'} `
+      + `(${parity.periodsScanned} accrual month(s)) — ${shown}. `
+      + `Parity is exact by construction while both are written, so this is a fold bug, not rounding. `
+      + `Cutting over now makes the wrong number the only number: the raw rows stop being read and nothing can `
+      + `ever compare against them again` });
+  }
+
   return out;
 }
 
@@ -169,10 +223,18 @@ export async function cutoverBlockers(ex: { execute: (q: any) => Promise<any> } 
  * `sandboxIds` scopes the check; the cutover uses it unscoped, and tests use it
  * to assert on their OWN evidence rather than on a fleet-wide count that other
  * activity could satisfy.
+ *
+ * `notBefore` raises the lower bound, and after the cutover it is what makes the
+ * count MEAN something different. Before the boundary an uncovered row is a
+ * readiness problem but the money is still right: raw rows are authoritative
+ * below C, so the row is counted. Above C nothing reads it and nothing reads a
+ * segment that was never written, so the same row is usage that is metered,
+ * billed to nobody, and invisible in every report — while the wallet is still
+ * debited from the accumulator. Passing C here is what separates the two.
  */
 export async function uncoveredMeteredRows(
   ex: { execute: (q: any) => Promise<any> } = db,
-  opts: { sandboxIds?: readonly string[] } = {},
+  opts: { sandboxIds?: readonly string[]; notBefore?: Date } = {},
 ): Promise<{ count: number; newest: string | null }> {
   // An inlined, VALIDATED IN list rather than `= ANY(${ids})`: drizzle binds a JS
   // array as a single text parameter, which Postgres then rejects as a malformed
@@ -180,12 +242,17 @@ export async function uncoveredMeteredRows(
   const scope = opts.sandboxIds && opts.sandboxIds.length > 0
     ? sql` AND be.sandbox_id IN (${sql.raw(opts.sandboxIds.map(lit).join(','))})`
     : sql``;
+  // A floor of '-infinity' rather than a branch: the bound is one GREATEST
+  // either way, so the plan an operator reads in EXPLAIN is the same plan the
+  // sentinel runs, and there is no second SQL shape to keep in step.
+  const floor = opts.notBefore ? opts.notBefore.toISOString() : '-infinity';
   const [r] = await ex.execute(sql`
     WITH dual_start AS (SELECT min(created_at) AS t FROM billing_usage_segments)
     SELECT count(*)::int AS n, max(be.ts)::text AS newest
       FROM billing_events be, dual_start d
      WHERE be.event_type = 'sandbox.uptime'
-       AND be.ts > GREATEST(now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}, d.t)${scope}
+       AND be.ts > GREATEST(now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}, d.t,
+                            ${floor}::timestamptz)${scope}
        AND NOT EXISTS (
          SELECT 1 FROM billing_usage_segments g
           WHERE g.sandbox_id = be.sandbox_id
@@ -381,3 +448,242 @@ export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = 
 
 /** The actor string the config layer requires; see refuseFreeformCutover. */
 export const cutoverActor = (who: string): string => `${CUTOVER_ACTOR_PREFIX}${who}`;
+
+// ── the sentinel: what watches AFTER the boundary is set ────────────────────
+//
+// The pre-flight is honest about its own limit and the internal doc states it:
+// fleet readiness is EVIDENCE, NOT PROOF. It can only see control planes that
+// actually settled something inside the readiness window. A process that is up,
+// old and idle during the pre-flight is invisible to it — and there is nothing
+// clever to add, because there is no fleet version registry to ask.
+//
+// So the failure it cannot prevent is a real one, and it is silent: that old
+// process picks up work AFTER the boundary is stamped and settles a sandbox.
+// It writes raw uptime rows with `ts > C` and no segment, because it has no
+// segment writer. Above C no reader looks at raw rows, and there is no segment
+// to look at instead, so that usage is counted by NEITHER representation — while
+// the accumulator keeps debiting the wallet for it. Every dashboard is short,
+// every spend limit is under-counted, the invoice is wrong, and nothing anywhere
+// errors.
+//
+// Until now nothing would ever notice: `uncoveredMeteredRows` and
+// `verifyCutover` exist and are correct, and both run exactly when a human types
+// the command. This runs them on a schedule instead, on the leader, only while a
+// boundary is set, and publishes the answer as gauges and alerts.
+//
+// BOUNDED BY CONSTRUCTION, because it runs on the 60s billing cadence. Measured
+// against a fleet-shaped fixture (700 sandboxes, 60s cadence, 3.02M uptime rows,
+// 1,400 segments):
+//   • uncovered rows — `billing_events` over the LAST 30 MINUTES and above C.
+//     Index Scan on billing_ts_idx, 21,000 rows examined, 575 buffers, 10.6 ms.
+//     The row count is a function of the WINDOW, not of the table;
+//   • straddling segments — `billing_usage_segments` above C. Seq Scan, 94
+//     buffers, 0.8 ms; that table is bounded by design at one row per (sandbox,
+//     resource, period), which is the entire point of the representation;
+//   • the segment invariants — the same table, no join to billing_events.
+//     300 buffers, 3.4 ms.
+// The reconcile SUMMARY is the one expensive part (it aggregates credit_ledger
+// and, through reconcileSegments, billing_events), so it runs on its own slower
+// sub-cadence rather than every tick. See SENTINEL_SUMMARY_EVERY_MS.
+
+export type SentinelFinding = {
+  /**
+   * 'uncovered_rows'     — THE ONE THIS EXISTS FOR. Metered rows above the
+   *                        boundary that no segment covers: billed to the wallet,
+   *                        counted by no reader.
+   * 'straddling'         — a segment holding settlements from both sides of C, so
+   *                        its lower half is counted as raw rows AND inside the
+   *                        segment. The invariant verifyCutover checks.
+   * 'segment_invariant'  — the writer's own invariants, which every reader's
+   *                        apportionment rests on.
+   */
+  code: 'uncovered_rows' | 'straddling' | 'segment_invariant';
+  count: number;
+  detail: string;
+};
+
+export type SentinelReport = {
+  /** When this scan finished (ms). 0 in the never-ran snapshot. */
+  at: number;
+  /** The boundary the scan was judged against; null when none is set. */
+  boundary: string | null;
+  uncoveredRows: number;
+  /** Newest uncovered row, so a page can say how live the bleed is. */
+  uncoveredNewest: string | null;
+  straddling: number;
+  invariantBreaches: number;
+  findings: SentinelFinding[];
+  /** Refreshed on the slow sub-cadence; null until the first one completes. */
+  summary: ReconcileSummary | null;
+  summaryAt: number;
+};
+
+/** The never-ran snapshot. Distinguishable from a clean one by `at === 0`, which
+ *  is what keeps a process that has never scanned from publishing a confident
+ *  zero — see the -1 gauges in server.ts. */
+const NEVER: SentinelReport = {
+  at: 0, boundary: null, uncoveredRows: 0, uncoveredNewest: null, straddling: 0,
+  invariantBreaches: 0, findings: [], summary: null, summaryAt: 0,
+};
+
+let lastReport: SentinelReport = NEVER;
+
+/** The last completed scan, for /metrics. A SNAPSHOT read: the scrape handler
+ *  must never issue these queries itself, or the monitoring cost becomes a
+ *  function of how many scrapers point at the control plane. */
+export function sentinelReport(): SentinelReport { return lastReport; }
+
+/** Test seam — the module-level snapshot would otherwise leak between cases. */
+export function resetSentinelForTests(): void { lastReport = NEVER; running = false; }
+
+/**
+ * One pass. Read-only, and cheap enough for the billing cadence.
+ *
+ * Returns the never-ran shape with `at` stamped when no boundary is set: with no
+ * boundary there is no above-C to look at, the cutover has not happened, and the
+ * pre-flight owns the question instead. Issuing zero queries in that state is
+ * what makes it free to schedule this unconditionally.
+ */
+export async function boundarySentinelScan(
+  ex: { execute: (q: any) => Promise<any> } = db,
+  opts: { summary?: boolean; now?: () => number } = {},
+): Promise<SentinelReport> {
+  const now = opts.now ?? Date.now;
+  const c = boundaryLiteral(cfgString(K.COMPACT_READ_FROM));
+  if (!c) {
+    // PUBLISHED, not just returned. A boundary can be withdrawn (a rollback is
+    // the whole reason `dual` is held across the cutover), and if this branch
+    // left the snapshot alone the gauges would keep serving the last findings
+    // from a boundary that no longer exists — an alarm about a state the fleet
+    // is no longer in, which is how a real signal gets learned as noise. The
+    // summary is carried forward: it is not about the boundary.
+    lastReport = { ...NEVER, at: now(), summary: lastReport.summary, summaryAt: lastReport.summaryAt };
+    return lastReport;
+  }
+
+  // The boundary as a Date for the row scope. An unparseable one is treated as
+  // "no floor beyond the 30-minute window" rather than skipping the scan: a
+  // malformed boundary is itself a reason to keep looking, and the alternative
+  // is a sentinel that goes quiet on exactly the config it cannot understand.
+  const cMs = Date.parse(c);
+  const notBefore = Number.isFinite(cMs) ? new Date(cMs) : undefined;
+
+  const [uncovered, straddle, inv] = await Promise.all([
+    uncoveredMeteredRows(ex, { notBefore }),
+    verifyCutover(ex),
+    segmentInvariants(ex),
+  ]);
+
+  const findings: SentinelFinding[] = [];
+  if (uncovered.count > 0) {
+    findings.push({ code: 'uncovered_rows', count: uncovered.count, detail:
+      `${uncovered.count} metered row(s) above the boundary have no segment covering them `
+      + `(newest ${uncovered.newest ?? 'unknown'}, window ${Math.round(FLEET_READY_WINDOW_MS / 60000)}m). `
+      + `A control plane without the segment writer is settling ABOVE ${c}: no reader counts those rows and `
+      + `there is no segment to count instead, while the wallet is still debited for them` });
+  }
+  if (straddle.straddling > 0) {
+    findings.push({ code: 'straddling', count: straddle.straddling, detail:
+      `${straddle.straddling} segment(s) span the boundary and absorbed more than one settlement, so the `
+      + `seconds below ${c} are counted as raw rows AND inside the segment` });
+  }
+  for (const i of inv.invariants) {
+    findings.push({ code: 'segment_invariant', count: i.count, detail: `${i.kind}: ${i.detail} (${i.count})` });
+  }
+
+  const report: SentinelReport = {
+    at: now(),
+    boundary: c,
+    uncoveredRows: uncovered.count,
+    uncoveredNewest: uncovered.newest,
+    straddling: straddle.straddling,
+    invariantBreaches: inv.breaches,
+    findings,
+    summary: lastReport.summary,
+    summaryAt: lastReport.summaryAt,
+  };
+  if (opts.summary) {
+    // Never allowed to fail the scan. The three checks above are the ones that
+    // page; the summary is context, and losing context must not cost the alarm.
+    try {
+      report.summary = await reconcileSummary(ex);
+      report.summaryAt = report.at;
+    } catch (e: any) {
+      console.warn(`[billing-sentinel] reconcile summary err: ${e?.message ?? e}`);
+    }
+  }
+  lastReport = report;
+  return report;
+}
+
+/** The leader's billing cadence. Same 60s as startBillingSampler, deliberately:
+ *  the thing being watched is written on that cadence, so watching faster only
+ *  costs queries and watching slower widens the window in which a silent bleed
+ *  goes unreported. */
+export const SENTINEL_TICK_MS = 60_000;
+/**
+ * The expensive half, and it is expensive by a MEASURED amount rather than a
+ * guessed one. reconcileSummary aggregates credit_ledger by org and runs the
+ * full rows-vs-segments parity, which on a fleet-shaped fixture (700 sandboxes,
+ * 3.02M uptime rows in the window) took 1.40 s — so a full accrual month of that
+ * fleet is tens of seconds of one connection.
+ *
+ * Half an hour, therefore. The three checks that page run every 60s and cost
+ * about 15 ms between them; these numbers are context for a dashboard, they move
+ * on the order of hours, and running them ten times as often would buy nothing
+ * and cost a connection on the busiest process in the fleet.
+ */
+export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
+
+let running = false;
+
+/**
+ * Run the sentinel on the leader, forever.
+ *
+ * Modelled on startBillingSampler / startSpendLimitRefresher: a self-scheduling
+ * loop with the leadership predicate INJECTED rather than imported, because
+ * leader.ts pulls in the dedicated control pool and dragging that into this
+ * module's graph would break every test that stubs db/client without it.
+ *
+ * Leader-only for the same reason the sampler is: this is a watcher, not a gate,
+ * and one process asking is enough. Followers publish -1 on the gauges rather
+ * than a zero they have not earned.
+ *
+ * Returns a stop function. Nothing in the control plane calls it — the loop
+ * lives as long as the process — but a test that starts a real tick has to be
+ * able to end it, and a background loop with no way out is how a suite hangs.
+ */
+export function startBoundarySentinel(
+  isLeader: () => boolean = () => true,
+  opts: { tickMs?: number; summaryEveryMs?: number; ex?: { execute: (q: any) => Promise<any> } } = {},
+): () => void {
+  if (running) return () => { running = false; };
+  running = true;
+  const tickMs = opts.tickMs ?? SENTINEL_TICK_MS;
+  const summaryEveryMs = opts.summaryEveryMs ?? SENTINEL_SUMMARY_EVERY_MS;
+  const ex = opts.ex ?? db;
+  console.log(`[billing-sentinel] post-cutover watch starting `
+    + `(cycle=${tickMs >= 1000 ? `${Math.round(tickMs / 1000)}s` : `${tickMs}ms`}, leader only)`);
+  (async () => {
+    let lastSummary = 0;
+    while (running) {
+      if (isLeader()) {
+        try {
+          const wantSummary = Date.now() - lastSummary >= summaryEveryMs;
+          const r = await boundarySentinelScan(ex, { summary: wantSummary });
+          if (wantSummary && r.summaryAt === r.at) lastSummary = r.at;
+          // Logged only when there is something to say. A silent watcher that
+          // prints a clean line every minute buries the one line that matters.
+          if (r.findings.length > 0) {
+            console.error(`[billing-sentinel] boundary=${r.boundary} ${r.findings.length} finding(s): `
+              + r.findings.map((f) => `[${f.code}] ${f.detail}`).join(' | '));
+          }
+        } catch (e: any) {
+          console.warn(`[billing-sentinel] scan err: ${e?.message ?? e}`);
+        }
+      }
+      await Bun.sleep(tickMs);
+    }
+  })();
+  return () => { running = false; };
+}

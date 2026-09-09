@@ -31,7 +31,7 @@ import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits }
 import { billingEnforcedFor } from '../billingGate';
 import { usageWindow, usageSeries } from '../usageSource';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
-         fetchProviderCashTxns, COMPARED_KINDS } from '../billingReconcile';
+         fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
@@ -1104,9 +1104,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const hours = Math.min(Math.max(parseInt(c.req.query('hours') ?? '168'), 1), 24 * 90);
     const sinceMs = Date.now() - hours * 3_600_000;
 
-    const [wallets, accruals] = await Promise.all([
+    // `periods` bounds the segment half's scan of billing_events; see
+    // reconcileSegments. Capped at 6 rather than 36 here because this runs on a
+    // REQUEST: a wider history is a legitimate question, and an admin HTTP
+    // handler that can be asked to aggregate a year of the largest table in the
+    // database is a denial of service with a query parameter. Measured on a
+    // fleet-shaped fixture: 1.40 s per 3.02M in-window uptime rows, so widening
+    // this is a deliberate act with a stated price, not a free knob.
+    const periods = Math.min(Math.max(parseInt(c.req.query('periods') ?? '2'), 1), 6);
+    const [wallets, accruals, segments] = await Promise.all([
       reconcileWallets(db, { limit }),
       reconcileAccruals(db, { limit }),
+      // THE CUTOVER GATE, surfaced. It is the only check that can answer whether
+      // the compact segments and the raw rows agree, and the window in which it
+      // is answerable at all is exactly the window in which both are written —
+      // once the raw rows stop there is no second record to compare against.
+      // Reported unconditionally rather than behind a flag: an operator running
+      // "does the accounting still add up" during a dual-write rollout is asking
+      // precisely this, and it was the one answer this endpoint did not give.
+      reconcileSegments(db, { limit, sincePeriods: periods }),
     ]);
 
     let payments: any = null;
@@ -1172,6 +1188,20 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         truncated: accruals.truncated,
         findings: accruals.findings,
       },
+      segments: {
+        periods_checked: segments.checked,
+        periods_scanned: segments.periodsScanned,
+        window_start: segments.windowStart,
+        finding_count: segments.findings.length,
+        truncated: segments.truncated,
+        findings: segments.findings,
+        // The writer invariants, alongside the parity rows rather than in a
+        // separate call: a quantity difference and a malformed segment have the
+        // same cause often enough that seeing one without the other sends the
+        // reader looking in the wrong place.
+        invariant_breaches: segments.invariants.reduce((a, i) => a + i.count, 0),
+        invariants: segments.invariants,
+      },
       payments,
       // Stated rather than implied: a clean report is not proof of correctness
       // for anything these three checks do not cover.
@@ -1182,6 +1212,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         'the provider half walks up to 10 pages of 100 per object type; a longer window reports `provider_complete: false` and every unmatched row becomes `unknown` rather than `unbacked`',
         'the ledger half reads at most 500 cash rows; a busier window reports `ledger_complete: false` and every unmatched provider transaction becomes `unknown` rather than `ungranted`',
         'disputes are excluded from the payment comparison: one dispute writes two ledger rows — the withdrawal and the reinstatement — under a single `dp_` external_ref, which no one-ref-one-transaction comparison can read as anything but a duplicate. That the two halves net to zero is asserted where they are written, in refunds.test.ts ("withdrawn + reinstated NET TO ZERO under two distinct keys")',
+        `the segment half compares only the last ${periods} accrual month(s) (?periods=, max 6) and only from the first segment onward — an earlier period is not examined, and the same bound is applied to both sides so the comparison stays exact`,
+        'the segment half can only answer at all while BOTH representations are written (billing.write_mode = dual). Under `accumulators` the raw rows have stopped, there is nothing left to compare against, and a clean answer here means only that nothing new disagreed',
       ],
     });
   })

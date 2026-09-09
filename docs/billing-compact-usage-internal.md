@@ -215,6 +215,49 @@ call the same three functions in `billingCutover.ts`, so they can't disagree.
   settled. A process that is up, old and idle is invisible to it. The operator
   sequence is still finish the rollout, drain, then check, and the
   `accumulators` refusal keeps its additional deploy-window age check on top.
+
+  **What is now DETECTED after the fact, rather than merely admitted.** The
+  failure the sentence above describes — an old process that was idle during the
+  pre-flight and picks up work afterwards — is now watched for continuously
+  instead of only when someone types the command. `startBoundarySentinel` runs on
+  the leader's 60s billing tick, issues no queries at all until
+  `billing.compact_read_from` is set, and then checks three things: uptime rows
+  **above the boundary** with no segment covering them (the exact shape that old
+  process produces), `verifyCutover().straddling`, and the segment invariants.
+  Findings surface as zero-cardinality gauges
+  (`platinum_billing_cutover_uncovered_rows`,
+  `platinum_billing_cutover_straddling_segments`,
+  `platinum_billing_segment_invariant_breaches`, and
+  `platinum_billing_cutover_sentinel_age_s`, which is how you tell a clean fleet
+  from a dead watcher) and as `billing_uncovered_usage` /
+  `billing_boundary_straddle` / `billing_segment_invariant` in alert-cron. A
+  process that never scanned publishes `-1`, never a `0` it has not earned.
+
+  Measured on a fleet-shaped fixture (700 sandboxes, 60s cadence, 3.02M uptime
+  rows, 1,400 segments): 10.6 ms / 0.8 ms / 3.4 ms per tick, the first an index
+  scan on `billing_ts_idx` whose row count is a function of the 30-minute window
+  and not of the table.
+
+  **Still merely undetectable, and unchanged by any of this:** an old control
+  plane that is up and stays idle. It writes nothing, so there is nothing to
+  observe. What has changed is only the interval between it starting to write
+  and somebody knowing — from "until a human runs the command" to one tick.
+- **Rows-vs-segments parity is now a cutover blocker, and is bounded.**
+  `reconcileSegments` calls itself the cutover gate and had no caller outside its
+  tests, so an operator could pass every pre-flight and cut over with the two
+  representations disagreeing — after which the raw rows stop being read and the
+  wrong number is the only number. It is now the `segment_drift` blocker and a
+  `segments` block on `GET /internal/admin/billing/reconcile`.
+
+  It is bounded to the last **2 accrual months** by default, and the bound is
+  applied to BOTH sides, on a UTC month boundary — a segment's `period_start` is
+  the UTC month of every raw row folded into it, so the two filters exclude
+  exactly the same (org, period) pairs and the comparison stays exact. Anything
+  older is not examined; `?periods=` (max 6 on the endpoint) widens it, at a
+  measured 1.40 s per 3.02M in-window rows. And it can only answer at all while
+  both representations are written: under `accumulators` there is no second
+  record to compare against, which is the whole reason the window in which this
+  question is answerable is the dual-write window.
 - **A single settlement may straddle the boundary, and is isolated when it does.**
   The interval that was open when the boundary arrived is opened and closed by
   that one settlement, exactly as a capped one is. It is counted once (its raw
