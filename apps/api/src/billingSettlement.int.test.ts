@@ -409,7 +409,7 @@ dbTest('over a full lifecycle, metered micros == charged micros for the org', as
 
   // 1. a box runs, and the 60s sampler takes a sample.
   const a = await seed(ORG2, { watermarkSecsAgo: 200 });
-  await sampleUptime(ON(ORG2));
+  await sampleUptime(ON(ORG2), { orgId: ORG2 });
 
   // 2. it runs a while longer and is stopped — the residual since the last
   //    sample is the money the old code dropped on the floor.
@@ -450,7 +450,7 @@ dbTest('the sampler settles inside its own claim transaction', async () => {
   const beforeMetered = await eventMicros({ org: ORG });
   const beforeThis = await eventMicros({ sandbox: id });
 
-  await sampleUptime(ON(ORG));
+  await sampleUptime(ON(ORG), { orgId: ORG });
 
   expect((await eventMicros({ sandbox: id })) - beforeThis).toBeGreaterThan(0);
   const metered = (await eventMicros({ org: ORG })) - beforeMetered;
@@ -461,6 +461,6 @@ dbTest('the sampler settles inside its own claim transaction', async () => {
   // all if it meters nothing).
   const midBalance = await balance(ORG);
   const midMetered = await eventMicros({ org: ORG });
-  await sampleUptime(ON(ORG));
+  await sampleUptime(ON(ORG), { orgId: ORG });
   expect(midBalance - (await balance(ORG))).toBe((await eventMicros({ org: ORG })) - midMetered);
 });

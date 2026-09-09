@@ -1088,10 +1088,21 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
   if (!rows.length) return;
   const { finalizeInterval, isComputeState } = await import('../billingFinalize');
   for (const r of rows) {
-    // Pool VMs are platform inventory, not customer compute. The sampler skips
-    // them by this exact predicate, so their watermark has never moved and a
-    // flush would book the whole life of the box against our own builder org —
-    // the same reason the delete flush skips them.
+    // Two skips with two different reasons — they are not the same set, and the
+    // earlier wording claimed the sampler excluded both.
+    //
+    //   pool:true      Platform inventory, not customer compute. The sampler
+    //                  excludes it by exactly this predicate (billing.ts
+    //                  candidate query: `(s.metadata->>'pool')::text IS
+    //                  DISTINCT FROM 'true'`), so its watermark has never moved
+    //                  and one flush would book the whole life of the box.
+    //   BUILDER_ORG_ID The sampler does NOT exclude this. `pool` is its only
+    //                  exclusion, so a builder-org VM that is not marked
+    //                  pool:true is sampled on the normal cadence and its
+    //                  watermark does advance; skipping it here drops just the
+    //                  residual since the last sample. Accepted because it is
+    //                  our own internal org and no customer is billed either
+    //                  way — not because the sampler already skipped it.
     if (String(r.pool ?? '') === 'true' || r.org_id === BUILDER_ORG_ID) continue;
     try {
       const flush = await finalizeInterval({

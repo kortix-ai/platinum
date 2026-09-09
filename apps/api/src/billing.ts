@@ -517,7 +517,15 @@ function parseOpenSegments(raw: unknown): OpenSegment[] {
 // globalLeader.runAsLeader, so there is exactly one sampler fleet-wide, and a
 // second concurrent caller would split intervals (harmless for totals) but
 // muddy the per-cycle counters below.
-export async function sampleUptime(flags?: GateFlags): Promise<void> {
+//
+// `only` exists for those tests and for nothing else. The sampler is
+// fleet-wide by design, which means a suite that calls it on a shared database
+// SETTLES AND BILLS EVERY OTHER TENANT IN IT -- measured: seeding one foreign
+// org and running an existing settlement suite wrote four billing_events rows
+// against an org that suite never created, and would have debited its wallet
+// had enforcement covered it. The production call site passes nothing and is
+// unchanged.
+export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; sandboxId?: string }): Promise<void> {
   // cpu+ram are billed for RUNNING sandboxes only. Storage (disk_gb) is billed
   // only when flags.bill_storage is on, and then for STOPPED sandboxes too —
   // their rootfs.ext4 still occupies host NVMe (standby storage).
@@ -631,7 +639,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
        WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped')` : sql`IN ('running', 'stopping')`}
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
-         AND s.id > ${cursor}
+         AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${SAMPLE_BATCH}
     `) as any[];

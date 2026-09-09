@@ -100,11 +100,28 @@ async function settleTransition(args: {
   id: string; orgId: string; userId: string | null;
   cpu: number; ramMb: number; diskGb: number;
   endAt: Date; computeUntil: boolean; label: string;
-  /** Platform inventory: the sampler skips it, so a flush would bill its whole life. */
+  /**
+   * Platform inventory. `pool:true` is the one and only row the sampler
+   * excludes, by exactly this predicate (billing.ts candidate query:
+   * `(s.metadata->>'pool')::text IS DISTINCT FROM 'true'`), so a pool VM's
+   * watermark has never moved and a flush here would book its whole life.
+   */
   pool?: boolean;
   /** An open transaction to settle inside, so the claim and its bill are one commit. */
   tx?: any;
 }): Promise<void> {
+  // Two skips, and they do NOT share a justification — the earlier wording said
+  // the sampler excluded both, and it does not:
+  //   pool:true      — genuinely invisible to the sampler (the predicate above),
+  //                    so its watermark still sits at creation and one flush
+  //                    would bill the whole life of the box in a single row.
+  //   BUILDER_ORG_ID — SAMPLED, like any other org. The candidate query filters
+  //                    on `pool` and nothing else, so a builder-org VM that is
+  //                    not marked pool:true is metered on the normal 60 s
+  //                    cadence and its watermark does advance. Skipping it here
+  //                    therefore drops only the residual since the last sample,
+  //                    which is accepted because the org is our own — not
+  //                    because the sampler had already excluded it.
   if (args.pool || args.orgId === BUILDER_ORG_ID) return;
   try {
     const res = await finalizeInterval({
@@ -6482,8 +6499,19 @@ export async function revertStaleStartWithoutCommand(row: any): Promise<boolean>
   return true;
 }
 
-export async function reconcileStuckTransitions(): Promise<void> {
-  const rows = await selectStuckTransitionRows();
+export async function reconcileStuckTransitions(sandboxId?: string): Promise<void> {
+  // Production calls this with no argument, over the whole fleet — that is the
+  // default and it is unchanged. `sandboxId` exists for the integration replay,
+  // because this pass does not merely observe: it converges rows to 'stopped'
+  // and BILLS the residual through settleTransition. A test that drives it
+  // unscoped therefore settles, and charges, every wedged row that happens to
+  // share the database — including sandboxes belonging to orgs the test never
+  // created. Scoping the read is the only thing that bounds the write.
+  // (The `selectStuckTransitionRows()` spelling of the fleet-wide call is also
+  // what destructivePaths.guard.test.ts follows to reach this pass's query and
+  // check the neverHeldData columns it selects; comments are stripped there, so
+  // the call itself has to carry it.)
+  const rows = await (sandboxId ? selectStuckTransitionRows(sandboxId) : selectStuckTransitionRows());
   for (const row of rows) {
     const id: string = row.id;
     // Freeing the resource and destroying the artifacts are two different acts,
@@ -8002,7 +8030,16 @@ export async function restoreLostStopSnap(): Promise<void> {
 // now performs can be driven directly by a test. Behaviour is unchanged: the
 // cycle calls it in the same place, and everything it touches was already
 // module scope.
-export async function reconcileLostHostSandboxes(): Promise<void> {
+export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<void> {
+  // `sandboxId` is optional and defaults to fleet-wide: production (cycle(), §1.5)
+  // calls it with no argument and behaves exactly as before. It exists for the
+  // same reason selectStuckTransitionRows() takes one — every branch below
+  // settles an interval, i.e. WRITES BILLING ROWS, so an integration test that
+  // drives this pass unscoped bills every lost-host sandbox in the database,
+  // including other tenants'. The region predicate is not a scope: it is
+  // satisfied by any row in the CP's own region, which is where a shared dev
+  // database's foreign fixtures live too.
+  const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
   // be recovered locally. Two paths:
@@ -8042,6 +8079,7 @@ export async function reconcileLostHostSandboxes(): Promise<void> {
        AND h.state = 'lost'
        AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       ${onlySandbox}
      LIMIT 50
   `);
   for (const row of (lostSbx as any[])) {

@@ -38,8 +38,31 @@
 //
 // Every test asserts three things, because any one of them alone can pass while
 // the money is still wrong: the watermark advanced to the TRANSITION INSTANT
-// (not now(), not the old anchor), billing rows exist for the residual, and a
-// second settlement of the same interval bills nothing more.
+// (not now(), not the old anchor), billing rows exist for the residual, and
+// RE-DRIVING THE TRIGGER bills nothing more.
+//
+// THE THIRD ONE REPLAYS THE TRIGGER, NOT THE ARITHMETIC. Calling finalizeInterval
+// again with endAt = the watermark the settlement just advanced to proves nothing
+// whatsoever: boundedSecs(base, end) with base == end is 0, so that call returns
+// billed=false and writes no rows *whether or not the compare-and-swap fence
+// exists* — on a never-settled sandbox holding 600 s of genuinely unbilled
+// compute it returns exactly the same answer. What production actually repeats is
+// the retried heartbeat, the duplicate completion, the next reconciler pass, the
+// second POST — so that is what gets re-driven here, and the assertion is that
+// billing_events' row count and summed quantities do not move.
+//
+// SCOPE — THIS SUITE MAY ONLY BILL ITS OWN IDS. reconcileStuckTransitions and
+// reconcileLostHostSandboxes are fleet-wide passes that do not merely observe:
+// every branch they take SETTLES an interval, i.e. writes billing_events. Driven
+// unscoped from a test they converge and charge every matching row in the
+// database, including sandboxes belonging to orgs this suite never created (a
+// foreign tenant seeded alongside it came out with 6 billing_events rows and
+// 235,435 micro-dollars, surviving cleanup). Worse, the pingInvm 'guest-dead'
+// stub below is module-wide while it is installed, so every wedged 'stopping' row
+// in the database converges on that verdict. Both entry points are now handed
+// this suite's own sandbox id — the parameter is optional and production still
+// calls them fleet-wide — so nothing outside IDS can be reached. Same rule as
+// test/factories.ts: no test reads, or bills, ambient rows.
 //
 // Run:
 //   DATABASE_URL=... bun test src/billingLifecycleHoles.int.test.ts
@@ -50,7 +73,6 @@ import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeCreditAccount, cleanupOrg } from './test/factories';
 import { setConfig, loadConfig, cfgBool, K } from './config';
-import { finalizeInterval, type Spec } from './billingFinalize';
 import { hostsRoute } from './api/hosts';
 import { sandboxesRoute } from './api/sandboxes';
 import { reconcileStuckTransitions, reconcileLostHostSandboxes } from './reconciler';
@@ -228,8 +250,34 @@ async function sbxRow(id: string): Promise<any> {
 }
 
 const ms = (d: any) => new Date(d).getTime();
-const specOf = (id: string, cpu: number, ramMb: number, diskGb: number): Spec =>
-  ({ sandboxId: id, orgId: ORG, userId: USER, cpu, ramMb, diskGb });
+
+/**
+ * Where the watermark sits RELATIVE TO stopped_at, answered by the database.
+ *
+ * Compared in SQL on purpose. Both columns hold microseconds in Postgres, and a
+ * JS Date truncates to milliseconds — so `ms(watermark) === ms(row.stopped_at)`
+ * compares the fix against its own truncation and is blind to a watermark
+ * sitting up to 999 us below the transition instant. The production write does
+ * round-trip through a JS Date (every one of these paths passes
+ * `new Date(<RETURNING>.stopped_at)` as endAt), so the exact value owed is
+ * stopped_at truncated to the millisecond, and that is what is asserted here —
+ * against the stored values, at full precision, never through JS.
+ */
+async function wmarkVsStopped(id: string): Promise<{
+  compute_exact: boolean; storage_exact: boolean;
+  billed_txt: string; storage_txt: string; stopped_txt: string;
+}> {
+  const [r] = await pg!`
+    SELECT (w.billed_through         = date_trunc('milliseconds', s.stopped_at)) AS compute_exact,
+           (w.storage_billed_through = date_trunc('milliseconds', s.stopped_at)) AS storage_exact,
+           w.billed_through::text         AS billed_txt,
+           w.storage_billed_through::text AS storage_txt,
+           s.stopped_at::text             AS stopped_txt
+      FROM sandbox_billing_watermark w
+      JOIN sandboxes s ON s.id = w.sandbox_id
+     WHERE w.sandbox_id = ${id}` as any[];
+  return r as any;
+}
 
 /**
  * The three assertions every hole owes, in one place.
@@ -237,23 +285,33 @@ const specOf = (id: string, cpu: number, ramMb: number, diskGb: number): Spec =>
  * `secs` is derived from how far the watermark ACTUALLY moved, not from the
  * fixture's nominal age — the interval also covers however long the trigger took
  * to run, and a hand-written expected number would drift with machine speed.
+ *
+ * `replay` re-drives the REAL trigger (see the header): the same heartbeat, the
+ * same completion, the same reconciler pass. It is required, not optional — the
+ * idempotency claim is about the trigger, and there is no honest way to make it
+ * without one.
  */
 async function assertSettled(
   id: string,
   at: Date,
   shape: { cpu: number; ramMb: number; diskGb: number },
   before: Wm,
-  opts: { compute: boolean } = { compute: true },
+  opts: { compute?: boolean; replay: () => Promise<void> },
 ): Promise<void> {
+  const compute = opts.compute ?? true;
   const after = await wmark(id);
   // 1. THE WATERMARK LANDED ON THE TRANSITION INSTANT — not now(), not the old
   //    anchor. Billing to now() from a later cycle is the over-bill the fenced
   //    primitive exists to prevent; leaving the anchor put is the lost residual.
-  expect(ms(after.storage_billed_through), 'storage watermark must reach the transition instant')
-    .toBe(at.getTime());
-  if (opts.compute) {
-    expect(ms(after.billed_through), 'compute watermark must reach the transition instant')
-      .toBe(at.getTime());
+  //    Asked of the database, against the stored stopped_at: see wmarkVsStopped.
+  const w = await wmarkVsStopped(id);
+  expect(w.storage_exact,
+    `storage watermark must reach the transition instant — watermark=${w.storage_txt} stopped_at=${w.stopped_txt}`)
+    .toBe(true);
+  if (compute) {
+    expect(w.compute_exact,
+      `compute watermark must reach the transition instant — watermark=${w.billed_txt} stopped_at=${w.stopped_txt}`)
+      .toBe(true);
   }
 
   const secs = Math.floor((at.getTime() - ms(before.billed_through)) / 1000);
@@ -263,7 +321,7 @@ async function assertSettled(
   const ev = await evsum(id);
   expect(ev.storage, 'storage GiB-seconds for the residual')
     .toBeCloseTo(secs * shape.diskGb, -0.5);
-  if (opts.compute) {
+  if (compute) {
     expect(ev.cpu, 'vCPU-seconds for the residual').toBeCloseTo(secs * shape.cpu, -0.5);
     expect(ev.ram, 'GiB-seconds of RAM for the residual')
       .toBeCloseTo(secs * (shape.ramMb / 1024), -0.5);
@@ -271,17 +329,39 @@ async function assertSettled(
     expect(ev.cpu, 'a non-compute transition must not bill cpu').toBe(0);
   }
 
-  // 3. A SECOND SETTLEMENT OF THE SAME INTERVAL BILLS NOTHING. The watermark is
-  //    claimed by compare-and-swap, so the loser writes nothing at all — this is
-  //    what makes it safe for a retried heartbeat, a duplicate completion or the
-  //    reconciler arriving behind the same transition.
-  const again = await finalizeInterval({
-    spec: specOf(id, shape.cpu, shape.ramMb, shape.diskGb),
-    endAt: at, computeUntil: opts.compute, terminal: false,
-  });
-  expect(again.billed, 'the same interval must not be billable twice').toBe(false);
+  // 3. RE-DRIVING THE TRIGGER BILLS NOTHING MORE.
+  //
+  //    Not "call finalizeInterval again with endAt = the watermark": base == end
+  //    makes boundedSecs 0, so that answer is billed=false on a never-settled
+  //    sandbox too, and the assertion would hold with the compare-and-swap fence
+  //    deleted outright. The retried heartbeat / duplicate completion / next
+  //    reconciler pass is the thing that has to be safe, so run that, and read
+  //    the money: row COUNT and every summed quantity must be unchanged, and the
+  //    watermark — which anything billable would have had to move — must not have
+  //    moved either.
+  await opts.replay();
   const ev2 = await evsum(id);
-  expect(ev2.n, 'no extra billing_events rows from the replay').toBe(ev.n);
+  expect(ev2.n, 're-driving the trigger must add no billing_events rows').toBe(ev.n);
+  expect(ev2.cpu, 're-driving the trigger must add no vCPU-seconds').toBe(ev.cpu);
+  expect(ev2.ram, 're-driving the trigger must add no RAM GiB-seconds').toBe(ev.ram);
+  expect(ev2.storage, 're-driving the trigger must add no storage GiB-seconds').toBe(ev.storage);
+  const after2 = await wmark(id);
+  expect(ms(after2.billed_through), 'the compute watermark must not move on the replay')
+    .toBe(ms(after.billed_through));
+  expect(ms(after2.storage_billed_through), 'the storage watermark must not move on the replay')
+    .toBe(ms(after.storage_billed_through));
+  // AND THE TRANSITION INSTANT ITSELF MUST NOT MOVE. This one is load-bearing,
+  // not decoration. A replay that re-runs the transition writes stopped_at =
+  // NOW() again, and quantities alone will not see it: the replay lands
+  // milliseconds later, so boundedSecs floors the re-billed interval to 0 s and
+  // no row is written — this run. In production the retry is 10 s later and the
+  // very same re-stamp bills 10 s a second time, forever, once per cycle. A
+  // moved stopped_at is also what makes a later terminal flush settle from the
+  // wrong anchor. Compared in SQL against the stored value, at microsecond
+  // resolution, for the reason wmarkVsStopped exists.
+  const w2 = await wmarkVsStopped(id);
+  expect(w2.stopped_txt,
+    're-driving the trigger must not re-stamp the transition instant').toBe(w.stopped_txt);
 }
 
 // ── 1. phantom reap on the heartbeat ────────────────────────────────────────
@@ -293,11 +373,12 @@ dbTest('1. the heartbeat phantom reaper settles the interval it ends', async () 
 
   // The host reports it owns NOTHING. That is the reaper's whole trigger: the
   // DB says 'running', the host says the CH is gone.
-  const res = await app.request(`/h/${H}/heartbeat`, {
+  const heartbeat = () => app.request(`/h/${H}/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-test-host-id': H },
     body: JSON.stringify({ ownedSandboxes: [] }),
   });
+  const res = await heartbeat();
   expect(res.status).toBe(200);
 
   const row = await sbxRow(S);
@@ -305,7 +386,14 @@ dbTest('1. the heartbeat phantom reaper settles the interval it ends', async () 
   expect(row.error_message).toContain('ownedSandboxes');
   expect(row.stopped_at, 'the reaper stamps the transition instant').not.toBeNull();
 
-  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before);
+  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before, {
+    // THE REAL REPLAY: the host's next heartbeat, seconds later, reporting the
+    // same empty inventory. Every heartbeat re-runs the reaper, so this is not a
+    // hypothetical — it happens once per interval for as long as the row exists.
+    // The reap UPDATE is gated on a LIVE state, so it matches nothing the second
+    // time and the flush is never reached.
+    replay: async () => { expect((await heartbeat()).status).toBe(200); },
+  });
 });
 
 // ── 2. synthetic CH death on commands/complete ──────────────────────────────
@@ -315,7 +403,7 @@ dbTest('2. a synthetic CH-death settles the interval the dead hypervisor ended',
   const S = await seedSbx('chdeath', { state: 'running', hostId: H, agedSecs: 35 });
   const before = await wmark(S);
 
-  const res = await app.request(`/h/${H}/commands/complete`, {
+  const reportDeath = () => app.request(`/h/${H}/commands/complete`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-test-host-id': H },
     body: JSON.stringify({
@@ -324,6 +412,7 @@ dbTest('2. a synthetic CH-death settles the interval the dead hypervisor ended',
       sandboxStateUpdate: { sandboxId: S, state: 'failed-start', errorMessage: 'host-agent: CH process exited' },
     }),
   });
+  const res = await reportDeath();
   expect(res.status).toBe(200);
   expect((await res.json() as any).applied).toBe(true);
 
@@ -331,7 +420,19 @@ dbTest('2. a synthetic CH-death settles the interval the dead hypervisor ended',
   expect(row.state).toBe('failed-start');
   expect(row.stopped_at).not.toBeNull();
 
-  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before);
+  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before, {
+    // THE REAL REPLAY: the identical synthetic-death completion arriving twice.
+    // The host-agent retries a completion whose response it did not see, and a
+    // CH death has no host_commands row to dedupe against — the only fence is
+    // the state gate inside the UPDATE. So this must come back applied=false,
+    // and it must not bill a second time.
+    replay: async () => {
+      const dup = await reportDeath();
+      expect(dup.status).toBe(200);
+      expect((await dup.json() as any).applied,
+        'a duplicate synthetic-death must not re-apply the transition').toBe(false);
+    },
+  });
 });
 
 // ── 3. stuck 'stopping' converge ────────────────────────────────────────────
@@ -350,13 +451,21 @@ dbTest("3. the stuck-'stopping' converge runs the stop flush nobody else will", 
   // deliberately not enough to converge (it re-drives the stop instead). There
   // is no guest to dial here, so the verdict is injected. Restored immediately:
   // nothing else in this run may inherit it.
+  //
+  // The stub is module-wide while it is installed, which is precisely why the
+  // pass below is given S: unscoped it would converge — and bill — every wedged
+  // 'stopping' row in this database on a verdict that was fabricated for one
+  // fixture.
   const real = await import('./invmAgent');
-  mock.module('./invmAgent', () => ({ ...real, pingInvm: async () => 'guest-dead' }));
-  try {
-    await reconcileStuckTransitions();
-  } finally {
-    mock.module('./invmAgent', () => ({ ...real }));
-  }
+  const convergeOnlyOurs = async () => {
+    mock.module('./invmAgent', () => ({ ...real, pingInvm: async () => 'guest-dead' }));
+    try {
+      await reconcileStuckTransitions(S);
+    } finally {
+      mock.module('./invmAgent', () => ({ ...real }));
+    }
+  };
+  await convergeOnlyOurs();
 
   const row = await sbxRow(S);
   expect(row.state).toBe('stopped');
@@ -364,7 +473,14 @@ dbTest("3. the stuck-'stopping' converge runs the stop flush nobody else will", 
 
   // computeUntil is TRUE here and that is the point: 'stopping' is a compute
   // state, so these are cpu+ram seconds, not storage-only ones.
-  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before);
+  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before, {
+    // THE REAL REPLAY: the next reconciler cycle, 10 s later, over the same row
+    // with the same guest-dead verdict. This pass runs continuously in
+    // production, so it re-reaches every row it ever converged. The selection
+    // query only admits stopping/starting/resuming, so the converged row drops
+    // out of it and the flush is never reached a second time.
+    replay: convergeOnlyOurs,
+  });
 });
 
 // ── 4. host loss, no backup ─────────────────────────────────────────────────
@@ -376,7 +492,9 @@ dbTest('4. host-loss failover stamps stopped_at and settles instead of billing f
   const S = await seedSbx('hostloss', { state: 'running', hostId: H, agedSecs: 50 });
   const before = await wmark(S);
 
-  await reconcileLostHostSandboxes();
+  // Scoped to this suite's own sandbox: §1.5 SETTLES every row it converges, so
+  // an unscoped call from a test bills every lost-host sandbox in the database.
+  await reconcileLostHostSandboxes(S);
 
   const row = await sbxRow(S);
   expect(row.state).toBe('failed-start');
@@ -386,7 +504,16 @@ dbTest('4. host-loss failover stamps stopped_at and settles instead of billing f
   // rootfs is still occupying on the (possibly recoverable) host.
   expect(row.stopped_at, 'the no-backup branch must stamp the transition instant').not.toBeNull();
 
-  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before);
+  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before, {
+    // THE REAL REPLAY: the next cycle. The host stays 'lost' — that is the whole
+    // scenario — so this pass re-runs against the same dead host every 10 s for
+    // as long as it is down. Note the no-backup UPDATE itself carries NO state
+    // guard (`WHERE id = ...` and nothing else); the only thing keeping it from
+    // re-stamping stopped_at and re-billing is the live-state filter in the
+    // selection query above it, so this is the assertion that holds that filter
+    // in place.
+    replay: () => reconcileLostHostSandboxes(S),
+  });
 });
 
 // ── 4b. host loss, backup too stale to restore ──────────────────────────────
@@ -399,12 +526,16 @@ dbTest('4b. the stale-backup refusal settles too — same transition, different 
   });
   const before = await wmark(S);
 
-  await reconcileLostHostSandboxes();
+  await reconcileLostHostSandboxes(S);
 
   const row = await sbxRow(S);
   expect(row.state).toBe('failed-start');
   expect(row.error_message).toContain('backup too stale');
-  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before);
+  await assertSettled(S, new Date(row.stopped_at), { cpu: 2, ramMb: 2048, diskGb: 4 }, before, {
+    // Same replay, different branch: the backup does not get any fresher, so the
+    // next cycle re-derives the identical stale verdict.
+    replay: () => reconcileLostHostSandboxes(S),
+  });
 });
 
 // ── 5. migration claim ──────────────────────────────────────────────────────
@@ -419,7 +550,43 @@ dbTest('5. the migrate claim settles compute before "migrating" makes it unbilla
   // report the stop, so it throws and rolls the row back to 'running'. That is
   // the case worth asserting — the settlement must survive the rollback, and the
   // rolled-back row must not then be re-billed for the same seconds.
-  await expect(migrateSandbox(S, { targetHostId: TGT })).rejects.toThrow();
+  //
+  // Started, not awaited, so the DUPLICATE can be driven while the claim is
+  // genuinely held — see below. Step 1's wait is 30 s, so the window is wide.
+  const migrating = migrateSandbox(S, { targetHostId: TGT });
+
+  // THE REAL REPLAY, and it has to happen here: a second migration of the same
+  // sandbox, arriving while the first still owns the claim. That is the
+  // production duplicate (two drains, or an operator retrying a call whose
+  // response never came), and re-running finalizeInterval with endAt = the
+  // watermark would not be it — base == end makes boundedSecs 0, so that answer
+  // is billed=false with or without a fence.
+  //
+  // Wait until the claim has landed AND its flush has been written, so the
+  // comparison is against the settled state and not a race with it.
+  let claimSettled = false;
+  for (let i = 0; i < 400 && !claimSettled; i++) {
+    const [c] = await pg!`SELECT s.state, w.billed_through
+                            FROM sandboxes s JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id
+                           WHERE s.id = ${S}` as any[];
+    claimSettled = c?.state === 'migrating' && ms(c.billed_through) > ms(before.billed_through);
+    if (!claimSettled) await new Promise((r) => setTimeout(r, 50));
+  }
+  expect(claimSettled, 'the claim must flip the row to migrating and settle compute').toBe(true);
+  const evClaim = await evsum(S);
+  const wmClaim = await wmark(S);
+  // The claim is one conditional UPDATE over state IN ('running','stopped'), so
+  // the duplicate is refused before it can reach the flush at all.
+  await expect(migrateSandbox(S, { targetHostId: TGT })).rejects.toThrow(/can't migrate/);
+  const evDup = await evsum(S);
+  expect(evDup.n, 'a duplicate migrate must add no billing_events rows').toBe(evClaim.n);
+  expect(evDup.cpu, 'a duplicate migrate must add no vCPU-seconds').toBe(evClaim.cpu);
+  expect(evDup.ram, 'a duplicate migrate must add no RAM GiB-seconds').toBe(evClaim.ram);
+  expect(evDup.storage, 'a duplicate migrate must add no storage GiB-seconds').toBe(evClaim.storage);
+  expect(ms((await wmark(S)).billed_through), 'nor may it move the watermark')
+    .toBe(ms(wmClaim.billed_through));
+
+  await expect(migrating).rejects.toThrow();
 
   const after = await wmark(S);
   const at = new Date(ms(after.billed_through));
@@ -441,11 +608,15 @@ dbTest('5. the migrate claim settles compute before "migrating" makes it unbilla
     .toBeCloseTo(secs * 2, -0.5);
   expect(ev.ram).toBeCloseTo(secs * 2, -0.5);
 
-  const again = await finalizeInterval({
-    spec: specOf(S, 2, 2048, 4), endAt: at, computeUntil: true, terminal: false,
-  });
-  expect(again.billed, 'the claim interval must not be billable twice').toBe(false);
-  expect((await evsum(S)).n).toBe(ev.n);
+  // The rollback is itself a second chance to double-bill: it moves the row out
+  // of 'migrating' and re-enqueues a stop. Nothing may have been added since the
+  // duplicate ran, and the watermark must still stand where the claim put it.
+  expect(ev.n, 'the rollback must not have added billing_events rows').toBe(evClaim.n);
+  expect(ev.cpu).toBe(evClaim.cpu);
+  expect(ev.ram).toBe(evClaim.ram);
+  expect(ev.storage).toBe(evClaim.storage);
+  expect(ms(after.billed_through), 'the rollback must not move the watermark either')
+    .toBe(ms(wmClaim.billed_through));
 });
 
 // ── 6. clone / fork billing anchor ──────────────────────────────────────────
@@ -491,11 +662,12 @@ dbTest('7. resize settles the outstanding storage at the OLD disk before growing
   const S = await seedSbx('resize', { state: 'stopped', hostId: H, agedSecs: 60, diskGb: 2 });
   const before = await wmark(S);
 
-  const res = await app.request(`/v1/sandboxes/${S}/resize`, {
+  const resize = () => app.request(`/v1/sandboxes/${S}/resize`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ cpu: 2, ram_mb: 2048, disk_gb: 8 }),
   });
+  const res = await resize();
   expect(res.status, await res.text()).toBe(200);
 
   const row = await sbxRow(S);
@@ -513,10 +685,27 @@ dbTest('7. resize settles the outstanding storage at the OLD disk before growing
   // which is not a compute state either.
   expect(ev.cpu, 'a resize must not bill compute').toBe(0);
 
-  const again = await finalizeInterval({
-    spec: specOf(S, 2, 2048, 2), endAt: new Date(ms(after.storage_billed_through)),
-    computeUntil: false, terminal: false,
-  });
-  expect(again.billed, 'the settled storage interval must not be billable twice').toBe(false);
-  expect((await evsum(S)).n).toBe(ev.n);
+  // THE REAL REPLAY: the identical POST again, which is what a retrying client
+  // (or a double-click) actually sends. NOT finalizeInterval with endAt = the
+  // watermark this resize just advanced to — base == end makes boundedSecs 0, so
+  // that call answers billed=false on a sandbox that has never been settled at
+  // all, and would keep answering it with the compare-and-swap fence deleted.
+  //
+  // The fence at this door is the resize claim: one conditional UPDATE that only
+  // matches a stopped|failed-start row, and the first resize left this one
+  // 'starting'. So the duplicate is refused before it reaches the flush, and the
+  // 409 is asserted by CODE — a 400/402/404 would also "add no billing rows",
+  // for reasons that would say nothing about idempotency.
+  const dup = await resize();
+  const dupBody = await dup.json() as any;
+  expect(dup.status, JSON.stringify(dupBody)).toBe(409);
+  expect(dupBody.code ?? dupBody.error, 'refused by the resize claim, not by anything else')
+    .toBe('sandbox_not_resizable');
+
+  const ev2 = await evsum(S);
+  expect(ev2.n, 'a duplicate resize must add no billing_events rows').toBe(ev.n);
+  expect(ev2.storage, 'a duplicate resize must add no storage GiB-seconds').toBe(ev.storage);
+  expect(ev2.cpu, 'a duplicate resize must add no vCPU-seconds').toBe(ev.cpu);
+  expect(ms((await wmark(S)).storage_billed_through), 'nor may it move the storage watermark')
+    .toBe(ms(after.storage_billed_through));
 });

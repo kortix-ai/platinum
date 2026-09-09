@@ -346,8 +346,17 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // the seconds between this claim and the host actually halting the guest go
   // unbilled — an under-bill of a few seconds, which is the right direction.
   //
-  // Storage is untouched here and keeps accruing on its own watermark; the stop
-  // completion settles it. So no interval is billed twice.
+  // NO INTERVAL IS BILLED TWICE — but not because storage is left alone here.
+  // It is not: finalizeInterval settles BOTH halves whenever bill_storage is on,
+  // so this call advances storage_billed_through to the claim instant as well
+  // (the flush log below reads `compute=Ns storage=Ns`, not storage=0s). What
+  // makes the double-bill impossible is the shared anchor: the stop completion
+  // that Step 1 drives settles from the watermark this call just advanced, so it
+  // can only ever charge for the seconds AFTER the claim.
+  //
+  // computeUntil:true is still the only judgement call here. Storage would be
+  // settled to the same instant by any flush; compute would not, because the
+  // state the completion handler re-reads by then says 'migrating'.
   if (isComputeState(claimed.prev_state)) {
     try {
       const flush = await finalizeInterval({
