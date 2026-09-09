@@ -1176,3 +1176,21 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-light .pt-select-option[data-state='checked'] { background: #f4f4f5; }
 .pt-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
 .pt-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
+
+/* Credit selection stays inside the amount tile; checkout has a steady surface. */
+.billing-amount {
+  border: 1px solid #27272a;
+  background: transparent;
+  transition: border-color .12s ease, background-color .12s ease;
+}
+.billing-amount:hover { border-color: #71717a; }
+.billing-amount[aria-pressed="true"] { border-color: #a1a1aa; background: #18181b; }
+.billing-amount:focus-visible, .billing-checkout:focus-visible {
+  outline: 2px solid #a1a1aa;
+  outline-offset: 2px;
+}
+.billing-checkout:not(:disabled) { color: #e8e8ec; border-color: #71717a; }
+.pt-light .billing-amount { border-color: #d4d4d8; }
+.pt-light .billing-amount:hover { border-color: #71717a; }
+.pt-light .billing-amount[aria-pressed="true"] { border-color: #52525b; background: #f4f4f5; }
+.pt-light .billing-checkout:not(:disabled) { color: #18181b; border-color: #71717a; }
