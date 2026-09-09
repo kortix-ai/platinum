@@ -885,7 +885,21 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
                    -- writer advances updated_at and leaves this behind, which is
                    -- how the cutover can tell that every process settling is
                    -- one that writes segments -- not merely that some writer is.
-                   seg_writer_at         = now()` : sql``;
+                   --
+                   -- clock_timestamp(), NOT now(). now() is transaction_timestamp
+                   -- and is therefore identical for every statement in a
+                   -- transaction, so a second settlement of the SAME watermark
+                   -- inside one transaction would write the value already there.
+                   -- The fence discriminates on exactly that -- seg_writer_at
+                   -- unchanged means "this writer cannot stamp" -- so an
+                   -- unmoved stamp reads as an incompatible build and a
+                   -- perfectly compatible writer is refused. Measured on PG16:
+                   -- UPDATE 0, storage watermark frozen, false evidence row.
+                   -- No caller settles one sandbox twice in a transaction
+                   -- today, so this is latent rather than live; the readiness
+                   -- probe below makes it reachable, which is why it is fixed
+                   -- here rather than documented.
+                   seg_writer_at         = clock_timestamp()` : sql``;
           // THE STAGED-BUCKET FENCE. billed_through alone stops being sufficient
           // the moment a writer changes open_* without advancing it — closing a
           // staged bucket into a segment is exactly that writer. Without this,

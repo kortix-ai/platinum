@@ -652,7 +652,11 @@ export async function finalizeInterval(args: {
              life_storage_gib_secs = life_storage_gib_secs + ${d.storageGibSecs},
              life_sample_count     = life_sample_count     + 1,
              open_ver              = open_ver              + 1,
-             seg_writer_at         = now(),` : sql``;
+             -- clock_timestamp(), NOT now() -- see the same stamp in
+             -- billing.ts. A transaction-constant stamp makes a second
+             -- settlement of one watermark in one transaction look exactly like
+             -- a build that cannot stamp at all, and the fence refuses it.
+             seg_writer_at         = clock_timestamp(),` : sql``;
     const claimed = await tx.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
