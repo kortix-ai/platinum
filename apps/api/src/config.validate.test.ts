@@ -277,6 +277,9 @@ describe('the validation hook itself', () => {
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',
+      // The internal resume epoch is a timestamp and must remain parseable for
+      // every writer that floors a post-resume interval at it.
+      'billing.resume_at',
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
