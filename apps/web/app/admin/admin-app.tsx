@@ -12,6 +12,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
@@ -548,7 +549,7 @@ const Field = ({ label, hint, children }) => html`
 
 const Input = ({ className = '', ...p }) => html`<input class=${`input ${className}`} ...${p} />`;
 
-const Select = ({ className = '', children, ...p }) => html`<select class=${`input ${className}`} ...${p}>${children}</select>`;
+const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} className=${`input ${className}`} ...${p}>${children}<//>`;
 
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
@@ -628,10 +629,10 @@ const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true,
       </div>
       <div class="flex items-center gap-2 sm:gap-3 ml-auto">
         <span class="text-zinc-600 hidden sm:inline">size</span>
-        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
-                class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
+        <${PlatinumSelect} value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
+                className="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
           ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page}${pages === null ? '' : ` / ${pages}`}</span>
         <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
                 class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
@@ -1508,9 +1509,9 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
       <form onSubmit=${submit}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
           <${Field} label="zone">
-            <select value=${zone} onChange=${(e) => setZone(e.target.value)} class="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
+            <${PlatinumSelect} value=${zone} onChange=${(e) => setZone(e.target.value)} className="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
               ${['fr-par-1','fr-par-2','fr-par-3','nl-ams-1','nl-ams-2','pl-waw-1','pl-waw-2','pl-waw-3'].map(z => html`<option key=${z} value=${z}>${z}</option>`)}
-            </select>
+            <//>
           <//>
           <${Field} label="commercial_type" hint="scaleway offer name">
             <${Input} value=${commercialType} onInput=${(e) => setCt(e.target.value)} placeholder="EM-B130E-NVMe-64G" />
@@ -2503,9 +2504,9 @@ const CommandsTab = ({ token }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
                  placeholder="search op · compute · host · error…" class="input disabled:opacity-40" />
         </div>
-        <select value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} class="input disabled:opacity-40" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} className="input disabled:opacity-40" style=${{ width: 'auto' }}>
           ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <button onClick=${() => setStuckOnly(v => !v)} title="show only host-commands stuck >2m"
           class=${`badge ${stuckOnly ? 'b-err' : 'b-mut'}`} style=${{ height: 'var(--ctl-h)', display: 'inline-flex', alignItems: 'center', padding: '0 .6rem', cursor: 'pointer' }}>
           stuck >2m${stuckRows.length ? ` · ${stuckRows.length}` : ''}
@@ -2568,10 +2569,10 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)}
                  placeholder="search id · template · ip · org…" class="input" />
         </div>
-        <select value=${state} onChange=${e => setState(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${state} onChange=${e => setState(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         ${onCreate && html`<button onClick=${onCreate} class="btn-primary ml-auto">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
@@ -2651,22 +2652,22 @@ const EventsView = ({ token }) => {
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3 text-[12px]">
-        <select value=${kind} onChange=${e => setKind(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${kind} onChange=${e => setKind(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
-        </select>
-        <select value=${severity} onChange=${e => setSev(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${severity} onChange=${e => setSev(e.target.value)} className="input" style=${{ width: 'auto' }}>
           <option value="">all severity</option>
           <option value="error">error</option>
           <option value="warn">warn</option>
           <option value="info">info</option>
-        </select>
-        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} className="input" style=${{ width: 'auto' }}>
           <option value=${1}>last 1h</option>
           <option value=${6}>last 6h</option>
           <option value=${24}>last 24h</option>
           <option value=${72}>last 3d</option>
           <option value=${168}>last 7d</option>
-        </select>
+        <//>
         <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
@@ -3064,9 +3065,9 @@ const TopOrgsView = ({ token }) => {
         <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
         <div class="flex items-center gap-1 shrink-0">
           <span class="text-zinc-600">sort</span>
-          <select class="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
+          <${PlatinumSelect} className="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
             ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
-          </select>
+          <//>
           <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
         </div>
       </div>
@@ -4942,12 +4943,12 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
         </div>
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
-          <select value=${stripeReason} class="input" style=${{ width: '13rem' }}
+          <${PlatinumSelect} value=${stripeReason} className="input" style=${{ width: '13rem' }}
             onChange=${e => setStripeReason(e.target.value)}>
             <option value="requested_by_customer">requested by customer</option>
             <option value="duplicate">duplicate</option>
             <option value="fraudulent">fraudulent</option>
-          </select>
+          <//>
         </div>
         <div class="flex-1" style=${{ minWidth: '15rem' }}>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required, audited)</div>
@@ -5205,14 +5206,14 @@ const PaymentsView = ({ token }) => {
         </div>
         <!-- .input is width:100%, so these must be pinned or each select eats a
              whole toolbar row and pushes the table off the first screen. -->
-        <select value=${type} class="input" style=${{ width: '10rem' }}
+        <${PlatinumSelect} value=${type} className="input" style=${{ width: '10rem' }}
           onChange=${e => setFilter(setType)(e.target.value)}>
           ${PAY_TYPES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
-        <select value=${state} class="input" style=${{ width: '13rem' }}
+        <//>
+        <${PlatinumSelect} value=${state} className="input" style=${{ width: '13rem' }}
           onChange=${e => setFilter(setState)(e.target.value)}>
           ${PAY_STATES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
+        <//>
         ${data?.stripe_configured === false && html`
           <span class="badge b-err" title="STRIPE_SECRET_KEY is unset on this control plane">refunds unavailable</span>`}
         <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${reload}>refresh</button>

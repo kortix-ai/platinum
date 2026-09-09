@@ -1151,3 +1151,28 @@ html.pt-boot-light body { background: #ffffff; }
 @media (max-width: 360px) {
   .dp-panel { --dp-cell: 32px; }
 }
+
+/* Shared option menus follow the console's sharp frames and mono typography. */
+.pt-select-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; border-radius: 0; max-width: 100%; }
+.pt-select-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-select-caret { display: flex; flex-shrink: 0; color: #a1a1aa; }
+.pt-select-trigger:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.pt-select-trigger:disabled { opacity: .4; cursor: not-allowed; }
+.pt-select-menu {
+  z-index: 200; min-width: var(--radix-select-trigger-width);
+  max-width: calc(100vw - 16px); max-height: min(320px, var(--radix-select-content-available-height));
+  background: #0a0a0a; border: 1px solid #3f3f46; color: #e8e8ec;
+  font-family: var(--font-mono), monospace; font-size: 13px;
+  box-shadow: 0 8px 24px #0005; overflow: hidden;
+}
+.pt-select-viewport { padding: 4px; }
+.pt-select-option { position: relative; display: flex; align-items: center; min-height: 32px; padding: 6px 30px 6px 10px; line-height: 20px; cursor: pointer; outline: none; overflow-wrap: anywhere; user-select: none; }
+.pt-select-option[data-state='checked'] { background: #18181b; }
+.pt-select-option[data-highlighted] { background: #27272a; color: #fafafa; }
+.pt-select-option[data-disabled] { opacity: .4; cursor: not-allowed; }
+.pt-select-check { position: absolute; right: 9px; display: flex; }
+.pt-select-scroll { display: flex; justify-content: center; padding: 4px; color: #a1a1aa; }
+.pt-light .pt-select-menu { background: #fff; color: #18181b; border-color: #d4d4d8; box-shadow: 0 8px 24px #0001; }
+.pt-light .pt-select-option[data-state='checked'] { background: #f4f4f5; }
+.pt-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
+.pt-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
