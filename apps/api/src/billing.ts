@@ -23,6 +23,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K } from './config';
 import { useCredits } from './credits';
+import { ledgerDedupReady } from './billingGuard';
 import type { GateFlags } from './billingGate';
 import { evaluateSpendLimits } from './spendLimits';
 import { evaluateUserSpendLimits } from './userSpendLimits';
@@ -289,12 +290,24 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
 // charging the customer twice. Per-sandbox cost attribution still lives in
 // billing_events.sandbox_id / user_id, which is what the usage readers and the
 // spend limits read.
+//
+// Returns whether the debit APPLIED. false means this exact key was already in
+// the ledger, so no money moved and the caller must not add it to
+// debited_micros either — see useCredits' own doc for what that column being
+// wrong costs.
 async function debitCredits(
   tx: { execute: (q: any) => Promise<any> },
   orgId: string, micros: number, meta: Record<string, unknown>, idempotencyKey: string,
-): Promise<void> {
-  if (!(Math.round(micros) > 0)) return;
-  await useCredits({ orgId, amountMicros: micros, idempotencyKey, description: 'sandbox usage', metadata: meta, tx });
+): Promise<boolean> {
+  if (!(Math.round(micros) > 0)) return false;
+  const res = await useCredits({
+    orgId, amountMicros: micros, idempotencyKey, description: 'sandbox usage', metadata: meta, tx,
+  });
+  if (!res.applied) {
+    console.warn(`[billing] debit already applied, not charging again org=${orgId} key=${idempotencyKey} ` +
+                 `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
+  }
+  return res.applied;
 }
 
 // ── Uptime sampler ───────────────────────────────────────────────────────
@@ -744,6 +757,30 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                         `(mode=${sinks.mode}); the watermark is NOT advanced and this interval will be retried`);
           break;
         }
+        // AND THE SAME REFUSAL FOR REPLAY PROTECTION. This batch is about to
+        // debit real balances, and the ONLY thing that stops a replayed debit
+        // from applying twice is credit_ledger_idempotency_key_key — an index
+        // built solely by the hand-applied migration lane, so a database that
+        // only ran `bun run db:migrate` has the column with no unique index and
+        // applyCreditAdjustment's targetless ON CONFLICT dedups against nothing.
+        // The Stripe webhook has refused to move money in that state since the
+        // guard existed; the sampler and the flush — the two paths that move the
+        // most money — never asked, which is precisely the scenario the guard
+        // was written for.
+        //
+        // DEFER, do not debit: nothing is written and the watermark is NOT
+        // advanced, so these seconds are billed on a later cycle once the index
+        // is repaired (bounded by MAX_SAMPLE_SECS, the same bound every other
+        // deferral here carries). Only asked when a debit is actually owed —
+        // metering with enforcement off touches no ledger row, and halting it on
+        // every db:migrate-only dev database would be a far larger regression
+        // than the one this prevents.
+        if ([...enforced.values()].some(Boolean) && !(await ledgerDedupReady())) {
+          console.error('[billing] refusing to settle: the ledger dedup guard is NOT enforcing, so a replayed ' +
+                        'debit would charge twice; the watermark is NOT advanced and this interval will be retried. ' +
+                        'Apply apps/api/migrations/2026-07-25-credit-ledger-indexes.sql');
+          break;
+        }
         await db.transaction(async (tx) => {
           // Build per sandbox so ONE unexpected literal defers ONE sandbox instead of
           // aborting the whole batch. lit() throws by design (it refuses to escape
@@ -944,15 +981,19 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
             // sample), but every usage row must carry the key uniformly or the
             // reconciler has to guess which producer wrote a row before it can
             // decide whether the absence of a stamp is meaningful.
-            await debitCredits(tx, orgId, agg.micros,
+            const applied = await debitCredits(tx, orgId, agg.micros,
               { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
               `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}`);
-            const debited = Math.round(agg.micros);
+            // ZERO WHEN THE DEBIT DEDUPED. A replayed key applies nothing, so
+            // counting it here would report money that never moved and — via
+            // debited_micros below — permanently corrupt the column the
+            // reconciler compares against the ledger.
+            const debited = applied ? Math.round(agg.micros) : 0;
             batchDebited += debited;
             // The cash truth, accumulating the SAME integer given to useCredits,
             // which is what makes reconciliation against credit_ledger an exact
             // equality rather than a tolerance.
-            if (accWrite) {
+            if (accWrite && debited > 0) {
               await tx.execute(sql`
                 UPDATE billing_usage_period_org
                    SET debited_micros = debited_micros + ${debited}, updated_at = now()

@@ -42,6 +42,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K } from './config';
 import { useCredits } from './credits';
+import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
@@ -288,12 +289,20 @@ export type FinalizeResult = {
   debited: boolean;
   /** The business key the debit was claimed under; null when nothing was owed. */
   idempotencyKey: string | null;
+  /**
+   * true == this flush settled NOTHING on purpose and the interval is still
+   * owed and still claimable. Distinct from billed=false, which is also what a
+   * lost race and a closed-out sandbox return: those have nothing left to bill.
+   */
+  deferred: boolean;
 };
 
 const NONE: FinalizeResult = {
   billed: false, micros: 0, computeSecs: 0, storageSecs: 0,
-  debitedMicros: 0, debited: false, idempotencyKey: null,
+  debitedMicros: 0, debited: false, idempotencyKey: null, deferred: false,
 };
+
+const DEFERRED: FinalizeResult = { ...NONE, deferred: true };
 
 /**
  * Bill one sandbox's outstanding interval and optionally close it out forever.
@@ -341,6 +350,28 @@ export async function finalizeInterval(args: {
 
   // Resolved BEFORE the transaction opens — see debitEnabledFor.
   const enforced = await debitEnabledFor(spec.orgId, args.flags);
+
+  // REFUSE TO SETTLE WITHOUT REPLAY PROTECTION, the same way the Stripe webhook
+  // does. The debit below claims its ledger row with a targetless ON CONFLICT DO
+  // NOTHING, so credit_ledger_idempotency_key_key is the only thing standing
+  // between a replayed flush and a second charge — and that index is built ONLY
+  // by the hand-applied migration lane, so a `db:migrate`-only database has the
+  // column and no unique key at all. This path never asked before, which left
+  // the guard covering Stripe and promotions while the flush (one of the two
+  // largest movers of money here) ran unprotected.
+  //
+  // Deferring, NOT dropping: nothing is metered, no watermark moves, no
+  // finalized_at is stamped, so the interval is still owed and the next flush —
+  // or the reconciler's close-out sweep — bills it once the index is repaired.
+  // Asked only when a debit is actually owed, so an unenforced org (most of the
+  // fleet, and every dev database) still meters normally.
+  if (enforced && !(await ledgerDedupReady())) {
+    console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the ledger dedup guard is NOT ` +
+                  'enforcing, so a replayed debit would charge twice; nothing is metered, the watermark is ' +
+                  'NOT advanced and this interval remains billable. ' +
+                  'Apply apps/api/migrations/2026-07-25-credit-ledger-indexes.sql');
+    return DEFERRED;
+  }
 
   const run = async (tx: any): Promise<FinalizeResult> => {
     // ONE snapshot for the WHOLE settlement, resolved before anything consults
@@ -606,7 +637,7 @@ export async function finalizeInterval(args: {
     const key = usageIdempotencyKey(spec.sandboxId, String(wm.billed_txt), String(wm.storage_txt ?? wm.billed_txt));
     let debitedMicros = 0;
     if (enforced && Math.round(micros) > 0) {
-      await useCredits({
+      const res = await useCredits({
         orgId: spec.orgId,
         amountMicros: micros,
         idempotencyKey: key,
@@ -620,7 +651,15 @@ export async function finalizeInterval(args: {
         metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period },
         tx,
       });
-      debitedMicros = Math.round(micros);
+      // ONLY WHAT ACTUALLY MOVED. A replay of this interval's key applies
+      // nothing, so reporting it as debited would both overstate the charge to
+      // the caller and — through debited_micros below — leave the column
+      // permanently ahead of the ledger it is supposed to equal.
+      if (!res.applied) {
+        console.warn(`[billing] debit already applied, not charging again sandbox=${spec.sandboxId} key=${key} ` +
+                     `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
+      }
+      debitedMicros = res.applied ? Math.round(micros) : 0;
       // The cash column, in the SAME transaction as the debit it records.
       //
       // Without this the flush charged real money and left debited_micros
@@ -629,7 +668,7 @@ export async function finalizeInterval(args: {
       // the first one onward — and the reconciler that gates the cutover would
       // have been comparing against a number that was wrong by construction.
       // The sampler has always done this; only the flush was missing it.
-      if (accWrite) {
+      if (accWrite && debitedMicros > 0) {
         await tx.execute(sql`
           UPDATE billing_usage_period_org
              SET debited_micros = debited_micros + ${debitedMicros}, updated_at = now()
@@ -641,6 +680,7 @@ export async function finalizeInterval(args: {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros, debited: debitedMicros > 0,
       idempotencyKey: micros > 0 ? key : null,
+      deferred: false,
     };
   };
 

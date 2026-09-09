@@ -65,9 +65,34 @@ export function guardBillingEnforcement(
 let guardReport: GuardReport | null = null;
 let guardCheckedAt = 0;
 
+/**
+ * TEST SEAM. The catalogue the probe reads, when something other than the live
+ * database should answer it.
+ *
+ * The alternative — dropping credit_ledger_idempotency_key_key to prove that the
+ * debit paths refuse — mutates the ONE key every other suite (and, on a dev box,
+ * the local control plane) depends on for replay protection, and leaves it
+ * dropped if the run is killed. So the state is injected instead, and the REAL
+ * probe still runs against it: probeLedgerGuards' pg_index reasoning is the part
+ * worth exercising, not a hand-written GuardReport that can agree with itself.
+ */
+let probeSource: { execute: (q: any) => Promise<any> } | null = null;
+
 async function probeGuards(): Promise<GuardReport> {
+  if (probeSource) return probeLedgerGuards(probeSource);
   const { db } = await import('./db/client');
   return probeLedgerGuards(db);
+}
+
+/**
+ * Point the guard probe at `ex` (null restores the live database) and drop the
+ * cached answer, so the very next ledgerDedupReady() re-probes instead of
+ * serving a value from up to 60s ago. Tests only.
+ */
+export function setLedgerGuardProbeSource(ex: { execute: (q: any) => Promise<any> } | null): void {
+  probeSource = ex;
+  guardReport = null;
+  guardCheckedAt = 0;
 }
 
 export async function assertLedgerDedupIndex(): Promise<void> {
