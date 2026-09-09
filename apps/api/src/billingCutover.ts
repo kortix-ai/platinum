@@ -309,7 +309,7 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
     // write to billing.write_mode, so a mode change cannot land between the
     // blocker check and the stamp either -- 'events' plus a boundary is the
     // combination measured reporting 49.8% of true month-to-date usage.
-    const now = await lockBillingConfig(tx);
+    const now = (await lockBillingConfig(tx))!;
 
     // THE MODE IS RE-READ HERE, not trusted from the pre-flight.
     //

@@ -21,7 +21,7 @@ import { billingEvents, sandboxes } from './db/schema';
 import { usagePeriod, usageWindow, usageSeries } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, billingSinks, configLoaded, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
 import { useCredits } from './credits';
 import { ledgerDedupReady } from './billingGuard';
 import type { GateFlags } from './billingGate';
@@ -31,6 +31,7 @@ import { sweepAutoTopups } from './autoTopup';
 import { sweepBalanceNotifications } from './billingNotify';
 import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
+import { closeOpenSegments } from './billingSegmentWriter';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -631,6 +632,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
              -- billed_through alone stops being a sufficient fence.
              w.open_ver               AS open_ver,
              ${segRead}${segBoundary}
+             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
+             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt,
              now()                    AS sampled_at
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
@@ -661,6 +664,21 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
     // is the identity; it exists for the boundaries production may already hold.
     const boundaryMs = writerBoundaryMs(found[0]?.boundary_txt);
 
+    const generationText = (raw: unknown) => {
+      const v = String(raw ?? '').trim();
+      return v.length >= 2 && v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1).trim() : v;
+    };
+    const candidateMode = generationText(found[0]?.mode_txt) || 'events';
+    const candidateResume = generationText(found[0]?.resume_txt);
+    if (candidateMode !== sinks.mode) {
+      console.warn('[billing] cache generation differs from database; skipping batch until config refresh');
+      break;
+    }
+    const resumeMs = candidateResume === '' ? null : Date.parse(candidateResume);
+    if (candidateResume !== '' && !Number.isFinite(resumeMs)) {
+      console.error('[billing] refusing to settle: billing.resume_at is invalid; watermark is untouched');
+      break;
+    }
     const pending: SampleRow[] = [];
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a
     // legal mode transition cannot be observed twice within one batch.
@@ -669,7 +687,7 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
     // Per-sandbox CAS tuples: (id, observed watermark, new watermark, new storage
     // watermark). Only sandboxes whose observed value still matches at UPDATE time
     // get their rows written.
-    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string; openVer: number }> = [];
+    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string; openVer: number; needsResumeFence: boolean }> = [];
     const rowsBySandbox = new Map<string, SampleRow[]>();
     // Everything the segment planner needs about this settlement, kept per
     // sandbox so it can be replayed for the WINNERS only, after the claim.
@@ -680,14 +698,22 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
       shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
     }>();
     for (const r of found) {
+      const floor = (raw: unknown) => {
+        const anchor = raw ? new Date(raw as any).getTime() : null;
+        if (anchor == null || !Number.isFinite(anchor)) return resumeMs ?? null;
+        return resumeMs == null ? anchor : Math.max(anchor, resumeMs);
+      };
       const built = buildSampleRows({
         id: r.id,
         orgId: r.org_id,
         userId: r.created_by ?? null,
         state: r.state,
         cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb,
-        anchorMs: r.anchor_ts ? new Date(r.anchor_ts).getTime() : null,
-        storageAnchorMs: r.storage_anchor_ts ? new Date(r.storage_anchor_ts).getTime() : null,
+        // The persisted resume epoch floors the arithmetic only.  The CAS below
+        // deliberately retains the original DB anchor text: replacing it here
+        // would make every claim miss forever.
+        anchorMs: floor(r.anchor_ts),
+        storageAnchorMs: floor(r.storage_anchor_ts),
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
       }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage });
@@ -732,6 +758,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
         next: billedCompute ? sampledIso : observed,
         nextStorage: billedStorage ? sampledIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
+        needsResumeFence: resumeMs != null && (
+          new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
       });
     }
 
@@ -790,6 +818,20 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
           break;
         }
         await db.transaction(async (tx) => {
+          // Serialize the claim with a mode transition.  A candidate can be
+          // read just before disabled -> enabled -> same-mode completes; mode
+          // comparison alone misses that round trip, so the persisted epoch is
+          // part of the generation fence too.  This shared lock is taken before
+          // any watermark lock, matching the config writer's lock order.
+          const liveGeneration = await lockBillingConfig(tx, 'try-shared');
+          if (!liveGeneration) {
+            console.warn('[billing] config transition in progress; skipping this batch for retry next cycle');
+            return;
+          }
+          if (liveGeneration.mode !== candidateMode || liveGeneration.resumeAt !== candidateResume) {
+            console.warn('[billing] skipping stale billing generation; next cycle will replan from the current resume epoch');
+            return;
+          }
           // Build per sandbox so ONE unexpected literal defers ONE sandbox instead of
           // aborting the whole batch. lit() throws by design (it refuses to escape
           // rather than risk an injection), and timestamptz text rendering depends
@@ -890,6 +932,15 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
             ts: sampledAt,
           })));
           pending.push(...toWrite);
+
+          // Resuming into events mode must fence segments written by an earlier
+          // dual generation too. There is no segment planner in events mode, so
+          // close the winner's stale segments explicitly while the generation
+          // lock prevents a concurrent transition to dual.
+          if (!accWrite) {
+            const fenceIds = claims.filter((c) => winners.has(c.id) && c.needsResumeFence).map((c) => c.id);
+            if (fenceIds.length > 0) await closeOpenSegments(tx, 'reanchor', { sandboxIds: fenceIds });
+          }
 
           // The compact representation of exactly what was just written. Built
           // from the ROWS (settlementsFromRows), never re-metered from the shape:

@@ -40,7 +40,7 @@ import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, billingSinks, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
 import { useCredits } from './credits';
 import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
@@ -447,7 +447,37 @@ export async function finalizeInterval(args: {
     // writes -- and that interval advances the watermark while landing in
     // neither sink. billingWriteMode.test.ts asserts the call count for exactly
     // this reason, and caught it when the segment read added a second one.
-    const sinks = billingSinks();
+    const cachedSinks = billingSinks();
+    // Take the shared generation lock before the watermark lock.  The resume
+    // transition takes its exclusive counterpart first, so an old generation
+    // cannot claim after the transition commits and the two paths cannot invert
+    // their lock order.
+    const generation = await lockBillingConfig(tx, 'try-shared');
+    if (!generation) return DEFERRED;
+    // A lifecycle flush can replan from the authoritative mode because it has
+    // not yet read an anchor. Do not discard a stop interval merely because a
+    // different control-plane cache has not refreshed.
+    const mode = generation.mode;
+    if (mode !== 'disabled' && mode !== 'events' && mode !== 'dual' && mode !== 'accumulators') {
+      console.error(`[billing] refusing flush: invalid locked billing.write_mode ${JSON.stringify(mode)}`);
+      return DEFERRED;
+    }
+    const sinks = {
+      ...cachedSinks,
+      mode: mode as typeof cachedSinks.mode,
+      metering: mode !== 'disabled',
+      rows: mode === 'events' || mode === 'dual',
+      accumulators: mode === 'dual' || mode === 'accumulators',
+    };
+    // Disabled flushes settle nothing and must not wait on a watermark while
+    // holding the shared generation lock; that would delay the exclusive resume
+    // operation behind an interval it is about to deliberately forfeit.
+    if (!sinks.metering) return NONE;
+    const resumeMs = generation.resumeAt === '' ? null : Date.parse(generation.resumeAt);
+    if (generation.resumeAt !== '' && !Number.isFinite(resumeMs)) {
+      console.error('[billing] refusing flush: billing.resume_at is invalid; watermark is untouched');
+      return DEFERRED;
+    }
     // The boundary is read below, AFTER the watermark row lock — see there.
     let boundaryMs: number | null = null;
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
@@ -578,10 +608,14 @@ export async function finalizeInterval(args: {
       }
     }
 
-    const computeBaseMs = new Date(wm.billed_through).getTime();
-    const storageBaseMs = wm.storage_billed_through
+    const rawComputeBaseMs = new Date(wm.billed_through).getTime();
+    const rawStorageBaseMs = wm.storage_billed_through
       ? new Date(wm.storage_billed_through).getTime()
-      : computeBaseMs;
+      : rawComputeBaseMs;
+    // Floor arithmetic at the persisted epoch but preserve the original anchor
+    // text in the claim below. An old endAt simply produces no post-resume bill.
+    const computeBaseMs = resumeMs == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, resumeMs);
+    const storageBaseMs = resumeMs == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, resumeMs);
 
     const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs) : 0;
     const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs) : 0;
@@ -603,9 +637,9 @@ export async function finalizeInterval(args: {
     // diverge the first time any sandbox stopped — which is every sandbox.
     const rows = buildRows(spec, { computeSecs, storageSecs, prices });
     // A stop or delete must not try to settle anything while metering is off.
-    // Returning NONE leaves the watermark untouched, which is exactly what the
-    // re-enable path relies on: it re-anchors every live sandbox to the moment
-    // billing came back, so a disabled period is never retro-billed.
+    // Returning NONE leaves the watermark untouched. The resume epoch floors
+    // the next successful settlement, so this disabled interval is never
+    // retro-billed.
     if (!sinks.metering) return NONE;
     const accWrite = sinks.accumulators;
     const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
@@ -636,6 +670,14 @@ export async function finalizeInterval(args: {
     `) as any[];
     // Lost the race. Roll back rather than write rows against a stale interval.
     if (claimed.length === 0) return NONE;
+
+    // An events-mode resume still has to close a segment opened by a prior dual
+    // generation. The ordinary segment planner is inactive in events mode, and
+    // the shared generation lock excludes a concurrent transition while this
+    // winner closes it.
+    if (!accWrite && resumeMs != null && (rawComputeBaseMs < resumeMs || rawStorageBaseMs < resumeMs)) {
+      await closeOpenSegments(tx, 'reanchor', { sandboxIds: [spec.sandboxId] });
+    }
 
     // One period literal for this settlement, shared by the accrual upsert and
     // the debit update. ISO text plus an explicit cast: a Date bound through

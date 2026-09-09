@@ -4,7 +4,7 @@
 // silent by construction — nothing errors, nothing logs, and the only evidence
 // is in what the customer is charged.
 //
-//   1. RESET IS A TRANSITION. setConfig re-anchors every live watermark when
+//   1. RESET IS A TRANSITION. setConfig records a resume epoch when
 //      metering resumes, so a disabled period is never retro-billed. resetConfig
 //      also resumes metering — billing.write_mode reverts to 'events' — and did
 //      not re-anchor, so the first cycle after a reset billed up to
@@ -43,7 +43,7 @@ const anchorAgeSecs = async (id: string) => {
   return Number(r.age);
 };
 
-dbTest('reverting the write mode to its default re-anchors, exactly as setting it does', async () => {
+dbTest('reverting the write mode to its default records the same resume epoch as setting it', async () => {
   const orgId = await makeOrg(pg);
   let sbx: { id: string; template: string } | null = null;
   try {
@@ -56,8 +56,10 @@ dbTest('reverting the write mode to its default re-anchors, exactly as setting i
     // through the other door.
     await resetConfig(K.BILLING_WRITE_MODE, 'billingControls.int');
 
-    // The disabled period is behind us, not ahead of the next sampler cycle.
-    expect(await anchorAgeSecs(sbx.id)).toBeLessThan(60);
+    // The watermark moves lazily on its next winning settlement; its arithmetic
+    // base is already at the recorded epoch, so the disabled period is behind us.
+    const [epoch] = await pg`SELECT value #>> '{}' AS at FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(Date.now() - new Date(epoch.at).getTime()).toBeLessThan(60_000);
   } finally {
     if (sbx) {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${sbx.id}`;

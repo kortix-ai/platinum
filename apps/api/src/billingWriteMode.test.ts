@@ -83,21 +83,14 @@ test('metering is checked before anything is claimed or written', () => {
     'finalizeInterval must settle nothing when the mode is disabled').toBe(true);
 });
 
-test('re-enabling from disabled re-anchors live watermarks', () => {
+test('re-enabling from disabled records a lazy resume epoch', () => {
   const CONFIG = read('config.ts');
   expect(/oldValue !== 'disabled' \|\| newValue === 'disabled'/.test(CONFIG),
     'the transition handler must detect disabled -> enabled').toBe(true);
-  // Index-based, not a windowed regex. The property is "the re-anchor UPDATE is
-  // guarded by finalized_at IS NULL", and a character budget between the two
-  // clauses is not that property -- it went red for a comment explaining the
-  // guard. Asserting order inside the statement is, and it is the same shape the
-  // boundary-ordering test above uses.
-  const anchorUpdate = CONFIG.indexOf('UPDATE sandbox_billing_watermark');
-  expect(anchorUpdate, 'the re-anchor must UPDATE sandbox_billing_watermark').toBeGreaterThan(-1);
-  const guard = CONFIG.lastIndexOf('finalized_at IS NULL', anchorUpdate);
-  expect(guard, 're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor')
-    .toBeGreaterThan(-1);
-  expect(guard < anchorUpdate, 'the finalized_at guard must be inside the re-anchor lock query').toBe(true);
+  expect(CONFIG.includes('K.BILLING_RESUME_AT'),
+    'the transition must persist a resume epoch instead of locking every watermark row').toBe(true);
+  expect(CONFIG.includes("date_trunc('milliseconds', clock_timestamp())"),
+    'the epoch must name the actual transition instant, not transaction-start now()').toBe(true);
 });
 
 // THE RESET PATH IS A TRANSITION TOO. The enum's "safe default" argument below
@@ -120,9 +113,9 @@ test('resetConfig goes through the same transition handler as setConfig', () => 
   }
   const reset = CONFIG.slice(CONFIG.indexOf('export async function resetConfig'));
   const body = reset.slice(0, reset.indexOf('\n}\n') + 3);
-  expect(/const now = await lockBillingConfig\(tx\)/.test(body),
+  expect(/const now = \(await lockBillingConfig\(tx\)\)!/.test(body),
     'resetConfig must read the current mode from the locked row, not its process cache').toBe(true);
-  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, def\.default\)/.test(body),
+  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, def\.default, _updatedBy\)/.test(body),
     'resetConfig must re-anchor from the locked old mode and in its config transaction').toBe(true);
   expect(body.indexOf('reanchorIfMeteringResumes') < body.indexOf('tx.delete'),
     'the re-anchor must be committed with the row delete, or a failed reset forfeits usage').toBe(true);
@@ -132,7 +125,7 @@ test('mode changes use the locked database transition and commit anchors atomica
   const CONFIG = read('config.ts');
   const set = CONFIG.slice(CONFIG.indexOf('export async function setConfig'));
   const body = set.slice(0, set.indexOf('\n}\n') + 3);
-  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, value\)/.test(body),
+  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, value, updatedBy\)/.test(body),
     'setConfig must decide disabled -> enabled from the mode read under its advisory lock').toBe(true);
   const handler = CONFIG.slice(CONFIG.indexOf('async function reanchorIfMeteringResumes'));
   const handlerBody = handler.slice(0, handler.indexOf('\n}\n') + 3);
@@ -140,8 +133,12 @@ test('mode changes use the locked database transition and commit anchors atomica
     'the re-anchor handler must receive its caller transaction').toBe(true);
   expect(/db\.transaction/.test(handlerBody),
     'a nested re-anchor transaction can commit even when the requested config write rolls back').toBe(false);
-  expect(/newValue === 'dual' \|\| newValue === 'accumulators'/.test(handlerBody),
-    'segment fencing must use the mode being committed, not billingSinks() from a stale cache').toBe(true);
+  expect(handlerBody.includes('K.BILLING_RESUME_AT'),
+    'the atomic transition must commit the persisted resume epoch with the mode').toBe(true);
+  expect(SAMPLER.includes("lockBillingConfig(tx, 'try-shared')"),
+    'sampler claims must non-blockingly fence the config generation').toBe(true);
+  expect(FINALIZE.includes("lockBillingConfig(tx, 'try-shared')"),
+    'flush claims must non-blockingly fence the config generation').toBe(true);
 });
 
 test('insertRows takes the decision as a parameter, never reads config', () => {
