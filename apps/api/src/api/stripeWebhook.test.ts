@@ -73,6 +73,7 @@ mock.module('../stripe', () => ({
 mock.module('../db/client', () => ({
   db: {
     execute: async (q: any) => { state.queries.push(rendered(q)); return []; },
+    transaction: async (fn: any) => fn({ execute: async (q: any) => { state.queries.push(rendered(q)); return []; } }),
   },
 }));
 
@@ -289,7 +290,7 @@ test('grants EXACTLY order.quotedCreditMicros (a bonus pack: $50 charged, $60 cr
   expect(a.orgId).toBe('org_a');
   expect(a.amountMicros).toBe(60_000_000);           // the QUOTE, not the charge
   expect(a.type).toBe('purchase');
-  expect(a.idempotencyKey).toBe('evt:evt_1');
+  expect(a.idempotencyKey).toBe('purchase:checkout:cs_1');
   expect(a.stripeEventId).toBe('evt_1');             // legacy dedup domain too
   // The PAYMENT INTENT, not the session. A refund names the PI and nothing else,
   // so a grant filed under cs_… is invisible to the clawback path — which is
@@ -388,8 +389,8 @@ test('a redelivered event does not double-grant (same key both times, second app
   expect((await post(app, '{}')).status).toBe(200);
   expect((await post(app, '{}')).status).toBe(200);
   expect(state.adjustCalls).toHaveLength(2);
-  expect(state.adjustCalls[0].idempotencyKey).toBe('evt:evt_dup');
-  expect(state.adjustCalls[1].idempotencyKey).toBe('evt:evt_dup');   // same key → ledger dedups
+  expect(state.adjustCalls[0].idempotencyKey).toBe('purchase:checkout:cs_1');
+  expect(state.adjustCalls[1].idempotencyKey).toBe('purchase:checkout:cs_1');   // same business key → ledger dedups
 });
 
 test('NO pre-INSERT into stripe_webhook_events (regression guard)', async () => {
@@ -549,7 +550,7 @@ test('async_payment_succeeded grants via the same order path', async () => {
   await post(makeApp(), '{}');
   expect(state.adjustCalls).toHaveLength(1);
   expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
-  expect(state.adjustCalls[0].idempotencyKey).toBe('evt:evt_async');
+  expect(state.adjustCalls[0].idempotencyKey).toBe('purchase:checkout:cs_1');
 });
 
 test('async_payment_failed cancels the order + audits, no grant', async () => {
