@@ -94,11 +94,10 @@ test('re-enabling from disabled re-anchors live watermarks', () => {
   // boundary-ordering test above uses.
   const anchorUpdate = CONFIG.indexOf('UPDATE sandbox_billing_watermark');
   expect(anchorUpdate, 'the re-anchor must UPDATE sandbox_billing_watermark').toBeGreaterThan(-1);
-  const guard = CONFIG.indexOf('finalized_at IS NULL', anchorUpdate);
-  const stmtEnd = CONFIG.indexOf('RETURNING', anchorUpdate);
+  const guard = CONFIG.lastIndexOf('finalized_at IS NULL', anchorUpdate);
   expect(guard, 're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor')
     .toBeGreaterThan(-1);
-  expect(guard < stmtEnd, 'the finalized_at guard must be inside the re-anchor statement').toBe(true);
+  expect(guard < anchorUpdate, 'the finalized_at guard must be inside the re-anchor lock query').toBe(true);
 });
 
 // THE RESET PATH IS A TRANSITION TOO. The enum's "safe default" argument below
@@ -121,10 +120,28 @@ test('resetConfig goes through the same transition handler as setConfig', () => 
   }
   const reset = CONFIG.slice(CONFIG.indexOf('export async function resetConfig'));
   const body = reset.slice(0, reset.indexOf('\n}\n') + 3);
-  expect(/await reanchorIfMeteringResumes\(key, old, def\.default\)/.test(body),
-    'resetConfig must hand the handler the value it is reverting TO').toBe(true);
-  expect(body.indexOf('reanchorIfMeteringResumes') < body.indexOf('db.delete'),
-    'the re-anchor must land BEFORE the row is deleted, or another node samples on stale anchors').toBe(true);
+  expect(/const now = await lockBillingConfig\(tx\)/.test(body),
+    'resetConfig must read the current mode from the locked row, not its process cache').toBe(true);
+  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, def\.default\)/.test(body),
+    'resetConfig must re-anchor from the locked old mode and in its config transaction').toBe(true);
+  expect(body.indexOf('reanchorIfMeteringResumes') < body.indexOf('tx.delete'),
+    'the re-anchor must be committed with the row delete, or a failed reset forfeits usage').toBe(true);
+});
+
+test('mode changes use the locked database transition and commit anchors atomically', () => {
+  const CONFIG = read('config.ts');
+  const set = CONFIG.slice(CONFIG.indexOf('export async function setConfig'));
+  const body = set.slice(0, set.indexOf('\n}\n') + 3);
+  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, value\)/.test(body),
+    'setConfig must decide disabled -> enabled from the mode read under its advisory lock').toBe(true);
+  const handler = CONFIG.slice(CONFIG.indexOf('async function reanchorIfMeteringResumes'));
+  const handlerBody = handler.slice(0, handler.indexOf('\n}\n') + 3);
+  expect(/tx: \{ execute:/.test(handlerBody),
+    'the re-anchor handler must receive its caller transaction').toBe(true);
+  expect(/db\.transaction/.test(handlerBody),
+    'a nested re-anchor transaction can commit even when the requested config write rolls back').toBe(false);
+  expect(/newValue === 'dual' \|\| newValue === 'accumulators'/.test(handlerBody),
+    'segment fencing must use the mode being committed, not billingSinks() from a stale cache').toBe(true);
 });
 
 test('insertRows takes the decision as a parameter, never reads config', () => {

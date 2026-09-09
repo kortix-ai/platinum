@@ -2021,47 +2021,68 @@ export async function patchOrgOverride(
  * default this key reverts TO is a metering mode. A mode transition has one
  * handler now, and both writers go through it.
  *
- * Called BEFORE the row changes, so a sampler on another node cannot start
- * metering against stale anchors in the window between the two writes.
+ * Called in the SAME transaction as the row change, so the database cannot
+ * commit new anchors without also committing the requested mode transition.
  */
-async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValue: unknown): Promise<void> {
-  if (key !== K.BILLING_WRITE_MODE) return;
-  if (oldValue !== 'disabled' || newValue === 'disabled') return;
+async function reanchorIfMeteringResumes(
+  tx: { execute: (q: any) => Promise<any> },
+  key: string,
+  oldValue: unknown,
+  newValue: unknown,
+): Promise<number | null> {
+  if (key !== K.BILLING_WRITE_MODE) return null;
+  if (oldValue !== 'disabled' || newValue === 'disabled') return null;
   // ONE snapshot, reused for both the open_ver bump and the segment close below.
   // Resolving it twice risks observing this very transition as two generations.
-  const accWrite = billingSinks().accumulators;
-  const res = await db.transaction(async (tx) => {
-    // Every open segment still spans [started_at, ...) against the OLD anchor.
-    // If the re-anchor below moved billed_through without this, the NEXT
-    // settlement would extend that segment from its stale started_at straight
-    // through the forfeited disabled period to the new anchor and average
-    // accrual across a window that billed nothing for most of it — silently,
-    // since the segment's totals still sum to the right money. Bumping
-    // open_ver in the same statement is what makes the watermark's own CAS
-    // reject a settlement that read the segment before this closed it.
-    const accSet = accWrite ? sql`, open_ver = open_ver + 1` : sql``;
-    const r = await tx.execute(sql`
-      UPDATE sandbox_billing_watermark w
-         -- Truncated to the millisecond, because every other instant in the
-         -- billing system is one. Settlement instants come from JS Dates, so a
-         -- microsecond anchor written here is up to 999us BELOW the grid the
-         -- next settlement measures from -- and boundedSecs floors, so that
-         -- sliver can promote the interval to a whole extra billed second.
-         SET billed_through = date_trunc('milliseconds', now()),
-             storage_billed_through = date_trunc('milliseconds', now()),
-             updated_at = now()${accSet}
-        FROM sandboxes s
-       WHERE s.id = w.sandbox_id
-         AND w.finalized_at IS NULL
-         AND s.deleted_at IS NULL
-       RETURNING w.sandbox_id`) as any as any[];
-    if (accWrite && r.length > 0) {
-      await closeOpenSegments(tx, 'reanchor', { sandboxIds: r.map((row: any) => row.sandbox_id) });
-    }
-    return r;
-  });
-  console.log(`[billing] re-enabling metering (${oldValue} -> ${newValue}): re-anchored ` +
-              `${res.length} live watermark(s) to now; the disabled period is not billed`);
+  // This is the mode being COMMITTED, not `billingSinks()` from this process's
+  // refresh cache. Another control plane can have disabled the DB row after our
+  // last refresh, while this cache still says events; using it here skips both
+  // the anchor and the segment fence on the actual disabled -> dual transition.
+  const accWrite = newValue === 'dual' || newValue === 'accumulators';
+  // Every open segment still spans [started_at, ...) against the OLD anchor.
+  // If the re-anchor below moved billed_through without this, the NEXT
+  // settlement would extend that segment from its stale started_at straight
+  // through the forfeited disabled period to the new anchor and average
+  // accrual across a window that billed nothing for most of it — silently,
+  // since the segment's totals still sum to the right money. Bumping
+  // open_ver in the same statement is what makes the watermark's own CAS
+  // reject a settlement that read the segment before this closed it.
+  const accSet = accWrite ? sql`, open_ver = open_ver + 1` : sql``;
+  // Lock every target watermark before taking the clock. `now()` is fixed at
+  // transaction start, and even `clock_timestamp()` would be too early if we
+  // evaluated it before waiting for a concurrent settlement's watermark lock:
+  // that wait belongs to the disabled interval and must not become billable.
+  const locked = await tx.execute(sql`
+    SELECT w.sandbox_id
+      FROM sandbox_billing_watermark w
+      JOIN sandboxes s ON s.id = w.sandbox_id
+     WHERE w.finalized_at IS NULL
+       AND s.deleted_at IS NULL
+     ORDER BY w.sandbox_id
+     FOR UPDATE OF w`) as any as Array<{ sandbox_id: string }>;
+  if (locked.length === 0) return 0;
+  const res = await tx.execute(sql`
+    WITH anchor AS MATERIALIZED (
+      SELECT date_trunc('milliseconds', clock_timestamp()) AS at
+    )
+    UPDATE sandbox_billing_watermark w
+       -- Truncated to the millisecond, because every other instant in the
+       -- billing system is one. Settlement instants come from JS Dates, so a
+       -- microsecond anchor written here is up to 999us BELOW the grid the
+       -- next settlement measures from -- and boundedSecs floors, so that
+       -- sliver can promote the interval to a whole extra billed second.
+       SET billed_through = anchor.at,
+           storage_billed_through = anchor.at,
+           updated_at = anchor.at${accSet}
+      FROM anchor
+     WHERE w.sandbox_id IN (
+       SELECT jsonb_array_elements_text(${JSON.stringify(locked.map((row) => row.sandbox_id))}::jsonb)
+     )
+     RETURNING w.sandbox_id`) as any as any[];
+  if (accWrite && res.length > 0) {
+    await closeOpenSegments(tx, 'reanchor', { sandboxIds: res.map((row: any) => row.sandbox_id) });
+  }
+  return res.length;
 }
 
 /**
@@ -2263,35 +2284,38 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
   refuseFreeformCutover(key, updatedBy);
-  const old = cache.has(key) ? cache.get(key) : def.default;
+  let old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
   // on must not bill that week. Every live sandbox's watermark is stamped to the
   // moment of enablement, so the first cycle bills from NOW rather than from
   // whenever metering stopped. Without this, MAX_SAMPLE_SECS bounds the damage
   // to 15 minutes per sandbox — bounded, still wrong, and silent.
   //
-  // Done BEFORE the config row lands, so a sampler on another node cannot start
-  // metering against stale anchors in the window between the two writes.
+  // This makes the DATABASE transition atomic. It does not make a different
+  // process's cached mode refresh immediately: that sampler can still use its
+  // prior mode until the normal config propagation window elapses.
+  let reanchored: number | null = null;
   if (BILLING_PAIRED_KEYS.has(key)) {
     // The refusal and the write are ONE decision, under the lock the cutover
     // takes — see lockBillingConfig. Checking against the cache and then writing
     // let a boundary move on another node slip between the two.
     //
-    // The re-anchor keeps its own transaction, so it commits independently of
-    // this one exactly as it did before, and it still runs only on the
-    // disabled -> enabled edge. It takes no lock this transaction holds and none
-    // that a settlement holds, so the ordering here cannot deadlock.
     await db.transaction(async (tx) => {
-      refuseUnreadableWriteMode(key, value, await lockBillingConfig(tx));
-      await reanchorIfMeteringResumes(key, old, value);
+      const now = await lockBillingConfig(tx);
+      refuseUnreadableWriteMode(key, value, now);
+      if (key === K.BILLING_WRITE_MODE) {
+        old = now.mode;
+        reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, value);
+      }
       await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
         .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
     });
   } else {
-    await reanchorIfMeteringResumes(key, old, value);
     await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   }
+  if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${value}): re-anchored ` +
+    `${reanchored} live watermark(s) to now; the disabled period is not billed`);
   await loadConfig();
   return { old, value };
 }
@@ -2363,20 +2387,27 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
   // which was fixed by having both writers call one function. Repeating the
   // mistake one key over is why the refusals are called from here too.
   refuseFreeformCutover(key, _updatedBy);
-  const old = cache.has(key) ? cache.get(key) : def.default;
+  let old = cache.has(key) ? cache.get(key) : def.default;
+  let reanchored: number | null = null;
   if (BILLING_PAIRED_KEYS.has(key)) {
     // Same lock, same reason as setConfig: a reset is the likelier half of this
     // race, because the value it lands on ('events') is the one the boundary
     // makes unreadable, and "put the billing config back to defaults" is a
     // gesture nobody thinks of as a cutover.
     await db.transaction(async (tx) => {
-      refuseUnreadableWriteMode(key, def.default, await lockBillingConfig(tx));
-      await reanchorIfMeteringResumes(key, old, def.default);
+      const now = await lockBillingConfig(tx);
+      refuseUnreadableWriteMode(key, def.default, now);
+      if (key === K.BILLING_WRITE_MODE) {
+        old = now.mode;
+        reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, def.default);
+      }
       await tx.delete(appConfig).where(eq(appConfig.key, key));
     });
   } else {
     await db.delete(appConfig).where(eq(appConfig.key, key));
   }
+  if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${def.default}): re-anchored ` +
+    `${reanchored} live watermark(s) to now; the disabled period is not billed`);
   await loadConfig();
 }
 
