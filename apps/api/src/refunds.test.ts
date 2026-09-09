@@ -770,10 +770,13 @@ test('withdrawn + reinstated NET TO ZERO for a BONUS pack too', async () => {
   expect(new Set(state.adjustCalls.map((a: any) => a.idempotencyKey)).size).toBe(2);
 });
 
-test('a reinstatement before its withdrawal retries without minting credit', async () => {
+test('an unmatched reinstatement is acknowledged without minting credit', async () => {
+  // This is the current webhook contract: absence of a withdrawal record is a
+  // safe no-op. An out-of-order delivery remains a separate durable-journal
+  // follow-up; do not turn a terminal no-op into a permanent Stripe retry.
   resolvableViaLedger();
   state.withdrawalRecorded = false;
-  await expect(handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'))).rejects.toThrow(UnresolvedChargeError);
+  await expect(handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'))).resolves.toBeUndefined();
   expect(state.adjustCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.dispute_reinstate_unmatched');
 });
