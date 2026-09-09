@@ -255,6 +255,10 @@ const CHECK_KEYS = [
   // lookup while no coverage boundary is set, so they cost nothing on a fleet
   // that has not cut over and cannot fire before one exists.
   'cutoverUncoveredRows', 'cutoverStraddling', 'segmentInvariantBreaches',
+  // The writer fence. Like the three above it degenerates to one indexed lookup
+  // while no coverage boundary is set, so it costs nothing on a fleet that has
+  // not cut over and cannot fire before one exists.
+  'writerFenceHits',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
