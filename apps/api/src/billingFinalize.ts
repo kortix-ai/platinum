@@ -342,10 +342,10 @@ export function transitionSettlementLosses(): { deferred: number; failed: number
  * writes nothing and leaves the watermark where it was, so the interval is still
  * owed. But the work around it goes ahead regardless — a stop, a delete, a
  * migration or a convergence cannot wait on billing, or a row wedged in a
- * transient state costs far more than the residual is worth — and once the
- * sandbox starts again its started_at is re-stamped, which floors the compute
- * base past the interval nobody settled. So the seconds are recoverable only
- * until the next start.
+ * transient state costs far more than the residual is worth. A later explicit
+ * flush can still settle the interval from this watermark, even after restart;
+ * the sampler will not recover it because its started_at clamp skips the old
+ * seconds. Nothing schedules that explicit retry today.
  *
  * KNOWN GAP, stated rather than papered over: nothing durably records the
  * transition facts (the original end instant, shape and attribution) for a later
@@ -498,9 +498,12 @@ export async function finalizeInterval(args: {
     // for a sandbox that no longer exists. There was no check anywhere.
     //
     // Read inside the settlement transaction and after the watermark's FOR
-    // UPDATE, so it cannot race a purge committing between the check and the
-    // claim. Placed BEFORE the create-the-missing-watermark branch below, which
-    // would otherwise mint a fresh orphan anchor for a sandbox that is gone.
+    // UPDATE. This refuses an id that was already purged before this read. It
+    // does not lock the sandbox row: a concurrent purge can commit afterwards,
+    // and this settlement then linearizes before that purge as historical
+    // accounting. Placed BEFORE the create-the-missing-watermark branch below,
+    // which would otherwise mint a fresh orphan anchor for a sandbox that is
+    // already gone.
     //
     // NONE, not a throw: callers must not start failing for a sandbox that
     // legitimately disappeared (a delete flush that throws wedges the delete).
@@ -733,8 +736,8 @@ export async function finalizeInterval(args: {
 
     // Settle, in this transaction. The claim above is the promise that these
     // seconds are paid for; if the debit cannot be written, the claim must not
-    // survive either, or the interval is lost forever (the next start re-stamps
-    // started_at, so no later sampler can pick it up).
+    // survive either, or the interval is lost. A later explicit flush can still
+    // retry it, but the sampler will not pick it up after a restart.
     const key = usageIdempotencyKey(spec.sandboxId, String(wm.billed_txt), String(wm.storage_txt ?? wm.billed_txt));
     let debitedMicros = 0;
     if (enforced && Math.round(micros) > 0) {

@@ -36,6 +36,7 @@ import { finalizeInterval } from './billingFinalize';
 import { setLedgerGuardProbeSource, ledgerDedupReady } from './billingGuard';
 import { closeDeletedWatermarks, closeOrphanWatermarks, transitionSettlementLosses } from './reconciler';
 import type { GateFlags } from './billingGate';
+import { loadConfig, K, billingSinks } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -191,34 +192,111 @@ dbTest('a flush against a hard-purged sandbox settles nothing and charges nothin
 dbTest('the orphan close-out stamps a purged sandbox finalized and leaves a live one alone', async () => {
   const ghost = await seed(90);
   const live = await seed(90);
-  await hardPurge(ghost);
-  const before = await balance();
+  // This is global configuration. Restore the exact prior override, including
+  // its author and timestamp, rather than resetting to a default another suite
+  // or a local control plane may not have chosen.
+  const prior = await pg!`SELECT value, updated_by, updated_at FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}`;
+  try {
+    await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+              VALUES (${K.BILLING_WRITE_MODE}, '"dual"'::jsonb, 'billingGhostDebit.int', now())
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`;
+    await loadConfig();
+    expect(billingSinks().accumulators).toBe(true);
+    // The close-out also owns open accumulator segments. Seed the retained
+    // compact record directly: an orphan cannot create one after its row is gone.
+    await pg!`INSERT INTO billing_usage_segments
+    (id, sandbox_id, org_id, started_at, period_start, settled_through, bill_state,
+     cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros, storage_price_micros,
+     cpu_secs, ram_gib_secs, storage_gib_secs, accrued_micros, billed_secs, settle_count, segment_version)
+    VALUES (${'seg_' + ghost}, ${ghost}, ${ORG}, now() - interval '90 seconds',
+            date_trunc('hour', now()), now(), 'compute', 1, 512, 2, 120, 60, 10,
+            90, 45, 0, 13500, 90, 1, 1)`;
+    const openSegment = await pg!`SELECT id FROM billing_usage_segments
+                                  WHERE sandbox_id = ${ghost} AND ended_at IS NULL`;
+    expect(openSegment.length).toBe(1);
+    await hardPurge(ghost);
+    const before = await balance();
 
   // Scoped to this file's ids: the sweep is fleet-wide in production (that is
   // the point of it) and must not stamp rows this suite does not own.
-  const closed = await closeOrphanWatermarks([ghost, live]);
-  expect(closed).toBe(1);
+    const closed = await closeOrphanWatermarks([ghost, live]);
+    expect(closed).toBe(1);
 
   // CLOSED, not deleted: the row still carries its lifetime totals and its org
   // attribution, which is the whole reason it has no foreign key. finalized_at
   // is the schema's own word for "no further interval is ever billed here".
-  const g = await watermark(ghost);
-  expect(g).not.toBeNull();
-  expect(g.finalized_at).not.toBeNull();
-  // And closing it is not a settlement: no interval was billed on the way out.
-  expect(await eventCount(ghost)).toBe(0);
-  expect(await balance()).toBe(before);
+    const g = await watermark(ghost);
+    expect(g).not.toBeNull();
+    expect(g.finalized_at).not.toBeNull();
+    const closedSegment = await pg!`SELECT ended_at, settled_through, close_reason
+                                    FROM billing_usage_segments WHERE id = ${openSegment[0].id}`;
+    expect(new Date(closedSegment[0].ended_at).getTime()).toBe(new Date(closedSegment[0].settled_through).getTime());
+    expect(closedSegment[0].close_reason).toBe('delete');
+  // And closing it is not a settlement: it writes no legacy rows.
+    expect(await eventCount(ghost)).toBe(0);
+    expect(await balance()).toBe(before);
 
   // The live sandbox's watermark is untouched — a sweep that closed those would
   // silently stop billing the running fleet.
-  expect((await watermark(live)).finalized_at).toBeNull();
+    expect((await watermark(live)).finalized_at).toBeNull();
 
   // And the closed orphan is no longer claimable even by a caller that tries.
-  const late = await finalizeInterval({
-    spec: spec(ghost), endAt: new Date(), computeUntil: true, terminal: false, flags: ON(ORG),
-  });
-  expect(late.billed).toBe(false);
-  expect(await balance()).toBe(before);
+    const late = await finalizeInterval({
+      spec: spec(ghost), endAt: new Date(), computeUntil: true, terminal: false, flags: ON(ORG),
+    });
+    expect(late.billed).toBe(false);
+    expect(await balance()).toBe(before);
+  } finally {
+    if (prior.length === 0) {
+      await pg!`DELETE FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}`;
+    } else {
+      await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+                VALUES (${K.BILLING_WRITE_MODE}, ${prior[0].value}, ${prior[0].updated_by}, ${prior[0].updated_at})
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`;
+    }
+    await loadConfig();
+  }
+});
+
+dbTest('a watermark lock plus unlocked existence read permits a concurrent purge to linearize after settlement', async () => {
+  const id = await seed(90);
+  const a = intPg(1);
+  const b = intPg(1);
+  let checked!: () => void;
+  let continueSettlement!: () => void;
+  let settleError: unknown = null;
+  const checkedP = new Promise<void>((resolve) => { checked = resolve; });
+  const continueP = new Promise<void>((resolve) => { continueSettlement = resolve; });
+  let settle: Promise<void> | null = null;
+  try {
+    settle = a.begin(async (tx) => {
+      await tx`SELECT sandbox_id FROM sandbox_billing_watermark WHERE sandbox_id = ${id} FOR UPDATE`;
+      const alive = await tx`SELECT 1 FROM sandboxes WHERE id = ${id}`;
+      expect(alive.length).toBe(1);
+      checked();
+      await continueP;
+      // The real path claims this watermark before it writes usage and a debit.
+      // This update proves the concurrent DELETE did not invalidate that claim.
+      const claimed = await tx`UPDATE sandbox_billing_watermark SET updated_at = now() WHERE sandbox_id = ${id}`;
+      expect(claimed.count).toBe(1);
+    });
+    void settle.catch((error) => { settleError = error; checked(); });
+    await checkedP;
+    if (settleError) throw settleError;
+    // If the existence SELECT protected the row, this would hit the bounded
+    // lock timeout. It commits instead. This proves only the database lock
+    // interleaving; finalizeInterval's amount and debit behavior are covered by
+    // the separate hard-purge test above.
+    await b`SET lock_timeout = '250ms'`;
+    await b`DELETE FROM sandboxes WHERE id = ${id}`;
+    continueSettlement();
+    await settle;
+  } finally {
+    continueSettlement?.();
+    await settle?.catch(() => {});
+    await a.end();
+    await b.end();
+  }
 });
 
 // ── 3. a deferral is counted at a call site that is not settleTransition ───
