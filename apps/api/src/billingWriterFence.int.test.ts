@@ -406,10 +406,10 @@ dbTest('undelete, finalize-only and the cutover open_ver bump all pass while the
 dbTest('a fence hit blocks the cutover and refuses the accumulators transition, and clears when it ages out', async () => {
   const id = sbxId('gate');
   await insertSandbox(id, new Date(Date.now() - 120_000));
-  // The boundary written two days ago, so ACCUMULATORS_MIN_BOUNDARY_AGE_MS is
-  // already satisfied and the ONLY thing that can refuse the transition below is
-  // the fence evidence. Without this the case would pass on the 24h timer while
-  // proving nothing about the fence.
+  // Written two days ago, which used to be what satisfied the 24h deploy-window
+  // timer. The timer is gone -- the readiness gate replaced it -- and the age is
+  // kept only so this case still reads as "an otherwise-ready fleet", making the
+  // fence evidence the one thing refusing the transition below.
   await setBoundary(new Date(Date.now() - 60_000), 48 * 3600_000);
 
   const before = await watermark(id);
