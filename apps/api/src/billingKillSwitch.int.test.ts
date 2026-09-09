@@ -33,7 +33,7 @@ afterEach(async () => {
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED}, ${K.BILLING_RESUME_AT})`;
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
-             VALUES (${row.key}, ${row.value}, ${row.updated_by}, ${row.updated_at})`;
+             VALUES (${row.key}, ${pg!.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
   }
   await loadConfig();
 });
