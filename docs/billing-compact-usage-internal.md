@@ -476,6 +476,32 @@ Exercised on the rig rather than reasoned about, in `dual` with a fresh writer:
   and after**, drift 0. The same settlements are counted once by the raw rows
   below the boundary and once by the segments above it.
 
+### Real-time soak
+
+Not a time-shifted fixture: a control plane settling a 700-sandbox fleet in
+`dual` against its own database, in real time, for **18 minutes 58 seconds and 20
+settlement cycles** (2026-09-09 06:11:50Z to 06:30:48Z). Statistics counters were
+reset at the start; the fillfactor migration was applied before it began.
+
+| table | heap | updates | HOT | dead |
+|---|---|---|---|---|
+| `billing_events` | 47.74 -> **50.51 MB** | - | - | 0 |
+| `billing_usage_segments` | 2.26 -> **2.26 MB** | 15,295 | **100%** | 805 |
+| `sandbox_billing_watermark` | 0.51 -> **0.51 MB** | 13,300 | **100%** | 716 |
+| `billing_usage_period_org` | 0.02 -> **0.02 MB** | 9,231 | 99.9% | 102 |
+
+That is the whole thesis in one table: the per-minute rows grow, the compact
+tables do not, and every update on them stays on its page. Open segments held at
+805 for the entire run, which is exactly `running x 2 + stopped-with-disk`, and
+no interval hit the cap.
+
+Settlement cost p50 179 ms, p95 240 ms, p99 240 ms across the 20 cycles, with
+`lost=0` on every one and zero deferrals or batch errors. Connections stayed at 8
+of 100.
+
+The watermark's 100% is the number worth noting: it read 8.4% before its
+fillfactor was set, on the same fleet.
+
 ### What the numbers do NOT show
 
 The growth harness ages the fixture backwards to simulate elapsed time, which
