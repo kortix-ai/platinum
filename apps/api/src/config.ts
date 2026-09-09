@@ -2273,7 +2273,7 @@ async function refuseUnreadableWriteMode(
   // Every check runs on `ex`, the transaction holding the billing-config lock
   // EXCLUSIVELY and performing the write, so there is no check-then-switch
   // window for a settlement to slip through.
-  const checks = await accumulatorsReadiness(ex, WRITER_FENCE_WINDOW_MS);
+  const checks = await accumulatorsReadiness(ex, WRITER_FENCE_WINDOW_MS, c);
   const failed = checks.filter((c) => !c.ok);
   if (failed.length > 0) {
     throw new Error(

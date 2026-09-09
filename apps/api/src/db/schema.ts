@@ -2448,6 +2448,11 @@ export const billingWriterFenceHits = pgTable('billing_writer_fence_hits', {
   // charged for and recorded nowhere.
   oldBilledThrough: timestamp('old_billed_through', { withTimezone: true }).notNull(),
   newBilledThrough: timestamp('new_billed_through', { withTimezone: true }).notNull(),
+  // The storage arm advances independently of the compute one, so a storage-only
+  // refusal logged nothing but two EQUAL compute watermarks and read as a no-op.
+  // Nullable because the arm itself is (migration 0084).
+  oldStorageBilledThrough: timestamp('old_storage_billed_through', { withTimezone: true }),
+  newStorageBilledThrough: timestamp('new_storage_billed_through', { withTimezone: true }),
   // The stamp that did NOT move, which is the whole tell. NULL means the row has
   // never been settled by a build with the segment writer at all.
   segWriterAt:      timestamp('seg_writer_at', { withTimezone: true }),
