@@ -30,6 +30,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { fenceArmed } from './accumulatorsReadiness';
 import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK,
          lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
@@ -595,8 +596,17 @@ export type SentinelFinding = {
    *                        only one that can see an 'accumulators'-mode offender
    *                        at all — that one writes no raw row, so
    *                        'uncovered_rows' has nothing to count.
+   * 'fence_missing'      — the fence ITSELF is gone, disabled or malformed. In
+   *                        'accumulators' it is the only detector left, and the
+   *                        readiness gate that authorised the mode checked it
+   *                        once, at activation. Migrations run as the app role,
+   *                        so that role can DROP or DISABLE the trigger; a
+   *                        drizzle-kit push from an older checkout would too.
+   *                        Nothing else here would notice, because a fence that
+   *                        does not exist refuses nothing and 'writer_fenced'
+   *                        stays reassuringly at zero.
    */
-  code: 'uncovered_rows' | 'straddling' | 'segment_invariant' | 'writer_fenced';
+  code: 'uncovered_rows' | 'straddling' | 'segment_invariant' | 'writer_fenced' | 'fence_missing';
   count: number;
   detail: string;
 };
@@ -669,7 +679,7 @@ export async function boundarySentinelScan(
   const cMs = Date.parse(c);
   const notBefore = Number.isFinite(cMs) ? new Date(cMs) : undefined;
 
-  const [uncovered, straddle, inv, fence] = await Promise.all([
+  const [uncovered, straddle, inv, fence, armed] = await Promise.all([
     uncoveredMeteredRows(ex, { notBefore }),
     verifyCutover(ex),
     segmentInvariants(ex),
@@ -679,9 +689,21 @@ export async function boundarySentinelScan(
     // offender at all, which is why it runs on every tick rather than on the
     // slow summary sub-cadence.
     writerFenceHits(ex),
+    // THE DETECTOR CHECKING ITSELF. Everything else on this tick asks what the
+    // writers did; this asks whether the thing that constrains them is still
+    // there. One catalog row, no table scan.
+    fenceArmed(ex),
   ]);
 
   const findings: SentinelFinding[] = [];
+  if (!armed.ok) {
+    findings.push({ code: 'fence_missing', count: 1, detail:
+      `the writer fence is not usable: ${armed.detail} While ${c} is set this is the only check that `
+      + "can see an 'accumulators'-mode offender at all, and the readiness gate that authorised the "
+      + 'mode verified it once, at activation. Until it is restored an unstamped control plane can '
+      + 'advance a watermark, debit the wallet and record the interval nowhere, and writer_fenced '
+      + 'will stay at zero throughout because a fence that is not there refuses nothing' });
+  }
   if (uncovered.count > 0) {
     findings.push({ code: 'uncovered_rows', count: uncovered.count, detail:
       `${uncovered.count} metered row(s) above the boundary have no segment covering them `

@@ -259,6 +259,7 @@ const CHECK_KEYS = [
   // while no coverage boundary is set, so it costs nothing on a fleet that has
   // not cut over and cannot fire before one exists.
   'writerFenceHits',
+  'fenceMissing',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
