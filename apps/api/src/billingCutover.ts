@@ -30,7 +30,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK } from './config';
+import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK, lockBillingConfig } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import { reconcileSegments, reconcileSummary, segmentInvariants, SEGMENT_PARITY_PERIODS,
@@ -309,7 +309,30 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
     // write to billing.write_mode, so a mode change cannot land between the
     // blocker check and the stamp either -- 'events' plus a boundary is the
     // combination measured reporting 49.8% of true month-to-date usage.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
+    const now = await lockBillingConfig(tx);
+
+    // THE MODE IS RE-READ HERE, not trusted from the pre-flight.
+    //
+    // The lock prevents two writers INTERLEAVING; it does not prevent one
+    // ORDERING ahead of the other. A switch to 'events' can take the lock first,
+    // commit, and release -- and this transaction then takes the lock, finds the
+    // boundary exactly where the pre-flight saw it, and stamps a boundary onto a
+    // fleet that has stopped writing segments. Readers would then count raw rows
+    // only below the boundary and segments only above it, and nothing would be
+    // writing the segments: usage above it counted by neither side, wallets
+    // still debited. That is the same 49.8%-of-true state the mode refusal
+    // exists to prevent, reached from the other direction.
+    //
+    // The comment that used to sit here claimed the lock already made this
+    // impossible. It did not, and saying so was worse than not saying it.
+    if (now.mode !== 'dual') {
+      throw new Error(
+        `cutover refused: billing.write_mode is '${now.mode}' as of this transaction, not 'dual'. `
+        + 'The pre-flight judged the mode from a cached value and a change committed before this '
+        + 'transaction took the lock. Cutting over now would set a boundary that readers honour while '
+        + 'nothing writes the segments above it.',
+      );
+    }
     // AND RE-ASK THE ONE PRECONDITION THAT CAN HAVE CHANGED, from the ROW.
     //
     // Holding the lock is only half of serializing: the loser of the race passed

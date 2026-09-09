@@ -527,7 +527,7 @@ export type SegmentInvariant = {
  * on the leader's 60s tick: segmentInvariants below is what runs there.
  */
 export async function reconcileSegments(
-  ex: Executor, opts: { limit?: number; sincePeriods?: number } = {},
+  ex: Executor, opts: { limit?: number; sincePeriods?: number; orgId?: string } = {},
 ): Promise<{
   checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[];
   /** Accrual months examined, and the instant they start at — so a caller can
@@ -538,6 +538,18 @@ export async function reconcileSegments(
 }> {
   const limit = Math.min(Math.max(1, opts.limit ?? 200), 1000);
   const periods = Math.min(Math.max(1, opts.sincePeriods ?? SEGMENT_PARITY_PERIODS), 36);
+  // Optional single-org scope. The gate itself is fleet-wide and must stay that
+  // way, but "does THIS org's fold disagree" is a question worth being able to
+  // ask: an operator investigating one tenant should not have to read a
+  // fleet-wide report, and a test cannot otherwise attribute a fleet-wide
+  // finding to the fixture that caused it on a database it shares with other
+  // suites.
+  // ::text is not decoration. These land inside CTEs whose only reference to the
+  // parameter is this comparison, so Postgres has nothing to infer a type from
+  // and raises 42P18, "could not determine data type of parameter". Same shape
+  // as the uncast argument that broke prewarm for twelve days.
+  const orgScope = opts.orgId ? sql` AND org_id = ${opts.orgId}::text` : sql``;
+  const orgScopeBe = opts.orgId ? sql` AND be.org_id = ${opts.orgId}::text` : sql``;
 
   const rows = (await ex.execute(sql`
     -- WHERE EACH SANDBOX'S DUAL-WRITE ERA BEGINS, per sandbox — NOT one global
@@ -588,7 +600,7 @@ export async function reconcileSegments(
              sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
              sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
         FROM billing_usage_segments, win w
-       WHERE period_start >= w.t
+       WHERE period_start >= w.t${orgScope}
        GROUP BY 1, 2
     ),
     raw AS (
@@ -610,8 +622,9 @@ export async function reconcileSegments(
         JOIN first_seg f ON f.sandbox_id = be.sandbox_id
         CROSS JOIN win w
        WHERE be.event_type = 'sandbox.uptime'
-         AND be.ts > f.t0                 -- this sandbox's dual-write era
-         AND be.ts >= w.t                 -- and inside the scanned months
+         -- this sandbox's dual-write era, and inside the scanned months
+         AND be.ts > f.t0
+         AND be.ts >= w.t${orgScopeBe}
        GROUP BY 1, 2
     )
     SELECT seg.org_id, seg.period_start::text AS period_start,

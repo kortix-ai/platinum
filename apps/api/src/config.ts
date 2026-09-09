@@ -2080,7 +2080,10 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
 export const BILLING_CONFIG_LOCK = 'billing-config';
 
 /** The boundary as the refusals must judge it: from the row, under the lock. */
-export type BoundaryNow = { text: string; setAtMs: number | null };
+export type BoundaryNow = { text: string; setAtMs: number | null;
+  /** billing.write_mode as the row holds it, read under the same lock. */
+  mode: string;
+};
 
 /**
  * Take the billing-config lock and read the CURRENT boundary under it.
@@ -2095,7 +2098,7 @@ export type BoundaryNow = { text: string; setAtMs: number | null };
  * kept being debited. Reading the row under the lock makes the check and the
  * write one decision.
  */
-async function lockBillingConfig(tx: { execute: (q: any) => Promise<any> }): Promise<BoundaryNow> {
+export async function lockBillingConfig(tx: { execute: (q: any) => Promise<any> }): Promise<BoundaryNow> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
   const rows = await tx.execute(sql`
     SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
@@ -2107,7 +2110,18 @@ async function lockBillingConfig(tx: { execute: (q: any) => Promise<any> }): Pro
   const raw = String(r?.txt ?? '').trim();
   const text = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1).trim() : raw;
   const at = r?.updated_at ? new Date(r.updated_at as any).getTime() : NaN;
-  return { text, setAtMs: text === '' || !Number.isFinite(at) ? null : at };
+  // The MODE, read under the same lock and from the same row store as the
+  // boundary. Both halves of the state have to be judged from the database once
+  // the lock is held: a caller that re-reads one and trusts its cache for the
+  // other is protected against interleaving and not against ORDERING, which is
+  // the case that actually happens.
+  const mrows = await tx.execute(sql`
+    SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}
+  `) as unknown as Array<{ txt: string | null }>;
+  const mraw = String(mrows[0]?.txt ?? '').trim();
+  const mode = (mraw.length >= 2 && mraw.startsWith('"') && mraw.endsWith('"')
+    ? mraw.slice(1, -1).trim() : mraw) || String(REGISTRY[K.BILLING_WRITE_MODE].default);
+  return { text, setAtMs: text === '' || !Number.isFinite(at) ? null : at, mode };
 }
 
 /** Both halves of that one state, and therefore both writes that must serialize. */

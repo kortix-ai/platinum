@@ -59,7 +59,7 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
-import { startReconciler } from './reconciler';
+import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom } from './usageSource';
 import { isOverLimit, spendGateDiagnostics } from './spendLimits';
@@ -2407,6 +2407,13 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_billing_cutover_straddling_segments gauge`,
     `platinum_billing_cutover_straddling_segments ${sentinel.at === 0 ? -1 : sentinel.straddling}`,
     `# HELP platinum_billing_segment_invariant_breaches Segment rows breaching a writer invariant every reader's apportionment rests on (duplicate open, misaligned close, billed over span, non-uniform). -1 = not scanned.`,
+    // Transitions whose residual nobody settled. Climbing means either the
+    // ledger dedup index is missing (deferred) or the settlement threw (failed);
+    // both leave seconds owed that the next start makes unrecoverable.
+    `# HELP platinum_billing_transition_settlement_losses Lifecycle transitions whose billing was deferred or failed`,
+    `# TYPE platinum_billing_transition_settlement_losses counter`,
+    `platinum_billing_transition_settlement_losses{kind="deferred"} ${transitionSettlementLosses().deferred}`,
+    `platinum_billing_transition_settlement_losses{kind="failed"} ${transitionSettlementLosses().failed}`,
     `# TYPE platinum_billing_segment_invariant_breaches gauge`,
     `platinum_billing_segment_invariant_breaches ${sentinel.at === 0 ? -1 : sentinel.invariantBreaches}`,
     // Fixed label set, eight series, never a series per organization — the same

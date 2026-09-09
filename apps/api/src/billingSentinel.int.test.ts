@@ -20,25 +20,25 @@
 // process, and rows-vs-segments drift now BLOCKS the cutover instead of being a
 // check with no caller.
 
-// REQUIRES A DATABASE WITHOUT PRE-EXISTING PARITY DRIFT.
+// ATTRIBUTION IS PER-ORG, BECAUSE THE GATE IS FLEET-WIDE.
 //
-// cutoverBlockers is fleet-wide by nature -- that is the point of a pre-flight
-// gate -- so the assertion that this fixture's drift is the ONLY blocker holds
-// only where the database has none of its own. That is true of CI (a fresh
-// database per run) and of any rig this suite owns. It is NOT true of a rig that
-// has been settled against in mixed modes, where 50-odd (org, period) pairs
-// legitimately disagree and this test will fail on their account rather than its
-// own.
+// cutoverBlockers asks a fleet-wide question -- that is the point of a
+// pre-flight -- so on any database that has been settled against, other rows
+// legitimately raise blockers of their own. That includes CI: api-int runs every
+// *.int.test.ts against ONE database, and sibling suites leave parity drift
+// behind them.
 //
-// Left as a hard equality deliberately. Weakening it to "contains" would let the
-// gate regress silently on exactly the databases where it matters most, and the
-// alternatives -- attributing by the blocker's rendered text, which is capped
-// for readability, or by findings that a busy fleet crowds out -- prove less
-// than they appear to. A failure here on a dirty rig is the test telling the
-// truth about the rig.
+// So the fleet-level assertions here are "the blocker is raised" and "the
+// cutover refuses", which are true regardless, and the attribution -- that THIS
+// fixture is what disagrees, and that removing its cause clears it -- is asserted
+// through reconcileSegments scoped to this suite's own org. Asserting the
+// blocker list equals exactly [segment_drift] would be a stronger-looking claim
+// that fails for reasons having nothing to do with the code under test.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
+import { reconcileSegments } from './billingReconcile';
+import { db } from './db/client';
 import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { setConfig, loadConfig, K } from './config';
 import { sampleUptime } from './billing';
@@ -316,6 +316,10 @@ dbTest('rows-vs-segments drift raises a segment_drift blocker and stops performC
   // that is the point — the segments and the rows now disagree about how much
   // was used, and only a parity check can say so. This is the shape a fold bug
   // produces, and post-cutover the wrong side becomes the only side.
+  // This org's parity BEFORE the fixture disagrees with itself.
+  const mineBefore = await reconcileSegments(db as any, { orgId: ORG, sincePeriods: 2 });
+  expect(mineBefore.findings, 'this org must start in parity').toEqual([]);
+
   const inside = new Date(new Date(compute.settled_through).getTime() - 1);
   expect(inside.getTime()).toBeGreaterThan(new Date(compute.started_at).getTime());
   await pg!`INSERT INTO billing_events
@@ -334,10 +338,16 @@ dbTest('rows-vs-segments drift raises a segment_drift blocker and stops performC
   const blockers = await cutoverBlockers();
   const codes = blockers.map((b) => b.code);
   expect(codes, `blockers were: ${blockers.map((b) => `[${b.code}] ${b.detail}`).join(' | ')}`)
-    .toEqual(['segment_drift']);
+    .toContain('segment_drift');
   const drift = blockers.find((b) => b.code === 'segment_drift')!;
   expect(drift.detail).toContain('cpu_secs');
-  expect(drift.detail).toContain(ORG);
+  // Attribution, scoped: THIS org now disagrees, and it did not a moment ago.
+  // The blocker's rendered detail is capped for readability, so on a database
+  // with drift of its own this fixture can be crowded out of the text while
+  // still being a genuine cause.
+  const mineAfter = await reconcileSegments(db as any, { orgId: ORG, sincePeriods: 2 });
+  expect(mineAfter.findings.length, 'this fixture must be one of the causes').toBeGreaterThan(0);
+  expect(mineAfter.findings.some((f) => f.kind === 'quantity_drift')).toBe(true);
 
   // AND IT STOPS THE MOVE. Not forced: this is the pre-flight an operator runs,
   // and before this change it passed with the two representations disagreeing.
@@ -351,5 +361,7 @@ dbTest('rows-vs-segments drift raises a segment_drift blocker and stops performC
   // the parity check and not by some other precondition this fixture happens to
   // trip.
   await pg!`DELETE FROM billing_events WHERE id = ${`bill_drift_${id}`}`;
-  expect((await cutoverBlockers()).map((b) => b.code)).not.toContain('segment_drift');
+  const mineCleared = await reconcileSegments(db as any, { orgId: ORG, sincePeriods: 2 });
+  expect(mineCleared.findings, 'the drift this fixture created must clear with its cause')
+    .toEqual([]);
 });

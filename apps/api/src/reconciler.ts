@@ -77,6 +77,21 @@ import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { advanceJuicefsFilesystemRecoveryReattach, advanceJuicefsFilesystemRecoveryRootFencing, dispatchPendingJuicefsFilesystemRecoveryIncidentAcks, dispatchPendingJuicefsGitProjectQuotaRecovery, dispatchPendingJuicefsQuotaRecovery, dispatchPendingJuicefsRootRecoveryAcks, finalizeJuicefsFilesystemRecoveryEpoch, releaseQuotaRecoveryAttachmentLeases } from './juicefsQuotaRecovery';
 
 /**
+ * Transitions whose billing could not be completed, since process start.
+ *
+ * Two distinct failures, counted apart because they need different actions: a
+ * DEFERRAL means the ledger dedup guard is not enforcing and the fix is to apply
+ * the hand migration lane; a FAILURE means the settlement itself threw. Both
+ * leave a residual owed that nothing will come back for, so a number that only
+ * ever climbs is the honest way to surface a loss this code cannot prevent.
+ */
+let deferredTransitions = 0;
+let failedTransitions = 0;
+export function transitionSettlementLosses(): { deferred: number; failed: number } {
+  return { deferred: deferredTransitions, failed: failedTransitions };
+}
+
+/**
  * Settle the interval a reconciler transition just ended.
  *
  * Every pass in this file that moves a sandbox out of a COMPUTE state — the
@@ -132,11 +147,35 @@ async function settleTransition(args: {
       terminal: false,
       tx: args.tx,
     });
-    if (res.billed) {
+    if (res.deferred) {
+      // A DEFERRAL IS NOT A SETTLEMENT, and it used to pass silently.
+      //
+      // finalizeInterval defers when the ledger dedup guard is not enforcing:
+      // it writes nothing and leaves the watermark where it was, so the interval
+      // is still owed. But the transition around it goes ahead regardless --
+      // convergence cannot wait on billing, or a row wedged in a transient state
+      // costs far more than the residual is worth -- and once the sandbox starts
+      // again its started_at is re-stamped, which floors the compute base past
+      // the interval nobody settled. So the seconds are recoverable only until
+      // the next start.
+      //
+      // KNOWN GAP, stated rather than papered over: nothing durably records the
+      // transition facts (the original end instant, shape and attribution) for a
+      // later retry. Building that is a queue with its own delivery semantics on
+      // the money path, and it is not smuggled in here. What this does is make
+      // the loss LOUD and countable instead of invisible, so the condition that
+      // causes it -- a missing dedup index -- is fixed in minutes rather than
+      // discovered in a reconciliation months later.
+      console.error(`[billing] ${args.label} flush DEFERRED for ${args.id} — the ledger dedup guard is not `
+        + 'enforcing, so this interval was not settled and stays owed until the next start re-stamps '
+        + 'started_at. Apply the hand migration lane and re-check GET /internal/admin/billing/cutover');
+      deferredTransitions++;
+    } else if (res.billed) {
       console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                   `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
     }
   } catch (e: any) {
+    failedTransitions++;
     // Logged, never rethrown. A convergence that cannot be billed must still
     // converge — a row wedged in a transient state accrues far more than the
     // residual is worth. The savepoint rolled the claim back, so the interval

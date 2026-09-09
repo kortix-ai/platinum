@@ -22,7 +22,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
-import { setConfig, resetConfig, loadConfig, K } from './config';
+import { setConfig, resetConfig, loadConfig, K, billingSinks } from './config';
 import { sampleUptime } from './billing';
 import { finalizeInterval, type Spec } from './billingFinalize';
 import {
@@ -521,4 +521,44 @@ dbTest('a cutover cannot run while another writer holds the billing-config lock'
   expect(compactReadFrom()).toBeNull();
   await expect(performCutover(cutoverActor('int-test'), { force: true })).rejects.toThrow(/already_set/);
   await clearBoundary();
+});
+
+dbTest('a mode change that COMMITS FIRST stops the cutover, even though the lock never interleaved', async () => {
+  await clearBoundary();
+  const id = sbxId('modeorder');
+  await insertSandbox(id, new Date(Date.now() - 60_000));
+  await sampleUptime();
+
+  // THE ORDERING THE LOCK DOES NOT PREVENT. Both writers take the same advisory
+  // lock, so they cannot interleave -- but a switch to 'events' can simply take
+  // it FIRST, commit, and release. The cutover then takes the lock, finds the
+  // boundary exactly where its pre-flight saw it, and (before this fix) stamped
+  // one onto a fleet that had stopped writing segments: readers honour the
+  // boundary, nothing writes the segments above it, and usage there is counted
+  // by neither side while wallets are still debited.
+  //
+  // Written straight to the row and NOT through loadConfig, because that is the
+  // state a second process leaves behind: committed in the database, not yet in
+  // this process's cache. The pre-flight reads the cache and still sees 'dual'.
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.BILLING_WRITE_MODE}, to_jsonb('events'::text), 'int-test', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  expect(billingSinks().mode, 'the cache must still say dual, or this proves nothing').toBe('dual');
+
+  // force:true so the PRE-FLIGHT blockers are out of the way and what is left is
+  // the under-lock check alone. That is the isolation this test needs, and it
+  // doubles as the statement that force does NOT reach past the lock: an
+  // operator who accepts the blockers they were shown has not thereby accepted a
+  // mode change that committed afterwards.
+  await expect(performCutover(cutoverActor('int-test'), { force: true }))
+    .rejects.toThrow(/write_mode is 'events'/);
+
+  // Refused means refused: nothing stamped.
+  const [row] = await pg!`SELECT 1 AS n FROM app_config WHERE key = ${K.COMPACT_READ_FROM}` as any;
+  expect(row).toBeUndefined();
+
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.BILLING_WRITE_MODE}, to_jsonb('dual'::text), 'int-test', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  await loadConfig();
 });

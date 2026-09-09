@@ -118,6 +118,29 @@ one "looked fine"; it begins on its evidence.
   an exclusive lock. Plan a window; do not assume a delete shrinks the disk.
 - No retention cutoff is chosen here. That is a product decision.
 
+## Known gap: a transition whose settlement is deferred or fails
+
+Convergence cannot wait on billing -- a sandbox wedged in a transient state costs
+far more than its residual -- so a lifecycle transition proceeds even when its
+settlement defers (the ledger dedup guard is not enforcing) or throws. The
+watermark is left where it was, so the interval is still owed; but once the
+sandbox starts again its `started_at` is re-stamped and the compute base is
+floored past it, and nothing will come back for those seconds.
+
+**Nothing durably records the transition facts for a later retry.** Doing that
+means a queue with its own delivery semantics on the money path, and it is not
+something to add quietly inside a hardening change.
+
+What exists instead is loudness: both cases are logged at error level naming the
+sandbox, and counted in `platinum_billing_transition_settlement_losses{kind=}`.
+A counter that only ever climbs is the honest way to surface a loss this code
+does not prevent. The condition that causes the deferring variant -- a missing
+hand-lane index -- is then a minutes-long fix rather than something discovered
+in a reconciliation months later.
+
+Scale: bounded by `MAX_SAMPLE_SECS` (15 minutes) per affected sandbox, and only
+while the guard is broken.
+
 ## What blocks a rollout outright
 
 - The ledger dedup key not enforcing.
@@ -134,4 +157,5 @@ one "looked fine"; it begins on its evidence.
 | `billing_boundary_straddle` firing | `verifyCutover()` | a segment absorbed settlements from both sides |
 | `segment_drift` in the pre-flight | `GET /internal/admin/billing/reconcile` | the fold disagrees with the rows |
 | settlements deferring, nothing billed | the hand migration lane | the dedup key is missing or not ready |
+| `transition_settlement_losses` climbing | the hand migration lane | the dedup key is missing, so transitions defer unsettled |
 | watermark HOT ratio falling | `scripts/billing-bench.ts` | an index was added on a column a settlement writes |
