@@ -2042,8 +2042,13 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
     const accSet = accWrite ? sql`, open_ver = open_ver + 1` : sql``;
     const r = await tx.execute(sql`
       UPDATE sandbox_billing_watermark w
-         SET billed_through = now(),
-             storage_billed_through = now(),
+         -- Truncated to the millisecond, because every other instant in the
+         -- billing system is one. Settlement instants come from JS Dates, so a
+         -- microsecond anchor written here is up to 999us BELOW the grid the
+         -- next settlement measures from -- and boundedSecs floors, so that
+         -- sliver can promote the interval to a whole extra billed second.
+         SET billed_through = date_trunc('milliseconds', now()),
+             storage_billed_through = date_trunc('milliseconds', now()),
              updated_at = now()${accSet}
         FROM sandboxes s
        WHERE s.id = w.sandbox_id

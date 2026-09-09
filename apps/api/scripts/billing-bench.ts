@@ -28,6 +28,7 @@ const watchIdx = process.argv.indexOf('--watch');
 const everySec = watchIdx > 0 ? Math.max(5, Number(process.argv[watchIdx + 1] ?? 30)) : 0;
 
 const pg = postgres(url, { max: 2, onnotice: () => {} });
+const previous = new Map<string, { upd: number; hot: number }>();
 
 const TABLES = [
   'billing_events', 'billing_usage_segments', 'sandbox_billing_watermark',
@@ -71,7 +72,20 @@ async function sample() {
            count(*) FILTER (WHERE state = 'stopped')::int AS stopped
       FROM sandboxes WHERE deleted_at IS NULL` as any[];
 
-  const rows = stats.map((r: any) => ({
+  const rows = stats.map((r: any) => {
+    // Deltas against the previous sample, not the cumulative counters.
+    //
+    // pg_stat_user_tables counts since the last stats reset, so on a table whose
+    // fillfactor was changed after it already had traffic -- exactly the case
+    // the watermark migration warns about -- every future sample stays polluted
+    // by the pre-change updates and the ratio looks stuck. The cumulative number
+    // is still printed, because it is the one that answers "what has this table
+    // done in total"; the delta is the one that answers "is the fix working".
+    const prev = previous.get(r.relname);
+    const dUpd = prev ? Number(r.n_tup_upd) - prev.upd : null;
+    const dHot = prev ? Number(r.n_tup_hot_upd) - prev.hot : null;
+    previous.set(r.relname, { upd: Number(r.n_tup_upd), hot: Number(r.n_tup_hot_upd) });
+    return {
     table: r.relname,
     live: Number(r.n_live_tup), dead: Number(r.n_dead_tup),
     upd: Number(r.n_tup_upd), hot: Number(r.n_tup_hot_upd),
@@ -82,7 +96,12 @@ async function sample() {
     total_mb: +(Number(r.total_bytes) / 1048576).toFixed(2),
     fillfactor: (r.reloptions ?? []).find((o: string) => o.startsWith('fillfactor=')) ?? 'default(100)',
     last_autovacuum: r.last_autovacuum ? new Date(r.last_autovacuum).toISOString() : null,
-  }));
+    since_last_sample: dUpd == null ? null : {
+      upd: dUpd, hot: dHot,
+      hot_pct: dUpd > 0 ? +(((dHot as number) / dUpd) * 100).toFixed(1) : null,
+    },
+    };
+  });
 
   console.log(JSON.stringify({
     at: new Date().toISOString(),
