@@ -53,8 +53,13 @@ import {
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds, billingSinks } from './config';
 import { auditRaw } from './audit';
-import { finalizeInterval, isComputeState } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
+// Re-exported, not redefined: the counters moved to billingFinalize.ts so every
+// call site of the flush can reach them (see the comment there), and server.ts's
+// /metrics keeps importing the same name from the same module it always has.
+export { transitionSettlementLosses } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
+import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
@@ -75,21 +80,6 @@ import { markJuicefsEvidenceCleanupConfirmed, reconcileJuicefsUsageEvidenceOutbo
 import { markJuicefsGitEvidenceCleanupConfirmed, reconcileJuicefsGitUsageEvidenceOutbox, recordVerifiedJuicefsGitUsageEvidence } from './juicefsGitUsageEvidence';
 import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { advanceJuicefsFilesystemRecoveryReattach, advanceJuicefsFilesystemRecoveryRootFencing, dispatchPendingJuicefsFilesystemRecoveryIncidentAcks, dispatchPendingJuicefsGitProjectQuotaRecovery, dispatchPendingJuicefsQuotaRecovery, dispatchPendingJuicefsRootRecoveryAcks, finalizeJuicefsFilesystemRecoveryEpoch, releaseQuotaRecoveryAttachmentLeases } from './juicefsQuotaRecovery';
-
-/**
- * Transitions whose billing could not be completed, since process start.
- *
- * Two distinct failures, counted apart because they need different actions: a
- * DEFERRAL means the ledger dedup guard is not enforcing and the fix is to apply
- * the hand migration lane; a FAILURE means the settlement itself threw. Both
- * leave a residual owed that nothing will come back for, so a number that only
- * ever climbs is the honest way to surface a loss this code cannot prevent.
- */
-let deferredTransitions = 0;
-let failedTransitions = 0;
-export function transitionSettlementLosses(): { deferred: number; failed: number } {
-  return { deferred: deferredTransitions, failed: failedTransitions };
-}
 
 /**
  * Settle the interval a reconciler transition just ended.
@@ -147,35 +137,16 @@ async function settleTransition(args: {
       terminal: false,
       tx: args.tx,
     });
+    // A deferral is a lost interval, not an ordinary "nothing to bill" — see
+    // noteDeferredSettlement, which every call site of the flush now shares.
     if (res.deferred) {
-      // A DEFERRAL IS NOT A SETTLEMENT, and it used to pass silently.
-      //
-      // finalizeInterval defers when the ledger dedup guard is not enforcing:
-      // it writes nothing and leaves the watermark where it was, so the interval
-      // is still owed. But the transition around it goes ahead regardless --
-      // convergence cannot wait on billing, or a row wedged in a transient state
-      // costs far more than the residual is worth -- and once the sandbox starts
-      // again its started_at is re-stamped, which floors the compute base past
-      // the interval nobody settled. So the seconds are recoverable only until
-      // the next start.
-      //
-      // KNOWN GAP, stated rather than papered over: nothing durably records the
-      // transition facts (the original end instant, shape and attribution) for a
-      // later retry. Building that is a queue with its own delivery semantics on
-      // the money path, and it is not smuggled in here. What this does is make
-      // the loss LOUD and countable instead of invisible, so the condition that
-      // causes it -- a missing dedup index -- is fixed in minutes rather than
-      // discovered in a reconciliation months later.
-      console.error(`[billing] ${args.label} flush DEFERRED for ${args.id} — the ledger dedup guard is not `
-        + 'enforcing, so this interval was not settled and stays owed until the next start re-stamps '
-        + 'started_at. Apply the hand migration lane and re-check GET /internal/admin/billing/cutover');
-      deferredTransitions++;
+      noteDeferredSettlement(args.id, args.label);
     } else if (res.billed) {
       console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                   `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
     }
   } catch (e: any) {
-    failedTransitions++;
+    noteFailedSettlement();
     // Logged, never rethrown. A convergence that cannot be billed must still
     // converge — a row wedged in a transient state accrues far more than the
     // residual is worth. The savepoint rolled the claim back, so the interval
@@ -5293,7 +5264,13 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           terminal: true,
           flags,
         });
-        if (res.billed) {
+        // A deferral leaves the watermark OPEN, so this row comes back next
+        // cycle — but only while its deleted_at is still inside the window
+        // above, after which the stale sweep stamps it closed unbilled. Counted
+        // and said out loud like every other call site.
+        if (res.deferred) {
+          noteDeferredSettlement(r.id, 'close-out');
+        } else if (res.billed) {
           console.log(`[reconciler] close-out ${r.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                       `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
         }
@@ -5337,6 +5314,85 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
       }
     });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
+
+  await closeOrphanWatermarks();
+}
+
+/**
+ * Stamp closed every watermark whose SANDBOX ROW IS GONE.
+ *
+ * The sweep above only ever sees rows it can join to `sandboxes`, so it cannot
+ * reach these: sandbox_billing_watermark has no foreign key (usage must outlive
+ * its sandbox — see the table comment in db/schema.ts), and both hard-delete
+ * paths, purgeSoftDeletedSandboxes at 30 days and the failed-start TTL purge,
+ * delete the sandbox and leave the watermark behind, open forever. A live
+ * database had four of them.
+ *
+ * An open orphan watermark is a standing claim on money: anything holding a
+ * stale id can hand it to finalizeInterval, which reads its anchors from this
+ * table alone. That flush now refuses (it checks the sandbox row inside the
+ * settlement transaction), and this closes the row out so nothing has to.
+ *
+ * STAMPED, NEVER DELETED. finalized_at is precisely "no further interval is ever
+ * billed for this sandbox" in this schema; the row itself carries the lifetime
+ * usage totals and the org/user attribution that the sandbox row no longer can,
+ * and deleting a financial record to tidy up a claim is not a trade this codebase
+ * makes anywhere else.
+ *
+ * Bounded per cycle exactly like the billing pass above — a sweep over a table
+ * with no join is the one that can run away on a backlog — and nothing is lost
+ * by the bound: an orphan that misses this cycle is still an orphan on the next.
+ *
+ * `only` scopes the sweep to specific ids. Test seam, the same one the flags DI
+ * gives the passes above: this is otherwise fleet-wide, and a suite that ran it
+ * unscoped against a shared dev database would stamp rows it does not own.
+ */
+export async function closeOrphanWatermarks(only?: readonly string[]): Promise<number> {
+  if (only && only.length === 0) return 0;
+  // Inlined, VALIDATED ids — drizzle binds a JS array as one text parameter,
+  // which Postgres rejects as a malformed array literal. Same lit() the segment
+  // writer and the cutover use.
+  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  try {
+    // ONE snapshot for the whole sweep, like the stale close above: the UPDATE
+    // and the segment close it drives must agree on whether segments exist.
+    const accWrite = billingSinks().accumulators;
+    return await db.transaction(async (tx) => {
+      const closed = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark
+           SET finalized_at = now(), updated_at = now()
+         WHERE sandbox_id IN (
+                 SELECT w.sandbox_id
+                   FROM sandbox_billing_watermark w
+                  WHERE w.finalized_at IS NULL
+                    -- Genuinely absent, not soft-deleted: a tombstoned sandbox
+                    -- still owes its residual and belongs to the billing pass
+                    -- above, which would never get to bill it if this closed it
+                    -- first.
+                    AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = w.sandbox_id)${scope}
+                  ORDER BY w.updated_at
+                  LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
+        RETURNING sandbox_id
+      `) as any as any[];
+      // Same reason as the stale close: no settlement ever closed these, so an
+      // open segment would be read as still accruing right up to whenever a
+      // windowed usage query happens to run. No open_ver bump (which the stale
+      // close also omits): the fence exists to make an IN-FLIGHT settlement lose
+      // its claim, and for a sandbox whose row is gone there can be none — the
+      // sampler's candidate query joins `sandboxes`, and the flush now refuses.
+      if (accWrite && closed.length > 0) {
+        await closeOpenSegments(tx, 'delete', { sandboxIds: closed.map((row: any) => row.sandbox_id) });
+      }
+      if (closed.length > 0) {
+        console.warn(`[reconciler] closed ${closed.length} ORPHAN watermark(s) whose sandbox row is gone — `
+          + 'they were still claimable and a flush handed one of these ids would have debited a ghost');
+      }
+      return closed.length;
+    });
+  } catch (e: any) {
+    console.warn(`[reconciler] orphan watermark close err: ${e.message}`);
+    return 0;
+  }
 }
 
 // Orphan pending-volume sweep — see the call site in cycle() step 3.3. A POST

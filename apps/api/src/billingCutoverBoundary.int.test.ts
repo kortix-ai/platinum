@@ -52,7 +52,11 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   // The boundary is global config; never leave it set for another suite.
-  await pg`DELETE FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`;
+  // Every config row THIS suite wrote, not just the boundary. Billing config is
+  // global: leaving bill_storage on reconfigures whatever runs next, and it was
+  // red-lining billingSettlement.int's exact-micro-dollar equalities with
+  // fractional storage micros. A suite that flips a flag owns putting it back.
+  await pg`DELETE FROM app_config WHERE key = ${K.COMPACT_READ_FROM} OR updated_by = 'cutb-int-test'`;
   await loadConfig();
   if (IDS.length > 0) {
     await pg`DELETE FROM billing_usage_segments   WHERE sandbox_id = ANY(${IDS})`;

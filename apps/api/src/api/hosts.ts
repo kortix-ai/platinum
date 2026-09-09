@@ -1086,7 +1086,7 @@ type ReapedRow = {
  */
 async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<void> {
   if (!rows.length) return;
-  const { finalizeInterval, isComputeState } = await import('../billingFinalize');
+  const { finalizeInterval, isComputeState, noteDeferredSettlement } = await import('../billingFinalize');
   for (const r of rows) {
     // Two skips with two different reasons — they are not the same set, and the
     // earlier wording claimed the sampler excluded both.
@@ -1119,7 +1119,13 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
         computeUntil: isComputeState(r.prev_state),
         terminal: false,
       });
-      if (flush.billed) {
+      // A deferral is a LOST interval, not an empty one: nothing was metered and
+      // the watermark did not move, but the reap has already happened and the
+      // next start re-stamps started_at past it. Counted with every other flush
+      // site rather than reading as an ordinary quiet result.
+      if (flush.deferred) {
+        noteDeferredSettlement(r.id, label);
+      } else if (flush.billed) {
         console.log(`[billing] ${label} flush ${r.id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
                     `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
       }
@@ -3273,7 +3279,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // makes this a no-op), and a 'failed-start' box is not terminal — it can
           // still be resized or restarted.
           if (u.state === 'stopped' && sbx) {
-            const { finalizeInterval, isComputeState } = await import('../billingFinalize');
+            const { finalizeInterval, isComputeState, noteDeferredSettlement } = await import('../billingFinalize');
             // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
             // straight revenue hole: the residual was metered by a promise nobody
             // waited on, whose result nobody read, and which charged nothing at
@@ -3294,7 +3300,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 terminal: false,
                 tx,
               });
-              if (flush.billed) {
+              // The stop commits either way — it must, or the box wedges in
+              // 'stopping' — so a deferral here is the residual of every stop on
+              // the fleet going unbilled while the guard is broken. It said
+              // nothing at all before.
+              if (flush.deferred) {
+                noteDeferredSettlement(sbx.id, 'stop');
+              } else if (flush.billed) {
                 console.log(`[billing] stop flush ${sbx.id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
                             `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
               }

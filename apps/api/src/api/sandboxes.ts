@@ -28,7 +28,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
+import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
@@ -5919,7 +5919,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           computeUntil: false,
           terminal: false,
         });
-        if (flush.billed) {
+        // A deferral leaves the OLD-shape storage unsettled while the UPDATE
+        // below rewrites disk_gb, so those seconds re-price at the new disk on
+        // the next flush — the very over-bill this call exists to prevent, and
+        // silent until now.
+        if (flush.deferred) {
+          noteDeferredSettlement(id, 'resize');
+        } else if (flush.billed) {
           console.log(`[billing] resize flush ${id} storage=${flush.storageSecs}s at ${sbx.diskGb}g ` +
                       `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
         }
@@ -7560,7 +7566,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
       });
-      if (flush.billed) {
+      // A deferral does not stamp finalized_at either, so the watermark is left
+      // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+      // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+      // and counted, because a silent one reads exactly like "nothing owed".
+      if (flush.deferred) {
+        noteDeferredSettlement(id, 'delete');
+      } else if (flush.billed) {
         console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
                     `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
       }

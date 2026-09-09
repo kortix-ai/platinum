@@ -22,7 +22,7 @@ import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
 import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
-import { finalizeInterval, isComputeState } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -366,7 +366,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
         computeUntil: true,
         terminal: false,
       });
-      if (flush.billed) {
+      // A deferral settles NOTHING and the migration proceeds anyway, so the
+      // residual is owed with nothing coming back for it — and the start on the
+      // target re-stamps started_at, which puts it out of reach for good. Say so
+      // and count it (shared with every other flush site).
+      if (flush.deferred) {
+        noteDeferredSettlement(sandboxId, 'migrate claim');
+      } else if (flush.billed) {
         console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
                     `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
       }

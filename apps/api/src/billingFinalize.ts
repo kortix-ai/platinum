@@ -304,6 +304,72 @@ const NONE: FinalizeResult = {
 
 const DEFERRED: FinalizeResult = { ...NONE, deferred: true };
 
+// ── settlements that were LOST, counted where they happen ─────────────────
+//
+// Two distinct failures, counted apart because they need different actions: a
+// DEFERRAL means the ledger dedup guard is not enforcing and the fix is to apply
+// the hand migration lane; a FAILURE means the settlement itself threw. Both
+// leave a residual owed that nothing will come back for, so a number that only
+// ever climbs is the honest way to surface a loss this code cannot prevent.
+//
+// THEY LIVE HERE, not in reconciler.ts where they started, because a deferral is
+// a property of this function and can happen at EVERY one of its call sites —
+// the stop flush and the delete flush in api/, the resize flush, the migrate
+// claim flush — not only at the reconciler transitions that were the first to
+// look. The route files must not import reconciler.ts to reach a counter: that
+// is the fleet loop, it imports api/ modules itself, and pulling it (and its
+// import graph) into a request path inverts the dependency — api/hosts.ts even
+// dynamic-imports THIS module to keep it off the hot path. The primitive every
+// site already calls is the one home they all share. reconciler.ts re-exports
+// transitionSettlementLosses, so server.ts's /metrics and the metric name are
+// untouched.
+let deferredSettlements = 0;
+let failedSettlements = 0;
+export function transitionSettlementLosses(): { deferred: number; failed: number } {
+  return { deferred: deferredSettlements, failed: failedSettlements };
+}
+
+/**
+ * Record a DEFERRED settlement. Every caller of finalizeInterval must call this
+ * when the result says `deferred`, and none of them may treat it as ordinary.
+ *
+ * A DEFERRAL IS NOT A SETTLEMENT, and at five of the six call sites it used to
+ * pass in complete silence — the site logged only on `billed`, so "nothing was
+ * metered because the money path has no replay protection" and "there was
+ * nothing left to bill" looked identical from the outside.
+ *
+ * finalizeInterval defers when the ledger dedup guard is not enforcing: it
+ * writes nothing and leaves the watermark where it was, so the interval is still
+ * owed. But the work around it goes ahead regardless — a stop, a delete, a
+ * migration or a convergence cannot wait on billing, or a row wedged in a
+ * transient state costs far more than the residual is worth — and once the
+ * sandbox starts again its started_at is re-stamped, which floors the compute
+ * base past the interval nobody settled. So the seconds are recoverable only
+ * until the next start.
+ *
+ * KNOWN GAP, stated rather than papered over: nothing durably records the
+ * transition facts (the original end instant, shape and attribution) for a later
+ * retry. Building that is a queue with its own delivery semantics on the money
+ * path, and it is not smuggled in here — it would also resolve prices and
+ * enforcement at replay time rather than at the interval it is paying for. What
+ * this does is make the loss LOUD and countable instead of invisible, so the
+ * condition that causes it (a missing dedup index) is fixed in minutes rather
+ * than discovered in a reconciliation months later.
+ */
+export function noteDeferredSettlement(sandboxId: string, label: string): void {
+  deferredSettlements++;
+  console.error(`[billing] ${label} flush DEFERRED for ${sandboxId} — the ledger dedup guard is not `
+    + 'enforcing, so this interval was not settled and stays owed until the next start re-stamps '
+    + 'started_at. Apply the hand migration lane and re-check GET /internal/admin/billing/cutover');
+}
+
+/**
+ * Count a settlement that THREW. The caller keeps its own log line (each site
+ * says what it was doing and what the failure costs); only the counter is
+ * shared, so /metrics reports one number per failure kind fleet-wide.
+ */
+export function noteFailedSettlement(): void { failedSettlements++; }
+
 /**
  * Bill one sandbox's outstanding interval and optionally close it out forever.
  *
@@ -414,6 +480,41 @@ export async function finalizeInterval(args: {
     // the cutover still wins afterwards and settles against a boundary that
     // moved underneath it.
     const observedOpenVer = Number((wm as any)?.open_ver ?? 0);
+
+    // THE SANDBOX ITSELF MUST STILL EXIST — refuse to debit a ghost.
+    //
+    // sandbox_billing_watermark carries NO foreign key to `sandboxes`, on
+    // purpose: usage is a financial record and has to outlive the row it
+    // describes (see the table comment in db/schema.ts, and the org/user columns
+    // that exist so usage can be attributed without that join). The price of it
+    // is a watermark that stays open and claimable after the row is hard-deleted
+    // — purgeSoftDeletedSandboxes at 30 days, and the failed-start TTL purge,
+    // neither of which touches this table. A live database had four such orphans.
+    //
+    // Nothing else in this function would notice. Every anchor it bills from is
+    // read from the WATERMARK, and the shape and attribution come from the
+    // CALLER's spec, so a stale id — a retry, a queued job, a replayed host
+    // command, a sweep over this table — settles an interval and DEBITS an org
+    // for a sandbox that no longer exists. There was no check anywhere.
+    //
+    // Read inside the settlement transaction and after the watermark's FOR
+    // UPDATE, so it cannot race a purge committing between the check and the
+    // claim. Placed BEFORE the create-the-missing-watermark branch below, which
+    // would otherwise mint a fresh orphan anchor for a sandbox that is gone.
+    //
+    // NONE, not a throw: callers must not start failing for a sandbox that
+    // legitimately disappeared (a delete flush that throws wedges the delete).
+    // Logged at error level because a ghost flush means something upstream is
+    // still holding an id past its row, and that is worth finding.
+    const [alive] = await tx.execute(sql`
+      SELECT 1 AS ok FROM sandboxes WHERE id = ${spec.sandboxId}`) as any[];
+    if (!alive) {
+      console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the sandboxes row is GONE `
+        + '(hard-purged), so this flush would debit an org for a sandbox that no longer exists. Nothing is '
+        + 'metered and the watermark is untouched; the reconciler close-out stamps orphan watermarks '
+        + 'finalized. Something is still holding this id — find it.');
+      return NONE;
+    }
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are

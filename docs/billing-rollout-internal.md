@@ -118,28 +118,69 @@ one "looked fine"; it begins on its evidence.
   an exclusive lock. Plan a window; do not assume a delete shrinks the disk.
 - No retention cutoff is chosen here. That is a product decision.
 
-## Known gap: a transition whose settlement is deferred or fails
+## Known gap: a settlement that defers or throws is not retried
 
 Convergence cannot wait on billing -- a sandbox wedged in a transient state costs
 far more than its residual -- so a lifecycle transition proceeds even when its
 settlement defers (the ledger dedup guard is not enforcing) or throws. The
-watermark is left where it was, so the interval is still owed; but once the
-sandbox starts again its `started_at` is re-stamped and the compute base is
-floored past it, and nothing will come back for those seconds.
+watermark is left unmoved, so the interval is still owed, and **nothing ever
+comes back for it.**
 
-**Nothing durably records the transition facts for a later retry.** Doing that
-means a queue with its own delivery semantics on the money path, and it is not
-something to add quietly inside a hardening change.
+**A correction to an earlier version of this note.** It said the residual becomes
+*unreachable* once the sandbox restarts, because a restart re-stamps
+`started_at`. That is wrong. The `started_at` clamp lives in `computeSampleSecs`
+and only the SAMPLER applies it; `finalizeInterval` measures from the watermark
+with no such clamp. Measured directly:
 
-What exists instead is loudness: both cases are logged at error level naming the
-sandbox, and counted in `platinum_billing_transition_settlement_losses{kind=}`.
-A counter that only ever climbs is the honest way to surface a loss this code
-does not prevent. The condition that causes the deferring variant -- a missing
-hand-lane index -- is then a minutes-long fix rather than something discovered
-in a reconciliation months later.
+```
+replay BEFORE a restart: compute=300s storage=300s micros=16920
+replay AFTER  a restart: compute=300s storage=300s micros=16920
+```
 
-Scale: bounded by `MAX_SAMPLE_SECS` (15 minutes) per affected sandbox, and only
-while the guard is broken.
+So the true statement is narrower: the **sampler** will never pick those seconds
+up, because it clamps past them, and nothing else retries. They are lost for want
+of a retry, not because they stopped being recoverable.
+
+### Why there is no retry queue
+
+Sized before it was built, and the number is the argument:
+
+- A deferral requires enforcement to be ON for the org. When the dedup guard is
+  broken the **sampler also stops fleet-wide** and forfeits up to
+  `MAX_SAMPLE_SECS` (15 minutes) for **every running sandbox**. That accepted
+  loss dwarfs this one, and it is already listed above as blocking a rollout.
+- Per event at shipped prices: roughly $0.03 for a 2 vCPU / 4 GiB box, $0.19 for
+  8 / 32. Transitions of this kind occurred **once in thirty days** on a
+  representative database.
+
+And a replay carries risks the loss does not:
+
+- It resolves **prices and enforcement at replay time**, so an old interval can be
+  charged at a new price, or to an org that became enforced in between.
+- Only one of the six transition call sites runs inside a transaction, so the
+  queue row cannot be written atomically with the transition at the other five.
+- It would cover 7 of the 11 flush sites at best -- and a queue that misses the
+  stop completion implies losses are zero when they are not.
+- Deriving the work from watermark state instead (no new table) is worse:
+  `stopped_at` is stamped from non-compute states too, so a failed restart
+  (`starting` -> `failed-start`) would bill compute for a box that **never ran**,
+  in normal operation with no outage at all.
+
+### What was done instead
+
+- **A flush refuses to settle a sandbox whose row is gone.** The watermark has no
+  foreign key to `sandboxes` (deliberately -- usage must outlive its sandbox) and
+  the hard purge leaves it behind, so any stale id would settle and debit a
+  ghost. Four such orphans existed on a live rig. The reconciler now closes them
+  out by stamping `finalized_at`, never by deleting: the row carries lifetime
+  totals and org attribution.
+- **Every flush site now counts a deferral**, through one shared helper rather
+  than one site out of seven. `platinum_billing_transition_settlement_losses{kind=}`
+  therefore measures what it claims to.
+
+A counter that only climbs is the honest way to surface a loss this code does not
+prevent, and the condition behind the deferring variant -- a missing hand-lane
+index -- is a minutes-long fix rather than a discovery in a later reconciliation.
 
 ## What blocks a rollout outright
 
