@@ -20,6 +20,22 @@
 // process, and rows-vs-segments drift now BLOCKS the cutover instead of being a
 // check with no caller.
 
+// REQUIRES A DATABASE WITHOUT PRE-EXISTING PARITY DRIFT.
+//
+// cutoverBlockers is fleet-wide by nature -- that is the point of a pre-flight
+// gate -- so the assertion that this fixture's drift is the ONLY blocker holds
+// only where the database has none of its own. That is true of CI (a fresh
+// database per run) and of any rig this suite owns. It is NOT true of a rig that
+// has been settled against in mixed modes, where 50-odd (org, period) pairs
+// legitimately disagree and this test will fail on their account rather than its
+// own.
+//
+// Left as a hard equality deliberately. Weakening it to "contains" would let the
+// gate regress silently on exactly the databases where it matters most, and the
+// alternatives -- attributing by the blocker's rendered text, which is capped
+// for readability, or by findings that a busy fleet crowds out -- prove less
+// than they appear to. A failure here on a dirty rig is the test telling the
+// truth about the rig.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';

@@ -15,7 +15,16 @@ import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const read = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
+// Comments are blanked (newlines preserved, so offsets still map to lines)
+// before any structural assertion runs. These tests match on the SHAPE of the
+// code, and a prose explanation added between two clauses is not a change in
+// shape -- but a windowed regex cannot tell the difference, and one of them went
+// red for a comment that documented the very fix it was guarding.
+// db/lint-migrations.ts and usageReaderConsistency.int.test.ts strip for the
+// same reason.
+const stripComments = (src: string) =>
+  src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m) => m.replace(/[^\n]/g, ' '));
+const read = (f: string) => stripComments(readFileSync(join(import.meta.dir, f), 'utf8'));
 const SAMPLER = read('billing.ts');
 const FINALIZE = read('billingFinalize.ts');
 
@@ -78,8 +87,18 @@ test('re-enabling from disabled re-anchors live watermarks', () => {
   const CONFIG = read('config.ts');
   expect(/oldValue !== 'disabled' \|\| newValue === 'disabled'/.test(CONFIG),
     'the transition handler must detect disabled -> enabled').toBe(true);
-  expect(/UPDATE sandbox_billing_watermark[\s\S]{0,400}finalized_at IS NULL/.test(CONFIG),
-    're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor').toBe(true);
+  // Index-based, not a windowed regex. The property is "the re-anchor UPDATE is
+  // guarded by finalized_at IS NULL", and a character budget between the two
+  // clauses is not that property -- it went red for a comment explaining the
+  // guard. Asserting order inside the statement is, and it is the same shape the
+  // boundary-ordering test above uses.
+  const anchorUpdate = CONFIG.indexOf('UPDATE sandbox_billing_watermark');
+  expect(anchorUpdate, 'the re-anchor must UPDATE sandbox_billing_watermark').toBeGreaterThan(-1);
+  const guard = CONFIG.indexOf('finalized_at IS NULL', anchorUpdate);
+  const stmtEnd = CONFIG.indexOf('RETURNING', anchorUpdate);
+  expect(guard, 're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor')
+    .toBeGreaterThan(-1);
+  expect(guard < stmtEnd, 'the finalized_at guard must be inside the re-anchor statement').toBe(true);
 });
 
 // THE RESET PATH IS A TRANSITION TOO. The enum's "safe default" argument below
