@@ -29,7 +29,7 @@ import { evaluateUserSpendLimits } from './userSpendLimits';
 import { sweepAutoTopups } from './autoTopup';
 import { sweepBalanceNotifications } from './billingNotify';
 import { expireStaleOrders } from './billingOrders';
-import { isComputeState, debitEnabledFor } from './billingFinalize';
+import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -313,7 +313,7 @@ async function debitCredits(
 export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
 import { deltaFor, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
          type SandboxDelta } from './billingAccumulator';
-import { planSegments, settlementsFromRows, parseBoundaryText,
+import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, computeSampleSecs, num,
@@ -628,7 +628,17 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
 
     // From the query above, so it is the database's answer at the instant these
     // candidates were read -- never this process's cached idea of it.
-    const boundaryMs = parseBoundaryText(found[0]?.boundary_txt);
+    // writerBoundaryMs, not parseBoundaryText: settlements live on the
+    // millisecond grid (every ts and settled_through is written from a JS Date),
+    // while a boundary stamped by a build older than the grid fix carries
+    // microseconds. Date.parse would floor those away, so the planner would place
+    // a settlement inside the boundary's own millisecond BELOW C while the
+    // readers -- which compare against the stored microsecond value in SQL --
+    // place it above, and the resulting segment spans C and double-counts its
+    // lower half. Rounding up is the readers' own rule on this grid: for a
+    // whole-millisecond t, t >= C iff t >= ceil(C). On a grid-stamped boundary it
+    // is the identity; it exists for the boundaries production may already hold.
+    const boundaryMs = writerBoundaryMs(found[0]?.boundary_txt);
 
     const pending: SampleRow[] = [];
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a

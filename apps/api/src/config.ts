@@ -2060,6 +2060,55 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
 }
 
 /**
+ * The lock every write that can change the readable/unreadable PAIRING takes.
+ *
+ * `billing.write_mode` and `billing.compact_read_from` are not two settings, they
+ * are one state with two halves, and only some of the four combinations record
+ * usage anywhere a reader can see it. Each half is written by a different code
+ * path — the mode through setConfig/resetConfig, the boundary through the
+ * cutover — so without a shared lock the check and the write of one half
+ * straddle the other half changing underneath them.
+ *
+ * hashtext collisions can only serialize two unrelated config writers; they
+ * cannot weaken this. Transaction-scoped, so nothing leaks on an error path.
+ */
+export const BILLING_CONFIG_LOCK = 'billing-config';
+
+/** The boundary as the refusals must judge it: from the row, under the lock. */
+export type BoundaryNow = { text: string; setAtMs: number | null };
+
+/**
+ * Take the billing-config lock and read the CURRENT boundary under it.
+ *
+ * THE CACHE CANNOT ANSWER THIS. Every value the refusals below test lives in a
+ * map refreshed on a REFRESH_MS timer, so on any process other than the one that
+ * wrote it the answer is up to a full refresh interval out of date — and the
+ * write being judged is precisely the one that arrives during that window. An
+ * operator moving the boundary on node A and backing the mode out to 'events' on
+ * node B walks straight through a refusal that exists because the resulting
+ * state was measured reporting 49.8% of true month-to-date usage while wallets
+ * kept being debited. Reading the row under the lock makes the check and the
+ * write one decision.
+ */
+async function lockBillingConfig(tx: { execute: (q: any) => Promise<any> }): Promise<BoundaryNow> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
+  const rows = await tx.execute(sql`
+    SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
+  `) as unknown as Array<{ txt: string | null; updated_at: unknown }>;
+  const r = rows[0];
+  // `value` is jsonb and the extraction is bare or quoted depending on which
+  // driver wrote the row -- drizzle binds the parameter as text, postgres.js
+  // JSON-encodes it a second time. Both are "set"; only an absent row is not.
+  const raw = String(r?.txt ?? '').trim();
+  const text = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1).trim() : raw;
+  const at = r?.updated_at ? new Date(r.updated_at as any).getTime() : NaN;
+  return { text, setAtMs: text === '' || !Number.isFinite(at) ? null : at };
+}
+
+/** Both halves of that one state, and therefore both writes that must serialize. */
+const BILLING_PAIRED_KEYS = new Set<string>([K.BILLING_WRITE_MODE, K.COMPACT_READ_FROM]);
+
+/**
  * 'accumulators' RECORDS USAGE NOWHERE ANY READER CAN SEE IT.
  *
  * The mode stops the per-minute rows and keeps metering into the accumulators.
@@ -2083,9 +2132,9 @@ async function reanchorIfMeteringResumes(key: string, oldValue: unknown, newValu
  * rejection would make loadConfig ignore an already-stored row and flip a live
  * fleet into 'events' at the next refresh with no re-anchor.
  */
-function refuseUnreadableWriteMode(key: string, value: unknown): void {
+function refuseUnreadableWriteMode(key: string, value: unknown, now: BoundaryNow): void {
   if (key !== K.BILLING_WRITE_MODE) return;
-  const c = String(cfgString(K.COMPACT_READ_FROM) ?? '').trim();
+  const c = now.text;
 
   // THE OTHER UNREADABLE COMBINATION, and the easier one to reach by accident.
   //
@@ -2136,7 +2185,7 @@ function refuseUnreadableWriteMode(key: string, value: unknown): void {
   // let a backdated boundary -- "cut over from the start of the month", which is
   // a reasonable thing to want -- satisfy a deploy-window check instantly. The
   // write time is already stored, so use it.
-  const setAt = boundarySetAtMs();
+  const setAt = now.setAtMs;
   const age = setAt == null ? 0 : Date.now() - setAt;
   if (age < ACCUMULATORS_MIN_BOUNDARY_AGE_MS) {
     throw new Error(
@@ -2194,7 +2243,6 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
-  refuseUnreadableWriteMode(key, value);
   refuseFreeformCutover(key, updatedBy);
   const old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
@@ -2205,9 +2253,26 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   //
   // Done BEFORE the config row lands, so a sampler on another node cannot start
   // metering against stale anchors in the window between the two writes.
-  await reanchorIfMeteringResumes(key, old, value);
-  await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
-    .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+  if (BILLING_PAIRED_KEYS.has(key)) {
+    // The refusal and the write are ONE decision, under the lock the cutover
+    // takes — see lockBillingConfig. Checking against the cache and then writing
+    // let a boundary move on another node slip between the two.
+    //
+    // The re-anchor keeps its own transaction, so it commits independently of
+    // this one exactly as it did before, and it still runs only on the
+    // disabled -> enabled edge. It takes no lock this transaction holds and none
+    // that a settlement holds, so the ordering here cannot deadlock.
+    await db.transaction(async (tx) => {
+      refuseUnreadableWriteMode(key, value, await lockBillingConfig(tx));
+      await reanchorIfMeteringResumes(key, old, value);
+      await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+    });
+  } else {
+    await reanchorIfMeteringResumes(key, old, value);
+    await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+  }
   await loadConfig();
   return { old, value };
 }
@@ -2278,11 +2343,21 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
   // This is the same shape as the incident at reanchorIfMeteringResumes above,
   // which was fixed by having both writers call one function. Repeating the
   // mistake one key over is why the refusals are called from here too.
-  refuseUnreadableWriteMode(key, def.default);
   refuseFreeformCutover(key, _updatedBy);
   const old = cache.has(key) ? cache.get(key) : def.default;
-  await reanchorIfMeteringResumes(key, old, def.default);
-  await db.delete(appConfig).where(eq(appConfig.key, key));
+  if (BILLING_PAIRED_KEYS.has(key)) {
+    // Same lock, same reason as setConfig: a reset is the likelier half of this
+    // race, because the value it lands on ('events') is the one the boundary
+    // makes unreadable, and "put the billing config back to defaults" is a
+    // gesture nobody thinks of as a cutover.
+    await db.transaction(async (tx) => {
+      refuseUnreadableWriteMode(key, def.default, await lockBillingConfig(tx));
+      await reanchorIfMeteringResumes(key, old, def.default);
+      await tx.delete(appConfig).where(eq(appConfig.key, key));
+    });
+  } else {
+    await db.delete(appConfig).where(eq(appConfig.key, key));
+  }
   await loadConfig();
 }
 

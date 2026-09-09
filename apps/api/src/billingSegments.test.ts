@@ -11,6 +11,7 @@ import {
   parseBoundaryText,
   type OpenSegment, type ResourceSettlement, type CloseReason,
 } from './billingSegments';
+import { writerBoundaryMs } from './billingFinalize';
 import { MAX_SAMPLE_SECS } from './billingMeter';
 import { periodStartMs } from './billingAccumulator';
 
@@ -941,6 +942,52 @@ describe('closeReasonFor: the coverage boundary is a hard cut', () => {
     // row now holds settlements from both sides.
     expect(plan.open[0].startedAtMs).toBe(s.fromMs);
     expect(plan.open[0].settledThroughMs).toBe(s.toMs);
+  });
+});
+
+// The one import in this file that is not pure. writerBoundaryMs is where the
+// boundary's PRECISION is reconciled for the writers, and the rule below is a
+// statement about the PLANNER, so it is asserted through the planner rather than
+// on its own.
+describe('the boundary the planner is told about must be the one the readers use', () => {
+  // As Postgres rendered it on the rig: timestamptz keeps MICROSECONDS, and
+  // every reader compares `ts < C` / `settled_through >= C` against exactly this
+  // value. Date.parse, which is how a writer reads it, stops at milliseconds.
+  const MICRO_C = '2026-09-09 06:34:10.127057+05:30';
+  const FLOOR = Date.parse('2026-09-09T01:04:10.127Z');   // what Date.parse yields
+
+  test('a settlement inside the boundary\'s own millisecond is still cut', () => {
+    // The segment last settled at .127000, which is BELOW C (127000 < 127057 µs),
+    // so its raw rows are counted by the raw side. The next settlement ends a
+    // minute later, above C, where the segment side counts. Told the truncated
+    // boundary the planner sees both instants as ">= C", extends across it, and
+    // the minute below C is then billed as raw rows AND inside the segment --
+    // permanently, and in every report.
+    const b = writerBoundaryMs(MICRO_C);
+    const open = mkOpenCompute({ settledThroughMs: FLOOR, periodStartMs: periodStartMs(FLOOR) });
+    const s = mkComputeSettlement({ fromMs: FLOOR, secs: 60, toMs: FLOOR + 60_000 });
+    expect(closeReasonFor(open, s, b)).toBe('cutover');
+  });
+
+  test('a boundary already on the millisecond grid is left exactly where it is', () => {
+    // Which is what performCutover now stamps, and the reason rounding up is
+    // safe: on the grid it is the identity, so it changes nothing about a
+    // boundary this build wrote and only rescues one an older build did.
+    expect(writerBoundaryMs('2026-09-09T01:04:10.127Z')).toBe(FLOOR);
+    expect(writerBoundaryMs('2026-09-09 06:34:10.127000+05:30')).toBe(FLOOR);
+    expect(writerBoundaryMs('"2026-09-09T01:04:10.127Z"')).toBe(FLOOR);
+    expect(writerBoundaryMs(null)).toBeNull();
+    // and an unreadable value still REFUSES rather than reading as absent
+    expect(() => writerBoundaryMs('not-a-date')).toThrow(/unparseable compact-read boundary/);
+  });
+
+  test('below the sub-millisecond boundary both sides still extend normally', () => {
+    // The rounding must not manufacture a cut where the readers see none: both
+    // instants are below C for the reader and must stay below it for the planner.
+    const b = writerBoundaryMs(MICRO_C);
+    const open = mkOpenCompute({ settledThroughMs: FLOOR - 60_000, periodStartMs: periodStartMs(FLOOR) });
+    const s = mkComputeSettlement({ fromMs: FLOOR - 60_000, secs: 60, toMs: FLOOR });
+    expect(closeReasonFor(open, s, b)).toBeNull();
   });
 });
 

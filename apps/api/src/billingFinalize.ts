@@ -52,6 +52,46 @@ import { MAX_SAMPLE_SECS, boundedSecs, num,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
+/**
+ * The stored compact-read boundary as a WRITER must compare it: rounded UP to a
+ * whole millisecond.
+ *
+ * The two sides of the split do not read C at the same precision. Postgres
+ * stores and compares it as timestamptz — MICROSECONDS — and that is what every
+ * reader tests `ts < C` and `settled_through >= C` against. A writer reads it
+ * through Date.parse, which stops at milliseconds. So a C carrying microseconds
+ * (`...127057`) reaches the planner as an EARLIER instant (`...127`), and the two
+ * then disagree about every settlement landing inside C's own millisecond: the
+ * reader puts `...127000` below the boundary, the planner puts it at or above.
+ * The planner extends a segment across C instead of cutting it, and the seconds
+ * below C are counted as raw rows AND inside the segment, in every report from
+ * then on. The mirror case is a spurious cut, which is merely untidy.
+ *
+ * Rounding up is the reader's own rule expressed on the grid the settlements
+ * live on: every instant a planner compares is a whole millisecond, and for such
+ * a t, `t >= C` iff `t >= ceil(C)`. performCutover stamps C on that grid, where
+ * ceil is the identity — this is what makes a boundary stamped by an OLDER
+ * build, microseconds and all, safe to settle against.
+ *
+ * HERE RATHER THAN IN billingCutover, which is where the boundary is placed and
+ * where it would read better: this module must not import that one. The flush's
+ * unit fence replaces './config' with a stub, and billingCutover imports the
+ * real module, so a transitive edge from here fails at import time with
+ * "Export named 'CUTOVER_ACTOR_PREFIX' not found" before a test can run.
+ *
+ * parseBoundaryText still owns the refusal: an unreadable boundary must throw
+ * rather than read as absent, and that reasoning is unchanged here.
+ */
+export function writerBoundaryMs(raw: unknown): number | null {
+  const ms = parseBoundaryText(raw);
+  if (ms == null) return null;
+  // Date.parse has already discarded the digits that decide this, so the
+  // sub-millisecond part is taken from the TEXT: fractional-seconds digits past
+  // the third, any of them nonzero.
+  const frac = /\.(\d+)/.exec(String(raw));
+  return frac && /[1-9]/.test(frac[1].slice(3)) ? ms + 1 : ms;
+}
+
 /** Compute is billable only while the guest is actually up. */
 const COMPUTE_STATES = new Set(['running', 'stopping']);
 
@@ -311,18 +351,8 @@ export async function finalizeInterval(args: {
     // neither sink. billingWriteMode.test.ts asserts the call count for exactly
     // this reason, and caught it when the segment read added a second one.
     const sinks = billingSinks();
-    // Read from the database inside this transaction, never from the config
-    // cache. loadConfig keeps the last-known map when a refresh fails, so a
-    // process with a wedged refresh would otherwise hold a stale boundary
-    // indefinitely and extend a segment across one it has never heard of. The
-    // flush is the likelier offender of the two writers: it runs on whichever
-    // process served the request, not on the single sampler leader.
+    // The boundary is read below, AFTER the watermark row lock — see there.
     let boundaryMs: number | null = null;
-    if (sinks.accumulators) {
-      const [b] = await tx.execute(sql`
-        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as any[];
-      boundaryMs = parseBoundaryText(b?.txt);
-    }
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
     // top of the CAS below: it serializes two terminal flushes racing each other
     // (double DELETE, reaper vs user stop) so the loser sees the advanced value.
@@ -371,6 +401,26 @@ export async function finalizeInterval(args: {
     if (wm.finalized_at) return NONE;
 
     if (sinks.accumulators) {
+      // THE BOUNDARY, READ FROM THE DATABASE AND FROM INSIDE THE ROW LOCK.
+      //
+      // From the database, never the config cache, because loadConfig keeps the
+      // last-known map when a refresh fails: a process with a wedged refresh
+      // would otherwise hold a stale boundary indefinitely and extend a segment
+      // across one it has never heard of. The flush is the likelier offender of
+      // the two writers — it runs on whichever process served the request, not
+      // on the single sampler leader.
+      //
+      // And AFTER the FOR UPDATE above, not before it, which is where this read
+      // used to sit. A cutover committing between the two statements gave a
+      // settlement that goes on to WIN its compare-and-swap but was planned with
+      // no boundary at all, so it extends a segment straight across C and its
+      // lower half is counted as raw rows and inside the segment both. Nothing
+      // errors and the money is right, so only a windowed read shows it. The
+      // boundary's lead time made that window unlikely, not impossible; holding
+      // the same lock for the boundary and for the claim makes it unreachable.
+      const [b] = await tx.execute(sql`
+        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as any[];
+      boundaryMs = writerBoundaryMs(b?.txt);
       const rowsSeg = await tx.execute(sql`
         SELECT id, bill_state, cpu, ram_mb, disk_gb,
                cpu_price_micros, ram_price_micros, storage_price_micros,

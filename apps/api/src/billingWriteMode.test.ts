@@ -46,6 +46,27 @@ test('a settlement resolves the mode exactly once', () => {
   }
 });
 
+// THE SAME HAZARD ONE VALUE OVER, and it needs the same structural pin. The
+// compact-read boundary is read from the database rather than the cache, which
+// removes staleness — but a read taken BEFORE the watermark's `FOR UPDATE` is
+// simply a read from before the lock: a cutover that commits in between hands
+// this settlement a boundary of `null`, and it then wins its compare-and-swap
+// and extends a segment straight across C, whose lower half is counted as raw
+// rows AND inside the segment. The integration suite reproduces it by holding
+// the watermark row on a second connection; this pins the ordering so it cannot
+// drift back.
+test('the flush reads the boundary INSIDE the watermark row lock', () => {
+  const body = bodyOf(FINALIZE, 'export async function finalizeInterval');
+  expect(body.length).toBeGreaterThan(0);
+  const lock = body.indexOf('FOR UPDATE');
+  const read = body.indexOf('K.COMPACT_READ_FROM');
+  expect(lock, 'finalizeInterval must lock the watermark row').toBeGreaterThan(-1);
+  expect(read, 'finalizeInterval must read the boundary from app_config').toBeGreaterThan(-1);
+  expect(read > lock,
+    'the boundary must be read AFTER the FOR UPDATE — a cutover committing between the two '
+    + 'gives a settlement that wins its claim but was planned with no boundary at all').toBe(true);
+});
+
 test('metering is checked before anything is claimed or written', () => {
   expect(/if \(!sinks\.metering\) return;/.test(SAMPLER),
     'sampleUptime must bail before metering when the mode is disabled').toBe(true);
@@ -69,8 +90,16 @@ test('re-enabling from disabled re-anchors live watermarks', () => {
 // prevent. Both writers go through one handler now.
 test('resetConfig goes through the same transition handler as setConfig', () => {
   const CONFIG = read('config.ts');
-  const calls = [...CONFIG.matchAll(/await reanchorIfMeteringResumes\(/g)];
-  expect(calls.length, 'both setConfig and resetConfig must call the transition handler').toBe(2);
+  // Per writer, not a global count: the paired billing keys are written inside a
+  // locked transaction and every other key outside one, so each writer has two
+  // arms — what must hold is that NEITHER writer can reach its write without the
+  // handler, which a total would stop checking the moment an arm was added.
+  for (const decl of ['export async function setConfig', 'export async function resetConfig']) {
+    const fn = CONFIG.slice(CONFIG.indexOf(decl));
+    const body = fn.slice(0, fn.indexOf('\n}\n') + 3);
+    expect(/await reanchorIfMeteringResumes\(/.test(body),
+      `${decl} must call the transition handler`).toBe(true);
+  }
   const reset = CONFIG.slice(CONFIG.indexOf('export async function resetConfig'));
   const body = reset.slice(0, reset.indexOf('\n}\n') + 3);
   expect(/await reanchorIfMeteringResumes\(key, old, def\.default\)/.test(body),

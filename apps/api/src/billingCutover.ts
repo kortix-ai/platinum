@@ -30,9 +30,20 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX } from './config';
+import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
+
+/**
+ * The boundary as a bare string, comparable across the two encodings this repo
+ * writes: drizzle binds the parameter as text so `value #>> '{}'` extracts it
+ * bare, while postgres.js JSON-encodes the string a second time and the
+ * extraction still carries its quotes. Unset and absent are both ''.
+ */
+function boundaryLiteral(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  return (s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s).trim();
+}
 
 export type CutoverBlocker = { code: string; detail: string };
 
@@ -213,8 +224,44 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
   if (blockers.length > 0 && !opts.force) {
     throw new Error('cutover refused:\n' + blockers.map((b) => `  - [${b.code}] ${b.detail}`).join('\n'));
   }
+  // The boundary the checks above were judged against, so the transaction can
+  // tell "already set, and the operator accepted that" from "set by somebody
+  // else since". Read from the cache deliberately: it is the same value the
+  // blockers used, and comparing it to the row is the whole point.
+  const seenBoundary = boundaryLiteral(cfgString(K.COMPACT_READ_FROM));
 
   const res = await db.transaction(async (tx) => {
+    // 0. SERIALIZE AGAINST THE OTHER HALF OF THIS STATE, before reading anything.
+    //
+    // The blockers above were judged from the config CACHE, which is refreshed on
+    // a timer, so two operators (or two retries of one impatient one) both pass
+    // the `already_set` check and both run the whole three-step move: the second
+    // closes the segments the first opened above its boundary and stamps a
+    // boundary below their settled_through, which is precisely the straddle
+    // verifyCutover exists to make impossible. The same lock is held by any
+    // write to billing.write_mode, so a mode change cannot land between the
+    // blocker check and the stamp either -- 'events' plus a boundary is the
+    // combination measured reporting 49.8% of true month-to-date usage.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
+    // AND RE-ASK THE ONE PRECONDITION THAT CAN HAVE CHANGED, from the ROW.
+    //
+    // Holding the lock is only half of serializing: the loser of the race passed
+    // its cached `already_set` check before it ever queued here, so the boundary
+    // it finds on arrival is the only honest answer. Compared against what the
+    // pre-flight SAW rather than tested for emptiness, so that `force` keeps its
+    // meaning -- it accepts the blockers the operator was shown, and a boundary
+    // that appeared afterwards is not one of them.
+    const [cur] = await tx.execute(sql`
+      SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as any[];
+    const already = boundaryLiteral(cur?.txt);
+    if (already !== seenBoundary) {
+      throw new Error(`cutover refused:\n  - [already_set] ${K.COMPACT_READ_FROM} changed while this `
+        + `cutover was being prepared (${seenBoundary === '' ? 'unset' : seenBoundary} -> `
+        + `${already === '' ? 'unset' : already}); another cutover committed first, and running this `
+        + 'one on top of it would close the segments that one opened above ITS boundary and stamp a '
+        + 'new boundary below their settled_through -- the straddle verifyCutover exists to prevent');
+    }
+
     // ── ORDER IS THE WHOLE CORRECTNESS ARGUMENT. FENCE, THEN CLOSE, THEN STAMP.
     //
     // 1. FENCE FIRST. This UPDATE takes a row lock on every watermark, so it
@@ -266,8 +313,19 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
     // is earlier than the settlements this transaction just waited for on the
     // fence, and a boundary below one of those would put its lower half on both
     // sides at once.
+    //
+    // ON THE MILLISECOND GRID, and that is not cosmetic. clock_timestamp() is a
+    // timestamptz, so it renders at MICROSECOND precision, and the readers
+    // compare it at that precision in SQL while every writer reads it through
+    // Date.parse and loses the last three digits. A settlement landing inside
+    // C's own millisecond then falls on the raw side for the readers and the
+    // segment side for the planner: the planner extends a segment across C
+    // instead of cutting it, and the seconds below C are billed as raw rows and
+    // inside the segment both, permanently. Truncating here is what makes the
+    // two comparisons the same comparison. See writerBoundaryMs in
+    // billingFinalize, which rescues a boundary an older build stamped off it.
     const [{ c }] = await tx.execute(sql`
-      SELECT (clock_timestamp() + ${sql.raw(`interval '${Math.round(BOUNDARY_LEAD_MS / 1000)} seconds'`)})::text AS c`) as any[];
+      SELECT (date_trunc('milliseconds', clock_timestamp()) + ${sql.raw(`interval '${Math.round(BOUNDARY_LEAD_MS / 1000)} seconds'`)})::text AS c`) as any[];
 
     await tx.execute(sql`
       INSERT INTO app_config (key, value, updated_by, updated_at)
