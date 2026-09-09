@@ -302,7 +302,7 @@ dbTest('a late distinct paid checkout event cannot regrant after a full or parti
   }
 });
 
-dbTest('signed reinstatement before withdrawal is acknowledged, then a later withdrawal can restore exactly once', async () => {
+dbTest('signed unmatched reinstatement is acknowledged; a later withdrawal and redelivery restore exactly once', async () => {
   const org = await newOrg();
   const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
   stripeSees({ piId, sessionId, chargeCents: 50_000 });
@@ -322,7 +322,7 @@ dbTest('signed reinstatement before withdrawal is acknowledged, then a later wit
   expect(orderId).toBeTruthy();
 });
 
-dbTest('signed duplicate and reordered dispute deliveries converge under concurrency', async () => {
+dbTest('signed duplicate and reordered dispute deliveries converge after an explicit reinstatement redelivery', async () => {
   const org = await newOrg();
   const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
   stripeSees({ piId, sessionId, chargeCents: 50_000 });
@@ -336,8 +336,10 @@ dbTest('signed duplicate and reordered dispute deliveries converge under concurr
   expect([200, 500]).toContain(withdrawB.status);
   expect([200, 500]).toContain(reinstate.status);
   expect([withdrawA.status, withdrawB.status].filter((s) => s === 200).length).toBeGreaterThan(0);
-  // If reinstate won the race it correctly deferred; Stripe's retry then sees
-  // the withdrawal. If withdrawal won, the first reinstatement already landed.
+  // An unmatched reinstatement is acknowledged today, so it does NOT cause an
+  // automatic Stripe retry. This explicit later delivery proves the safe manual
+  // recovery path, while keeping the pre-existing out-of-order delivery gap
+  // visible for the durable dispute-journal follow-up.
   expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
   expect(await balance(org)).toBe(60_000_000);
   const [rows] = await pg!`SELECT count(*)::int AS n, COALESCE(sum(amount_micros), 0)::bigint AS s
@@ -386,6 +388,7 @@ dbTest('zero-clamped and permanently refused withdrawals never poison a later re
   // remain acknowledgeable after the zero-withdrawal marker is pruned.
   await pg!`DELETE FROM audit_events WHERE resource_id = ${dpId}`;
   expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
+  expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
   expect(await balance(org)).toBe(0);
   expect(await ledgerRow(org, `dispute:${dpId}:reinstated`)).toBeNull();
 
@@ -396,6 +399,7 @@ dbTest('zero-clamped and permanently refused withdrawals never poison a later re
   const refused = withdrawn(piId, 50_000, refusedId);
   refused.data.object.currency = 'eur';
   expect((await signed(refused)).status).toBe(200);
+  expect((await signed(reinstated(piId, 50_000, refusedId))).status).toBe(200);
   expect((await signed(reinstated(piId, 50_000, refusedId))).status).toBe(200);
   expect(await ledgerRow(org, `dispute:${refusedId}:reinstated`)).toBeNull();
 });
