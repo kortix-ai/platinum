@@ -5299,7 +5299,30 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
          WHERE s.id = w.sandbox_id
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
-           AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+           AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+                 -- NOT WHEN THE FENCE IS WHY IT NEVER SETTLED.
+                 --
+                 -- This arm stamps finalized_at with no settlement in between, on
+                 -- the reasoning that a residual nobody could bill in 24 hours is
+                 -- not going to be billed. That reasoning fails for exactly one
+                 -- cause: the DATABASE refused the settlement. closeDeletedWatermarks
+                 -- runs on the reconciler leader and the lease carries no version
+                 -- predicate, so if the leader is a build with no segment writer
+                 -- every retry is fenced -- and then this sweep closes the row and
+                 -- the interval is forfeited for good. The fence is supposed to
+                 -- RETAIN the money until a compatible writer arrives; a deadline
+                 -- that expires it turns a refusal into a write-off.
+                 --
+                 -- So leave those rows open. They stay visible to the same
+                 -- close-out, they keep paging through the fence-hit alert, and a
+                 -- compatible leader settles them whenever it appears.
+                 AND NOT EXISTS (
+                   SELECT 1 FROM billing_writer_fence_hits f
+                    WHERE f.sandbox_id = w.sandbox_id
+                      AND f.terminal
+                      AND f.refused_at >= s.deleted_at))
+                -- Pool boxes are stamped closed deliberately and bill nothing, so
+                -- no interval can be forfeited here.
                 OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
          RETURNING w.sandbox_id
       `) as any as any[];
