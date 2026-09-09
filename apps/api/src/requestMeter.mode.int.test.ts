@@ -7,10 +7,14 @@ import { cleanupOrg, makeCreditAccount, makeOrg, makeSandbox, makeTemplate } fro
 
 let pg: ReturnType<typeof postgres> | null = null;
 let org = '', template = '', sandbox = '';
+let billingConfigSnapshot: any[] = [];
 
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
+  billingConfigSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
+                                     FROM app_config
+                                    WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})`;
   org = await makeOrg(pg); template = await makeTemplate(pg);
   sandbox = await makeSandbox(pg, { orgId: org, templateId: template }, { state: 'running' });
   await makeCreditAccount(pg, org, 1_000_000);
@@ -20,11 +24,16 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   if (!pg) return;
-  await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.mode.int');
   await setConfig(K.REQUESTS_PRICE, 0, 'requestMeter.mode.int');
   await pg`DELETE FROM sandboxes WHERE id = ${sandbox}`;
   await pg`DELETE FROM templates WHERE id = ${template}`;
   await cleanupOrg(pg, org);
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})`;
+  for (const row of billingConfigSnapshot) {
+    await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+             VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+  }
+  await loadConfig();
   await pg.end();
 });
 

@@ -13,14 +13,28 @@
 //      a first-load failure leaves the cache empty and every read falls back to
 //      the SHIPPED default — 'events' for the mode, our own rates for the
 //      prices — and a request receipt freezes what it saw for good.
-import { expect, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeCreditAccount, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { K, setConfig, resetConfig, configLoaded, __setConfigLoadedForTest } from './config';
+import { K, setConfig, resetConfig, loadConfig, configLoaded, __setConfigLoadedForTest } from './config';
 
 const pg = intPg(2);
+let configSnapshot: any[] = [];
+beforeAll(async () => {
+  if (!DB_READY) return;
+  configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
+                              FROM app_config
+                             WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})`;
+});
 afterAll(async () => {
-  if (DB_READY) await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingControls.int');
+  if (DB_READY) {
+    await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})`;
+    for (const row of configSnapshot) {
+      await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+               VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+    }
+    await loadConfig();
+  }
   await pg.end();
 });
 
