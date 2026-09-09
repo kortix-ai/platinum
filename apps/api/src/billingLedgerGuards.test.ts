@@ -88,10 +88,42 @@ test('a loud-failure key that is missing is reported but does not breach', async
   expect(r.guards.find((g) => g.index === 'credit_accounts_pkey')!.enforcing).toBe(false);
 });
 
+test('a missing checkout compatibility index is repair-owed, never a money gate', async () => {
+  const rows = healthy().filter((r) => r.idx !== 'credit_ledger_purchase_checkout_session_idx');
+  const r = await probe(rows);
+  expect(r.ok).toBe(true);
+  expect(r.breached).toEqual([]);
+  expect(r.degraded.map((g) => g.index)).toEqual(['credit_ledger_purchase_checkout_session_idx']);
+  expect(describeBreach(r)[0]).toContain('does not gate money writes');
+});
+
+test('a non-unique checkout compatibility index is healthy when it is planner-usable', async () => {
+  const rows = healthy().map((r) =>
+    r.idx === 'credit_ledger_purchase_checkout_session_idx' ? { ...r, is_unique: false } : r);
+  const r = await probe(rows);
+  expect(r.ok).toBe(true);
+  expect(r.degraded).toEqual([]);
+  expect(r.guards.find((g) => g.index === 'credit_ledger_purchase_checkout_session_idx')!.enforcing).toBe(false);
+});
+
+test('an incomplete checkout compatibility build is repair-owed without gating money', async () => {
+  for (const state of [
+    { is_ready: false, is_valid: false },
+    { is_live: false, is_valid: false },
+    { is_valid: false },
+  ]) {
+    const rows = healthy().map((r) =>
+      r.idx === 'credit_ledger_purchase_checkout_session_idx' ? { ...r, ...state } : r);
+    const report = await probe(rows);
+    expect(report.ok).toBe(true);
+    expect(report.degraded.map((g) => g.index)).toEqual(['credit_ledger_purchase_checkout_session_idx']);
+  }
+});
+
 test('every declared guard names what it protects and how it fails', () => {
   for (const g of LEDGER_GUARDS) {
     expect(g.protects.length).toBeGreaterThan(20);
-    expect(['silent', 'loud']).toContain(g.mode);
+    expect(['silent', 'loud', 'performance']).toContain(g.mode);
   }
   // The claim INSERT is targetless, so BOTH credit_ledger unique keys are part
   // of the dedup domain and both must be declared.

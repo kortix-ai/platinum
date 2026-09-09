@@ -216,9 +216,10 @@ async function applyPurchaseGrant(
 ) {
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${businessKey}))`);
-    // All three probes have an index: idempotency_key is unique, external_ref
-    // is the existing payment-identity index, and the legacy session expression
-    // index is built concurrently below. Never OR against arbitrary metadata.
+    // idempotency_key is unique and external_ref has the existing payment
+    // identity index. The legacy session expression index is a hand-migration
+    // performance prerequisite (reported when absent); do not OR arbitrary
+    // metadata into this compatibility probe.
     const conditions = [sql`idempotency_key = ${businessKey}`, sql`metadata->>'checkout_session' = ${identity.sessionId}`];
     if (identity.paymentIntentId) conditions.push(sql`external_ref = ${identity.paymentIntentId}`);
     const prior = await tx.execute(sql`

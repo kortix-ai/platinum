@@ -38,13 +38,14 @@
 
 import { sql } from 'drizzle-orm';
 
-export type FailureMode = 'silent' | 'loud';
+export type FailureMode = 'silent' | 'loud' | 'performance';
 
 export type LedgerGuard = {
   table: string;
   index: string;
   /** What a money write loses when this key is not enforcing. */
   protects: string;
+  /** `performance` reports a missing lookup index without gating money writes. */
   mode: FailureMode;
 };
 
@@ -126,6 +127,12 @@ export const LEDGER_GUARDS: readonly LedgerGuard[] = Object.freeze([
     protects: "the per-member accrual upsert's ON CONFLICT target",
     mode: 'loud',
   },
+  {
+    table: 'credit_ledger',
+    index: 'credit_ledger_purchase_checkout_session_idx',
+    protects: 'the legacy checkout-session compatibility probe used while event-keyed purchase grants remain in the ledger; missing it turns that narrow probe into a credit_ledger sequential scan',
+    mode: 'performance',
+  },
 ]);
 
 export type GuardState = LedgerGuard & {
@@ -142,7 +149,7 @@ export type GuardReport = {
   guards: GuardState[];
   /** Silent-failure keys that are not enforcing. Non-empty == money can move twice. */
   breached: GuardState[];
-  /** Present and enforcing, but left unusable by an interrupted build. Repair, do not refuse. */
+  /** A guard that needs operator repair but must not refuse a money write. */
   degraded: GuardState[];
   ok: boolean;
 };
@@ -184,13 +191,15 @@ export async function probeLedgerGuards(ex: Executor): Promise<GuardReport> {
       ...g,
       present,
       enforcing,
-      usable: present && r.is_valid === true,
+      usable: present && r.is_ready === true && r.is_live === true && r.is_valid === true,
       unique: present && r.is_unique === true,
     };
   });
 
   const breached = guards.filter((g) => g.mode === 'silent' && !g.enforcing);
-  const degraded = guards.filter((g) => g.enforcing && !g.usable);
+  const degraded = guards.filter((g) => g.mode === 'performance'
+    ? !g.usable
+    : g.enforcing && !g.usable);
   return { guards, breached, degraded, ok: breached.length === 0 };
 }
 
@@ -210,10 +219,17 @@ export function describeBreach(report: GuardReport): string[] {
     out.push(`${g.table}.${g.index} ${why} — protects ${g.protects}`);
   }
   for (const g of report.degraded) {
-    out.push(
-      `${g.table}.${g.index} is enforcing but INVALID (planner cannot read it). Uniqueness still holds; `
-      + 'rebuild it CONCURRENTLY to restore lookups.',
-    );
+    if (g.mode === 'performance') {
+      out.push(
+        `${g.table}.${g.index} is ${!g.present ? 'MISSING' : 'INVALID'} — compatibility probes may sequential-scan; `
+        + 'apply apps/api/migrations/2026-09-09-credit-ledger-purchase-session-index.sql, dropping an invalid index CONCURRENTLY first. This does not gate money writes.',
+      );
+    } else {
+      out.push(
+        `${g.table}.${g.index} is enforcing but INVALID (planner cannot read it). Uniqueness still holds; `
+        + 'rebuild it CONCURRENTLY to restore lookups.',
+      );
+    }
   }
   return out;
 }

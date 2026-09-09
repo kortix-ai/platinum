@@ -302,13 +302,13 @@ dbTest('a late distinct paid checkout event cannot regrant after a full or parti
   }
 });
 
-dbTest('signed reinstatement before withdrawal retries 500, then restores exactly once', async () => {
+dbTest('signed reinstatement before withdrawal is acknowledged, then a later withdrawal can restore exactly once', async () => {
   const org = await newOrg();
   const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
   stripeSees({ piId, sessionId, chargeCents: 50_000 });
   const dpId = uid('dp');
   const reinstate = reinstated(piId, 50_000, dpId);
-  expect((await signed(reinstate)).status).toBe(500);
+  expect((await signed(reinstate)).status).toBe(200);
   expect(await balance(org)).toBe(60_000_000);
   expect((await signed(withdrawn(piId, 50_000, dpId))).status).toBe(200);
   expect(await balance(org)).toBe(0);
@@ -374,7 +374,7 @@ dbTest('signed distinct checkout event types deduplicate cash sequentially and c
   }
 });
 
-dbTest('a legitimate zero-clamped withdrawal and reinstatement stay 200 with no credit', async () => {
+dbTest('zero-clamped and permanently refused withdrawals never poison a later reinstatement', async () => {
   const org = await newOrg();
   const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
   stripeSees({ piId, sessionId, chargeCents: 50_000 });
@@ -382,9 +382,22 @@ dbTest('a legitimate zero-clamped withdrawal and reinstatement stay 200 with no 
   await handleRefund(refund(piId, 50_000, refundId));
   const dpId = uid('dp');
   expect((await signed(withdrawn(piId, 50_000, dpId))).status).toBe(200);
+  // audit_events is retained, not an accounting journal. The reinstatement must
+  // remain acknowledgeable after the zero-withdrawal marker is pruned.
+  await pg!`DELETE FROM audit_events WHERE resource_id = ${dpId}`;
   expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
   expect(await balance(org)).toBe(0);
   expect(await ledgerRow(org, `dispute:${dpId}:reinstated`)).toBeNull();
+
+  // Unsupported currency is terminal at withdrawal time and writes no ledger
+  // row. A later USD reinstatement is equally a no-op; it must not retry forever
+  // merely because the terminal outcome has no durable ledger record.
+  const refusedId = uid('dp');
+  const refused = withdrawn(piId, 50_000, refusedId);
+  refused.data.object.currency = 'eur';
+  expect((await signed(refused)).status).toBe(200);
+  expect((await signed(reinstated(piId, 50_000, refusedId))).status).toBe(200);
+  expect(await ledgerRow(org, `dispute:${refusedId}:reinstated`)).toBeNull();
 });
 
 // ── the leak: a chargeback is denominated in CREDIT ───────────────────────
