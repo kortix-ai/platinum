@@ -17,6 +17,7 @@
 import { db } from './db/client';
 import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
+import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
@@ -2201,39 +2202,41 @@ async function refuseUnreadableWriteMode(
       + "per-member cap, which read the same aggregates. Run the cutover action first, or use 'dual'.",
     );
   }
-  // C IS SET, SO THE SEGMENTS ARE READ. One blocker remains, and it is
-  // operational rather than structural: THERE IS NO FLEET VERSION REGISTRY.
+  // C IS SET, SO THE SEGMENTS ARE READ. What remains is the question the timer
+  // used to answer with a clock: IS EVERY PROCESS THAT CAN ADVANCE A WATERMARK
+  // ONE THAT WRITES A SEGMENT?
   //
   // The sampler runs under a single fleet-wide leader lease, so the cutover's
   // own staleness check does prove the SAMPLER writes segments. The stop and
-  // delete flushes do not — they run on whichever process served the request. A
+  // delete flushes do not -- they run on whichever process served the request. A
   // process still on a pre-segment build would, in 'accumulators', advance a
   // watermark while writing neither a row nor a segment, and those seconds would
   // be charged and recorded nowhere.
   //
-  // Nothing in the database can answer "is every process on the new build", so
-  // this gates on the best available proxy: the boundary must have survived a
-  // full deploy window. It is a proxy, it is documented as one, and it is the
-  // reason this refusal is narrowed rather than deleted.
-  // WHEN THE BOUNDARY WAS WRITTEN, not what instant it names. Reading the value
-  // let a backdated boundary -- "cut over from the start of the month", which is
-  // a reasonable thing to want -- satisfy a deploy-window check instantly. The
-  // write time is already stored, so use it.
-  const setAt = now.setAtMs;
-  const age = setAt == null ? 0 : Date.now() - setAt;
-  if (age < ACCUMULATORS_MIN_BOUNDARY_AGE_MS) {
-    throw new Error(
-      "billing.write_mode='accumulators' is refused: the compact-read boundary was set "
-      + `${Math.round(age / 60_000)} minute(s) ago and must be at least `
-      + `${Math.round(ACCUMULATORS_MIN_BOUNDARY_AGE_MS / 3_600_000)}h old. The sampler runs under a `
-      + 'single leader lease and the cutover proved that leader writes segments, but the stop and '
-      + 'delete flushes run on any process, and a process still on a pre-segment build would advance '
-      + 'a watermark in this mode while recording the interval neither as a row nor as a segment. '
-      + 'There is no fleet version registry to check that directly, so the boundary surviving a full '
-      + "deploy window is the proxy. Stay on 'dual' until then.",
-    );
-  }
-
+  // THERE IS STILL NO FLEET VERSION REGISTRY, and there does not need to be one.
+  // The old gate required the boundary to have survived a 24h deploy window, on
+  // the reasoning that a survived window makes a stale process unlikely. That
+  // proxy was weak in both directions -- a fleet that rolled in nine minutes
+  // waited a day for nothing, and a process up for 25 hours satisfied it
+  // completely -- and it was not free: the wait is paid in a full day of
+  // duplicate writes to the hottest table in the system.
+  //
+  // It is replaced by conditions that are enforceable rather than probable. See
+  // accumulatorsReadiness: the fence is armed (and ENABLE ALWAYS, so a restore
+  // cannot silence it), it is PROVED to be firing by an actual refused write on
+  // both arms inside this transaction, and compatible writers have positively
+  // been seen settling on every arm that has work.
+  //
+  // WHAT THIS DOES AND DOES NOT CLAIM. It does not claim no stale process
+  // exists; nothing can, and the timer never did either. It claims the outcome
+  // is removed rather than made unlikely: an unstamped settlement is REFUSED, so
+  // there is no watermark movement and no debit, the interval stays owed and the
+  // next compatible settlement bills it in full, and an evidence row names the
+  // process to drain. That is strictly stronger than a clock for the one case
+  // the clock was kept for -- a process that is up, old and idle -- because such
+  // a process is invisible to both, and only one of the two is still standing
+  // there when it finally wakes up and tries to settle.
+  //
   // AND THE ONE PIECE OF DIRECT EVIDENCE THERE IS.
   //
   // Everything above this line is a proxy, because there is no fleet version
@@ -2266,6 +2269,22 @@ async function refuseUnreadableWriteMode(
       + 'no writer_fenced blocker, and retry.',
     );
   }
+
+  // Every check runs on `ex`, the transaction holding the billing-config lock
+  // EXCLUSIVELY and performing the write, so there is no check-then-switch
+  // window for a settlement to slip through.
+  const checks = await accumulatorsReadiness(ex, WRITER_FENCE_WINDOW_MS);
+  const failed = checks.filter((c) => !c.ok);
+  if (failed.length > 0) {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: "
+      + `${failed.length} of ${checks.length} readiness condition(s) are not met.\n`
+      + failed.map((c) => `  [${c.code}] ${c.detail}`).join('\n')
+      + `\nPassing: ${(checks.filter((c) => c.ok).map((c) => c.code).join(', ') || 'none')}. `
+      + "Stay on 'dual' until every condition is met -- in this mode a segment is the only "
+      + 'record a metered interval has.',
+    );
+  }
 }
 
 /**
@@ -2282,30 +2301,6 @@ async function refuseUnreadableWriteMode(
  */
 export const WRITER_FENCE_WINDOW_MS = 30 * 60_000;
 
-/**
- * How long the compact-read boundary must have stood before the per-minute rows
- * may be switched off. One deploy window, deliberately generous: the cost of
- * waiting is a day of duplicate writes, and the cost of not waiting is usage
- * that was charged for and recorded nowhere.
- *
- * THE DATABASE FENCE DOES NOT REPLACE THIS TIMER, and shortening it because the
- * fence exists would be exactly the wrong reading of what the fence proves.
- * They are the only two signals here that do not depend on the old build's
- * cooperation, and they answer different halves of the question:
- *
- *   • this timer is the only one that can say anything about a process that is
- *     up, OLD and IDLE. Such a process settles nothing, so it trips no fence
- *     and leaves no evidence anywhere — the boundary simply having survived a
- *     full deploy window is what makes it unlikely to still exist;
- *   • the fence (trg_billing_refuse_unstamped_settlement, migration 0082) is
- *     the only one that can say anything about a process that IS settling. It
- *     needs no registry and no heartbeat, because it binds the writer from the
- *     other side of its own connection.
- *
- * Neither subsumes the other. Absence of fence evidence is not evidence of
- * absence; a survived deploy window is not proof that every process turned over.
- */
-export const ACCUMULATORS_MIN_BOUNDARY_AGE_MS = 24 * 60 * 60 * 1000;
 
 
 /**
