@@ -763,13 +763,35 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
   const row = prior[0];
   // The withdrawal is stored NEGATIVE; give back its magnitude, to the microdollar.
   const reinstateMicros = row ? Math.abs(num(row.amount_micros)) : 0;
-  if (!row || reinstateMicros <= 0) {
+  if (!row) {
+    // A zero-clamp withdrawal deliberately writes no ledger row (the ledger
+    // refuses zero adjustments), but its durable audit marker is the terminal
+    // proof that this exact dispute withdrew nothing. Do not retry or credit it.
+    const zero = await db.execute(sql`
+      SELECT org_id FROM audit_events
+       WHERE action = 'billing.dispute_nothing_granted'
+         AND resource_type = 'dispute' AND resource_id = ${disputeId}
+       ORDER BY created_at DESC LIMIT 1
+    `) as any[];
+    if (zero.length) {
+      console.warn(`[refunds] dispute ${disputeId} reinstated after a zero withdrawal — no credit due`);
+      return;
+    }
     console.warn(`[refunds] dispute ${disputeId} reinstated with no recorded withdrawal — refusing to credit`);
     await billingAudit({
       orgId: (row?.org_id as string | undefined) ?? null,
       action: 'billing.dispute_reinstate_unmatched', resourceType: 'dispute',
       resourceId: disputeId, metadata: { event: event.id }, status: 'error',
     });
+    throw new UnresolvedChargeError(
+      `dispute ${disputeId} reinstated before its withdrawal was recorded`,
+      idOf(d.charge), isPi(d.payment_intent) ? d.payment_intent : idOf(d.payment_intent),
+    );
+  }
+  // A recorded zero-clamp is a real terminal withdrawal outcome: acknowledge it
+  // without minting credit or retrying forever.
+  if (reinstateMicros <= 0) {
+    console.warn(`[refunds] dispute ${disputeId} reinstated after a zero withdrawal — no credit due`);
     return;
   }
 

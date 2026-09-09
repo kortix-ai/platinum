@@ -770,10 +770,10 @@ test('withdrawn + reinstated NET TO ZERO for a BONUS pack too', async () => {
   expect(new Set(state.adjustCalls.map((a: any) => a.idempotencyKey)).size).toBe(2);
 });
 
-test('a reinstatement with NO recorded withdrawal refuses to mint credit, and audits', async () => {
+test('a reinstatement before its withdrawal retries without minting credit', async () => {
   resolvableViaLedger();
   state.withdrawalRecorded = false;
-  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'));
+  await expect(handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'))).rejects.toThrow(UnresolvedChargeError);
   expect(state.adjustCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.dispute_reinstate_unmatched');
 });

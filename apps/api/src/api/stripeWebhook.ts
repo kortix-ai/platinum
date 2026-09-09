@@ -18,8 +18,8 @@
 //   with `bonus_pct:"oops"` charge $10 and grant NaN → warn → 200 → customer paid,
 //   wallet empty, no retry.
 //
-//   IDEMPOTENCY IS THE BUSINESS KEY. `evt:<event.id>` plus stripeEventId for the
-//   legacy dedup domain. We DO NOT pre-INSERT into stripe_webhook_events: that
+//   IDEMPOTENCY IS THE PURCHASE KEY. The order or checkout session names the
+//   business purchase; stripeEventId retains legacy event replay protection. We DO NOT pre-INSERT into stripe_webhook_events: that
 //   used to commit in its own tx BEFORE the grant, so a transient DB blip plus a
 //   swallow-and-200 poisoned every retry.
 //
@@ -37,6 +37,8 @@
 import type { Context } from 'hono';
 import { getStripe, stripeWebhookSecret } from '../stripe';
 import { applyCreditAdjustment } from '../credits';
+import { db } from '../db/client';
+import { sql } from 'drizzle-orm';
 import { ledgerDedupReady, ledgerGuardReport } from '../billingGuard';
 import { describeBreach } from '../billingLedgerGuards';
 import {
@@ -207,6 +209,29 @@ async function findOrder(session: any): Promise<BillingOrder | null> {
   return null;
 }
 
+async function applyPurchaseGrant(
+  args: Omit<Parameters<typeof applyCreditAdjustment>[0], 'idempotencyKey' | 'tx'>,
+  businessKey: string,
+  identity: { paymentIntentId?: string | null; sessionId: string },
+) {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${businessKey}))`);
+    // All three probes have an index: idempotency_key is unique, external_ref
+    // is the existing payment-identity index, and the legacy session expression
+    // index is built concurrently below. Never OR against arbitrary metadata.
+    const conditions = [sql`idempotency_key = ${businessKey}`, sql`metadata->>'checkout_session' = ${identity.sessionId}`];
+    if (identity.paymentIntentId) conditions.push(sql`external_ref = ${identity.paymentIntentId}`);
+    const prior = await tx.execute(sql`
+      SELECT id FROM credit_ledger WHERE type = 'purchase'
+       AND (${sql.join(conditions, sql` OR `)}) LIMIT 1`) as any[];
+    if (prior.length) {
+      const balances = await tx.execute(sql`SELECT balance_micros FROM credit_accounts WHERE org_id = ${args.orgId}`) as any[];
+      return { applied: false, balanceMicros: Number(balances[0]?.balance_micros ?? 0), ledgerId: null };
+    }
+    return applyCreditAdjustment({ ...args, idempotencyKey: businessKey, tx });
+  });
+}
+
 /**
  * Shared grant path for checkout.session.completed (card) and
  * async_payment_succeeded (SEPA/ACH/OXXO once settled). Stripe's contract says
@@ -270,7 +295,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     }
 
     await markOrderState(order.id, 'paid');
-    const res = await applyCreditAdjustment({
+    const res = await applyPurchaseGrant({
       orgId: order.orgId,
       amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
       // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
@@ -279,7 +304,6 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       // tier qualification counts, distinct from quotedCreditMicros (may include bonus).
       cashDeltaCents: order.quotedChargeCents,
       type: 'purchase',
-      idempotencyKey: `evt:${event.id}`,
       // Legacy dedup mirror: a redelivery of an event the OLD addCredits already
       // granted still collides on credit_ledger.stripe_event_id.
       stripeEventId: event.id,
@@ -297,7 +321,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         charge_cents: order.quotedChargeCents,
         source_event: event.type,
       },
-    });
+    }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
     await markOrderState(order.id, 'granted');
     void maybeEvaluateOrg(order.orgId);
     console.log(
@@ -370,12 +394,11 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       'granting credit but recording NO real cash (no USD settlement figure available)',
     );
   }
-  const res = await applyCreditAdjustment({
+  const res = await applyPurchaseGrant({
     orgId,
     amountMicros: creditMicros,
     cashDeltaCents: isUsd && Number.isFinite(amountTotal) ? amountTotal : undefined,
     type: 'purchase',
-    idempotencyKey: `evt:${event.id}`,
     stripeEventId: event.id,
     externalRef: piId ?? s.id,
     description: 'Credit purchase',
@@ -384,7 +407,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       checkout_session: s.id, payment_intent: piId, pack_id: s.metadata?.pack_id ?? null,
       source_event: event.type, legacy_metadata_grant: true,
     },
-  });
+  }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
   void maybeEvaluateOrg(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +

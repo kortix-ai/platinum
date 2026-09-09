@@ -143,6 +143,15 @@ async function purchase(org: string, opts: { chargeCents: number; creditMicros: 
   return { sessionId, piId, orderId: order.id };
 }
 
+async function grantOrderEvent(org: string, orderId: string, sessionId: string, piId: string, eventId: string) {
+  await grantFromCheckoutSession({
+    id: eventId, type: 'checkout.session.completed', data: { object: {
+      id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 500,
+      currency: 'usd', payment_intent: piId, metadata: { org_id: org, order_id: orderId },
+    } },
+  });
+}
+
 /** Point the Stripe stub at one payment: charge → PI → session. */
 function stripeSees(opts: { piId: string; sessionId?: string | null; chargeCents?: number | null; piOrgId?: string | null }) {
   stripeState.charge = (id: string) => ({
@@ -182,6 +191,43 @@ const refund = (piId: string, cents: number, refundId: string) => ({
       charge: uid('ch'), payment_intent: piId, reason: 'requested_by_customer',
     },
   },
+});
+
+dbTest('distinct paid Stripe events for one order grant once, sequentially and concurrently', async () => {
+  const org = await newOrg();
+  const run = async (concurrent: boolean) => {
+    const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+    const sessionId = uid('cs'); const piId = uid('pi');
+    await attachSession(order.id, sessionId);
+    if (concurrent) {
+      await Promise.all([
+        grantOrderEvent(org, order.id, sessionId, piId, uid('evt')),
+        grantOrderEvent(org, order.id, sessionId, piId, uid('evt')),
+      ]);
+    } else {
+      await grantOrderEvent(org, order.id, sessionId, piId, uid('evt'));
+      await grantOrderEvent(org, order.id, sessionId, piId, uid('evt'));
+    }
+    expect(Number((await pg!`SELECT count(*) AS n FROM credit_ledger
+                              WHERE org_id = ${org} AND type = 'purchase' AND metadata->>'order_id' = ${order.id}`)[0].n))
+      .toBe(1);
+  };
+  await run(false);
+  await run(true);
+});
+
+dbTest('distinct events replaying one legacy checkout grant once', async () => {
+  const org = await newOrg();
+  const sessionId = uid('cs'); const piId = uid('pi');
+  const event = (id: string) => grantFromCheckoutSession({ id, type: 'checkout.session.completed', data: { object: {
+    id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 500, currency: 'usd', payment_intent: piId,
+    metadata: { org_id: org, credit_micros: '5000000', pack_id: 'legacy' },
+  } } });
+  await event(uid('evt'));
+  await event(uid('evt'));
+  expect(Number((await pg!`SELECT count(*) AS n FROM credit_ledger
+                            WHERE org_id = ${org} AND type = 'purchase' AND metadata->>'checkout_session' = ${sessionId}`)[0].n))
+    .toBe(1);
 });
 
 // ── the leak: a chargeback is denominated in CREDIT ───────────────────────
