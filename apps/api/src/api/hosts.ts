@@ -12,7 +12,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
-import { desiredSnapshotNames } from '../seedBaker';
+import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
 import { canonicalJson, sha256hex } from '../idempotency';
 import type { AuthCtx } from '../auth';
@@ -1061,6 +1061,65 @@ export function familyForRegion(family: string, agentRegion: string, authoritati
   return `${family.slice(0, -suffix.length)}-${authoritativeRegion}`;
 }
 
+/** One row a reaper just moved out of a live state, as its own UPDATE returned it. */
+type ReapedRow = {
+  id: string; prev_state: string; stopped_at: string | Date;
+  org_id: string; created_by: string | null;
+  cpu: number; ram_mb: number; disk_gb: number; pool: string | null;
+};
+
+/**
+ * Settle the interval a reaper just ended.
+ *
+ * A reaper moves running -> failed-start and stamps stopped_at. That is a
+ * transition OUT of a compute state, exactly like a host-reported stop — but
+ * nothing billed it, so everything since the last 60 s sample was dropped. And
+ * dropped for good: the sampler floors the compute base at started_at, which the
+ * next /start re-stamps, so no later cycle can ever reach those seconds again.
+ * The storage residual went with it, because 'failed-start' is outside the
+ * sampler's candidate states entirely.
+ *
+ * NOT terminal. A failed-start box is still resizable and restartable, so its
+ * watermark has to stay open. Re-settling is harmless anyway: finalizeInterval
+ * claims the interval by compare-and-swap, so a duplicate heartbeat that re-runs
+ * this over an already-settled row writes nothing.
+ */
+async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<void> {
+  if (!rows.length) return;
+  const { finalizeInterval, isComputeState } = await import('../billingFinalize');
+  for (const r of rows) {
+    // Pool VMs are platform inventory, not customer compute. The sampler skips
+    // them by this exact predicate, so their watermark has never moved and a
+    // flush would book the whole life of the box against our own builder org —
+    // the same reason the delete flush skips them.
+    if (String(r.pool ?? '') === 'true' || r.org_id === BUILDER_ORG_ID) continue;
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId: r.id, orgId: r.org_id, userId: r.created_by ?? null,
+                cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb },
+        // The instant the transition was WRITTEN, captured by the statement that
+        // wrote it. now() here would bill the gap between that write and this
+        // call at running rates — the re-read over-bill finalizeInterval exists
+        // to make impossible.
+        endAt: new Date(r.stopped_at as any),
+        // Pre-transition state, from the same statement. A row already 'stopped'
+        // when the reaper reached it owes storage only; billing it compute would
+        // charge cpu+ram for a guest that was not running.
+        computeUntil: isComputeState(r.prev_state),
+        terminal: false,
+      });
+      if (flush.billed) {
+        console.log(`[billing] ${label} flush ${r.id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      // Visible and actionable: the savepoint rolled the claim back with the
+      // failure, so this is money owed that no later cycle picks up on its own.
+      console.error(`[billing] ${label} flush FAILED for ${r.id} — residual unbilled: ${e?.message ?? e}`);
+    }
+  }
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -2080,13 +2139,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Mark failed-start so capacity releases via the same path normal
         // failures take. Don't delete — preserves audit/billing trail and
         // lets the operator inspect via the dashboard.
-        await db.execute(sql`
-          UPDATE ${sandboxes}
+        //
+        // The pre-transition state and the stamped stopped_at come back from
+        // THIS statement (the delete handler's CTE shape), because they are what
+        // the residual flush below has to be told rather than re-read: re-reading
+        // after the write only ever sees 'failed-start', which bills nothing.
+        const reaped = await db.execute(sql`
+          WITH prev AS (
+            SELECT id, state FROM ${sandboxes} WHERE id = ANY(${phLit}::text[])
+          )
+          UPDATE ${sandboxes} s
              SET state='failed-start',
                  stopped_at=NOW(),
                  error_message='reaped: VM not in host ownedSandboxes for >60s (host=' || ${id} || ')'
-           WHERE id = ANY(${phLit}::text[])
-        `);
+            FROM prev
+           WHERE s.id = prev.id
+          RETURNING s.id, prev.state AS prev_state, s.stopped_at, s.org_id, s.created_by,
+                    s.cpu, s.ram_mb, s.disk_gb, (s.metadata->>'pool') AS pool
+        `) as any as ReapedRow[];
+        // Bill what the reap just ended. Without this the phantom reaper was a
+        // straight revenue hole: it is the ONLY writer of this transition, and it
+        // is unrecoverable after the fact (see flushReapedResidual).
+        await flushReapedResidual(reaped, 'phantom reap');
         // Release the capacity each phantom was holding.
         const sumRow = (await db.execute(sql`
           SELECT
@@ -2690,16 +2764,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!origCmd && body.commandId.startsWith('synthetic-death-') && body.sandboxStateUpdate?.state === 'failed-start') {
       const u = body.sandboxStateUpdate;
       const flipped = await db.execute(sql`
+        WITH prev AS (
+          SELECT state FROM ${sandboxes} WHERE id = ${u.sandboxId}
+        )
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                stopped_at = NOW(),
                error_message = ${u.errorMessage ?? 'host-agent: CH process exited'}
          WHERE id = ${u.sandboxId} AND host_id = ${hostId} AND deleted_at IS NULL
            AND state IN ('running', 'starting', 'resuming')
-        RETURNING id, cpu, ram_mb, disk_gb, gpus
+        RETURNING id, cpu, ram_mb, disk_gb, gpus, org_id, created_by, stopped_at,
+                  (metadata->>'pool') AS pool, (SELECT state FROM prev) AS prev_state
       `);
       const dead = (flipped as any[])[0];
       if (dead) {
+        // Same hole as the phantom reaper above, reached by a different door: a
+        // CH that dies under a running guest ends a compute interval nobody
+        // billed. The synthetic completion is the only report of that death, so
+        // the residual is settled here or not at all.
+        await flushReapedResidual([dead as ReapedRow], 'synthetic CH-death');
         await releaseCapacity(hostId, dead.cpu, dead.ram_mb, dead.disk_gb, dead.gpus ?? 0).catch(() => {});
         const { volumes } = await import('../db/schema');
         await db.update(volumes).set({ attachedTo: null, state: 'available' })

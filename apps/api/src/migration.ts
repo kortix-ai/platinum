@@ -22,6 +22,7 @@ import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
 import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import { finalizeInterval, isComputeState } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -322,11 +323,51 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
   // overwrites it.
   const claim = await db.execute(sql`
+    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
     UPDATE ${sandboxes} SET state='migrating',
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id`);
-  if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+  const claimed = (claim as any[])[0];
+  if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+  // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
+  //
+  // 'migrating' is not a compute state, so the moment this UPDATE lands the
+  // sampler stops billing cpu+ram — and the stop that Step 1 enqueues does not
+  // recover it either: the host's completion handler derives computeUntil from
+  // the state it reads, which by then is 'migrating', so it settles storage only.
+  // Everything a running box did since its last 60 s sample was forfeited, and
+  // forfeited permanently, because the start on the target re-stamps started_at.
+  //
+  // Settling here rather than enqueueing the stop first is the smaller change:
+  // the claim is one atomic UPDATE that exists precisely to serialize concurrent
+  // migrations, and moving the stop in front of it would reopen that race for
+  // the sake of a handoff the stop path cannot express anyway. The cost is that
+  // the seconds between this claim and the host actually halting the guest go
+  // unbilled — an under-bill of a few seconds, which is the right direction.
+  //
+  // Storage is untouched here and keeps accruing on its own watermark; the stop
+  // completion settles it. So no interval is billed twice.
+  if (isComputeState(claimed.prev_state)) {
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        endAt: new Date(claimed.claimed_at),
+        computeUntil: true,
+        terminal: false,
+      });
+      if (flush.billed) {
+        console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      // Never fatal to the migration: a box wedged mid-migrate costs far more
+      // than the residual. The savepoint left the interval claimable, but
+      // nothing else will come for it.
+      console.error(`[billing] migrate claim flush FAILED for ${sandboxId} — residual unbilled: ${e?.message ?? e}`);
+    }
+  }
   let flipped = false;
   try {
   // Step 1: stop on source if needed.

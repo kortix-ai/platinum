@@ -5899,6 +5899,37 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // failure, release the new reservation and revert the row to its prior size
     // + 'stopped' so the sandbox is exactly as it was before /resize.
     try {
+      // SETTLE AT THE OLD SHAPE FIRST.
+      //
+      // The UPDATE below rewrites cpu/ram_mb/disk_gb IN PLACE, and the meter
+      // prices an interval from the row as it reads it — so up to MAX_SAMPLE_SECS
+      // of storage that was accrued on the OLD disk would be priced at the new
+      // one on the next sample. disk_gb can only grow (the shrink is refused
+      // above), so that error only ever went one way: the customer overpaid.
+      //
+      // computeUntil is false and not a judgement call: /resize accepts only a
+      // stopped or failed-start box and the claim above has already moved it to
+      // 'starting', none of which is a compute state. This is a storage-only
+      // flush, closing the old-shape storage segment at the old price.
+      try {
+        const flush = await finalizeInterval({
+          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+          endAt: new Date(),
+          computeUntil: false,
+          terminal: false,
+        });
+        if (flush.billed) {
+          console.log(`[billing] resize flush ${id} storage=${flush.storageSecs}s at ${sbx.diskGb}g ` +
+                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+        }
+      } catch (e: any) {
+        // Non-fatal: a resize that cannot be metered must still resize. The
+        // watermark rolled back with the failure, so the interval stays open and
+        // will be settled at the NEW disk_gb — an over-bill bounded by one
+        // sample window, which is the pre-existing behaviour, not a new one.
+        console.error(`[billing] resize flush FAILED for ${id} — old-shape storage will re-price: ${e?.message ?? e}`);
+      }
       // Persist the new size AND stash the prior size under metadata.resize_prev.
       // If the cold boot fails, the heartbeat completion handler reads this to
       // revert the sandbox to its old size + 'stopped' (recoverable) instead of
@@ -6344,6 +6375,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
                      kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
         }, tx);
+        // The billing anchor, in the SAME transaction as the child row — the
+        // pattern POST /v1/sandboxes was already moved to. After the commit it
+        // was a window: the sampler INNER JOINs this table, so a crash or a DB
+        // blip between the commit and the call minted a RUNNING clone billing $0
+        // until the reconciler's repair sweep adopted it at now(), forfeiting
+        // everything it had run. The error was swallowed by a .catch, so nothing
+        // even said so.
+        await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6359,10 +6398,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // "emitCreate always writes a row" comment in billing.ts was false for two
     // production paths.
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    // Awaited, so the billing anchor exists before the caller can act on the
-    // already-atomically-admitted clone. A billing failure remains non-fatal;
-    // the billing reconciler adopts the sandbox from its committed row.
-    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
       ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
@@ -6552,6 +6587,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
                      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath },
         }, tx);
+        // Same commit as the child row — see the clone route above for why the
+        // post-commit call was a $0-billing window rather than a tidiness point.
+        await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6563,7 +6601,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     wakeHost(sbx.hostId!);
     await audit(auth, 'sandbox.fork', newId, c);
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0,
                     ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
