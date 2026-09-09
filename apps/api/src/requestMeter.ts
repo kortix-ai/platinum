@@ -7,6 +7,7 @@ import { RequestSettlementDatabase } from './requestSettlementDb';
 import { billingEvents } from './db/schema';
 import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './config';
 import { useCredits } from './credits';
+import { probeLedgerGuards } from './billingLedgerGuards';
 import { RequestBuffer, type RequestBatch, type RequestReservation } from './requestBuffer';
 export type { RequestBatch, RequestReservation } from './requestBuffer';
 
@@ -53,6 +54,28 @@ export const drainRequestUsage = async (timeoutMs = 5_000) => {
 
 /** Claim, event, accrual, ledger and balance commit together. The cumulative
  * claim serializes flushers and makes unknown COMMIT outcomes safe to retry. */
+/**
+ * Is the ledger dedup key enforcing? Cached, and probed through the caller's own
+ * executor so this path keeps its private-connection isolation.
+ */
+let guardOkAt = 0;
+let guardOk = false;
+async function ledgerGuardOk(ex: { execute: (q: any) => Promise<any> }): Promise<boolean> {
+  if (Date.now() - guardOkAt < 60_000) return guardOk;
+  try {
+    const report = await probeLedgerGuards(ex as any);
+    // report.ok, not !describeBreach(report): describeBreach returns an ARRAY of
+    // problem lines, and an empty array is truthy, so negating it is always
+    // false and the guard could never report healthy.
+    guardOk = report.ok === true;
+    guardOkAt = Date.now();
+  } catch {
+    // A failed probe must not decide the question either way: keep the last
+    // known answer rather than inventing a verdict about the money path.
+  }
+  return guardOk;
+}
+
 export async function settleRequestBucket(b: RequestBatch): Promise<number> {
   if (!Number.isSafeInteger(b.from) || !Number.isSafeInteger(b.quantity) || b.from < 0 || b.quantity <= b.from ||
       !Number.isSafeInteger(b.unit) || b.unit < 0 || !Number.isSafeInteger((b.quantity - b.from) * b.unit) ||
@@ -101,6 +124,28 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
           settle_count = billing_usage_period_user.settle_count + 1, updated_at = now()`);
     }
     if (b.enforced && micros > 0) {
+      // The dedup guard, asked before money moves and only when money is owed.
+      // credit_ledger_idempotency_key_key is created ONLY by the hand-applied
+      // migration lane, so a database that ran db:migrate alone has the column
+      // and no unique index -- and then every redelivered settlement applies
+      // again. Refusing leaves the claim unwritten, so the same requests are
+      // settled next flush rather than charged twice now.
+      //
+      // Probed through THIS transaction, not through billingGuard's
+      // ledgerDedupReady(). That helper reads the main pool, and this settlement
+      // deliberately runs on a private one-connection client so it can still
+      // drain while the pool is closing -- reaching for the main pool here left
+      // a connection nothing closes, and a process that settles and exits hung
+      // until it was killed (observed as exit 143 in the two-process race test).
+      // Cached briefly because it is a catalogue read on a per-flush path.
+      if (!(await ledgerGuardOk(tx))) {
+        console.error('[requests] refusing to settle: the credit_ledger dedup guard is NOT enforcing, '
+          + `so this debit could apply again on replay (stream=${b.id}); not claiming, will retry`);
+        // Thrown, not returned: this is inside the settlement transaction, so
+        // throwing rolls back the claim with it and the buffer's per-stream
+        // retry keeps the pending batch. Returning would drop the requests.
+        throw new Error('requests: ledger dedup guard is not enforcing; refusing to debit');
+      }
       // `period` on the debit, not just on the accrual. The ledger row's
       // created_at is when the settlement RAN, which is not the period it pays
       // for: a request captured at 23:00 on the last day of a month and settled
@@ -108,11 +153,20 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
       // the new one. Without this stamp the reconciler compares an August
       // accrual against September ledger rows and calls correct billing
       // `ledger_mismatch`.
-      await useCredits({ orgId: b.org_id, amountMicros: micros, tx,
+      // THE THIRD SETTLEMENT PATH, and it had both of the defects the other two
+      // were just fixed for. It is easy to miss precisely because it compiles
+      // either way: ignoring a return value is not a type error.
+      //
+      // A replayed idempotency key applies NOTHING -- useCredits claims its
+      // ledger row with a targetless ON CONFLICT DO NOTHING -- so incrementing
+      // debited_micros regardless inflates the column documented as the cash
+      // truth, and reconcileAccruals then reports ledger_mismatch on correct
+      // data or hides a real over-debit behind the noise.
+      const res = await useCredits({ orgId: b.org_id, amountMicros: micros, tx,
         idempotencyKey: `requests:${b.id}:${claim.quantity}:${b.quantity}`,
         description: 'sandbox requests',
         metadata: { sandboxId: b.sandbox_id, quantity: delta, period } });
-      if (b.accumulators) await tx.execute(sql`UPDATE billing_usage_period_org
+      if (b.accumulators && res.applied) await tx.execute(sql`UPDATE billing_usage_period_org
         SET debited_micros = debited_micros + ${micros}, updated_at = now()
         WHERE org_id = ${b.org_id} AND period_start = ${period}::timestamptz`);
     }

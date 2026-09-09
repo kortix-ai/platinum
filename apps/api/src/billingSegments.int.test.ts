@@ -64,6 +64,13 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  // Billing config is GLOBAL, so a suite that flips a flag and walks away
+  // reconfigures whatever runs next. bill_storage left on here red-lined three
+  // billingSettlement.int assertions with fractional micros, because that suite
+  // reasonably assumes storage is off. Clear the rows this suite wrote rather
+  // than guessing at a prior value.
+  await pg`DELETE FROM app_config WHERE updated_by = 'segit-int-test'`;
+  await loadConfig();
   if (IDS.length > 0) {
     await pg`DELETE FROM billing_usage_segments    WHERE sandbox_id = ANY(${IDS})`;
     await pg`DELETE FROM sandbox_billing_watermark  WHERE sandbox_id = ANY(${IDS})`;
