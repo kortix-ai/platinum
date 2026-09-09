@@ -465,3 +465,109 @@ dbTest('a fence hit blocks the cutover and refuses the accumulators transition, 
   // record of a control plane that tried to take money it could not account for.
   expect((await fenceRows(id)).length).toBe(1);
 });
+
+// ── 7. the fence may not have an off switch that restore tooling flips ──────
+
+dbTest('the trigger is ENABLE ALWAYS, so session_replication_role=replica cannot skip it', async () => {
+  // THE CATALOG PROPERTY IS THE ASSERTION THAT MATTERS, and it is unconditional.
+  // CREATE TRIGGER yields tgenabled='O' (ORIGIN), and an ORIGIN trigger simply
+  // does not fire while session_replication_role='replica' -- the state that
+  // `pg_restore --disable-triggers` sets, that a logical replication apply
+  // worker runs under, and that restore runbooks reach for to make a reload
+  // finish. Those are precisely the paths that replay OLD writes, which is the
+  // thing this fence exists to catch.
+  const [t] = await pg!`
+    SELECT tgenabled FROM pg_trigger
+     WHERE tgname = 'trg_billing_refuse_unstamped_settlement' AND NOT tgisinternal` as any;
+  expect(t, 'the fence trigger must exist at all').toBeTruthy();
+  expect(String(t.tgenabled),
+    "tgenabled must be 'A' (ALWAYS). 'O' means a session setting turns the fence off "
+    + 'while the catalog check still reports it present -- the readiness gate would pass '
+    + 'over an inert fence.').toBe('A');
+
+  // AND THE BEHAVIOUR, when the role running the suite can actually set it.
+  // session_replication_role is superuser-only, so this half is conditional --
+  // but it is the half that proves the catalog flag means what it says.
+  const id = sbxId('replica');
+  await insertSandbox(id, new Date(Date.now() - 120_000));
+  await setBoundary(new Date(Date.now() - 60_000));
+  const before = await watermark(id);
+
+  let couldSetRole = true;
+  try {
+    await oldCp!.begin(async (tx: any) => {
+      await tx`SET LOCAL session_replication_role = 'replica'`;
+      await tx`
+        UPDATE sandbox_billing_watermark
+           SET billed_through = ${iso(new Date())}::timestamptz,
+               open_ver       = open_ver + 1,
+               updated_at     = now()
+         WHERE sandbox_id = ${id} AND billed_through = ${before.billed_txt}::timestamptz`;
+    });
+  } catch (e: any) {
+    if (!/permission denied to set parameter/i.test(String(e?.message))) throw e;
+    couldSetRole = false;
+  }
+
+  if (couldSetRole) {
+    const after = await watermark(id);
+    expect(after.billed_txt,
+      'in replica role an unstamped advance must STILL be refused -- an ORIGIN trigger '
+      + 'let this through and wrote no evidence at all').toBe(before.billed_txt);
+    expect((await fenceRows(id)).length, 'and it must still be recorded').toBe(1);
+  } else {
+    console.warn('[wfence] session_replication_role not settable by this role; '
+      + 'asserted the catalog property only');
+  }
+});
+
+// ── 8. and it may not refuse a writer that IS compatible ────────────────────
+
+dbTest('a compatible writer settling the same watermark twice in one transaction is not refused', async () => {
+  // THE DISCRIMINATOR IS A STAMP THAT MOVED, so the stamp has to be capable of
+  // moving twice in one transaction. now() is transaction_timestamp() and is
+  // identical for every statement in a transaction: the second settlement would
+  // write the value already sitting in the column, the WHEN clause's
+  // `IS NOT DISTINCT FROM` would read it as unchanged, and the fence would
+  // refuse a build that stamps perfectly well. Measured before the fix: the
+  // second UPDATE affected 0 rows, the storage watermark stayed put, and a
+  // false-positive evidence row landed -- which then blocks the cutover via
+  // cutoverBlockers, i.e. a correct fleet gates itself out of the transition.
+  //
+  // No caller settles one sandbox twice in a transaction today, so this was
+  // latent rather than live. The readiness probe makes it reachable on purpose,
+  // which is why it is a fixed defect and not a documented quirk.
+  const id = sbxId('twice');
+  await insertSandbox(id, new Date(Date.now() - 300_000));
+  await setBoundary(new Date(Date.now() - 240_000));
+  const before = await watermark(id);
+  const t1 = new Date(Date.now() - 120_000);
+  const t2 = new Date(Date.now() - 60_000);
+
+  await pg!.begin(async (tx: any) => {
+    await tx`
+      UPDATE sandbox_billing_watermark
+         SET billed_through = ${iso(t1)}::timestamptz,
+             seg_writer_at  = clock_timestamp(),
+             open_ver       = open_ver + 1,
+             updated_at     = now()
+       WHERE sandbox_id = ${id} AND billed_through = ${before.billed_txt}::timestamptz`;
+    await tx`
+      UPDATE sandbox_billing_watermark
+         SET storage_billed_through = ${iso(t2)}::timestamptz,
+             seg_writer_at          = clock_timestamp(),
+             open_ver               = open_ver + 1,
+             updated_at             = now()
+       WHERE sandbox_id = ${id} AND billed_through = ${iso(t1)}::timestamptz`;
+  });
+
+  const [after] = await pg!`
+    SELECT billed_through::text AS c, storage_billed_through::text AS s
+      FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any;
+  expect(new Date(after.c).getTime(), 'the compute arm must have advanced').toBe(t1.getTime());
+  expect(new Date(after.s).getTime(),
+    'and the STORAGE arm too -- this is the one the transaction-constant stamp froze')
+    .toBe(t2.getTime());
+  expect((await fenceRows(id)).length,
+    'a compatible writer must produce no evidence row; each one blocks the cutover').toBe(0);
+});
