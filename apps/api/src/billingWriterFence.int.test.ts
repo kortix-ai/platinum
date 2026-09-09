@@ -44,7 +44,9 @@ import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { setConfig, loadConfig, K, WRITER_FENCE_WINDOW_MS } from './config';
 import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
-import { cutoverBlockers, writerFenceHits } from './billingCutover';
+import { cutoverBlockers, writerFenceHits, boundarySentinelScan } from './billingCutover';
+import { fenceArmed } from './accumulatorsReadiness';
+import { db } from './db/client';
 import { url } from './db/client';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -648,4 +650,66 @@ dbTest('accumulators is refused while the compact-read boundary is still in the 
     await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR);
     await loadConfig();
   }
+});
+
+// ── 11. the negative control: remove the fence and everything must notice ───
+
+dbTest('with the fence disabled the hole is real again, the sentinel says so, and activation is refused', async () => {
+  // THE TEST THAT KEEPS THE OTHER TEN HONEST. Every case above asserts that an
+  // unstamped settlement is refused. None of them proves the refusal comes from
+  // the fence rather than from some unrelated property of the fixture -- and a
+  // suite that would stay green after the safety mechanism was deleted is worse
+  // than no suite, because it certifies the deletion.
+  //
+  // So: turn the fence off, show the damage is real, show every detector reports
+  // it, and put it back.
+  const id = sbxId('nofence');
+  await insertSandbox(id, new Date(Date.now() - 600_000));
+  await setBoundary(new Date(Date.now() - 300_000));
+  const before = await watermark(id);
+
+  try {
+    await pg!`ALTER TABLE sandbox_billing_watermark
+                DISABLE TRIGGER trg_billing_refuse_unstamped_settlement`;
+
+    // 1. THE HOLE IS REAL. Without the fence the unstamped advance succeeds:
+    //    the watermark moves, the wallet would be debited, and there is no
+    //    evidence anywhere. This is the outcome the whole change exists to stop.
+    expect(await oldBuildSettlement(id, new Date(), before.billed_txt),
+      'with the fence off an unstamped settlement must SUCCEED -- if it does not, '
+      + 'the other cases are proving something other than the fence').toBe(1);
+    const moved = await watermark(id);
+    expect(moved.billed_txt, 'and the watermark moves').not.toBe(before.billed_txt);
+    expect((await fenceRows(id)).length, 'recording nothing at all').toBe(0);
+
+    // 2. THE DETECTOR NOTICES ITS OWN ABSENCE. writer_fenced cannot: a fence
+    //    that is off refuses nothing, so it reads zero exactly when it matters.
+    const armed = await fenceArmed(db);
+    expect(armed.ok, 'the catalog check must fail on a DISABLEd trigger').toBe(false);
+    expect(armed.detail, 'and say what to run').toContain('ENABLE ALWAYS');
+
+    const report = await boundarySentinelScan();
+    const missing = report.findings.find((f: any) => f.code === 'fence_missing');
+    expect(missing, `the sentinel must raise fence_missing; findings were: `
+      + `${report.findings.map((f: any) => f.code).join(', ') || 'none'}`).toBeTruthy();
+
+    // 3. AND THE TRANSITION IS REFUSED. Activating accumulators with no fence is
+    //    the exact combination the readiness gate exists to prevent.
+    await expect(setConfig(K.BILLING_WRITE_MODE, 'accumulators', ACTOR))
+      .rejects.toThrow(/fence_armed/);
+  } finally {
+    await pg!`ALTER TABLE sandbox_billing_watermark
+                ENABLE ALWAYS TRIGGER trg_billing_refuse_unstamped_settlement`;
+    await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR);
+    await loadConfig();
+  }
+
+  // AND IT IS BACK. Restoring must restore the behaviour, not merely the row in
+  // pg_trigger -- ENABLE ALWAYS, not ENABLE, or a restore would silence it again.
+  const [t] = await pg!`SELECT tgenabled FROM pg_trigger
+                         WHERE tgname = 'trg_billing_refuse_unstamped_settlement'` as any;
+  expect(String(t.tgenabled)).toBe('A');
+  const now2 = await watermark(id);
+  expect(await oldBuildSettlement(id, new Date(), now2.billed_txt),
+    'and an unstamped settlement is refused once more').toBe(0);
 });

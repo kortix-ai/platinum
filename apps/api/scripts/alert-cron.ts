@@ -229,6 +229,7 @@ export interface Metrics {
    *  than inferred from what it left behind. The only one of these four that can
    *  see an 'accumulators'-mode offender, which leaves nothing behind at all. */
   writerFenceHits: number;
+  fenceMissing: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1043,10 +1044,30 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['writerFenceHits', sql`
       SELECT count(*)::int AS n FROM billing_writer_fence_hits
        WHERE refused_at > now() - interval '30 minutes'`],
+    // THE FENCE ITSELF, and only once the boundary is set -- below it an
+    // unstamped writer is legitimate, so a missing fence is not a finding and
+    // every pre-cutover fleet and dev database would page forever.
+    //
+    // Counts the ways the fence is NOT usable, so 0 is healthy like every other
+    // metric here. Migrations run as the app role, which means that role can DROP
+    // or DISABLE the trigger and a drizzle-kit push from an older checkout would
+    // drop the evidence table underneath it. The readiness gate checks this once,
+    // at activation; after that nothing did.
+    ['fenceMissing', sql`
+      SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM app_config
+                                     WHERE key = 'billing.compact_read_from'
+                                       AND btrim(btrim(coalesce(value #>> '{}', ''), '"')) <> '')
+                   THEN 0
+                   WHEN NOT EXISTS (SELECT 1 FROM pg_trigger
+                                     WHERE tgname = 'trg_billing_refuse_unstamped_settlement'
+                                       AND tgrelid = 'sandbox_billing_watermark'::regclass
+                                       AND NOT tgisinternal
+                                       AND tgenabled = 'A')
+                   THEN 1 ELSE 0 END)::int AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1330,6 +1351,18 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + ` In 'accumulators' mode that process would debit wallets while recording the interval neither as a raw row nor as a segment, which no other check can see:`
         + ` it leaves nothing behind to be found. The intervals are retained (the watermark stays open and the next compatible settlement bills them in full), so this is not lost revenue — it is an incompatible build that must be drained.`
         + ` Name it: SELECT application, client_addr, backend_pid, count(*), max(refused_at) FROM billing_writer_fence_hits WHERE refused_at > now() - interval '30 minutes' GROUP BY 1,2,3 ORDER BY 4 DESC;` });
+  // NOT A COUNT OF ANYTHING GOING WRONG -- a count of the thing that would tell
+  // us. Above the boundary the fence is the only check that can see an
+  // 'accumulators'-mode offender, because that offender leaves nothing behind for
+  // the other checks to find. So its absence is silent by construction:
+  // billing_writer_fenced stays at zero precisely because nothing is refusing.
+  if (m.fenceMissing > 0)
+    alerts.push({ key: 'billing_fence_missing', severity: 'critical', count: m.fenceMissing,
+      message: `the database billing writer fence is MISSING, DISABLED or not ENABLE ALWAYS while the compact-read boundary is set`
+        + ` — the one check that can see a control plane advancing the billing watermark without writing a segment is not there.`
+        + ` billing_writer_fenced will read zero for as long as this lasts, because a fence that does not exist refuses nothing.`
+        + ` Restore it: bun run db:migrate (migrations 0082-0084), then verify:`
+        + ` SELECT tgname, tgenabled FROM pg_trigger WHERE tgname = 'trg_billing_refuse_unstamped_settlement'; -- expect tgenabled = 'A'` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });

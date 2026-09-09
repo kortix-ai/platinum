@@ -106,7 +106,7 @@ async function boundaryReached(ex: Ex, boundary: string): Promise<ReadinessCheck
  * us, because we are not in replica role. tgenabled is the only way to see that
  * a restore or a replication apply worker would skip it.
  */
-async function fenceArmed(ex: Ex): Promise<ReadinessCheck> {
+export async function fenceArmed(ex: Ex): Promise<ReadinessCheck> {
   const rows = await ex.execute(sql`
     SELECT t.tgenabled::text AS enabled,
            (t.tgtype & 2) <> 0 AS is_before,
