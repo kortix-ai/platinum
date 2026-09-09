@@ -4180,6 +4180,13 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 // older control plane must never block the dialog — it degrades to "unavailable".
 const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
 const KEY_AUTO_TOPUP = 'flags.auto_topup';
+const KEY_BILLING_WRITE_MODE = 'billing.write_mode';
+const BILLING_WRITE_MODES = {
+  disabled: 'Stop usage metering. Time while disabled is not billed on resume.',
+  events: 'Record usage in per-minute billing events.',
+  dual: 'Write both billing events and accumulators for reconciliation.',
+  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read cutover.',
+};
 const fetchBlastRadius = async (token) => {
   try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
   catch (e) { return { _err: String(e?.message || e) || 'unavailable' }; }
@@ -4263,15 +4270,20 @@ const ConfigView = ({ token }) => {
     // category === 'pricing', so flags.billing_enforced (category 'flags') was
     // one unconfirmed click away from enforcing real money fleet-wide.
     const key = item.key;
+    const modeChange = key === KEY_BILLING_WRITE_MODE;
+    if (modeChange && !Object.hasOwn(BILLING_WRITE_MODES, value)) return;
     const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
     const moneyish = item.category === 'pricing' || item.category === 'billing'
-      || /^flags\.(bill|auto_topup)/.test(key) || hardGate;
+      || /^flags\.(bill|auto_topup)/.test(key) || hardGate || modeChange;
     if (moneyish) {
       const on = value === true;
       let title = 'Change billing config?';
       let body = `Set ${key} = ${shortJson(value)}`;
       let tone = 'warn';
-      if (item.category === 'pricing') {
+      if (modeChange) {
+        title = 'Change metering mode?';
+        body = `Change ${item.value} → ${value}.\n\n${BILLING_WRITE_MODES[value]}\n\nApplies fleet-wide. Server cutover checks still apply.`;
+      } else if (item.category === 'pricing') {
         title = 'Change pricing config?';
         body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
       } else if (key === KEY_BILLING_ENFORCED) {
@@ -4313,7 +4325,7 @@ const ConfigView = ({ token }) => {
       const ok = await uiConfirm({
         title, subtitle: key, body, tone,
         confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
-        requireType: hardGate ? (on ? 'enable' : 'disable') : undefined,
+        requireType: modeChange ? value : hardGate ? (on ? 'enable' : 'disable') : undefined,
       });
       if (!ok) return;
     }
@@ -4331,7 +4343,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?` + (item.key === KEY_BILLING_WRITE_MODE ? `\n\nChange ${item.value} → ${item.default}. ${BILLING_WRITE_MODES[item.default] || ''} Applies fleet-wide. Server cutover checks still apply.` : ''), confirmLabel: 'Revert', tone: 'warn', requireType: item.key === KEY_BILLING_WRITE_MODE ? String(item.default) : undefined }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -4418,7 +4430,22 @@ const ConfigView = ({ token }) => {
                     <div class="text-zinc-600 text-[11px]">${item.description}</div>
                   </td>
                   <td class="px-3 py-2">
-                    ${item.type === 'boolean'
+                    ${item.key === KEY_BILLING_WRITE_MODE
+                      ? html`<div class="flex flex-col gap-2" style=${{ minWidth: '16rem' }}>
+                          <div class="flex items-center gap-2">
+                            <${PlatinumSelect} aria-label="Billing write mode" className="input font-mono" style=${{ width: '16rem' }}
+                              value=${cur ?? ''} disabled=${busy === item.key}
+                              onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}>
+                              ${!Object.hasOwn(BILLING_WRITE_MODES, cur) && html`<option value=${cur ?? ''} disabled>${cur || 'Unknown mode'}</option>`}
+                              ${Object.keys(BILLING_WRITE_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
+                            <//>
+                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!changed || cur === item.value || !Object.hasOwn(BILLING_WRITE_MODES, cur) || busy === item.key}
+                              onClick=${() => put(item, String(cur))}>save</button>
+                          </div>
+                          <div class="text-[11px] text-zinc-500">${BILLING_WRITE_MODES[cur] || 'Select a supported metering mode.'}</div>
+                        </div>`
+                      : item.type === 'boolean'
                       ? html`<button
                           class=${'badge ' + (cur ? 'b-run' : 'b-mut')}
                           style=${{ cursor: 'pointer', opacity: busy === item.key ? 0.5 : 1 }}
