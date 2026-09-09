@@ -30,6 +30,14 @@ export const HOT_TABLES = new Set([
   'webhook_deliveries', // one row per delivery attempt, plus retries
   'credit_ledger', // one row per billing draw
   'billing_request_watermarks', // one upsert per settled request stream, every flush tick
+  // Every settlement UPDATEs this row, in every write mode — the hottest row in
+  // the billing system. Measured at 8.4% HOT before its fillfactor was set. Any
+  // future index on it must be built CONCURRENTLY from the hand lane, and no
+  // index may ever cover a column a settlement writes (see the table comment).
+  'sandbox_billing_watermark',
+  // One upsert per (org|user, period) per settlement batch.
+  'billing_usage_period_org',
+  'billing_usage_period_user',
   'bauth_session', // written on every sign-in and session refresh
 ]);
 
