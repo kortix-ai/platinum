@@ -14,6 +14,7 @@ import {
 } from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
+import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
@@ -27,7 +28,8 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
+import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
+import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -36,8 +38,11 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
+import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
+import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
+import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
@@ -299,8 +304,18 @@ const RenameBody = z.object({
   ),
 });
 
+/**
+ * A create body that lists ports under any name but `expose` is refused with
+ * this, because the alternative is a sandbox that silently has none.
+ */
+const PORTS_ALIAS_MSG =
+  'ports are exposed with `expose: [{ port, public }]` on create (or POST /v1/sandboxes/:id/expose afterwards); '
+  + '`exposed_ports` is the READ-ONLY field on a sandbox row and is not accepted here';
+
 const CreateBody = z.object({
   template: z.string().optional(),
+  // A cell's Worker: one plain path segment, its folder under the org prefix.
+  worker: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, 'a worker name is 1-63 of [a-z0-9-], not starting with -').optional(),
   templateID: z.string().optional(),
   // Optional display name. Absent/blank → the sandbox id is shown instead.
   name: z.preprocess(
@@ -389,6 +404,18 @@ const CreateBody = z.object({
     public:      z.boolean().default(false),
     ttl_seconds: z.number().int().positive().max(31536000).optional(),
   })).max(8).optional(),
+  // A CREATE THAT NAMES PORTS THE WRONG WAY IS A 400, NOT A SHRUG. The field a
+  // caller READS BACK on every sandbox row is `exposed_ports`, so that is what
+  // they send on the next create — and zod, non-strict, dropped it in silence.
+  // The sandbox then came up with no ports at all and the failure surfaced much
+  // later, from a different component, as an edge page reading
+  // `port-not-exposed`. Measured 2026-09-06 while timing cells on dev: every
+  // request to a freshly created cell 404'd for ~40 minutes of measurement
+  // before the create body turned out to be the cause. Naming the right field
+  // costs one line here and saves that hunt.
+  exposed_ports: z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  exposedPorts:  z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  ports:         z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
   // Network policy at create time. Deliberately NOT a post-create step: the
   // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
   // created with a locked-down policy never has a route out — not even for the
@@ -1612,7 +1639,12 @@ function manifestsConflict(current: VolumeAttachmentManifestEntry[], target: Vol
 // to find internal_ip + assert state=running; under burst that's a DB roundtrip
 // per request. 1 s TTL is short enough that state changes (stop/start/delete)
 // surface within a second across all clients.
-type CacheEntry = { row: any; expires: number };
+// The row type, not `any`. A cache entry typed loosely makes every consumer of
+// loadSbxCached untyped too — which is how the capability gate came to read
+// `(sbx as any).runtime`, where a typo would have passed undefined and the gate
+// would have read that as microVM and never fired.
+type SandboxRow = typeof sandboxes.$inferSelect;
+type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
 
@@ -1715,6 +1747,32 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
+}
+
+// The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
+// this router happens to be mounted. Derived from the matched :id rather than
+// by counting leading segments, so a mount-point change cannot silently stop
+// every pattern from matching — which would disable the gate with no error
+// anywhere.
+//
+// `c.req.path`, NOT `new URL(c.req.url).pathname`, AND THAT IS A BUG FIX.
+//
+// The two differ by percent-encoding, and Hono routes on the DECODED one. So
+// `POST /v1/sandboxes/sbx_X/%65xec` reaches the /exec handler while the raw
+// pathname still reads `%65xec`, which no pattern in GATED_ROUTES matches —
+// the gate simply did not fire. One encoded character in a route name was
+// enough to walk past it. Measured, not theorised:
+//
+//   /sbx_A/exec      routed to exec   pathname /sbx_A/exec     gate fires
+//   /sbx_A/%65xec    routed to exec   pathname /sbx_A/%65xec   gate SILENT
+//
+// c.req.path is the string Hono itself matched against, so the gate and the
+// router can no longer disagree about which route this is.
+export function gatePathOf(c: any): string {
+  const id = c.req.param('id');
+  const full: string = c.req.path;
+  const i = id ? full.indexOf('/' + id) : -1;
+  return i >= 0 ? full.slice(i) : full;
 }
 
 async function loadSbxCached(c: any) {
@@ -2074,6 +2132,31 @@ function assertAttachSetPlaceable(
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
+  // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
+  // /exec on a cell, which is not a shell, would otherwise run an arbitrary
+  // command inside a guest whose only tenant-facing surface is HTTP. (The guest
+  // does run invm-agent — every rootfs gets one — which is what lets /:id/logs
+  // below read a fixed file without being /exec.) See src/runtimeGate.ts.
+  //
+  // ONE middleware rather than fifteen route edits, because the route that gets
+  // forgotten is the one that hangs. It costs no extra database read: it goes
+  // through loadSbxCached, whose entry the route then reuses.
+  //
+  // Inert today — every sandbox is a microVM and a microVM supports all of it —
+  // so this cannot change any existing behaviour. A test asserts that.
+  .use('/:id/*', async (c, next) => {
+    const path = gatePathOf(c);
+    // Cheap first: most requests are to ungated paths and never touch the DB.
+    if (!requiredCapability(path)) return next();
+    const { sbx } = await loadSbxCached(c);
+    // Absent or deleted rows are the routes' own 404 to give, with their own
+    // wording. This gate only speaks about runtimes.
+    if (!sbx) return next();
+    const refusal = runtimeRefusal(path, sbx.runtime);
+    if (refusal) return c.json(refusal.body, refusal.status);
+    return next();
+  })
+
   .post('/', async (c) => {
     const auth = c.get('auth');
     // Operator kill-switch (admin config flags.sandbox_creation_enabled).
@@ -2322,6 +2405,64 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!runtimeAvailable(runtime)) {
       return c.json({ error: `runtime '${runtime}' is registered but not yet supported`, code: 'runtime_not_implemented' }, 501);
     }
+    // A CELL BELONGS TO A WORKER. Its storage is the worker's folder under the
+    // org prefix (#825); without one it lands at the org ROOT and shares
+    // deploy/current.json and every Durable Object with any other worker-less
+    // cell in the org — the pre-#825 world, and a cell the Workers page cannot
+    // even list. Malformed regardless of environment, so refused before the
+    // operator gate below (found 2026-09-05: `worker` was optional).
+    if (storageIsHostManaged(runtime) && typeof raw.worker !== 'string') {
+      return c.json({ error: `runtime '${runtime}' needs a worker: pass "worker" — the folder its state lives in, 1-63 of [a-z0-9-]`, code: 'worker_required', runtime }, 400);
+    }
+    // OPERATOR GATE, default OFF, and it is what makes a deploy of this runtime
+    // inert rather than live.
+    //
+    // `cell` is status:'available' in the registry and every host with PT_S3_*
+    // advertises the `isolate` runner, so nothing else stands between a deploy
+    // and a creatable cell except the absence of a template named pt-celld —
+    // which is an accident, not a decision. This is the decision.
+    //
+    // Admins are NOT exempt: the point is that the runtime has not been
+    // validated on a real host, and that is as true for an admin's sandbox as
+    // for anyone's.
+    if (storageIsHostManaged(runtime) && !cfgBool(K.CELL_RUNTIME)) {
+      return c.json({
+        error: `runtime '${runtime}' is not enabled in this environment`,
+        code: 'runtime_not_enabled',
+      }, 501);
+    }
+    // A Worker is a folder under the org's storage prefix; only a runtime whose
+    // storage the host manages has one. Refused by name for anything else.
+    const worker: string | null = typeof raw.worker === 'string' ? raw.worker : null;
+    if (worker !== null && !storageIsHostManaged(runtime)) {
+      return c.json({ error: `worker is only meaningful for runtimes that manage their own storage; runtime '${runtime}' does not`, code: 'worker_requires_cell', runtime }, 400);
+    }
+    // A runtime whose storage the HOST manages will not take storage settings
+    // from the caller. Not a style rule: the runner reads its configuration
+    // from the environment, so one of these entries is an instruction to ignore
+    // the on-host gateway that scopes it to this org's prefix — either by
+    // supplying a different credential or, worse, by moving the endpoint so the
+    // request never reaches the gateway at all. See src/cellStorage.ts.
+    //
+    // The host-agent applies the managed values last and wins regardless. This
+    // refusal exists so the caller is TOLD, rather than having their value
+    // silently discarded and wondering why their bucket is empty.
+    const rejectedEnv = rejectedCellEnvKeys(runtime, raw.envVars);
+    if (rejectedEnv.length) {
+      return c.json({
+        error: `runtime '${runtime}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
+        code: 'runtime_manages_storage',
+        keys: rejectedEnv,
+      }, 400);
+    }
+
+    // Capabilities decided at CREATE rather than on a later route. Placed here
+    // deliberately: before the inline-image build, which is real work — minutes
+    // of it — that was previously done and then thrown away by the template
+    // allowlist, with an error about templates rather than about the image the
+    // caller asked for.
+    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
+    if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
     // Inline-image flow: build (or cache-hit) the template first, then fall
     // through to the normal sandbox-create path with the resolved template_id.
@@ -2371,6 +2512,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
+    }
+    // A cell's RUNTIME declares a contract — a celld node, listening,
+    // replicating to the bucket the host points it at — and the TEMPLATE is
+    // what provides the binary that honours it. Nothing ties the two together
+    // automatically, so `runtime: 'cell'` on a plain Ubuntu image would boot a
+    // microVM running no celld at all, and every capability the registry
+    // advertises for a cell becomes a lie the API is telling on its behalf.
+    //
+    // Refused here rather than left to fail later, because the later failure is
+    // the quiet kind: the box boots, reports running, and answers nothing on its
+    // port. See cellTemplateRefusal in src/cellStorage.ts.
+    const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
+    if (tplRefusal) {
+      return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
     }
     // Parent resolution. The parent must be a live sandbox the CALLER can see,
     // which is what keeps a subtree inside one tenant: we match on org_id here
@@ -2829,7 +2984,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const placement = pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-            gpus: body.gpus, minSecretPolicyV,
+            gpus: body.gpus, minSecretPolicyV, runtime,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
@@ -2838,7 +2993,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
-            preferSnapshotName, minSecretPolicyV,
+            preferSnapshotName, minSecretPolicyV, runtime,
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
@@ -2909,6 +3064,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: placement.hostId,
         region: sbxRegion,
         runtime,
+        worker,
         state: 'provisioning',
         cpu: body.cpu,
         ramMb: body.ram_mb,
@@ -3158,8 +3314,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
+              runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}) }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+              // Which backend to run, and whose prefix its storage belongs to.
+              // The host mints this sandbox's gateway credential from the ORG —
+              // never from anything the guest can influence — which is the same
+              // split the peer allowlist uses: the CP decides identity, the host
+              // enforces it, the guest is never asked. Additive on the wire; an
+              // agent that predates the field ignores it and boots a microVM,
+              // which is what every row is today.
+              runtime, orgId: auth.orgId, worker: worker ?? undefined,
               // Applied to the TAP before the VM starts — see startVM in the
               // host-agent. A failure there fails the START rather than
               // downgrading to open egress.
@@ -3210,7 +3375,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // which is why the key INSERT sits adjacent to the sandbox INSERT (the
       // window stays minimal) and why it degrades to a retry, not a 500:
       // withRetry retries 40P01, and a 23505 on this index surfaces here.
-      if (idemKey && e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '') === 'sbx_idem_org_actor_key_uniq') {
+      if (idemKey && isUniqueViolation(e) && pgConstraintName(e) === 'sbx_idem_org_actor_key_uniq') {
         const [k] = await db.select().from(sandboxIdempotencyKeys).where(and(
           eq(sandboxIdempotencyKeys.orgId, auth.orgId),
           eq(sandboxIdempotencyKeys.actorKey, actorKey),
@@ -3227,7 +3392,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // admin path skips the per-org advisory lock, so two concurrent admin
       // spawns with the same name can both pass the pre-check and collide on
       // the partial unique index. Surface that as a clean 409, not a 500.
-      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+      if (isUniqueViolation(e) && !!pgConstraintName(e)?.includes('org_name')) {
         return c.json({ error: `name '${raw.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: raw.name }, 409);
       }
       // A vsock-cid collision that survived every in-tx retry means the host is
@@ -3448,6 +3613,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     const stateFilter = c.req.query('state');
+    // ?runtime=cell — the dashboard's runtime filter and the SDKs' list(). A
+    // value the registry does not know is refused rather than matched against
+    // nothing: an empty page for a typo looks exactly like "no cells", and that
+    // is the question the caller was asking.
+    const runtimeFilter = c.req.query('runtime');
+    if (runtimeFilter !== undefined && !knownRuntime(runtimeFilter)) {
+      return c.json({ error: `unknown runtime '${runtimeFilter}'`, known: Object.keys(RUNTIMES) }, 400);
+    }
+    const workerFilter = c.req.query('worker');
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
@@ -3488,6 +3662,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       scopeFilter,
       parentFilter,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
+      runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
+      workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
@@ -3546,7 +3722,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // statement, and an ordinary user delete stays invisible here just as it stays
   // unrestorable there. loadSbx is org-scoped, so this never crosses a tenant.
   .get('/:id', async (c) => {
-    const { sbx } = await loadSbx(c);
+    // THE HOST EDGE MAY READ WHAT IT HOSTS — the counterpart of /resume below.
+    // After firing a wake it polls this route until state=running with an
+    // internal_ip; a host key sees exactly the sandboxes placed on its own
+    // host (the ones whose requests reach that edge) and nothing else.
+    const hostAuth = c.get('auth');
+    const { sbx } = hostAuth?.role === 'host'
+      ? { sbx: (await db.select().from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
+      : await loadSbx(c);
     if (sbx?.deletedAt) {
       if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
         return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -3611,7 +3794,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
       // lock on this path): the partial unique index turns a collision into a
       // 23505, which we surface as a clean 409 instead of a 500.
-      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+      if (isUniqueViolation(e) && !!pgConstraintName(e)?.includes('org_name')) {
         return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
       }
       throw e;
@@ -3705,6 +3888,66 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
     await audit(auth, 'sandbox.exec', id, c);
     return c.json({ result: cmd.result, error: cmd.errorMessage });
+  })
+
+  // ── guest logs ─────────────────────────────────────────────────────────
+  //
+  //   GET /:id/logs?source=<name>&tail=N
+  //
+  // Tails a log file the PLATFORM knows about inside the guest — the table is
+  // src/sandboxLogs.ts, keyed by runtime. For a cell that is celld's own log
+  // (`celld`, the file the Worker's runtime writes) and the boot supervisor's
+  // (`boot`); for a microVM it is pt-app's (`app`).
+  //
+  // This is not /exec with a fixed command, and it is deliberately NOT gated on
+  // the exec capability: a cell declares exec:false because "a cell is not a
+  // shell", yet the one time a cell was `running` and answering 502 for 95
+  // minutes (dev, 2026-09-05) the only explanation was in its guest log, which
+  // nothing could read without stopping it and loop-mounting the rootfs on the
+  // host. The caller names a source; the path, the command and the ceiling are
+  // ours. Every guest runs invm-agent whatever its runtime (template-from-docker
+  // injects it into every rootfs), so the transport is the vsock exec the files
+  // routes already use.
+  //
+  // Not bumpActivity: reading a log is observation, and a dashboard polling this
+  // must not keep an idle cell awake.
+  .get('/:id/logs', async (c) => {
+    const { sbx, auth, id } = await loadSbxCached(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const resolved = resolveLogSource(sbx.runtime, c.req.query('source'));
+    if (!resolved.ok) {
+      if (resolved.reason === 'unsupported_runtime') {
+        return err(c, 501, 'runtime_capability_unsupported',
+          `runtime '${resolved.runtime}' has no guest log this route knows how to read`,
+          { runtime: resolved.runtime, capability: 'logs', sources: [] });
+      }
+      return err(c, 400, 'bad_request',
+        `unknown log source for runtime '${resolved.runtime}'; one of: ${resolved.sources.join(', ')}`,
+        { sources: resolved.sources });
+    }
+    const tail = parseTailQuery(c.req.query('tail'));
+    if (tail === null) return err(c, 400, 'bad_request', `tail must be an integer between 1 and ${MAX_TAIL}`);
+    // A stopped sandbox's log is on its disk and nothing in the guest can read
+    // it. For a cell, start is a cold boot of ~2 s and both files are opened for
+    // APPEND by celld-boot.sh, so the history survives the restart.
+    if (sbx.state !== 'running') {
+      return err(c, 409, 'sandbox_not_running', 'sandbox not running — start it to read its guest logs', { state: sbx.state });
+    }
+    if (execFlood(id, auth)) return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox');
+
+    let r: Awaited<ReturnType<typeof execInvm>>;
+    try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
+    catch (e: any) { return guestTransportError(c, e); }
+    const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
+    if (r.exit_code === LOG_MISSING_EXIT) {
+      return c.json({ ...base, exists: false, lines: [], truncated: false });
+    }
+    if (!r.ok || (r.exit_code ?? 0) !== 0) {
+      return err(c, 502, 'guest_command_failed',
+        `could not read ${resolved.path} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr ?? r.error ?? '').trim().slice(0, 300)}`);
+    }
+    const { lines, truncated } = parseLogTail(r.stdout ?? '', tail);
+    return c.json({ ...base, exists: true, lines, truncated });
   })
 
   // ── managed processes ──────────────────────────────────────────────────
@@ -4810,6 +5053,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sched = await schedule({
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
       gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: sbx.runtime,
       family, minSecretPolicyV,
       requiredSharedVolumeFingerprint,
       requiredJuicefsVolumeFingerprint,
@@ -4875,12 +5120,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Re-open billing in the same transaction as resurrection. There is
         // never a committed live sandbox without a live billing watermark.
         if (undelete) {
+          // ONE snapshot for this undelete, used for both the open_ver bump
+          // and the segment close below.
+          const accWrite = billingSinks().accumulators;
+          const accSet = accWrite ? sqlExpr`, open_ver = open_ver + 1` : sqlExpr``;
           await tx.execute(sqlExpr`
             UPDATE sandbox_billing_watermark
                SET finalized_at = NULL, billed_through = now(),
-                   storage_billed_through = now(), updated_at = now()
+                   storage_billed_through = now(), updated_at = now()${accSet}
              WHERE sandbox_id = ${id} AND finalized_at IS NOT NULL
           `);
+          // Defence in depth, not the primary fence: a terminal flush normally
+          // leaves nothing open, so this is for whatever left a segment open
+          // anyway (a crash between the flush and the tombstone, a bug). The
+          // open_ver bump above already fences any in-flight settlement that
+          // read the old anchors; closing here stops a stray segment from
+          // being extended by the FIRST settlement after resurrection, whose
+          // base is the new anchor and has nothing to do with wherever that
+          // segment's own started_at was.
+          if (accWrite) {
+            await closeOpenSegments(tx, 'reanchor', { sandboxIds: [id] });
+          }
         }
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
@@ -4914,7 +5174,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // without this it would surface as a 500 on a recovery request. The
       // UPDATE is one statement, so it rolls back whole: the row stays a
       // tombstone and stays recoverable once the live holder is renamed.
-      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+      if (isUniqueViolation(e) && !!pgConstraintName(e)?.includes('org_name')) {
         return c.json({
           error: `name '${sbx.name}' is in use by a live sandbox — rename it, then retry the restore`,
           code: 'name_taken', name: sbx.name,
@@ -5097,6 +5357,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
+              // Re-place onto a host that can RUN this backend, not merely fit it.
+              runtime: sbx.runtime,
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV,
@@ -5272,6 +5534,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            // Re-place onto a host that can RUN this backend, not merely fit it.
+            runtime: sbx.runtime,
             family: origHost?.family || null,
             minSecretPolicyV,
             requiredSharedVolumeFingerprint,
@@ -5492,7 +5756,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: fresh!.hostId!,
         sandboxId: id,
         op: 'sandbox.start',
-        payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+        // runtime/orgId for the same reason sandbox.create carries them: a host
+        // that never held this sandbox has no storage identity for it and no
+        // marker to recover one from. Without these a cell resumed anywhere but
+        // its original host boots with that host's credential and 403s on every
+        // storage request. Absent on an older agent, which ignores them.
+        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                   ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       });
     } catch (e: any) {
       // Both branches own exactly one reservation here: schedule() for a move,
@@ -5629,6 +5899,43 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // failure, release the new reservation and revert the row to its prior size
     // + 'stopped' so the sandbox is exactly as it was before /resize.
     try {
+      // SETTLE AT THE OLD SHAPE FIRST.
+      //
+      // The UPDATE below rewrites cpu/ram_mb/disk_gb IN PLACE, and the meter
+      // prices an interval from the row as it reads it — so up to MAX_SAMPLE_SECS
+      // of storage that was accrued on the OLD disk would be priced at the new
+      // one on the next sample. disk_gb can only grow (the shrink is refused
+      // above), so that error only ever went one way: the customer overpaid.
+      //
+      // computeUntil is false and not a judgement call: /resize accepts only a
+      // stopped or failed-start box and the claim above has already moved it to
+      // 'starting', none of which is a compute state. This is a storage-only
+      // flush, closing the old-shape storage segment at the old price.
+      try {
+        const flush = await finalizeInterval({
+          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+          endAt: new Date(),
+          computeUntil: false,
+          terminal: false,
+        });
+        // A deferral leaves the OLD-shape storage unsettled while the UPDATE
+        // below rewrites disk_gb, so those seconds re-price at the new disk on
+        // the next flush — the very over-bill this call exists to prevent, and
+        // silent until now.
+        if (flush.deferred) {
+          noteDeferredSettlement(id, 'resize');
+        } else if (flush.billed) {
+          console.log(`[billing] resize flush ${id} storage=${flush.storageSecs}s at ${sbx.diskGb}g ` +
+                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+        }
+      } catch (e: any) {
+        // Non-fatal: a resize that cannot be metered must still resize. The
+        // watermark rolled back with the failure, so the interval stays open and
+        // will be settled at the NEW disk_gb — an over-bill bounded by one
+        // sample window, which is the pre-existing behaviour, not a new one.
+        console.error(`[billing] resize flush FAILED for ${id} — old-shape storage will re-price: ${e?.message ?? e}`);
+      }
       // Persist the new size AND stash the prior size under metadata.resize_prev.
       // If the cold boot fails, the heartbeat completion handler reads this to
       // revert the sandbox to its old size + 'stopped' (recoverable) instead of
@@ -6074,6 +6381,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
                      kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
         }, tx);
+        // The billing anchor, in the SAME transaction as the child row — the
+        // pattern POST /v1/sandboxes was already moved to. After the commit it
+        // was a window: the sampler INNER JOINs this table, so a crash or a DB
+        // blip between the commit and the call minted a RUNNING clone billing $0
+        // until the reconciler's repair sweep adopted it at now(), forfeiting
+        // everything it had run. The error was swallowed by a .catch, so nothing
+        // even said so.
+        await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6089,10 +6404,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // "emitCreate always writes a row" comment in billing.ts was false for two
     // production paths.
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    // Awaited, so the billing anchor exists before the caller can act on the
-    // already-atomically-admitted clone. A billing failure remains non-fatal;
-    // the billing reconciler adopts the sandbox from its committed row.
-    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
       ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
@@ -6282,6 +6593,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
                      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath },
         }, tx);
+        // Same commit as the child row — see the clone route above for why the
+        // post-commit call was a $0-billing window rather than a tidiness point.
+        await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6293,7 +6607,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     wakeHost(sbx.hostId!);
     await audit(auth, 'sandbox.fork', newId, c);
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0,
                     ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
@@ -6396,7 +6709,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/resume', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const { sbx } = await loadSbx(c);
+    // THE HOST EDGE MAY WAKE WHAT IT HOSTS. A host key is confined to
+    // /internal/hosts/<itself>/… everywhere else (hostConfinement.ts); here it
+    // may resume exactly the sandboxes placed on its own host — the ones the
+    // edge on that host receives requests for, and the ones that key already
+    // controls outright. Any other sandbox is not found, as for a stranger.
+    const sbx = auth?.role === 'host'
+      ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
+      : (await loadSbx(c)).sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
@@ -6461,6 +6781,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            // Re-place onto a host that can RUN this backend, not merely fit it.
+            runtime: sbx.runtime,
             family, minSecretPolicyV,
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
@@ -6650,6 +6972,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             const placement = await scheduleOnHost(replicas[0].hostId, {
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0, minSecretPolicyV,
+              // A warm replica is still a NAMED host that has to be able to run
+              // this backend. The replica was chosen for its warm rootfs, which
+              // says nothing about which runners the host advertises.
+              runtime: sbx.runtime,
               requiredVsockCid: sbx.vsockCid,
               requiredSharedVolumeFingerprint,
               requiredJuicefsVolumeFingerprint,
@@ -6665,6 +6991,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            // Re-place onto a host that can RUN this backend, not merely fit it.
+            runtime: sbx.runtime,
             family, minSecretPolicyV,
             // When the source is only unusable FOR THIS BOX — its guest address
             // is held by a live neighbour — the host is otherwise healthy and
@@ -6729,7 +7057,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // fresh-TAP, so enqueueHostCommand replays the policy itself. The
               // branch this merged with still spread it by hand, which is now
               // the one way to get a policy that is one read out of date.
-              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+              // Same fields as the in-place start above — this is the
+              // CROSS-HOST arm, which is precisely where they matter.
+              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
+                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
@@ -6835,7 +7166,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
+      // Same two fields as every other start: this resume may land on a host
+      // that has never held the sandbox, and a cell's credential is derived per
+      // host.
+      payload: { sandboxId: id, runtime: fresh!.runtime, orgId: fresh!.orgId,
+                 ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting');
@@ -7231,7 +7566,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
       });
-      if (flush.billed) {
+      // A deferral does not stamp finalized_at either, so the watermark is left
+      // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+      // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+      // and counted, because a silent one reads exactly like "nothing owed".
+      if (flush.deferred) {
+        noteDeferredSettlement(id, 'delete');
+      } else if (flush.billed) {
         console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
                     `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
       }

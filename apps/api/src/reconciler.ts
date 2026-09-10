@@ -37,7 +37,7 @@ import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
-import { TEMPLATE_RECOVERABLE_RUNTIMES } from './runtimes';
+import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';

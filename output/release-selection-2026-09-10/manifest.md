@@ -118,3 +118,76 @@ removes. It was generalised to iterate the registry instead of naming one
 runtime -- strictly better, since a test that names a runtime stops covering
 anything the moment that entry moves -- with a guard against an empty registry
 making it vacuous.
+
+## Correction: the compiler was the wrong selection criterion
+
+The first pass took only the Category C files whose absence broke `tsc`, on the
+reasoning that the compiler would name the minimum set. CI disproved it: main's
+TEST files came across in categories A and B while their SUBJECT files stayed at
+staging, so main's tests ran against staging's sources. `sandboxes.naming` was
+the first to say so, and thirteen more followed.
+
+Tests encode behavioural requirements a type checker cannot see. The full
+Category C set is now applied to `apps/api` -- 54 further files, three-way merged
+against the merge-base, no conflicts.
+
+`apps/web` and `packages/` were deliberately NOT included in that sweep. The
+failures were all `api-int` and `api-unit`, and main's dashboard imports a whole
+`WorkersTab` -- pulling it in to make tests pass is exactly the silent inclusion
+the brief forbids. The customer dashboard therefore stays at staging's version,
+and the Worker SDK/CLI surfaces stay out. What that forgoes is any non-Workers
+dashboard improvement main has made; the admin panel is unaffected, since
+`admin-app.tsx` was merged separately and carries the billing-mode UI.
+
+## Three concrete import blockers, and how each was separated
+
+- `api/hosts.ts` imported `peerGroupsForHost` from the celld peering work. The
+  field is documented as "empty for every host that runs no cell sandboxes", and
+  no host here can run one, so it is `[]`. The FIELD is still always present:
+  the wire contract is that an absent peer list means "authorise nothing", and
+  sending `[]` keeps the agent's single fail-closed reading.
+- `backends.ts` registered `cellBackend`, a real 146-line implementation. The
+  registration is removed; BACKENDS is a registry with one fewer entry rather
+  than one that can never be dispatched.
+- `api/sandboxes.ts` imported three guards from `cellStorage.ts`. That module is
+  161 lines of REFUSALS -- storage env keys a caller may not set, a template
+  allowlist -- with no runtime, backend, peering or supervisor in it. Excluding
+  it would have meant weakening those guards or duplicating them, so it is
+  included as-is, which also keeps the file and its importers byte-identical to
+  main. `TEMPLATE_RECOVERABLE_RUNTIMES` was moved to `runtimes.ts` in an earlier
+  commit to avoid this import and has been moved back for the same reason.
+
+Note what did NOT need excising: the `worker` field on sandbox create is gated on
+`storageIsHostManaged(runtime)`, a capability predicate rather than a runtime
+name, so with no isolate runner present every path through it already refuses.
+
+## Coverage removed with the runtime, stated rather than absorbed
+
+29 unit and 16 integration cases asserted on the cell runtime, its backend, its
+gates or its log sources. They are inapplicable rather than weakened -- each
+tested a key that is not in the map -- and each file records what left and that
+it is recoverable verbatim from the removing commit and from main.
+
+Two of those failures were the tests doing their job rather than needing to be
+trimmed, and both pointed at the source:
+
+- `sandboxLogs.ts` still declared `cell` log sources. Its own invariant -- every
+  runtime in the log table must be a registered runtime -- caught it. The API
+  would have offered log files no sandbox in this build can produce.
+- `destruction.ts` still inventoried a destroy site in `backends/cell.ts`. The
+  register pins a file and a site COUNT, so an entry naming an absent file fails
+  the guard. Removed.
+
+## Regression check against main, not against intuition
+
+The full isolated suite, on databases built from each branch's own migrations:
+
+| | pass | fail |
+|---|---|---|
+| candidate | 5550 | 12 |
+| main | 5674 | 12 |
+
+Diffed by test name: **no failure occurs on the candidate that does not also
+occur on main**. Main has one the candidate does not. The residual failures are
+pre-existing local-environment artifacts -- main's CI is green on the same
+commits -- and none is attributable to this assembly.

@@ -22,6 +22,7 @@ import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
 import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -322,11 +323,66 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
   // overwrites it.
   const claim = await db.execute(sql`
+    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
     UPDATE ${sandboxes} SET state='migrating',
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id`);
-  if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+  const claimed = (claim as any[])[0];
+  if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+  // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
+  //
+  // 'migrating' is not a compute state, so the moment this UPDATE lands the
+  // sampler stops billing cpu+ram — and the stop that Step 1 enqueues does not
+  // recover it either: the host's completion handler derives computeUntil from
+  // the state it reads, which by then is 'migrating', so it settles storage only.
+  // Everything a running box did since its last 60 s sample was forfeited, and
+  // forfeited permanently, because the start on the target re-stamps started_at.
+  //
+  // Settling here rather than enqueueing the stop first is the smaller change:
+  // the claim is one atomic UPDATE that exists precisely to serialize concurrent
+  // migrations, and moving the stop in front of it would reopen that race for
+  // the sake of a handoff the stop path cannot express anyway. The cost is that
+  // the seconds between this claim and the host actually halting the guest go
+  // unbilled — an under-bill of a few seconds, which is the right direction.
+  //
+  // NO INTERVAL IS BILLED TWICE — but not because storage is left alone here.
+  // It is not: finalizeInterval settles BOTH halves whenever bill_storage is on,
+  // so this call advances storage_billed_through to the claim instant as well
+  // (the flush log below reads `compute=Ns storage=Ns`, not storage=0s). What
+  // makes the double-bill impossible is the shared anchor: the stop completion
+  // that Step 1 drives settles from the watermark this call just advanced, so it
+  // can only ever charge for the seconds AFTER the claim.
+  //
+  // computeUntil:true is still the only judgement call here. Storage would be
+  // settled to the same instant by any flush; compute would not, because the
+  // state the completion handler re-reads by then says 'migrating'.
+  if (isComputeState(claimed.prev_state)) {
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        endAt: new Date(claimed.claimed_at),
+        computeUntil: true,
+        terminal: false,
+      });
+      // A deferral settles NOTHING and the migration proceeds anyway, so the
+      // residual is owed with nothing coming back for it — and the start on the
+      // target re-stamps started_at, which puts it out of reach for good. Say so
+      // and count it (shared with every other flush site).
+      if (flush.deferred) {
+        noteDeferredSettlement(sandboxId, 'migrate claim');
+      } else if (flush.billed) {
+        console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      // Never fatal to the migration: a box wedged mid-migrate costs far more
+      // than the residual. The savepoint left the interval claimable, but
+      // nothing else will come for it.
+      console.error(`[billing] migrate claim flush FAILED for ${sandboxId} — residual unbilled: ${e?.message ?? e}`);
+    }
+  }
   let flipped = false;
   try {
   // Step 1: stop on source if needed.
@@ -557,7 +613,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId },
+      // runtime/orgId: the TARGET host has never held this sandbox, so it has no
+      // storage identity for it and no marker to recover one from. Cell
+      // credentials are derived per HOST, so without these the guest arrives
+      // holding the SOURCE host's credential and the target's gateway answers
+      // 403 to every storage request. This is the cross-host path those fields
+      // exist for.
+      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -584,7 +646,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (startedRunning && !opts.keepStopped) {
       try {
         await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
-        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
+        // The ROLLBACK start, back on the source. It needs them for the same
+        // reason: if the agent restarted between the stop and this, the identity
+        // is gone from memory and only these two fields bring it back.
+        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
+          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

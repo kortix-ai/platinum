@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
 import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
 import { JuicefsHeartbeatMetrics } from './hosts';
 import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
@@ -29,7 +29,11 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
+import { usageWindow, usageSeries } from '../usageSource';
+import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
+         fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { proveBackupObject } from '../s3';
@@ -830,10 +834,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
+             SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
              SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                       ELSE quantity * unit_price_micros END)::bigint AS micros_total
-      FROM billing_events
-      WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
+      FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
     return c.json(camelizeAll(r as any[]));
@@ -1079,6 +1083,141 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //         the gate exempts
   //   MINUS soft-deleted tenants (org_tombstones)
   //   SCOPED to billing.enforce_org_allowlist when it is non-empty.
+  // GET /internal/admin/billing/reconcile — does the accounting still add up?
+  //
+  // Read-only, and deliberately so. A repair is an auditable adjustment made
+  // through POST /internal/admin/credits with a reason, which lands as an
+  // `admin_adjustment` ledger row. A reconciler that could fix its own findings
+  // would erase the evidence of what it was fixing.
+  //
+  // The provider half is opt-in (?provider=stripe): it walks a bounded number of
+  // pages per object type, and an admin endpoint that always reaches for the
+  // network is one that fails when the network does.
+  //
+  // It reports its own coverage rather than implying it. A comparison between
+  // two samples can only accuse the rows it actually read on BOTH sides; where
+  // either side stopped short, the answer is `unknown`, not missing money.
+  .get('/billing/reconcile', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '100'), 1), 1000);
+    const hours = Math.min(Math.max(parseInt(c.req.query('hours') ?? '168'), 1), 24 * 90);
+    const sinceMs = Date.now() - hours * 3_600_000;
+
+    // `periods` bounds the segment half's scan of billing_events; see
+    // reconcileSegments. Capped at 6 rather than 36 here because this runs on a
+    // REQUEST: a wider history is a legitimate question, and an admin HTTP
+    // handler that can be asked to aggregate a year of the largest table in the
+    // database is a denial of service with a query parameter. Measured on a
+    // fleet-shaped fixture: 1.40 s per 3.02M in-window uptime rows, so widening
+    // this is a deliberate act with a stated price, not a free knob.
+    const periods = Math.min(Math.max(parseInt(c.req.query('periods') ?? '2'), 1), 6);
+    const [wallets, accruals, segments] = await Promise.all([
+      reconcileWallets(db, { limit }),
+      reconcileAccruals(db, { limit }),
+      // THE CUTOVER GATE, surfaced. It is the only check that can answer whether
+      // the compact segments and the raw rows agree, and the window in which it
+      // is answerable at all is exactly the window in which both are written —
+      // once the raw rows stop there is no second record to compare against.
+      // Reported unconditionally rather than behind a flag: an operator running
+      // "does the accounting still add up" during a dual-write rollout is asking
+      // precisely this, and it was the one answer this endpoint did not give.
+      reconcileSegments(db, { limit, sincePeriods: periods }),
+    ]);
+
+    let payments: any = null;
+    if (c.req.query('provider') === 'stripe') {
+      try {
+        const { getStripe, billingConfigured } = await import('../stripe');
+        if (!billingConfigured()) {
+          payments = { error: 'no payment provider is configured on this control plane' };
+        } else {
+          const ours = await cashLedgerRows(db, sinceMs, 500);
+          const theirs = await fetchProviderCashTxns(getStripe() as any, sinceMs,
+            { pageSize: 100, maxPages: 10 });
+          // Coverage is an input to the comparison, not a note on the output.
+          // A verdict of "unbacked"/"ungranted" is only meaningful where the
+          // OTHER side was read to the end; where it was not, the comparator
+          // returns `unknown` instead of accusing an unread page.
+          const coverage = {
+            kinds: COMPARED_KINDS,
+            providerComplete: theirs.complete.charge && theirs.complete.refund,
+            ledgerComplete: ours.complete,
+          };
+          const cmp = reconcilePayments(theirs.txns, ours.rows, coverage);
+          const counts = { ungranted: 0, unbacked: 0, amount: 0, duplicated: 0, unknown: 0 };
+          for (const f of cmp.findings) counts[f.kind]++;
+          payments = {
+            window_hours: hours,
+            covered_kinds: [...coverage.kinds].sort(),
+            provider_transactions: theirs.txns.length,
+            provider_complete: theirs.complete,
+            provider_pages_read: theirs.pagesRead,
+            provider_page_truncated: theirs.truncated,
+            provider_skipped_unkeyed: theirs.skippedUnkeyed,
+            ledger_cash_rows: ours.rows.length,
+            ledger_complete: ours.complete,
+            not_covered_ledger_rows: cmp.notCoveredLedgerRows,
+            not_covered_provider_transactions: cmp.notCoveredProviderTxns,
+            unattributable_ledger_rows: cmp.unattributableLedgerRows,
+            matched: cmp.matched,
+            // `unknown` is listed alongside the rest and counted apart from
+            // them: it is the absence of evidence, not evidence of loss, and
+            // summing it into the others would restore the false alarm.
+            finding_counts: counts,
+            findings: cmp.findings,
+          };
+        }
+      } catch (e: any) {
+        // A provider outage must not fail the two checks that need no network.
+        payments = { error: String(e?.message ?? e) };
+      }
+    }
+
+    return c.json({
+      generated_at: new Date().toISOString(),
+      wallets: {
+        checked: wallets.checked,
+        finding_count: wallets.findingCount,
+        truncated: wallets.truncated,
+        findings: wallets.findings,
+      },
+      accruals: {
+        periods_checked: accruals.checked,
+        finding_count: accruals.findingCount,
+        truncated: accruals.truncated,
+        findings: accruals.findings,
+      },
+      segments: {
+        periods_checked: segments.checked,
+        periods_scanned: segments.periodsScanned,
+        window_start: segments.windowStart,
+        finding_count: segments.findings.length,
+        truncated: segments.truncated,
+        findings: segments.findings,
+        // The writer invariants, alongside the parity rows rather than in a
+        // separate call: a quantity difference and a malformed segment have the
+        // same cause often enough that seeing one without the other sends the
+        // reader looking in the wrong place.
+        invariant_breaches: segments.invariants.reduce((a, i) => a + i.count, 0),
+        invariants: segments.invariants,
+      },
+      payments,
+      // Stated rather than implied: a clean report is not proof of correctness
+      // for anything these three checks do not cover.
+      not_covered: [
+        'wallets with no ledger rows are reported as `unbacked`, not repaired — an account predating the ledger looks identical to one whose rows were removed',
+        'accrued-and-not-debited is not a finding: enforcement is scoped, so it is the normal state for most organizations',
+        'ledger rows with no external_ref cannot be matched to a provider transaction and are counted, not reported',
+        'the provider half walks up to 10 pages of 100 per object type; a longer window reports `provider_complete: false` and every unmatched row becomes `unknown` rather than `unbacked`',
+        'the ledger half reads at most 500 cash rows; a busier window reports `ledger_complete: false` and every unmatched provider transaction becomes `unknown` rather than `ungranted`',
+        'disputes are excluded from the payment comparison: one dispute writes two ledger rows — the withdrawal and the reinstatement — under a single `dp_` external_ref, which no one-ref-one-transaction comparison can read as anything but a duplicate. That the two halves net to zero is asserted where they are written, in refunds.test.ts ("withdrawn + reinstated NET TO ZERO under two distinct keys")',
+        `the segment half compares only the last ${periods} accrual month(s) (?periods=, max 6) and only from the first segment onward — an earlier period is not examined, and the same bound is applied to both sides so the comparison stays exact`,
+        'the segment half can only answer at all while BOTH representations are written (billing.write_mode = dual). Under `accumulators` the raw rows have stopped, there is nothing left to compare against, and a clean answer here means only that nothing new disagreed',
+      ],
+    });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -1188,6 +1327,77 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/billing/cutover — the pre-flight read: everything an
+  // operator needs before deciding to move billing.compact_read_from (see
+  // billingCutover.ts for why the move itself cannot go through PUT
+  // /config/:key). Read-only, safe to poll at any time.
+  .get('/billing/cutover', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const [blockers, verify] = await Promise.all([cutoverBlockers(), verifyCutover()]);
+    return c.json({
+      blockers,
+      boundary: cfgString(K.COMPACT_READ_FROM) || null,
+      verify,
+    });
+  })
+
+  // POST /internal/admin/billing/cutover — moves the boundary. One atomic
+  // transaction (fence watermarks, close open segments, stamp the boundary);
+  // see billingCutover.ts's header for why the order is the whole correctness
+  // argument. `force` is deliberately NOT accepted on this route: it would let
+  // any admin-token holder skip the invariant checks (misaligned segments,
+  // over-span billing, duplicate opens, a stale writer) with a bare JSON flag
+  // and no confirmation step, for an operation that is expensive to reverse.
+  // An operator who has actually verified a blocker is safe to override runs
+  // `bun scripts/billing-cutover.ts --commit --force` by hand, where the
+  // blockers are printed first and the flag has to be typed, not toggled.
+  .post('/billing/cutover', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
+
+    let res: Awaited<ReturnType<typeof performCutover>>;
+    try {
+      res = await performCutover(cutoverActor(actorId));
+    } catch (e: any) {
+      // performCutover only throws for blockers (see cutoverBlockers) when force
+      // is not passed — this route never passes force, so every throw here is a
+      // caller-facing refusal, not a fault. Anything else keeps its 500.
+      const m = String(e?.message ?? e);
+      if (m.startsWith('cutover refused:')) return c.json({ error: m, code: 'cutover_refused' }, 409);
+      throw e;
+    }
+
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId: null, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'billing.cutover_performed',
+      resourceType: 'config', resourceId: K.COMPACT_READ_FROM, status: 'ok',
+      metadata: {
+        boundary: res.boundary, segments_closed: res.segmentsClosed, watermarks_fenced: res.watermarksFenced,
+        actor_id: actorId, actor_role: auth.role ?? null,
+      },
+    }, { sync: true });
+
+    return c.json({
+      ok: true,
+      boundary: res.boundary,
+      segments_closed: res.segmentsClosed,
+      watermarks_fenced: res.watermarksFenced,
+    });
+  })
+
+  // GET /internal/admin/billing/cutover/verify — just the post-cutover
+  // invariant check (no segment with settled_through >= C created before C),
+  // for a monitor that wants to poll this alone without paying for
+  // cutoverBlockers()'s heavier queries.
+  .get('/billing/cutover/verify', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    return c.json(await verifyCutover());
+  })
+
   // ── finance: pricing-vs-competitor + profitability P&L. Read-only model — joins
   // revenue (billing_events, cluster-wide) with infra cost (hosts burn). Nothing
   // here touches live billing; the "target" column just models pricing.* =
@@ -1291,23 +1501,47 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `)) as any[];
     const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
       SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
+    // usageWindow(...)/usageSeries(...), not billing_events. Every reader of
+    // metered usage goes through one of usageSource.ts's three builders (see
+    // that file's header): the raw rows plus the request receipts captured with
+    // the raw-row sink off. Reading the table directly is how this panel came to
+    // be the only surface that could not see request revenue at all — requests
+    // were metered, priced, charged and shown on the customer's dashboard, and
+    // reported here as nothing.
+    const toMs = Date.now();
+    const fromMs = toMs - hours * 3600_000;
     const usageQ = (pred: any) => sql`
       SELECT
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
         COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                           WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
-      FROM billing_events
-      WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${pred}`;
+        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+        -- Requests are priced per request, not per unit-second, so they cannot be
+        -- recomputed from a quantity and a current rate the way cpu/ram/storage
+        -- are. The µ$ the receipt froze is the only honest figure, and it is
+        -- summed here rather than modelled.
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+      FROM ${usageWindow(fromMs)} usage_events
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
-    const useOf = (r: any) => ({ cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s) });
+    const useOf = (r: any) => ({
+      cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
+      requests: Number(r.requests ?? 0),
+      // Already in µ$ at the price each receipt froze — never re-priced.
+      requestMicros: Number(r.request_micros ?? 0),
+    });
+    type Usage = ReturnType<typeof useOf>;
     const extUse = useOf(u), intUse = useOf(uin);
     const cpuS = extUse.cpu, ramGibS = extUse.ram, storGibS = extUse.storage;
     // cost = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
-    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6.
-    const costOf = (us: { cpu: number; ram: number; storage: number }, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600) / 1e6;
+    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6. Request revenue is
+    // added at its frozen price, so a what-if against competitor/target rates
+    // moves the three unit-priced resources and leaves requests where they are —
+    // which is honest: this panel has no request price to model against.
+    const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros) / 1e6;
     const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
     const internalSpendUsd = costOf(intUse, cur);
     // per-internal-org spend at current rates, for the finance panel breakdown.
@@ -1316,9 +1550,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                                WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
-        FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${internalPred}
+             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+        FROM ${usageWindow(fromMs)} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1336,8 +1572,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT date_trunc(${bucket}, ts) AS bucket,
              SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
                       ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
-        FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND NOT ${internalPred}
+        FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
@@ -1370,7 +1606,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // capacity rejections on a fleet whose CPU looks idle.
         capacity_shape: capacityShape,
       },
-      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
+      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
+               requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
       internal: {
         spend_usd: internalSpendUsd,
         org_count: internalRows.length,

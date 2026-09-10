@@ -322,28 +322,3 @@ export function hostSupportsRuntime(host: { metadata?: unknown } | null | undefi
   if (!rk) return false;
   return hostRunnerKinds(host).includes(rk);
 }
-
-/**
- * Runtimes whose on-host storage is a CACHE rather than the state itself.
- *
- * Derived from runnerKind rather than listed, so a runtime cannot be in this set
- * and not in the predicate by an editing mistake. For such a runtime the right
- * repair after losing a host is to boot the template again elsewhere and let the
- * runtime read its own state back -- restoring a rootfs image would restore a
- * cache over live state.
- *
- * THIS RELEASE SHIPS NO 'isolate' RUNNER, so this list is EMPTY and every caller
- * short-circuits on it. That is the correct behaviour and not a stub: the
- * derivation is the real one, and it starts returning entries the moment a
- * runtime with that runner kind is added back. It lives here, beside RUNTIMES,
- * rather than in the module that owns the excluded runtime -- the reconciler
- * needed exactly this one symbol from that 161-line module, and importing a
- * whole feature to reach one derived constant is how an exclusion leaks.
- */
-export const TEMPLATE_RECOVERABLE_RUNTIMES: ReadonlyArray<string> =
-  Object.keys(RUNTIMES).filter(storageIsHostManaged);
-
-/** A runner whose storage the HOST manages, so its disk is not authoritative. */
-export function storageIsHostManaged(runtimeKey: string): boolean {
-  return RUNTIMES[runtimeKey]?.runnerKind === 'isolate';
-}

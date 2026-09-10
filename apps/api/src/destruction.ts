@@ -113,6 +113,10 @@ export const DESTROY_SITES = {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',
   },
+  // 'cell-backend-destroy' is omitted with backends/cell.ts. The inventory pins
+  // a file and a site COUNT, so an entry naming a file this release does not
+  // contain fails the guard -- which is the guard working: the register must
+  // describe the destructive calls that actually exist in this build.
 
   // ── SAFE: never a customer row ────────────────────────────────────────────
   'probation-probe-teardown': {
