@@ -98,6 +98,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: number;
       juicefsStorageIdentityAuditColumns: number;
       juicefsRecoveryEpochWithoutBootstrap: number;
+      requestWatermarks: boolean;
+      requestWatermarkColumns: number;
+      requestWatermarkIndex: boolean;
+      requestWatermarkChecks: number;
+      segmentCompactColumns: number;
+      segmentOpenPerResource: boolean;
+      segmentLegacyOpenIndexGone: boolean;
+      segmentInvariantChecks: number;
+      segmentFillfactor: boolean;
+      watermarkSegWriterStamp: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -233,7 +243,76 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
           where e.state = 'manual_required'
             and not exists (select 1 from juicefs_filesystem_bootstraps b
                              where b.namespace = e.namespace
-                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap"`;
+                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap",
+        -- The cumulative request receipt and frozen policy must be present
+        -- with its complete shape on both fresh and upgraded databases.
+        to_regclass('public.billing_request_watermarks') is not null as "requestWatermarks",
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_request_watermarks'
+            and (
+              (column_name in ('id', 'org_id', 'sandbox_id') and data_type = 'text' and is_nullable = 'NO')
+              or (column_name = 'user_id' and data_type = 'text' and is_nullable = 'YES')
+              or (column_name = 'ts' and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'unit_price_micros' and data_type = 'bigint' and is_nullable = 'NO')
+              or (column_name = 'rows_enabled' and data_type = 'boolean' and is_nullable = 'NO')
+              or (column_name in ('accumulators_enabled', 'enforced') and data_type = 'boolean' and is_nullable = 'YES')
+              or (column_name = 'quantity' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "requestWatermarkColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_request_watermarks'
+            and indexname = 'billing_request_watermarks_org_ts') as "requestWatermarkIndex",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_request_watermarks'::regclass
+            and conname in (
+              'billing_request_watermarks_unit_price_micros_check',
+              'billing_request_watermarks_quantity_check'
+            )) as "requestWatermarkChecks",
+        -- 0074: the compact usage representation. Columns, the per-resource open
+        -- key, and BOTH new CHECKs -- the two writer invariants the windowed
+        -- readers rest on (a segment ends where it last billed; billed_secs never
+        -- exceeds its span). Asserted on fresh AND upgraded databases because an
+        -- upgraded one is where an ADD COLUMN ... NOT NULL would fail if the
+        -- table were ever non-empty.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_usage_segments'
+            and (
+              (column_name in ('period_start', 'settled_through')
+                 and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'settle_count' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "segmentCompactColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_res_uniq') as "segmentOpenPerResource",
+        -- The single-open-row-per-sandbox index this replaced permits only ONE
+        -- open segment, which the two-resources-per-sandbox shape violates.
+        not exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_uniq') as "segmentLegacyOpenIndexGone",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_segments'::regclass
+            and conname in (
+              'billing_usage_segments_close_aligned_chk',
+              'billing_usage_segments_billed_span_chk'
+            )) as "segmentInvariantChecks",
+        -- fillfactor is not expressible in schema.ts and is therefore invisible
+        -- to the db:gen drift check. Without it every settlement update goes
+        -- off-page and the table regains the time-driven growth it exists to
+        -- remove, silently. This is the only thing that would catch its loss.
+        (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
+           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- The fleet-readiness stamp. Without it the cutover cannot tell that
+        -- every process settling writes segments -- only that some writer does --
+        -- and an older control plane would keep writing raw rows that nobody
+        -- counts once the boundary is set.
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'sandbox_billing_watermark'
+            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -267,6 +346,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: 7,
       juicefsStorageIdentityAuditColumns: 2,
       juicefsRecoveryEpochWithoutBootstrap: 0,
+      requestWatermarks: true,
+      requestWatermarkColumns: 10,
+      requestWatermarkIndex: true,
+      requestWatermarkChecks: 2,
+      segmentCompactColumns: 3,
+      segmentOpenPerResource: true,
+      segmentLegacyOpenIndexGone: true,
+      segmentInvariantChecks: 2,
+      segmentFillfactor: true,
+      watermarkSegWriterStamp: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -293,11 +382,10 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
 }
 
 test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
-  // Tripwire: this pins to the CURRENT final migration on purpose. A new
-  // migration landing on top must update this number — the point is to force
-  // a conscious look at assertFinalSchema() below rather than let coverage
-  // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1788069600000);
+  // Tripwire: this pins the CURRENT final migration timestamp while the schema
+  // assertion below pins every object introduced by it. A new migration must
+  // update both deliberately; changing only a timestamp cannot pass.
+  expect(finalMigration.folderMillis).toBe(1788911087543);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

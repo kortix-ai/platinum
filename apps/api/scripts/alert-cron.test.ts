@@ -251,6 +251,10 @@ const CHECK_KEYS = [
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
   'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
+  // The post-cutover billing watch. Each degenerates to one indexed app_config
+  // lookup while no coverage boundary is set, so they cost nothing on a fleet
+  // that has not cut over and cannot fire before one exists.
+  'cutoverUncoveredRows', 'cutoverStraddling', 'segmentInvariantBreaches',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];

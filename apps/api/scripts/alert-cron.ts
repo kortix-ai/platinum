@@ -195,6 +195,35 @@ export interface Metrics {
    *  valve, at the growth rate measured since the stored anchor. INVERTED:
    *  Infinity means "no trend known / not shrinking", never an alert. */
   diskDaysToValve: number;
+  // ── AFTER THE COMPACT-USAGE CUTOVER (added 2026-09-09) ───────────────────
+  //
+  // Every check above watches whether the platform is healthy or whether it
+  // destroyed data. None watched whether the platform is BILLING FOR USAGE IT
+  // NO LONGER COUNTS, and after the compact-read boundary is set that is a
+  // reachable state with no symptom anywhere: no host is unhealthy, no command
+  // fails, no build breaks, and the customer's invoice is simply wrong.
+  //
+  // The boundary flips every reader from "raw uptime rows" to "compact
+  // segments" at one instant. The cutover pre-flight checks that the whole
+  // fleet writes segments, and it says of itself that this is EVIDENCE, NOT
+  // PROOF: it can only see control planes that actually settled something in
+  // the readiness window, so one that is up, old and IDLE passes it. When that
+  // process later picks up work it writes raw rows above the boundary and no
+  // segment. Above the boundary nothing reads raw rows, and there is no segment
+  // to read instead — so the usage is counted by NEITHER representation, while
+  // the accumulator keeps debiting the wallet for it.
+  //
+  // All three are ZERO unless billing.compact_read_from is set, so they cost a
+  // count over an empty driving row on every fleet that has not cut over.
+  /** Uptime rows above the boundary, in the last 30 min, with no segment
+   *  covering them. Metered, debited, counted by nobody. */
+  cutoverUncoveredRows: number;
+  /** Segments that span the boundary and absorbed more than one settlement, so
+   *  their lower half is counted as raw rows AND inside the segment. */
+  cutoverStraddling: number;
+  /** Segment rows breaching a writer invariant every reader's apportionment
+   *  rests on. Post-cutover these are the only usage record there is. */
+  segmentInvariantBreaches: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -912,10 +941,93 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                       COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                GREATEST(${BACKUP_STALE_MIN}::int,
                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+
+    // ── THE COMPACT-READ BOUNDARY: USAGE COUNTED BY NEITHER REPRESENTATION ──
+    //
+    // The predicates are written out here rather than imported from
+    // src/billingCutover.ts on purpose, and it is the same trade every other
+    // check in this file makes (see ramAllocRatio): importing that module pulls
+    // in the config registry and the control-plane connection pool, so this
+    // 2-minute cron would open a second pool against the same database to read
+    // three counts. The queries below are pinned against the real schema by
+    // alert-cron-queries.int.test.ts and against the real product behaviour by
+    // billingSentinel.int.test.ts, which drives THIS gather() over a fixture the
+    // sentinel also reports.
+    //
+    // THE BOUNDARY IS READ FROM THE ROW, and defensively. `value #>> '{}'`
+    // yields the bare string for the encoding performCutover writes (drizzle
+    // binds the parameter as text), but a value written through postgres.js is
+    // JSON-encoded a second time and the same extraction still carries its
+    // quotes — see boundaryLiteral in billingCutover.ts. An unstripped quote
+    // makes the ::timestamptz cast raise, which would degrade the check to 0
+    // and take the alarm down silently on exactly the fleets that have cut over.
+    //
+    // Every one of the three is DRIVEN by `b`, so on a fleet that has not cut
+    // over there is nothing to drive them: the first two cross-join to zero rows
+    // and the third's aggregates are InitPlans behind an empty scan. Verified in
+    // EXPLAIN ANALYZE — every sub-aggregate reports "never executed" — so this
+    // costs one indexed lookup on app_config, not four scans, on every fleet
+    // that never sets a boundary.
+    ['cutoverUncoveredRows', sql`
+      WITH b AS (
+        SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
+          FROM app_config WHERE key = 'billing.compact_read_from'
+      )
+      SELECT count(*)::int AS n
+        FROM billing_events be, b
+       WHERE be.event_type = 'sandbox.uptime'
+         -- Bounded by the 30-minute window, not by the age of the boundary: this
+         -- must page on a bleed that is happening NOW, and re-counting every
+         -- orphaned row since the cutover would make one bad hour alert forever.
+         AND be.ts > GREATEST(b.c, now() - interval '30 minutes')
+         AND NOT EXISTS (
+           SELECT 1 FROM billing_usage_segments g
+            WHERE g.sandbox_id = be.sandbox_id
+              AND g.bill_state = CASE WHEN be.size_class = 'storage' THEN 'storage' ELSE 'compute' END
+              -- STRICTLY before. A real settlement's segment starts strictly
+              -- below the ts its rows carry; the settlement FOLLOWING an
+              -- orphaned one starts exactly AT it, so a non-strict test would
+              -- let that later span retroactively hide the very row this exists
+              -- to find.
+              AND g.started_at < be.ts
+              AND COALESCE(g.ended_at, g.settled_through) >= be.ts)`],
+    // A segment that COUNTS (settled_through >= C) but STARTED below the
+    // boundary absorbed settlements from both sides, so the raw rows for its
+    // lower half are being counted too. settle_count > 1 is what makes this
+    // exact: ONE settlement may legitimately straddle the boundary — the
+    // interval that was open when it arrived — and the writer isolates that one.
+    ['cutoverStraddling', sql`
+      WITH b AS (
+        SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
+          FROM app_config WHERE key = 'billing.compact_read_from'
+      )
+      SELECT count(*)::int AS n
+        FROM billing_usage_segments g, b
+       WHERE g.settled_through >= b.c AND g.started_at < b.c AND g.settle_count > 1`],
+    // The writer invariants. Before the cutover a breach is caught by the
+    // pre-flight and the raw rows are still authoritative; after it, the
+    // segments ARE the record, and nothing else looks at these again.
+    ['segmentInvariantBreaches', sql`
+      WITH b AS (
+        SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
+          FROM app_config WHERE key = 'billing.compact_read_from'
+      )
+      SELECT COALESCE((SELECT
+          (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
+             WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
+        + (SELECT count(*) FROM billing_usage_segments
+            WHERE ended_at IS NOT NULL AND ended_at <> settled_through)
+        + (SELECT count(*) FROM billing_usage_segments
+            WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))
+        + (SELECT count(*) FROM billing_usage_segments
+            WHERE close_reason IS DISTINCT FROM 'cap'
+              AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
+                  > settle_count)
+        FROM b), 0)::int AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1154,6 +1266,37 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + ` — recoverable customer data we deleted, not a user delete: ${destroyedDetail || 'detail unavailable'}.`
         + ` Restore each NOW with POST /v1/sandboxes/:id/restore-from-backup.`
         + ` RECOVERY IS TIME-LIMITED: the reconciler purge reaps the S3 objects 90 days after the tombstone, and then it is permanent.` });
+  // ── the compact-read boundary ────────────────────────────────────────────
+  //
+  // ONE IS THE THRESHOLD on all three, and none of them is a judgement call.
+  // Each counts usage that is already being billed wrongly: not a resource
+  // running low, not a retry that might succeed, but money moved against a
+  // number no reader can reproduce. There is no benign version of any of them
+  // — the writer's parity with the raw rows is exact by construction while both
+  // are written — so smoothing them would only delay a wrong invoice.
+  //
+  // Zero unless a boundary is set, so a fleet that has not cut over cannot
+  // produce any of these, and the re-notify gate already stops a standing
+  // condition paging every two minutes.
+  if (m.cutoverUncoveredRows > 0)
+    alerts.push({ key: 'billing_uncovered_usage', severity: 'critical', count: m.cutoverUncoveredRows,
+      message: `${m.cutoverUncoveredRows} metered uptime row(s) in the last 30m sit ABOVE the compact-read boundary with no segment covering them`
+        + ` — a control plane WITHOUT the segment writer is still settling. Above the boundary nothing reads raw rows and there is no segment to read instead,`
+        + ` so this usage is counted by NEITHER representation while the wallet is still debited for it: invoices and spend limits are silently short.`
+        + ` The cutover pre-flight cannot prevent this (fleet readiness is evidence, not proof — an OLD control plane that was idle during the check passes it).`
+        + ` Find the process: SELECT sandbox_id, max(ts) FROM billing_events WHERE event_type='sandbox.uptime' AND ts > now() - interval '30 minutes' GROUP BY 1 ORDER BY 2 DESC;`
+        + ` then drain it. The rows are append-only, so nothing is lost — but nothing counts them until the gap is repaired either.` });
+  if (m.cutoverStraddling > 0)
+    alerts.push({ key: 'billing_boundary_straddle', severity: 'critical', count: m.cutoverStraddling,
+      message: `${m.cutoverStraddling} usage segment(s) span the compact-read boundary and absorbed more than one settlement`
+        + ` — the seconds below the boundary are counted as raw rows AND inside the segment, so those customers are billed TWICE for them, in every report from now on.`
+        + ` Zero is the only acceptable value (GET /internal/admin/billing/cutover/verify).` });
+  if (m.segmentInvariantBreaches > 0)
+    alerts.push({ key: 'billing_segment_invariant', severity: 'critical', count: m.segmentInvariantBreaches,
+      message: `${m.segmentInvariantBreaches} usage segment(s) breach a writer invariant every reader's apportionment rests on`
+        + ` (more than one open segment for a resource, a close misaligned with its own settled_through, more seconds billed than the segment spans, or wall-clock lost without a cap).`
+        + ` Past the cutover the segments ARE the usage record, so this is not a reporting artefact — it is the number the invoice is built from.`
+        + ` GET /internal/admin/billing/reconcile names the rows.` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });

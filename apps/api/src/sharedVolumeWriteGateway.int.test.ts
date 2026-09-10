@@ -26,6 +26,11 @@ let originalObjectHashKey: string | undefined;
 let originalPreviousObjectHashKeys: string | undefined;
 let originalRwFlag = false;
 const orgs: string[] = [];
+// Hosts belong to no org, so the per-org teardown below never reaches them.
+// Measured: this file left 20 hosts behind per run while passing 19/0, and
+// admin.capacity-shape.int — which reads the hosts table — failed 3 of 5 on
+// every run after the first. Tracked here and deleted last.
+const hosts: string[] = [];
 const fp = 'a'.repeat(64);
 const gwfp = 'b'.repeat(64);
 
@@ -73,6 +78,7 @@ afterAll(async () => {
     await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;
     await cleanupOrg(pg, orgId);
   }
+  for (const id of hosts) await pg`DELETE FROM hosts WHERE id = ${id}`;
   await pg.end();
 });
 
@@ -85,6 +91,7 @@ async function fixture(extra: Record<string, unknown> = {}, activate = true) {
   } }, 'sharedVolumeWriteGateway.int.test');
   await loadConfig();
   const hostId = await makeHost(pg!, { state: 'ready' });
+  hosts.push(hostId);
   await pg!`UPDATE hosts SET shared_volume_v = 1, shared_volume_config_fingerprint = ${fp},
     shared_volume_write_gateway_v = 1, shared_volume_write_gateway_fingerprint = ${gwfp}, last_heartbeat = now()
     WHERE id = ${hostId}`;
