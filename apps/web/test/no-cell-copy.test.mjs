@@ -78,3 +78,62 @@ test('no user-visible copy mentions the cell runtime or a Workers page', () => {
   assert.deepEqual(offenders, [],
     'user-facing strings still mention the cell runtime or Workers:\n  ' + offenders.join('\n  '));
 });
+
+// ── the published docs, which are the other thing a customer reads ──────────
+//
+// The UI guard above scans quoted literals. Markdown has none, and the WORDS
+// are innocent there: volumes.md says "each cell is 30 guest-side samples" and
+// "a stale control-plane worker", and neither is the runtime. Matching on
+// vocabulary would have failed those and taught someone to widen the allowlist
+// until it matched nothing.
+//
+// So this matches on the SHAPE OF AN API THAT IS NOT THERE — a command, an
+// endpoint, a client method, a runtime a caller is told to select. Those cannot
+// be innocent: if the docs show it, a customer will type it, and it will 404.
+//
+// Internal notes are exempt. They are excluded from the site, the search index
+// and the Ask-AI corpus (docs-site-exclude.txt), and their job is to record
+// history that includes the parts not shipped.
+const ABSENT_API = [
+  [/\bpt\s+worker\b/, 'the `pt worker` CLI command'],
+  [/\/v1\/workers/, 'the /v1/workers endpoints'],
+  [/\b(client|pt)\.workers\b/, 'the Workers SDK client'],
+  [/\bmanifest_from_wrangler\b|\bmanifestFromWrangler\b/, 'the Worker manifest helper'],
+  [/runtime["'\s:=]+["']?cell\b/, 'creating a sandbox with the cell runtime'],
+  [/--runtime\s+cell\b/, 'the --runtime cell CLI flag'],
+  [/\bflags\.cell_runtime_enabled\b/, 'the cell runtime flag'],
+  [/\bcelld\b/, 'celld'],
+];
+
+function publicDocs() {
+  const root = new URL('../../../docs', import.meta.url).pathname;
+  const excl = new Set(
+    readFileSync(new URL('../docs-site-exclude.txt', import.meta.url).pathname, 'utf8')
+      .split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')));
+  const out = [];
+  (function walk(dir) {
+    for (const e of readdirSync(dir)) {
+      const p = join(dir, e);
+      if (statSync(p).isDirectory()) { if (e !== 'internal' && e !== 'adr') walk(p); continue; }
+      if (!e.endsWith('.md')) continue;
+      if (excl.has(e) || excl.has(p.slice(root.length + 1))) continue;
+      out.push(p);
+    }
+  })(root);
+  return out;
+}
+
+test('the published docs do not document an API this release does not serve', () => {
+  const docs = publicDocs();
+  assert.ok(docs.length > 10, `expected to find the public docs, found ${docs.length}`);
+  const offenders = [];
+  for (const file of docs) {
+    readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+      for (const [re, what] of ABSENT_API) {
+        if (re.test(line)) offenders.push(`${file.replace(/.*\/docs\//, 'docs/')}:${i + 1}  ${what}`);
+      }
+    });
+  }
+  assert.deepEqual(offenders, [],
+    'published docs describe endpoints/commands that are not in this build:\n  ' + offenders.join('\n  '));
+});
