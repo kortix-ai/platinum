@@ -754,3 +754,64 @@ dbTest('with storage billed and candidates present, the storage arm reports evid
     await loadConfig();
   }
 });
+
+// ── 13. no settlement fits between the check and the switch ─────────────────
+
+dbTest('a settlement cannot interleave with the mode transition: it defers while the gate holds the lock', async () => {
+  // THE ATOMICITY CLAIM, tested rather than asserted. The readiness checks are
+  // only worth anything if nothing can settle between "the fence is proven" and
+  // "the mode is accumulators" -- a settlement in that window would have been
+  // authorised by checks that no longer describe the state it commits into.
+  //
+  // The design relies on one lock doing both jobs: setConfig takes the
+  // billing-config advisory lock EXCLUSIVELY and performs the readiness checks
+  // AND the write in that one transaction, while every settlement takes the
+  // SHARED counterpart with pg_try_advisory_xact_lock_shared and defers when it
+  // cannot have it. This holds the exclusive side open and shows the settlement
+  // path declining to proceed rather than racing.
+  const id = sbxId('interleave');
+  await insertSandbox(id, new Date(Date.now() - 600_000));
+  await setBoundary(new Date(Date.now() - 300_000));
+  const before = await watermark(id);
+
+  const holder = postgres(url, { max: 1, connect_timeout: 5 });
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  // Hold the exclusive lock in its own transaction, exactly as the gate does.
+  const holding = holder.begin(async (tx: any) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext('billing-config'))`;
+    await held;
+  });
+  // Give the lock time to be granted before racing it.
+  await new Promise((r) => setTimeout(r, 200));
+
+  try {
+    const res = await finalizeInterval({
+      spec: { sandboxId: id, orgId: ORG, userId: USER, cpu: 2, ramMb: 2048, diskGb: 8 },
+      endAt: new Date(),
+      computeUntil: true,
+      terminal: false,
+    });
+    expect(res.deferred,
+      'while the transition holds the lock a settlement must DEFER -- if it proceeds it commits '
+      + 'under checks that were made about a different state').toBe(true);
+    expect((await watermark(id)).billed_txt,
+      'and the watermark must not have moved').toBe(before.billed_txt);
+  } finally {
+    release();
+    await holding;
+    await holder.end();
+  }
+
+  // AND IT IS NOT LOST. The deferral is a retry, not a discard: with the lock
+  // released the same settlement claims the same interval from the same anchor.
+  const after = await finalizeInterval({
+    spec: { sandboxId: id, orgId: ORG, userId: USER, cpu: 2, ramMb: 2048, diskGb: 8 },
+    endAt: new Date(),
+    computeUntil: true,
+    terminal: false,
+  });
+  expect(after.deferred, 'with the lock free it must no longer defer').toBeFalsy();
+  expect((await watermark(id)).billed_txt,
+    'and the interval it could not take a moment ago is billed now').not.toBe(before.billed_txt);
+});
