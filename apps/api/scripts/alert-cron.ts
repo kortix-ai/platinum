@@ -1361,7 +1361,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `the database billing writer fence is MISSING, DISABLED or not ENABLE ALWAYS while the compact-read boundary is set`
         + ` — the one check that can see a control plane advancing the billing watermark without writing a segment is not there.`
         + ` billing_writer_fenced will read zero for as long as this lasts, because a fence that does not exist refuses nothing.`
-        + ` Restore it: bun run db:migrate (migrations 0082-0084), then verify:`
+        + ` Restore it: bun run db:migrate (migrations 0082-0085), then verify:`
         + ` SELECT tgname, tgenabled FROM pg_trigger WHERE tgname = 'trg_billing_refuse_unstamped_settlement'; -- expect tgenabled = 'A'` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,

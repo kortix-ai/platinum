@@ -20,14 +20,10 @@
 -- older path left null. NULL -> NULL stays false (no advance); NULL -> a real
 -- timestamp is now an advance, which is what it always was in the ledger.
 --
--- The evidence row also gains the storage arm. A storage-only refusal used to be
--- logged with old and new COMPUTE watermarks, which are equal on that path, so
--- the record of a refused storage settlement read as a no-op.
-ALTER TABLE "billing_writer_fence_hits"
-  ADD COLUMN IF NOT EXISTS "old_storage_billed_through" timestamp with time zone;--> statement-breakpoint
-ALTER TABLE "billing_writer_fence_hits"
-  ADD COLUMN IF NOT EXISTS "new_storage_billed_through" timestamp with time zone;--> statement-breakpoint
-
+-- The evidence row also gains the storage arm (columns added by 0084). A
+-- storage-only refusal used to be logged with old and new COMPUTE watermarks,
+-- which are equal on that path, so the record of a refused storage settlement
+-- read as a no-op.
 CREATE OR REPLACE FUNCTION billing_refuse_unstamped_settlement() RETURNS trigger AS $$
 DECLARE
   v_boundary text;
