@@ -92,7 +92,7 @@ one "looked fine"; it begins on its evidence.
   | check | what it requires | if it fails |
   |---|---|---|
   | `boundary_reached` | the compact-read boundary has actually arrived, by the database clock | wait the stated number of seconds and retry — the cutover stamps it ~120s ahead on purpose |
-  | `fence_armed` | `trg_billing_refuse_unstamped_settlement` exists on `sandbox_billing_watermark`, is BEFORE UPDATE FOR EACH ROW, and is `ENABLE ALWAYS` | apply migrations 0082–0084 |
+  | `fence_armed` | `trg_billing_refuse_unstamped_settlement` exists on `sandbox_billing_watermark`, is BEFORE UPDATE FOR EACH ROW, and is `ENABLE ALWAYS` | apply migrations 0082–0085 |
   | `fence_live` | an unstamped advance is *actually attempted and refused* on the compute arm, the storage arm, and the storage arm from NULL — and a **stamped** advance still succeeds | do not activate; the fence is present but not discriminating |
   | `stamping` | segment-writing settlements seen recently on every arm that has work; an arm with nothing to settle passes **vacuously and says so** | confirm the sampler leader is settling, wait one cycle, retry |
 

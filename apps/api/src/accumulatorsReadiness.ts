@@ -50,7 +50,7 @@
  */
 import { sql } from 'drizzle-orm';
 
-/** The trigger the whole gate rests on. Migration 0082, armed by 0083. */
+/** The trigger the whole gate rests on. Migration 0082, armed by 0083, NULL-safe since 0085. */
 export const FENCE_TRIGGER = 'trg_billing_refuse_unstamped_settlement';
 
 export type Ex = { execute: (q: any) => Promise<any> };
@@ -121,7 +121,7 @@ export async function fenceArmed(ex: Ex): Promise<ReadinessCheck> {
   if (!t) {
     return { code: 'fence_armed', ok: false, detail:
       `the fence trigger ${FENCE_TRIGGER} is not installed on sandbox_billing_watermark. `
-      + 'Apply drizzle migrations 0082 and 0083 (bun run db:migrate) and retry. Without it '
+      + 'Apply drizzle migrations 0082-0085 (bun run db:migrate) and retry. Without it '
       + 'a control plane with no segment writer can advance a watermark and debit a wallet '
       + 'while recording the interval nowhere.' };
   }
@@ -136,7 +136,7 @@ export async function fenceArmed(ex: Ex): Promise<ReadinessCheck> {
       `${FENCE_TRIGGER} is tgenabled='${t.enabled}', not 'A'. An ORIGIN trigger does not fire `
       + "under session_replication_role='replica' -- what pg_restore --disable-triggers sets and "
       + 'what a logical replication apply worker runs under, i.e. exactly the paths that replay '
-      + `old writes. Run migration 0083, or: ALTER TABLE sandbox_billing_watermark ENABLE ALWAYS TRIGGER ${FENCE_TRIGGER};` };
+      + `old writes. Run migrations 0083-0085, or: ALTER TABLE sandbox_billing_watermark ENABLE ALWAYS TRIGGER ${FENCE_TRIGGER};` };
   }
   return { code: 'fence_armed', ok: true, detail: `${FENCE_TRIGGER} is BEFORE UPDATE FOR EACH ROW and ENABLE ALWAYS` };
 }
@@ -173,7 +173,7 @@ async function fenceLive(ex: Ex): Promise<ReadinessCheck> {
     `${why} The fence is present in the catalog but is not refusing what it must, so the `
     + 'catalog check cannot be trusted as evidence. Inspect the trigger function '
     + `${FENCE_TRIGGER}() and its WHEN clause (pg_get_triggerdef), confirm billing.compact_read_from `
-    + 'is set, then re-apply migrations 0082 and 0083.' });
+    + 'is set, then re-apply migrations 0082-0085.' });
 
   await ex.execute(sql`SAVEPOINT pt_fence_probe`);
   try {
@@ -200,7 +200,7 @@ async function fenceLive(ex: Ex): Promise<ReadinessCheck> {
     // be a different answer. The column is nullable, and `NEW > OLD` with OLD
     // NULL is NULL rather than false, so the WHEN clause evaluated to NULL and
     // the trigger did not fire at all -- an unstamped build advanced the arm from
-    // NULL and debited the GiB-hours with no evidence whatsoever. Fixed by 0084's
+    // NULL and debited the GiB-hours with no evidence whatsoever. Fixed by 0085's
     // COALESCE, and probed here because a catalog check cannot see a three-valued
     // logic bug.
     await ex.execute(sql`
@@ -213,7 +213,7 @@ async function fenceLive(ex: Ex): Promise<ReadinessCheck> {
       RETURNING sandbox_id`) as any[];
     if (fromNull.length !== 0) {
       return fail('An UNSTAMPED advance of the STORAGE watermark FROM NULL was ALLOWED '
-        + '(the WHEN clause is not NULL-safe; migration 0084 fixes this).');
+        + '(the WHEN clause is not NULL-safe; migration 0085 fixes this).');
     }
 
     const [ev] = await ex.execute(sql`
