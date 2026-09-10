@@ -45,7 +45,7 @@ import { setConfig, loadConfig, K, WRITER_FENCE_WINDOW_MS } from './config';
 import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
 import { cutoverBlockers, writerFenceHits, boundarySentinelScan } from './billingCutover';
-import { fenceArmed } from './accumulatorsReadiness';
+import { fenceArmed, accumulatorsReadiness } from './accumulatorsReadiness';
 import { db } from './db/client';
 import { url } from './db/client';
 
@@ -712,4 +712,45 @@ dbTest('with the fence disabled the hole is real again, the sentinel says so, an
   const now2 = await watermark(id);
   expect(await oldBuildSettlement(id, new Date(), now2.billed_txt),
     'and an unstamped settlement is refused once more').toBe(0);
+});
+
+// ── 12. the storage arm must be able to be NON-vacuous ──────────────────────
+
+dbTest('with storage billed and candidates present, the storage arm reports evidence rather than vacuity', async () => {
+  // A DEAD CHECK READS EXACTLY LIKE A PASSING ONE, which is how this shipped
+  // broken the first time: the readiness module spelled the storage flag
+  // 'billing.bill_storage' when the real key is 'flags.bill_storage', so the
+  // candidate count was always zero and the arm reported "nothing to settle" on
+  // a fleet with 15000 storage segments inside the window. Every gate run said
+  // ok=true. The key is passed in from config.ts now, and this pins the outcome
+  // rather than the plumbing: with storage billed and open watermarks present,
+  // the arm must be satisfied by EVIDENCE.
+  const id = sbxId('storarm');
+  await insertSandbox(id, new Date(Date.now() - 600_000));
+  await setBoundary(new Date(Date.now() - 300_000));
+  await setConfig(K.BILL_STORAGE, true, ACTOR);
+  await loadConfig();
+  try {
+    // A storage settlement, so there is something for the arm to find.
+    await sampleUptime(undefined, { orgId: ORG });
+
+    const [{ t: boundaryTxt }] = await pg!`
+      SELECT btrim(btrim(value #>> '{}', ''), '"') AS t FROM app_config
+       WHERE key = ${K.COMPACT_READ_FROM}` as any;
+    // In a transaction, as the only production caller does: the live probe opens
+    // a SAVEPOINT, and a savepoint outside a transaction block is an error.
+    let checks: any[] = [];
+    await db.transaction(async (tx: any) => {
+      checks = await accumulatorsReadiness(tx, WRITER_FENCE_WINDOW_MS, boundaryTxt, K.BILL_STORAGE);
+    });
+    const stamp = checks.find((c: any) => c.code === 'stamping')!;
+    expect(stamp.ok, `stamping must pass: ${stamp.detail}`).toBe(true);
+    expect(stamp.detail,
+      'the storage arm must be satisfied by evidence, not by counting zero candidates -- '
+      + 'a vacuous arm here means the check is dead').not.toContain('storage: vacuous');
+    expect(stamp.detail, 'and it must name what it found').toMatch(/storage: \d+ segment/);
+  } finally {
+    await setConfig(K.BILL_STORAGE, false, ACTOR);
+    await loadConfig();
+  }
 });
