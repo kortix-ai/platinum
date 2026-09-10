@@ -267,12 +267,18 @@ async function fenceLive(ex: Ex): Promise<ReadinessCheck> {
  * rolling-deploy drain -- roughly thirty sampler cycles at the 60s cadence, so
  * an arm with work will have had many chances to appear.
  */
-async function stamping(ex: Ex, windowMs: number): Promise<ReadinessCheck> {
+async function stamping(ex: Ex, windowMs: number, billStorageKey: string): Promise<ReadinessCheck> {
   const mins = Math.round(windowMs / 60_000);
   const win = sql.raw(`interval '${mins} minutes'`);
-  // STORAGE CANDIDATES ARE ZERO WHEN STORAGE IS NOT BILLED, and reading that
-  // from app_config in this transaction rather than from the process cache is
-  // the same rule the boundary follows: the caller holds the config lock, so the
+  // STORAGE CANDIDATES ARE ZERO WHEN STORAGE IS NOT BILLED. The key is PASSED IN
+  // rather than spelled here: this file guessed 'billing.bill_storage' when the
+  // real key is 'flags.bill_storage', which made the whole storage arm report
+  // "nothing to settle" on a fleet with 15000 storage segments in the window --
+  // a dead check that reads exactly like a passing one. config.ts owns K, so the
+  // caller supplies it and the two cannot drift.
+  //
+  // Reading it from app_config in this transaction rather than from the process
+  // cache is the same rule the boundary follows: the caller holds the config lock, so the
   // row is the truth and the cache may be a refresh behind. Counting every open
   // watermark unconditionally demanded storage evidence from a fleet running
   // with billing.bill_storage off, where no storage segment can ever exist --
@@ -282,7 +288,7 @@ async function stamping(ex: Ex, windowMs: number): Promise<ReadinessCheck> {
       (SELECT count(*) FROM sandboxes
         WHERE deleted_at IS NULL AND state IN ('running','starting','stopping'))::int AS compute_candidates,
       (SELECT CASE WHEN coalesce((SELECT btrim(btrim(value #>> '{}', ''), '"')
-                                    FROM app_config WHERE key = 'billing.bill_storage'), 'false') = 'true'
+                                    FROM app_config WHERE key = ${billStorageKey}), 'false') = 'true'
                    THEN (SELECT count(*) FROM sandbox_billing_watermark WHERE finalized_at IS NULL)
                    ELSE 0 END)::int AS storage_candidates,
       (SELECT count(*) FROM billing_usage_segments
@@ -320,13 +326,13 @@ async function stamping(ex: Ex, windowMs: number): Promise<ReadinessCheck> {
  * query and its window constant.
  */
 export async function accumulatorsReadiness(
-  ex: Ex, windowMs: number, boundary: string,
+  ex: Ex, windowMs: number, boundary: string, billStorageKey: string,
 ): Promise<ReadinessCheck[]> {
   const reached = await boundaryReached(ex, boundary);
   const armed = await fenceArmed(ex);
   // The probe is meaningless if the trigger is absent or inert, and running it
   // then would report a second, derivative failure that hides the first.
   const live = armed.ok ? await fenceLive(ex) : null;
-  const stamp = await stamping(ex, windowMs);
+  const stamp = await stamping(ex, windowMs, billStorageKey);
   return live ? [reached, armed, live, stamp] : [reached, armed, stamp];
 }
