@@ -716,11 +716,6 @@ const _icoSvg = (paths) => h('svg', {
   width: 16, height: 16, 'aria-hidden': 'true',
 }, ...paths);
 const Ico = {
-  // worker — a bolt: something that runs on demand, not a thing you store
-  worker: () => _icoSvg([
-    h('rect', { width: 18, height: 18, x: 3, y: 3, rx: 3 }),
-    h('path', { d: 'M13 6.5 9.5 12.5H12l-1 5 3.5-6H12l1-5z' }),
-  ]),
   // network-port (Lucide "Network") — three-pin chip, intuitive for "expose ports"
   ports: () => _icoSvg([
     h('rect', { width: 6, height: 6, x: 16, y: 16, rx: 1 }),
@@ -1984,6 +1979,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
   useEffect(() => { api.get('/v1/runtimes').then(r => setRuntimes(r?.runtimes || [])).catch(() => {}); }, [api, authedAt]);
+  // The registry lists what EXISTS, including entries that are only planned.
+  // Anything a caller cannot actually create must not be offered as a filter or
+  // a picker choice. Unknown/absent status is treated as bootable so a future
+  // runtime that forgets the field is not silently hidden.
+  const bootableRuntimes = useMemo(
+    () => (runtimes || []).filter(r => (r?.status ?? 'available') !== 'planned'),
+    [runtimes]);
 
   const refresh = useCallback(async () => {
     const params = new URLSearchParams({ paginated: 'true', limit: String(limit), offset: String(offset) });
@@ -1994,11 +1996,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // Client-side narrows the current PAGE by query — for full-corpus search
       // we'd need a server-side filter; the user dashboard list is small enough
       // that this is fine.
-      // CELLS ARE NOT SANDBOXES ON THIS PAGE. A cell belongs to a Worker and is
-      // shown there with its versions; under "all runtimes" it would read as a
-      // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
-      // runtime explicitly in the filter to see them here anyway.
-      const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
+      // The list used to hide the cell runtime here, because a cell belonged to
+      // a Worker and was listed there instead. There is no cell runtime in this
+      // build and no Workers page to hide it on, so nothing is filtered out --
+      // every sandbox the API returns is one this page is about.
+      const rows = r.rows;
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
@@ -2202,14 +2204,18 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       },
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
-      // Only shown once a second runtime exists: a filter with one choice is noise.
-      runtimes.length > 1 ? h(PlatinumSelect, {
+      // Only shown once a second BOOTABLE runtime exists. `runtimes.length > 1`
+      // was not enough: /v1/runtimes returns the whole registry including
+      // entries whose status is 'planned', and a filter option that no sandbox
+      // can ever match is worse than no filter -- it reads as a feature and
+      // returns an empty list. Today that is 'wasm'.
+      bootableRuntimes.length > 1 ? h(PlatinumSelect, {
         value: runtimeFilter, onChange: e => setRuntimeFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
       },
-        h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
-        runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
+        h('option', { value: 'all' }, 'all runtimes'),
+        bootableRuntimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
       ) : null,
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
@@ -2306,11 +2312,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       className: 'badge border-violet-800 text-violet-300 ml-1',
                       title: 'runtime: ' + s.runtime,
                     }, s.runtime) : null,
-                    // A cell's Worker: the folder it boots from (workers/<name>).
-                    s.worker ? h('span', {
-                      className: 'badge border-violet-900 text-violet-400 ml-1 font-mono',
-                      title: 'worker: ' + s.worker,
-                    }, s.worker) : null,
+                    // The Worker badge is not here: only a runtime that manages its
+                    // own storage ever set sandboxes.worker, and this build has none,
+                    // so the badge could never render.
                     (s.metadata && s.metadata.maintenance) ? h('span', {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
