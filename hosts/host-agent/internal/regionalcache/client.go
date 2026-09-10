@@ -110,7 +110,12 @@ func classifyFillStatus(status int) fillFailureClass {
 }
 
 var (
-	ErrDisabled = errors.New("regional cache disabled")
+	// ErrDisabled is dependency-neutral for the same reason as ErrMiss below: a
+	// host the CP has never granted returns this from every call, and the CAS
+	// materializer needs to tell "not attempted" from "attempted and failed"
+	// without importing this package. errors.ErrUnsupported is Go's stdlib
+	// sentinel for exactly that shape of condition.
+	ErrDisabled = fmt.Errorf("regional cache disabled: %w", errors.ErrUnsupported)
 	// ErrMiss is dependency-neutral so the CAS materializer can recognize a
 	// normal miss without importing this package (and this package need not
 	// import cas). It is intentionally compatible with fs.ErrNotExist.

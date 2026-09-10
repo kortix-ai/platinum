@@ -191,3 +191,23 @@ Diffed by test name: **no failure occurs on the candidate that does not also
 occur on main**. Main has one the candidate does not. The residual failures are
 pre-existing local-environment artifacts -- main's CI is green on the same
 commits -- and none is attributable to this assembly.
+
+## Two places the exclusion could not be made total, stated plainly
+
+**The host agent keeps inert cell storage plumbing.** `cell_s3_gateway.go` and
+`cell_s3_forward.go` are called from `main.go` and `capabilities.go`, and main's
+version of `main.go` carries 142 added lines of which only 40 are cell-related --
+so removing the plumbing costs either 102 lines of unrelated host-agent work or a
+hand rewrite of Go call sites. Every entry point is behind
+`cellRuntimeManagesStorage(p.Runtime)`, and no sandbox in this build can have
+that runtime, so the code cannot execute. The live/manual tests
+(`cell_s3_live_test.go`, `cell_peering_live_test.go`) are left out. The host agent
+builds and vets clean for linux/amd64.
+
+**`cellStorage.ts` ships, but its tests do not.** The module is validation policy
+-- storage env keys a caller may not set, a template allowlist -- and its three
+consumers in `api/sandboxes.ts` are each gated on `storageIsHostManaged`, which
+is false for every runtime here. That makes the guards inert, and it also makes
+their tests unable to exercise them, so `cellStorage.test.ts` and
+`sandboxes.worker.int.test.ts` are removed with the same note as the other cell
+suites. Both come back with the runtime.

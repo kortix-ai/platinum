@@ -106,6 +106,8 @@ class AsyncPlatinum:
                       json: Optional[dict[str, Any]] = None,
                       query: Optional[Dict[str, Any]] = None,
                       content: Optional[Any] = None,
+                      files: Optional[Dict[str, Any]] = None,
+                      data: Optional[Dict[str, Any]] = None,
                       headers: Optional[Dict[str, str]] = None,
                       raw: bool = False,
                       timeout: Optional[float] = None) -> Any:
@@ -115,6 +117,10 @@ class AsyncPlatinum:
             kwargs["json"] = json
         if content is not None:
             kwargs["content"] = content
+        if files is not None:
+            kwargs["files"] = files
+        if data is not None:
+            kwargs["data"] = data
         if headers is not None:
             kwargs["headers"] = headers
         if query:
@@ -159,6 +165,8 @@ class _AsyncSandboxes:
                      image: Optional[Union[Template, dict[str, Any]]] = None,
                      type: Optional[str] = None,
                      region: Optional[str] = None,
+                     runtime: Optional[str] = None,
+                     worker: Optional[str] = None,
                      name: Optional[str] = None,
                      cpu: Optional[int] = None,
                      ram_mb: Optional[int] = None,
@@ -195,7 +203,7 @@ class _AsyncSandboxes:
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("name", name), ("cpu", cpu),
+            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
@@ -234,7 +242,8 @@ class _AsyncSandboxes:
                             host_id=s.get("hostId"))
 
     async def list(self, *, limit: int = 50, offset: int = 0,
-                   state: Optional[str] = None, parent_id: Optional[str] = None,
+                   state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
+                 parent_id: Optional[str] = None,
                    roots_only: bool = False) -> dict[str, Any]:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
 
@@ -244,7 +253,7 @@ class _AsyncSandboxes:
         """
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/sandboxes",
                                      query={"paginated": "true", "limit": limit,
-                                            "offset": offset, "state": state,
+                                            "offset": offset, "state": state, "runtime": runtime, "worker": worker,
                                             "parent_id": "none" if roots_only else parent_id}))
 
     # Annotated with typing.List, not the builtin: `list` is shadowed by the
@@ -1276,3 +1285,8 @@ class _AsyncSandboxProcesses:
         """One record by handle; ``NotFoundError`` once it has been GC'd."""
         return AsyncProcess(self._c, self._id, await self._c.request(
             "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes/{_resource_id_segment(handle, 'process handle')}"))
+
+
+# The Workers client is not part of this release: it called /v1/workers,
+# which this build does not serve, so every method on it would have been a
+# 404. It comes back with the deployment surface it describes.

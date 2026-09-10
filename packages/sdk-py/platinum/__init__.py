@@ -281,6 +281,8 @@ class Platinum:
                 json: Optional[dict[str, Any]] = None,
                 query: Optional[Dict[str, Any]] = None,
                 content: Optional[Any] = None,
+                files: Optional[Dict[str, Any]] = None,
+                data: Optional[Dict[str, Any]] = None,
                 headers: Optional[Dict[str, str]] = None,
                 raw: bool = False,
                 timeout: Optional[float] = None) -> Any:
@@ -294,6 +296,10 @@ class Platinum:
             kwargs["json"] = json
         if content is not None:
             kwargs["content"] = content
+        if files is not None:
+            kwargs["files"] = files
+        if data is not None:
+            kwargs["data"] = data
         if headers is not None:
             kwargs["headers"] = headers
         if query:
@@ -342,6 +348,8 @@ class _Sandboxes:
                image: Optional[Union["Template", dict[str, Any]]] = None,
                type: Optional[str] = None,
                region: Optional[str] = None,
+               runtime: Optional[str] = None,
+               worker: Optional[str] = None,
                name: Optional[str] = None,
                cpu: Optional[int] = None,
                ram_mb: Optional[int] = None,
@@ -401,7 +409,7 @@ class _Sandboxes:
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("name", name), ("cpu", cpu),
+            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
@@ -453,7 +461,8 @@ class _Sandboxes:
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
-             state: Optional[str] = None, parent_id: Optional[str] = None,
+             state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
+             parent_id: Optional[str] = None,
              roots_only: bool = False) -> dict[str, Any]:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
 
@@ -463,7 +472,7 @@ class _Sandboxes:
         """
         return cast("dict[str, Any]", self._c.request("GET", "/v1/sandboxes",
                                query={"paginated": "true", "limit": limit,
-                                      "offset": offset, "state": state,
+                                      "offset": offset, "state": state, "runtime": runtime, "worker": worker,
                                       "parent_id": "none" if roots_only else parent_id}))
 
     # Annotated with typing.List, not the builtin: `list` is shadowed by the
@@ -2860,3 +2869,41 @@ class Template:
 from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
 __all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+
+# ── Workers: deploy a built module to the folder cells boot from ─────────────
+def parse_jsonc(text: str) -> Any:
+    """wrangler.jsonc is JSON with comments and trailing commas; strip both, outside strings."""
+    out: list[str] = []
+    i, n, in_str = 0, len(text), False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if ch == "\\":
+                out.append(nxt); i += 2; continue
+            if ch == '"':
+                in_str = False
+            i += 1; continue
+        if ch == '"':
+            in_str = True; out.append(ch); i += 1; continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                i += 1
+            i += 2; continue
+        out.append(ch); i += 1
+    import re as _re
+    return _json.loads(_re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
+
+
+# manifest_from_wrangler is not part of this release: it builds the payload for
+# POST /v1/workers/{name}/versions, an endpoint this build does not serve.
+
+# The Workers client is not part of this release: it called /v1/workers,
+# which this build does not serve, so every method on it would have been a
+# 404. It comes back with the deployment surface it describes.

@@ -436,6 +436,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes": {
         parameters: {
             query?: never;
@@ -1137,6 +1153,20 @@ export interface components {
             exit_code: number;
             timed_out?: boolean;
         };
+        SandboxLogs: {
+            /** @description The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app. */
+            source: string;
+            /** @description Where that log lives inside the guest. */
+            path: string;
+            /** @description Every source this sandbox's runtime offers, so a client can build its tabs from one call. */
+            sources: string[];
+            /** @description false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty. */
+            exists: boolean;
+            /** @description The last ?tail= lines (default 200, max 2000), oldest first, without line terminators. */
+            lines: string[];
+            /** @description The file has more lines than were returned. */
+            truncated: boolean;
+        };
         SandboxState: {
             id: string;
             name: string | null;
@@ -1157,6 +1187,10 @@ export interface components {
             cpu: number;
             ramMb: number;
             diskGb: number;
+            /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
+            runtime?: string;
+            /** @description The folder under the org's storage prefix (workers/<name>) that a runtime managing its own storage boots from. No runtime in this deployment does, so this is null; setting it is refused. */
+            worker?: string | null;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
@@ -2885,6 +2919,8 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 state?: string;
+                runtime?: string;
+                worker?: string;
             };
             header?: never;
             path?: never;
@@ -3123,6 +3159,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdLogs: {
+        parameters: {
+            query?: {
+                source?: string;
+                tail?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxLogs"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -3551,6 +3619,11 @@ export interface operations {
                     inode_quota?: number;
                     /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
                     mount_path?: string;
+                    /**
+                     * @description Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.
+                     * @enum {string}
+                     */
+                    mount_path_policy?: "volume_id";
                     /** @description Local Volume only: pick this sandbox host and attach when it is running. */
                     sandbox_id?: string;
                     /** @description Local Volume only: pin the backing disk to this host. */

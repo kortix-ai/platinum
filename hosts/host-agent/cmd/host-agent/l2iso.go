@@ -33,6 +33,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
@@ -63,7 +64,77 @@ var (
 	// distinguish an agent-created TAP from an unaccounted bridge port. l2Mu
 	// guards every access.
 	managedTaps = map[string]struct{}{}
+	// peerGroups is the control plane's last delivered answer to "which
+	// sandboxes on this host may talk to each other" (infra/celld/PEERING.md).
+	// SANDBOX IDS, never TAP names or IPs: the agent resolves those from its own
+	// vms map, so a wrong or stale answer here can never name an interface the
+	// agent has not itself bound anti-spoof to. l2Mu guards it.
+	peerGroups []peerGroupWire
+	// peerStats is what the last reconciliation did, reported in the heartbeat
+	// as metadata.peering so "why can't cell B reach cell A" is answerable
+	// from the control plane instead of a host shell.
+	peerStats peerReconcileStats
 )
+
+// peerReconcileStats is the heartbeat's view of peer reconciliation.
+type peerReconcileStats struct {
+	GroupsWanted   int    `json:"groupsWanted"`   // groups the control plane sent
+	GroupsResolved int    `json:"groupsResolved"` // groups with >= 2 members this host could bind to a TAP
+	MembersSkipped int    `json:"membersSkipped"` // members with no VM / no TAP on this host
+	PairsAdded     int    `json:"pairsAdded"`
+	PairsDeleted   int    `json:"pairsDeleted"`
+	IPsAdded       int    `json:"ipsAdded"`
+	IPsDeleted     int    `json:"ipsDeleted"`
+	Failures       int    `json:"failures"`
+	At             string `json:"at,omitempty"`
+	// LastError is the first nft failure of the last reconciliation, verbatim
+	// but bounded: on dev every one of 12 element adds failed each beat and
+	// nothing outside the host's journal said why (measured 2026-09-05).
+	LastError string `json:"lastError,omitempty"`
+	// Totals are MONOTONIC since the agent started. Everything above is what the
+	// LAST reconciliation did, which on a quiet beat is zeros — so a grant and a
+	// withdrawal that both happened between two heartbeats showed as nothing on
+	// dev (2026-09-05: pairs granted in ≤10 s, withdrawn in 1 s, heartbeat
+	// "pairsAdded 0 pairsDeleted 0"). Totals cannot un-happen.
+	Totals *peerTotals `json:"totals,omitempty"`
+}
+
+type peerTotals struct {
+	Reconciles   int `json:"reconciles"`
+	PairsAdded   int `json:"pairsAdded"`
+	PairsDeleted int `json:"pairsDeleted"`
+	IPsAdded     int `json:"ipsAdded"`
+	IPsDeleted   int `json:"ipsDeleted"`
+	Failures     int `json:"failures"`
+}
+
+var peerTotalsAcc peerTotals
+
+// boundedErr keeps an nft failure short enough for a heartbeat.
+func boundedErr(err error, out []byte) string {
+	msg := err.Error() + ": " + string(bytes.TrimSpace(out))
+	if len(msg) > 240 {
+		msg = msg[:240]
+	}
+	return msg
+}
+
+// peerStatsSnapshot is safe to call from the heartbeat goroutine.
+func peerStatsSnapshot() peerReconcileStats {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	snap := peerStats
+	tot := peerTotalsAcc
+	snap.Totals = &tot
+	return snap
+}
+
+// peerGroupWire is the heartbeat's peerGroups element. ID is opaque (the CP
+// sends an org id) and is used only in this agent's logs.
+type peerGroupWire struct {
+	ID        string   `json:"id"`
+	Sandboxes []string `json:"sandboxes"`
+}
 
 // l2Mode reads the enforcement mode on every call, so host.env plus a restart
 // is the break-glass. There is no "off": audit still drops cross-tenant
@@ -202,7 +273,69 @@ func releaseTapBindings(tap string) {
 	l2Mu.Lock()
 	defer l2Mu.Unlock()
 	delete(managedTaps, tap)
+	// PEER ELEMENTS FIRST, and this order is load-bearing rather than tidy.
+	//
+	// TAP names and guest IPs are BOTH RECYCLED — pt-tap-<vsockCid>, pt-fork-
+	// <octet>, pt-clo-<octet> — so a peer element that outlives its sandbox does
+	// not merely go stale, it waits to be inherited by whoever gets that name
+	// next, and that guest can belong to any org. The CP-driven reconcile is a
+	// 60s backstop; revocation has to be immediate and local, here.
+	//
+	// It runs BEFORE delTapElems because the ROUTED peer set is keyed by
+	// ADDRESS, and the only place this agent can still learn this TAP's address
+	// is the tap_ip binding delTapElems is about to remove. Afterwards there is
+	// nothing left to resolve it from and the routed half of the hole survives.
+	delPeerElems(tap)
 	delTapElems(tap)
+}
+
+// delPeerElems withdraws every peer element that mentions a TAP, on both
+// layers. Caller holds l2Mu. Best effort in the same sense as the rest of this
+// file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+//
+// It COUNTS into the heartbeat totals: this is the path a cell's delete takes
+// (the withdrawal lands in ~1 s, long before the next reconcile), and totals
+// that only saw reconcile-driven deletes read pairsDeleted 0 forever on dev
+// (2026-09-05 09:02Z, measured right after the totals shipped).
+func delPeerElems(tap string) {
+	if tap == "" {
+		return
+	}
+	bdoc := listTable("bridge", l2iso.BridgeTable)
+	// The TAP's own addresses, read before its binding is dropped.
+	ips := map[string]struct{}{}
+	for _, e := range bdoc.Elements(l2iso.SetTapIP) {
+		if e.Tap == tap {
+			ips[e.Val] = struct{}{}
+		}
+	}
+	for _, e := range bdoc.PeerElements(l2iso.SetPeerPairs) {
+		if e.A != tap && e.B != tap {
+			continue
+		}
+		if out, err := runNft(l2iso.DelPeerPairArgs(e)...); err != nil {
+			peerTotalsAcc.Failures++
+			log.Printf("[host-agent] WARN l2iso: unpair %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
+		} else {
+			peerTotalsAcc.PairsDeleted++
+		}
+	}
+	if len(ips) == 0 {
+		return
+	}
+	for _, e := range listTable("inet", l2iso.FilterTable).PeerElements(l2iso.SetPeerIPs) {
+		if _, a := ips[e.A]; !a {
+			if _, b := ips[e.B]; !b {
+				continue
+			}
+		}
+		if out, err := runNft(l2iso.DelPeerIPArgs(e)...); err != nil {
+			peerTotalsAcc.Failures++
+			log.Printf("[host-agent] WARN l2iso: unpair ip %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
+		} else {
+			peerTotalsAcc.IPsDeleted++
+		}
+	}
 }
 
 // delTapElems drops every element belonging to a TAP from both sets. Takes only
@@ -388,4 +521,192 @@ func ensureAntispoof() {
 	}
 	antispoofInstalled = true
 	log.Printf("[host-agent] l2iso: anti-spoof armed (mode=%s)", mode)
+}
+
+// ---------------------------------------------------------------------------
+// Peer reconciliation (infra/celld/PEERING.md)
+// ---------------------------------------------------------------------------
+
+// setPeerGroups records the heartbeat's answer and reports whether it changed.
+//
+// An ABSENT or empty field arrives here as nil, and that is load-bearing:
+// reconcilePeerSets then withdraws every element. For an allowlist that is the
+// correct reading of silence, and it is the opposite of how this agent treats a
+// missing secretsEpochs feed — there, absence means "no opinion" and the host
+// widens its reconcile. A heartbeat that did not COMPLETE never reaches this
+// function at all, so a CP outage neither opens nor closes anything.
+func setPeerGroups(groups []peerGroupWire) (changed bool) {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	if peerGroupsEqual(peerGroups, groups) {
+		return false
+	}
+	peerGroups = groups
+	return true
+}
+
+// peerGroupsEqual compares two wire answers exactly, including member ORDER.
+// The CP sorts before sending precisely so this comparison is stable; treating
+// a reordering as a change would rewrite nft elements on a beat that decided
+// nothing, and celld reacts to a peer disappearing by reconfiguring its
+// ensemble — the churn PEERING.md measured as the cause of every degrade.
+func peerGroupsEqual(a, b []peerGroupWire) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || len(a[i].Sandboxes) != len(b[i].Sandboxes) {
+			return false
+		}
+		for j := range a[i].Sandboxes {
+			if a[i].Sandboxes[j] != b[i].Sandboxes[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// resolvePeerGroups turns CP-declared sandbox IDs into the TAP/IP bindings this
+// agent has actually created. Caller holds l2Mu; this takes vmsMu, which is the
+// established order (ensureAntispoof -> desiredBindings does the same).
+//
+// A sandbox the CP names but this host does not run is SKIPPED, not an error:
+// during a migration or a start the CP legitimately knows about a member before
+// or after this agent does, and the next tick converges. A group left with
+// fewer than two resolvable members authorises nothing.
+// The agent's OWN ceiling on peer elements, which is not the control plane's.
+//
+// peerGroups.ts caps membership at 8 and groups at 32, and that cap is a policy
+// decision about what peering should mean. This is a RESOURCE decision about
+// what this host will spend, and the agent does not get to assume the CP
+// applied its own limit — a regression there, or a CP newer than this agent,
+// arrives here as a number.
+//
+// It matters because peer elements grow n², measured:
+//
+//		  8 members ->        112 elements,  25 µs   (the CP's cap)
+//		 64 members ->      8,064 elements,   2.6 ms
+//		256 members ->    130,560 elements,    53 ms
+//	  1024 members ->  2,095,104 elements,   928 ms  -- to BUILD, before nft sees them
+//
+// And the loop this runs in is the same one that maintains ANTI-SPOOF for every
+// sandbox on the host. So an implausible peer group does not merely break
+// peering for one org; it stalls source validation for every other tenant on
+// the box, cell or not. That blast radius is the reason for a ceiling here
+// rather than trust in the sender.
+//
+// 8192 is ~4.5x the CP's worst case (32 groups x 112 = 3,584), so a legitimate
+// widening of the CP's policy does not trip it, while the pathological case
+// stays bounded.
+//
+// Truncation drops WHOLE GROUPS, never part of one: half a group is an
+// allowlist nobody designed, and celld reacts to a peer it cannot reach by
+// reconfiguring its ensemble. Dropping the group entirely puts that org on
+// bucket acks — slower, correct, and the same state it is in today.
+const maxPeerElemsPerHost = 8192
+
+// peerElemCost is what a group of n members costs across both layers: n*(n-1)
+// ordered pairs in the tap set, and the same again in the routed set.
+func peerElemCost(n int) int { return 2 * n * (n - 1) }
+
+func resolvePeerGroups() []l2iso.PeerGroup {
+	if len(peerGroups) == 0 {
+		return nil
+	}
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	out := make([]l2iso.PeerGroup, 0, len(peerGroups))
+	budget := maxPeerElemsPerHost
+	dropped := 0
+	for _, g := range peerGroups {
+		members := make([]l2iso.Binding, 0, len(g.Sandboxes))
+		for _, sid := range g.Sandboxes {
+			v := vms[sid]
+			if v == nil || v.tapName == "" {
+				peerStats.MembersSkipped++
+				continue
+			}
+			members = append(members, l2iso.Binding{Tap: v.tapName, IP: v.ip, MAC: v.mac})
+		}
+		if len(members) < 2 {
+			continue
+		}
+		// Costed AFTER resolution, because only members this agent actually
+		// bound can produce an element — a group naming a thousand sandboxes
+		// that live on other hosts costs nothing here.
+		cost := peerElemCost(len(members))
+		if cost > budget {
+			dropped++
+			continue
+		}
+		budget -= cost
+		out = append(out, l2iso.PeerGroup{ID: g.ID, Members: members})
+	}
+	if dropped > 0 {
+		// LOUD, and every beat it stays true. An allowlist that silently
+		// authorises less than it was told to is the kind of thing that gets
+		// diagnosed as "celld is slow" for a week.
+		log.Printf("[l2iso] WARN peer element budget %d exhausted: %d group(s) DROPPED and their sandboxes are NOT peered "+
+			"(they fall back to bucket acks). This host resolved more peer members than the control plane should ever send.",
+			maxPeerElemsPerHost, dropped)
+	}
+	return out
+}
+
+// reconcilePeerSets makes both peer sets agree with the CP's groups. Like
+// ensureAntispoof it never returns an error and never gates schedulability, but
+// its failure direction is the opposite one: anti-spoof failing leaves a hole
+// in source validation, whereas this failing leaves guest-to-guest traffic
+// DROPPED, which is the state the whole host is in today.
+//
+// Deletes are applied before adds so a withdrawn pair never overlaps a new one
+// that happens to reuse an interface name.
+func reconcilePeerSets() {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+
+	peerStats = peerReconcileStats{GroupsWanted: len(peerGroups), At: time.Now().UTC().Format(time.RFC3339)}
+	groups := resolvePeerGroups()
+	peerStats.GroupsResolved = len(groups)
+	bdoc := listTable("bridge", l2iso.BridgeTable)
+	fdoc := listTable("inet", l2iso.FilterTable)
+	plan := l2iso.ReconcilePeers(groups,
+		bdoc.PeerElements(l2iso.SetPeerPairs),
+		fdoc.PeerElements(l2iso.SetPeerIPs))
+	peerTotalsAcc.Reconciles++
+	if plan.Empty() {
+		return
+	}
+	fail := 0
+	run := func(args []string, what string) {
+		if out, err := runNft(args...); err != nil {
+			fail++
+			if peerStats.LastError == "" {
+				peerStats.LastError = what + ": " + boundedErr(err, out)
+			}
+			log.Printf("[host-agent] WARN l2iso: %s: %v: %s", what, err, bytes.TrimSpace(out))
+		}
+	}
+	for _, e := range plan.DelPairs {
+		run(l2iso.DelPeerPairArgs(e), fmt.Sprintf("unpair %s . %s", e.A, e.B))
+	}
+	for _, e := range plan.DelIPs {
+		run(l2iso.DelPeerIPArgs(e), fmt.Sprintf("unpair ip %s . %s", e.A, e.B))
+	}
+	for _, e := range plan.AddPairs {
+		run(l2iso.AddPeerPairArgs(e), fmt.Sprintf("pair %s . %s", e.A, e.B))
+	}
+	for _, e := range plan.AddIPs {
+		run(l2iso.AddPeerIPArgs(e), fmt.Sprintf("pair ip %s . %s", e.A, e.B))
+	}
+	peerStats.PairsAdded, peerStats.PairsDeleted = len(plan.AddPairs), len(plan.DelPairs)
+	peerStats.IPsAdded, peerStats.IPsDeleted, peerStats.Failures = len(plan.AddIPs), len(plan.DelIPs), fail
+	peerTotalsAcc.PairsAdded += len(plan.AddPairs)
+	peerTotalsAcc.PairsDeleted += len(plan.DelPairs)
+	peerTotalsAcc.IPsAdded += len(plan.AddIPs)
+	peerTotalsAcc.IPsDeleted += len(plan.DelIPs)
+	peerTotalsAcc.Failures += fail
+	log.Printf("[host-agent] l2iso: peers reconciled over %d group(s) (+%d/-%d pairs, +%d/-%d ips, %d failure(s))",
+		len(groups), len(plan.AddPairs), len(plan.DelPairs), len(plan.AddIPs), len(plan.DelIPs), fail)
 }

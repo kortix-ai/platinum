@@ -36,36 +36,6 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
-  Worker: {
-    type: 'object',
-    description: "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
-    properties: {
-      name: { type: 'string' },
-      script_name: { type: ['string', 'null'], description: 'The wrangler `name` of the active version; null before the first activation.' },
-      version: { type: ['string', 'null'], description: 'Active version (16 hex, content-addressed); null before the first activation.' },
-      prefix: { type: ['string', 'null'] },
-      cells: { description: 'Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}.' },
-    },
-    required: ['name'],
-  },
-  WorkerVersion: {
-    type: 'object',
-    properties: {
-      name: { type: 'string' }, script_name: { type: 'string' },
-      version: { type: 'string', description: 'First 16 hex of sha256(bundle) — celld\'s own version id; the same bundle is the same version.' },
-      prefix: { type: 'string' }, bytes: { type: 'integer' },
-    },
-    required: ['name', 'script_name', 'version', 'prefix', 'bytes'],
-  },
-  WorkerActivation: {
-    type: 'object',
-    properties: {
-      name: { type: 'string' }, script_name: { type: 'string' }, version: { type: 'string' },
-      cells: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, state: { type: 'string' } } } },
-      restart_required: { type: 'boolean', description: 'celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.' },
-    },
-    required: ['name', 'script_name', 'version', 'cells', 'restart_required'],
-  },
   ExposedPort: {
     type: 'object',
     properties: {
@@ -164,7 +134,7 @@ export const COMPONENTS: Record<string, JSON> = {
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
-      worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
+      worker: { type: ['string', 'null'], description: "The folder under the org's storage prefix (workers/<name>) that a runtime managing its own storage boots from. No runtime in this deployment does, so this is null; setting it is refused." },
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
@@ -670,18 +640,6 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
-  'POST /v1/workers/{name}/versions': {
-    type: 'object',
-    description: 'multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.',
-    properties: {
-      bundle: { type: 'string', format: 'binary', description: 'The built main module (esbuild output), ≤ 32 MiB.' },
-      manifest: { type: 'string', description: 'JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations.' },
-    },
-    required: ['bundle', 'manifest'],
-  },
-  'POST /v1/workers/{name}/activate': {
-    type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
-  },
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
@@ -943,7 +901,6 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
-  'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{id}/files': 'application/octet-stream',
 };
 
@@ -953,10 +910,6 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
-  'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
-  'GET /v1/workers/{name}': { '200': ref('Worker') },
-  'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
-  'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'POST /v1/volumes': {
     '201': ref('VolumeCreateResponse'), '207': ref('VolumeCreateResponse'),

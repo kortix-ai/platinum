@@ -80,8 +80,8 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 
 | Command | What it does |
 |---|---|
-| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
-| `pt sandbox list [--state s] [--limit n]` | List sandboxes (default 50). `ls` works too. |
+| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
+| `pt sandbox list [--state s] [--runtime r] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
 | `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
@@ -277,3 +277,12 @@ export PLATINUM_API_KEY=pt_live_…
 pt sandbox list --state running -o json | jq -r '.[].id'
 pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ```
+
+## Workers
+
+```
+pt worker deploy [dir] [--name <worker>] [--bundle <built file>] [--no-activate]
+pt worker list · pt worker get <name> · pt worker activate <name> <version>
+```
+
+`deploy` reads `wrangler.json[c]` in `dir` and the module it already built (`main`), derives celld's manifest, uploads it (`POST /v1/workers/<name>/versions`, version = first 16 hex of sha256) and activates it. No storage credentials and no celld binary; on celld 0.3.0 the cells it names must be restarted to load the version.

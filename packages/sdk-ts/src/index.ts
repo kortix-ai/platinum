@@ -418,6 +418,10 @@ export interface SandboxSpec {
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
+  /** Execution backend — one of GET /v1/runtimes. Omit for microvm. See docs/runtimes.md. */
+  runtime?:           string;
+  /** A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with runtime 'cell'. */
+  worker?:            string;
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
@@ -965,6 +969,10 @@ export interface SandboxState {
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
+  /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
+  runtime?: string;
+  /** A cell's Worker folder under the org prefix; null/absent = the org root. */
+  worker?: string | null;
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -1152,7 +1160,7 @@ export class Platinum {
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
+    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
@@ -1272,6 +1280,11 @@ export class Platinum {
   }
 
   // ──────────── high-level: sandboxes ────────────
+  // The Workers client is not part of this release. It called /v1/workers,
+  // which this build does not serve, so every method on it would have been a
+  // 404 -- an SDK that documents endpoints the server does not have is worse
+  // than one that omits them.
+
   readonly sandboxes = {
     /**
      * Create a sandbox. Pass `template` (pre-built name/id) or `image`
@@ -1331,10 +1344,10 @@ export class Platinum {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
-    list:   async (opts?: { limit?: number; offset?: number; state?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
+    list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: {
-          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state,
+          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state, runtime: opts?.runtime, worker: opts?.worker,
           // 'none' is the server's sentinel for "no parent". rootsOnly wins so
           // passing both can't silently produce a contradictory filter.
           parent_id: opts?.rootsOnly ? 'none' : opts?.parent_id,
@@ -2337,3 +2350,7 @@ export type { BuildStep, BuildOpts, BuildResult } from './template.js';
 // `bun run gen`). Import these for exact request/response shapes straight off
 // the spec — e.g. `Schemas['SandboxState']`, `Schemas['ExecResult']`.
 export type { components as Schemas, paths as ApiPaths, operations as ApiOperations } from './generated/schema.js';
+
+// The Worker manifest helpers and the Worker/WorkerVersion/WorkerActivation
+// types are not exported here: they describe a deployment surface this release
+// does not serve. They come back with it.

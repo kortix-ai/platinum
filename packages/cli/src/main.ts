@@ -21,6 +21,8 @@ import { whoamiCommand } from './commands/whoami';
 import { sandboxCommand } from './commands/sandbox';
 import { templateCommand } from './commands/template';
 import { volumeCommand } from './commands/volume';
+// workerCommand is not registered: `pt worker` drives /v1/workers, which this
+// release does not serve.
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';

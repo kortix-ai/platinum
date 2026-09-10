@@ -49,6 +49,7 @@ Common create fields:
 | `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
+| `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 
 The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volume_ids` ([Volumes](volumes.md)), and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
