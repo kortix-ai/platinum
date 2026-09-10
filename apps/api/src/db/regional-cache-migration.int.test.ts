@@ -111,6 +111,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       writerFenceTable: boolean;
       writerFenceIndexes: number;
       writerFenceCondition: boolean;
+      writerFenceEnableAlways: boolean;
+      writerFenceStorageColumns: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -339,14 +341,46 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             -- INDEPENDENT watermarks, and a stopped box billing storage never
             -- touches billed_through -- most of a real fleet. A fence that lost
             -- this clause would still read as though it covered every writer.
-            and pg_get_triggerdef(t.oid) ~ 'new\.storage_billed_through > old\.storage_billed_through'
+            -- COALESCEd on BOTH sides since 0085, and the pin moved with it
+            -- rather than being relaxed. The column is nullable, and a bare
+            -- a bare new-greater-than-old with old NULL evaluates to NULL rather
+            -- than false, so the whole predicate goes NULL and the trigger does
+            -- not fire at all: an unstamped build advanced the arm from NULL and
+            -- debited the GiB-hours with no evidence. Pinning the coalesced form
+            -- is what stops a later, tidier-looking edit reintroducing it.
+            -- Backslashes DOUBLED. This is a template literal, so a single
+            -- backslash is eaten by JS before Postgres ever sees it: the
+            -- neighbouring pins above degrade from an escaped dot to "any
+            -- character" and still happen to match, but an eaten backslash in
+            -- front of a parenthesis leaves the regex unbalanced and Postgres
+            -- rejects it outright.
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(new\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(old\\.storage_billed_through, ''-infinity'
             and pg_get_triggerdef(t.oid) ~ 'old\.finalized_at IS NULL'
             and pg_get_triggerdef(t.oid) ~ 'new\.seg_writer_at IS DISTINCT FROM old\.seg_writer_at'
            from pg_trigger t
            join pg_class c on c.oid = t.tgrelid
           where c.relname = 'sandbox_billing_watermark'
             and t.tgname = 'trg_billing_refuse_unstamped_settlement'
-            and not t.tgisinternal) as "writerFenceCondition"`;
+            and not t.tgisinternal) as "writerFenceCondition",
+        -- 0083, re-applied by 0085 because CREATE TRIGGER resets it. 'O'
+        -- (ORIGIN) does not fire under session_replication_role='replica' --
+        -- what pg_restore --disable-triggers sets and a logical replication
+        -- apply worker runs under, i.e. the paths that replay old writes. The
+        -- readiness gate asserts on this flag, so a fence that silently
+        -- reverted to 'O' would pass a presence check while sitting inert.
+        (select t.tgenabled = 'A'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceEnableAlways",
+        -- 0084. Without these a storage-only refusal is recorded against two
+        -- EQUAL compute watermarks and reads as a no-op.
+        (select count(*)::int from information_schema.columns
+          where table_name = 'billing_writer_fence_hits'
+            and column_name in ('old_storage_billed_through',
+                                'new_storage_billed_through')) as "writerFenceStorageColumns"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -393,6 +427,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       writerFenceTable: true,
       writerFenceIndexes: 2,
       writerFenceCondition: true,
+      writerFenceEnableAlways: true,
+      writerFenceStorageColumns: 2,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -422,7 +458,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788985307403);
+  expect(finalMigration.folderMillis).toBe(1788998717538);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
