@@ -118,21 +118,20 @@ test('the per-org micros total equals the readers\' own cost formula', () => {
   expect(owed).toBe(120 * 2 * 10 + Math.round(120 * 2048 / 1024) * 3 + (120 * 4 * 90) / 3600);
 });
 
-// A CELL MUST STAY BILLABLE, and this guards a failure mode with a precedent
-// in this very branch.
+// EVERY RUNTIME MUST STAY BILLABLE, and this guards a failure mode with a
+// precedent in this very branch.
 //
-// The billing sampler selects sandboxes by STATE, with no runtime filter, so a
-// cell is billed for its allocated cpu/ram/storage exactly like a microVM —
-// which is what RUNTIMES.cell.resources.billed declares. Nothing special was
-// needed to make that true.
+// The billing sampler selects sandboxes by STATE, with no runtime filter, so
+// every runtime is billed for its allocated cpu/ram/storage on the same path.
+// Nothing special was needed to make that true.
 //
 // The risk is someone making it false by accident. The automatic BACKUP sweep
 // in this same file's neighbourhood was correctly narrowed to runtimes that
-// declare `snapshot`, and narrowing a sweep by runtime is now an established
-// move in this codebase. Doing the same to billing would make every cell free,
-// silently, with no test failing and no error anywhere — revenue is not
+// declare `snapshot`, and narrowing a sweep by runtime is an established move
+// in this codebase. Doing the same to billing would make a whole runtime free,
+// silently, with no test failing and no error anywhere -- revenue is not
 // something a type checker notices.
-describe('cells are billed like any other sandbox', () => {
+describe('every runtime is billed on the same path', () => {
   test('the sampler query filters on state, never on runtime', () => {
     const { readFileSync } = require('node:fs');
     const { join } = require('node:path');
@@ -142,7 +141,7 @@ describe('cells are billed like any other sandbox', () => {
     // The WHERE clause of the sample query, up to its ORDER BY.
     const where = src.slice(at, src.indexOf('ORDER BY s.id', at));
     expect(where).toContain('s.deleted_at IS NULL');
-    expect(where, 'a runtime filter here would make every cell free, silently').not.toContain('s.runtime');
+    expect(where, 'a runtime filter here would make a whole runtime free, silently').not.toContain('s.runtime');
   });
 
   test('the watermark backfill covers every runtime', () => {
@@ -154,17 +153,30 @@ describe('cells are billed like any other sandbox', () => {
     const stmt = src.slice(at, at + 600);
     // No watermark means the sampler's JOIN drops the sandbox and it is never
     // charged for anything.
-    expect(stmt, 'a runtime filter here would leave cells with no watermark, hence unbilled').not.toContain('s.runtime');
+    expect(stmt, 'a runtime filter here leaves a runtime with no watermark, hence unbilled').not.toContain('s.runtime');
   });
 
-  test('the registry claims only units that are actually implemented', () => {
-    for (const unit of RUNTIMES.cell.resources.billed) {
-      expect(BILLED_UNITS_IMPLEMENTED).toContain(unit);
+  // Generalised over the registry rather than naming one runtime. It used to
+  // assert on RUNTIMES.cell, which this release does not ship -- and a test that
+  // names a specific runtime stops covering anything the moment that entry moves.
+  // Iterating the registry keeps the invariant true for whatever is in it, today
+  // and when the excluded runtime is added back.
+  test('no runtime claims a billed unit that nothing computes', () => {
+    const keys = Object.keys(RUNTIMES);
+    expect(keys.length, 'an empty registry would make this vacuous').toBeGreaterThan(0);
+    for (const key of keys) {
+      for (const unit of RUNTIMES[key].resources.billed) {
+        expect(BILLED_UNITS_IMPLEMENTED,
+          `${key} claims the billed unit '${unit}', which nothing computes -- an invoice `
+          + 'would promise a line no code produces').toContain(unit);
+      }
     }
-    // 'requests' is celld-native metering and does NOT exist. The registry must
-    // not claim it, or an invoice promises a line nothing computes.
-    // requests are metered at the sandbox proxy now (src/requestMeter.ts): the cell claims them, the microVM does not.
-  expect(RUNTIMES.cell.resources.billed).toContain('requests');
-  expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
+  });
+
+  test('the microVM does not claim per-request billing', () => {
+    // requests are metered at the sandbox proxy (src/requestMeter.ts) for
+    // runtimes that declare them. The microVM bills cpu/ram/storage and must not
+    // also claim requests, or the same traffic is charged twice.
+    expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
   });
 });

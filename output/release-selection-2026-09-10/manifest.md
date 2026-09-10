@@ -70,3 +70,51 @@ Include it only on the owner's word.
 cell runtime and supervisor, Workers registry and deployment APIs, Workers
 dashboard and admin surfaces, the Worker SDK and CLI surface, celld bindings and
 peering. Selection is by what the code does, not who wrote it.
+
+## Migration identity is preserved, including for the excluded feature
+
+The candidate keeps main's migration ledger intact rather than renumbering
+around the gaps. Two entries had no SQL file after the selection, and dropping
+them from the journal would have been the easy fix and the wrong one: a
+divergent ledger is what makes the eventual reunion with main a conflict rather
+than a merge.
+
+- `0068_schema_snapshot_resync` — no SQL by design; it carries the snapshot that
+  repairs a chain that had stopped at 0050 while the journal ran to 0067.
+- `0069_sandbox_worker` — one nullable column, `sandboxes.worker`. It belongs to
+  the excluded feature and is included anyway. Schema ahead of code is the
+  direction this repo requires (expand-only, migrate-before-deploy); a column
+  nothing reads is inert, and a migration ledger with a hole in it is not.
+
+`meta/0046_snapshot.json` is deleted, as main's 0068 did. It was a byte-identical
+copy of 0045, giving two snapshots one parent, and drizzle-kit refuses to run at
+all against that — so on the candidate the drift check could not run, which is
+not the same as "there is no drift" and is exactly the confusion that let a
+column reach production without its migration on 2026-09-03.
+
+`schema.ts` comes from main for the same reason. Staging's predates the compact
+representation entirely, and keeping it would have had `db:gen` propose dropping
+`billing_request_watermarks`, the segment period columns, `settled_through`,
+`settle_count` and `seg_writer_at`. Main's declares no cell or worker tables --
+only that one column -- so this costs nothing beyond it.
+
+Verified on a database built from the candidate's own migrations: the fence is
+`tgenabled='A'`, both storage evidence columns exist, `sandboxes.worker` exists,
+and `db:gen` reports no schema changes.
+
+## The timer replacement is ported, not re-derived
+
+All nine commits of the accumulators readiness work (merged to main as PR #950)
+are cherry-picked with `-x`, so each carries its origin SHA. The candidate has
+no `ACCUMULATORS_MIN_BOUNDARY_AGE_MS` left.
+
+Re-run against the candidate rather than trusted from main: 13/13 writer fence,
+2/2 migration chain, 3/3 sentinel, 10/10 cutover boundary, 65/65 segments, 9/9
+finalize, 92/92 alert-cron, 34/34 config validation, 17/17 meter, 19/19 sampler.
+
+One test did fail here that passed on main, which is the reason for re-running:
+`billing.sampler.test.ts` asserted on `RUNTIMES.cell`, a runtime this release
+removes. It was generalised to iterate the registry instead of naming one
+runtime -- strictly better, since a test that names a runtime stops covering
+anything the moment that entry moves -- with a guard against an empty registry
+making it vacuous.
