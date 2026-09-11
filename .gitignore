@@ -74,6 +74,11 @@ logs/
 tmp/
 .cache/
 
+# Disposable local JuiceFS rig credentials, TLS material, timing logs and
+# runtime marker. start.sh creates this directory mode 0700; it is removed by
+# the guarded stop.sh teardown unless an operator deliberately preserves it.
+infra/test/juicefs-rig/.state/
+
 # Operator-local prod fleet list (infra/hosts.fleet.example is committed)
 infra/hosts.fleet
 

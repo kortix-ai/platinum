@@ -1,0 +1,6 @@
+FROM postgres:16-bookworm
+
+COPY postgres-entrypoint.sh /usr/local/bin/juicefs-rig-postgres-entrypoint
+RUN chmod 0755 /usr/local/bin/juicefs-rig-postgres-entrypoint
+
+ENTRYPOINT ["/usr/local/bin/juicefs-rig-postgres-entrypoint"]

@@ -19,6 +19,7 @@ const migration59 = readFileSync(join(import.meta.dir, '../drizzle/migrations/00
 const attachmentDispatch = src('sharedVolumeAttachmentDispatch.ts');
 const installer = src('server.ts');
 const hostInstaller = readFileSync(join(import.meta.dir, '../../../infra/scripts/host-install.sh'), 'utf8');
+const fusermountAppArmor = readFileSync(join(import.meta.dir, '../../../infra/scripts/configure-fusermount-apparmor.sh'), 'utf8');
 const hostRuntime = readFileSync(join(import.meta.dir, '../../../infra/scripts/reconcile-shared-volume-runtime.sh'), 'utf8');
 const reconciler = src('reconciler.ts');
 
@@ -118,6 +119,18 @@ test('host provisioning permits only the Shared Volume FUSE mount boundary throu
   expect(hostRuntime).toContain('apparmor_parser -r /etc/apparmor.d/fusermount3');
 });
 
+test('host provisioning delegates the narrowly scoped FUSE AppArmor boundary to its verified helper', () => {
+  // Fresh installation and rolling host deploys both call the same helper;
+  // assert that delegation here and keep the exact policy assertions on the
+  // helper, rather than letting a refactor silently stop reconciling it.
+  expect(hostInstaller).toContain('configure-fusermount-apparmor.sh');
+  expect(hostInstaller).toContain('PT_JUICEFS_VOLUMES_ENABLED="$JUICEFS_DEVELOPMENT_ENABLED"');
+  expect(fusermountAppArmor).toContain('${DATA_ROOT}/shared-volumes/attachments/**/mount/');
+  expect(fusermountAppArmor).toContain('mount fstype=@{fuse_types} options=(nosuid,nodev)');
+  expect(fusermountAppArmor).toContain('umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/');
+  expect(fusermountAppArmor).toContain('"$APPARMOR_PARSER" -r "$APPARMOR_ROOT/fusermount3"');
+  expect(fusermountAppArmor).toContain('if [ "$JUICEFS_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]');});
+
 test('snapshot generations carry durable operation identity and crash recovery', () => {
   expect(migration56).toContain('snapshot_operation_id');
   expect(migration56).toContain('snapshot_operation_error');
@@ -131,13 +144,17 @@ test('snapshot generations carry durable operation identity and crash recovery',
   expect(reconciler).toContain('snapshotOperationError');
 });
 
-test('gated-off Shared Volumes are hidden from reads but retain explicit cleanup by id', () => {
+test('gated-off object-FUSE volumes are hidden from reads while JuiceFS rows retain cleanup visibility', () => {
   const list = volumesRoute.slice(volumesRoute.indexOf(".get('/',"), volumesRoute.indexOf(".get('/:id/attachments'"));
   const detail = volumesRoute.slice(volumesRoute.indexOf(".get('/:id',"), volumesRoute.indexOf(".patch('/:id'"));
-  const remove = volumesRoute.slice(volumesRoute.indexOf(".delete('/:id'"));
-  expect(list).toContain("row.type !== 'shared' || sharedVolumesEnabled(row.orgId");
-  expect(detail).toContain("v.type === 'shared' && !sharedVolumesEnabled(v.orgId");
-  expect(remove).not.toContain("sharedVolumesEnabled(v.orgId");
+  const readable = volumesRoute.slice(volumesRoute.indexOf('function volumeReadableForOrg'), volumesRoute.indexOf('const CreateBody'));
+  // Visibility is centralized so every read surface shares the driver-specific
+  // gate: legacy object-FUSE is rollout-gated, while an existing JuiceFS row
+  // stays discoverable for detach/delete/recovery after new admission closes.
+  expect(list).toContain(".filter((row) => volumeReadableForOrg(row, auth.role === 'admin'))");
+  expect(detail).toContain("!volumeReadableForOrg(v, auth.role === 'admin')");
+  expect(readable).toContain("if (driver === 'juicefs') return true");
+  expect(readable).toContain("return driver !== 'object_fuse' || sharedVolumesEnabled(row.orgId, isAdmin)");
 });
 
 test('failed Shared snapshot generations are run-fenced and cleanable', () => {

@@ -501,6 +501,14 @@ func validateSharedID(label, value string) error {
 	if len(value) == 0 || len(value) > 128 {
 		return fmt.Errorf("%s must be 1-128 ASCII letters, numbers, underscores, or hyphens", label)
 	}
+	// A leading hyphen would let an identifier that reaches a git argv as a
+	// positional ref be read as an option instead. Every such use is already
+	// either a flag value or `refs/heads/`-prefixed, and the argvs below now
+	// carry an explicit `--`, but a value that can never look like a flag is
+	// one fewer thing to keep true.
+	if value[0] == '-' {
+		return fmt.Errorf("%s must not begin with a hyphen", label)
+	}
 	for _, r := range value {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
 			return fmt.Errorf("%s must be 1-128 ASCII letters, numbers, underscores, or hyphens", label)
@@ -3622,7 +3630,15 @@ func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (
 		mountCommand = "mount -t virtiofs -o ro " + shellQuote(tag) + " " + shellQuote(mountPath)
 	}
 	needle := " " + mountPath + " virtiofs "
-	script := "mkdir -p -- " + shellQuote(mountPath) + " && (grep -F -- " + shellQuote(needle) + " /proc/mounts >/dev/null || " + mountCommand + ")"
+	// A previously held path still carries the agent's read-only tmpfs barrier.
+	// Remove exactly that placeholder first: mounting virtio-fs over it would
+	// succeed but leave the barrier stacked underneath, so a later unmount would
+	// silently reveal an unwritable path instead of a clean detach. Only the
+	// exact pt-held/tmpfs pair is unmounted; anything else the guest put there
+	// is left alone and the mount is allowed to fail loudly.
+	dropPlaceholder := "if awk -v p=" + shellQuote(mountPath) + " '$2 == p { src = $1; fs = $3 } END { exit (src == \"" + juicefsHeldPlaceholderSource + "\" && fs == \"tmpfs\") ? 0 : 1 }' /proc/mounts; " +
+		"then umount " + shellQuote(mountPath) + " || exit 89; fi; "
+	script := "mkdir -p -- " + shellQuote(mountPath) + " && if grep -F -- " + shellQuote(needle) + " /proc/mounts >/dev/null; then :; else " + dropPlaceholder + mountCommand + "; fi"
 	var last map[string]any
 	for attempt := 0; attempt < attempts; attempt++ {
 		r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)

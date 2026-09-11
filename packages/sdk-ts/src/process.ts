@@ -31,6 +31,7 @@ import {
 // Type-only: keeps this module out of a runtime import cycle with index.ts,
 // which imports SandboxProcesses as a value.
 import type { Platinum } from './index.js';
+import { resourceIdSegment } from './resource-id.js';
 
 // ───────────────────────── types ─────────────────────────
 
@@ -381,7 +382,7 @@ export class SandboxProcesses {
     public readonly sandboxId: string,
   ) {}
 
-  private get base(): string { return `/v1/sandboxes/${this.sandboxId}/processes`; }
+  private get base(): string { return `/v1/sandboxes/${resourceIdSegment(this.sandboxId, 'sandbox id')}/processes`; }
 
   /**
    * Start a process that keeps running after this call returns.
@@ -447,7 +448,7 @@ export class SandboxProcesses {
    */
   async get(handle: string, opts?: ProcessCallOptions): Promise<ProcessHandle> {
     const rec = await this.client.request<unknown>(
-      'GET', `${this.base}/${encodeURIComponent(String(handle ?? ''))}`, undefined, opts,
+      'GET', `${this.base}/${resourceIdSegment(handle, 'process handle')}`, undefined, opts,
     );
     const p = toManagedProcess(rec);
     return new ProcessHandle(this.client, this.sandboxId, p.handle || handle, { pid: p.pid, pty: p.pty, last: p });
@@ -486,7 +487,7 @@ export class ProcessHandle {
   }
 
   private get path(): string {
-    return `/v1/sandboxes/${this.sandboxId}/processes/${encodeURIComponent(this.handle)}`;
+    return `/v1/sandboxes/${resourceIdSegment(this.sandboxId, 'sandbox id')}/processes/${resourceIdSegment(this.handle, 'process handle')}`;
   }
 
   /**

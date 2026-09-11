@@ -34,3 +34,20 @@ test('Blob uploads stay a raw request body instead of being JSON encoded', async
   await client.put('/v1/volumes/vol_1/files', file, { path: 'dataset.bin' });
   expect(body).toBe(file);
 });
+
+test('allows only a bounded Idempotency-Key custom header for JuiceFS lifecycle recovery', async () => {
+  let headers: Headers | undefined;
+  const client = makeClient({
+    apiUrl: 'http://test', token: 'token',
+    fetch: (async (_url, init) => {
+      headers = new Headers(init?.headers);
+      return Response.json({ ok: true });
+    }) as typeof fetch,
+  });
+  await client.request('POST', '/v1/volumes', { body: {}, headers: { 'Idempotency-Key': 'recover-create-1' } });
+  expect(headers?.get('idempotency-key')).toBe('recover-create-1');
+  await expect(client.request('POST', '/v1/volumes', { body: {}, headers: { authorization: 'override' } }))
+    .rejects.toThrow('unsafe custom request header');
+  await expect(client.request('POST', '/v1/volumes', { body: {}, headers: { 'idempotency-key': 'bad\nkey' } }))
+    .rejects.toThrow('invalid idempotency-key header');
+});

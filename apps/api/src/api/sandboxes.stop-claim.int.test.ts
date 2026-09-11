@@ -129,3 +129,15 @@ dbTest('the exact 134ms incident window cannot expose stopping without its comma
     await pg!.unsafe('DROP TABLE IF EXISTS test_stop_admission_block_targets');
   }
 });
+
+dbTest("the stop command carries the sandbox's runtime — a host whose memory of a cell is gone still stops it disk-only", async () => {
+  const cell = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running', runtime: 'cell' } as any);
+  const id = await claimAndEnqueueSandboxStop(db, { sandboxId: cell, hostId });
+  expect(id).toBeTruthy();
+  const [cmd] = await pg!`SELECT payload FROM host_commands WHERE id = ${id}`;
+  const payload = typeof cmd.payload === 'string' ? JSON.parse(cmd.payload) : cmd.payload;
+  expect(payload).toMatchObject({ sandboxId: cell, runtime: 'cell' });
+  await pg!`DELETE FROM host_commands WHERE sandbox_id = ${cell}`;   // this test's own rows, before the shared afterAll
+  await pg!`DELETE FROM sandboxes WHERE id = ${cell}`;
+});
+

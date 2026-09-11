@@ -18,8 +18,8 @@
 //   with `bonus_pct:"oops"` charge $10 and grant NaN → warn → 200 → customer paid,
 //   wallet empty, no retry.
 //
-//   IDEMPOTENCY IS THE BUSINESS KEY. `evt:<event.id>` plus stripeEventId for the
-//   legacy dedup domain. We DO NOT pre-INSERT into stripe_webhook_events: that
+//   IDEMPOTENCY IS THE PURCHASE KEY. The order or checkout session names the
+//   business purchase; stripeEventId retains legacy event replay protection. We DO NOT pre-INSERT into stripe_webhook_events: that
 //   used to commit in its own tx BEFORE the grant, so a transient DB blip plus a
 //   swallow-and-200 poisoned every retry.
 //
@@ -37,6 +37,10 @@
 import type { Context } from 'hono';
 import { getStripe, stripeWebhookSecret } from '../stripe';
 import { applyCreditAdjustment } from '../credits';
+import { db } from '../db/client';
+import { sql } from 'drizzle-orm';
+import { ledgerDedupReady, ledgerGuardReport } from '../billingGuard';
+import { describeBreach } from '../billingLedgerGuards';
 import {
   billingAudit, getOrderById, getOrderBySession, markOrderState, type BillingOrder,
 } from '../billingOrders';
@@ -53,6 +57,24 @@ import {
  *  objects are a few tens of KiB. 1 MiB is generous and still bounded. */
 export const MAX_WEBHOOK_BYTES = 1_048_576;
 
+/**
+ * The event types whose handlers write a credit_ledger row, and are therefore
+ * safe ONLY while the ledger's uniqueness keys are enforcing. Everything else
+ * this switch handles (card capture, invoice mirroring, order bookkeeping, the
+ * types we ignore) is either idempotent by its own key or writes no money.
+ */
+export const MONEY_EVENTS: ReadonlySet<string> = new Set([
+  'checkout.session.completed',
+  'checkout.session.async_payment_succeeded',
+  'payment_intent.succeeded',
+  'refund.created',
+  'refund.updated',
+  'charge.dispute.created',
+  'charge.dispute.funds_withdrawn',
+  'charge.dispute.funds_reinstated',
+  'charge.dispute.closed',
+]);
+
 // Postgres error codes that are PERMANENT for a given payload — retrying with the
 // same event will never succeed. Return 200 so Stripe stops hammering; log +
 // audit so an operator sees it. Everything else (connection, deadlock, timeout,
@@ -64,8 +86,10 @@ export const MAX_WEBHOOK_BYTES = 1_048_576;
 const PERMANENT_PG_CODES = new Set(['23503', '22P02', '22001']);
 function isPermanent(err: any): boolean {
   // An unattributable clawback is explicitly NOT permanent — the whole point is
-  // that Stripe retries until the purchase grant it reverses has landed.
-  if (err?.name === 'UnresolvedChargeError') return false;
+  // that Stripe retries until the purchase grant it reverses has landed. Same for
+  // a refund that arrived BEFORE its grant: acking it would drop the clawback for
+  // ever, which was measured costing a customer's refund on a live rig.
+  if (err?.name === 'UnresolvedChargeError' || err?.name === 'GrantNotYetAppliedError') return false;
   const code = err?.code ?? err?.cause?.code;
   if (code && PERMANENT_PG_CODES.has(code)) return true;
   const msg = String(err?.message ?? '');
@@ -185,6 +209,30 @@ async function findOrder(session: any): Promise<BillingOrder | null> {
   return null;
 }
 
+async function applyPurchaseGrant(
+  args: Omit<Parameters<typeof applyCreditAdjustment>[0], 'idempotencyKey' | 'tx'>,
+  businessKey: string,
+  identity: { paymentIntentId?: string | null; sessionId: string },
+) {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${businessKey}))`);
+    // idempotency_key is unique and external_ref has the existing payment
+    // identity index. The legacy session expression index is a hand-migration
+    // performance prerequisite (reported when absent); do not OR arbitrary
+    // metadata into this compatibility probe.
+    const conditions = [sql`idempotency_key = ${businessKey}`, sql`metadata->>'checkout_session' = ${identity.sessionId}`];
+    if (identity.paymentIntentId) conditions.push(sql`external_ref = ${identity.paymentIntentId}`);
+    const prior = await tx.execute(sql`
+      SELECT id FROM credit_ledger WHERE type = 'purchase'
+       AND (${sql.join(conditions, sql` OR `)}) LIMIT 1`) as any[];
+    if (prior.length) {
+      const balances = await tx.execute(sql`SELECT balance_micros FROM credit_accounts WHERE org_id = ${args.orgId}`) as any[];
+      return { applied: false, balanceMicros: Number(balances[0]?.balance_micros ?? 0), ledgerId: null };
+    }
+    return applyCreditAdjustment({ ...args, idempotencyKey: businessKey, tx });
+  });
+}
+
 /**
  * Shared grant path for checkout.session.completed (card) and
  * async_payment_succeeded (SEPA/ACH/OXXO once settled). Stripe's contract says
@@ -248,7 +296,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     }
 
     await markOrderState(order.id, 'paid');
-    const res = await applyCreditAdjustment({
+    const res = await applyPurchaseGrant({
       orgId: order.orgId,
       amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
       // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
@@ -257,7 +305,6 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       // tier qualification counts, distinct from quotedCreditMicros (may include bonus).
       cashDeltaCents: order.quotedChargeCents,
       type: 'purchase',
-      idempotencyKey: `evt:${event.id}`,
       // Legacy dedup mirror: a redelivery of an event the OLD addCredits already
       // granted still collides on credit_ledger.stripe_event_id.
       stripeEventId: event.id,
@@ -275,7 +322,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         charge_cents: order.quotedChargeCents,
         source_event: event.type,
       },
-    });
+    }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
     await markOrderState(order.id, 'granted');
     void maybeEvaluateOrg(order.orgId);
     console.log(
@@ -348,12 +395,11 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       'granting credit but recording NO real cash (no USD settlement figure available)',
     );
   }
-  const res = await applyCreditAdjustment({
+  const res = await applyPurchaseGrant({
     orgId,
     amountMicros: creditMicros,
     cashDeltaCents: isUsd && Number.isFinite(amountTotal) ? amountTotal : undefined,
     type: 'purchase',
-    idempotencyKey: `evt:${event.id}`,
     stripeEventId: event.id,
     externalRef: piId ?? s.id,
     description: 'Credit purchase',
@@ -362,7 +408,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       checkout_session: s.id, payment_intent: piId, pack_id: s.metadata?.pack_id ?? null,
       source_event: event.type, legacy_metadata_grant: true,
     },
-  });
+  }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
   void maybeEvaluateOrg(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
@@ -445,6 +491,41 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
   } catch (e: any) {
     console.warn(`[stripe] signature verification failed: ${e?.message ?? e}`);
     return c.json({ error: 'invalid signature', code: 'bad_request' }, 400);
+  }
+
+  // THE REPLAY GUARD HAS TO BE ENFORCING BEFORE WE MOVE MONEY.
+  //
+  // Every grant and every clawback below is made idempotent by ONE thing: a
+  // targetless ON CONFLICT DO NOTHING hitting a unique key on credit_ledger.
+  // Stripe redelivers — that is its recovery mechanism, and it is the normal
+  // case, not the exception. If those keys are absent, or present but not
+  // enforcing (an interrupted CREATE INDEX CONCURRENTLY leaves exactly that),
+  // a redelivery grants the same purchase again with no error anywhere.
+  //
+  // Refuse with a 5xx instead and let Stripe's ~72h ladder redeliver once an
+  // operator has repaired the index: the money is already collected, so
+  // deferring the grant is recoverable and granting it twice is not.
+  //
+  // SCOPED TO THE EVENTS THAT ACTUALLY WRITE THE LEDGER. A card capture, an
+  // invoice mirror or an event we ignore has no replay hazard, and 503-ing
+  // those would turn a repairable index into a stream of Stripe retries for
+  // work that was never at risk.
+  //
+  // Deliberately AFTER signature verification, so an unauthenticated caller
+  // cannot use this to probe our schema state.
+  // checkout.session.completed carries BOTH the purchase and the "add a card"
+  // (mode:'setup') flow. The setup half writes no ledger row, so it is excluded
+  // by hand — the type alone is not a fine enough signal here.
+  const movesMoney = MONEY_EVENTS.has(event.type)
+    && !(event.type === 'checkout.session.completed' && (event.data?.object as any)?.mode === 'setup');
+  if (movesMoney && !(await ledgerDedupReady())) {
+    const report = ledgerGuardReport();
+    console.error(
+      `[stripe] REFUSING ${event.type} ${event.id}: the ledger replay guard is not enforcing. `
+      + (report ? describeBreach(report).join('; ') : 'the guard has not been probed yet')
+      + ' — Stripe will redeliver; repair the index.',
+    );
+    return c.json({ error: 'billing replay protection unavailable', code: 'service_unavailable' }, 503);
   }
 
   try {

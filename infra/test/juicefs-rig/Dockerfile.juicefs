@@ -1,0 +1,28 @@
+FROM debian:bookworm-slim
+
+ARG TARGETARCH
+ARG JUICEFS_VERSION=1.4.1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl fuse3 util-linux coreutils git jq postgresql-client python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+# These are the upstream release archive hashes independently pinned by
+# infra/scripts/install-juicefs.sh. Keep this verification in the image build:
+# a tag or a release URL alone is not an integrity boundary.
+RUN case "$TARGETARCH" in \
+      amd64) archive_arch=amd64; checksum=01ee09a21a9351a465e09906f113845e1c6a19bea70f530e5e2b2125b2dd3b82 ;; \
+      arm64) archive_arch=arm64; checksum=1015ade83a7a93180a29f6c93ee5780a3eda52522331934ef2ef0cc0921995fd ;; \
+      *) echo "unsupported JuiceFS architecture: $TARGETARCH" >&2; exit 64 ;; \
+    esac \
+ && archive="juicefs-${JUICEFS_VERSION}-linux-${archive_arch}.tar.gz" \
+ && curl --fail --location --retry 3 --silent --show-error \
+      "https://github.com/juicedata/juicefs/releases/download/v${JUICEFS_VERSION}/${archive}" \
+      --output "/tmp/${archive}" \
+ && printf '%s  %s\n' "$checksum" "/tmp/${archive}" | sha256sum -c - \
+ && tar -xzf "/tmp/${archive}" -C /usr/local/bin juicefs \
+ && rm -f "/tmp/${archive}" \
+ && juicefs version | grep -Fq "${JUICEFS_VERSION}"
+
+COPY client-entrypoint.sh format.sh fcntl-counter.py quota-failure.py /opt/rig/
+RUN chmod 0755 /opt/rig/client-entrypoint.sh /opt/rig/format.sh /opt/rig/fcntl-counter.py /opt/rig/quota-failure.py

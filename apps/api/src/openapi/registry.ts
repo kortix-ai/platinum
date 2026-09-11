@@ -36,6 +36,36 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  Worker: {
+    type: 'object',
+    description: "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
+    properties: {
+      name: { type: 'string' },
+      script_name: { type: ['string', 'null'], description: 'The wrangler `name` of the active version; null before the first activation.' },
+      version: { type: ['string', 'null'], description: 'Active version (16 hex, content-addressed); null before the first activation.' },
+      prefix: { type: ['string', 'null'] },
+      cells: { description: 'Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}.' },
+    },
+    required: ['name'],
+  },
+  WorkerVersion: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' }, script_name: { type: 'string' },
+      version: { type: 'string', description: 'First 16 hex of sha256(bundle) — celld\'s own version id; the same bundle is the same version.' },
+      prefix: { type: 'string' }, bytes: { type: 'integer' },
+    },
+    required: ['name', 'script_name', 'version', 'prefix', 'bytes'],
+  },
+  WorkerActivation: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' }, script_name: { type: 'string' }, version: { type: 'string' },
+      cells: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, state: { type: 'string' } } } },
+      restart_required: { type: 'boolean', description: 'celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.' },
+    },
+    required: ['name', 'script_name', 'version', 'cells', 'restart_required'],
+  },
   ExposedPort: {
     type: 'object',
     properties: {
@@ -98,6 +128,18 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['stdout', 'stderr', 'stdout_offset', 'stderr_offset', 'stdout_dropped', 'stderr_dropped', 'running', 'exit_code'],
   },
+  SandboxLogs: {
+    type: 'object',
+    properties: {
+      source: { type: 'string', description: 'The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app.' },
+      path: { type: 'string', description: 'Where that log lives inside the guest.' },
+      sources: { type: 'array', items: { type: 'string' }, description: "Every source this sandbox's runtime offers, so a client can build its tabs from one call." },
+      exists: { type: 'boolean', description: 'false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty.' },
+      lines: { type: 'array', items: { type: 'string' }, description: 'The last ?tail= lines (default 200, max 2000), oldest first, without line terminators.' },
+      truncated: { type: 'boolean', description: 'The file has more lines than were returned.' },
+    },
+    required: ['source', 'path', 'sources', 'exists', 'lines', 'truncated'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -121,6 +163,8 @@ export const COMPONENTS: Record<string, JSON> = {
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
+      runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
+      worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
@@ -221,7 +265,8 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       id: { type: 'string' }, volume_id: { type: 'string' }, sandbox_id: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: 'string' }, subpath: { type: 'string' },
-      mode: { type: 'string', enum: ['rw', 'ro'] }, state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'] },
+      mode: { type: 'string', enum: ['rw', 'ro'] }, driver: { type: ['string', 'null'], enum: ['local', 'object_fuse', 'juicefs', null] },
+      state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'] },
       error: { type: ['string', 'null'] }, attached_at: { type: ['string', 'null'] }, detached_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, updated_at: { type: 'string' },
     },
@@ -231,7 +276,7 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     description: 'Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.',
     properties: {
-      volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
       mount_path: { type: 'string' }, subpath: { type: 'string' }, mode: { type: 'string', enum: ['rw', 'ro'] },
     },
     required: ['volume_id', 'type', 'mount_path', 'subpath', 'mode'],
@@ -268,11 +313,18 @@ export const COMPONENTS: Record<string, JSON> = {
   Volume: {
     type: 'object',
     properties: {
-      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
       size_gb: { type: 'integer', minimum: 1, maximum: 500 }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
-      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a rollout soft quota, not billing-grade metering.' },
+      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.' },
+      inode_quota: { type: ['integer', 'null'], minimum: 1, description: 'JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.' },
+      usage_inodes: { type: 'integer', minimum: 0, description: 'Reconciled JuiceFS logical inode count.' },
+      usage_drift_bytes: { type: 'integer', description: 'Latest JuiceFS logical-byte reconciliation drift.' },
+      usage_drift_inodes: { type: 'integer', description: 'Latest JuiceFS logical-inode reconciliation drift.' },
+      usage_reconciled_at: { type: ['string', 'null'], description: 'Timestamp of the last completed JuiceFS usage reconciliation.' },
+      generation: { type: 'integer', minimum: 1, description: 'JuiceFS namespace generation. Checkpoints are valid only for their source generation.' },
+      write_locked: { type: 'boolean', description: 'True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.' },
       object_count: { type: 'integer', minimum: 0 }, usage_updated_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, deleted_at: { type: ['string', 'null'] },
       deletion_started_at: { type: ['string', 'null'], description: 'Shared Volume object-reaping start time.' },
@@ -281,11 +333,22 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'type', 'size_gb', 'state'],
   },
+  VolumeAvailability: {
+    type: 'object',
+    description: 'Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.',
+    properties: {
+      local: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+      shared: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+      juicefs: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+    },
+    required: ['local', 'shared', 'juicefs'],
+    additionalProperties: false,
+  },
   VolumeCreateResponse: {
     type: 'object',
     description: 'Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.',
     properties: {
-      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse'] },
       size_gb: { type: 'integer' }, state: { type: 'string' }, mount_path: { type: ['string', 'null'] }, host_id: { type: ['string', 'null'] },
       attachment_id: { type: 'string' }, attached_to: { type: 'string' }, device_path: { type: 'string' },
       auto_attach: { type: 'object', additionalProperties: true },
@@ -326,13 +389,103 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.',
     properties: {
-      id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
       state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },
       manifest_key: { type: ['string', 'null'] }, object_count: { type: 'integer', minimum: 0 }, size_bytes: { type: 'integer', minimum: 0 },
-      error: { type: ['string', 'null'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
+      logical_bytes: { type: 'integer', minimum: 0, description: 'Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.' },
+      inode_count: { type: 'integer', minimum: 0, description: 'Logical checkpoint inode count.' },
+      error: { type: ['string', 'null'] }, source_generation: { type: ['integer', 'null'] }, restore_volume_id: { type: ['string', 'null'] }, retention_until: { type: ['string', 'null'] },
+      created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
     },
     required: ['id', 'volume_id', 'state'],
   },
+  JuicefsVolumeOperation: {
+    type: 'object',
+    description: 'Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.',
+    properties: {
+      id: { type: 'string' }, operation_id: { type: 'string' }, kind: { type: 'string', enum: ['bootstrap', 'create', 'resize', 'usage', 'checkpoint', 'snapshot_delete', 'restore', 'delete', 'attach', 'detach', 'git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete'] },
+      state: { type: 'string', enum: ['pending', 'dispatched', 'running', 'succeeded', 'failed', 'uncertain', 'cancelled'] },
+      volume_id: { type: ['string', 'null'] }, target_volume_id: { type: ['string', 'null'] }, attachment_id: { type: ['string', 'null'] }, snapshot_id: { type: ['string', 'null'] },
+      error: { type: ['string', 'null'] },
+      manual_required: { type: 'boolean', description: 'True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation.' },
+      manual_resolution: { type: ['string', 'null'], enum: ['bootstrap_identity', 'attachment_transport', 'namespace_mutation', 'git_workspace', 'usage_evidence', null] },
+      created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
+      poll_after_ms: { type: ['integer', 'null'], minimum: 0, description: 'Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay.' },
+    },
+    required: ['id', 'operation_id', 'kind', 'state', 'created_at'],
+    additionalProperties: false,
+  },
+  JuicefsVolumeCreateResponse: {
+    type: 'object',
+    description: 'Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['shared'] }, driver: { type: 'string', enum: ['juicefs'] },
+      size_gb: { type: 'integer', minimum: 1 }, inode_quota: { type: 'integer', minimum: 1 }, state: { type: 'string', enum: ['pending'] }, operation_id: { type: 'string' },
+    },
+    required: ['id', 'name', 'type', 'driver', 'size_gb', 'inode_quota', 'state', 'operation_id'],
+    additionalProperties: false,
+  },
+  JuicefsCheckpointResponse: {
+    type: 'object',
+    description: 'Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.',
+    properties: { id: { type: 'string' }, volume_id: { type: 'string' }, driver: { type: 'string', enum: ['juicefs'] }, operation: ref('JuicefsVolumeOperation') },
+    required: ['id', 'volume_id', 'driver', 'operation'], additionalProperties: false,
+  },
+  JuicefsRestoreForkResponse: {
+    type: 'object',
+    description: 'Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.',
+    properties: { operation: ref('JuicefsVolumeOperation'), target_volume_id: { type: 'string' }, source_volume_id: { type: 'string' }, snapshot_id: { type: 'string' } },
+    required: ['operation', 'target_volume_id', 'source_volume_id', 'snapshot_id'], additionalProperties: false,
+  },
+  JuicefsGitOperation: {
+    type: 'object',
+    description: 'Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.',
+    properties: {
+      id: { type: 'string' }, state: { type: 'string', enum: ['pending', 'dispatched', 'running', 'succeeded', 'failed', 'uncertain', 'cancelled'] },
+      kind: { type: 'string', enum: ['git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete'] },
+      result: { type: ['object', 'null'], additionalProperties: true }, error: { type: ['string', 'null'] },
+      manual_required: { type: 'boolean' }, manual_resolution: { type: ['string', 'null'], enum: ['bootstrap_identity', 'attachment_transport', 'namespace_mutation', 'git_workspace', 'usage_evidence', null] },
+      created_at: { type: 'string' }, updated_at: { type: 'string' },
+    },
+    required: ['id', 'state', 'kind', 'manual_required', 'manual_resolution', 'created_at', 'updated_at'], additionalProperties: false,
+  },
+  JuicefsGitProject: {
+    type: 'object',
+    description: 'Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.',
+    properties: {
+      id: { type: 'string' }, default_branch: { type: 'string' }, default_commit: { type: ['string', 'null'] },
+      quota_bytes: { type: 'integer', minimum: 1 }, inode_quota: { type: 'integer', minimum: 1 },
+      logical_bytes: { type: ['integer', 'null'], minimum: 0 }, logical_inodes: { type: ['integer', 'null'], minimum: 0 }, usage_reconciled_at: { type: ['string', 'null'] },
+      state: { type: 'string', enum: ['creating', 'ready', 'conflicted', 'failed', 'deleting', 'deleted'] }, created_at: { type: 'string' }, updated_at: { type: 'string' },
+    }, required: ['id', 'default_branch', 'quota_bytes', 'inode_quota', 'logical_bytes', 'logical_inodes', 'usage_reconciled_at', 'state', 'created_at', 'updated_at'], additionalProperties: false,
+  },
+  JuicefsGitWorkspace: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, project_id: { type: 'string' }, volume_id: { type: 'string' }, sandbox_id: { type: 'string' }, attachment_id: { type: 'string' }, branch: { type: 'string' },
+      base_commit: { type: ['string', 'null'] }, head_commit: { type: ['string', 'null'] }, head_tree: { type: ['string', 'null'] },
+      state: { type: 'string', enum: ['creating', 'ready', 'checkpointing', 'restoring', 'deleting', 'retained', 'conflicted', 'failed', 'deleted'] }, generation: { type: 'integer', minimum: 1 },
+      retention_until: { type: ['string', 'null'] }, last_checkpoint_at: { type: ['string', 'null'] }, created_at: { type: 'string' }, updated_at: { type: 'string' },
+    }, required: ['id', 'project_id', 'volume_id', 'sandbox_id', 'attachment_id', 'branch', 'base_commit', 'head_commit', 'head_tree', 'state', 'generation', 'retention_until', 'last_checkpoint_at', 'created_at', 'updated_at'], additionalProperties: false,
+  },
+  JuicefsGitCheckpoint: {
+    type: 'object',
+    properties: { id: { type: 'string' }, branch: { type: 'string' }, commit: { type: ['string', 'null'] }, tree: { type: ['string', 'null'] }, message: { type: 'string' }, state: { type: 'string', enum: ['creating', 'ready', 'failed', 'deleted'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] }, restored_at: { type: ['string', 'null'] } },
+    required: ['id', 'branch', 'commit', 'tree', 'message', 'state', 'created_at', 'completed_at', 'restored_at'], additionalProperties: false,
+  },
+  JuicefsGitMerge: {
+    type: 'object',
+    properties: { id: { type: 'string' }, source_branch: { type: 'string' }, target_branch: { type: 'string' }, commit: { type: ['string', 'null'] }, tree: { type: ['string', 'null'] }, state: { type: 'string', enum: ['creating', 'ready', 'conflicted', 'failed'] }, conflict_code: { type: ['string', 'null'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] } },
+    required: ['id', 'source_branch', 'target_branch', 'commit', 'tree', 'state', 'conflict_code', 'created_at', 'completed_at'], additionalProperties: false,
+  },
+  JuicefsGitWorkspaceCreateResponse: { type: 'object', properties: { workspace_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['workspace_id', 'operation'], additionalProperties: false },
+  JuicefsGitCheckpointCreateResponse: { type: 'object', properties: { checkpoint_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['checkpoint_id', 'operation'], additionalProperties: false },
+  JuicefsGitRestoreResponse: { type: 'object', properties: { checkpoint_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['checkpoint_id', 'operation'], additionalProperties: false },
+  JuicefsGitWorkspaceDeleteResponse: { type: 'object', properties: { operation: ref('JuicefsGitOperation') }, required: ['operation'], additionalProperties: false },
+  JuicefsGitMergeResponse: { type: 'object', properties: { merge_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['merge_id', 'operation'], additionalProperties: false },
+  JuicefsGitProjectUsageResponse: { type: 'object', properties: { project_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['project_id', 'operation'], additionalProperties: false },
+  JuicefsGitProjectDeleteResponse: { type: 'object', properties: { project_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['project_id', 'operation'], additionalProperties: false },
+  JuicefsGitRead: { type: 'object', properties: { status: { type: 'string' }, diff: { type: 'string' }, log: { type: 'string' }, branches: { type: 'string' } }, additionalProperties: false },
   SharedVolumeFileEntry: {
     type: 'object',
     properties: {
@@ -517,6 +670,18 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/workers/{name}/versions': {
+    type: 'object',
+    description: 'multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.',
+    properties: {
+      bundle: { type: 'string', format: 'binary', description: 'The built main module (esbuild output), ≤ 32 MiB.' },
+      manifest: { type: 'string', description: 'JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations.' },
+    },
+    required: ['bundle', 'manifest'],
+  },
+  'POST /v1/workers/{name}/activate': {
+    type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
+  },
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
@@ -540,8 +705,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       name: { type: 'string', minLength: 1, maxLength: 128 },
       type: { type: 'string', enum: ['local', 'shared'], default: 'local' },
+      driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'], description: 'Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes.' },
       size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.' },
+      inode_quota: { type: 'integer', minimum: 1, maximum: 100000000, description: 'Required for driver=juicefs; the logical inode hard quota.' },
       mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
+      mount_path_policy: { type: 'string', enum: ['volume_id'], description: 'Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.' },
       sandbox_id: { type: 'string', description: 'Local Volume only: pick this sandbox host and attach when it is running.' },
       host_id: { type: 'string', description: 'Local Volume only: pin the backing disk to this host.' },
     },
@@ -554,6 +722,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{id}/resize': {
     type: 'object', properties: { size_gb: { type: 'integer', minimum: 1, maximum: 8192 } }, required: ['size_gb'], additionalProperties: false,
   },
+  'POST /v1/volumes/{id}/usage/reconcile': { type: 'object', properties: {}, additionalProperties: false },
+  'POST /v1/volumes/{id}/snapshots': { type: 'object', properties: {}, additionalProperties: false },
   'POST /v1/volumes/{id}/attach': {
     type: 'object',
     properties: {
@@ -568,7 +738,29 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     additionalProperties: false,
   },
   'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': {
-    type: 'object', properties: {}, additionalProperties: false,
+    type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional name for the new JuiceFS fork volume.' } }, additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/git/workspaces': {
+    type: 'object', description: 'Creates a separately gated guest project-file export and host-owned Git workspace. No path, remote, gitdir, or credential is accepted.',
+    properties: {
+      project_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }, sandbox_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' },
+      branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '^[A-Za-z0-9_-]+$' }, base_commit: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' },
+      mount_path: { type: 'string', minLength: 2, maxLength: 512, default: '/mnt/workspace' },
+    }, required: ['project_id', 'sandbox_id'], additionalProperties: false,
+  },
+  'POST /v1/git-workspaces/{id}/checkpoints': {
+    type: 'object', properties: { expected_head: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' }, message: { type: 'string', maxLength: 512, default: '' } }, additionalProperties: false,
+  },
+  'POST /v1/git-workspaces/{id}/restore': {
+    type: 'object', properties: { checkpoint_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }, expected_head: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' } }, required: ['checkpoint_id'], additionalProperties: false,
+  },
+  'POST /v1/git-projects/{projectId}/usage/reconcile': { type: 'object', properties: {}, additionalProperties: false },
+  'DELETE /v1/git-projects/{projectId}': { type: 'object', properties: {}, additionalProperties: false },
+  'DELETE /v1/git-workspaces/{id}': {
+    type: 'object', properties: { retention_days: { type: 'integer', minimum: 0, maximum: 365, default: 30 } }, additionalProperties: false,
+  },
+  'POST /v1/git-projects/{projectId}/merge': {
+    type: 'object', properties: { source_branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '^[A-Za-z0-9_-]+$' }, target_branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '^[A-Za-z0-9_-]+$' }, expected_target: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' }, message: { type: 'string', maxLength: 512, default: '' } }, required: ['source_branch', 'target_branch'], additionalProperties: false,
   },
   'POST /v1/volumes/{id}/files/mkdir': {
     type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false,
@@ -751,6 +943,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
+  'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{id}/files': 'application/octet-stream',
 };
 
@@ -760,23 +953,57 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
+  'GET /v1/workers/{name}': { '200': ref('Worker') },
+  'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
+  'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
-  'POST /v1/volumes': { '201': ref('VolumeCreateResponse'), '207': ref('VolumeCreateResponse') },
+  'POST /v1/volumes': {
+    '201': ref('VolumeCreateResponse'), '207': ref('VolumeCreateResponse'),
+    '200': ref('JuicefsVolumeOperation'),
+    '202': { oneOf: [ref('JuicefsVolumeCreateResponse'), ref('JuicefsVolumeOperation')] },
+  },
   'GET /v1/volumes': { '200': { type: 'array', items: ref('Volume') } },
+  'GET /v1/volumes/availability': { '200': ref('VolumeAvailability') },
   'GET /v1/volumes/by-name': { '200': ref('Volume') },
   'GET /v1/volumes/{id}': { '200': ref('Volume') },
   'PATCH /v1/volumes/{id}': { '200': ref('VolumeRenameResponse') },
   'POST /v1/volumes/{id}/resize': {
-    '200': { type: 'object', properties: { id: { type: 'string' }, size_gb: { type: 'integer' } }, required: ['id', 'size_gb'] },
+    '200': { oneOf: [{ type: 'object', properties: { id: { type: 'string' }, size_gb: { type: 'integer' } }, required: ['id', 'size_gb'] }, ref('JuicefsVolumeOperation')] },
+    '202': ref('JuicefsVolumeOperation'),
   },
-  'DELETE /v1/volumes/{id}': { '200': ref('VolumeDeleteResponse'), '202': ref('VolumeDeleteResponse') },
+  'POST /v1/volumes/{id}/usage/reconcile': { '200': ref('JuicefsVolumeOperation'), '202': ref('JuicefsVolumeOperation') },
+  'DELETE /v1/volumes/{id}': {
+    '200': { oneOf: [ref('VolumeDeleteResponse'), ref('JuicefsVolumeOperation')] },
+    '202': { oneOf: [ref('VolumeDeleteResponse'), ref('JuicefsVolumeOperation')] },
+  },
   'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
-  'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse')] } },
-  'POST /v1/volumes/{id}/detach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse')] } },
+  'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] } },
+  'POST /v1/volumes/{id}/detach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] } },
   'GET /v1/volumes/{id}/snapshots': { '200': { type: 'array', items: ref('VolumeSnapshot') } },
-  'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot'), '202': ref('VolumeSnapshot') },
-  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot'), '202': ref('VolumeSnapshot') },
-  'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': { '200': ref('VolumeSnapshot'), '202': ref('VolumeSnapshot') },
+  'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsCheckpointResponse')] } },
+  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsRestoreForkResponse')] } },
+  'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsVolumeOperation')] } },
+  'GET /v1/volume-operations/{id}': { '200': ref('JuicefsVolumeOperation') },
+  'GET /v1/git-projects': { '200': { type: 'array', items: ref('JuicefsGitProject') } },
+  'POST /v1/volumes/{id}/git/workspaces': { '200': ref('JuicefsGitWorkspaceCreateResponse'), '202': ref('JuicefsGitWorkspaceCreateResponse') },
+  'GET /v1/git-workspaces/{id}': { '200': ref('JuicefsGitWorkspace') },
+  // Git reads wait for one bounded host command. They return content only on
+  // 200; a timeout/failure is retryable 503, not a fake 202 receipt without a
+  // public polling token.
+  'GET /v1/git-workspaces/{id}/status': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
+  'GET /v1/git-workspaces/{id}/diff': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
+  'GET /v1/git-workspaces/{id}/log': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
+  'GET /v1/git-workspaces/{id}/branches': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
+  'GET /v1/git-projects/{projectId}/workspaces': { '200': { type: 'array', items: ref('JuicefsGitWorkspace') } },
+  'GET /v1/git-workspaces/{id}/checkpoints': { '200': { type: 'array', items: ref('JuicefsGitCheckpoint') } },
+  'GET /v1/git-projects/{projectId}/merges': { '200': { type: 'array', items: ref('JuicefsGitMerge') } },
+  'POST /v1/git-projects/{projectId}/usage/reconcile': { '200': ref('JuicefsGitProjectUsageResponse'), '202': ref('JuicefsGitProjectUsageResponse') },
+  'DELETE /v1/git-projects/{projectId}': { '200': ref('JuicefsGitProjectDeleteResponse'), '202': ref('JuicefsGitProjectDeleteResponse') },
+  'POST /v1/git-workspaces/{id}/checkpoints': { '200': ref('JuicefsGitCheckpointCreateResponse'), '202': ref('JuicefsGitCheckpointCreateResponse') },
+  'POST /v1/git-workspaces/{id}/restore': { '200': ref('JuicefsGitRestoreResponse'), '202': ref('JuicefsGitRestoreResponse') },
+  'DELETE /v1/git-workspaces/{id}': { '200': ref('JuicefsGitWorkspaceDeleteResponse'), '202': ref('JuicefsGitWorkspaceDeleteResponse') },
+  'POST /v1/git-projects/{projectId}/merge': { '200': ref('JuicefsGitMergeResponse'), '202': ref('JuicefsGitMergeResponse') },
   'PUT /v1/volumes/{id}/files': {
     '201': { type: 'object', properties: { path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 0 } }, required: ['path', 'size_bytes'] },
   },
@@ -848,6 +1075,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
+  'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {
       type: 'object',
@@ -1030,7 +1258,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
   ],
   'GET /v1/sandboxes': [
-    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'),
+    q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/volumes': [q('include_deleted'), q('include_deleting')],
   'GET /v1/volumes/by-name': [q('name', 'string', true)],
@@ -1038,6 +1266,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{id}/files/download': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
+  'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
@@ -1046,6 +1275,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/sandboxes/{id}/files/mkdir': [q('path', 'string', true), q('mode')],
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
+  'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),
@@ -1058,4 +1288,34 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('encoding'), q('max_seconds', 'integer'),
   ],
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
+};
+
+const h = (name: string, required = false, extra: JSON = {}): JSON =>
+  ({ name, in: 'header', required, schema: { type: 'string', minLength: 1, maxLength: 128, ...extra } });
+
+/** JuiceFS writes use an idempotency key. Retain the same key when retrying the
+ * same logical operation; use a new key for a new request body. Volume routes
+ * remain mixed-driver during rollout, so their header is conditional on a
+ * JuiceFS resource/driver; Git routes are Development-only JuiceFS and require
+ * it unconditionally. */
+const juicefsIdempotencyHeader = (required: boolean) => h(
+  'Idempotency-Key', required, { minLength: 8, maxLength: 255 },
+);
+export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/volumes': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/resize': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/usage/reconcile': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/snapshots': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': [juicefsIdempotencyHeader(false)],
+  'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/attach': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/detach': [juicefsIdempotencyHeader(false)],
+  'DELETE /v1/volumes/{id}': [juicefsIdempotencyHeader(false)],
+  'POST /v1/volumes/{id}/git/workspaces': [juicefsIdempotencyHeader(true)],
+  'POST /v1/git-workspaces/{id}/checkpoints': [juicefsIdempotencyHeader(true)],
+  'POST /v1/git-workspaces/{id}/restore': [juicefsIdempotencyHeader(true)],
+  'DELETE /v1/git-workspaces/{id}': [juicefsIdempotencyHeader(true)],
+  'POST /v1/git-projects/{projectId}/usage/reconcile': [juicefsIdempotencyHeader(true)],
+  'DELETE /v1/git-projects/{projectId}': [juicefsIdempotencyHeader(true)],
+  'POST /v1/git-projects/{projectId}/merge': [juicefsIdempotencyHeader(true)],
 };

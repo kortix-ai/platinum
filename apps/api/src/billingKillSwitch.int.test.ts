@@ -9,23 +9,33 @@
 // So the tests assert precisely that: with rows off, no row appears, and the
 // watermark, the accumulators, the period totals and the ledger all move exactly
 // as they did with rows on.
-import { expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { expect, beforeAll, beforeEach, afterAll, afterEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
-import { setConfig, resetConfig, K } from './config';
+import { setConfig, resetConfig, loadConfig, K } from './config';
 import { periodStartMs } from './billingAccumulator';
 
 let pg: ReturnType<typeof postgres> | null = null;
+let configSnapshot: any[] = [];
 
 beforeAll(async () => { if (DB_READY) pg = intPg(); });
+beforeEach(async () => {
+  if (!pg) return;
+  configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
+                              FROM app_config
+                             WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED}, ${K.BILLING_RESUME_AT})`;
+});
 afterEach(async () => {
   if (!pg) return;
-  for (const k of [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED]) {
-    await resetConfig(k, 'test').catch(() => {});
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED}, ${K.BILLING_RESUME_AT})`;
+  for (const row of configSnapshot) {
+    await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+             VALUES (${row.key}, ${pg!.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
   }
+  await loadConfig();
 });
 afterAll(async () => { if (pg) await pg.end(); });
 
@@ -52,9 +62,59 @@ async function rig(secs = 200, opts: { funded?: boolean } = {}) {
 
 const rowsFor = async (id: string) => Number((await pg!`
   SELECT count(*) AS n FROM billing_events WHERE sandbox_id = ${id} AND event_type='sandbox.uptime'`)[0].n);
+// `accumulators` is REPRESENTABLE but not SELECTABLE: setConfig refuses it
+// because nothing reads the accumulators back yet (usageReaderConsistency.int
+// measures what goes dark). The kill switch itself is unchanged and still has to
+// be proven, so these tests write the row and reload the cache — the same state
+// a fleet already on that mode is in — instead of going through the admin path.
+async function forceMode(mode: string) {
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.BILLING_WRITE_MODE}, ${pg!.json(mode as any)}, 'test', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  await loadConfig();
+}
+
 const wmFor = async (id: string) => (await pg!`
   SELECT billed_through, life_cpu_secs, life_ram_gib_secs, life_sample_count
     FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`)[0] as any;
+
+const directMode = async (mode: string) => {
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.BILLING_WRITE_MODE}, to_jsonb(${mode}::text), 'test-direct', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function holdBillingConfigLock() {
+  const other = intPg(1);
+  let release!: () => void;
+  let took!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const taken = new Promise<void>((resolve) => { took = resolve; });
+  const held = other.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext('billing-config'))`;
+    took();
+    await released;
+  }).then(() => undefined);
+  held.catch(() => took());
+  return { taken, release, held, end: () => other.end() };
+}
+
+function holdWatermarkLock(sandboxId: string) {
+  const other = intPg(1);
+  let release!: () => void;
+  let took!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const taken = new Promise<void>((resolve) => { took = resolve; });
+  const held = other.begin(async (tx) => {
+    await tx`SELECT sandbox_id FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId} FOR UPDATE`;
+    took();
+    await released;
+  }).then(() => undefined);
+  held.catch(() => took());
+  return { taken, release, held, end: () => other.end() };
+}
 
 // ── the interlock ──────────────────────────────────────────────────────────
 // The one combination that destroys the record as it goes: rows off AND
@@ -71,11 +131,22 @@ dbTest('the bad state is unrepresentable, not merely refused', async () => {
   //
   // One enum removes the state rather than guarding it. There is no value here
   // that records usage nowhere, so there is nothing left to bypass.
-  for (const mode of ['events', 'dual', 'accumulators']) {
+  for (const mode of ['events', 'dual']) {
     await setConfig(K.BILLING_WRITE_MODE, mode, 'test');
     const [row] = await pg!`SELECT value FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}` as any[];
     expect(row.value).toBe(mode);
   }
+  // 'accumulators' is a legal value of the enum and is still honoured when
+  // stored — coercing it at load would flip a live fleet's mode mid-refresh with
+  // every watermark unmoved. It is refused at the SELECTION point instead,
+  // because nothing reads the accumulators back yet.
+  let refused = '';
+  try { await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test'); }
+  catch (e: any) { refused = String(e?.message ?? e); }
+  expect(refused).toContain('nothing reads the accumulators yet');
+  await forceMode('accumulators');
+  const { billingSinks } = await import('./config');
+  expect(billingSinks()).toMatchObject({ mode: 'accumulators', metering: true, rows: false, accumulators: true });
 });
 
 dbTest('an unrecognised mode is refused rather than coerced', async () => {
@@ -90,7 +161,7 @@ dbTest('an unrecognised mode is refused rather than coerced', async () => {
 dbTest('resetting the mode lands on the safe default, not on a dead state', async () => {
   // The bypass that mattered: reset used to be able to produce both-off. Now the
   // only thing reset can produce is 'events' — today's behaviour.
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   await resetConfig(K.BILLING_WRITE_MODE, 'test');
   const { org, id } = await rig(200);
   try {
@@ -103,7 +174,7 @@ dbTest('resetting the mode lands on the safe default, not on a dead state', asyn
 
 dbTest('rows OFF: no billing_events row, but the watermark still advances', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   const { org, id } = await rig();
   try {
     const before = await wmFor(id);
@@ -136,7 +207,7 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
     await pg!`UPDATE sandbox_billing_watermark
                  SET billed_through = now() - interval '120 seconds' WHERE sandbox_id = ${id}`;
     const rowsBefore = await rowsFor(id);
-    await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+    await forceMode('accumulators');
     const mid = await wmFor(id);
     await sampleUptime();
     const withoutRows = await wmFor(id);
@@ -149,7 +220,7 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
 
 dbTest('rows OFF: the credit debit and the ledger row still happen', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   const { org, id } = await rig(200, { funded: true });
   try {
     // Enforcement is INJECTED and scoped to this org. Setting the global flag
@@ -169,7 +240,7 @@ dbTest('rows OFF: the credit debit and the ledger row still happen', async () =>
 
 dbTest('rows OFF: the stop flush also writes no row but still settles', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
-  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await forceMode('accumulators');
   const { org, id } = await rig(200);
   try {
     const before = await wmFor(id);
@@ -244,25 +315,233 @@ dbTest('disabled: credits are never debited, even for a funded enforced org', as
 // THE RE-ENABLE PROPERTY. Turning billing back on after a quiet period must not
 // bill that period. Without re-anchoring, MAX_SAMPLE_SECS bounds it to 15
 // minutes per sandbox — bounded, still wrong, and completely silent.
-dbTest('re-enabling re-anchors live sandboxes and never retro-bills', async () => {
+dbTest('re-enabling records an epoch and the first later settlement never retro-bills', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
-  const { org, id } = await rig(3600);          // anchor an hour in the past
+  const { org, id } = await rig(3600, { funded: true }); // anchor an hour in the past
   try {
     const before = await wmFor(id);
     expect(Date.now() - new Date(before.billed_through).getTime()).toBeGreaterThan(3_000_000);
 
     await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');   // ← re-enable
 
-    const reanchored = await wmFor(id);
-    expect(Date.now() - new Date(reanchored.billed_through).getTime(),
-      'the watermark must be stamped to enablement time, not left an hour stale')
-      .toBeLessThan(60_000);
+    const [epoch] = await pg!`SELECT value #>> '{}' AS at FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(Date.now() - new Date(epoch.at).getTime(),
+      'the transition must atomically record the resume epoch').toBeLessThan(60_000);
+
+    // Model one minute passing without a wall-clock sleep. The watermark stays
+    // old until a normal winning settlement claims it; only its arithmetic base
+    // is floored at the persisted epoch.
+    await pg!`UPDATE app_config SET value = to_jsonb((clock_timestamp() - interval '60 seconds')::text)
+              WHERE key = ${K.BILLING_RESUME_AT}`;
 
     // and the first cycle after re-enabling bills only the seconds since then
-    await sampleUptime();
+    await sampleUptime({ enforced: true, allowlist: [org] });
     const w = await wmFor(id);
+    expect(Number(w.life_cpu_secs), 'the first post-resume interval must be positive, not silently dropped').toBeGreaterThan(30);
     expect(Number(w.life_cpu_secs), 'the disabled hour must not be billed').toBeLessThan(120);
+    const [period] = await pg!`SELECT COALESCE(SUM(accrued_micros), 0)::bigint AS micros
+                                FROM billing_usage_period_org WHERE org_id = ${org}` as any[];
+    const [ledger] = await pg!`SELECT COALESCE(-SUM(amount_micros), 0)::bigint AS micros
+                                FROM credit_ledger WHERE org_id = ${org} AND type = 'usage'` as any[];
+    expect(Number(period.micros), 'the compact period and the money debit must agree').toBe(Number(ledger.micros));
   } finally { await dropOrg(org); }
+});
+
+dbTest('a stale enabled cache cannot skip the live disabled-to-dual re-anchor or leave a segment open', async () => {
+  // This is a second control-plane process: it has refreshed to events, while
+  // another process has subsequently disabled metering in the shared row.  The
+  // writer must make its transition decision from the row it reads under the
+  // billing-config lock, not from this process's cache.
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+  const { org, id } = await rig(200);
+  try {
+    await pg!`UPDATE app_config SET value = to_jsonb((clock_timestamp() - interval '60 seconds')::text)
+              WHERE key = ${K.BILLING_RESUME_AT}`;
+    await sampleUptime();
+    expect(Number((await pg!`SELECT count(*) AS n FROM billing_usage_segments
+                              WHERE sandbox_id = ${id} AND ended_at IS NULL`)[0].n))
+      .toBeGreaterThan(0);
+
+    await directMode('events');
+    await loadConfig();                    // this process has an old enabled cache
+    await directMode('disabled');          // another process disables after its refresh
+    expect((await import('./config')).billingSinks().mode).toBe('events');
+
+    await pg!`UPDATE sandbox_billing_watermark
+                 SET billed_through = now() - interval '1 hour',
+                     storage_billed_through = now() - interval '1 hour'
+               WHERE sandbox_id = ${id}`;
+    await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+
+    const [epoch] = await pg!`SELECT value #>> '{}' AS at FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(Date.now() - new Date(epoch.at).getTime()).toBeLessThan(60_000);
+    await pg!`UPDATE app_config SET value = to_jsonb((clock_timestamp() - interval '60 seconds')::text)
+              WHERE key = ${K.BILLING_RESUME_AT}`;
+    await sampleUptime();
+    expect(Number((await pg!`SELECT count(*) AS n FROM billing_usage_segments
+                              WHERE sandbox_id = ${id} AND close_reason IN ('gap', 'reanchor')`)[0].n),
+      'the resumed dual mode must close the pre-enable segment before opening a new one').toBeGreaterThan(0);
+  } finally { await dropOrg(org); }
+});
+
+dbTest('a wait for the billing config lock cannot anchor inside the disabled interval', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(3600);
+  const holder = holdBillingConfigLock();
+  try {
+    await holder.taken;
+    const enable = setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+    enable.catch(() => {});
+    const releasedAt = Date.now();
+    holder.release();
+    await holder.held;
+    await enable;
+    const [epoch] = await pg!`SELECT value #>> '{}' AS at FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(new Date(epoch.at).getTime(),
+      'the epoch is chosen only after the config-lock wait, never at transaction start')
+      .toBeGreaterThanOrEqual(releasedAt - 10);
+  } finally {
+    holder.release();
+    await holder.held.catch(() => {});
+    await holder.end();
+    await dropOrg(org);
+  }
+});
+
+dbTest('resuming into events closes a dual segment before the first events claim', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+  const { org, id } = await rig(180);
+  try {
+    await pg!`UPDATE app_config SET value = to_jsonb((clock_timestamp() - interval '60 seconds')::text)
+              WHERE key = ${K.BILLING_RESUME_AT}`;
+    await sampleUptime();
+    expect(Number((await pg!`SELECT count(*) AS n FROM billing_usage_segments
+                              WHERE sandbox_id = ${id} AND ended_at IS NULL`)[0].n)).toBeGreaterThan(0);
+    await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+    await setConfig(K.BILLING_WRITE_MODE, 'events', 'test');
+    await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '180 seconds',
+                                                    storage_billed_through = now() - interval '180 seconds'
+               WHERE sandbox_id = ${id}`;
+    await pg!`UPDATE app_config SET value = to_jsonb((clock_timestamp() - interval '60 seconds')::text)
+              WHERE key = ${K.BILLING_RESUME_AT}`;
+    await sampleUptime();
+    expect(Number((await pg!`SELECT count(*) AS n FROM billing_usage_segments
+                              WHERE sandbox_id = ${id} AND ended_at IS NULL`)[0].n),
+      'events mode must not leave a dual segment spanning disabled time').toBe(0);
+    expect(Number((await pg!`SELECT count(*) AS n FROM billing_usage_segments
+                              WHERE sandbox_id = ${id} AND close_reason = 'reanchor'`)[0].n)).toBeGreaterThan(0);
+  } finally { await dropOrg(org); }
+});
+
+dbTest('a config transition never parks the sampler behind its exclusive lock', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'events', 'test');
+  const { org, id } = await rig(180);
+  const holder = holdBillingConfigLock();
+  try {
+    await holder.taken;
+    const before = await wmFor(id);
+    const started = Date.now();
+    await sampleUptime();
+    expect(Date.now() - started, 'the sampler must use try-shared, not wait behind an admin transition').toBeLessThan(1000);
+    const after = await wmFor(id);
+    expect(new Date(after.billed_through).getTime(), 'a busy generation lock must leave the interval owed').toBe(
+      new Date(before.billed_through).getTime());
+  } finally {
+    holder.release();
+    await holder.held.catch(() => {});
+    await holder.end();
+    await dropOrg(org);
+  }
+});
+
+dbTest('a wait for a watermark lock cannot anchor inside the disabled interval', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(3600);
+  const holder = holdWatermarkLock(id);
+  try {
+    await holder.taken;
+    const enable = setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+    enable.catch(() => {});
+    const completedWhileHeld = await Promise.race([
+      enable.then(() => true),
+      sleep(1000).then(() => false),
+    ]);
+    expect(completedWhileHeld, 'resume must not wait for an unrelated watermark lock').toBe(true);
+    const releasedAt = Date.now();
+    holder.release();
+    await holder.held;
+    await enable;
+    const [epoch] = await pg!`SELECT value #>> '{}' AS at FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(new Date(epoch.at).getTime(),
+      'the global epoch need not wait for any watermark lock')
+      .toBeLessThan(releasedAt + 100);
+  } finally {
+    holder.release();
+    await holder.held.catch(() => {});
+    await holder.end();
+    await dropOrg(org);
+  }
+});
+
+dbTest('stale caches do not invent reset re-anchors in either direction', async () => {
+  const { org, id } = await rig(3600);
+  try {
+    // Cache says enabled; the row was disabled by another process. Resetting to
+    // the enabled default must re-anchor from the locked row.
+    await directMode('events');
+    await loadConfig();
+    await directMode('disabled');
+    await resetConfig(K.BILLING_WRITE_MODE, 'test');
+    const [epoch] = await pg!`SELECT value #>> '{}' AS at FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(Date.now() - new Date(epoch.at).getTime()).toBeLessThan(60_000);
+
+    // Cache says disabled; another process has already enabled the row. A reset
+    // is then enabled -> enabled and must preserve the old anchor.
+    await directMode('disabled');
+    await loadConfig();
+    await directMode('events');
+    await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '1 hour'
+               WHERE sandbox_id = ${id}`;
+    const before = await wmFor(id);
+    const beforeEpoch = await pg!`SELECT value::text AS value, updated_by, updated_at::text AS updated_at
+                                   FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    await resetConfig(K.BILLING_WRITE_MODE, 'test');
+    expect(new Date((await wmFor(id)).billed_through).getTime()).toBe(new Date(before.billed_through).getTime());
+    const afterEpoch = await pg!`SELECT value::text AS value, updated_by, updated_at::text AS updated_at
+                                  FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(afterEpoch, 'enabled -> enabled reset must not create a new epoch').toEqual(beforeEpoch);
+  } finally { await dropOrg(org); }
+});
+
+dbTest('a rejected mode write rolls back the re-anchor with it', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(3600);
+  const trigger = `billing_reanchor_reject_${process.pid}`;
+  try {
+    const before = await wmFor(id);
+    const beforeEpoch = await pg!`SELECT value::text AS value, updated_by, updated_at::text AS updated_at
+                                   FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    await pg!.unsafe(`CREATE OR REPLACE FUNCTION ${trigger}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.key = 'billing.write_mode' THEN RAISE EXCEPTION 'injected config write failure'; END IF;
+        RETURN NEW;
+      END $$`);
+    await pg!.unsafe(`CREATE TRIGGER ${trigger} BEFORE INSERT OR UPDATE ON app_config
+                      FOR EACH ROW EXECUTE FUNCTION ${trigger}_fn()`);
+    await expect(setConfig(K.BILLING_WRITE_MODE, 'dual', 'test')).rejects.toThrow('injected config write failure');
+    const after = await wmFor(id);
+    expect(new Date(after.billed_through).getTime(),
+      'a failed requested transition must not forfeit the disabled interval').toBe(new Date(before.billed_through).getTime());
+    expect(String((await pg!`SELECT value #>> '{}' AS mode FROM app_config
+                              WHERE key = ${K.BILLING_WRITE_MODE}`)[0].mode)).toBe('disabled');
+    const afterEpoch = await pg!`SELECT value::text AS value, updated_by, updated_at::text AS updated_at
+                                  FROM app_config WHERE key = ${K.BILLING_RESUME_AT}` as any[];
+    expect(afterEpoch, 'a rejected mode write must roll back its epoch row too').toEqual(beforeEpoch);
+  } finally {
+    await pg!.unsafe(`DROP TRIGGER IF EXISTS ${trigger} ON app_config`);
+    await pg!.unsafe(`DROP FUNCTION IF EXISTS ${trigger}_fn()`);
+    await dropOrg(org);
+  }
 });
 
 dbTest('a finalized sandbox is not re-anchored on re-enable', async () => {

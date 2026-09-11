@@ -18,6 +18,48 @@ SLEEP_SECONDS="${PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS:-2}"
 READBACK_MODE="${PT_SHARED_VOLUME_READBACK_MODE:-enforce}"
 
 unavailable() { echo "shared-volume-readback: unavailable:$1" >&2; exit "${2:-1}"; }
+
+# WHICH host states this gate accepts.
+#
+# It used to demand `ready` and nothing else, which made every roll of a fleet
+# containing a deliberately parked host go red even when the roll fully
+# succeeded. On the dev fleet 2026-08-30..09-02 that was every single run: each
+# host reported "GATE PASS … CH proc(s) intact" and "rolled and gated healthy",
+# and the workflow then failed on
+#
+#   shared-volume-readback: accepted host receipt disagrees with this rollout:
+#     state    expected ready    got quarantined
+#
+# for 51.159.221.6 — a host an operator had quarantined on purpose.
+#
+# The inconsistency was internal to the same workflow. verify-fleet-list.sh
+# already meets this exact case and treats it as ADVISORY by design:
+#
+#   ::warning:: target $h is not live+ready per the control plane
+#               (lost, draining, or newly provisioned)
+#
+# with a comment saying the check "must never be the reason an emergency roll
+# cannot run". So one step says a parked target is fine and rolls it, and a
+# later step fails the fleet because it is parked. `quarantined` and `draining`
+# are operator-set and STICKY (api/hosts.ts: only 'lost' auto-reverts), so the
+# roll cannot clear them and must not require them cleared.
+#
+# What this gate is actually for is in its own header: "verifies the
+# transactional row that scheduler admission will actually read" — the agent
+# version and the capability fingerprints. A parked host's receipt still has to
+# be exact, and it still is: every other field is compared unchanged below. Its
+# state is simply not this gate's business, and a red run that means "an
+# operator parked a host" is a red run nobody reads.
+#
+# Everything else still fails. `lost` in particular cannot reach here at all —
+# the query only matches rows that heartbeated since the roll began, so a host
+# the roll actually broke yields zero rows and takes the row-count path.
+ACCEPTED_STATES="${PT_SHARED_VOLUME_READBACK_ACCEPTED_STATES:-ready draining quarantined}"
+state_accepted() {
+  local s="$1" a
+  for a in $ACCEPTED_STATES; do [ "$s" = "$a" ] && return 0; done
+  return 1
+}
 [[ "$HOST_TARGET" =~ ^[0-9A-Fa-f:.]+$ ]] || unavailable invalid-host-target 64
 [[ "$EXPECTED_AGENT_VERSION" =~ ^git:[0-9a-f]{12}$ ]] || unavailable invalid-candidate-version 64
 [[ "$READBACK_MODE" = observe || "$READBACK_MODE" = enforce ]] || unavailable invalid-readback-mode 64
@@ -59,7 +101,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   if [ "$row_count" = 1 ]; then
     IFS='|' read -r agent state heartbeat version fingerprint gateway gateway_fp <<< "$rows"
     last_seen="$rows"
-    if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && [ "$state" = ready ] \
+    if [ "$agent" = "$EXPECTED_AGENT_VERSION" ] && state_accepted "$state" \
       && [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ]; then
       if [ "$READBACK_MODE" = observe ]; then
         echo "shared-volume-readback: ready (core receipt exact; optional capability storage-v=${version:-0} gateway-v=${gateway:-0})"
@@ -83,7 +125,7 @@ elif [ -n "$last_seen" ]; then
   echo "shared-volume-readback: accepted host receipt disagrees with this rollout:" >&2
   mismatch() { printf '  %-28s expected %-46s got %s\n' "$1" "${2:-<empty>}" "${3:-<empty>}" >&2; }
   [ "$agent" = "$EXPECTED_AGENT_VERSION" ] || mismatch agent_version "$EXPECTED_AGENT_VERSION" "$agent"
-  [ "$state" = ready ] || mismatch state ready "$state"
+  state_accepted "$state" || mismatch state "one of: $ACCEPTED_STATES" "$state"
   [ "${heartbeat:-0}" -ge "$ROLLOUT_STARTED_AT" ] || mismatch last_heartbeat ">= $ROLLOUT_STARTED_AT" "${heartbeat:-0}"
   if [ "$READBACK_MODE" = enforce ]; then
     [ "$version" = "$EXPECTED_SHARED_VOLUME_V" ] || mismatch shared_volume_v "$EXPECTED_SHARED_VOLUME_V" "$version"

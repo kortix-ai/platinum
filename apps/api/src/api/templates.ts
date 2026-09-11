@@ -581,7 +581,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const scope = adminCrossOrg
       ? sqlExpr`true`
       : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
-    const where = nameFilter ? sqlExpr`${scope} AND name = ${nameFilter}` : scope;
+    // Deprecated rows are internal audit records, including soft-deleted templates.
+    // Filter before pagination and reuse the predicate for the total count.
+    const visible = sqlExpr`${scope} AND state <> 'deprecated'`;
+    const where = nameFilter ? sqlExpr`${visible} AND name = ${nameFilter}` : visible;
     // EXCLUDE the multi-KB build_logs blob from the list view. Each row was
     // shipping ~31 KiB of buildLogs that the dashboard's <Templates/> grid
     // never reads — only the (per-template) GET /:id detail page does.
@@ -1531,6 +1534,26 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const evictRootfs = async () => {
       const dir = tpl.rootfsPath?.match(/\/templates\/([^/]+)\/[^/]+$/)?.[1];
       if (!dir || dir === '_kernel') return;
+      // THE DIR MAY NOT BE THIS TEMPLATE'S TO EVICT. A derived child (/derive,
+      // warm seeds) shares its PARENT's rootfs dir; deleting the child while
+      // the parent is still ready used to evict the parent's rootfs on every
+      // host. Measured on dev 2026-09-05 19:36Z: deleting the derived warm
+      // template kortix-ci-v14-… enqueued template.evict for
+      // org_…__kortix-ci-v11-…-base, the host removed it ("chunks kept"), the
+      // chunks had never reached S3 (upload cancelled at build time), and the
+      // next create on the still-`ready` parent failed with "rootfs missing on
+      // this host". The dir is evicted only when no other live template still
+      // resolves to it.
+      const sharers = await db.execute(sqlExpr`
+        SELECT id FROM templates
+         WHERE id <> ${id}
+           AND state IN ('ready', 'building')
+           AND rootfs_path LIKE ${`%/templates/${dir}/%`}
+         LIMIT 1`) as any[];
+      if (sharers.length > 0) {
+        console.log(`[templates] delete ${id}: rootfs dir ${dir} still owned by live template ${sharers[0].id} — not evicted`);
+        return;
+      }
       const { hosts } = await import('../db/schema');
       const { enqueueHostCommand } = await import('../hostCommandPolicy');
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`) as any[];
