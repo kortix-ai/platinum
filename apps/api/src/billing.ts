@@ -379,6 +379,52 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
+export type SettlementClaim = {
+  id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
+  orgId: string; openVer: number; needsResumeFence: boolean;
+};
+
+/**
+ * Split one batch's claims into transactions bounded by ORG COUNT.
+ *
+ * Bounded by orgs rather than by sandboxes because the thing being bounded is a
+ * row lock on credit_accounts, and that is one row per org however many
+ * sandboxes it owns. A chunk is a whole number of orgs by construction, which
+ * is what preserves the invariant the settlement transaction exists for: a
+ * sandbox's metering rows and the debit that pays for them commit together.
+ * Splitting an org across two transactions would break exactly that.
+ *
+ * Claims keep their original order inside a chunk, and orgs are visited in the
+ * order they first appear, so a run is reproducible and the log still reads in
+ * scan order.
+ *
+ * `maxOrgs <= 0` means "do not chunk" — one transaction for the whole batch,
+ * byte-identical to the behaviour this replaces, which is what
+ * billing.settle_orgs_per_tx = 0 buys an operator who would rather have the
+ * fewest possible commits.
+ *
+ * Exported for the test that measures the hold time; nothing else calls it.
+ */
+export function settlementChunks(claims: readonly SettlementClaim[], maxOrgs: number): SettlementClaim[][] {
+  if (claims.length === 0) return [];
+  if (!Number.isFinite(maxOrgs) || maxOrgs <= 0) return [claims as SettlementClaim[]];
+  const byOrg = new Map<string, SettlementClaim[]>();
+  for (const c of claims) {
+    const a = byOrg.get(c.orgId);
+    if (a) a.push(c); else byOrg.set(c.orgId, [c]);
+  }
+  const out: SettlementClaim[][] = [];
+  let cur: SettlementClaim[] = [];
+  let orgsInCur = 0;
+  for (const group of byOrg.values()) {
+    if (orgsInCur >= maxOrgs) { out.push(cur); cur = []; orgsInCur = 0; }
+    cur.push(...group);
+    orgsInCur++;
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
 const SAMPLE_CURSOR_KEY = 'billing.sample_cursor';
 
 async function readSampleCursor(): Promise<string> {
@@ -680,6 +726,11 @@ export async function sampleUptime(
   // decides whether a customer is charged for an interval must not change
   // between two sandboxes of the same cycle.
   const maxArrearsSecs = Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS)));
+  // Read once per cycle, beside the prices: how many orgs one settlement
+  // transaction may hold a credit_accounts lock for. See settlementChunks.
+  const settleOrgsPerTx = Math.max(0, Math.round(cfgNumber(K.SETTLE_ORGS_PER_TX)));
+  // How long one settlement may WAIT for a row lock before deferring its chunk.
+  const settleLockTimeoutMs = Math.max(100, Math.round(cfgNumber(K.SETTLE_LOCK_TIMEOUT_MS)));
 
   const sampleBatch = Math.max(1, Math.floor(budget?.batch ?? SAMPLE_BATCH));
   const maxBatches = Math.max(1, Math.floor(budget?.maxBatches ?? SAMPLE_MAX_BATCHES));
@@ -870,15 +921,13 @@ export async function sampleUptime(
       console.error('[billing] refusing to settle: billing.resume_at is invalid; watermark is untouched');
       break;
     }
-    const pending: SampleRow[] = [];
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a
     // legal mode transition cannot be observed twice within one batch.
     const accWrite = sinks.accumulators;
-    const batchOwed = new Map<string, { micros: number; boxes: number }>();
     // Per-sandbox CAS tuples: (id, observed watermark, new watermark, new storage
     // watermark). Only sandboxes whose observed value still matches at UPDATE time
-    // get their rows written.
-    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string; openVer: number; needsResumeFence: boolean }> = [];
+    // get their rows written. Settled in ORG-BOUNDED CHUNKS — see settlementChunks.
+    const allClaims: SettlementClaim[] = [];
     const rowsBySandbox = new Map<string, SampleRow[]>();
     // Everything the segment planner needs about this settlement, kept per
     // sandbox so it can be replayed for the WINNERS only, after the claim.
@@ -974,7 +1023,7 @@ export async function sampleUptime(
       // would debit the same GiB-hours. Fencing on the storage watermark too
       // makes the compare-and-swap actually swap something in that case.
       const storageObserved = r.storage_anchor_txt ? String(r.storage_anchor_txt) : observed;
-      claims.push({
+      allClaims.push({
         id: r.id,
         orgId: r.org_id,
         observed,
@@ -987,7 +1036,7 @@ export async function sampleUptime(
       });
     }
 
-    if (claims.length > 0) {
+    if (allClaims.length > 0) {
       const sampledAt = new Date(found[0].sampled_at);
       // Whose debits are in scope. Resolved BEFORE the transaction opens:
       // billingEnforcedFor is fail-open and swallows its own lookup errors, and
@@ -996,9 +1045,69 @@ export async function sampleUptime(
       // Read once per batch, not per sandbox: a flag that changed mid-batch
       // would build a VALUES list whose arity disagrees with its column list.
       const enforced = new Map<string, boolean>();
-      for (const orgId of new Set(claims.map((c) => c.orgId))) {
+      for (const orgId of new Set(allClaims.map((c) => c.orgId))) {
         enforced.set(orgId, await debitEnabledFor(orgId, flags));
       }
+      const anyEnforced = [...enforced.values()].some(Boolean);
+      // BELT AND BRACES. The enum makes "neither sink" unrepresentable, but
+      // this settlement is the last place that could notice, and the failure
+      // is silent and permanent: the watermark would advance past seconds
+      // recorded nowhere. Refuse the batch instead — the interval is simply
+      // billed next cycle.
+      if (!sinks.rows && !sinks.accumulators) {
+        console.error('[billing] refusing to settle: billing.write_mode records usage nowhere ' +
+                      `(mode=${sinks.mode}); the watermark is NOT advanced and this interval will be retried`);
+        break;
+      }
+      // AND THE SAME REFUSAL FOR REPLAY PROTECTION. This batch is about to
+      // debit real balances, and the ONLY thing that stops a replayed debit
+      // from applying twice is credit_ledger_idempotency_key_key — an index
+      // built solely by the hand-applied migration lane, so a database that
+      // only ran `bun run db:migrate` has the column with no unique index and
+      // applyCreditAdjustment's targetless ON CONFLICT dedups against nothing.
+      // The Stripe webhook has refused to move money in that state since the
+      // guard existed; the sampler and the flush — the two paths that move the
+      // most money — never asked, which is precisely the scenario the guard
+      // was written for.
+      //
+      // DEFER, do not debit: nothing is written and the watermark is NOT
+      // advanced, so these seconds are billed on a later cycle once the index
+      // is repaired (bounded by MAX_SAMPLE_SECS, the same bound every other
+      // deferral here carries). Only asked when a debit is actually owed —
+      // metering with enforcement off touches no ledger row, and halting it on
+      // every db:migrate-only dev database would be a far larger regression
+      // than the one this prevents.
+      if (anyEnforced && !(await ledgerDedupReady())) {
+        console.error('[billing] refusing to settle: the ledger dedup guard is NOT enforcing, so a replayed ' +
+                      'debit would charge twice; the watermark is NOT advanced and this interval will be retried. ' +
+                      'Apply apps/api/migrations/2026-07-25-credit-ledger-indexes.sql');
+        break;
+      }
+      // ONE TRANSACTION PER ORG-BOUNDED CHUNK, NOT PER BATCH.
+      //
+      // The debit loop below takes a row lock on credit_accounts for every org
+      // in the transaction and holds the FIRST one until COMMIT. Measured: 679 ms
+      // at 500 orgs in a batch, 942 ms at 1,000. Live request settlement runs
+      // with lock_timeout = '500ms' (requestMeter.ts), so it dies 55P03 and rolls
+      // its claim back — and its backlog lives in process memory, so a process
+      // that is evicted for the whole cycle and then terminates loses exactly
+      // that backlog. At production's 13.75 ms round trip the crossover is ~18
+      // orgs, because each debit is three statements and every one of them pays
+      // the RTT.
+      //
+      // Chunking bounds the hold at (orgs per chunk) x (debit cost) instead of
+      // (orgs per batch) x (debit cost). It preserves the invariant that
+      // actually matters — a sandbox's rows and the debit that pays for them
+      // commit together — because a chunk is a whole number of ORGS, never a
+      // split one. It also improves failure isolation: one poisoned chunk
+      // defers its own orgs rather than the batch's.
+      //
+      // The extra cost is one commit round trip per chunk against ~3 per org, so
+      // roughly 7% at the default of 16 — and it is only paid when there is
+      // more than one chunk to make.
+      for (const claims of settlementChunks(allClaims, settleOrgsPerTx)) {
+      const pending: SampleRow[] = [];
+      const batchOwed = new Map<string, { micros: number; boxes: number }>();
       let claimedIds: string[] = [];
       let batchDebited = 0;
       try {
@@ -1007,41 +1116,18 @@ export async function sampleUptime(
         // a stop / delete flush that ran in between) loses and its interval is
         // simply not written twice. Rows are inserted for the winners ONLY, and
         // the debit that pays for them commits with them.
-        // BELT AND BRACES. The enum makes "neither sink" unrepresentable, but
-        // this settlement is the last place that could notice, and the failure
-        // is silent and permanent: the watermark would advance past seconds
-        // recorded nowhere. Refuse the batch instead — the interval is simply
-        // billed next cycle.
-        if (!sinks.rows && !sinks.accumulators) {
-          console.error('[billing] refusing to settle: billing.write_mode records usage nowhere ' +
-                        `(mode=${sinks.mode}); the watermark is NOT advanced and this interval will be retried`);
-          break;
-        }
-        // AND THE SAME REFUSAL FOR REPLAY PROTECTION. This batch is about to
-        // debit real balances, and the ONLY thing that stops a replayed debit
-        // from applying twice is credit_ledger_idempotency_key_key — an index
-        // built solely by the hand-applied migration lane, so a database that
-        // only ran `bun run db:migrate` has the column with no unique index and
-        // applyCreditAdjustment's targetless ON CONFLICT dedups against nothing.
-        // The Stripe webhook has refused to move money in that state since the
-        // guard existed; the sampler and the flush — the two paths that move the
-        // most money — never asked, which is precisely the scenario the guard
-        // was written for.
-        //
-        // DEFER, do not debit: nothing is written and the watermark is NOT
-        // advanced, so these seconds are billed on a later cycle once the index
-        // is repaired (bounded by MAX_SAMPLE_SECS, the same bound every other
-        // deferral here carries). Only asked when a debit is actually owed —
-        // metering with enforcement off touches no ledger row, and halting it on
-        // every db:migrate-only dev database would be a far larger regression
-        // than the one this prevents.
-        if ([...enforced.values()].some(Boolean) && !(await ledgerDedupReady())) {
-          console.error('[billing] refusing to settle: the ledger dedup guard is NOT enforcing, so a replayed ' +
-                        'debit would charge twice; the watermark is NOT advanced and this interval will be retried. ' +
-                        'Apply apps/api/migrations/2026-07-25-credit-ledger-indexes.sql');
-          break;
-        }
         await db.transaction(async (tx) => {
+          // BOUND THE SAMPLER'S OWN WAIT, not just the hold it imposes.
+          //
+          // Without this the settlement blocks indefinitely on any row another
+          // writer holds — a stop flush mid-debit, an admin credit adjustment, a
+          // refund — and while it blocks it is itself holding every lock it has
+          // already taken in this transaction. One stuck row therefore froze the
+          // whole batch and everything behind it. With a timeout the chunk dies
+          // 55P03, defers its own orgs and the rest of the batch settles;
+          // deferral is safe because the watermark now advances only to what was
+          // billed, so nothing is lost by waiting a cycle.
+          await tx.execute(sql`SET LOCAL lock_timeout = ${sql.raw(`'${settleLockTimeoutMs}ms'`)}`);
           // Serialize the claim with a mode transition.  A candidate can be
           // read just before disabled -> enabled -> same-mode completes; mode
           // comparison alone misses that round trip, so the persisted epoch is
@@ -1330,6 +1416,7 @@ export async function sampleUptime(
         const rounded = Math.round(agg.micros);
         meteredMicros += rounded;
         if (enforced.get(orgId)) enforcedMicros += rounded;
+      }
       }
     }
 
