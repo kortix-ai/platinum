@@ -39,7 +39,6 @@ files=[
  ('/opt/platinum-outage-vm-fixture/guest-runner.sh',root/'guest-runner.sh','0755'),
  ('/opt/platinum-outage-vm-fixture/fake-juicefs-client.go',root/'fake-juicefs-client.go','0644'),
  ('/opt/platinum-outage-vm-fixture/nft-proof.sh',root/'nft-proof.sh','0644'),
- ('/opt/platinum-outage-vm-fixture/nft-text-diagnostic.sh',root/'nft-text-diagnostic.sh','0644'),
  ('/opt/platinum-outage-vm-fixture/verify/juicefs-outage-driver.py',driver,'0700'),
  ('/opt/platinum-outage-vm-fixture/verify/install-juicefs-outage-driver.sh',installer,'0700'),
 ]

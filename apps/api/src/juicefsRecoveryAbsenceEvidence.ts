@@ -550,6 +550,3 @@ export function parseJuicefsRecoveryAbsenceEvidence(value: unknown, options: Jui
   result.accepted = result.semanticAccepted;
   return result;
 }
-
-export const validateJuicefsRecoveryAbsenceProveReceipt = parseJuicefsRecoveryAbsenceEvidence;
-export const parseJuicefsRecoveryAbsenceProveReceipt = parseJuicefsRecoveryAbsenceEvidence;

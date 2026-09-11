@@ -681,7 +681,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.juicefs_checkpoint_resume':  'no-tap',
   'volume.juicefs_quota_repair':  'no-tap',
   'volume.juicefs_quota_repair_ack': 'no-tap',
-	'volume.juicefs_quota_recovery_handoff': 'no-tap',
+  'volume.juicefs_quota_recovery_handoff': 'no-tap',
   'volume.juicefs_root_recovery_conservative_init': 'no-tap',
   'volume.juicefs_root_recovery_attach': 'no-tap',
   'volume.juicefs_recovery_attach': 'no-tap',

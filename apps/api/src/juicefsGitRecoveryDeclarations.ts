@@ -128,6 +128,3 @@ export function bindJuicefsGitQuotaDeclarations(context: unknown, declarations: 
     return empty({ gitCovered, missing: missing.filter(k => !gitCovered.includes(k)), unsupported: [...new Set(unsupported)].sort(), conflicts: [...conflictSet].sort() });
   } catch { return empty({ unsupported: ['malformed-input'] }); }
 }
-
-// Friendly generic alias for callers that use the declaration family name.
-export const bindJuicefsGitRecoveryDeclarations = bindJuicefsGitQuotaDeclarations;

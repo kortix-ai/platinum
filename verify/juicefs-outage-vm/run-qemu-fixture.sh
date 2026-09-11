@@ -32,7 +32,7 @@ qemu-img create -f qcow2 -b "$taskdir/base.img" -F qcow2 "$taskdir/fixture.qcow2
 python3 - "$base" "$OUTAGE_DRIVER_SRC" "$OUTAGE_INSTALLER_SRC" "$taskdir/provision-user-data" "$taskdir/fault-user-data" <<'PY'
 import base64, hashlib, pathlib, sys
 base, driver, installer, provision, fault = map(pathlib.Path, sys.argv[1:])
-files=[('/opt/platinum-outage-vm-fixture/guest-runner.sh',base/'guest-runner.sh','0755'),('/opt/platinum-outage-vm-fixture/fake-juicefs-client.go',base/'fake-juicefs-client.go','0644'),('/opt/platinum-outage-vm-fixture/nft-proof.sh',base/'nft-proof.sh','0644'),('/opt/platinum-outage-vm-fixture/nft-text-diagnostic.sh',base/'nft-text-diagnostic.sh','0644'),('/opt/platinum-outage-vm-fixture/verify/juicefs-outage-driver.py',driver,'0700'),('/opt/platinum-outage-vm-fixture/verify/install-juicefs-outage-driver.sh',installer,'0700')]
+files=[('/opt/platinum-outage-vm-fixture/guest-runner.sh',base/'guest-runner.sh','0755'),('/opt/platinum-outage-vm-fixture/fake-juicefs-client.go',base/'fake-juicefs-client.go','0644'),('/opt/platinum-outage-vm-fixture/nft-proof.sh',base/'nft-proof.sh','0644'),('/opt/platinum-outage-vm-fixture/verify/juicefs-outage-driver.py',driver,'0700'),('/opt/platinum-outage-vm-fixture/verify/install-juicefs-outage-driver.sh',installer,'0700')]
 payload=['#cloud-config','write_files:']
 for dest,src,perm in files:
     payload += [f'  - path: {dest}',f'    permissions: "{perm}"','    encoding: b64',f'    content: {base64.b64encode(src.read_bytes()).decode()}']

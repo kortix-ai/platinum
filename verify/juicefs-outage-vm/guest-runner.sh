@@ -14,7 +14,6 @@ die() { echo "fixture: $*" >&2; exit 2; }
 # shellcheck disable=SC1091
 source "$root/nft-proof.sh"
 # shellcheck disable=SC1091
-source "$root/nft-text-diagnostic.sh"
 [[ $(id -u) = 0 ]] || die 'root required inside guest'
 [[ $(systemd-detect-virt || true) =~ ^(kvm|qemu)$ ]] || die 'refusing non-QEMU/KVM guest'
 [[ -f /etc/platinum-outage-vm-fixture && ! -L /etc/platinum-outage-vm-fixture ]] || die 'missing guest marker'
@@ -190,7 +189,6 @@ PY
   else
     echo 'fixture diagnostic: nft JSON ruleset readback failed' >&2
   fi
-  fixture_diagnose_textual_owned_tables "$state" || true
   # arm schedules its independent rollback before applying nft. Do not clear
   # the state/table manually: wait beyond the 12-second fixture arm duration.
   for _ in {1..80}; do

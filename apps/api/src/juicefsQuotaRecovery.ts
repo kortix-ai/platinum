@@ -2409,15 +2409,12 @@ export async function releaseQuotaRecoveryAttachmentLeases(tx: any, input: { vol
   `);
 }
 
-/**
- * @deprecated Recovery-owned attachments are deliberately not released here.
- * A root-client incident is filesystem-wide: only
- * `finalizeJuicefsFilesystemRecoveryEpoch` may clear its volume fences, and
- * only after the one incident acknowledgement and every volume/project child
- * has converged. Keeping this exported no-op avoids a stale caller turning a
- * successfully repaired *single* volume back into a writable export while a
- * sibling project or volume is still behind the global barrier.
- */
-export async function finalizeJuicefsQuotaRecoveryReattach(_limit = 20): Promise<number> {
-  return 0;
-}
+// Recovery-owned attachments are deliberately not released per volume. A
+// root-client incident is filesystem-wide: only
+// finalizeJuicefsFilesystemRecoveryEpoch may clear its volume fences, and only
+// after the one incident acknowledgement and every volume/project child has
+// converged. A single-volume reattach would turn a successfully repaired volume
+// back into a writable export while a sibling is still behind the global
+// barrier. There is deliberately no function for it — an exported no-op would
+// let a caller reintroduced by a rebase compile and silently return 0, where
+// the missing symbol is a type error.
