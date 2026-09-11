@@ -1078,6 +1078,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // sandbox only reaches it if settlement has been broken for over a day, at
   // which point billing a day-and-a-half lump is a decision somebody should make
   // knowingly. 0 disables the write-off entirely (unbounded catch-up).
+  // WHAT AN EXPIRED SPEND-LIMIT VERDICT MEANS. See spendGatePolicy.ts for the
+  // full argument; in short, the gate caches a per-org verdict for 10 minutes
+  // and then discards it, which means a sweep that stops completing silently
+  // stops enforcing every limit it was computing. 'open' is the shipped
+  // behaviour and stays the default; 'last_known' keeps serving the last
+  // computed verdict instead, so an org already found over its limit is not
+  // un-blocked by the evaluator falling behind.
+  'billing.spend_limit_stale_policy': { type: 'string', default: 'open', category: 'billing', description: "What the spend-limit gate answers once a cached verdict is older than 10 minutes: 'open' (discard it, block nobody — the shipped behaviour) or 'last_known' (keep serving the last verdict, so an org already found OVER its limit stays blocked). Never invents a block: an org the evaluator never found over is never blocked under either setting.", validate: (v: unknown) => (v === 'open' || v === 'last_known') ? null : "must be 'open' or 'last_known'" },
   'billing.max_arrears_secs': { type: 'number', default: 86400, min: 0, max: 2592000, category: 'billing', description: 'Seconds of unsettled usage a sandbox may accumulate before the excess is WRITTEN OFF instead of billed. Bounds how large a catch-up invoice can get after a settlement outage. Every forgiven second is counted in platinum_billing_forgiven_secs_total and logged. 0 = never write off (unbounded catch-up).' },
   'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
   // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
@@ -1217,6 +1225,7 @@ export const K = {
   TIER_RECLAIM:             'billing.tier_reclaim',
   TIER_ELIGIBILITY_STARTED_AT: 'billing.tier_eligibility_started_at',
   MAX_ARREARS_SECS:      'billing.max_arrears_secs',
+  SPEND_LIMIT_STALE_POLICY: 'billing.spend_limit_stale_policy',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   AUTO_TOPUP:            'flags.auto_topup',

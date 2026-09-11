@@ -57,6 +57,8 @@ export interface Config {
   /** Seconds of unsettled watermark age at which to warn / page. */
   billingUnsettledWarnSec: number;
   billingUnsettledCritSec: number;
+  /** Seconds since the spend-limit evaluator last swept, at which to page. */
+  spendGateStaleSec: number;
   webhookUrl: string;
 }
 
@@ -136,6 +138,11 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // wall-clock) is no longer keeping up — or nothing is sampling at all.
     billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
     billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
+    // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
+    // and the gate answers "not over limit" for everyone. 15 minutes is one
+    // evaluator cycle of slack beyond the point at which enforcement has
+    // actually stopped, so the page is a fact rather than a forecast.
+    spendGateStaleSec: num('PT_ALERT_SPEND_GATE_STALE_SEC', 900),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -269,6 +276,20 @@ export interface Metrics {
   billingSampleCeilingPct: number;
   /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource. */
   billingUnsettledSec: number;
+  /**
+   * Seconds since the spend-limit evaluator last completed a full sweep, or 0
+   * when it has never run on this fleet (a deployment with no limits set, and
+   * not an incident).
+   *
+   * THE GATE IS IN-PROCESS AND FAILS OPEN. Verdicts are cached for ten minutes
+   * and then discarded, so an evaluator that stops running un-enforces every
+   * spend limit it was computing — silently, and from the DATABASE a fleet that
+   * has stopped enforcing looks exactly like one where nobody is over their
+   * limit. The per-org read grew 4 ms -> 436 ms as month-to-date rows went 1k ->
+   * 500k, so "the sweep no longer fits in the cycle" is a state this reaches by
+   * ordinary growth, late in the month, for the orgs furthest over their limits.
+   */
+  spendGateStaleSec: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1154,10 +1175,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
             AND s.state IN ('running', 'stopping', 'stopped')
             AND COALESCE(s.disk_gb, 0) > 0)
       ), 0)::int AS n`],
+    // The evaluator's own heartbeat. 0 when the key has never been written —
+    // a fleet with no spend limits configured never runs the sweep's notify
+    // half, and that is not an incident.
+    ['spendGateStaleSec', sql`
+      SELECT COALESCE((
+        SELECT EXTRACT(EPOCH FROM (now() - btrim(btrim(value #>> '{}'), '"')::timestamptz))::int
+          FROM app_config WHERE key = 'billing.spend_gate_evaluated_at'), 0)::int AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1481,6 +1509,16 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: m.billingUnsettledSec,
       message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old, past MAX_SAMPLE_SECS`
         + ` — one cycle can no longer settle it in full, so the backlog has started to compound rather than clear.` });
+  // NOT a warning. Once the verdicts have expired the platform is not enforcing
+  // spend limits at all, and the customers it is not enforcing them on are by
+  // construction the ones spending the most. Nothing else here can see it: the
+  // gate, its cache and its fail-open all live inside a process.
+  if (m.spendGateStaleSec >= cfg.spendGateStaleSec)
+    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: m.spendGateStaleSec,
+      message: `the spend-limit evaluator last completed a sweep ${m.spendGateStaleSec}s ago (limit ${cfg.spendGateStaleSec}s)`
+        + ` — cached verdicts expire after 10 minutes and the gate then answers NOT-OVER-LIMIT for every org, so hard usage limits are no longer being enforced.`
+        + ` The per-org month-to-date read grows with the period, so this is reached by ordinary growth late in the month.`
+        + ` Check platinum_spend_gate_failopen_total on each control plane; billing.spend_limit_stale_policy=last_known keeps the last verdict instead of forgetting it.` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });

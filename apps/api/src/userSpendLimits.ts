@@ -21,7 +21,7 @@ import { getUserSpendMicros } from './billing';
 import { usagePeriod } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
-import { GATE_MAX_AGE_MS } from './spendGatePolicy';
+import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate } from './spendGatePolicy';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 
@@ -80,8 +80,18 @@ export interface UserLimit {
 export function isUserOverLimit(orgId: string, userId: string, now = Date.now()): boolean {
   const e = userOverLimitCache.get(ck(orgId, userId));
   if (!e || !e.over) return false;
+  // Another period is always open: the member's spend really did reset.
   if (e.periodStart !== monthStartMs(now)) { gateCounters.stalePeriod++; return false; }
-  if (now - e.at > GATE_MAX_AGE_MS) { gateCounters.staleAge++; return false; }
+  if (now - e.at > GATE_MAX_AGE_MS) {
+    gateCounters.staleAge++;
+    const policy = staleGatePolicy();
+    // The per-member gate moves with the org gate deliberately: they are
+    // refreshed by the same sweep, so an evaluator that cannot keep up expires
+    // both, and an operator who has chosen a posture for one has chosen it for
+    // both. A split would be a second thing to reason about for no benefit.
+    warnStaleGate('user', `${orgId}/${userId}`, now - e.at, policy, now);
+    return policy === 'last_known';
+  }
   return true;
 }
 

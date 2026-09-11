@@ -15,6 +15,7 @@ const cfg: Config = {
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900, billingUnsettledCritSec: 3600,
+  spendGateStaleSec: 900,
 };
 const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -268,6 +269,9 @@ const CHECK_KEYS = [
   // metric it always did.
   'billingSampleCeilingPct',
   'billingUnsettledSec',
+  // The spend-limit evaluator's heartbeat: the only database-visible evidence
+  // that limits are being enforced at all.
+  'spendGateStaleSec',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
