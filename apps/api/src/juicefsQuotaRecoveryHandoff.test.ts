@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const handoff = readFileSync(new URL('./juicefsQuotaRecoveryHandoff.ts', import.meta.url), 'utf8');
 const recovery = readFileSync(new URL('./juicefsQuotaRecovery.ts', import.meta.url), 'utf8');
-const migration = readFileSync(new URL('../drizzle/migrations/0070_juicefs_recovery_handoffs.sql', import.meta.url), 'utf8');
+const migration = readFileSync(new URL('../drizzle/migrations/0086_juicefs_recovery_handoffs.sql', import.meta.url), 'utf8');
 const admin = readFileSync(new URL('./api/juicefsRecoveryAdmin.ts', import.meta.url), 'utf8');
 
 test('handoff admission serializes on the filesystem epoch before inspecting an adopted old child', () => {
