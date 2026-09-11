@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { GO_WIRE_EMITTER_AVAILABLE } from './test/goWireArtifact';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { juicefsCheckpointAbortEffectDigest } from './juicefsRuntimeRecoveryWire
 
 const hostAgent = join(process.env.PT_RUNTIME_RECOVERY_HOST_ROOT ?? resolve(import.meta.dir, '../../..'), 'hosts/host-agent');
 
-test('Go and Bun produce the exact checkpoint-abort-effect-v1 digest', () => {
+test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('Go and Bun produce the exact checkpoint-abort-effect-v1 digest', () => {
   const supplied = process.env.PT_CHECKPOINT_ABORT_EFFECT_DIGEST_WIRE_ARTIFACT;
   const dir = supplied ? '' : mkdtempSync(join(tmpdir(), 'platinum-checkpoint-abort-effect-wire-'));
   try {

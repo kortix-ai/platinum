@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { GO_WIRE_EMITTER_AVAILABLE } from './test/goWireArtifact';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -52,7 +53,7 @@ function goArtifacts() {
   }
 }
 
-test('Go and CP closure wire contract rejects drift in both directions', () => {
+test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('Go and CP closure wire contract rejects drift in both directions', () => {
   const { artifact, closure: configured, releaseClosure } = goArtifacts();
 
   // Go's actual closure heartbeat serializer is parsed by the exact strict
@@ -119,7 +120,7 @@ test('Go and CP closure wire contract rejects drift in both directions', () => {
   expect(artifact.sourceAck).toMatchObject({ rootTransportRecoveryManifestComplete: false, closureId: configured.id, fleetDigest: configured.fleetDigest, closureProofDigest: artifact.receipt.closureProofDigest, acknowledged: true });
 }, 120_000);
 
-test('real CP payload is rejected by Go when a colon leaks into a closure ID', () => {
+test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('real CP payload is rejected by Go when a colon leaks into a closure ID', () => {
   const invalid = { ...juicefsTransportClosurePayload(closure, 'host_2', 'prove'), closureId: 'closure:colon' };
   const dir = mkdtempSync(join(tmpdir(), 'platinum-closure-colon-'));
   try {

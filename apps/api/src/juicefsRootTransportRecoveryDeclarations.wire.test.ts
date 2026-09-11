@@ -3,10 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { bindJuicefsRootTransportDeclarations } from './juicefsRootTransportRecoveryDeclarations';
+import { GO_WIRE_EMITTER_AVAILABLE, goWireArtifact } from './test/goWireArtifact';
 
-const suppliedArtifact = process.env.PT_JUICEFS_ROOT_TRANSPORT_DECLARATION_WIRE_ARTIFACT;
-const artifactDirectory = process.env.PT_JUICEFS_ROOT_TRANSPORT_DECLARATION_WIRE_DIR;
-const artifactPath = suppliedArtifact ? undefined : artifactDirectory ? join(artifactDirectory, 'go-root-transport-declaration-wire.json') : undefined;
 const hostRoot = process.env.PT_ROOT_TRANSPORT_DECLARATION_HOST_ROOT ?? resolve(import.meta.dir, '../../..');
 
 type Proof = {
@@ -92,10 +90,14 @@ function fixedContext(proof: Proof) {
   };
 }
 
-test.skipIf(!suppliedArtifact && !artifactPath)('actual Go root-transport artifact binds through the independent CP projection', () => {
-  const artifact = (suppliedArtifact
-    ? JSON.parse(suppliedArtifact)
-    : JSON.parse(readFileSync(artifactPath!, 'utf8'))) as Artifact;
+test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('actual Go root-transport artifact binds through the independent CP projection', () => {
+  const artifact = goWireArtifact<Artifact>({
+    artifactEnv: 'PT_JUICEFS_ROOT_TRANSPORT_DECLARATION_WIRE_ARTIFACT',
+    goTest: '^TestJuiceFSRootTransportDeclarationWireFixture$',
+    dirEnv: 'PT_JUICEFS_ROOT_TRANSPORT_DECLARATION_WIRE_DIR',
+    file: 'go-root-transport-declaration-wire.json',
+    hostAgent: join(hostRoot, 'hosts/host-agent'),
+  });
   assertSourceHashes(artifact);
 
   expect(artifact.nonempty.context).toEqual({ executingHostId: expectedHost, localIncidentId: expectedIncident });

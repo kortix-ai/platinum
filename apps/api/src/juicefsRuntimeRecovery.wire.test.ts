@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { GO_WIRE_EMITTER_AVAILABLE } from './test/goWireArtifact';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,7 +38,7 @@ function goArtifact(): Artifact {
   }
 }
 
-test('actual CP runtime-abort payload decodes in Go and Go receipts satisfy CP validators', () => {
+test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('actual CP runtime-abort payload decodes in Go and Go receipts satisfy CP validators', () => {
   const artifact = goArtifact();
   for (const file of sourceFiles) {
     expect(artifact.sources[file]).toBe(createHash('sha256').update(readFileSync(join(hostAgent, 'cmd', 'host-agent', file))).digest('hex'));

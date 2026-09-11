@@ -84,14 +84,35 @@ jobs:
           done
           [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
           echo "host deployment guards: $ran suite(s) passed"
-      - name: scoped JuiceFS outage verifier guards
+      - name: scoped JuiceFS verifier guards
+        # DISCOVERED, never listed. A hardcoded list is a silent opt-out: two of
+        # these suites (the Development runner's source guard and the local
+        # lifecycle driver's, 366 lines between them) shipped with no CI entry
+        # at all and had therefore never run anywhere. A test that never runs is
+        # worse than no test, because it reads as coverage. Every guard below is
+        # source-only or fixture-only — no Development tokens, no network, no
+        # host — so discovery cannot drag a live-rig suite into this job.
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s verify -p test_juicefs_outage_driver.py
+          python3 -m unittest discover -s verify -p 'test_*.py'
           bash -n verify/juicefs-outage-vm/*.sh
-          bash verify/juicefs-outage-vm/test-nft-proof.sh
-          bash verify/juicefs-outage-vm/test-nft-text-diagnostic.sh
-          bash verify/juicefs-outage-vm/test-qemu-guard.sh
+          ran=0
+          for t in verify/juicefs-outage-vm/test-*.sh verify/juicefs-*.test.sh; do
+            [ -e "$t" ] || continue
+            echo "--- $t"
+            bash "$t" || exit 1
+            ran=$((ran+1))
+          done
+          [ "$ran" -ge 3 ] || { echo "::error::only $ran JuiceFS shell guards were discovered — the glob is wrong"; exit 1; }
+          ts=0
+          for t in verify/juicefs-*.test.ts; do
+            [ -e "$t" ] || continue
+            echo "--- $t"
+            bun test "$t" || exit 1
+            ts=$((ts+1))
+          done
+          [ "$ts" -ge 1 ] || { echo "::error::no JuiceFS verifier bun suites were discovered — the glob is wrong"; exit 1; }
+          echo "JuiceFS verifier guards: $ran shell + $ts bun suite(s) passed"
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;

@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { bindJuicefsGitQuotaDeclarations } from './juicefsGitRecoveryDeclarations';
+import { GO_WIRE_EMITTER_AVAILABLE, goWireArtifact } from './test/goWireArtifact';
 
-const supplied = process.env.PT_JUICEFS_GIT_QUOTA_DECLARATION_WIRE_ARTIFACT;
 const hostRoot = process.env.PT_GIT_QUOTA_DECLARATION_HOST_ROOT ?? resolve(import.meta.dir, '../../..');
 const hostAgent = join(hostRoot, 'hosts/host-agent');
 const sourceFiles = ['juicefs_recovery_absence.go', 'juicefs_recovery_absence_git_quota_declaration.go'] as const;
@@ -22,8 +22,14 @@ function assertGoProof(proof: Proof, prefix: readonly string[]) {
   expect(proof.inventoryDigest).toMatch(/^[0-9a-f]{64}$/);
 }
 
-test.skipIf(!supplied)('actual Go Git quota artifact matches independent CP binder and proof expectations', () => {
-  const wire = JSON.parse(supplied!) as Artifact;
+test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('actual Go Git quota artifact matches independent CP binder and proof expectations', () => {
+  const wire = goWireArtifact<Artifact>({
+    artifactEnv: 'PT_JUICEFS_GIT_QUOTA_DECLARATION_WIRE_ARTIFACT',
+    goTest: '^TestJuiceFSGitQuotaDeclarationWireFixture$',
+    dirEnv: 'PT_JUICEFS_GIT_QUOTA_DECLARATION_WIRE_DIR',
+    file: 'go-git-quota-declaration-wire.json',
+    hostAgent,
+  });
   for (const file of sourceFiles) expect(wire.sources[file]).toBe(createHash('sha256').update(readFileSync(join(hostAgent, 'cmd', 'host-agent', file))).digest('hex'));
   expect(wire.nonempty.context).toEqual(trusted);
   assertGoProof(wire.nonempty, proofPrefix);
