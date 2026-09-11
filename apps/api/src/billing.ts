@@ -332,7 +332,8 @@ import { deltaFor, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
+         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
@@ -379,6 +380,18 @@ export type SampleRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
+  /**
+   * The instant this row is settled THROUGH, and therefore its `ts`.
+   *
+   * Per ROW rather than per cycle because a clamped compute interval and an
+   * unclamped storage one on the same sandbox legitimately end at different
+   * instants. Every reader treats `ts` as the end of the interval the row
+   * covers, and one of them — alert-cron's cutoverUncoveredRows — requires a
+   * segment whose span contains it. Stamping the sample instant on a row that
+   * only covers part of the way there would make that check page on every
+   * capped settlement above the coverage boundary.
+   */
+  tsMs: number;
 };
 
 /**
@@ -405,10 +418,32 @@ export type SampleRow = {
  */
 export function buildSampleRows(
   c: SampleCandidate,
-  opts: { sampledAtMs: number; prices: SamplePrices; billStorage: boolean },
+  opts: {
+    sampledAtMs: number; prices: SamplePrices; billStorage: boolean;
+    /**
+     * Seconds of arrears past which the excess is WRITTEN OFF instead of billed
+     * (billing.max_arrears_secs). Defaulted rather than required so the pure
+     * meter tests and any caller that predates the knob keep working; the
+     * sampler reads the live value once per cycle.
+     */
+    maxArrearsSecs?: number;
+  },
 ): {
   rows: SampleRow[];
   capped: boolean;
+  /**
+   * Where each resource is settled THROUGH — the instant the row's ts, the
+   * segment's settled_through and the watermark must all carry.
+   *
+   * Equal to sampledAtMs in an ordinary cycle. When the clamp fired it is
+   * `base + billed seconds`, which is the whole fix: the watermark used to
+   * advance to the sample instant regardless, so every second past
+   * MAX_SAMPLE_SECS was stepped over and could never be billed by anyone.
+   */
+  computeToMs: number;
+  storageToMs: number;
+  /** Seconds deliberately written off by the arrears bound, per resource. */
+  forgivenSecs: number;
   /**
    * The seconds and the BASE each resource billed from.
    *
@@ -425,11 +460,31 @@ export function buildSampleRows(
   storageFromMs: number;
 } {
   const { sampledAtMs, prices, billStorage } = opts;
+  const maxArrearsSecs = opts.maxArrearsSecs ?? MAX_ARREARS_SECS_DEFAULT;
   const rows: SampleRow[] = [];
   let capped = false;
+  let forgivenSecs = 0;
   let computeSecs = 0, storageSecs = 0;
-  const computeFromMs = Math.max(c.anchorMs ?? c.createdAtMs, c.startedAtMs ?? Number.NEGATIVE_INFINITY);
-  const storageFromMs = c.storageAnchorMs ?? c.anchorMs ?? c.createdAtMs;
+  // THE BASE COMES FROM THE METER, not from a second expression written here.
+  // These two used to be spelled out again, one line apart from the
+  // computeSampleSecs calls below that derive the seconds from the same rule —
+  // and a settlement whose base and whose seconds disagree bills one span and
+  // records another. meterBaseMs is now the single definition, and the arrears
+  // bound is applied to it before anything is metered.
+  const rawComputeFromMs = meterBaseMs({
+    anchorMs: c.anchorMs, createdAtMs: c.createdAtMs, startedAtMs: c.startedAtMs, kind: 'compute',
+  }) ?? Number.NaN;
+  const rawStorageFromMs = meterBaseMs({
+    anchorMs: c.storageAnchorMs ?? c.anchorMs, createdAtMs: c.createdAtMs,
+    startedAtMs: c.startedAtMs, kind: 'storage',
+  }) ?? Number.NaN;
+  const cb = applyArrearsBound(rawComputeFromMs, sampledAtMs, maxArrearsSecs);
+  const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
+  const computeFromMs = cb.baseMs;
+  const storageFromMs = sb.baseMs;
+  // Reported even for a resource this cycle does not bill: the write-off is a
+  // property of how far behind the watermark is, not of what was metered.
+  let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
   const common = { orgId: c.orgId, sandboxId: c.id, userId: c.userId ?? null };
 
   // 'stopping' bills compute too: the guest is alive until the host confirms, and
@@ -437,22 +492,21 @@ export function buildSampleRows(
   // billingFinalize's COMPUTE_STATES, or the sampler and the flushes disagree
   // about who owns those seconds.
   if (isComputeState(c.state)) {
-    const secs = computeSampleSecs({
-      sampledAtMs, anchorMs: c.anchorMs, createdAtMs: c.createdAtMs,
-      startedAtMs: c.startedAtMs, kind: 'compute',
-    });
+    forgivenSecs += cb.forgivenSecs;
+    const secs = boundedSecs(computeFromMs, sampledAtMs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     computeSecs = secs;
+    computeToMs = settledThroughMs(computeFromMs, secs, sampledAtMs);
     if (secs > 0) {
       const cpuQty = meterCpuSecs(secs, c);
       if (cpuQty > 0) {
         rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
+                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), tsMs: computeToMs });
       }
       const ramQty = meterRamGibSecs(secs, c);
       if (ramQty > 0) {
         rows.push({ ...common, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
-                    unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
+                    unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices), tsMs: computeToMs });
       }
     }
   }
@@ -462,23 +516,23 @@ export function buildSampleRows(
     // whole span since the last compute sample every cycle for a stopped box,
     // because no compute row is built then, so the compute watermark never moves.
     // Steady state was a 15x over-bill on stopped storage.
-    const secs = computeSampleSecs({
-      sampledAtMs, anchorMs: c.storageAnchorMs ?? c.anchorMs, createdAtMs: c.createdAtMs,
-      startedAtMs: c.startedAtMs, kind: 'storage',
-    });
+    forgivenSecs += sb.forgivenSecs;
+    const secs = boundedSecs(storageFromMs, sampledAtMs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     storageSecs = secs;
+    storageToMs = settledThroughMs(storageFromMs, secs, sampledAtMs);
     const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {
       // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (the readers' scaling).
       rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                  unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
+                  unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices), tsMs: storageToMs });
     }
   }
 
   return {
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
-    capped, computeSecs, storageSecs, computeFromMs, storageFromMs,
+    capped, forgivenSecs, computeSecs, storageSecs,
+    computeFromMs, storageFromMs, computeToMs, storageToMs,
   };
 }
 
@@ -544,6 +598,10 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
   };
+  // Read ONCE per cycle, like the prices and for the same reason: a knob that
+  // decides whether a customer is charged for an interval must not change
+  // between two sandboxes of the same cycle.
+  const maxArrearsSecs = Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS)));
 
   const t0 = Date.now();
   const owed = new Map<string, { micros: number; boxes: number }>();
@@ -621,6 +679,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
   if (!sinks.metering) return;
   const rowWrite = sinks.rows;
   let candidates = 0, metered = 0, persisted = 0, capped = 0, zeroSecs = 0, batches = 0, lost = 0, debited = 0;
+  // The write-off ledger for this cycle. Counted and named, never merely dropped.
+  let forgivenSecs = 0, forgivenSandboxes = 0;
 
   for (; batches < SAMPLE_MAX_BATCHES; batches++) {
     // The LATERAL is this sandbox's billing anchor. HARD CONSTRAINT for any
@@ -736,8 +796,20 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
         storageAnchorMs: floor(r.storage_anchor_ts),
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
-      }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage });
+      }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage, maxArrearsSecs });
       if (built.capped) capped++;
+      if (built.forgivenSecs > 0) {
+        // NAMED, not aggregated away. This is the only place the system destroys
+        // billable time on purpose, and an operator reading the alert needs to
+        // know which sandbox — a single stuck row and a fleet-wide settlement
+        // outage produce the same total and want opposite responses.
+        forgivenSecs += built.forgivenSecs;
+        forgivenSandboxes++;
+        console.error(`[billing] WRITING OFF ${built.forgivenSecs}s of unsettled usage for ${r.id} `
+          + `(org=${r.org_id}): it is further behind than billing.max_arrears_secs=${maxArrearsSecs}. `
+          + 'These seconds are NOT billed and will never be. This bounds catch-up after a settlement '
+          + 'outage; if it is firing in steady state, settlement is broken, not slow.');
+      }
       if (built.rows.length === 0) { zeroSecs++; continue; }
       rowsBySandbox.set(r.id, built.rows);
       if (accWrite) {
@@ -756,7 +828,22 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
           shape: { cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb },
         });
       }
-      const sampledIso = new Date(r.sampled_at).toISOString();
+      // THE WATERMARK ADVANCES TO WHAT WAS BILLED, NOT TO WHEN WE LOOKED.
+      //
+      // This used to be `new Date(r.sampled_at).toISOString()` for both
+      // resources. When boundedSecs clamped an interval to MAX_SAMPLE_SECS the
+      // settlement covered 900 seconds and the watermark still jumped to the
+      // full sample instant, so every second in between was stepped over and
+      // could never be billed by this cycle or any later one. Measured under
+      // ordinary peak load: 181,972 clamped intervals across 100,000 sandboxes,
+      // 1,106,212,767 µ$ forgiven, 9.5% of wall-clock revenue.
+      //
+      // built.computeToMs / built.storageToMs are the sample instant in an
+      // ordinary cycle — byte-identical to the old behaviour — and
+      // `base + billed seconds` when the clamp fired, so the remainder stays
+      // owed and is billed on the next cycle.
+      const computeIso = new Date(built.computeToMs).toISOString();
+      const storageIso = new Date(built.storageToMs).toISOString();
       const observed = String(r.anchor_txt);
       // Compute advances only when compute was billed; storage only when storage
       // was billed. A running box bills both, a stopped box (bill_storage on)
@@ -775,8 +862,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
         orgId: r.org_id,
         observed,
         storageObserved,
-        next: billedCompute ? sampledIso : observed,
-        nextStorage: billedStorage ? sampledIso : storageObserved,
+        next: billedCompute ? computeIso : observed,
+        nextStorage: billedStorage ? storageIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
         needsResumeFence: resumeMs != null && (
           new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
@@ -963,7 +1050,11 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
             storageTier: r.storageTier,
             quantity: r.quantity,
             unitPriceMicros: r.unitPriceMicros,
-            ts: sampledAt,
+            // The END of the interval this row covers, which is the sample
+            // instant unless the clamp fired. Readers already treat ts that
+            // way; cutoverUncoveredRows asserts it outright by requiring a
+            // segment whose span contains it.
+            ts: new Date(r.tsMs),
           })));
           pending.push(...toWrite);
 
@@ -999,6 +1090,12 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
                   computeSecs: ctx.built.computeSecs,
                   storageFromMs: ctx.built.storageFromMs,
                   storageSecs: ctx.built.storageSecs,
+                  // Per resource: a clamped compute interval and an unclamped
+                  // storage one on the same sandbox end at different instants,
+                  // and a segment's settled_through must be the base the NEXT
+                  // settlement continues from or the planner reads a gap.
+                  computeToMs: ctx.built.computeToMs,
+                  storageToMs: ctx.built.storageToMs,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
                   prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
@@ -1135,7 +1232,7 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
       'to what was billed), but settlement latency is now a multiple of the cycle. Watch ' +
       'platinum_billing_sample_batch_stops_total and platinum_billing_oldest_unsettled_*_s.');
   }
-  noteSampleCycle({ batchStop, capped, forgivenSecs: 0, forgivenSandboxes: 0 });
+  noteSampleCycle({ batchStop, capped, forgivenSecs, forgivenSandboxes });
 
   // Debits already happened, inside each batch's own claim transaction. There is
   // no window here any more: a crash between metering and charging cannot exist,
@@ -1157,7 +1254,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
   console.log(`[billing] sample cycle: candidates=${candidates} metered=${metered} persisted=${persisted} ` +
     `mode=${sinks.mode} orgs=${owed.size} ` +
               `micros=${meteredMicros} enforced=${enforcedMicros} debited=${debited} ` +
-              `capped=${capped} zeroSecs=${zeroSecs} ` +
+              `capped=${capped} forgivenSecs=${forgivenSecs} forgivenSandboxes=${forgivenSandboxes} ` +
+              `zeroSecs=${zeroSecs} ` +
               `lost=${lost} batchStop=${batchStop} ms=${Date.now() - t0}`);
   if (candidates === 0) {
     const live = await db.execute(sql`

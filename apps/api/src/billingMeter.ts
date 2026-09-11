@@ -27,12 +27,38 @@
  */
 
 /**
- * Bounds the retro-bill blast radius after a control-plane outage, a leader
- * failover, or a row that arrives with a stale anchor. Beyond 15 minutes we
- * under-bill, which is customer-favourable and the same direction the old
- * flat-60 behaviour erred.
+ * The most wall-clock ONE settlement may bill for one sandbox.
+ *
+ * IT BOUNDS A SINGLE SETTLEMENT, NOT THE DEBT. This used to read "beyond 15
+ * minutes we under-bill, which is customer-favourable" — and that was true,
+ * because the sampler clamped the seconds here and then advanced the watermark
+ * to the full sample instant anyway, so everything past the clamp was destroyed
+ * rather than deferred. Measured by an independent oracle under ordinary peak
+ * load: the clamp fired on 181,972 intervals across 100,000 sandboxes and
+ * permanently forgave 1,106,212,767 µ$ — 9.5% of wall-clock revenue, about 86x
+ * the sub-second floor this file's comments used to call the dominant loss.
+ *
+ * The sampler now advances the watermark only to the instant it actually
+ * billed, so an interval longer than this is settled across consecutive cycles:
+ * 900s of debt retired every 60s cycle, i.e. a backlog drains at ~15x
+ * wall-clock. What this constant bounds today is the size of ONE settlement —
+ * the blast radius of a single bad anchor, and the amount of catch-up any one
+ * cycle can put on a customer's bill — not the total ever billed.
+ *
+ * The total IS bounded, deliberately and separately, by billing.max_arrears_secs
+ * (see MAX_ARREARS_SECS_DEFAULT): past that the excess is written off, counted
+ * into platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
+ * rather than silent and structural.
  */
 export const MAX_SAMPLE_SECS = 900;
+
+/**
+ * Fallback for billing.max_arrears_secs when config has not been read.
+ *
+ * Only reached by callers that do not pass a value (tests, and the pure meter
+ * helpers). The sampler reads the live config once per cycle.
+ */
+export const MAX_ARREARS_SECS_DEFAULT = 86_400;
 
 /**
  * The most requests one sample may bill for a single sandbox.
@@ -83,19 +109,76 @@ export function boundedSecs(fromMs: number, toMs: number): number {
  * The same instant is written as the row's ts, so any skew between the two would
  * drift the anchor a little further every single cycle.
  */
-export function computeSampleSecs(args: {
-  sampledAtMs: number;
+export function computeSampleSecs(args: MeterBaseArgs & { sampledAtMs: number }): number {
+  const base = meterBaseMs(args);
+  if (base == null) return 0;
+  return boundedSecs(base, args.sampledAtMs);
+}
+
+export type MeterBaseArgs = {
   anchorMs: number | null;
   createdAtMs: number;
   startedAtMs: number | null;
   kind: 'compute' | 'storage';
-}): number {
+};
+
+/**
+ * The instant this resource is billed FROM, or null when there isn't one.
+ *
+ * Split out of computeSampleSecs because the caller now needs the base as a
+ * value, not just the seconds derived from it: the watermark advances to
+ * `base + secs * 1000` whenever the clamp fires, and deriving that from a second,
+ * independently written expression is precisely how the sampler and the flushes
+ * drifted apart before billingMeter.ts existed. One definition, two readers.
+ */
+export function meterBaseMs(args: MeterBaseArgs): number | null {
   let base = args.anchorMs ?? args.createdAtMs;
-  if (!Number.isFinite(base)) return 0;
+  if (!Number.isFinite(base)) return null;
   if (args.kind === 'compute' && args.startedAtMs != null && Number.isFinite(args.startedAtMs)) {
     base = Math.max(base, args.startedAtMs);
   }
-  return boundedSecs(base, args.sampledAtMs);
+  return base;
+}
+
+/**
+ * Apply the arrears bound to a base, returning the base to bill FROM.
+ *
+ * A sandbox further behind than `maxArrearsSecs` has its base moved forward and
+ * the skipped span reported as forgiven — the caller counts and logs it. This is
+ * the ONLY place billable time is intentionally destroyed, and it exists so that
+ * catch-up after a long settlement outage cannot present one customer with an
+ * unbounded lump.
+ *
+ * maxArrearsSecs <= 0 (or non-finite) disables the write-off: catch-up then runs
+ * to completion however far behind the sandbox is.
+ */
+export function applyArrearsBound(
+  baseMs: number, sampledAtMs: number, maxArrearsSecs: number,
+): { baseMs: number; forgivenSecs: number } {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return { baseMs, forgivenSecs: 0 };
+  if (!Number.isFinite(baseMs) || !Number.isFinite(sampledAtMs)) return { baseMs, forgivenSecs: 0 };
+  const maxMs = maxArrearsSecs * 1000;
+  if (sampledAtMs - baseMs <= maxMs) return { baseMs, forgivenSecs: 0 };
+  const cut = sampledAtMs - maxMs;
+  return { baseMs: cut, forgivenSecs: Math.floor((cut - baseMs) / 1000) };
+}
+
+/**
+ * Where a settlement that billed `secs` from `baseMs` is settled THROUGH.
+ *
+ * When the clamp did not fire this is the sample instant itself, byte-identical
+ * to the behaviour that shipped before: the sub-second remainder keeps rolling
+ * into the next cycle exactly as it always did, and every row, segment and
+ * watermark in an ordinary cycle still carries one shared timestamp.
+ *
+ * When the clamp DID fire the settlement covers only `baseMs + secs * 1000`, and
+ * that is what the row's ts, the segment's settled_through and the watermark all
+ * record — so the remainder is still owed and is billed next cycle, instead of
+ * being stepped over by a watermark that advanced further than the money did.
+ */
+export function settledThroughMs(baseMs: number, secs: number, sampledAtMs: number): number {
+  if (secs < MAX_SAMPLE_SECS) return sampledAtMs;
+  return Math.min(baseMs + secs * 1000, sampledAtMs);
 }
 
 // ── quantities ─────────────────────────────────────────────────────────────

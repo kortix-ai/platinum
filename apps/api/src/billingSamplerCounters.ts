@@ -75,6 +75,22 @@ export function billingSamplerCounters(): Readonly<BillingSamplerCounters> {
   return counters;
 }
 
+/**
+ * A write-off from outside the sampler — the stop and delete flushes.
+ *
+ * They settle ONE interval that is ending, so an over-long interval cannot be
+ * deferred the way the sampler defers one: compute stops accruing the moment the
+ * sandbox leaves a compute state, and a terminal flush stamps finalized_at, after
+ * which nothing is ever billed for that sandbox again. Their clamped excess is
+ * therefore forgiven for real, and it lands on the same counter and the same
+ * alert as the sampler's bounded write-off.
+ */
+export function noteForgiven(secs: number, sandboxes = 1): void {
+  if (!(secs > 0)) return;
+  counters.forgivenSecs += Math.max(0, Math.round(secs));
+  counters.forgivenSandboxes += Math.max(0, Math.round(sandboxes));
+}
+
 export function noteSampleCycle(opts: { batchStop: boolean; capped: number; forgivenSecs: number; forgivenSandboxes: number }): void {
   counters.cycles++;
   if (opts.batchStop) counters.batchStops++;

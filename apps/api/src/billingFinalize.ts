@@ -49,9 +49,10 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 // Re-exported so existing importers keep working; the definition lives in
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
-import { MAX_SAMPLE_SECS, boundedSecs, num,
+import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, num,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+import { noteForgiven } from './billingSamplerCounters';
 
 /**
  * The stored compact-read boundary as a WRITER must compare it: rounded UP to a
@@ -620,11 +621,44 @@ export async function finalizeInterval(args: {
     const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs) : 0;
     const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs) : 0;
 
+    // WHAT THE CLAMP LEFT BEHIND, AND WHICH HALF OF IT CAN STILL BE RECOVERED.
+    //
+    // boundedSecs caps a settlement at MAX_SAMPLE_SECS. Advancing the watermark
+    // to endAt regardless steps over everything past the cap — the same defect
+    // the sampler carried, and here it is worse, because a flush is the last
+    // chance anyone gets at those seconds.
+    //
+    // STORAGE on a stop flush CAN be deferred: a stopped rootfs keeps accruing
+    // and the sampler settles it on the next cycle, so the watermark advances
+    // only to what was billed and the remainder is billed later.
+    //
+    // COMPUTE cannot. The sandbox is leaving a compute state, so no later
+    // settlement will ever bill those seconds; and a TERMINAL flush stamps
+    // finalized_at, after which nothing is billed for this sandbox at all.
+    // Those seconds are genuinely forgiven, so they are counted into
+    // platinum_billing_forgiven_secs_total and named in the log rather than
+    // quietly dropped.
+    const canDeferStorage = !terminal && billStorage;
+    const newStorageMs = canDeferStorage
+      ? settledThroughMs(storageBaseMs, storageSecs, endMs)
+      : endMs;
+    const forgiven =
+      (computeUntil ? Math.max(0, Math.floor((endMs - computeBaseMs) / 1000) - computeSecs) : 0)
+      + (billStorage && !canDeferStorage
+          ? Math.max(0, Math.floor((endMs - storageBaseMs) / 1000) - storageSecs) : 0);
+    if (forgiven > 0) {
+      noteForgiven(forgiven);
+      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : 'stop'} flush of `
+        + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than MAX_SAMPLE_SECS and no later `
+        + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
+        + 'the sampler was not keeping this sandbox current while it ran.');
+    }
+
     // Advance only the watermarks we actually billed, and only from the value we
     // observed. GREATEST keeps the watermark monotonic if endAt is somehow older.
     const newCompute = computeSecs > 0 ? endAt.toISOString() : String(wm.billed_txt);
     const newStorage = storageSecs > 0
-      ? endAt.toISOString()
+      ? new Date(newStorageMs).toISOString()
       : String(wm.storage_txt ?? wm.billed_txt);
 
     // Build the rows BEFORE the claim so the accumulator increments can ride the
@@ -716,6 +750,9 @@ export async function finalizeInterval(args: {
           computeFromMs: computeBaseMs, computeSecs,
           storageFromMs: storageBaseMs, storageSecs,
           toMs: endMs,
+          // Matches newStorageMs above. A segment whose settled_through ran past
+          // the watermark would make the next settlement's base look like a gap.
+          storageToMs: newStorageMs,
           shape: { cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),

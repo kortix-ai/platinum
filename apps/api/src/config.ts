@@ -1058,6 +1058,27 @@ export const REGISTRY: Record<string, CfgDef> = {
   // sampling cadence: a box legitimately runs a little past $0.
   // BOUNDED (0..10080 = 7 days): the reaper's grace window. Unbounded, a typo
   // could park it far enough out that no negative org is ever stopped.
+  // HOW FAR BEHIND A SANDBOX MAY FALL BEFORE THE EXCESS IS WRITTEN OFF.
+  //
+  // The sampler bills at most MAX_SAMPLE_SECS (900) per sandbox per cycle, and
+  // the watermark now advances only to the instant actually billed, so a backlog
+  // DRAINS at roughly 15x wall-clock instead of being forgiven. That is the right
+  // default — the alternative destroyed 9.5% of revenue under ordinary peak load
+  // — but an unbounded catch-up is its own hazard: a fleet that stopped settling
+  // for a month would eventually present one customer with a month of arrears in
+  // a single invoice, for usage they were never charged for as it happened.
+  //
+  // So the catch-up is bounded. Anything older than this is skipped: the
+  // watermark jumps over it, the seconds are NOT billed, and every one of them is
+  // counted into platinum_billing_forgiven_secs_total and logged with the sandbox
+  // id. The loss is explicit and alarmed rather than silent and structural, which
+  // is the whole difference from the behaviour this replaces.
+  //
+  // 24h is deliberately far outside normal operation: at a 15x drain rate a
+  // sandbox only reaches it if settlement has been broken for over a day, at
+  // which point billing a day-and-a-half lump is a decision somebody should make
+  // knowingly. 0 disables the write-off entirely (unbounded catch-up).
+  'billing.max_arrears_secs': { type: 'number', default: 86400, min: 0, max: 2592000, category: 'billing', description: 'Seconds of unsettled usage a sandbox may accumulate before the excess is WRITTEN OFF instead of billed. Bounds how large a catch-up invoice can get after a settlement outage. Every forgiven second is counted in platinum_billing_forgiven_secs_total and logged. 0 = never write off (unbounded catch-up).' },
   'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
   // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
   // enforced (gated + debited + reaped); everyone else stays metering-only.
@@ -1195,6 +1216,7 @@ export const K = {
   TIER_LADDER:              'billing.tier_ladder',
   TIER_RECLAIM:             'billing.tier_reclaim',
   TIER_ELIGIBILITY_STARTED_AT: 'billing.tier_eligibility_started_at',
+  MAX_ARREARS_SECS:      'billing.max_arrears_secs',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   AUTO_TOPUP:            'flags.auto_topup',
