@@ -6,7 +6,7 @@ description: Keep data between sandboxes with Local and Shared Volumes.
 
 A volume is persistent storage that outlives a sandbox. Use volumes for application data, datasets, model weights, and reusable files.
 
-Volumes are feature-gated per org. Manage them in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
+Manage volumes in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
 
 ## Choose a volume type
 
