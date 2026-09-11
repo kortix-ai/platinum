@@ -28,7 +28,8 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
+import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
+import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -37,7 +38,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -303,6 +304,14 @@ const RenameBody = z.object({
   ),
 });
 
+/**
+ * A create body that lists ports under any name but `expose` is refused with
+ * this, because the alternative is a sandbox that silently has none.
+ */
+const PORTS_ALIAS_MSG =
+  'ports are exposed with `expose: [{ port, public }]` on create (or POST /v1/sandboxes/:id/expose afterwards); '
+  + '`exposed_ports` is the READ-ONLY field on a sandbox row and is not accepted here';
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -395,6 +404,18 @@ const CreateBody = z.object({
     public:      z.boolean().default(false),
     ttl_seconds: z.number().int().positive().max(31536000).optional(),
   })).max(8).optional(),
+  // A CREATE THAT NAMES PORTS THE WRONG WAY IS A 400, NOT A SHRUG. The field a
+  // caller READS BACK on every sandbox row is `exposed_ports`, so that is what
+  // they send on the next create — and zod, non-strict, dropped it in silence.
+  // The sandbox then came up with no ports at all and the failure surfaced much
+  // later, from a different component, as an edge page reading
+  // `port-not-exposed`. Measured 2026-09-06 while timing cells on dev: every
+  // request to a freshly created cell 404'd for ~40 minutes of measurement
+  // before the create body turned out to be the cause. Naming the right field
+  // costs one line here and saves that hunt.
+  exposed_ports: z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  exposedPorts:  z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  ports:         z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
   // Network policy at create time. Deliberately NOT a post-create step: the
   // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
   // created with a locked-down policy never has a route out — not even for the
@@ -5099,12 +5120,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Re-open billing in the same transaction as resurrection. There is
         // never a committed live sandbox without a live billing watermark.
         if (undelete) {
+          // ONE snapshot for this undelete, used for both the open_ver bump
+          // and the segment close below.
+          const accWrite = billingSinks().accumulators;
+          const accSet = accWrite ? sqlExpr`, open_ver = open_ver + 1` : sqlExpr``;
           await tx.execute(sqlExpr`
             UPDATE sandbox_billing_watermark
                SET finalized_at = NULL, billed_through = now(),
-                   storage_billed_through = now(), updated_at = now()
+                   storage_billed_through = now(), updated_at = now()${accSet}
              WHERE sandbox_id = ${id} AND finalized_at IS NOT NULL
           `);
+          // Defence in depth, not the primary fence: a terminal flush normally
+          // leaves nothing open, so this is for whatever left a segment open
+          // anyway (a crash between the flush and the tombstone, a bug). The
+          // open_ver bump above already fences any in-flight settlement that
+          // read the old anchors; closing here stops a stray segment from
+          // being extended by the FIRST settlement after resurrection, whose
+          // base is the new anchor and has nothing to do with wherever that
+          // segment's own started_at was.
+          if (accWrite) {
+            await closeOpenSegments(tx, 'reanchor', { sandboxIds: [id] });
+          }
         }
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
@@ -5863,6 +5899,43 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // failure, release the new reservation and revert the row to its prior size
     // + 'stopped' so the sandbox is exactly as it was before /resize.
     try {
+      // SETTLE AT THE OLD SHAPE FIRST.
+      //
+      // The UPDATE below rewrites cpu/ram_mb/disk_gb IN PLACE, and the meter
+      // prices an interval from the row as it reads it — so up to MAX_SAMPLE_SECS
+      // of storage that was accrued on the OLD disk would be priced at the new
+      // one on the next sample. disk_gb can only grow (the shrink is refused
+      // above), so that error only ever went one way: the customer overpaid.
+      //
+      // computeUntil is false and not a judgement call: /resize accepts only a
+      // stopped or failed-start box and the claim above has already moved it to
+      // 'starting', none of which is a compute state. This is a storage-only
+      // flush, closing the old-shape storage segment at the old price.
+      try {
+        const flush = await finalizeInterval({
+          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+          endAt: new Date(),
+          computeUntil: false,
+          terminal: false,
+        });
+        // A deferral leaves the OLD-shape storage unsettled while the UPDATE
+        // below rewrites disk_gb, so those seconds re-price at the new disk on
+        // the next flush — the very over-bill this call exists to prevent, and
+        // silent until now.
+        if (flush.deferred) {
+          noteDeferredSettlement(id, 'resize');
+        } else if (flush.billed) {
+          console.log(`[billing] resize flush ${id} storage=${flush.storageSecs}s at ${sbx.diskGb}g ` +
+                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+        }
+      } catch (e: any) {
+        // Non-fatal: a resize that cannot be metered must still resize. The
+        // watermark rolled back with the failure, so the interval stays open and
+        // will be settled at the NEW disk_gb — an over-bill bounded by one
+        // sample window, which is the pre-existing behaviour, not a new one.
+        console.error(`[billing] resize flush FAILED for ${id} — old-shape storage will re-price: ${e?.message ?? e}`);
+      }
       // Persist the new size AND stash the prior size under metadata.resize_prev.
       // If the cold boot fails, the heartbeat completion handler reads this to
       // revert the sandbox to its old size + 'stopped' (recoverable) instead of
@@ -6308,6 +6381,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
                      kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
         }, tx);
+        // The billing anchor, in the SAME transaction as the child row — the
+        // pattern POST /v1/sandboxes was already moved to. After the commit it
+        // was a window: the sampler INNER JOINs this table, so a crash or a DB
+        // blip between the commit and the call minted a RUNNING clone billing $0
+        // until the reconciler's repair sweep adopted it at now(), forfeiting
+        // everything it had run. The error was swallowed by a .catch, so nothing
+        // even said so.
+        await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6323,10 +6404,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // "emitCreate always writes a row" comment in billing.ts was false for two
     // production paths.
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    // Awaited, so the billing anchor exists before the caller can act on the
-    // already-atomically-admitted clone. A billing failure remains non-fatal;
-    // the billing reconciler adopts the sandbox from its committed row.
-    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
       ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
@@ -6516,6 +6593,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
                      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath },
         }, tx);
+        // Same commit as the child row — see the clone route above for why the
+        // post-commit call was a $0-billing window rather than a tidiness point.
+        await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6527,7 +6607,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     wakeHost(sbx.hostId!);
     await audit(auth, 'sandbox.fork', newId, c);
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0,
                     ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
@@ -7487,7 +7566,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
       });
-      if (flush.billed) {
+      // A deferral does not stamp finalized_at either, so the watermark is left
+      // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+      // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+      // and counted, because a silent one reads exactly like "nothing owed".
+      if (flush.deferred) {
+        noteDeferredSettlement(id, 'delete');
+      } else if (flush.billed) {
         console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
                     `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
       }

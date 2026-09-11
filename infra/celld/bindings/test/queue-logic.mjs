@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=70
+// EXPECTED_PASSES=71   // +1 on 2026-09-05: a WRONG delivery token is not a delivery (the count guard caught the drift first — INCOMPLETE: 71 of 70)
 
 import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
 import { MANIFEST_VAR } from "../wrangler.js";
@@ -260,6 +260,18 @@ check('an unknown contentType is rejected', /Unsupported contentType/.test(await
     () => {}, env, {});
   check("a POST at /__queue WITHOUT the delivery token is not a delivery — an outsider cannot invent a batch",
     forged === null, String(forged?.constructor?.name ?? forged));
+  // PRESENCE IS NOT PROOF. The claim above passes a guard that merely checks
+  // the header EXISTS; only a wrong value tells the two apart. Hand-mutated
+  // 2026-09-05 to `!req.headers.get(DELIVERY_HEADER)`: the only claim that
+  // failed was the secret-derivation one below (it happens to send a stale
+  // value), and the e2e on a real node stayed green because its forged POST
+  // carried no header at all. This names the property; the e2e now forges one.
+  const wrongToken = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "not-the-token" },
+      body: JSON.stringify({ queue: "q", messages: [] }) }),
+    () => {}, env, {});
+  check("a POST at /__queue with a WRONG delivery token is not a delivery either — the value is checked, not the header's presence",
+    wrongToken === null, String(wrongToken?.constructor?.name ?? wrongToken));
   const isDelivery = await handleQueueDelivery(
     new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "unit-token" },
       body: JSON.stringify({ queue: "q", messages: [] }) }),

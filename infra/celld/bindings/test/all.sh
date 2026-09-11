@@ -3,6 +3,7 @@
 # a SigV4 signature that is wrong by one character is a 403 with no explanation
 # and no mock would ever tell you.
 set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"   # resolved before any cd: `infra/celld/bindings/test/all.sh` from the repo root sourced a relative env.sh and died (sweep 62, 2026-09-05)
 cd "$(dirname "$0")/.."
 FAILED=0
 RESULTS=()
@@ -100,7 +101,7 @@ run runtime  node test/runtime-logic.mjs
 
 # R2 runs against the fleet's own MinIO. Skipped rather than failed when it is
 # not up: a suite that cannot reach its dependency has not found a bug.
-. "$(dirname "$0")/env.sh"
+. "$HERE/env.sh"
 # CLOCK SKEW BEFORE CREDENTIALS.
 #
 # SigV4 signs the request time, and S3 rejects a signature more than 900 seconds

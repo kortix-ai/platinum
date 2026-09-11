@@ -7,6 +7,16 @@
 // listens first.
 import { test, expect } from 'bun:test';
 
+// THE PRECONDITION THIS FILE NEEDS STATED. The request meter admits nothing
+// until the configuration has been read once — capturing against an unloaded
+// cache would freeze OUR default price and OUR default write mode into a
+// receipt, permanently. server.ts awaits loadConfig() before it serves, so a
+// real upgrade always arrives after that; this file drives the proxy directly
+// and never boots the control plane, so it declares the precondition rather
+// than inheriting it. Nothing else here involves config.
+import { __setConfigLoadedForTest } from './config';
+__setConfigLoadedForTest(true);
+
 const edge = Bun.serve<{ drop?: boolean }>({
   port: 0, hostname: '127.0.0.1',
   fetch(req, srv) {
@@ -26,7 +36,7 @@ const { openSandboxProxyUpstream, closeSandboxProxyUpstream } = await import('./
 const { pendingRequests } = await import('./requestMeter');
 
 function fakeClientWs(path: string, sbxId: string) {
-  const data: any = { kind: 'sandbox-proxy', upstreamUrl: `ws://127.0.0.1:${edge.port}${path}`, sbxId, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  const data: any = { kind: 'sandbox-proxy', upstreamUrl: `ws://127.0.0.1:${edge.port}${path}`, sbxId, orgId: 'org_ws_meter_test', userId: null, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
   return { data, closed: null as null | [number, string], send() {}, close(code: number, reason: string) { this.closed = [code, reason]; } } as any;
 }
 const settle = () => new Promise((r) => setTimeout(r, 400));
@@ -73,6 +83,21 @@ test('…and a client that leaves while the upstream is still connecting leaves 
   await settle();
   expect(edgeSockets.open - before.open).toBe(edgeSockets.closed - before.closed);   // whatever opened, closed
   expect([WebSocket.CLOSING, WebSocket.CLOSED]).toContain(ws.data.upstream?.readyState);
+  expect(pendingRequests().get('sbx_WSLEAK_EARLY')).toBeUndefined();
+});
+
+test('a reconnect is a second accepted connection, while an early-close race is never counted', async () => {
+  const id = 'sbx_WS_RECONNECT';
+  const before = pendingRequests().get(id) ?? 0;
+  const first = fakeClientWs('/ws-ok', id);
+  openSandboxProxyUpstream(first);
+  await settle();
+  closeSandboxProxyUpstream(first, 1000, 'reconnect');
+  const second = fakeClientWs('/ws-ok', id);
+  openSandboxProxyUpstream(second);
+  await settle();
+  expect(pendingRequests().get(id)).toBe(before + 2);
+  closeSandboxProxyUpstream(second, 1000, 'done');
 });
 
 test('an edge-side socket that dies without a close frame reaches the client as 1011 naming 1006 — not as a polite 1000', async () => {

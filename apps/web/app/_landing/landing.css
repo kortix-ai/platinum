@@ -727,7 +727,7 @@
   .landing-root .pt-econ-bar { flex-basis: 100%; order: 3; }
   /* keep band stacks; the figure never clips */
   .landing-root .pt-keep { flex-direction: column; align-items: flex-start; gap: 12px; }
-  /* rate card cells tighten so $0.0168 fits */
+  /* rate card cells tighten so $0.0324 fits */
   .landing-root .pt-rates > * { padding-left: 14px !important; padding-right: 14px !important; }
   .landing-root .pt-rate-v { font-size: 14px !important; }
 }
