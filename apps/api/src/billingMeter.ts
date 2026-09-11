@@ -176,9 +176,49 @@ export function applyArrearsBound(
  * record — so the remainder is still owed and is billed next cycle, instead of
  * being stepped over by a watermark that advanced further than the money did.
  */
-export function settledThroughMs(baseMs: number, secs: number, sampledAtMs: number): number {
+/**
+ * 1 when the stored watermark carries precision a JS Date cannot hold, else 0.
+ *
+ * Postgres keeps timestamptz to the MICROSECOND; a JS Date keeps milliseconds
+ * and truncates. So a watermark of 20:44:45.227043 arrives as 20:44:45.227 —
+ * 43 µs EARLIER than the truth — and anything derived from it covers 43 µs the
+ * previous settlement already billed.
+ *
+ * Normally the floor absorbs that: the settlement bills
+ * floor(sampled - base) whole seconds and settles through the sample instant, so
+ * a sub-millisecond error only changes the answer in the ~0.1% of cases where it
+ * straddles a second boundary, and the remainder rolls forward either way.
+ *
+ * A CAPPED settlement is the exception, and it is deterministic rather than
+ * unlikely. It bills exactly MAX_SAMPLE_SECS and settles through
+ * `base + MAX_SAMPLE_SECS`, and 900 is an exact grid point: measured from the
+ * TRUE watermark that span is 899.999957 s, so the settlement bills a full
+ * second more than it covers — on every capped settlement, for every sandbox
+ * whose watermark was ever written by SQL now(). An independent oracle caught it
+ * on 50,000 sandboxes, which is the argument for having one.
+ *
+ * So the correction is applied to the settlement's END, not to its base: adding
+ * this millisecond there makes the covered span >= the seconds billed, never
+ * less. Using it as the base instead would subtract up to a millisecond from
+ * EVERY interval, and a floor of 59.9996 is 59 — a whole second lost in the
+ * common path to fix a microsecond in the rare one.
+ */
+export function anchorSubMs(txt: unknown): 0 | 1 {
+  const m = /\.(\d+)/.exec(String(txt ?? ''));
+  if (!m) return 0;
+  // Digits past the millisecond. Any non-zero remainder means the true instant
+  // is strictly after the truncated one.
+  return /[1-9]/.test(m[1].slice(3)) ? 1 : 0;
+}
+
+export function settledThroughMs(
+  baseMs: number, secs: number, sampledAtMs: number, baseSubMs: 0 | 1 = 0,
+): number {
   if (secs < MAX_SAMPLE_SECS) return sampledAtMs;
-  return Math.min(baseMs + secs * 1000, sampledAtMs);
+  // baseSubMs rounds the END up past the sub-millisecond the base lost, so the
+  // span this settlement covers is never shorter than the seconds it billed.
+  // Clamped at the sample instant: a settlement never claims the future.
+  return Math.min(baseMs + baseSubMs + secs * 1000, sampledAtMs);
 }
 
 // ── quantities ─────────────────────────────────────────────────────────────

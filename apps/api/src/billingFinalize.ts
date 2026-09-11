@@ -49,7 +49,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 // Re-exported so existing importers keep working; the definition lives in
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
-import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, num,
+import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, anchorSubMs, num,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
@@ -613,6 +613,9 @@ export async function finalizeInterval(args: {
     const rawStorageBaseMs = wm.storage_billed_through
       ? new Date(wm.storage_billed_through).getTime()
       : rawComputeBaseMs;
+    // The sub-millisecond the driver truncated off the stored watermark. Used
+    // only to push the END of a capped deferral past it, never the base.
+    const storageSubMs = anchorSubMs(wm.storage_txt ?? wm.billed_txt);
     // Floor arithmetic at the persisted epoch but preserve the original anchor
     // text in the claim below. An old endAt simply produces no post-resume bill.
     const computeBaseMs = resumeMs == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, resumeMs);
@@ -640,7 +643,7 @@ export async function finalizeInterval(args: {
     // quietly dropped.
     const canDeferStorage = !terminal && billStorage;
     const newStorageMs = canDeferStorage
-      ? settledThroughMs(storageBaseMs, storageSecs, endMs)
+      ? settledThroughMs(storageBaseMs, storageSecs, endMs, resumeMs == null ? storageSubMs : 0)
       : endMs;
     const forgiven =
       (computeUntil ? Math.max(0, Math.floor((endMs - computeBaseMs) / 1000) - computeSecs) : 0)

@@ -333,7 +333,7 @@ import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
-         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs,
+         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, anchorSubMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
@@ -368,6 +368,13 @@ export type SampleCandidate = {
   storageAnchorMs?: number | null;
   createdAtMs: number;
   startedAtMs: number | null;
+  /**
+   * The sub-millisecond the driver truncated off each stored watermark (0 or 1).
+   * Corrects where a CAPPED settlement ends, so its span is never shorter than
+   * the seconds it billed. See anchorSubMs in billingMeter.ts.
+   */
+  anchorSubMs?: 0 | 1;
+  storageAnchorSubMs?: 0 | 1;
 };
 
 export type SampleRow = {
@@ -496,7 +503,11 @@ export function buildSampleRows(
     const secs = boundedSecs(computeFromMs, sampledAtMs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     computeSecs = secs;
-    computeToMs = settledThroughMs(computeFromMs, secs, sampledAtMs);
+    // The sub-millisecond correction applies only when the base is still the
+    // stored watermark. Once the arrears bound has moved it, the base is derived
+    // from the sample instant and is exact.
+    computeToMs = settledThroughMs(computeFromMs, secs, sampledAtMs,
+      cb.forgivenSecs > 0 ? 0 : (c.anchorSubMs ?? 0));
     if (secs > 0) {
       const cpuQty = meterCpuSecs(secs, c);
       if (cpuQty > 0) {
@@ -520,7 +531,8 @@ export function buildSampleRows(
     const secs = boundedSecs(storageFromMs, sampledAtMs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     storageSecs = secs;
-    storageToMs = settledThroughMs(storageFromMs, secs, sampledAtMs);
+    storageToMs = settledThroughMs(storageFromMs, secs, sampledAtMs,
+      sb.forgivenSecs > 0 ? 0 : (c.storageAnchorSubMs ?? 0));
     const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {
       // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (the readers' scaling).
@@ -778,10 +790,11 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
       shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
     }>();
     for (const r of found) {
-      const floor = (raw: unknown) => {
-        const anchor = raw ? new Date(raw as any).getTime() : null;
-        if (anchor == null || !Number.isFinite(anchor)) return resumeMs ?? null;
-        return resumeMs == null ? anchor : Math.max(anchor, resumeMs);
+      // `raw` is already a millisecond instant here (see anchorMsCeil at the
+      // call site); this only applies the persisted resume epoch as a floor.
+      const floor = (raw: number | null) => {
+        if (raw == null || !Number.isFinite(raw)) return resumeMs ?? null;
+        return resumeMs == null ? raw : Math.max(raw, resumeMs);
       };
       const built = buildSampleRows({
         id: r.id,
@@ -792,8 +805,13 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
         // The persisted resume epoch floors the arithmetic only.  The CAS below
         // deliberately retains the original DB anchor text: replacing it here
         // would make every claim miss forever.
-        anchorMs: floor(r.anchor_ts),
-        storageAnchorMs: floor(r.storage_anchor_ts),
+        anchorMs: floor(r.anchor_ts == null ? null : new Date(r.anchor_ts).getTime()),
+        storageAnchorMs: floor(r.storage_anchor_ts == null ? null : new Date(r.storage_anchor_ts).getTime()),
+        // The sub-millisecond the driver truncated off the stored watermark. It
+        // corrects the END of a capped settlement, never the base — see
+        // anchorSubMs for why that distinction is the whole fix.
+        anchorSubMs: anchorSubMs(r.anchor_txt),
+        storageAnchorSubMs: anchorSubMs(r.storage_anchor_txt ?? r.anchor_txt),
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
       }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage, maxArrearsSecs });
