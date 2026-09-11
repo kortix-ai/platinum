@@ -1,0 +1,239 @@
+// Transactional Development JuiceFS admission policy.
+//
+// This is deliberately separate from object-FUSE Shared Volume reservations:
+// JuiceFS quota enforcement happens in its metadata filesystem on the host,
+// while this module owns only organization/tier admission and durable rate
+// windows. Zero always disables the corresponding operation.
+
+import { ulid } from 'ulid';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { db } from './db/client';
+import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
+import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
+import {
+  incomingJuicefsRwAttachmentsByVolume,
+  juicefsRwAttachmentCapExceededVolume,
+  type JuicefsAttachLimitInput,
+} from './juicefsAttachmentLimits';
+
+export type { JuicefsAttachLimitInput } from './juicefsAttachmentLimits';
+
+export const JUICEFS_GIB = 1024 ** 3;
+
+export class JuicefsVolumeLimitError extends Error {
+  constructor(readonly code: string, message: string, readonly status: 409 | 413 | 429 | 503 = 409) {
+    super(message);
+    this.name = 'JuicefsVolumeLimitError';
+  }
+}
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type RateAction = 'volume_create' | 'snapshot_create';
+
+export async function lockJuicefsVolumeOrgInTransaction(tx: Tx, orgId: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'juicefs-volume-admission:' + orgId}, 0))`);
+}
+
+async function cleanRateEvents(tx: Tx, orgId: string): Promise<void> {
+  await tx.delete(juicefsVolumeRateEvents).where(and(
+    eq(juicefsVolumeRateEvents.orgId, orgId),
+    sql`${juicefsVolumeRateEvents.createdAt} < NOW() - INTERVAL '25 hours'`,
+  ));
+}
+
+function assertWritable(limits: JuicefsVolumeLimits, operation: string): void {
+  if (limits.emergencyWriteLock) {
+    throw new JuicefsVolumeLimitError('juicefs_emergency_write_lock', `${operation} is disabled by the JuiceFS emergency write lock`, 503);
+  }
+}
+
+async function enforceRate(tx: Tx, orgId: string, action: RateAction, limits: JuicefsVolumeLimits): Promise<void> {
+  const windows = action === 'volume_create'
+    ? [
+        { interval: '1 minute', maximum: limits.juicefsVolumeCreatePerMinute, code: 'juicefs_volume_create_rate_minute' },
+        { interval: '1 hour', maximum: limits.juicefsVolumeCreatePerHour, code: 'juicefs_volume_create_rate_hour' },
+      ]
+    : [
+        { interval: '10 minutes', maximum: limits.juicefsVolumeSnapshotPerTenMinutes, code: 'juicefs_snapshot_rate_ten_minutes' },
+        { interval: '1 day', maximum: limits.juicefsVolumeSnapshotPerDay, code: 'juicefs_snapshot_rate_day' },
+      ];
+  for (const window of windows) {
+    if (window.maximum <= 0) throw new JuicefsVolumeLimitError(window.code, `${action.replace('_', ' ')} is disabled for this organization`, 429);
+    const rows = await tx.execute(sql`
+      SELECT count(*)::int AS count FROM juicefs_volume_rate_events
+       WHERE org_id = ${orgId} AND action = ${action}
+         AND created_at >= NOW() - ${window.interval}::interval
+    `) as Array<{ count: number }>;
+    if (Number(rows[0]?.count ?? 0) >= window.maximum) {
+      throw new JuicefsVolumeLimitError(window.code, `${action.replace('_', ' ')} rate limit exceeded`, 429);
+    }
+  }
+  await tx.insert(juicefsVolumeRateEvents).values({ id: `jfrate_${ulid()}`, orgId, action });
+}
+
+export async function admitJuicefsVolumeCreate(input: {
+  orgId: string;
+  sizeGiB: number;
+  inodeQuota: number;
+  /** Checked under the org admission lock before consuming rate quota. */
+  replay?: (tx: Tx) => Promise<boolean>;
+  insertPending: (tx: Tx) => Promise<void>;
+}): Promise<{ replayed: boolean }> {
+  if (!Number.isSafeInteger(input.sizeGiB) || input.sizeGiB <= 0 || !Number.isSafeInteger(input.inodeQuota) || input.inodeQuota <= 0) {
+    throw new JuicefsVolumeLimitError('juicefs_volume_invalid_quota', 'invalid JuiceFS capacity or inode quota', 413);
+  }
+  return db.transaction(async (tx) => {
+    await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+    if (await input.replay?.(tx)) return { replayed: true };
+    await cleanRateEvents(tx, input.orgId);
+    const limits = juicefsVolumeLimits(input.orgId);
+    assertWritable(limits, 'JuiceFS volume creation');
+    if (limits.juicefsVolumeMaxCount <= 0 || limits.juicefsVolumeMaxSizeGiB <= 0 || limits.juicefsVolumeMaxTotalGiB <= 0 || limits.juicefsVolumeMaxInodes <= 0) {
+      throw new JuicefsVolumeLimitError('juicefs_volume_creation_disabled', 'JuiceFS volume creation is disabled for this organization', 503);
+    }
+    if (input.sizeGiB > limits.juicefsVolumeMaxSizeGiB) {
+      throw new JuicefsVolumeLimitError('juicefs_volume_max_size', `volume size exceeds the ${limits.juicefsVolumeMaxSizeGiB} GiB organization limit`, 413);
+    }
+    if (input.inodeQuota > limits.juicefsVolumeMaxInodes) {
+      throw new JuicefsVolumeLimitError('juicefs_volume_max_inodes', `inode quota exceeds the ${limits.juicefsVolumeMaxInodes} organization limit`, 413);
+    }
+    const totals = await tx.execute(sql`
+      SELECT count(*)::int AS count, COALESCE(SUM(size_gb), 0)::bigint AS declared_gib
+       FROM volumes
+       WHERE org_id = ${input.orgId} AND driver = 'juicefs' AND deleted_at IS NULL
+    `) as Array<{ count: number; declared_gib: number | string }>;
+    if (Number(totals[0]?.count ?? 0) >= limits.juicefsVolumeMaxCount) {
+      throw new JuicefsVolumeLimitError('juicefs_volume_max_count', `organization has reached its ${limits.juicefsVolumeMaxCount} JuiceFS volume limit`);
+    }
+    if (Number(totals[0]?.declared_gib ?? 0) + input.sizeGiB > limits.juicefsVolumeMaxTotalGiB) {
+      throw new JuicefsVolumeLimitError('juicefs_volume_aggregate_capacity', `organization aggregate declared JuiceFS capacity would exceed ${limits.juicefsVolumeMaxTotalGiB} GiB`, 413);
+    }
+    await enforceRate(tx, input.orgId, 'volume_create', limits);
+    await input.insertPending(tx);
+    return { replayed: false };
+  });
+}
+
+/**
+ * Charge a batch of new desired JuiceFS exports against the live RW cap.
+ *
+ * The caller must hold the organization advisory lock before it locks the
+ * referenced volume/resource rows. This lets a clone/fork admit its whole
+ * manifest atomically: checking each entry independently before any INSERT
+ * would under-count duplicate RW entries for one volume. Pending, attached,
+ * and detaching rows all remain live writers until a detach receipt completes.
+ */
+export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
+  orgId: string;
+  attachments: readonly JuicefsAttachLimitInput[];
+}): Promise<void> {
+  const incomingByVolume = incomingJuicefsRwAttachmentsByVolume(input.attachments);
+  if (!incomingByVolume.size) return;
+  const limits = juicefsVolumeLimits(input.orgId);
+  assertWritable(limits, 'JuiceFS read-write attachment');
+  if (!limits.allowRwMount || limits.juicefsVolumeMaxRwAttachments <= 0) {
+    throw new JuicefsVolumeLimitError('juicefs_rw_mount_disabled', 'read-write JuiceFS mounts are disabled for this organization', 503);
+  }
+  const writers = await tx.select({
+    volumeId: volumeAttachments.volumeId,
+    count: sql<number>`count(*)::int`,
+  }).from(volumeAttachments)
+    .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
+    .where(and(
+      inArray(volumeAttachments.volumeId, [...incomingByVolume.keys()]),
+      eq(volumes.driver, 'juicefs'),
+      eq(volumeAttachments.mode, 'rw'),
+      isNull(volumeAttachments.detachedAt),
+      inArray(volumeAttachments.state, ['pending', 'attached', 'detaching']),
+    ))
+    .groupBy(volumeAttachments.volumeId);
+  const existingByVolume = new Map(writers.map((row) => [row.volumeId, Number(row.count ?? 0)]));
+  const exceededVolumeId = juicefsRwAttachmentCapExceededVolume(existingByVolume, incomingByVolume, limits.juicefsVolumeMaxRwAttachments);
+  if (exceededVolumeId) {
+    throw new JuicefsVolumeLimitError('juicefs_rw_attachment_limit', `volume has reached its ${limits.juicefsVolumeMaxRwAttachments} read-write attachment limit`);
+  }
+}
+
+export async function assertJuicefsAttachLimitsInTransaction(tx: Tx, input: {
+  orgId: string; volumeId: string; sandboxId: string; mode: 'ro' | 'rw';
+}): Promise<void> {
+  await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+  await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, { orgId: input.orgId, attachments: [input] });
+  const limits = juicefsVolumeLimits(input.orgId);
+  const mounted = await tx.execute(sql`
+    SELECT count(*)::int AS count FROM volume_attachments a
+      JOIN volumes v ON v.id = a.volume_id
+     WHERE a.sandbox_id = ${input.sandboxId} AND v.driver = 'juicefs'
+       AND a.detached_at IS NULL AND a.state IN ('pending', 'attached', 'detaching')
+  `) as Array<{ count: number }>;
+  if (limits.juicefsVolumeMaxMountedPerSandbox <= 0 || Number(mounted[0]?.count ?? 0) >= limits.juicefsVolumeMaxMountedPerSandbox) {
+    throw new JuicefsVolumeLimitError('juicefs_mounted_limit', `sandbox has reached its ${limits.juicefsVolumeMaxMountedPerSandbox} JuiceFS mounted-volume limit`);
+  }
+}
+
+export async function admitJuicefsSnapshot(input: {
+  orgId: string; volumeId: string; snapshotId: string; sourceGeneration: number; retentionUntil: Date | null;
+  /** Pessimistic per-clone reservation while the host measures logical clone use. */
+  reservedBytes: number; reservedInodes: number;
+  replay?: (tx: Tx) => Promise<boolean>;
+  /** Runs under the same org lock before snapshot visibility/rate consumption. */
+  prepare?: (tx: Tx) => Promise<void>;
+  afterInsert?: (tx: Tx) => Promise<void>;
+}): Promise<{ replayed: boolean }> {
+  return db.transaction(async (tx) => {
+    await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+    if (await input.replay?.(tx)) return { replayed: true };
+    await cleanRateEvents(tx, input.orgId);
+    const limits = juicefsVolumeLimits(input.orgId);
+    assertWritable(limits, 'JuiceFS checkpoint creation');
+    if (!limits.allowSnapshots || limits.juicefsVolumeMaxSnapshotsPerVolume <= 0
+      || limits.juicefsSnapshotMaxTotalGiB <= 0 || limits.juicefsSnapshotMaxTotalInodes <= 0
+      || limits.juicefsSnapshotRetentionDays <= 0) {
+      throw new JuicefsVolumeLimitError('juicefs_snapshots_disabled', 'JuiceFS checkpoints are disabled for this organization', 503);
+    }
+    const existing = await tx.execute(sql`
+      SELECT count(*)::int AS count FROM volume_snapshots
+       WHERE volume_id = ${input.volumeId} AND driver = 'juicefs' AND deleted_at IS NULL
+    `) as Array<{ count: number }>;
+    if (Number(existing[0]?.count ?? 0) >= limits.juicefsVolumeMaxSnapshotsPerVolume) {
+      throw new JuicefsVolumeLimitError('juicefs_snapshot_count', `volume has reached its ${limits.juicefsVolumeMaxSnapshotsPerVolume} checkpoint limit`);
+    }
+    if (!Number.isSafeInteger(input.reservedBytes) || input.reservedBytes < 0 || !Number.isSafeInteger(input.reservedInodes) || input.reservedInodes < 0) {
+      throw new JuicefsVolumeLimitError('juicefs_snapshot_invalid_reservation', 'invalid JuiceFS snapshot logical reservation', 413);
+    }
+    const aggregate = await tx.execute(sql`
+      SELECT COALESCE(SUM(reserved_bytes), 0)::bigint AS bytes,
+             COALESCE(SUM(reserved_inodes), 0)::bigint AS inodes
+       FROM volume_snapshots
+       WHERE org_id = ${input.orgId} AND driver = 'juicefs'
+         -- A failed metadata clone can still retain a hidden staging/version
+         -- allocation. Keep its reservation in aggregate admission until a
+         -- verified snapshot-delete receipt zeros it; otherwise repeated
+         -- failed clones silently bypass both byte and inode limits.
+         AND deleted_at IS NULL
+    `) as Array<{ bytes: number | string; inodes: number | string }>;
+    if (Number(aggregate[0]?.bytes ?? 0) + input.reservedBytes > limits.juicefsSnapshotMaxTotalGiB * JUICEFS_GIB) {
+      throw new JuicefsVolumeLimitError('juicefs_snapshot_aggregate_capacity', `organization snapshot logical reservation would exceed ${limits.juicefsSnapshotMaxTotalGiB} GiB`, 413);
+    }
+    if (Number(aggregate[0]?.inodes ?? 0) + input.reservedInodes > limits.juicefsSnapshotMaxTotalInodes) {
+      throw new JuicefsVolumeLimitError('juicefs_snapshot_aggregate_inodes', 'organization snapshot inode reservation would exceed its configured limit', 413);
+    }
+    await input.prepare?.(tx);
+    await enforceRate(tx, input.orgId, 'snapshot_create', limits);
+    await tx.insert(volumeSnapshots).values({
+      id: input.snapshotId, volumeId: input.volumeId, orgId: input.orgId,
+      // `type` is the stable public Local|Shared category. JuiceFS is an
+      // immutable driver, never a third type legacy clients could reinterpret.
+      type: 'shared', driver: 'juicefs', state: 'creating', sourceGeneration: input.sourceGeneration,
+      retentionUntil: input.retentionUntil, reservedBytes: input.reservedBytes, reservedInodes: input.reservedInodes,
+      stagingCleanupAfter: new Date(Date.now() + 30 * 60_000),
+    });
+    await input.afterInsert?.(tx);
+    return { replayed: false };
+  });
+}
+
+export function juicefsVolumeLimitResponse(error: unknown): { status: number; body: { error: string; code: string } } | null {
+  if (!(error instanceof JuicefsVolumeLimitError)) return null;
+  return { status: error.status, body: { error: error.message, code: error.code } };
+}

@@ -1,0 +1,145 @@
+// The edge's WebSocket proxy against a fake upstream that counts its sockets.
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { makeWsProxyHandlers, prepareWsProxy, relayedClose, type ClientSocket, type WsProxyData } from './wsProxy';
+
+const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
+const upstream = Bun.serve<{ path: string }>({
+  port: 0, hostname: '127.0.0.1',
+  fetch(req, srv) {
+    const p = new URL(req.url).pathname;
+    if (p === '/refuse') return new Response('no', { status: 403 });
+    return srv.upgrade(req, { data: { path: p } }) ? undefined : new Response('no upgrade', { status: 500 });
+  },
+  websocket: {
+    open(ws) {
+      seen.open++;
+      if (ws.data.path === '/close-4001') ws.close(4001, 'policy');
+      if (ws.data.path === '/close-immediate') ws.close(4001, 'policy');
+      if (ws.data.path === '/immediate') ws.send('guest-ready');
+      if (ws.data.path === '/drop') setTimeout(() => ws.terminate(), 50);   // the guest dies: no close frame at all
+    },
+    message(ws, m) { seen.messages.push(String(m)); ws.send(`echo:${m}`); },
+    close(_ws, code) { seen.closed++; seen.closeCodes.push(code); },
+  },
+});
+const settle = () => new Promise((r) => setTimeout(r, 300));
+// The fake client keeps only its FIRST close, as a real socket does.
+function client(path: string): ClientSocket & { sent: string[]; closed: null | [number, string] } {
+  const data: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}${path}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  return { data, sent: [], closed: null, send(d: any) { this.sent.push(typeof d === 'string' ? d : `bin:${(d as Uint8Array).byteLength}`); }, close(code = 1005, reason = '') { if (!this.closed) this.closed = [code, reason]; } } as any;
+}
+const h = makeWsProxyHandlers({ pendingBufferBytes: 64, log: () => {} });
+
+test('edge server prepares the guest WebSocket before it upgrades the client', () => {
+  const source = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  expect(source.indexOf('await prepareWsProxy')).toBeGreaterThan(-1);
+  expect(source.indexOf('await prepareWsProxy')).toBeLessThan(source.indexOf('srv.upgrade(req, {'));
+});
+
+test('frames sent before the upstream is open are delivered in order once it opens, and echoes come back to the client', async () => {
+  const ws = client('/ok'); h.open(ws); h.message(ws, 'a'); h.message(ws, 'b');
+  await settle();
+  expect(seen.messages.slice(-2)).toEqual(['a', 'b']);
+  expect(ws.sent).toEqual(['echo:a', 'echo:b']);
+  expect(ws.closed).toBeNull();
+  h.close(ws, 1000, 'done'); await settle();
+});
+
+test('closing the client closes its upstream — one upstream close per socket, with the client\'s code', async () => {
+  const before = { ...seen };
+  const ws = client('/ok'); h.open(ws); await settle();
+  expect(seen.open - before.open).toBe(1);
+  h.close(ws, 1000, 'client left'); await settle();
+  expect(seen.closed - before.closed).toBe(1);
+  expect(seen.closeCodes.at(-1)).toBe(1000);
+  expect(ws.data.upstream?.readyState).toBe(WebSocket.CLOSED);
+});
+
+test('a client that leaves while the upstream is still connecting leaves nothing half-open', async () => {
+  const before = { ...seen };
+  const ws = client('/ok'); h.open(ws); h.close(ws, 1001, 'gone early'); await settle();
+  expect(seen.open - before.open).toBe(seen.closed - before.closed);
+  expect(ws.data.upstream!.readyState).toBeGreaterThanOrEqual(WebSocket.CLOSING);
+});
+
+test("the guest's close code reaches the client — 4001 stays 4001, a normal close stays 1000", async () => {
+  const ws = client('/close-4001'); h.open(ws); await settle();
+  expect(ws.closed?.[0]).toBe(4001);
+});
+
+test('a refused upgrade closes the client with 1011 and bills nothing here (the meter lives on the control plane)', async () => {
+  const ws = client('/refuse'); h.open(ws); await settle();
+  expect(ws.closed?.[0]).toBe(1011);
+});
+
+test('prepared guest acceptance opens exactly one guest socket and buffers its early message until the client is attached', async () => {
+  const before = seen.open;
+  const data: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/immediate`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  const prepared = await prepareWsProxy(data, { pendingBufferBytes: 64, log: () => {} });
+  const ws = client('/unused'); ws.data = data;
+  prepared.attach(ws);
+  await settle();
+  expect(seen.open - before).toBe(1);
+  expect(ws.sent).toEqual(['guest-ready']);
+  prepared.close();
+});
+
+test('a guest that closes immediately after acceptance still relays its close when the downstream socket attaches', async () => {
+  const data: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/close-immediate`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  const prepared = await prepareWsProxy(data, { pendingBufferBytes: 64, log: () => {} });
+  await settle();
+  const ws = client('/unused'); ws.data = data;
+  prepared.attach(ws);
+  expect(ws.closed).toEqual([4001, 'policy']);
+});
+
+test('guest rejection or pre-accept client abort rejects before any client WebSocket can be upgraded', async () => {
+  const refused: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/refuse`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  await expect(prepareWsProxy(refused, { pendingBufferBytes: 64, log: () => {} })).rejects.toThrow('guest WebSocket');
+  const ac = new AbortController(); ac.abort();
+  const aborted: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/ok`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  await expect(prepareWsProxy(aborted, { pendingBufferBytes: 64, log: () => {} }, ac.signal)).rejects.toThrow('client aborted');
+});
+
+test('a client that floods before the upstream opens is closed with 1009 and its upstream is closed too', async () => {
+  const before = { ...seen };
+  const ws = client('/ok'); h.open(ws);
+  h.message(ws, 'x'.repeat(40)); h.message(ws, 'y'.repeat(40));   // 80 > 64
+  expect(ws.closed?.[0]).toBe(1009);
+  await settle();
+  expect(seen.open - before.open).toBe(seen.closed - before.closed);
+});
+
+test('an upstream that dies without a close frame reaches the client as 1011 naming 1006 — not as a polite 1000', async () => {
+  const ws = client('/drop'); h.open(ws); await settle();
+  expect(ws.closed?.[0]).toBe(1011);
+  expect(ws.closed?.[1]).toContain('1006');
+});
+
+test('relayedClose: 1005 and 1001 become codes that survive, with the original named; sendable codes pass through with their reason', () => {
+  expect(relayedClose(1005, '', 'x')).toEqual({ code: 1011, reason: 'upstream closed without a status (1005)' });
+  expect(relayedClose(undefined, undefined, 'x').code).toBe(1011);
+  expect(relayedClose(1001, '', 'x')).toEqual({ code: 1012, reason: 'upstream going away (1001)' });
+  expect(relayedClose(1012, 'server restarting', 'x')).toEqual({ code: 1012, reason: 'server restarting' });
+  expect(relayedClose(1000, '', 'upstream closed')).toEqual({ code: 1000, reason: 'upstream closed' });
+});
+
+test('every code relayedClose can emit survives a real Bun server→client hop unchanged', async () => {
+  // The claim that would have caught 1001: Bun delivers a server-side
+  // close(1001, r) to the client as 1000. So each relayed code is sent by a
+  // real Bun server and read back by a real client, not looked up in a table.
+  for (const original of [1000, 1001, 1005, 1006, 1008, 1011, 1012, 4001]) {
+    const relayed = relayedClose(original, 'r', 'f');
+    const seen = await new Promise<{ code: number; reason: string }>((resolve) => {
+      const srv = Bun.serve({
+        port: 0, hostname: '127.0.0.1',
+        fetch(req, s) { return s.upgrade(req) ? undefined : new Response('no'); },
+        websocket: { message() {}, open(ws) { setTimeout(() => ws.close(relayed.code, relayed.reason), 20); } },
+      });
+      const c = new WebSocket(`ws://127.0.0.1:${srv.port}/`);
+      c.onclose = (e) => { resolve({ code: e.code, reason: e.reason }); srv.stop(true); };
+    });
+    expect({ original, seen }).toEqual({ original, seen: relayed });
+  }
+});

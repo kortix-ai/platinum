@@ -270,9 +270,16 @@ describe('the validation hook itself', () => {
   test('every key carrying a validator is one of the known money/policy keys', () => {
     const withValidator = Object.entries(REGISTRY).filter(([, d]) => typeof (d as any).validate === 'function').map(([k]) => k).sort();
     expect(withValidator).toEqual([
+      // The coverage boundary between the per-minute rows and the compact
+      // segments. An unparseable instant would make every usage reader drop one
+      // side of the split with no error anywhere, so it is checked at write time.
+      'billing.compact_read_from',
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',
+      // The internal resume epoch is a timestamp and must remain parseable for
+      // every writer that floors a post-resume interval at it.
+      'billing.resume_at',
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
@@ -288,6 +295,8 @@ describe('the validation hook itself', () => {
       'limits.tiers',
       'pricing.cpu_second_micros',
       'pricing.ram_gib_second_micros',
+      // per request, not per second — the unit a runtime billed by traffic uses
+      'pricing.requests_micros',
       'pricing.storage_gb_hour_micros',
     ]);
   });

@@ -148,6 +148,13 @@ func snapshotOrphanSweep() {
 		"secretsV":  secretsCapability(),
 	}
 	sharedCapabilityReason := addSharedVolumeCapability(body)
+	// Same replace-on-beat contract as everything above: the CP writes
+	// juicefs_volume_v with absent⇒0, so omitting this here retracted the
+	// host's JuiceFS capability on every sweep cycle. Observed on a live host
+	// — a healthy, mounted, fully-fingerprinted host sat at juicefsVolumeV=0
+	// and was silently unschedulable for JuiceFS work, with no log line
+	// anywhere explaining why.
+	addJuiceFSVolumeCapability(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		// Fail-closed: on ANY CP error we delete nothing this cycle.
 		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)

@@ -65,6 +65,7 @@ grep -Fq 'PT_EXPECT_SHARED_VOLUME_GATEWAY_V: '\''0'\''' "$WORKFLOW"
 grep -Fq 'reconcile-shared-volume-runtime.sh' "$WORKFLOW"
 grep -Fq 'verify-control-plane-manifest.sh' "$WORKFLOW"
 grep -Fq 'verify-shared-volume-capability-readback.sh' "$WORKFLOW"
-grep -Fq 'Roll one host at a time and read back the accepted capability' "$WORKFLOW"
+grep -Fq 'Roll one host at a time and read back core health' "$WORKFLOW"
+grep -Fq 'if [ \"\$volume_mode\" = configure ]; then' "$DEPLOY"
 
 printf 'shared-volume-runtime-delivery: pass\n'

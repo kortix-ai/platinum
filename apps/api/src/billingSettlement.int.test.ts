@@ -18,10 +18,10 @@
 // Every assertion is scoped to fixture ids owned by this file. Enforcement is
 // dependency-injected (GateFlags, the same seam reapNegativeBalances uses) so
 // these tests drive the REAL gate — allowlist scoping and the internal-org
-// lookup both run against real rows — without mutating the process-global config
-// cache or the shared app_config table. Prices come from the code defaults
-// (cpu 10 µ$/vCPU-s, ram 4 µ$/GiB-s, storage off), all integers, so the µ$
-// arithmetic below is exact and every total can be asserted with ===.
+// lookup both run against real rows. The suite establishes an isolated events
+// generation with integer prices, then restores the exact shared app_config
+// rows, so the µ$ arithmetic below is exact and every total can be asserted
+// with ===.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -31,12 +31,14 @@ import { db } from './db/client';
 import { finalizeInterval } from './billingFinalize';
 import { applyCreditAdjustment } from './credits';
 import { sampleUptime } from './billing';
+import { K, loadConfig, setConfig } from './config';
 import { closeDeletedWatermarks } from './reconciler';
 import type { GateFlags } from './billingGate';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', ORG2 = '', TPL = '';
 const SBX: string[] = [];
+let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 
 const START_BALANCE = 50_000_000;   // $50 in µ$
 
@@ -109,6 +111,26 @@ const softDelete = async (id: string, secsAgo = 0) => {
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
+  // api-int runs every suite against one database. Establish the exact billing
+  // generation and prices this suite asserts instead of inheriting the prior
+  // suite's mode/cache (for example billingSentinel deliberately leaves dual).
+  configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
+                              FROM app_config
+                             WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM},
+                                           ${K.CPU_PRICE}, ${K.RAM_PRICE}, ${K.STORAGE_PRICE}, ${K.BILL_STORAGE})` as any;
+  // Clear these before setting events: an inherited compact boundary can
+  // correctly refuse a mode write until this process has observed it.
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSettlement.int');
+  await setConfig(K.CPU_PRICE, 10, 'billingSettlement.int');
+  await setConfig(K.RAM_PRICE, 4, 'billingSettlement.int');
+  await setConfig(K.STORAGE_PRICE, 90, 'billingSettlement.int');
+  await setConfig(K.BILL_STORAGE, false, 'billingSettlement.int');
+  // A disabled predecessor stamps an epoch when setConfig resumes events. This
+  // suite asserts ordinary events-mode settlement, so remove that test-only
+  // floor after the transition too.
+  await pg`DELETE FROM app_config WHERE key = ${K.BILLING_RESUME_AT}`;
+  await loadConfig();
   ORG = await makeOrg(pg);
   ORG2 = await makeOrg(pg);
   await makeCreditAccount(pg, ORG, START_BALANCE);
@@ -126,6 +148,14 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
   await cleanupOrg(pg, ORG2);
+  await pg`DELETE FROM app_config
+            WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM},
+                          ${K.CPU_PRICE}, ${K.RAM_PRICE}, ${K.STORAGE_PRICE}, ${K.BILL_STORAGE})`;
+  for (const row of configSnapshot) {
+    await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+             VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+  }
+  await loadConfig();
   await pg.end();
 });
 
@@ -409,7 +439,7 @@ dbTest('over a full lifecycle, metered micros == charged micros for the org', as
 
   // 1. a box runs, and the 60s sampler takes a sample.
   const a = await seed(ORG2, { watermarkSecsAgo: 200 });
-  await sampleUptime(ON(ORG2));
+  await sampleUptime(ON(ORG2), { orgId: ORG2 });
 
   // 2. it runs a while longer and is stopped — the residual since the last
   //    sample is the money the old code dropped on the floor.
@@ -450,7 +480,7 @@ dbTest('the sampler settles inside its own claim transaction', async () => {
   const beforeMetered = await eventMicros({ org: ORG });
   const beforeThis = await eventMicros({ sandbox: id });
 
-  await sampleUptime(ON(ORG));
+  await sampleUptime(ON(ORG), { orgId: ORG });
 
   expect((await eventMicros({ sandbox: id })) - beforeThis).toBeGreaterThan(0);
   const metered = (await eventMicros({ org: ORG })) - beforeMetered;
@@ -461,6 +491,6 @@ dbTest('the sampler settles inside its own claim transaction', async () => {
   // all if it meters nothing).
   const midBalance = await balance(ORG);
   const midMetered = await eventMicros({ org: ORG });
-  await sampleUptime(ON(ORG));
+  await sampleUptime(ON(ORG), { orgId: ORG });
   expect(midBalance - (await balance(ORG))).toBe((await eventMicros({ org: ORG })) - midMetered);
 });

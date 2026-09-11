@@ -65,6 +65,8 @@
 import { capabilityLost } from './capabilityLoss';
 import {
   announceHandover,
+  announceBudgetExhausted,
+  attemptsInWindow,
   decideHandover,
   handoverTrigger,
   launchHandover,
@@ -238,6 +240,9 @@ const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
 export const SAMPLES_FOR_RATE = 10;
 
+/** How often cp.memory.selfheal_exhausted may re-raise while the condition holds. */
+export const BUDGET_ALERT_INTERVAL_MS = 60 * 60_000;
+
 /**
  * MB/min across the sample window, or null if we cannot yet say.
  *
@@ -332,6 +337,13 @@ export function startMemoryWatch(): void {
       );
     }
     let state: HandoverState = await loadState();
+    // Rate limit for the budget-exhausted alert. The condition it reports is
+    // held, not momentary — it stays true for as long as it takes an attempt to
+    // age out of the 24h window — so the sample loop would otherwise re-raise it
+    // every 30 s. Hourly is enough to keep "still uncovered" on the board without
+    // becoming the storm this change is undoing; the first one is immediate
+    // because lastBudgetAlertAt starts at 0.
+    let lastBudgetAlertAt = 0;
     const recent: { t: number; used: number }[] = [];
     while (true) {
       await Bun.sleep(30_000);
@@ -464,6 +476,31 @@ export function startMemoryWatch(): void {
         // declines is indistinguishable from one that is not wired up, and that
         // is the exact failure this whole change exists to correct.
         console.log(`[selfheal] over the line but not handing over: ${d.reason}`);
+        // ...and the journal is not enough when the reason is EXHAUSTION.
+        //
+        // The other refusals here are transient and self-correcting — a handover
+        // already running, the 15-minute minimum interval, the boot-loop floor —
+        // and the next sample or two clears them. Budget exhaustion is not: it
+        // holds for as long as it takes an attempt to age out of the 24h window,
+        // and for that whole time the mitigation is off and the OOM kill is the
+        // only thing underneath. decideHandover's own reason string says it must
+        // be escalated; a console.log on a box nobody is tailing is not an
+        // escalation. Prod 2026-09-02 reached exactly this state and the only
+        // trace was six pages about the handovers that had worked.
+        //
+        // Rate-limited because the branch runs on every 30 s sample.
+        const recentAttempts = attemptsInWindow(state, Date.now());
+        if (recentAttempts.length >= MAX_PER_DAY
+            && Date.now() - lastBudgetAlertAt >= BUDGET_ALERT_INTERVAL_MS) {
+          lastBudgetAlertAt = Date.now();
+          announceBudgetExhausted({
+            usedBytes: m.usedBytes,
+            limitBytes: m.limitBytes,
+            triggerBytes: d.triggerBytes,
+            reason: d.reason,
+            countLast24h: recentAttempts.length,
+          });
+        }
       }
     }
   })();

@@ -97,6 +97,17 @@ export class PlatinumTimeoutError extends PlatinumError {
   }
 }
 
+/** A host has exhausted bounded same-operation recovery without proving a
+ * completion or absence. The control-plane operation remains fenced; callers
+ * must surface the attached safe operation record to an operator, not retry a
+ * new mutation or assume rollback. */
+export class JuicefsManualRecoveryRequiredError extends PlatinumError {
+  constructor(public readonly operation: unknown) {
+    super(0, operation, 'JuiceFS operation requires manual recovery; its lifecycle fence remains active', 'juicefs_manual_recovery_required');
+    this.name = 'JuicefsManualRecoveryRequiredError';
+  }
+}
+
 /** Transport failure — DNS, refused connection, TLS, socket reset. status is
  *  always 0; `.cause` carries the underlying runtime error. */
 export class PlatinumConnectionError extends PlatinumError {

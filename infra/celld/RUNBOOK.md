@@ -214,7 +214,47 @@ cell sandbox on a rolled-back host is not serving.
 
 ## What to watch
 
-There are no dashboards for this yet. The signals that exist:
+One alert exists, and it covers the failure that is otherwise invisible.
+
+**`cell <id> has no peer on host <h> — durable writes are on BUCKET acks`**
+(`apps/api/src/cellPairingWatch.ts`, warning, once per (host, org) per hour).
+
+That is the quiet one, made loud. A cell with no reachable peer serves requests
+normally, passes its health check — invm-agent answers the vsock ping whatever
+celld is doing — and reports `running`. The only thing that changed is a
+durability property: ~4 ms fleet acks that survive losing a microVM become
+~90 ms bucket acks that survive only the bucket.
+
+The control plane cannot see the ack tier. It CAN see the condition that forces
+it: an org with exactly ONE running cell on a host has nothing to pair with.
+`buildPeerGroups` already computes and discards this — it drops groups smaller
+than two — so the watch reports precisely what that function throws away, using
+the same predicate so the two cannot describe different populations.
+
+It is a WARNING, not an error: one cell is a legitimate thing to run, and a
+pair mid-provision is briefly one (hence a ten-minute grace, well outside the
+~1 min a partner takes to boot and form its ensemble). The fix belongs to the
+tenant — run a second cell in the same org — not to an operator.
+
+Two metrics now exist on the control plane's `/metrics`, which is what a
+dashboard can actually be built on:
+
+| metric | meaning |
+|---|---|
+| `aec_cells_running` | running sandboxes on the cell runtime |
+| `aec_cells_unpaired` | running cells with **no peer on their host** |
+
+`aec_sandboxes` counts every runtime together, so a fleet could go from zero
+cells to hundreds without a single series moving. `aec_cells_unpaired` is the
+durability one, and it reads the SAME population as the alert above and as
+`buildPeerGroups` — the alert says WHEN, the metric says HOW MANY, and a graph
+that counted a different fleet than the page would be worse than no graph. A
+test pins the predicate.
+
+Worth graphing as a ratio: `aec_cells_unpaired / aec_cells_running` is the
+fraction of the fleet whose durable writes are riding the bucket.
+
+The other signals remain log- and nft-side:
 
 | where | signal |
 |---|---|
@@ -339,3 +379,70 @@ running the two versions concurrently, which is why step 1 is not optional.
 
 v0.4.0 has been verified against this integration — the full live suite passes
 10/10 against it — so the bump itself is expected to be uneventful.
+
+## I deployed a new worker and the cells still run the old one
+
+Expected on celld 0.3.0, and not a fault.
+
+celld loads a deployment **at process start**. A Platinum `sandbox.stop` is
+`pauseAndSave` — a memory snapshot — and `sandbox.start` restores it, so the
+guest RESUMES with celld's process exactly where it was. It never re-reads
+`deploy/current.json`, so a stop/start is not a restart and the new version is
+not picked up.
+
+Measured on dev 2026-08-30: after deploying version `5508bbb4` and
+stop/starting the sandbox, the cell still served `226cef93`. A sandbox created
+fresh at the same moment served `5508bbb4` immediately.
+
+**Amended 2026-09-06/07 — the version is bound per NODE, and a host runs more
+than one, so a stale deploy is intermittent rather than absent.**
+
+Measured, with a marked bundle: activating a version does not change what an
+already-running cell serves; `celldctl deploy --target platinum --restart`
+rolls the cells the activate call names, one at a time, and after the roll they
+serve the new one — `7852fd19` reached a running cell only that way.
+
+The part that makes this confusing in practice: which cells are affected looks
+random. On dev, with `5ae58c50` ACTIVE on the `pi-agent` worker and it being the
+only cell on that worker, a session's cell served the previous script while
+cells created through the API minutes earlier and later served the new one —
+same host, same org, same worker. The split is perfectly reproducible by WHO
+created the cell, and every difference that can be tested from outside was
+ruled out one at a time: the name (a probe named exactly like a session box
+served the new script), the body shape, the disk size the session asks for,
+the host, the org, the ordering against the deploy, and the key — asked from
+inside the API container, the Kortix credential reports the same org and the
+same ACTIVE version this one does.
+
+The likeliest remaining account is that a host runs several celld nodes, each
+holding whatever it loaded at process start, and that the two callers are
+landing on different ones for a reason not visible through the API. It is not
+confirmed. `--restart` reaches the nodes that currently HOLD a named cell; a
+node holding none is not named, stays up, and would serve its old script to the
+next cell placed there, which fits — but so would other explanations, and this
+one should be settled from the host side before it is relied on.
+
+So the deploy's own success says nothing about what a session will run. Verify
+by asking a cell for a field only the new bundle answers, and if it is wrong,
+roll again with a cell alive on the stale node.
+
+**How to tell which version a cell is serving** without guessing: request a
+path only the new script handles. The old one answers it too (a Worker's
+default export usually forwards unknown paths onward), so a stale deployment
+looks like a wrong-shaped response rather than a 404 — which is exactly how
+this was found.
+
+**To roll a new worker out:** recreate the sandboxes. Deleting and creating is
+safe for a cell in a way it is not for a microVM — the cell's state is in
+`orgs/<org>/`, not the rootfs, so a fresh cell reads its data back. The
+sandbox id changes, which changes the celld node id (`cellNodePrefix`), and a
+node that has gone away expires out of `nodes/` on its own.
+
+**For a fleet you cannot recreate**, celld 0.4.0 lists "nodes can adopt a new
+deployment without restarting" as a new feature — which is itself the
+confirmation that 0.3.0 does not. See "Upgrading celld" above; it is not a
+rolling upgrade, and the version pin exists for that reason.
+
+This is the operative constraint for anything session-shaped running on cells:
+**shipping a new bundle does not reach running sessions.** Plan a deploy as a
+recreate, or plan for the upgrade.

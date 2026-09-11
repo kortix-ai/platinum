@@ -71,6 +71,65 @@ for bad in \
 done
 ! grep -Fq "$want_fp" "$TMP/out"
 
+# A host an operator has deliberately PARKED must not fail the fleet roll.
+#
+# The gate used to demand state=ready and nothing else. On the dev fleet
+# 2026-08-30..09-02 that made every run red: each host logged
+# "GATE PASS ... CH proc(s) intact" and "rolled and gated healthy", and the
+# workflow then aborted on
+#
+#   state    expected ready    got quarantined
+#
+# for one host an operator had quarantined on purpose. The same workflow's
+# verify-fleet-list.sh already treats exactly this case as an advisory warning
+# ("must never be the reason an emergency roll cannot run"), so one step waved
+# the parked target through and a later step failed the fleet for it.
+#
+# quarantined/draining are operator-set and sticky (only 'lost' auto-reverts),
+# so the roll cannot clear them and must not require them cleared. The RECEIPT
+# still has to be exact, which the failure cases below pin.
+for parked in draining quarantined; do
+  run_readback "${want_agent}|${parked}|1700000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 || {
+    echo "a deliberately ${parked} host failed the roll on an otherwise exact receipt" >&2
+    cat "$TMP/out" >&2; exit 1; }
+done
+
+# ...and a parked host's RECEIPT is still checked exactly. Accepting the state
+# must not become accepting the host.
+for bad in \
+  "git:bbbbbbbbbbbb|quarantined|1700000001|1|${want_fp}|0|" \
+  "${want_agent}|quarantined|1699999999|1|${want_fp}|0|" \
+  "${want_agent}|quarantined|1700000001|0|${want_fp}|0|"; do
+  if run_readback "$bad" >"$TMP/out" 2>&1; then
+    echo 'a parked host with a WRONG receipt was accepted' >&2; exit 1
+  fi
+  grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
+done
+
+# A state nobody vouched for still fails, and the message now names what IS
+# allowed instead of the old bare "expected ready".
+if run_readback "${want_agent}|installing|1700000001|1|${want_fp}|0|" >"$TMP/out" 2>&1; then
+  echo 'an unexpected host state was accepted' >&2; exit 1
+fi
+grep -Fq 'one of: ready draining quarantined' "$TMP/out"
+
+# Normal host rolls enforce the core receipt but merely observe the optional
+# Shared Volume capability. A stale/different capability must not poison main.
+FAKE_ROW="${want_agent}|ready|1700000001|1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" \
+  SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+  EXPECTED_AGENT_VERSION="$want_agent" ROLLOUT_STARTED_AT=1700000000 \
+  PT_SHARED_VOLUME_READBACK_MODE=observe PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
+  PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >"$TMP/out"
+grep -Fq 'core receipt exact; optional capability storage-v=1 gateway-v=1' "$TMP/out"
+if FAKE_ROW="git:bbbbbbbbbbbb|ready|1700000001|1|${want_fp}|0|" \
+  SSH_BIN="$TMP/ssh" CP_TARGET=cp.example HOST_TARGET=100.64.0.9 \
+  EXPECTED_AGENT_VERSION="$want_agent" ROLLOUT_STARTED_AT=1700000000 \
+  PT_SHARED_VOLUME_READBACK_MODE=observe PT_SHARED_VOLUME_READBACK_ATTEMPTS=1 \
+  PT_SHARED_VOLUME_READBACK_SLEEP_SECONDS=0 "$READBACK" >"$TMP/out" 2>&1; then
+  echo 'observe mode must still reject the wrong core agent version' >&2; exit 1
+fi
+grep -Fq 'agent_version' "$TMP/out"
+
 # Reconciliation must detect an attachment before its first mutating apt/rclone
 # operation. This pins the regression where an in-use cache/spool was modified
 # during an existing-host roll. The bounded FUSE smoke path must likewise be
@@ -84,12 +143,14 @@ grep -Fq 'active-attachment-runtime-mutation-refused' "$RUNTIME"
 grep -Fq 'shared-volumes/attachments/.runtime-smoke.XXXXXX' "$RUNTIME"
 ! grep -Fq '"$DATA_ROOT/.sv-runtime-fuse.XXXXXX"' "$RUNTIME"
 
-# A missing lane config is permitted only while every exact serving CP reports
-# the feature disabled; the per-host readback must then prove v0/null rather
-# than silently skipping capability validation.
-grep -Fq 'configured=false' "$WORKFLOW"
+# Normal rolls preserve optional capability state. Configure and disable are
+# explicit operations; disable alone requires the CP feature flag to be off.
+grep -Fq 'shared_volume_mode:' "$WORKFLOW"
+grep -Fq 'options: [preserve, configure, disable]' "$WORKFLOW"
+grep -Fq "github.event_name == 'push' && 'preserve'" "$WORKFLOW"
 grep -Fq 'PT_REQUIRE_SHARED_VOLUMES_DISABLED:' "$WORKFLOW"
 grep -Fq 'PT_EXPECT_SHARED_VOLUME_V:' "$WORKFLOW"
+grep -Fq 'PT_SHARED_VOLUME_READBACK_MODE:' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-control-plane-manifest.sh' "$WORKFLOW"
 grep -Fq 'infra/scripts/verify-shared-volume-capability-readback.sh' "$WORKFLOW"
 grep -Fq 'for cp_entry in $CP_HOSTS; do' "$WORKFLOW"
@@ -133,5 +194,13 @@ run_readback "${want_agent}|ready|1700000001|1|${want_fp}|0|
 ${want_agent}|lost|1600000001|1|${want_fp}|0|" >"$TMP/out" 2>&1 && {
   echo 'two live rows for one address is ambiguous and must be refused' >&2; exit 1; }
 grep -Fq 'candidate-ready-fresh-exact-capability-not-accepted' "$TMP/out"
+
+# Deconfiguration is explicit, preserves CAS keys, and runs before the agent
+# binary swap. Preserve mode never reaches it.
+grep -Fq 'apply-host-volume-env.sh --clear /etc/platinum/host.env' "$DEPLOY"
+grep -Fq 'Shared Volume config: preserved (optional capability is outside this roll)' "$DEPLOY"
+clear_line=$(grep -n 'apply-host-volume-env.sh --clear' "$DEPLOY" | head -1 | cut -d: -f1)
+binary_line=$(grep -n 'dist/host-agent /usr/local/bin/host-agent' "$DEPLOY" | head -1 | cut -d: -f1)
+[ "$clear_line" -lt "$binary_line" ]
 
 printf 'verify-shared-volume-rollout-gates: pass\n'

@@ -67,7 +67,9 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Background / reconnectable sessions | Unsupported | See below |
 | PTY | Unsupported | See below |
 
-> **Sessions and PTY are now a translation gap, not a platform gap.** Platinum has [managed processes](../processes.md): they outlive the request, are addressed by an opaque handle, replay output from an absolute byte offset, take stdin, resize a PTY, and keep an exit code after they exit. This compatibility layer has not been moved onto them — it still runs every command through the one-shot guest exec, so these calls answer `501`. Use the native routes directly for background work.
+> **Sessions and PTY are not available through this compatibility layer.** Use
+> Platinum [managed processes](../processes.md) directly for background or
+> interactive work.
 
 ### Files
 

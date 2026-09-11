@@ -28,6 +28,7 @@
 package l2iso
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -463,6 +464,46 @@ func (d *Doc) hasDropRule(chain string) bool {
 	return false
 }
 
+// hasSetAcceptBeforeDrop reports whether CHAIN holds a rule that matches
+// against @SET and accepts, with no drop ahead of it. Rule ORDER is the whole
+// guarantee: a peer accept that sits after the cross-tenant drop is dead code,
+// which is exactly what a bare `add rule` onto an old chain would produce.
+// The install scripts flush the chain before re-adding both rules for that
+// reason, and this check is what makes them run on a host whose ruleset
+// predates peering — dev on 2026-09-04 passed every other check with
+// `add element … peer_pairs` failing "No such file or directory" for hours.
+func (d *Doc) hasSetAcceptBeforeDrop(chain, set string) bool {
+	ref := []byte(`"@` + set + `"`)
+	for _, it := range d.Nftables {
+		if it.Rule == nil || it.Rule.Chain != chain {
+			continue
+		}
+		refersToSet, accepts, drops := false, false, false
+		for _, e := range it.Rule.Expr {
+			if bytes.Contains(e, ref) {
+				refersToSet = true
+			}
+			var m map[string]json.RawMessage
+			if json.Unmarshal(e, &m) != nil {
+				continue
+			}
+			if _, ok := m["accept"]; ok {
+				accepts = true
+			}
+			if _, ok := m["drop"]; ok {
+				drops = true
+			}
+		}
+		if refersToSet && accepts {
+			return true
+		}
+		if drops {
+			return false
+		}
+	}
+	return false
+}
+
 // RuleCount returns how many rules a chain holds.
 func (d *Doc) RuleCount(chain string) int {
 	n := 0
@@ -485,6 +526,7 @@ func VerifyL2(d *Doc) error {
 	}{
 		{SetTapIP, []string{"ifname", "ipv4_addr"}},
 		{SetTapMAC, []string{"ifname", "ether_addr"}},
+		{SetPeerPairs, []string{"ifname", "ifname"}},
 	} {
 		got, ok := d.setKeyType(s.name)
 		if !ok {
@@ -513,6 +555,9 @@ func VerifyL2(d *Doc) error {
 	if !d.hasDropRule(FwdChain) {
 		return fmt.Errorf("chain bridge %s %s has no cross-tenant drop", BridgeTable, FwdChain)
 	}
+	if !d.hasSetAcceptBeforeDrop(FwdChain, SetPeerPairs) {
+		return fmt.Errorf("chain bridge %s %s has no @%s accept ahead of the drop (ruleset predates peering)", BridgeTable, FwdChain, SetPeerPairs)
+	}
 	return nil
 }
 
@@ -527,6 +572,14 @@ func VerifyL3(d *Doc) error {
 	}
 	if !d.hasDropRule(XtenantChain) {
 		return fmt.Errorf("chain inet %s %s has no routed cross-tenant drop", FilterTable, XtenantChain)
+	}
+	if got, ok := d.setKeyType(SetPeerIPs); !ok {
+		return fmt.Errorf("set inet %s %s missing", FilterTable, SetPeerIPs)
+	} else if want := []string{"ipv4_addr", "ipv4_addr"}; !equalStrings(got, want) {
+		return fmt.Errorf("set inet %s %s has key type %v, want %v", FilterTable, SetPeerIPs, got, want)
+	}
+	if !d.hasSetAcceptBeforeDrop(XtenantChain, SetPeerIPs) {
+		return fmt.Errorf("chain inet %s %s has no @%s accept ahead of the drop (ruleset predates peering)", FilterTable, XtenantChain, SetPeerIPs)
 	}
 	return nil
 }
@@ -544,6 +597,7 @@ func NeedsRebuild(d *Doc) bool {
 	}{
 		{SetTapIP, []string{"ifname", "ipv4_addr"}},
 		{SetTapMAC, []string{"ifname", "ether_addr"}},
+		{SetPeerPairs, []string{"ifname", "ifname"}},
 	} {
 		if got, ok := d.setKeyType(s.name); ok && !equalStrings(got, s.want) {
 			return true

@@ -138,6 +138,9 @@ function poolerHost(u: string): string {
  */
 const _limit = await probeServerConnLimit();
 const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+// Account for the independently cancellable request-meter connection without
+// changing the configured capacity of other control loops.
+const controlBudget = controlMaxRequested + 1;
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -151,7 +154,7 @@ if (_limit) {
   // during a blue-green swap.
   const HEADROOM = 4;
   const free = _limit.usable - _limit.others - HEADROOM;
-  const budget = Math.max(2, free - controlMaxRequested);
+  const budget = Math.max(2, free - controlBudget);
 
   // THROUGH A TRANSACTION POOLER, A CLIENT CONNECTION IS NOT A SERVER BACKEND.
   //
@@ -183,12 +186,12 @@ if (_limit) {
   // its job. The clamp stays exactly as it was for a direct connection.
   const pooled = isTransactionPooler(url);
   poolMax = decidePoolSize({
-    requested: poolRequested, controlRequested: controlMaxRequested,
+    requested: poolRequested, controlRequested: controlBudget,
     usable: _limit.usable, others: _limit.others, pooled, headroom: HEADROOM,
   });
   if (pooled) {
     console.log(
-      `[db] pool ${poolRequested}+${controlMaxRequested}ctl kept: connected via a TRANSACTION POOLER ` +
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter kept: connected via a TRANSACTION POOLER ` +
       `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
       `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
       `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
@@ -205,7 +208,7 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl of ${_limit.usable} usable ` +
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter of ${_limit.usable} usable ` +
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
@@ -364,7 +367,7 @@ async function assertPoolFitsServer(): Promise<void> {
     const reserved = Number(row?.reserved ?? 0);
     if (!maxConn) return;
     const usable = maxConn - reserved;
-    const ours = poolMax + controlMax;
+    const ours = poolMax + controlBudget; // includes the request-settlement slot
     // Leave room for the OTHER consumers that share this database: each host's
     // edge proxy, replication, the provider's exporter/pooler/Patroni, and any
     // second CP during a blue-green swap (both colours are briefly live).
@@ -372,11 +375,11 @@ async function assertPoolFitsServer(): Promise<void> {
     if (ours > budget) {
       console.error(
         `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
-        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax}) but the server allows ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1) but the server allows ` +
         `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
         `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
         `"cannot execute INSERT in a read-only transaction" on every write — not as ` +
-        `a connection error. Set PT_DB_POOL_MAX<=${Math.max(2, budget - controlMax)}. ` +
+        `a connection error. Set PT_DB_POOL_MAX<=${Math.max(2, budget - controlBudget)}. ` +
         `(prod incident 2026-08-04)`);
     } else {
       console.log(`[db] pool budget ok: ${ours} of ${usable} usable (server max_connections=${maxConn})`);

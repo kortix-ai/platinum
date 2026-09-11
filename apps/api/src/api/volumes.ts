@@ -7,14 +7,14 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes } from '../db/schema';
+import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsGitWorkspaces } from '../db/schema';
 import { audit as writeAudit } from '../audit';
-import { eq, and, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 'drizzle-orm';
+import { eq, and, or, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { orgScope, waitForCommand } from './_helpers';
+import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath } from '../sharedVolumeStorage';
-import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled } from '../config';
+import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
 import {
   admitLocalVolumeCreate,
   assertLocalSnapshotAdmissionInTransaction,
@@ -53,6 +53,29 @@ import {
 } from './volumeApiModels';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import {
+  JUICEFS_GIB,
+  JuicefsVolumeLimitError,
+  admitJuicefsSnapshot,
+  admitJuicefsVolumeCreate,
+  assertJuicefsAttachLimitsInTransaction,
+  juicefsVolumeLimitResponse,
+  lockJuicefsVolumeOrgInTransaction,
+} from '../juicefsVolumeQuota';
+import {
+  readyJuicefsConfigFingerprint,
+  juicefsBootstrapConfigFingerprint,
+  hostSupportsJuicefs,
+  hostSupportsJuicefsGit,
+  hostSupportsJuicefsSnapshots,
+  hostSupportsJuicefsBootstrap,
+  juicefsBootstrapHostSqlGate,
+  juicefsHostSqlGate,
+  juicefsSnapshotHostSqlGate,
+} from '../juicefsHostCapability';
+import { findJuicefsOperationReplay, getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, JuicefsOperationIdempotencyError, juicefsHostStageOperationId, juicefsOperationKey } from '../juicefsVolumeOperations';
+import { sha256hex } from '../idempotency';
+import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 
 // Keep this aligned with hostCommandPolicy's volume.shared_* visibility
 // budget. A shorter HTTP wait is not a failure: the command can still finish
@@ -67,6 +90,17 @@ class SharedVolumeSnapshotBusyError extends Error {
 
 class SharedVolumeQuotaError extends Error {
   constructor(message: string) { super(message); }
+}
+
+/** A rejected JuiceFS attachment must roll back its just-created durable
+ * operation. Persisting a cancelled row and returning a generic replay later
+ * changes a same-key 409 into 202, which is neither idempotent nor safe for a
+ * caller recovering a lost response. The route maps this typed error only
+ * after the transaction is rolled back. */
+class JuicefsAttachmentAdmissionError extends Error {
+  constructor(readonly kind: 'sandbox' | 'host' | 'capture_busy' | 'deleted' | 'locked' | 'lifecycle' | 'collision') {
+    super(kind);
+  }
 }
 
 class SharedVolumeWriteBusyError extends Error {
@@ -146,10 +180,7 @@ const VolumeName = z.string().transform((value, ctx) => {
 });
 
 function isDuplicateVolumeName(error: unknown): boolean {
-  const candidate = error as { code?: string; constraint?: string; cause?: { code?: string; constraint?: string } };
-  const code = candidate?.code ?? candidate?.cause?.code;
-  const constraint = candidate?.constraint ?? candidate?.cause?.constraint;
-  return code === '23505' && constraint === 'volumes_org_live_name_ci_uq';
+  return isUniqueViolation(error) && pgConstraintName(error) === 'volumes_org_live_name_ci_uq';
 }
 
 export function resolveVolumeCreateName(id: string, type: 'local' | 'shared', name?: string): string {
@@ -161,13 +192,173 @@ export function resolveVolumeCreateName(id: string, type: 'local' | 'shared', na
   return `local-${id}`;
 }
 
+// The only value `mount_path` takes when nobody sets one. Kept as a named
+// constant (rather than re-typing the literal) so the opt-in derivation
+// below can tell "caller didn't ask for a path" apart from "caller asked for
+// this exact path AND opted into server-side derivation", which is the one
+// combination that has to be rejected rather than silently resolved.
+export const DEFAULT_LOCAL_MOUNT_PATH = '/mnt/data';
+
+/** Thrown by `resolveLocalMountPath` when the caller's `mount_path_policy`
+ * and `mount_path` contradict each other. Carries a `code` so the route can
+ * report a structured error instead of a bare 500/parse failure. */
+export class MountPathPolicyConflictError extends Error {
+  code = 'mount_path_conflict' as const;
+  constructor() { super('mount_path_policy: "volume_id" cannot be combined with an explicit mount_path'); }
+}
+
+/**
+ * Resolves the mount path a new Local Volume row is written with.
+ *
+ * Absent (or default) `mount_path_policy` preserves today's behavior exactly
+ * — whatever `mount_path` the caller sent (or its schema default) is used
+ * unchanged. `mount_path_policy: 'volume_id'` asks the server to derive
+ * `/mnt/<id>` from the id it just minted, instead — the id already exists by
+ * the time this runs, so the row is never written with the default path and
+ * corrected later.
+ *
+ * The one combination this refuses is both being set to different things:
+ * that is a caller contradiction to reject, not a preference to arbitrate
+ * silently in either direction.
+ */
+export function resolveLocalMountPath(
+  id: string,
+  body: { mount_path: string; mount_path_policy?: 'volume_id' },
+): string {
+  let path: string;
+  if (body.mount_path_policy === 'volume_id') {
+    if (body.mount_path !== DEFAULT_LOCAL_MOUNT_PATH) throw new MountPathPolicyConflictError();
+    path = `/mnt/${id}`;
+  } else {
+    path = body.mount_path;
+  }
+  // Every path this returns must be guest-mountable: the caller inserts the
+  // row with exactly this value, and an oversized or malformed path (e.g. a
+  // 4096-char string, which `CreateBody.mount_path`'s length cap alone
+  // cannot catch every shape of) would otherwise be accepted at create and
+  // could never actually be mounted.
+  validateGuestMountPath(path);
+  return path;
+}
+
+type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
+
+/** Legacy database rows predate the explicit column. Their fallback is their
+ * already-established implementation, never JuiceFS. */
+function volumeDriver(volume: Pick<typeof volumes.$inferSelect, 'type' | 'driver'>): VolumeDriver {
+  if (volume.driver === 'local' || volume.driver === 'object_fuse' || volume.driver === 'juicefs') return volume.driver;
+  return volume.type === 'shared' ? 'object_fuse' : 'local';
+}
+
+/** A caller retry must address the same attachment before any mutable-state
+ * check. Never put a freshly minted ULID into an idempotency request hash. */
+export function stableJuicefsAttachmentId(orgId: string, idempotencyKey: string): string {
+  return `vatt_${sha256hex(`${orgId}\u0000juicefs_attach\u0000${idempotencyKey}`).slice(0, 40)}`;
+}
+
+function createVolumeDriver(body: { type?: 'local' | 'shared'; driver?: VolumeDriver }): { type: 'local' | 'shared'; driver: VolumeDriver } {
+  const driver = body.driver ?? (body.type === 'shared' ? 'object_fuse' : 'local');
+  const type = body.type ?? (driver === 'local' ? 'local' : 'shared');
+  if ((driver === 'local' && type !== 'local') || (driver !== 'local' && type !== 'shared')) {
+    throw new Error('volume_type_driver_mismatch');
+  }
+  return { type, driver };
+}
+
+function juicefsLifecycleError(c: any, error: unknown): Response | null {
+  const limited = juicefsVolumeLimitResponse(error);
+  if (limited) return c.json(limited.body, limited.status as any);
+  if (error instanceof JuicefsFilesystemRecoveryFenceError) return c.json({ error: error.message, code: 'juicefs_filesystem_recovery_active' }, 409);
+  if (error instanceof JuicefsOperationIdempotencyError) return c.json({ error: error.message, code: error.code }, error.code === 'idempotency_key_reused' ? 409 : 400);
+  return null;
+}
+
+export function publicJuicefsOperation(row: typeof juicefsVolumeOperations.$inferSelect) {
+  return {
+    id: row.id,
+    operation_id: row.id,
+    kind: row.kind,
+    state: row.state,
+    volume_id: row.volumeId ?? null,
+    target_volume_id: row.targetVolumeId ?? null,
+    attachment_id: row.attachmentId ?? null,
+    snapshot_id: row.snapshotId ?? null,
+    error: row.error ?? null,
+    manual_required: Boolean(row.manualRequiredAt),
+    manual_resolution: row.manualRequiredAt ? row.manualResolution ?? null : null,
+    created_at: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
+    completed_at: row.completedAt instanceof Date ? row.completedAt.toISOString() : row.completedAt ?? null,
+  };
+}
+
+function publicJuicefsOperationSettled(row: Pick<typeof juicefsVolumeOperations.$inferSelect, 'state' | 'manualRequiredAt'>): boolean {
+  // This only settles public polling. It never changes the durable resource
+  // state: a manual-required receipt leaves all writes/attachments/checkpoint
+  // leases fenced until an operator resolves the exact host-side evidence.
+  return ['succeeded', 'failed', 'cancelled'].includes(row.state) || Boolean(row.manualRequiredAt);
+}
+
+/** Operation polling is an org boundary, not an opaque globally-readable
+ * command id. A bare operator token can inspect cross-org lifecycle state;
+ * dashboard/admin sessions retain their active organization scope. */
+export function canReadJuicefsOperation(auth: AuthCtx, operation: Pick<typeof juicefsVolumeOperations.$inferSelect, 'orgId'>): boolean {
+  return operation.orgId === auth.orgId || isCrossOrgActor(auth);
+}
+
+// Separate from /volumes/:id so a lost create/restore response has a stable,
+// safe polling handle even if the resource is not yet available. `wait_ms` is
+// deliberately short: lifecycle convergence remains asynchronous and callers
+// must retry the same operation key rather than hold server connections.
+export const juicefsVolumeOperationsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/:id', async (c) => {
+    const auth = c.get('auth');
+    const waitMs = Math.max(0, Math.min(5_000, Number(c.req.query('wait_ms') ?? 0) || 0));
+    const deadline = Date.now() + waitMs;
+    let row: typeof juicefsVolumeOperations.$inferSelect | undefined;
+    do {
+      [row] = await db.select().from(juicefsVolumeOperations).where(and(
+        eq(juicefsVolumeOperations.id, c.req.param('id')),
+        orgScope(auth, juicefsVolumeOperations),
+      )).limit(1);
+      // An accepted operation stays readable by its owning organization even
+      // when an administrator subsequently disables new JuiceFS admission.
+      // Otherwise a global/org gate could strand an active clone, detach, or
+      // emergency quiesce without a public recovery handle.
+      if (!row || !canReadJuicefsOperation(auth, row)) {
+        return c.json({ error: 'JuiceFS operation not found' }, 404);
+      }
+      if (publicJuicefsOperationSettled(row) || Date.now() >= deadline) break;
+      await Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+    } while (true);
+    return c.json({ ...publicJuicefsOperation(row!), poll_after_ms: publicJuicefsOperationSettled(row!) ? null : 500 });
+  });
+
+function volumeReadableForOrg(row: Pick<typeof volumes.$inferSelect, 'orgId' | 'type' | 'driver'>, isAdmin: boolean): boolean {
+  const driver = volumeDriver(row);
+  // Gates control new admission and discovery before a resource exists. Once
+  // a tenant owns a JuiceFS row it must retain list/read/attachment visibility
+  // so disablement cannot hide an in-flight operation or block cleanup.
+  if (driver === 'juicefs') return true;
+  return driver !== 'object_fuse' || sharedVolumesEnabled(row.orgId, isAdmin);
+}
+
 const CreateBody = z.object({
   // Optional only for the legacy Local Volume writer. New callers should
   // always provide a name; Shared Volume creation rejects omission.
   name: VolumeName.optional(),
-  type: z.enum(['local', 'shared']).default('local'),
+  type: z.enum(['local', 'shared']).optional(),
+  // `driver` is explicit for every new implementation. Existing rows keep a
+  // null database driver and retain their original Local/object-FUSE behavior.
+  driver: z.enum(['local', 'object_fuse', 'juicefs']).optional(),
   size_gb: z.number().int().min(1).max(8192).default(1),
-  mount_path: z.string().default('/mnt/data'),
+  inode_quota: z.number().int().min(1).max(100_000_000).optional(),
+  mount_path: z.string().max(255).default(DEFAULT_LOCAL_MOUNT_PATH),
+  // Opt-in, additive: absent (default) preserves today's explicit-mount_path
+  // behavior exactly. 'volume_id' asks the server to derive `/mnt/<id>` from
+  // the id it mints for this row, in the same insert — so the row can never
+  // be written with the default path and corrected later. Callers that don't
+  // know the id yet (every dashboard create) send this instead of a path.
+  mount_path_policy: z.enum(['volume_id']).optional(),
   // Pin the volume to a specific host. Two ways: pass a sandbox_id (we look
   // up its host) or a host_id directly. Both optional — omit for scheduler
   // pick. Pinning to a sandbox is the common case: the volume only matters
@@ -178,19 +369,144 @@ const CreateBody = z.object({
 
 export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
+  // Tenant-safe product availability. Feature grants answer whether an
+  // organization may use a storage product; this endpoint separately answers
+  // whether the backing service can accept a new operation right now. Keep the
+  // projection boolean-only: host ids, fingerprints and dependency details
+  // belong in the operator JuiceFS surface.
+  .get('/availability', async (c) => {
+    const auth = c.get('auth');
+    const isAdmin = auth.role === 'admin';
+    const localEnabled = localVolumesEnabled(auth.orgId, isAdmin);
+    const sharedEnabled = sharedVolumesEnabled(auth.orgId, isAdmin);
+    const juicefsEnabled = juicefsVolumesEnabled(auth.orgId, isAdmin);
+    const sharedAvailable = sharedEnabled && Boolean(configuredSharedVolumeFingerprint());
+    let juicefsAvailable = false;
+
+    if (juicefsEnabled) {
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (namespaceFingerprint) {
+        const [host] = await db.select({
+          juicefsVolumeV: hosts.juicefsVolumeV,
+          juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+        }).from(hosts).where(and(
+          eq(hosts.state, 'ready'),
+          sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+          juicefsHostSqlGate(namespaceFingerprint),
+        )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+        juicefsAvailable = hostSupportsJuicefs(host, namespaceFingerprint);
+      }
+    }
+
+    return c.json({
+      local: { enabled: localEnabled, available: localEnabled },
+      shared: { enabled: sharedEnabled, available: sharedAvailable },
+      juicefs: { enabled: juicefsEnabled, available: juicefsAvailable },
+    });
+  })
+
   .post('/', async (c) => {
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
     const id = `vol_${ulid()}`;
+    let requested: { type: 'local' | 'shared'; driver: VolumeDriver };
+    try { requested = createVolumeDriver(body); }
+    catch { return c.json({ error: 'local volumes require driver=local and shared volumes require driver=object_fuse or driver=juicefs', code: 'volume_type_driver_mismatch' }, 400); }
     let name: string;
-    try { name = resolveVolumeCreateName(id, body.type, body.name); }
+    try { name = resolveVolumeCreateName(id, requested.type, body.name); }
     catch { return c.json({ error: 'name is required for Shared Volumes', code: 'name_required' }, 400); }
     if (!body.name) {
       c.header('Deprecation', 'true');
       c.header('Warning', '299 - "Local Volume creation without name is deprecated; provide name explicitly"');
     }
 
-    if (body.type === 'shared') {
+    if (requested.driver === 'juicefs') {
+      let idempotencyKey: string;
+      try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+      catch (error) { return juicefsLifecycleError(c, error)!; }
+      // A caller retry must recover the same durable request before a later
+      // flag, carrier, or host-health change turns an already-accepted create
+      // into an unrelated 404/503. This contains caller input only; host
+      // identity and namespace fencing belong in the immutable expectation.
+      const createRequest = {
+        name, sizeGb: body.size_gb, inodeQuota: body.inode_quota ?? null,
+        volumeGeneration: 1, driver: 'juicefs' as const,
+      };
+      const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+        orgId: auth.orgId, kind: 'create', idempotencyKey, request: createRequest,
+      }));
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+      if (!body.inode_quota) return c.json({ error: 'inode_quota is required for JuiceFS volumes', code: 'inode_quota_required' }, 400);
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (!namespaceFingerprint) return c.json({ error: 'JuiceFS Development configuration is unavailable', code: 'juicefs_configuration_unavailable' }, 503);
+      const [host] = await db.select({
+        id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV,
+        juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+      }).from(hosts).where(and(
+        eq(hosts.state, 'ready'),
+        sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+        juicefsHostSqlGate(namespaceFingerprint),
+      )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+      if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) {
+        return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+      }
+      let operation: typeof juicefsVolumeOperations.$inferSelect | undefined;
+      try {
+        const admitted = await admitJuicefsVolumeCreate({
+          orgId: auth.orgId, sizeGiB: body.size_gb, inodeQuota: body.inode_quota,
+          replay: async (tx) => {
+            const replay = await getOrCreateJuicefsOperation(tx, {
+              orgId: auth.orgId, kind: 'create', idempotencyKey,
+              request: createRequest,
+              volumeId: null, hostId: host.id,
+            });
+            operation = replay.row;
+            return !replay.created;
+          },
+          insertPending: async (tx) => {
+            await tx.insert(volumes).values({
+              id, orgId: auth.orgId, name, type: 'shared', driver: 'juicefs',
+              sizeGb: body.size_gb, inodeQuota: body.inode_quota, state: 'pending',
+              backingType: 'juicefs', mountPath: null, storageConfigFingerprint: namespaceFingerprint,
+            });
+            const created = await getOrCreateJuicefsOperation(tx, {
+              orgId: auth.orgId, kind: 'create', idempotencyKey,
+              request: createRequest,
+              volumeId: id, hostId: host.id,
+            });
+            // The replay probe intentionally creates the operation before a
+            // volume ID exists.  Bind it in the same transaction as the row so
+            // a lost response never leaves a durable operation without its
+            // resource identity.
+            const [bound] = await tx.update(juicefsVolumeOperations).set({ volumeId: id, updatedAt: new Date() })
+              .where(eq(juicefsVolumeOperations.id, created.row.id)).returning();
+            const persistedOperation = bound ?? created.row;
+            operation = persistedOperation;
+            const commandId = await enqueueHostCommand({
+              hostId: host.id, sandboxId: null, op: 'volume.juicefs_create',
+              payload: { volumeId: id, organizationId: auth.orgId, quotaBytes: body.size_gb * JUICEFS_GIB, inodeQuota: body.inode_quota, volumeGeneration: 1, namespaceFingerprint, operationId: persistedOperation.id },
+            }, tx);
+            await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', updatedAt: new Date() })
+              .where(eq(juicefsVolumeOperations.id, persistedOperation.id));
+          },
+        });
+        if (admitted.replayed && operation) {
+          return c.json(publicJuicefsOperation(operation), operation.state === 'succeeded' ? 200 : 202);
+        }
+      } catch (error) {
+        const response = juicefsLifecycleError(c, error);
+        if (response) return response;
+        if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+        throw error;
+      }
+      if (!operation) throw new Error('JuiceFS create operation was not persisted');
+      await wakeHost(host.id);
+      await audit(auth, 'juicefs_volume.create', id, c, { driver: 'juicefs', size_gib: body.size_gb, inode_quota: body.inode_quota, operation_id: operation.id });
+      return c.json({ id, name, type: 'shared', driver: 'juicefs', size_gb: body.size_gb, inode_quota: body.inode_quota, state: 'pending', operation_id: operation.id }, 202);
+    }
+
+    if (requested.driver === 'object_fuse') {
       if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
       // Validate the dedicated configuration before admitting an otherwise
       // unusable object-backed resource. No host or CAS state is touched.
@@ -205,11 +521,20 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw error;
       }
       await audit(auth, 'shared_volume.create', id, c);
-      return c.json({ id, name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
+      return c.json({ id, name, type: 'shared', driver: 'object_fuse', size_gb: body.size_gb, state: 'available' }, 201);
     }
 
-    try { validateGuestMountPath(body.mount_path); }
-    catch (error) { return sharedFileError(c, error); }
+    // The id was minted above, before this row (or any path) existed, so the
+    // derived path is available here — and only here, inside the same
+    // request that inserts the row below. It is never computed anywhere the
+    // row could be written with the default path first and corrected later.
+    let resolvedMountPath: string;
+    try { resolvedMountPath = resolveLocalMountPath(id, body); }
+    catch (error) {
+      if (error instanceof MountPathPolicyConflictError) return c.json({ error: error.message, code: error.code }, 400);
+      if (error instanceof SharedVolumePathError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
 
     // Resolve the PREFERRED host: explicit host_id > sandbox_id's host >
     // scheduler pick. A preference is not an admission: whichever host we end
@@ -246,8 +571,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           try {
             await tx.insert(volumes).values({
               id, orgId: auth.orgId, hostId,
-              name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
-              state: 'pending',
+              name, type: 'local', sizeGb: body.size_gb, mountPath: resolvedMountPath,
+              driver: 'local', state: 'pending',
             });
           } catch (error) {
             if (isDuplicateVolumeName(error)) { duplicateName = true; }
@@ -329,7 +654,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || sandboxRow.host_id !== host.id) {
               throw new Error('volume_auto_attach_sandbox_changed');
             }
-            if (await sandboxVolumeMountPathCollision(tx, sandboxRow.id, body.mount_path)) {
+            if (await sandboxVolumeMountPathCollision(tx, sandboxRow.id, resolvedMountPath)) {
               throw new Error('volume_mount_path_collision');
             }
             // The same ceiling the explicit /attach route takes. Without it,
@@ -338,21 +663,21 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // them afterwards.
             await assertLocalMountedLimitInTransaction(tx, { orgId: auth.orgId, sandboxId: sandboxRow.id });
             await tx.update(volumes).set({
-              state: 'attaching', attachedTo: body.sandbox_id, mountPath: body.mount_path,
+              state: 'attaching', attachedTo: body.sandbox_id, mountPath: resolvedMountPath,
             }).where(and(eq(volumes.id, id), eq(volumes.state, 'available')));
             await tx.insert(volumeAttachments).values({
               id: attachmentId,
               volumeId: id,
               sandboxId: body.sandbox_id!,
               hostId: host.id,
-              mountPath: body.mount_path,
+              mountPath: resolvedMountPath,
               subpath: '',
               mode: 'rw',
               state: 'pending',
             });
             const operationCommandId = await enqueueHostCommand({
               hostId: host.id, sandboxId: body.sandbox_id, op: 'volume.attach',
-              payload: { attachmentId, sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: body.mount_path },
+              payload: { attachmentId, sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: resolvedMountPath },
             }, tx);
             await tx.update(volumeAttachments).set({ operationCommandId, updatedAt: new Date() })
               .where(and(eq(volumeAttachments.id, attachmentId), eq(volumeAttachments.state, 'pending')));
@@ -360,7 +685,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           });
         } catch (error: any) {
           const collision = error?.code === '23505' || error?.message === 'volume_mount_path_collision';
-          const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id, state: 'available' as const };
+          const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: resolvedMountPath, host_id: host.id, state: 'available' as const };
           // The volume itself was created; only the chained attach was refused.
           // Report the real reason instead of a generic dispatch failure.
           const limited = localVolumeLimitResponse(error);
@@ -368,7 +693,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return c.json({ ...baseResp, auto_attach: { ok: false, error_code: collision ? 'MOUNT_PATH_COLLISION' : 'ATTACH_DISPATCH_FAILED', detail: collision ? 'mount path is already attached on this sandbox' : 'attach could not be queued; the volume remains available' } }, 207);
         }
         const aCmd = await waitForCommand(attachCmdId, 30_000);
-        const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
+        const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: resolvedMountPath, host_id: host.id };
         if (!aCmd) return c.json({ ...baseResp, attachment_id: attachmentId, state: 'attaching', auto_attach: { ok: false, error_code: 'ATTACH_PENDING', detail: 'attach is still completing asynchronously' } }, 202);
         if (aCmd.status === 'failed') {
           const closed = await db.transaction(async (tx) => {
@@ -400,12 +725,105 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Volume is still created; caller can use /attach when ready.
       return c.json({
         id, name, type: 'local', size_gb: body.size_gb, state: 'available',
-        mount_path: body.mount_path, host_id: host.id,
+        mount_path: resolvedMountPath, host_id: host.id,
         auto_attach: { ok: false, error_code: 'SANDBOX_NOT_ELIGIBLE',
           detail: sbx ? `sandbox state=${sbx.state} host=${sbx.hostId} (expected running on ${host.id})` : 'sandbox not found' },
       }, 207);
     }
-    return c.json({ id, name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
+    return c.json({ id, name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: resolvedMountPath, host_id: host.id });
+  })
+
+  // One CP-owned, durable formatter claim. The common host carrier always has
+  // bootstrap-owner disabled; only this lease-bearing command can format.
+  .post('/bootstrap', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') return c.json({ error: 'admin required' }, 403);
+    let idempotencyKey: string;
+    try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+    catch (error) { return juicefsLifecycleError(c, error)!; }
+    // Bootstrap is global to Development, but its operation remains scoped to
+    // the granted administrator's org. Probe before config/carrier checks so
+    // a lease accepted before a rollout can still be observed and recovered.
+    const bootstrapRequest = { namespace: 'development' };
+    const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+      orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest,
+    }));
+    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+    // Formatting/mount enrollment is not an administrative bypass around the
+    // Development beta grant. An explicit granted org must own the durable
+    // bootstrap operation before any host-side JuiceFS command is admitted.
+    if (!juicefsVolumesEnabled(auth.orgId, true)) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+    const bootstrapConfigFingerprint = juicefsBootstrapConfigFingerprint();
+    const filesystemName = process.env.PT_JUICEFS_FILESYSTEM_NAME?.trim();
+    if (!bootstrapConfigFingerprint || !filesystemName) return c.json({ error: 'JuiceFS bootstrap configuration is unavailable', code: 'juicefs_bootstrap_configuration_unavailable' }, 503);
+    const [candidate] = await db.select({
+      id: hosts.id,
+      juicefsBootstrapV: hosts.juicefsBootstrapV,
+      juicefsBootstrapConfigFingerprint: hosts.juicefsBootstrapConfigFingerprint,
+    }).from(hosts).where(and(
+      eq(hosts.state, 'ready'),
+      sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+      juicefsBootstrapHostSqlGate(bootstrapConfigFingerprint),
+    )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+    if (!candidate || !hostSupportsJuicefsBootstrap(candidate, bootstrapConfigFingerprint)) {
+      return c.json({ error: 'no fresh Development host advertises the required JuiceFS bootstrap carrier', code: 'juicefs_bootstrap_host_unavailable' }, 503);
+    }
+    let outcome: any;
+    try {
+      outcome = await db.transaction(async (tx) => {
+      const existingRows = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1).for('update');
+      let bootstrap = existingRows[0];
+      if (!bootstrap) {
+        [bootstrap] = await tx.insert(juicefsFilesystemBootstraps).values({ namespace: 'development', bootstrapConfigFingerprint, filesystemName, state: 'uninitialized' }).returning();
+      }
+      if (bootstrap!.state === 'ready' && bootstrap!.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap!.storageIdentityHash)) {
+        return { kind: 'ready' as const, bootstrap: bootstrap! };
+      }
+      // This covers a rolling CP where a legacy ready row survived until the
+      // 0088 migration runs. Keep the prior owner/UUID for host-side adoption
+      // but revoke every ready/scheduling implication before a new lease can
+      // ask that host to prove the exact redacted storage identity.
+      if (bootstrap!.state === 'ready') {
+        await tx.update(juicefsFilesystemBootstraps).set({
+          state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null,
+          error: 'storage identity hash required after upgrade', updatedAt: new Date(),
+        }).where(eq(juicefsFilesystemBootstraps.namespace, 'development'));
+        bootstrap = { ...bootstrap!, state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, storageIdentityHash: null };
+      }
+      if (bootstrap!.bootstrapConfigFingerprint !== bootstrapConfigFingerprint || bootstrap!.filesystemName !== filesystemName) return { kind: 'mismatch' as const };
+      const leaseExpired = bootstrap!.state === 'formatting' && (!bootstrap!.leaseExpiresAt || bootstrap!.leaseExpiresAt <= new Date());
+      const replay = await getOrCreateJuicefsOperation(tx, { orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest, expected: { namespace: 'development', bootstrapConfigFingerprint, filesystemName }, hostId: bootstrap!.bootstrapOwnerHostId ?? candidate.id });
+      if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
+      // A new idempotency key while a lease is live must not leave a
+      // cancelled operation behind. Throwing rolls back the just-created
+      // operation, so only the original key can observe/recover the active
+      // formatter and every competing key sees the same 409.
+      if (bootstrap!.state === 'formatting' && !leaseExpired) {
+        throw new JuicefsVolumeLimitError('juicefs_bootstrap_busy', 'a different JuiceFS bootstrap lease is active');
+      }
+      if (leaseExpired) {
+        await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'bootstrap lease expired; awaiting idempotent verification', updatedAt: new Date() }).where(and(eq(juicefsVolumeOperations.hostId, bootstrap!.bootstrapOwnerHostId!), eq(juicefsVolumeOperations.kind, 'bootstrap'), eq(juicefsVolumeOperations.state, 'dispatched')));
+        await tx.update(juicefsFilesystemBootstraps).set({ state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, error: 'previous bootstrap lease expired', updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, 'development'));
+        bootstrap = { ...bootstrap!, state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null };
+      }
+      const leaseId = `jflease_${ulid()}`;
+      const ownerHostId = bootstrap!.bootstrapOwnerHostId ?? candidate.id;
+      const commandId = await enqueueHostCommand({ hostId: ownerHostId, sandboxId: null, op: 'volume.juicefs_bootstrap', payload: { bootstrapNamespace: 'development', bootstrapFingerprint: bootstrapConfigFingerprint, leaseId, operationId: replay.row.id } }, tx);
+      const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+      await tx.update(juicefsFilesystemBootstraps).set({ state: 'formatting', bootstrapOwnerHostId: ownerHostId, leaseId, leaseExpiresAt: new Date(Date.now() + 10 * 60_000), error: null, updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, 'development'));
+      return { kind: 'ok' as const, operation: operation!, hostId: ownerHostId };
+      });
+    } catch (error) {
+      const response = juicefsLifecycleError(c, error);
+      if (response) return response;
+      throw error;
+    }
+    if (outcome.kind === 'ready') return c.json({ namespace: 'development', state: 'ready', filesystem_name: outcome.bootstrap.filesystemName, filesystem_uuid: outcome.bootstrap.filesystemUuid }, 200);
+    if (outcome.kind === 'mismatch') return c.json({ error: 'recorded JuiceFS bootstrap identity does not match Development configuration', code: 'juicefs_bootstrap_identity_mismatch' }, 409);
+    if (outcome.kind === 'replay') return c.json(publicJuicefsOperation(outcome.operation), outcome.operation.state === 'succeeded' ? 200 : 202);
+    wakeHost(outcome.hostId);
+    await audit(auth, 'juicefs_filesystem.bootstrap', 'development', c, { operation_id: outcome.operation.id });
+    return c.json(publicJuicefsOperation(outcome.operation), 202);
   })
 
   .get('/', async (c) => {
@@ -420,9 +838,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : and(scope, sqlExpr`deleted_at IS NULL`)!;
     const rows = await db.select({
       ...getTableColumns(volumes),
+      // Qualify the outer column. `${volumes.id}` renders as a bare "id",
+      // which inside this subquery binds to volume_attachments' own id — so the
+      // predicate became a.volume_id = a.id, matched nothing, and every volume
+      // reported attachment_count 0 while genuinely attached. Silent, because a
+      // correlated subquery that resolves to the wrong table is still valid SQL.
       activeAttachmentCount: sqlExpr<number>`(
         SELECT count(*)::int FROM ${volumeAttachments} a
-         WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
+         WHERE a.volume_id = ${volumes}.id AND a.detached_at IS NULL
       )`,
     }).from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
     // A Shared Volume grant is per owning organization. This is
@@ -430,7 +853,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a request-role bypass: an administrator listing multiple organizations
     // must not discover or operate an ungranted org's Shared Volume surface.
     return c.json(rows
-      .filter((row) => row.type !== 'shared' || sharedVolumesEnabled(row.orgId, auth.role === 'admin'))
+      .filter((row) => volumeReadableForOrg(row, auth.role === 'admin'))
       .map(publicVolume));
   })
 
@@ -445,16 +868,21 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch (error) { return c.json({ error: String((error as Error).message) }, 400); }
     const [row] = await db.select({
       ...getTableColumns(volumes),
+      // Qualify the outer column. `${volumes.id}` renders as a bare "id",
+      // which inside this subquery binds to volume_attachments' own id — so the
+      // predicate became a.volume_id = a.id, matched nothing, and every volume
+      // reported attachment_count 0 while genuinely attached. Silent, because a
+      // correlated subquery that resolves to the wrong table is still valid SQL.
       activeAttachmentCount: sqlExpr<number>`(
         SELECT count(*)::int FROM ${volumeAttachments} a
-         WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
+         WHERE a.volume_id = ${volumes}.id AND a.detached_at IS NULL
       )`,
     }).from(volumes).where(and(
       sqlExpr`LOWER(${volumes.name}) = LOWER(${name})`,
       orgScope(auth, volumes),
       sqlExpr`${volumes.deletedAt} IS NULL`,
     )).limit(1);
-    if (!row || (row.type === 'shared' && !sharedVolumesEnabled(row.orgId, auth.role === 'admin'))) {
+    if (!row || !volumeReadableForOrg(row, auth.role === 'admin')) {
       return c.json({ error: 'volume not found' }, 404);
     }
     return c.json(publicVolume(row));
@@ -470,23 +898,54 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
-    if (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (!volumeReadableForOrg(v, auth.role === 'admin')) return c.json({ error: 'volume storage driver is not enabled for this organization' }, 404);
     const includeDetached = c.req.query('include_detached') === 'true';
+    const includeManual = c.req.query('include_manual') === 'true';
     const rows = await db.select().from(volumeAttachments).where(and(
       eq(volumeAttachments.volumeId, v.id),
       ...(includeDetached ? [] : [sqlExpr`${volumeAttachments.detachedAt} is null`]),
     )).orderBy(desc(volumeAttachments.createdAt)).limit(200);
-    return c.json(rows.map(publicVolumeAttachment));
+    if (!includeManual || !rows.length) return c.json(rows.map(publicVolumeAttachment));
+    // Surface WHY an attachment is stuck instead of leaving a caller to
+    // infer it from a bare 409 on detach/delete: the most recent operation
+    // that reached `manual_required_at` for each row, if any. Read-only and
+    // additive -- an attachment with no such operation is unchanged.
+    const attachmentIds = rows.map((r) => r.id);
+    const ops = await db.select().from(juicefsVolumeOperations).where(and(
+      inArray(juicefsVolumeOperations.attachmentId, attachmentIds),
+      sqlExpr`${juicefsVolumeOperations.manualRequiredAt} is not null`,
+    )).orderBy(desc(juicefsVolumeOperations.updatedAt));
+    const latestByAttachment = new Map<string, typeof ops[number]>();
+    for (const op of ops) {
+      if (op.attachmentId && !latestByAttachment.has(op.attachmentId)) latestByAttachment.set(op.attachmentId, op);
+    }
+    return c.json(rows.map((row) => {
+      const pub = publicVolumeAttachment(row);
+      const op = latestByAttachment.get(row.id);
+      return op ? { ...pub, manual_operation: publicJuicefsOperation(op) } : pub;
+    }));
   })
 
   .get('/:id', async (c) => {
     const auth = c.get('auth');
-    const [v] = await db.select().from(volumes).where(and(
+    // Carry the same active-attachment count the list and by-name routes carry.
+    // A bare select() left this route serving attachment_count 0 with an empty
+    // attachments array while the other two reported the real number, so a
+    // client that read one volume saw it as unattached and a client that listed
+    // saw it attached. Same correlated-subquery shape, and the outer column is
+    // qualified for the same reason it is there.
+    const [v] = await db.select({
+      ...getTableColumns(volumes),
+      activeAttachmentCount: sqlExpr<number>`(
+        SELECT count(*)::int FROM ${volumeAttachments} a
+         WHERE a.volume_id = ${volumes}.id AND a.detached_at IS NULL
+      )`,
+    }).from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
-    if (!v || v.deletedAt || (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin'))) {
+    if (!v || v.deletedAt || !volumeReadableForOrg(v, auth.role === 'admin')) {
       return c.json({ error: 'not found' }, 404);
     }
     return c.json(publicVolume(v));
@@ -497,7 +956,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { name } = z.object({ name: VolumeName }).parse(await c.req.json());
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes), sqlExpr`deleted_at IS NULL`)).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
-    if (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    if (!volumeReadableForOrg(v, auth.role === 'admin')) return c.json({ error: 'volume storage driver is not enabled for this organization' }, 404);
+    // A volume already mid-delete (deletionStartedAt set, or in a
+    // lifecycle-owned state) must not accept a rename: the row is either
+    // about to disappear or is not yet a stable resource, and renaming it
+    // out from under that transition serves no caller.
+    if (v.deletionStartedAt || ['deleting', 'pending', 'restoring'].includes(v.state)) {
+      return c.json({ error: 'volume is mid-delete or not yet available', code: 'juicefs_volume_lifecycle_busy', state: v.state }, 409);
+    }
     try {
       await db.update(volumes).set({ name }).where(eq(volumes.id, v.id));
     } catch (error) {
@@ -512,7 +978,89 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const body = z.object({ size_gb: z.number().int().min(1).max(8192) }).parse(await c.req.json().catch(() => ({})));
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (v && volumeDriver(v) === 'juicefs') {
+      let idempotencyKey: string; try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); } catch (error) { return juicefsLifecycleError(c, error)!; }
+      const resizeRequest = { volumeId: v.id, sizeGb: body.size_gb };
+      const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+        orgId: v.orgId, kind: 'resize', idempotencyKey, request: resizeRequest,
+      }));
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+      // JuiceFS itself is the hard enforcement boundary.  Lowering below
+      // current use is valid: it prevents further growth while preserving
+      // POSIX reads and deletes so tenants can recover without an operator.
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+      const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).limit(1);
+      if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+      let operation: typeof juicefsVolumeOperations.$inferSelect;
+      try {
+      operation = await db.transaction(async (tx) => {
+        await lockJuicefsVolumeOrgInTransaction(tx, v.orgId);
+        const [locked] = await tx.select().from(volumes).where(and(eq(volumes.id, v.id), eq(volumes.orgId, v.orgId))).limit(1).for('update');
+          if (!locked || locked.deletedAt || locked.driver !== 'juicefs') {
+            throw new JuicefsVolumeLimitError('juicefs_volume_not_found', 'JuiceFS volume not found');
+          }
+          // Hash only the caller's stable requested target. The immutable
+          // `expected` fence below carries the current quota/generation, so a
+          // retry after success remains a replay rather than a false key reuse.
+          const replay = await getOrCreateJuicefsOperation(tx, {
+            orgId: locked.orgId, kind: 'resize', idempotencyKey,
+            request: resizeRequest,
+            expected: {
+              volumeId: locked.id, quotaBytes: body.size_gb * JUICEFS_GIB,
+              inodeQuota: locked.inodeQuota, volumeGeneration: locked.generation,
+              currentQuotaBytes: locked.sizeGb * JUICEFS_GIB,
+              currentInodeQuota: locked.inodeQuota,
+            },
+            volumeId: locked.id, hostId: host.id,
+          });
+          if (!replay.created) return replay.row;
+          // Throw after the INSERT on every fresh precondition failure. The
+          // transaction rolls that row back, preserving same-key 4xx replay
+          // semantics instead of retaining a cancelled 202 operation.
+          if (locked.state !== 'available' || locked.deletionStartedAt || locked.snapshottingAt || locked.writeLocked) {
+            throw new JuicefsVolumeLimitError('juicefs_resize_volume_busy', 'JuiceFS quota cannot change during checkpoint, restore, delete, or write lock');
+          }
+          if (juicefsVolumeLimits(locked.orgId).emergencyWriteLock) {
+            throw new JuicefsVolumeLimitError('juicefs_emergency_write_lock', 'JuiceFS quota mutation is disabled by the emergency write lock', 503);
+          }
+          if (body.size_gb > locked.sizeGb) {
+            throw new JuicefsVolumeLimitError('juicefs_resize_growth_disabled', 'JuiceFS Development resize only permits lowering a quota');
+          }
+          if (locked.juicefsResizeOperationId) {
+            throw new JuicefsVolumeLimitError('juicefs_resize_in_progress', 'a JuiceFS quota mutation is already awaiting a verified host receipt');
+          }
+          if (locked.juicefsUsageOperationId) {
+            throw new JuicefsVolumeLimitError('juicefs_resize_usage_reconcile_active', 'wait for the active JuiceFS usage reconciliation before changing its declared quota');
+          }
+          const claimed = await tx.update(volumes).set({ juicefsResizeOperationId: replay.row.id })
+            .where(and(eq(volumes.id, locked.id), isNull(volumes.juicefsResizeOperationId))).returning({ id: volumes.id });
+          if (!claimed.length) throw new JuicefsVolumeLimitError('juicefs_resize_in_progress', 'a JuiceFS quota mutation is already awaiting a verified host receipt');
+          const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_resize', payload: {
+            volumeId: locked.id, organizationId: locked.orgId, quotaBytes: body.size_gb * JUICEFS_GIB,
+            inodeQuota: locked.inodeQuota, volumeGeneration: locked.generation,
+            // Any compatible host may execute this operation. It must hydrate
+            // its local cache only after reading this exact prior `/live`
+            // quota, rather than assuming the create owner still has state.
+            currentQuotaBytes: locked.sizeGb * JUICEFS_GIB,
+            currentInodeQuota: locked.inodeQuota,
+            namespaceFingerprint, operationId: replay.row.id,
+          } }, tx);
+          const [row] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() })
+            .where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+          return row!;
+        });
+      } catch (error) {
+        const response = juicefsLifecycleError(c, error);
+        if (response) return response;
+        throw error;
+      }
+      if (operation.hostId) wakeHost(operation.hostId);
+      await audit(auth, 'juicefs_volume.resize', v.id, c, { operation_id: operation.id, size_gb: body.size_gb });
+      return c.json(publicJuicefsOperation(operation), operation.state === 'succeeded' ? 200 : 202);
+    }
     if (v.type !== 'shared') return c.json({ error: 'online Local Volume resize is not supported' }, 409);
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
     try {
@@ -524,18 +1072,136 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // Read-only host reconciliation: logical JuiceFS bytes/inodes are distinct
+  // from object allocation and cache use. The result is fenced by its durable
+  // operation before updating the public usage projection.
+  .post('/:id/usage/reconcile', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
+    if (!v || volumeDriver(v) !== 'juicefs') return c.json({ error: 'JuiceFS volume not found' }, 404);
+    let idempotencyKey: string;
+    try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+    catch (error) { return juicefsLifecycleError(c, error)!; }
+    const usageRequest = { volumeId: v.id };
+    const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+      orgId: v.orgId, kind: 'usage', idempotencyKey, request: usageRequest,
+    }));
+    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+    if (v.deletedAt) return c.json({ error: 'JuiceFS volume not found' }, 404);
+    if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+    const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+    if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+    const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+    if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+    let operation: typeof juicefsVolumeOperations.$inferSelect;
+    try {
+      operation = await db.transaction(async (tx) => {
+        await lockJuicefsVolumeOrgInTransaction(tx, v.orgId);
+        const [locked] = await tx.select().from(volumes).where(and(eq(volumes.id, v.id), eq(volumes.orgId, v.orgId))).limit(1).for('update');
+        if (!locked || locked.deletedAt || locked.driver !== 'juicefs') {
+          throw new JuicefsVolumeLimitError('juicefs_volume_not_found', 'JuiceFS volume not found');
+        }
+        // The caller's identity is stable; the current quota/generation is a
+        // receipt fence only, so repeating this key after completion remains
+        // a replay even though the public usage projection has advanced.
+        const replay = await getOrCreateJuicefsOperation(tx, {
+          orgId: locked.orgId, kind: 'usage', idempotencyKey,
+          request: usageRequest,
+          expected: {
+            volumeId: locked.id, quotaBytes: locked.sizeGb * JUICEFS_GIB,
+            inodeQuota: locked.inodeQuota, volumeGeneration: locked.generation,
+          },
+          volumeId: locked.id, hostId: host.id,
+        });
+        if (!replay.created) return replay.row;
+        // A quota/status sample describes one stable live generation. Do not
+        // publish a pre-create/pre-restore/deleting or clone-barrier sample,
+        // and do not issue it beside a quota mutation whose receipt could make
+        // the declared-quota comparison immediately stale.
+        if (locked.state !== 'available' || locked.deletionStartedAt || locked.snapshottingAt || locked.writeLocked || locked.juicefsResizeOperationId) {
+          throw new JuicefsVolumeLimitError('juicefs_usage_volume_busy', 'JuiceFS usage requires an available volume with no lifecycle, checkpoint, or quota mutation in progress');
+        }
+        const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+          or(eq(juicefsVolumeOperations.volumeId, locked.id), eq(juicefsVolumeOperations.targetVolumeId, locked.id)),
+          inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
+          inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+        )).limit(1).for('update');
+        if (activeIncoming.length) {
+          throw new JuicefsVolumeLimitError('juicefs_usage_lifecycle_active', 'JuiceFS usage cannot be reconciled while create, restore, or delete is active');
+        }
+        if (locked.juicefsUsageOperationId) {
+          throw new JuicefsVolumeLimitError('juicefs_usage_reconcile_in_progress', 'a JuiceFS usage reconciliation is already awaiting a verified host receipt');
+        }
+        const claimed = await tx.update(volumes).set({ juicefsUsageOperationId: replay.row.id })
+          .where(and(eq(volumes.id, locked.id), isNull(volumes.juicefsUsageOperationId))).returning({ id: volumes.id });
+        if (!claimed.length) throw new JuicefsVolumeLimitError('juicefs_usage_reconcile_in_progress', 'a JuiceFS usage reconciliation is already awaiting a verified host receipt');
+        const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_usage', payload: {
+          volumeId: locked.id, organizationId: locked.orgId,
+          quotaBytes: locked.sizeGb * JUICEFS_GIB, inodeQuota: locked.inodeQuota,
+          volumeGeneration: locked.generation, namespaceFingerprint, operationId: replay.row.id,
+        } }, tx);
+        const [updated] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() })
+          .where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+        return updated!;
+      });
+    } catch (error) {
+      const response = juicefsLifecycleError(c, error);
+      if (response) return response;
+      throw error;
+    }
+    if (operation.hostId) wakeHost(operation.hostId);
+    await audit(auth, 'juicefs_volume.usage_reconcile', v.id, c, { operation_id: operation.id });
+    return c.json(publicJuicefsOperation(operation), operation.state === 'succeeded' ? 200 : 202);
+  })
+
   // Explicit volume snapshots are deliberately separate from sandbox
   // snapshots. They never smuggle mutable volume contents into a sandbox
   // checkpoint. Shared snapshots are quiesced S3 generations; Local snapshots
   // fail closed until the host can prove an offline ext4 capture.
+  // A tenant-visible, deliberately narrow placement projection. It exposes
+  // only opaque host ids that could serve THIS caller's JuiceFS namespace;
+  // no storage URL, filesystem root, host IP, cache path or other tenant data.
+  .get('/:id/compatible-hosts', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) !== 'juicefs') return c.json({ driver: volumeDriver(v), compatible: null, hosts: [] });
+    if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+    const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+    if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) {
+      return c.json({ driver: 'juicefs', compatible: false, hosts: [] });
+    }
+    const rows = await db.select({
+      id: hosts.id,
+      juicefsVolumeV: hosts.juicefsVolumeV,
+      juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+      juicefsGitV: hosts.juicefsGitV,
+    }).from(hosts).where(and(
+      eq(hosts.state, 'ready'),
+      sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+      juicefsHostSqlGate(namespaceFingerprint),
+    )).orderBy(desc(hosts.lastHeartbeat)).limit(100);
+    // `git_available` is deliberately a boolean rather than a host capability
+    // dump. It lets a tenant hide the Git surface until at least one host can
+    // safely service its namespace, without exposing an unverified host as a
+    // generic project endpoint or leaking any storage coordinate.
+    const gitHosts = rows.filter((row) => hostSupportsJuicefsGit(row, namespaceFingerprint));
+    return c.json({
+      driver: 'juicefs', compatible: true,
+      hosts: rows.map((row) => ({ id: row.id })),
+      git_available: gitHosts.length > 0,
+      git_hosts: gitHosts.map((row) => ({ id: row.id })),
+    });
+  })
+
   .get('/:id/snapshots', async (c) => {
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
-    if (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (!volumeReadableForOrg(v, auth.role === 'admin')) return c.json({ error: 'volume storage driver is not enabled for this organization' }, 404);
     const rows = await db.select().from(volumeSnapshots).where(and(
       eq(volumeSnapshots.volumeId, v.id),
       sqlExpr`${volumeSnapshots.deletedAt} is null`,
@@ -549,6 +1215,140 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
+    // Replay must precede flags, namespace/host health and the soft-delete
+    // guard. A completed clone remains the same operation when a later
+    // request sees a gate rollout or the source was deleted.
+    let juicefsSnapshotKey: string | undefined;
+    if (v && volumeDriver(v) === 'juicefs') {
+      try { juicefsSnapshotKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+      catch (error) { return juicefsLifecycleError(c, error)!; }
+      const replay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+        orgId: v.orgId, kind: 'checkpoint', idempotencyKey: juicefsSnapshotKey!,
+        // Generation is an immutable admission expectation, not caller
+        // intent. A retry after an unrelated quota resize must return the
+        // original checkpoint instead of falsely reporting key reuse.
+        request: { volumeId: v.id },
+      }));
+      if (replay) return c.json({
+        id: replay.snapshotId, volume_id: replay.volumeId, driver: 'juicefs',
+        operation: publicJuicefsOperation(replay),
+      }, replay.state === 'succeeded' ? 200 : 202);
+    }
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'juicefs') {
+      if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+      const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint, juicefsSnapshotV: hosts.juicefsSnapshotV })
+        .from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsSnapshotHostSqlGate(namespaceFingerprint))).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+      if (!host || !hostSupportsJuicefsSnapshots(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS snapshot capability', code: 'juicefs_snapshot_host_incompatible' }, 503);
+      const idempotencyKey = juicefsSnapshotKey!;
+      const snapshotId = `vsnap_${ulid()}`;
+      const snapshotLimits = juicefsVolumeLimits(v.orgId);
+      const retentionUntil = snapshotLimits.juicefsSnapshotRetentionDays > 0
+        ? new Date(Date.now() + snapshotLimits.juicefsSnapshotRetentionDays * 24 * 60 * 60_000)
+        : null;
+      let operation: typeof juicefsVolumeOperations.$inferSelect | undefined;
+      let checkpointLeaseId: string | undefined;
+      try {
+        const admittedSnapshot = await admitJuicefsSnapshot({
+          orgId: v.orgId, volumeId: v.id, snapshotId, sourceGeneration: v.generation, retentionUntil,
+          reservedBytes: v.sizeGb * JUICEFS_GIB, reservedInodes: v.inodeQuota ?? 0,
+          replay: async (tx) => {
+            const replay = await getOrCreateJuicefsOperation(tx, {
+              orgId: v.orgId, kind: 'checkpoint', idempotencyKey,
+              request: { volumeId: v.id },
+              expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation },
+              volumeId: v.id, hostId: host.id,
+            });
+            operation = replay.row;
+            checkpointLeaseId = replay.row.id;
+            return !replay.created;
+          },
+          prepare: async (tx) => {
+            const locked = await tx.execute(sqlExpr`
+              SELECT id, driver, state, deleted_at, deletion_started_at,
+                     snapshotting_at, write_locked, juicefs_resize_operation_id, generation
+                FROM ${volumes} WHERE id = ${v.id} FOR UPDATE
+            `) as Array<{ id: string; driver: string | null; state: string; deleted_at: Date | null; deletion_started_at: Date | null; snapshotting_at: Date | null; write_locked: boolean; juicefs_resize_operation_id: string | null; generation: number }>;
+            const current = locked[0];
+            if (!current || current.deleted_at || current.driver !== 'juicefs') throw new JuicefsVolumeLimitError('juicefs_volume_not_found', 'JuiceFS volume not found');
+            // A checkpoint clones a live generation. It must never begin from
+            // a create/restore target or a deletion tombstone, even if an old
+            // writer has not yet populated the advisory barrier columns.
+            if (current.state !== 'available' || current.deletion_started_at) {
+              throw new JuicefsVolumeLimitError('juicefs_checkpoint_volume_unavailable', 'a JuiceFS checkpoint requires an available live volume');
+            }
+            if (current.snapshotting_at || current.write_locked || current.juicefs_resize_operation_id) throw new JuicefsVolumeLimitError('juicefs_checkpoint_busy', 'a checkpoint, quota mutation, restore, or emergency write lock is already active');
+            // Volume state alone is not a sufficient fence during a rolling
+            // deployment: a create/restore/delete receipt can be in flight
+            // while the resource row still appears available. Hold the same
+            // organization advisory lock as delete admission and reject every
+            // active incoming lifecycle operation before claiming this clone.
+            const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+              or(eq(juicefsVolumeOperations.volumeId, v.id), eq(juicefsVolumeOperations.targetVolumeId, v.id)),
+              inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
+              inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+            )).limit(1).for('update');
+            if (activeIncoming.length) throw new JuicefsVolumeLimitError('juicefs_checkpoint_lifecycle_active', 'a JuiceFS create, restore, or delete is still active for this volume');
+            // A volume clone must not race a Git checkpoint/restore/create.
+            // Git worktrees are attachments, but the operation fence covers
+            // the small pre-attach and post-detach windows too.
+            const activeGit = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+              eq(juicefsVolumeOperations.volumeId, v.id),
+              inArray(juicefsVolumeOperations.kind, ['git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete']),
+              inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+            )).limit(1);
+            if (activeGit.length) throw new JuicefsVolumeLimitError('juicefs_checkpoint_git_mutation_active', 'a Git workspace mutation is active; retry checkpoint after its exact operation completes');
+            if (!checkpointLeaseId) throw new Error('checkpoint operation lease was not created');
+            // The dispatcher and completion fence use the durable checkpoint
+            // operation/lease ID, not the user-visible snapshot ID. Keeping
+            // those identities distinct prevents a completed clone from
+            // unlocking a later checkpoint with the same snapshot reference.
+            await tx.update(volumes).set({ snapshottingAt: new Date(), snapshotOperation: 'create', snapshotOperationId: snapshotId, snapshotOperationRunId: checkpointLeaseId, snapshotOperationError: null, writeLocked: true })
+              .where(eq(volumes.id, v.id));
+            // Existing writers are not rejected or silently ignored. Mark the
+            // checkpoint-owned desired exports before the clone can dispatch;
+            // the reconciler issues one durable host quiesce/flush receipt per
+            // attachment and restores only these leases after finalization.
+            // Pending attach/detach rows remain barriers until their own host
+            // receipt proves whether any guest RW export still exists.
+            await tx.update(volumeAttachments).set({ checkpointLeaseId, updatedAt: new Date() }).where(and(
+              eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.mode, 'rw'),
+              isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, ['pending', 'attached']),
+            ));
+          },
+          afterInsert: async (tx) => {
+            const created = await getOrCreateJuicefsOperation(tx, {
+              orgId: v.orgId, kind: 'checkpoint', idempotencyKey,
+              request: { volumeId: v.id },
+              expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation },
+              volumeId: v.id, snapshotId, hostId: host.id,
+            });
+            const [bound] = await tx.update(juicefsVolumeOperations).set({ snapshotId, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, created.row.id)).returning();
+            operation = bound ?? created.row;
+            // The durable operation id is the opaque checkpoint lease. It is
+            // held in the volume-row barrier and sent only to the host, never
+            // exposed through APIs/audit payloads or the guest.
+            await tx.update(volumes).set({ snapshotOperationRunId: created.row.id }).where(and(eq(volumes.id, v.id), eq(volumes.snapshotOperationId, snapshotId), eq(volumes.writeLocked, true)));
+            // `dispatchPendingJuicefsCheckpoints` owns the next phase. It
+            // must first receive positive quiesce/detach receipts for all
+            // pre-existing RW exports; enqueueing clone here would race them.
+          },
+        });
+        if (admittedSnapshot.replayed && operation) return c.json({
+          id: operation.snapshotId, volume_id: operation.volumeId, driver: 'juicefs',
+          operation: publicJuicefsOperation(operation),
+        }, operation.state === 'succeeded' ? 200 : 202);
+      } catch (error) {
+        const response = juicefsLifecycleError(c, error);
+        if (response) return response;
+        throw error;
+      }
+      if (!operation) throw new Error('JuiceFS checkpoint operation was not persisted');
+      await audit(auth, 'juicefs_volume.checkpoint_create', v.id, c, { operation_id: operation.id, snapshot_id: snapshotId });
+      return c.json({ id: snapshotId, volume_id: v.id, driver: 'juicefs', operation: publicJuicefsOperation(operation) }, 202);
+    }
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
     if (v.type === 'local') {
       const snapshotId = `vsnap_${ulid()}`;
@@ -634,6 +1434,56 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/snapshots/:snapshotId/restore', async (c) => {
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
+    if (v && volumeDriver(v) === 'juicefs') {
+      const body = z.object({ name: VolumeName.optional() }).parse(await c.req.json().catch(() => ({})));
+      let idempotencyKey: string; try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); } catch (error) { return juicefsLifecycleError(c, error)!; }
+      const snapshotId = c.req.param('snapshotId');
+      // Do not hash the generated display name or source's mutable name. A
+      // restore-fork retry after the source is renamed must return its original
+      // target, even if the source has since been deleted or gates changed.
+      const restoreRequest = { sourceVolumeId: c.req.param('id'), snapshotId, targetName: body.name ?? null };
+      const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+        orgId: auth.orgId, kind: 'restore', idempotencyKey, request: restoreRequest,
+      }));
+      if (earlyReplay) return c.json({
+        operation: publicJuicefsOperation(earlyReplay), target_volume_id: earlyReplay.targetVolumeId,
+        source_volume_id: earlyReplay.volumeId, snapshot_id: earlyReplay.snapshotId,
+      }, earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+      if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+      const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint, juicefsSnapshotV: hosts.juicefsSnapshotV }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsSnapshotHostSqlGate(namespaceFingerprint))).limit(1);
+      if (!host || !hostSupportsJuicefsSnapshots(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS snapshot capability', code: 'juicefs_snapshot_host_incompatible' }, 503);
+      const targetId = `vol_${ulid()}`; const targetName = body.name ?? `${v.name}-restore-${snapshotId.slice(-6)}`;
+      let operation: typeof juicefsVolumeOperations.$inferSelect | undefined;
+      try { await admitJuicefsVolumeCreate({ orgId: v.orgId, sizeGiB: v.sizeGb, inodeQuota: v.inodeQuota!, replay: async (tx) => {
+        // The database makes request/expected and all identity edges one-way
+        // immutable. A replay probe must therefore only *find* a committed
+        // restore; it cannot mint a source-only operation and fill in the
+        // checkpoint generation/target FK after `insertPending`.
+        const prior = await findJuicefsOperationReplay(tx, {
+          orgId: v.orgId, kind: 'restore', idempotencyKey, request: restoreRequest,
+        });
+        operation = prior ?? undefined;
+        return Boolean(prior);
+      }, insertPending: async (tx) => {
+        const [snap] = await tx.select().from(volumeSnapshots).where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'ready'))).limit(1).for('update'); if (!snap) throw new JuicefsVolumeLimitError('juicefs_snapshot_not_ready', 'ready JuiceFS checkpoint not found');
+        await tx.insert(volumes).values({ id: targetId, orgId: v.orgId, name: targetName, type: 'shared', driver: 'juicefs', sizeGb: v.sizeGb, inodeQuota: v.inodeQuota, state: 'restoring', backingType: 'juicefs', storageConfigFingerprint: namespaceFingerprint, generation: v.generation });
+        const r = await getOrCreateJuicefsOperation(tx, { orgId: v.orgId, kind: 'restore', idempotencyKey, request: restoreRequest, expected: { sourceVolumeId: v.id, targetVolumeId: targetId, snapshotId, sourceGeneration: snap.sourceGeneration, targetGeneration: v.generation, volumeGeneration: v.generation, targetQuotaBytes: v.sizeGb * JUICEFS_GIB, targetInodeQuota: v.inodeQuota, targetName }, volumeId: v.id, targetVolumeId: targetId, snapshotId, hostId: host.id });
+        // Lock the immutable checkpoint before the first restore operation
+        // exists, then insert the complete target/snapshot/generation graph in
+        // one write.  0087 correctly forbids retargeting or mutating expected
+        // after admission; a post-insert patch here would strand every fork.
+        operation = r.row;
+        const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_create', payload: { volumeId: targetId, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, namespaceFingerprint, operationId: juicefsHostStageOperationId(r.row.id, 'create') } }, tx); const [u] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, r.row.id)).returning(); operation = u ?? r.row;
+      }}); } catch (error) { const response = juicefsLifecycleError(c, error); if (response) return response; throw error; }
+      if (!operation) throw new Error('JuiceFS restore operation was not persisted');
+      wakeHost(host.id);
+      const persistedTargetId = operation.targetVolumeId ?? targetId;
+      await audit(auth, 'juicefs_volume.restore_fork', v.id, c, { operation_id: operation.id, snapshot_id: snapshotId, target_volume_id: persistedTargetId });
+      return c.json({ operation: publicJuicefsOperation(operation), target_volume_id: persistedTargetId, source_volume_id: v.id, snapshot_id: snapshotId }, 202);
+    }
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
     if (v.type === 'local') {
       const snapshotId = c.req.param('snapshotId');
@@ -698,7 +1548,60 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id/snapshots/:snapshotId', async (c) => {
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'juicefs') {
+      const snapshotId = c.req.param('snapshotId');
+      let idempotencyKey: string;
+      try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+      catch (error) { return juicefsLifecycleError(c, error)!; }
+      const snapshotDeleteRequest = { volumeId: v.id, snapshotId, volumeGeneration: v.generation };
+      const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'snapshot_delete', idempotencyKey, request: snapshotDeleteRequest }));
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+      const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint, juicefsSnapshotV: hosts.juicefsSnapshotV }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsSnapshotHostSqlGate(namespaceFingerprint))).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+      if (!host || !hostSupportsJuicefsSnapshots(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS snapshot capability', code: 'juicefs_snapshot_host_incompatible' }, 503);
+      const admitted = await db.transaction(async (tx) => {
+        // Restore admission uses this same organization lock, so this check
+        // closes the delete-vs-fork window rather than merely observing it.
+        await lockJuicefsVolumeOrgInTransaction(tx, v.orgId);
+        const prior = await findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'snapshot_delete', idempotencyKey, request: snapshotDeleteRequest });
+        if (prior) return { kind: 'replay' as const, operation: prior };
+        // A terminal delete failure is explicitly returned to `failed` rather
+        // than stranded in `deleting`; a caller with a new idempotency key may
+        // retry its confined host cleanup. A failed clone is likewise never
+        // restorable and may only be cleaned up.
+        const [snapshot] = await tx.select().from(volumeSnapshots).where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs'), inArray(volumeSnapshots.state, ['ready', 'failed']), isNull(volumeSnapshots.deletedAt))).limit(1).for('update');
+        if (!snapshot) return { kind: 'missing' as const };
+        const activeRestore = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+          eq(juicefsVolumeOperations.orgId, v.orgId),
+          eq(juicefsVolumeOperations.snapshotId, snapshotId),
+          eq(juicefsVolumeOperations.kind, 'restore'),
+          inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+        )).limit(1);
+        if (activeRestore.length) return { kind: 'referenced' as const };
+        const activeDelete = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+          eq(juicefsVolumeOperations.orgId, v.orgId), eq(juicefsVolumeOperations.snapshotId, snapshotId),
+          eq(juicefsVolumeOperations.kind, 'snapshot_delete'),
+          inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+        )).limit(1);
+        if (activeDelete.length) return { kind: 'deleting' as const };
+        const replay = await getOrCreateJuicefsOperation(tx, { orgId: v.orgId, kind: 'snapshot_delete', idempotencyKey, request: snapshotDeleteRequest, volumeId: v.id, snapshotId, hostId: host.id });
+        if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
+        const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_snapshot_delete', payload: { volumeId: v.id, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, namespaceFingerprint, snapshotId, checkpointLeaseId: replay.row.id, operationId: replay.row.id } }, tx);
+        const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+        await tx.update(volumeSnapshots).set({ state: 'deleting' }).where(eq(volumeSnapshots.id, snapshotId));
+        return { kind: 'ok' as const, operation: operation!, hostId: host.id };
+      });
+      if (admitted.kind === 'missing') return c.json({ error: 'JuiceFS checkpoint not found' }, 404);
+      if (admitted.kind === 'referenced') return c.json({ error: 'JuiceFS checkpoint is referenced by an active fork restore', code: 'juicefs_snapshot_restore_active' }, 409);
+      if (admitted.kind === 'deleting') return c.json({ error: 'JuiceFS checkpoint deletion is already awaiting a verified host receipt', code: 'juicefs_snapshot_delete_active' }, 409);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      wakeHost(admitted.hostId);
+      await audit(auth, 'juicefs_volume.checkpoint_delete', v.id, c, { operation_id: admitted.operation.id, snapshot_id: snapshotId });
+      return c.json(publicJuicefsOperation(admitted.operation), 202);
+    }
     const snapshotId = c.req.param('snapshotId');
     if (v.type === 'local') {
       const admitted = await beginLocalSnapshot(v.id, 'delete', snapshotId);
@@ -1023,7 +1926,151 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumes.id, c.req.param('id')),
       orgScope(auth, volumes),
     )).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'juicefs') {
+      try { validateGuestMountPath(body.mount_path); if (body.subpath) validateRelativePath(body.subpath); }
+      catch (error) { return sharedFileError(c, error); }
+      let idempotencyKey: string;
+      try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+      catch (error) { return juicefsLifecycleError(c, error)!; }
+      const attachmentId = stableJuicefsAttachmentId(v.orgId, idempotencyKey);
+      // New public attachments always begin at epoch 1.  The epoch is a host
+      // receipt fence, so it is part of both idempotency hashing and the
+      // command payload; a later relocation/checkpoint re-export mints a new
+      // value before any host work is sent.
+      const attachEpoch = 1;
+      const attachRequest = { attachmentId, volumeId: v.id, sandboxId: body.sandbox_id, mountPath: body.mount_path, subpath: body.subpath, mode: body.mode, volumeGeneration: v.generation, attachEpoch };
+      const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'attach', idempotencyKey, request: attachRequest }));
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+      if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+      const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+      if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) {
+        return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+      }
+      const admitted = await db.transaction(async (tx) => {
+        await lockJuicefsVolumeOrgInTransaction(tx, v.orgId);
+        const prior = await findJuicefsOperationReplay(tx, {
+          orgId: v.orgId, kind: 'attach', idempotencyKey,
+          request: attachRequest,
+        });
+        if (prior) return { kind: 'replay' as const, operation: prior };
+        // Do not retain a cancelled operation for a pre-dispatch admission
+        // rejection. Throwing rolls back the operation insert too, so an exact
+        // retry evaluates the same current precondition and returns the same
+        // 404/409 instead of an opaque 202 cancelled operation.
+        const reject = (kind: JuicefsAttachmentAdmissionError['kind']): never => {
+          throw new JuicefsAttachmentAdmissionError(kind);
+        };
+        // Lock the lifecycle authority before the sandbox. Delete/checkpoint
+        // admission takes org → volume, and an attachment must never be
+        // admitted from the tiny window where a create/restore/delete still
+        // has its host receipt in flight.
+        const locked = await tx.execute(sqlExpr`
+          SELECT id, driver, state, deleted_at, deletion_started_at,
+                 snapshotting_at, write_locked, juicefs_resize_operation_id, generation, size_gb,
+                 inode_quota, storage_config_fingerprint
+            FROM ${volumes} WHERE id = ${v.id} FOR UPDATE
+        `) as Array<{
+          id: string; driver: string | null; state: string; deleted_at: Date | null;
+          deletion_started_at: Date | null; snapshotting_at: Date | null;
+          write_locked: boolean; juicefs_resize_operation_id: string | null;
+          generation: number; size_gb: number;
+          // postgres.js returns raw bigint columns as decimal strings. This
+          // query intentionally uses execute() for the explicit lock, so the
+          // runtime type is wider than Drizzle's bigint(mode:'number') row.
+          inode_quota: number | string | null; storage_config_fingerprint: string | null;
+        }>;
+        const current = locked[0];
+        if (!current || current.deleted_at || current.driver !== 'juicefs') reject('deleted');
+        const currentInodeQuota = current.inode_quota === null ? null : Number(current.inode_quota);
+        if (currentInodeQuota !== null && (!Number.isSafeInteger(currentInodeQuota) || currentInodeQuota <= 0)) reject('lifecycle');
+        if (current.state !== 'available' || current.deletion_started_at
+          || current.generation !== v.generation || current.size_gb !== v.sizeGb
+          || currentInodeQuota !== v.inodeQuota
+          || current.storage_config_fingerprint !== namespaceFingerprint) reject('lifecycle');
+        // Attach payloads carry quota only as a host hydration/readback hint;
+        // the durable attachment identity is generation/epoch/path/mode. Do
+        // not race a current resize into a new export with a mixed quota view.
+        if (current.juicefs_resize_operation_id) reject('lifecycle');
+        const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+          or(eq(juicefsVolumeOperations.volumeId, v.id), eq(juicefsVolumeOperations.targetVolumeId, v.id)),
+          inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
+          inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+        )).limit(1).for('update');
+        if (activeIncoming.length) reject('lifecycle');
+        const lockedSandbox = await tx.execute(sqlExpr`
+          SELECT id, state, host_id, deleted_at FROM ${sandboxes}
+           WHERE id = ${body.sandbox_id} AND org_id = ${v.orgId} FOR UPDATE
+        `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
+        const sandboxRow = lockedSandbox[0];
+        if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || !sandboxRow.host_id) {
+          throw new JuicefsAttachmentAdmissionError('sandbox');
+        }
+        const sandboxHostId: string = sandboxRow.host_id;
+        const [host] = await tx.select({
+          juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+        }).from(hosts).where(and(eq(hosts.id, sandboxHostId), eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`)).limit(1);
+        if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) reject('host');
+        if (await sandboxVolumeCaptureInFlight(tx, body.sandbox_id)) reject('capture_busy');
+        // A checkpoint lease fences *all* attachment mutations, including RO
+        // exports.  A newly mounted reader during clone is still an attachment
+        // state transition that would make the barrier non-deterministic.
+        if (current.snapshotting_at || current.write_locked) reject('locked');
+        await assertJuicefsAttachLimitsInTransaction(tx, { orgId: v.orgId, volumeId: v.id, sandboxId: body.sandbox_id, mode: body.mode });
+        if (await sandboxVolumeMountPathCollision(tx, body.sandbox_id, body.mount_path)) reject('collision');
+        const replay = await getOrCreateJuicefsOperation(tx, {
+          orgId: v.orgId, kind: 'attach', idempotencyKey,
+          request: attachRequest,
+          expected: attachRequest,
+          volumeId: v.id, hostId: null,
+        });
+        if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
+        const [inserted] = await tx.insert(volumeAttachments).values({
+          id: attachmentId, volumeId: v.id, sandboxId: body.sandbox_id, hostId: sandboxHostId,
+          mountPath: body.mount_path, subpath: body.subpath, mode: body.mode, driver: 'juicefs', state: 'pending',
+        }).returning();
+        const commandId = await enqueueHostCommand({
+          hostId: sandboxHostId, sandboxId: body.sandbox_id, op: 'volume.juicefs_attach',
+          // Host derives every filesystem path from these stable IDs. Quota and
+          // generation let a second host verify/hydrate its local durable
+          // cache without a fan-out create or any storage coordinate.
+          payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: body.sandbox_id, mountPath: body.mount_path, subpath: body.subpath, mode: body.mode, quotaBytes: current.size_gb * JUICEFS_GIB, inodeQuota: currentInodeQuota, volumeGeneration: current.generation, attachEpoch, namespaceFingerprint, operationId: replay.row.id },
+        }, tx);
+        const [operation] = await tx.update(juicefsVolumeOperations).set({ attachmentId, hostId: sandboxHostId, commandId, state: 'dispatched', updatedAt: new Date() })
+          .where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+        const [attachment] = await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() })
+          .where(eq(volumeAttachments.id, attachmentId)).returning();
+        return { kind: 'ok' as const, operation: operation!, attachment: attachment ?? inserted!, hostId: sandboxHostId };
+      }).catch((error) => {
+        if (error instanceof JuicefsAttachmentAdmissionError) {
+          switch (error.kind) {
+            case 'sandbox': return { kind: 'sandbox' as const };
+            case 'host': return { kind: 'host' as const };
+            case 'capture_busy': return { kind: 'capture_busy' as const };
+            case 'deleted': return { kind: 'deleted' as const };
+            case 'locked': return { kind: 'locked' as const };
+            case 'lifecycle': return { kind: 'lifecycle' as const };
+            case 'collision': return { kind: 'collision' as const };
+          }
+        }
+        const response = juicefsLifecycleError(c, error);
+        if (response) return { kind: 'error' as const, response };
+        throw error;
+      });
+      if (admitted.kind === 'error') return admitted.response;
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      if (admitted.kind === 'sandbox') return c.json({ error: 'sandbox not running' }, 409);
+      if (admitted.kind === 'host') return c.json({ error: 'sandbox host lacks a fresh matching JuiceFS capability', code: 'juicefs_host_incompatible' }, 409);
+      if (admitted.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
+      if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
+      if (admitted.kind === 'locked') return c.json({ error: 'JuiceFS checkpoint, restore, or emergency write lock blocks this attachment', code: 'juicefs_write_locked' }, 409);
+      if (admitted.kind === 'lifecycle') return c.json({ error: 'wait for the active JuiceFS create, restore, or delete operation before attaching this volume', code: 'juicefs_volume_lifecycle_busy' }, 409);
+      if (admitted.kind === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
+      wakeHost(admitted.hostId);
+      await audit(auth, 'juicefs_volume.attach', v.id, c, { operation_id: admitted.operation.id, mode: body.mode });
+      return c.json({ ...publicVolumeAttachment(admitted.attachment), operation_id: admitted.operation.id }, 202);
+    }
     if (v.type === 'shared') {
       if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
       const sharedBody = body;
@@ -1253,6 +2300,60 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'juicefs') {
+      const body = z.object({ sandbox_id: z.string().min(1), mount_path: z.string().min(2) }).parse(await c.req.json().catch(() => ({})));
+      let idempotencyKey: string;
+      try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+      catch (error) { return juicefsLifecycleError(c, error)!; }
+      const detachRequest = { volumeId: v.id, sandboxId: body.sandbox_id, mountPath: body.mount_path };
+      let admitted: { kind: 'replay'; operation: typeof juicefsVolumeOperations.$inferSelect }
+        | { kind: 'missing' }
+        | { kind: 'locked' }
+        | { kind: 'host' }
+        | { kind: 'ok'; operation: typeof juicefsVolumeOperations.$inferSelect; hostId: string };
+      try {
+        const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'detach', idempotencyKey, request: detachRequest }));
+        if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+        if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+        // Disablement stops new attachment admission, never a tenant's ability
+        // to flush/detach an already-owned writer.
+        const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+        if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+        admitted = await db.transaction(async (tx) => {
+          // Keep checkpoint's lock order (org → volume → attachment). A public
+          // detach is an attachment mutation, so it must not race the durable
+          // checkpoint lease that is deciding which pre-existing writer to
+          // flush/requeue.
+          await lockJuicefsVolumeOrgInTransaction(tx, v.orgId);
+          const prior = await findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'detach', idempotencyKey, request: detachRequest });
+          if (prior) return { kind: 'replay' as const, operation: prior };
+          const [lockedVolume] = await tx.select().from(volumes).where(and(eq(volumes.id, v.id), eq(volumes.orgId, v.orgId), eq(volumes.driver, 'juicefs'))).limit(1).for('update');
+          if (!lockedVolume || lockedVolume.deletedAt) return { kind: 'missing' as const };
+          if (lockedVolume.writeLocked || lockedVolume.snapshottingAt) return { kind: 'locked' as const };
+          const [a] = await tx.select().from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.sandboxId, body.sandbox_id), eq(volumeAttachments.mountPath, body.mount_path), eq(volumeAttachments.driver, 'juicefs'), isNull(volumeAttachments.detachedAt))).limit(1).for('update');
+          if (!a || !a.hostId || a.state !== 'attached') return { kind: 'missing' as const };
+          const [host] = await tx.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint }).from(hosts).where(and(eq(hosts.id, a.hostId), eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).limit(1);
+          if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return { kind: 'host' as const };
+          const replay = await getOrCreateJuicefsOperation(tx, { orgId: v.orgId, kind: 'detach', idempotencyKey, request: detachRequest, expected: { ...detachRequest, attachmentId: a.id, volumeGeneration: v.generation, attachEpoch: a.attachEpoch }, volumeId: v.id, attachmentId: a.id, hostId: host.id });
+          if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
+          const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: a.sandboxId, op: 'volume.juicefs_detach', payload: { attachmentId: a.id, volumeId: v.id, organizationId: v.orgId, sandboxId: a.sandboxId, mountPath: a.mountPath, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, attachEpoch: a.attachEpoch, namespaceFingerprint, operationId: replay.row.id } }, tx);
+          const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+          await tx.update(volumeAttachments).set({ state: 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, a.id), eq(volumeAttachments.state, 'attached'), isNull(volumeAttachments.detachedAt)));
+          return { kind: 'ok' as const, operation: operation!, hostId: host.id };
+        });
+      } catch (error) {
+        const r = juicefsLifecycleError(c, error);
+        if (r) return r;
+        throw error;
+      }
+      if (admitted.kind === 'missing') return c.json({ error: 'JuiceFS attachment is not attached', code: 'juicefs_attachment_not_attached' }, 409);
+      if (admitted.kind === 'locked') return c.json({ error: 'JuiceFS checkpoint, restore, or emergency write lock blocks this attachment mutation', code: 'juicefs_write_locked' }, 409);
+      if (admitted.kind === 'host') return c.json({ error: 'attachment host lacks a fresh matching JuiceFS capability', code: 'juicefs_host_incompatible' }, 409);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      wakeHost(admitted.hostId);
+      await audit(auth, 'juicefs_volume.detach', v.id, c, { operation_id: admitted.operation.id });
+      return c.json(publicJuicefsOperation(admitted.operation), 202);
+    }
     if (v.type === 'shared') {
       const body = z.object({ sandbox_id: z.string().min(1), mount_path: z.string().min(2) }).parse(await c.req.json().catch(() => ({})));
       const detachment = await db.transaction(async (tx) => {
@@ -1382,7 +2483,102 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumes.id, id),
       orgScope(auth, volumes),
     )).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!v) return c.json({ error: 'not found' }, 404);
+    if (volumeDriver(v) === 'juicefs') {
+      let idempotencyKey: string;
+      try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+      catch (error) { return juicefsLifecycleError(c, error)!; }
+      const deleteRequest = { volumeId: v.id, volumeGeneration: v.generation };
+      let admitted: { kind: 'replay'; operation: typeof juicefsVolumeOperations.$inferSelect }
+        | { kind: 'missing' }
+        | { kind: 'lifecycle_busy' }
+        | { kind: 'blocked' }
+        | { kind: 'ok'; operation: typeof juicefsVolumeOperations.$inferSelect; hostId: string };
+      try {
+        const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'delete', idempotencyKey, request: deleteRequest }));
+        if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+        if (v.deletedAt) return c.json({ error: 'not found' }, 404);
+        // This destructive cleanup remains available after admission is
+        // disabled; its host/fingerprint and empty-volume fences still apply.
+        const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+        if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+        const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+        if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+        admitted = await db.transaction(async (tx) => {
+          // Checkpoint admission takes this exact advisory lock before it locks
+          // the volume row. Keep delete in the same order so delete/checkpoint
+          // cannot each observe a pre-transition state and both dispatch.
+          await lockJuicefsVolumeOrgInTransaction(tx, v.orgId);
+          const prior = await findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'delete', idempotencyKey, request: deleteRequest });
+          if (prior) return { kind: 'replay' as const, operation: prior };
+          const [locked] = await tx.select().from(volumes).where(eq(volumes.id, v.id)).limit(1).for('update');
+          if (!locked || locked.deletedAt || locked.driver !== 'juicefs') return { kind: 'missing' as const };
+          // `failed` is intentionally retained as an operator-cleanup state:
+          // a fresh delete still requires the host's positive absence receipt.
+          // Pending/restoring/deleting rows are owned by another lifecycle
+          // operation and must remain fenced until that operation resolves.
+          if (!['available', 'failed'].includes(locked.state) || locked.deletionStartedAt || locked.generation !== v.generation) {
+            return { kind: 'lifecycle_busy' as const };
+          }
+          const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+            or(eq(juicefsVolumeOperations.volumeId, v.id), eq(juicefsVolumeOperations.targetVolumeId, v.id)),
+            inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
+            inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+          )).limit(1).for('update');
+          if (activeIncoming.length) return { kind: 'lifecycle_busy' as const };
+          const live = await tx.select({ id: volumeAttachments.id }).from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.driver, 'juicefs'), isNull(volumeAttachments.detachedAt))).limit(1);
+          const snapshots = await tx.select({ id: volumeSnapshots.id }).from(volumeSnapshots).where(and(eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs'), isNull(volumeSnapshots.deletedAt))).limit(1);
+          // A retained branch still owns hidden Git state and may later be
+          // inspected/merged. Do not release the volume namespace or quota
+          // while any live/retained workspace references it.
+          const gitWorkspaces = await tx.select({ id: juicefsGitWorkspaces.id }).from(juicefsGitWorkspaces).where(and(eq(juicefsGitWorkspaces.volumeId, v.id), isNull(juicefsGitWorkspaces.deletedAt))).limit(1);
+          if (live.length || snapshots.length || gitWorkspaces.length || locked.snapshottingAt || locked.writeLocked
+            || locked.juicefsResizeOperationId || locked.juicefsUsageOperationId) {
+            return { kind: 'blocked' as const };
+          }
+          // Validate destructive preconditions before materializing the durable
+          // operation. A retry with the same key then has the identical 409
+          // while the volume is non-empty; only an actually dispatchable delete
+          // gets a replayable operation/host receipt fence.
+          // Claim the volume before materializing a host command. If the
+          // compare-and-set loses to an old writer, this transaction has no
+          // operation/command to strand or replay as an accepted delete.
+          const deleting = await tx.update(volumes).set({ state: 'deleting', deletionStartedAt: new Date(), deletionError: null }).where(and(
+            eq(volumes.id, v.id), eq(volumes.driver, 'juicefs'), eq(volumes.state, locked.state),
+            eq(volumes.generation, v.generation), isNull(volumes.deletionStartedAt), isNull(volumes.deletedAt),
+          )).returning({ id: volumes.id });
+          if (!deleting.length) return { kind: 'lifecycle_busy' as const };
+          const replay = await getOrCreateJuicefsOperation(tx, {
+            orgId: v.orgId, kind: 'delete', idempotencyKey, request: deleteRequest,
+            // A failed create/restore may be explicitly cleaned up. Remember
+            // that prior state so a proven host-delete failure does not turn the
+            // row into a misleading available live volume.
+            expected: { ...deleteRequest, priorState: locked.state },
+            volumeId: v.id, hostId: host.id,
+          });
+          if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
+          // The durable delete-operation row is also the exclusive delete lease.
+          // It is minted here, inside the transaction that holds the org
+          // advisory lock and has just compare-and-set the volume into
+          // `deleting`, exactly as a checkpoint mints its lease. The host
+          // refuses a destructive delete that does not carry it.
+          const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_delete', payload: { volumeId: v.id, organizationId: v.orgId, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, namespaceFingerprint, deleteLeaseId: replay.row.id, operationId: replay.row.id } }, tx);
+          const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+          return { kind: 'ok' as const, operation: operation!, hostId: host.id };
+        });
+      } catch (error) {
+        const r = juicefsLifecycleError(c, error);
+        if (r) return r;
+        throw error;
+      }
+      if (admitted.kind === 'missing') return c.json({ error: 'not found' }, 404);
+      if (admitted.kind === 'lifecycle_busy') return c.json({ error: 'wait for the active JuiceFS lifecycle operation before deleting this volume', code: 'juicefs_volume_lifecycle_busy' }, 409);
+      if (admitted.kind === 'blocked') return c.json({ error: 'delete JuiceFS attachments and checkpoints before deleting the volume', code: 'juicefs_volume_not_empty' }, 409);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      wakeHost(admitted.hostId);
+      await audit(auth, 'juicefs_volume.delete_requested', v.id, c, { operation_id: admitted.operation.id });
+      return c.json(publicJuicefsOperation(admitted.operation), 202);
+    }
     if (v.type === 'shared') {
       // Shared attachments are a separate, many-to-one table; the legacy
       // attached_to projection is intentionally always null for them.
@@ -1558,7 +2754,7 @@ async function beginLocalSnapshot(
         sizeGb: volume.size_gb ?? 0,
       });
       await tx.insert(volumeSnapshots).values({
-        id: snapshotId, volumeId, orgId: volume.org_id, type: 'local', state: 'creating',
+        id: snapshotId, volumeId, orgId: volume.org_id, type: 'local', driver: 'local', state: 'creating',
         hostId: volume.host_id, sizeGb: volume.size_gb ?? 0,
       });
     }
@@ -1683,6 +2879,7 @@ async function beginSharedSnapshot(
       volumeId,
       orgId: volume.org_id,
       type: 'shared',
+      driver: 'object_fuse',
       state: 'creating',
     });
     return { status: 'ok', runId, takeover };
@@ -1891,6 +3088,11 @@ async function sharedStorageFor(c: any): Promise<Response | { volume: typeof vol
     orgScope(auth, volumes),
   )).limit(1);
   if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
+  if (volumeDriver(volume) === 'juicefs') {
+    // JuiceFS is intentionally attach-only: no direct object API may bypass
+    // its per-volume mount confinement or translate a pathname to an S3 key.
+    return c.json({ error: 'direct file APIs are unavailable for JuiceFS volumes', code: 'juicefs_direct_file_api_unavailable' }, 409);
+  }
   if (!sharedVolumesEnabled(volume.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
   if (volume.type !== 'shared') return c.json({ error: 'direct file APIs require a shared volume' }, 409);
   const storageConfigFingerprint = configuredSharedVolumeFingerprint();

@@ -2159,6 +2159,11 @@ func publishSecretsCapability() error {
 		"casTrashV": cas.TrashWireVersion,
 	}
 	sharedCapabilityReason := addSharedVolumeCapability(body)
+	// juicefs_volume_v is replaced from the beat with absent⇒0 exactly like
+	// cas_trash_v above, so omitting it here retracted the capability on every
+	// secret republish and silently dropped this host out of JuiceFS
+	// scheduling until the next 5 s beat re-advertised it.
+	addJuiceFSVolumeCapability(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		return err
 	}

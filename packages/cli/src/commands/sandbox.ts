@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -38,6 +38,8 @@ const COLS: Column[] = [
   { key: 'state', get: (r) => stateColor(String(r.state ?? '-')) },
   { key: 'template', get: (r) => r.templateName || r.template_name || r.template || '-' },
   { key: 'region', get: (r) => r.region || '-' },
+  // Only a non-default runtime is worth a cell: every sandbox was a microVM before runtimes existed.
+  { key: 'runtime', get: (r) => (r.runtime && r.runtime !== 'microvm') ? r.runtime : paint.dim('-') },
   { key: 'age', header: 'age', get: (r) => AGE(r.createdAt || r.created_at) },
 ];
 
@@ -115,6 +117,8 @@ const list = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     state: { type: 'string', description: 'Filter by state (running, stopped, …)' },
+    runtime: { type: 'string', description: 'Filter by runtime (microvm, cell, …)' },
+    worker: { type: 'string', description: "Filter by a cell's Worker (folder under the org prefix)" },
     parent: { type: 'string', description: 'Only children of this sandbox' },
     roots: { type: 'boolean', description: 'Only top-level sandboxes (no parent)' },
     limit: { type: 'string', description: 'Max rows (default 50)' },
@@ -122,6 +126,8 @@ const list = defineCommand({
   run: handler(async (ctx, args) => {
     const q: Record<string, unknown> = { paginated: 'true', limit: args.limit || '50' };
     if (args.state) q.state = args.state;
+    if (args.runtime) q.runtime = args.runtime;
+    if (args.worker) q.worker = args.worker;
     // --roots and --parent are the same server-side filter; 'none' is the
     // sentinel the API takes for "no parent".
     if (args.roots) q.parent_id = 'none';
@@ -158,6 +164,8 @@ const create = defineCommand({
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
     region: { type: 'string', description: 'Region' },
+    runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
+    worker: { type: 'string', description: "A cell's Worker: its folder under the org's storage prefix. Only with --runtime cell" },
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
@@ -183,6 +191,8 @@ const create = defineCommand({
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
+    if (args.runtime) body.runtime = args.runtime;
+    if (args.worker) body.worker = args.worker;
     if (args.parent) body.parent_id = args.parent;
     if (args.env) {
       const env: Record<string, string> = {};
@@ -331,7 +341,8 @@ const unexpose = defineCommand({
   meta: { name: 'unexpose', description: 'Remove a port exposure (kills every token minted for it).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
-    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${args.port}`);
+    const port = portSegment(args.port);
+    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${port}`);
     note(ctx, paint.green('✓') + ` unexposed port ${args.port} on ${args.id}`);
   }),
 });
@@ -367,12 +378,14 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, id, path] = d;
+      const [, rawId, path] = d;
+      const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
       await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
-      const [, id, path] = s!;
+      const [, rawId, path] = s!;
+      const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
       try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}

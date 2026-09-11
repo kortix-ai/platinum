@@ -170,8 +170,23 @@ dbTest('an unfrozen-capture refusal records benign severity but STILL retries', 
   const [row] = (await cmdRows()) as any[];
   expect(row.id).not.toBe(cmdId);       // retried under a fresh id
   expect(row.status).toBe('pending');
-  const [ev] = await pg!`SELECT kind, severity FROM host_events WHERE host_id = ${hostId} ORDER BY ts DESC LIMIT 1`;
-  expect((ev as any).kind).toBe('cmd_failed_benign');
+  // The retry path records its OWN event for every op now (kind 'cmd_retry',
+  // severity 'warn'), so that is the row this completion produces — the
+  // post-transaction cmd_failed_benign writer is never reached on a retry,
+  // which returns early. This assertion used to read `ORDER BY ts DESC LIMIT 1`
+  // across the host and, because a non-build retry recorded nothing at all, was
+  // silently matching the PREVIOUS test's cmd_failed_benign row. The load-
+  // bearing half is unchanged and is what the test is named for: warn, so it
+  // never pages (hostEvents.shouldCapture gates capture on 'error').
+  // recordHostEvent is fire-and-forget by design, so poll for the row.
+  let ev: any;
+  for (let i = 0; i < 40 && !ev; i++) {
+    [ev] = await pg!`SELECT kind, severity FROM host_events
+                      WHERE host_id = ${hostId} AND kind = 'cmd_retry'
+                      ORDER BY ts DESC LIMIT 1` as any[];
+    if (!ev) await new Promise((r) => setTimeout(r, 25));
+  }
+  expect((ev as any).kind).toBe('cmd_retry');
   expect((ev as any).severity).toBe('warn');
 });
 

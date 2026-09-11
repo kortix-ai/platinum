@@ -12,6 +12,7 @@ import {
   MAX_SAMPLE_SECS, num, boundedSecs, computeSampleSecs,
   meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
   meterCpuMicros, meterRamMicros, meterStorageMicros, microsForClass,
+  MAX_SAMPLE_REQUESTS, meterRequestDelta, meterRequestMicros,
   type SamplePrices, type MeterShape,
 } from './billingMeter';
 
@@ -53,11 +54,11 @@ const SHAPES: MeterShape[] = [
 ];
 
 const PRICES: SamplePrices[] = [
-  { cpu: 14, ram: 4, storage: 110 },
-  { cpu: 10, ram: 4, storage: 100 },
-  { cpu: 0, ram: 0, storage: 0 },
-  { cpu: 1, ram: 1, storage: 1 },
-  { cpu: 999983, ram: 7919, storage: 104729 },  // primes, to catch reordered arithmetic
+  { cpu: 14, ram: 4, storage: 110, requests: 0 },
+  { cpu: 10, ram: 4, storage: 100, requests: 0 },
+  { cpu: 0, ram: 0, storage: 0, requests: 0 },
+  { cpu: 1, ram: 1, storage: 1, requests: 0 },
+  { cpu: 999983, ram: 7919, storage: 104729, requests: 0 },  // primes, to catch reordered arithmetic
 ];
 
 // Every second-count with a branch in the old code, plus the boundaries.
@@ -147,7 +148,7 @@ test('non-finite inputs never produce NaN money', () => {
 // The /3600 is the single most expensive thing to forget: omitting it overstates
 // storage revenue by exactly 3600x.
 test('microsForClass applies the storage divisor and only to storage', () => {
-  const p: SamplePrices = { cpu: 14, ram: 4, storage: 110 };
+  const p: SamplePrices = { cpu: 14, ram: 4, storage: 110, requests: 0 };
   expect(microsForClass('cpu', 100, p)).toBe(100 * 14);
   expect(microsForClass('ram_gib', 100, p)).toBe(100 * 4);
   expect(microsForClass('storage', 3600, p)).toBe(110);          // one GiB-hour
@@ -157,7 +158,68 @@ test('microsForClass applies the storage divisor and only to storage', () => {
 // 'ram_mb' is the legacy class that trips a x10 branch in the readers. New code
 // must never emit it, and a silent 0 or a silent x10 would both be money bugs.
 test('the legacy ram_mb class is refused, not guessed', () => {
-  const p: SamplePrices = { cpu: 1, ram: 1, storage: 1 };
+  const p: SamplePrices = { cpu: 1, ram: 1, storage: 1, requests: 0 };
   expect(() => microsForClass('ram_mb', 100, p)).toThrow(/ram_mb/);
   expect(() => microsForClass('', 1, p)).toThrow();
+});
+
+// ── requests: a cumulative counter, not a rate ──────────────────────────────
+// Every other unit here is a rate over an interval, so the quantity is derived
+// from TIME. Requests are a counter that lives in the cell and only ever goes
+// up — until the cell is destroyed and recreated, when it starts again at zero.
+// That reset is the whole risk: `now - prev` is NEGATIVE across it, and a
+// negative row is a credit. A sandbox that restarts often would be paid to serve
+// traffic.
+test('requests: a normal reading bills the difference', () => {
+  expect(meterRequestDelta(100, 175)).toBe(75);
+  expect(meterRequestDelta(0, 5)).toBe(5);
+});
+
+test('requests: a counter that RESET bills the new reading, never a negative', () => {
+  // 1000 -> 5 is a cell that was destroyed and recreated. Those 5 requests
+  // happened and nothing has been billed for them.
+  expect(meterRequestDelta(1000, 5)).toBe(5);
+  // The property that matters, over the whole space: never below zero.
+  for (let prev = 0; prev < 200; prev += 7) {
+    for (let now = 0; now < 200; now += 3) {
+      expect(meterRequestDelta(prev, now)).toBeGreaterThanOrEqual(0);
+    }
+  }
+});
+
+test('requests: a first reading with no previous sample bills the whole count', () => {
+  expect(meterRequestDelta(null, 42)).toBe(42);
+  expect(meterRequestDelta(undefined, 42)).toBe(42);
+});
+
+test('requests: an unchanged counter bills nothing, so a quiet cell is free', () => {
+  expect(meterRequestDelta(500, 500)).toBe(0);
+  expect(meterRequestDelta(null, 0)).toBe(0);
+  expect(meterRequestDelta(10, null)).toBe(0);
+});
+
+test('requests: a nonsense counter is capped rather than charged', () => {
+  expect(meterRequestDelta(0, Number.MAX_SAFE_INTEGER)).toBe(MAX_SAMPLE_REQUESTS);
+  expect(meterRequestDelta(null, 1e15)).toBe(MAX_SAMPLE_REQUESTS);
+  // NaN and Infinity are broken readings, not quantities. Both bill ZERO rather
+  // than the cap: num() rejects anything non-finite by the same rule that keeps
+  // a NaN price from becoming NaN money, and the cap is for a number that is
+  // merely absurd. A test asserting the cap here was wrong about its own code —
+  // billing nothing for a broken reading is the safer answer and the real one.
+  expect(meterRequestDelta(0, NaN)).toBe(0);
+  expect(meterRequestDelta(0, Infinity)).toBe(0);
+  expect(meterRequestDelta(0, 'not a number')).toBe(0);
+});
+
+test('requests: fractional readings are floored, never rounded up into money', () => {
+  expect(meterRequestDelta(0, 9.99)).toBe(9);
+  expect(meterRequestDelta(1.9, 10.9)).toBe(9);
+});
+
+test('requests price is per request — microsForClass must not apply the storage /3600', () => {
+  const prices: SamplePrices = { cpu: 10, ram: 4, storage: 90, requests: 7 };
+  expect(microsForClass('requests', 100, prices)).toBe(700);
+  expect(meterRequestMicros(100, prices)).toBe(700);
+  // The distinction that costs 3600x if it is ever collapsed.
+  expect(microsForClass('requests', 3600, prices)).not.toBe(microsForClass('storage', 3600, prices));
 });

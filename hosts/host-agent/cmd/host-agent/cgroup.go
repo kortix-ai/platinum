@@ -227,7 +227,14 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
-		return exec.Command(chBinary, chArgs...)
+		cmd := exec.Command(chBinary, chArgs...)
+		// The host-agent itself loads the root-only JuiceFS carrier.  Cloud
+		// Hypervisor inherits its environment by default, so leaving Env nil
+		// would make metadata/S3 credentials readable through the guest VMM.
+		// Keep only the benign process locale/path allowlist used by the other
+		// sandbox child launchers.
+		cmd.Env = sharedVolumeProcessEnv()
+		return cmd
 	}
 	weight := cpu * 100
 	if weight < 100 {
@@ -259,7 +266,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
 	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
 	args := append(wrap, chArgs...)
-	return exec.Command("systemd-run", args...)
+	cmd := exec.Command("systemd-run", args...)
+	cmd.Env = sharedVolumeProcessEnv()
+	return cmd
 }
 
 // vmScopeArgs returns the systemd-run --scope arguments (unit + slice + all cgroup
@@ -406,7 +415,9 @@ func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath
 		vfsdArgs = append(vfsdArgs, "--posix-acl")
 	}
 	if !requireScope && !useSystemdRun() {
-		return exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
+		cmd := exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
+		cmd.Env = sharedVolumeProcessEnv()
+		return cmd
 	}
 	// Per-launch unique unit name (same nanosecond-suffix rationale as launchCH:
 	// systemd frees a scope's unit name a few seconds AFTER the process exits, so
@@ -433,5 +444,7 @@ func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath
 	}
 	args = append(args, "--", "/usr/local/bin/virtiofsd")
 	args = append(args, vfsdArgs...)
-	return exec.Command("systemd-run", args...)
+	cmd := exec.Command("systemd-run", args...)
+	cmd.Env = sharedVolumeProcessEnv()
+	return cmd
 }

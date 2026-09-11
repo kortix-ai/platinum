@@ -18,6 +18,32 @@ export const GLOBAL_ARGS = {
   debug: { type: 'boolean', description: 'Log HTTP to stderr' },
 } as const;
 
+const STABLE_RESOURCE_ID = /^[A-Za-z0-9_-]+$/;
+const PORCELAIN_RESOURCE_ARGS = ['id', 'snapshot', 'delivery', 'project', 'workspace', 'sandbox'] as const;
+
+/** Validate an opaque API resource id before it is interpolated into a route. */
+export function resourceIdSegment(value: unknown, label = 'resource id'): string {
+  const id = String(value ?? '');
+  if (id.length < 1 || id.length > 128 || !STABLE_RESOURCE_ID.test(id)) {
+    throw new CliError(`${label} must be 1-128 characters using only letters, numbers, underscore, or hyphen`);
+  }
+  return id;
+}
+
+export function portSegment(value: unknown): string {
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+    throw new CliError('port must be an integer from 1 through 65535');
+  }
+  return String(port);
+}
+
+export function validatePorcelainResourceArgs(args: Record<string, unknown>): void {
+  for (const key of PORCELAIN_RESOURCE_ARGS) {
+    if (args[key] !== undefined) resourceIdSegment(args[key], key.replaceAll('-', ' ') + ' id');
+  }
+}
+
 export function fail(e: unknown): never {
   if (e instanceof CliError) {
     process.stderr.write(paint.red('✗ ') + e.message + '\n');
@@ -42,10 +68,11 @@ export function fail(e: unknown): never {
 // throw through fail() so errors are consistent + exit non-zero.
 export function handler(
   fn: (ctx: Ctx, args: any) => unknown | Promise<unknown>,
-  opts: { auth?: boolean } = {},
+  opts: { auth?: boolean; resourceIds?: boolean } = {},
 ) {
   return async (c: { args: any }) => {
     try {
+      if (opts.resourceIds !== false) validatePorcelainResourceArgs(c.args);
       const ctx = resolveCtx(pickGlobalFrom(c.args), opts.auth !== false);
       await fn(ctx, c.args);
     } catch (e) { fail(e); }

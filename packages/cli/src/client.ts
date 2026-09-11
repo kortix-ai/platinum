@@ -10,7 +10,14 @@ export class ApiError extends Error {
   }
 }
 
-export interface RequestOpts { query?: Record<string, unknown>; body?: unknown; raw?: boolean | 'buffer' | 'response' }
+export interface RequestOpts {
+  query?: Record<string, unknown>;
+  body?: unknown;
+  raw?: boolean | 'buffer' | 'response';
+  /** Deliberately narrow: porcelain commands may pass the lifecycle replay
+   * key, but users cannot override auth/routing/framing headers. */
+  headers?: Record<string, string | undefined>;
+}
 
 export interface Client {
   apiUrl: string;
@@ -28,6 +35,19 @@ export interface Client {
 }
 
 const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
+const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key']);
+
+function safeHeaders(input?: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(input ?? {})) {
+    if (value === undefined) continue;
+    const normalized = name.toLowerCase();
+    if (!SAFE_CUSTOM_HEADERS.has(normalized)) throw new Error(`unsafe custom request header: ${name}`);
+    if (!value.trim() || value.length > 128 || /[\r\n]/.test(value)) throw new Error(`invalid ${name} header`);
+    out[normalized] = value;
+  }
+  return out;
+}
 
 export function makeClient(opts: { apiUrl: string; token?: string; debug?: boolean; fetch?: typeof fetch }): Client {
   const base = opts.apiUrl.replace(/\/+$/, '');
@@ -38,6 +58,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+    Object.assign(headers, safeHeaders(o.headers));
 
     // Body: raw bytes go up as octet-stream (file uploads); everything else JSON.
     let bodyInit: any;

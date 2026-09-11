@@ -166,7 +166,9 @@ dbTest('a purchase grant is filed under the PaymentIntent, and a full refund rev
   const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
 
   // The identity fix itself: the grant is reachable by the id a refund carries.
-  const grant = await ledgerRow(org, `evt:${(await pg!`SELECT stripe_event_id FROM credit_ledger WHERE org_id = ${org} AND type = 'purchase'`)[0].stripe_event_id}`);
+  const grant = (await pg!`SELECT amount_micros, type, external_ref, metadata
+                            FROM credit_ledger WHERE org_id = ${org} AND type = 'purchase'
+                              AND idempotency_key = ${`purchase:checkout:${sessionId}`}`)[0] ?? null;
   expect(grant.external_ref).toBe(piId);
   expect(grant.metadata.checkout_session).toBe(sessionId);
   expect(Number(grant.amount_micros)).toBe(600_000_000);

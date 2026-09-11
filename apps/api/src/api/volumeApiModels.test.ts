@@ -19,9 +19,10 @@ test('Volume API models use canonical snake_case and never expose backing paths'
     deletionError: 'storage temporarily unavailable',
   });
   expect(body).toEqual({
-    id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available',
+    id: 'vol_1', name: 'project-data', type: 'shared', driver: 'object_fuse', size_gb: 20, state: 'available',
     host_id: null, mount_path: '/mnt/project', attachment_count: 2, attachments: [],
-    usage_bytes: 42, object_count: 3, usage_updated_at: '2026-08-24T00:00:00.000Z',
+    usage_bytes: 42, inode_quota: null, usage_inodes: 0, usage_drift_bytes: 0, usage_drift_inodes: 0,
+    usage_reconciled_at: null, generation: 1, write_locked: false, object_count: 3, usage_updated_at: '2026-08-24T00:00:00.000Z',
     created_at: '2026-08-23T00:00:00.000Z', deleted_at: null,
     deletion_started_at: '2026-08-24T01:00:00.000Z', deletion_completed_at: null,
     deletion_error: 'storage temporarily unavailable',
@@ -45,9 +46,11 @@ test('Volume snapshot list projection is snake_case and strips tenant internals'
     error: null, createdAt: new Date('2026-08-24T00:00:00Z'), completedAt: new Date('2026-08-24T00:01:00Z'), deletedAt: null,
   });
   expect(body).toEqual({
-    id: 'vsnap_1', volume_id: 'vol_1', type: 'shared', state: 'ready',
+    id: 'vsnap_1', volume_id: 'vol_1', type: 'shared', driver: 'object_fuse', state: 'ready',
     manifest_key: 'isolated/snapshots/vsnap_1/manifest.json', object_count: 2, size_bytes: 7,
-    error: null, created_at: '2026-08-24T00:00:00.000Z', completed_at: '2026-08-24T00:01:00.000Z',
+    logical_bytes: 0, inode_count: 0,
+    error: null, source_generation: null, restore_volume_id: null, retention_until: null,
+    created_at: '2026-08-24T00:00:00.000Z', completed_at: '2026-08-24T00:01:00.000Z',
   });
   expect(body).not.toHaveProperty('orgId');
   expect(body).not.toHaveProperty('deletedAt');
@@ -56,10 +59,11 @@ test('Volume snapshot list projection is snake_case and strips tenant internals'
 test('attachment and direct file models match documented response fields', () => {
   expect(publicVolumeAttachment({
     id: 'att_1', volumeId: 'vol_1', sandboxId: 'sbx_1', hostId: 'host_1',
-    mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro', state: 'attached',
+    mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro', attachEpoch: 7, state: 'attached',
     error: null, attachedAt: new Date('2026-08-24T00:00:00Z'), detachedAt: null,
     createdAt: new Date('2026-08-23T00:00:00Z'), updatedAt: new Date('2026-08-24T00:00:00Z'),
-  })).toMatchObject({ volume_id: 'vol_1', sandbox_id: 'sbx_1', host_id: 'host_1', mount_path: '/mnt/project', attached_at: '2026-08-24T00:00:00.000Z' });
+  })).toMatchObject({ volume_id: 'vol_1', sandbox_id: 'sbx_1', host_id: 'host_1', mount_path: '/mnt/project', attach_epoch: 7, attached_at: '2026-08-24T00:00:00.000Z' });
+  expect(publicVolumeAttachment({ id: 'att_legacy', volumeId: 'vol_1', sandboxId: 'sbx_1', mountPath: '/mnt/project', subpath: '', mode: 'rw', state: 'attached' }).attach_epoch).toBe(0);
 
   expect(publicSharedVolumeFileEntry({ path: 'weights/model.bin', type: 'file', size: 7, etag: 'etag', lastModified: '2026-08-24T00:00:00Z' }))
     .toEqual({ path: 'weights/model.bin', name: 'model.bin', type: 'file', size_bytes: 7, etag: 'etag', last_modified: '2026-08-24T00:00:00Z' });

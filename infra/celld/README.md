@@ -23,6 +23,39 @@ built a template named `pt-celld`. That is a gate by accident.
 measured, but measured in containers, network namespaces and integration tests.
 Turn the flag on per environment only after it has run on a host.
 
+## A cell needs tier t1 or better
+
+`pt-celld` ships `default_ram_mb: 4096`, and `overSpecCap()` in
+`api/sandboxes.ts` checks the FINAL resolved spec — its own comment says it
+"closes the 'omit the spec and inherit a big template default' path". The free
+tier's per-sandbox ceiling is **2048 MB**.
+
+So a free-tier org that creates a cell without naming resources inherits 4096,
+exceeds the cap, and is refused. The refusal names `ram_mb` and a number. It
+says nothing about tiers, nothing about the cell runtime, and nothing about the
+template the value came from — the first person to hit it has no thread to pull,
+which is why it is written down here.
+
+| tier | max RAM/sandbox | can create a cell |
+|---|---:|---|
+| free | 2048 | **no** |
+| t1 | 4096 | yes (exactly — the check refuses on `>`) |
+| t2+ | 16384+ | yes |
+
+**The 4 GB is not padding.** celld caps residency off the fd limit,
+`celld-boot.sh` sets `nofile 8192` (~1024 cells), and 4096/1024 is ~4 MB per
+cell. Measured at idle on dev a node is ~30 MB RSS, so the default is headroom
+for a LOADED node rather than waste. It is the right number; it simply sits
+above the free ceiling.
+
+A free-tier org CAN still run one by naming `ram_mb` explicitly at or under
+2048 — at the cost of proportionally fewer resident cells. Nothing enforces a
+floor, so that is a real option rather than a workaround.
+
+`cellStorage.test.ts` pins the relationship, not the numbers in isolation: move
+the template default or the tier table and the test names the tier a cell now
+needs.
+
 ## Turning it on for an environment
 
 The two things this runtime still needs — a real celld through the real gateway
@@ -249,37 +282,111 @@ What it is NOT is a rolling one. Because the two versions cannot share a fleet,
 — a host-at-a-time roll would produce exactly the mixed fleet the release notes
 forbid. Plan it as a stop, upgrade, start; see RUNBOOK.md.
 
-## A cell is not automatically recovered after host loss
+## Host-loss recovery for a cell is a fresh boot, not a restore
 
-The reconciler's host-loss and failed-start recovery paths relocate a sandbox
-and restore it from its backup. They select on
-`backup_s3_key IS NOT NULL AND last_backup_at IS NOT NULL`, and a cell now has
-neither, because the automatic backup sweep is restricted to runtimes that
-declare the `snapshot` capability.
+`restorePhantomReaped` walks a reaped sandbox back by restoring its BACKUP
+IMAGE, and requires `backup_s3_key IS NOT NULL`. A cell never has one — the
+backup sweep is restricted to runtimes that declare `snapshot` — so for a while
+a cell whose host died was simply never a candidate, and stayed down until
+someone recreated it by hand.
 
-**This is a trade-off, made deliberately, and it is worth stating both halves.**
+Restoring an image would have been the wrong repair regardless. A cell's rootfs
+is a cache; everything that matters is already replicated to `orgs/<org>/`. The
+right recovery is to boot the template again on another host and let celld read
+its own state back out of the bucket.
 
-Excluding cells from the backup sweep is right on its own terms: a cell
-declares `snapshot: false`, the API refuses `/snapshots` and `/archive` on
-exactly that declaration, and the rootfs image duplicates state LTX already
-replicates to `orgs/<org>/` — hourly, per sandbox. An automatic VM-image backup
-is that capability model being contradicted by a cron.
+`recreateHostManagedReaped` does exactly that, for every runtime where
+`storageIsHostManaged` — the same predicate, so a runtime cannot be in one set
+and not the other by an editing slip.
 
-But it costs something that was previously working by accident: with backups,
-a cell whose host died WAS relocated and restored automatically. Without them
-it is skipped, and the sandbox stays down until someone creates a new one. The
-DATA is not the thing at risk — it is in the bucket, minus the measured
-1.5–16% RPO of an unreplicated tail — the SANDBOX is.
+It is a SEPARATE function rather than a branch inside `restorePhantomReaped`,
+deliberately. That one carries the Shared Volume manifest machinery — admission,
+supersession, manifest equality — which exists to keep a restored image
+consistent with the volumes it was captured against. None of it applies to a
+runtime that declares `volumes: false` and restores no image, and threading a
+second mode through it is how the microVM path picks up a bug it never asked
+for.
 
-**The right fix is not to restore cells from a rootfs image.** It is to
-recognise that a runtime whose storage the host manages does not need one: the
-correct recovery is a fresh boot from the template on another host, after which
-celld reads its state back out of `orgs/<org>/`. That is a change to the
-recovery path (which is delicate — manifests, volume attachments, claim
-ordering) and it is NOT in this branch.
+Every fence is kept: the same recoverable marks, the same reap window, the same
+once-per-reap `autoRestoredAt` fence (a later reap re-arms it), the same region
+scope, and the runner-kind gate on re-placement so a cell cannot land on a host
+with no isolate runner.
 
-Until it exists, treat host loss for a cell as operator-visible: the org's cells
-on that host stop, and are recreated rather than recovered.
+**What this does NOT restore** is the unreplicated tail — the 1.5–16% RPO
+measured for host loss. The sandbox comes back and reads what reached the
+bucket; writes that were fleet-acked but not yet in object storage are gone,
+exactly as before.
+
+## The durable-object harness — all four proven on dev
+
+`test/harness-durable-object.sh` drives the shape a real consumer needs, which
+is not what the rest of this directory tests. Everything else exercises celld's
+STORAGE and PEERING. The consumer is a pi-worker session
+(`kortix-ai/suna@pi-worker`, `apps/kortix-worker`): a durable transcript per
+session, resumable, served over HTTP, with no filesystem of its own. That is a
+Durable Object, which is what a cell is.
+
+Run against Development 2026-08-30, real cells on `em-hungry-lewin`:
+
+| | | result |
+|---|---|---|
+| a | inbound HTTP reaches the cell | **200 `{"n":0}`** |
+| b | DO state survives ACROSS REQUESTS | **0 → 3, and 3 → 6, 6 → 9** |
+| c | DO state survives STOP then START | **n=9 preserved** (`stoppedAt 17:41:30`, `startedAt 17:42:02`) |
+| d | the cell can call OUT | **`{"ok":true,"status":200,"ms":49}`** to example.com, 114 ms to api-dev |
+
+### Two things that reading (c) too fast would get wrong
+
+**A Platinum stop/start is a PAUSE/RESUME, not a reboot.** `sandbox.stop` runs
+`pauseAndSave`, which writes a memory snapshot; `sandbox.start` restores it. So
+(c) proves the product-level property — a resumed session keeps its data — but
+it does NOT prove the state was reconstructed from object storage. That is a
+different property, and it is proven elsewhere in these documents by the
+acked-write tests (200/200 survive a SIGKILL of the acking node).
+
+**A redeploy is therefore NOT picked up by an existing cell.** celld loads a
+deployment at process start, and a pause/resume never restarts the process.
+Measured: after deploying version `5508bbb4` and stop/starting the sandbox, the
+cell still served `226cef93` — the old script, which forwards every path to the
+Counter, so `/egress` came back as a counter reading. A FRESH sandbox
+cold-booted the same instant served the new one immediately.
+
+For anyone running pi-worker on cells this is the operative fact: **shipping a
+new agent bundle does not reach running sessions.** Recreate the sandbox, or
+move to celld 0.4.0, whose release notes list "nodes can adopt a new deployment
+without restarting" as a new feature — which is itself confirmation that 0.3.0
+does not.
+
+### Reaching a cell from outside on dev
+
+Caddy on the dev CP has **no vhost for the sandbox domain at all** — no
+certificate AND no route to `sandboxProxy`. Two measurements settle it, and the
+second is the one that distinguishes a TLS problem from a missing vhost:
+
+```
+SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev (valid LE)
+SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error, no peer certificate
+
+Host: api-dev.platinum.dev             -> 200, 47 bytes, answered by the CP
+Host: <port>-<id>.eu-west.sbx-dev...   -> 200, `server: Caddy`, EMPTY body
+```
+
+The probe hostname is not a sandbox, which rules out anything cell-specific.
+And borrowing the API's certificate — SNI and Host are independent — reaches
+the listener despite the missing cert: `server: Caddy` on an empty 200 is
+Caddy's default for an unknown vhost, so the request never reaches the control
+plane and `sandboxProxy` never runs. Not issuance, and not routing inside the
+CP (`matchSandboxHost()` even tolerates the extra region label). There is
+simply no vhost, and the fix is the front end `sandboxProxy.ts` documents:
+"client → Caddy (:443, `*.sbx.<dom>`) → Bun CP".
+
+The harness therefore talks to the **host
+edge-proxy directly** on `:80`, carrying the CP-signed route hint
+(`x-pt-route` + `x-pt-route-sig`, HMAC-SHA256 over the base64 payload with
+`EDGE_HINT_SECRET`) that `sandboxProxy.ts` would normally attach. That is the
+same contract the CP uses; only the front door differs.
+
+Fixing the Caddy vhost would let the harness use the public URL unchanged.
 
 ## Known ceilings
 

@@ -154,13 +154,15 @@ Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
 The workflow never guesses an environment from a host alias.
 
 The same encrypted lane profile is also the source of truth for the six
-`PT_VOLUME_S3_*` values used by host agents. `deploy-hosts.yml` decrypts only
-those six values into a temporary 0600 carrier, sends it over the authenticated
-SSH channel, and atomically merges only those keys into
-`/etc/platinum/host.env` before the gated agent restart. Values are never
-printed, unrelated per-host settings are preserved, and a partial configuration
-aborts the rollout. A lane with no Shared Volume storage configured is reported
-and skipped; its hosts continue advertising `shared_volume_v=0`.
+`PT_VOLUME_S3_*` values used by host agents, but ordinary binary rolls preserve
+that optional state. A watched `deploy-hosts.yml` dispatch with
+`shared_volume_mode=configure` decrypts only those six values into a temporary
+0600 carrier, sends it over the authenticated SSH channel, and atomically
+merges only those keys into `/etc/platinum/host.env` before the gated agent
+restart. Values are never printed, unrelated per-host settings are preserved,
+and a partial configuration aborts the rollout. Explicit
+`shared_volume_mode=disable` requires the control-plane feature flag to be off,
+refuses removal under a live attachment, and retracts only those six keys.
 
 Fresh hosts receive the same complete six-key set through the authenticated
 bootstrap installer. Both paths leave

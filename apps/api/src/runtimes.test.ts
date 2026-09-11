@@ -6,7 +6,9 @@ import { test, expect, describe } from 'bun:test';
 import {
   RUNTIMES, DEFAULT_RUNTIME, DEFAULT_RUNNER_KINDS,
   knownRuntime, runtimeAvailable, runnerKindForRuntime, runtimeCapabilities,
-  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED, BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
+  hostRunnerKinds, hostSupportsRuntime, BILLED_UNITS_IMPLEMENTED, BACKUP_ELIGIBLE_RUNTIMES,
+  runnerIsExclusive, runnerAdmits,
+  stopByTermination, stopRequiresSnapshot, SCALE_TO_ZERO_RUNTIMES } from './runtimes';
 import { BACKENDS } from './backends';
 
 test('default runtime is microvm, available, and flagged default', () => {
@@ -134,14 +136,13 @@ test('a cell MODELS itself as an isolate but is BILLED as a microVM — and that
 
   // But what it is CHARGED for is identical to a microVM, because billing.ts is
   // runtime-blind and meters the sandbox row. This assertion used to read
-  // `expect(r.billed).toContain('requests')` — encoding the model the runtime
-  // WANTS as though the platform implemented it. Nothing counts a request.
-  //
-  // Per-request is the right unit for a runtime whose cells hibernate to
-  // nothing, and building it is one of the things that must happen before the
-  // operator flag is turned on. Until then this says so out loud.
-  expect([...r.billed].sort()).toEqual([...RUNTIMES.microvm.resources.billed].sort());
-  expect(r.billed).not.toContain('requests');
+  // `expect(r.billed).not.toContain('requests')` while nothing counted one.
+  // Requests are metered now — at the control plane's sandbox proxy, for every
+  // runtime (src/requestMeter.ts) — so the cell claims them, and only the cell:
+  // a microVM's value is its reserved cores, a cell's is what it answered.
+  expect(new Set(r.billed)).toEqual(new Set([...RUNTIMES.microvm.resources.billed, 'requests']));
+  expect(r.billed).toContain('requests');
+  expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
 });
 
 test('a cell lands on no host until an isolate runner advertises itself', () => {
@@ -222,4 +223,131 @@ describe('BACKUP_ELIGIBLE_RUNTIMES', () => {
   test('is never empty — an empty IN list would silently stop ALL backups', () => {
     expect(BACKUP_ELIGIBLE_RUNTIMES.length).toBeGreaterThan(0);
   });
+});
+
+// ── tenancy: where the boundary sits ────────────────────────────────────────
+// The `cell` entry has always SAID that every cell on one runner must belong to
+// one org — in prose, on the entry. Prose is not enforceable, and the failure
+// it describes is not a performance problem: it is one org's Worker sharing a
+// V8 heap with another's. These lock the declared version.
+
+test('every runtime declares where its tenant boundary sits', () => {
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    expect(['workload', 'runner'], `${key}.tenantBoundary`).toContain(def.tenantBoundary);
+  }
+});
+
+test('a microVM carries its own boundary, so a host may mix orgs', () => {
+  expect(RUNTIMES.microvm.tenantBoundary).toBe('workload');
+  expect(runnerIsExclusive('microvm')).toBe(false);
+  expect(runnerAdmits('microvm', 'org_a', 'org_b')).toBe(true);
+});
+
+test('A CELL RUNNER IS EXCLUSIVE — isolates are not a tenant boundary', () => {
+  expect(RUNTIMES.cell.tenantBoundary).toBe('runner');
+  expect(runnerIsExclusive('cell')).toBe(true);
+  expect(runnerAdmits('cell', 'org_a', 'org_b')).toBe(false);
+  expect(runnerAdmits('cell', 'org_a', 'org_a')).toBe(true);
+});
+
+test('an empty runner admits anyone; an unknown runtime admits no one', () => {
+  expect(runnerAdmits('cell', null, 'org_a')).toBe(true);
+  expect(runnerAdmits('cell', undefined, 'org_a')).toBe(true);
+  expect(runnerAdmits('nope', null, 'org_a')).toBe(false);
+});
+
+test('the isolation model and the boundary agree: v8-isolate implies an exclusive runner', () => {
+  for (const def of Object.values(RUNTIMES)) {
+    if (def.isolation === 'v8-isolate') {
+      expect(def.tenantBoundary, `${def.key} runs isolates and must not share a runner`).toBe('runner');
+    }
+  }
+});
+
+// ── stopping, and scaling to zero ───────────────────────────────────────────
+// The asymmetry here is the point. Treating 'snapshot' as 'replicated'
+// terminates a VM whose customer data was only in its memory. Treating
+// 'replicated' as 'snapshot' is merely wasteful. So the guard is written as two
+// positive predicates rather than one and its negation — `!stopByTermination`
+// is ALSO true for an unknown runtime, and unknown must not mean "snapshot it".
+
+test('every runtime declares where its durable state lives', () => {
+  for (const [key, def] of Object.entries(RUNTIMES)) {
+    expect(['snapshot', 'replicated', 'ephemeral'], `${key}.statePersistence`).toContain(def.statePersistence);
+  }
+});
+
+test('A MICROVM IS NEVER TERMINATED TO STOP IT — its state is in memory', () => {
+  expect(RUNTIMES.microvm.statePersistence).toBe('snapshot');
+  expect(stopByTermination('microvm')).toBe(false);
+  expect(stopRequiresSnapshot('microvm')).toBe(true);
+});
+
+test('a cell may be terminated, because LTX already replicated it', () => {
+  expect(RUNTIMES.cell.statePersistence).toBe('replicated');
+  expect(stopByTermination('cell')).toBe(true);
+  expect(stopRequiresSnapshot('cell')).toBe(false);
+});
+
+test('an unknown runtime is neither terminable NOR snapshottable — a bug destroys nothing', () => {
+  expect(stopByTermination('nope')).toBe(false);
+  expect(stopRequiresSnapshot('nope')).toBe(false);
+});
+
+test('scale-to-zero is derived from the registry, and today only the cell qualifies', () => {
+  expect(SCALE_TO_ZERO_RUNTIMES).toEqual(['cell']);
+  for (const key of SCALE_TO_ZERO_RUNTIMES) {
+    expect(RUNTIMES[key].statePersistence, `${key} must replicate to be scaled to zero`).toBe('replicated');
+  }
+});
+
+test('a runtime that snapshots must declare a persistent disk to snapshot', () => {
+  for (const def of Object.values(RUNTIMES)) {
+    if (def.statePersistence === 'snapshot') {
+      expect(def.resources.hasPersistentDisk, `${def.key} snapshots but claims no disk`).toBe(true);
+    }
+  }
+});
+
+test('the backup sweep and scale-to-zero are mutually exclusive by construction', () => {
+  // A replicated runtime is excluded from the hourly rootfs backup for exactly
+  // the reason it can be terminated: the bucket already holds its state. If a
+  // runtime were ever in both lists, one of the two is wrong about durability.
+  for (const key of SCALE_TO_ZERO_RUNTIMES) {
+    expect(BACKUP_ELIGIBLE_RUNTIMES, `${key} cannot both need image backups and be safe to terminate`).not.toContain(key);
+  }
+});
+
+// A DESCRIPTION IS SERVED TO USERS, so it is not a comment.
+//
+// `cell` carried wasm's sentence: "registered type, backend not yet implemented
+// (create returns 501)". Every word of that is wrong for this runtime. It is
+// status:'available', runtimeAvailable() passes it, and the 501 a caller
+// actually gets comes from the operator flag — as the comment beside that gate
+// says, "nothing else stands between a deploy and a creatable cell except the
+// absence of a template named pt-celld". GET /v1/runtimes serves this string to
+// the SDKs, so it misinformed exactly the operator deciding whether to turn the
+// flag on: told the backend does not exist, when the truth is it is switched
+// off.
+//
+// Pinned as a rule rather than a fixture, so the next runtime that copies a
+// neighbour's sentence is caught too.
+test('a runtime that is available must not describe itself as unimplemented', () => {
+  for (const [key, r] of Object.entries(RUNTIMES)) {
+    if (r.status !== 'available') continue;
+    expect(
+      /not yet implemented|not implemented|backend not built/i.test(r.description),
+      `${key} is status:'available' but its description claims the backend is missing: ${r.description}`,
+    ).toBe(false);
+  }
+});
+
+test("and a runtime that is NOT available must say so, rather than read as ready", () => {
+  for (const [key, r] of Object.entries(RUNTIMES)) {
+    if (r.status === 'available') continue;
+    expect(
+      /not yet implemented|not implemented|planned|experimental|not built/i.test(r.description),
+      `${key} is status:'${r.status}' but its description does not say the backend is unavailable: ${r.description}`,
+    ).toBe(true);
+  }
 });

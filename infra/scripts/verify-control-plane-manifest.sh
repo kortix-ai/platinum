@@ -146,7 +146,23 @@ remote='c=$(cat /etc/platinum/cp-active 2>/dev/null || true); [ "$c" = blue ] &&
 last_reason='no-manifest'
 last_detail=''
 for attempt in $(seq 1 "$ATTEMPTS"); do
-  manifest="$($SSH_BIN -o BatchMode=yes -o ConnectTimeout=15 "$CP_TARGET" "$remote" 2>/dev/null || true)"
+  # The exit status is KEPT. It used to be `2>/dev/null || true`, which
+  # collapsed three different failures into one indistinguishable
+  # `no-manifest`: ssh could not reach or authenticate to the node; ssh reached
+  # it and the active colour served nothing on its private port; or something
+  # was served that carries no version field. A Development roll burned its
+  # full 15-minute retry window on this and the log said only `no-manifest` —
+  # a symptom that cannot explain itself.
+  #
+  # stderr stays discarded rather than reported: ssh puts the target host in
+  # its errors, and this script's contract is that it never prints the CP
+  # target. The exit status carries the distinction without carrying the
+  # address.
+  if manifest="$($SSH_BIN -o BatchMode=yes -o ConnectTimeout=15 "$CP_TARGET" "$remote" 2>/dev/null)"; then
+    ssh_rc=0
+  else
+    ssh_rc=$?
+  fi
   # Private health historically exposed `version`; current releases also use
   # the root-manifest name `sourceVersion`. Accept either exact field so the
   # rollout gate matches the real listener contract during an upgrade.
@@ -167,7 +183,15 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   fi
 
   if [ -z "$seen" ]; then
-    last_reason='no-manifest'; last_detail=''
+    # Say WHICH of the three it was, so the next person does not have to guess.
+    last_reason='no-manifest'
+    if [ "$ssh_rc" -ne 0 ] && [ -z "$manifest" ]; then
+      last_detail="ssh/curl exited $ssh_rc - the node was not reached, or the active colour's private port refused"
+    elif [ -z "$manifest" ]; then
+      last_detail="reached the node, but the active colour served an empty body on its private health port"
+    else
+      last_detail="served ${#manifest} bytes carrying neither sourceVersion nor version"
+    fi
   elif [ "$volumes_ok" != 1 ]; then
     last_reason='shared-volumes-enabled-without-host-carrier'; last_detail=''
   elif [ "$REQUIRE_EXACT" = 1 ]; then
