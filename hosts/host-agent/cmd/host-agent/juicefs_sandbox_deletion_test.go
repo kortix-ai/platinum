@@ -11,11 +11,12 @@ import (
 
 func checkpointDeletionFixture(t *testing.T) {
 	t.Helper()
-	oldRoot, oldAbsent := juicefsSandboxDeletionStateRoot, juicefsCheckpointDeletedSandboxAbsent
+	oldRoot, oldAbsent, oldConfigured := juicefsSandboxDeletionStateRoot, juicefsCheckpointDeletedSandboxAbsent, juicefsHostConfigured
 	juicefsSandboxDeletionStateRoot = t.TempDir()
 	juicefsCheckpointDeletedSandboxAbsent = func(string) bool { return true }
+	juicefsHostConfigured = func() bool { return true } // every scenario here is a JuiceFS host
 	t.Cleanup(func() {
-		juicefsSandboxDeletionStateRoot, juicefsCheckpointDeletedSandboxAbsent = oldRoot, oldAbsent
+		juicefsSandboxDeletionStateRoot, juicefsCheckpointDeletedSandboxAbsent, juicefsHostConfigured = oldRoot, oldAbsent, oldConfigured
 	})
 }
 
@@ -134,5 +135,92 @@ func TestJuiceFSSandboxDeleteWritesAuthorityOnlyAfterCleanup(t *testing.T) {
 	complete := strings.Index(block, "stateUpdate = map[string]any")
 	if cleanup < 0 || proof < cleanup || complete < proof {
 		t.Fatal("deletion authority escaped the completed cleanup boundary")
+	}
+}
+
+// The production shape: no opt-in and no inventory root ever created. Every
+// root is redirected below one TempDir so a stray write is caught here instead
+// of landing on the host, and the /proc walk fails the test if it is reached.
+func sandboxDeletionHostWithoutJuiceFS(t *testing.T) string {
+	t.Helper()
+	oldConfigured, oldAbsent := juicefsHostConfigured, juicefsCheckpointDeletedSandboxAbsent
+	oldAttachments, oldBarriers, oldDeletions := juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsSandboxDeletionStateRoot
+	base := t.TempDir()
+	juicefsHostConfigured = func() bool { return false }
+	juicefsCheckpointDeletedSandboxAbsent = func(string) bool {
+		t.Fatal("guest-death proof (a /proc walk) ran on a host without JuiceFS")
+		return false
+	}
+	juicefsAttachmentRoot = filepath.Join(base, "attachments")
+	juicefsCheckpointQuiesceStateRoot = filepath.Join(base, "checkpoint-quiesce")
+	juicefsSandboxDeletionStateRoot = filepath.Join(base, "sandbox-deletions")
+	t.Cleanup(func() {
+		juicefsHostConfigured, juicefsCheckpointDeletedSandboxAbsent = oldConfigured, oldAbsent
+		juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot, juicefsSandboxDeletionStateRoot = oldAttachments, oldBarriers, oldDeletions
+	})
+	return base
+}
+
+func TestJuiceFSSandboxDeleteOnHostWithoutJuiceFSNeedsNoEvidence(t *testing.T) {
+	sandboxDeletionHostWithoutJuiceFS(t)
+	if err := juicefsRecordCheckpointSandboxDeletion("cmd_delete", "sbx_plain"); err != nil {
+		t.Fatalf("a delete on a host without JuiceFS was refused for evidence: %v", err)
+	}
+	if _, err := os.Stat(juicefsSandboxDeletionStateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a host without JuiceFS grew a tombstone inventory", err)
+	}
+	if ok, err := juicefsCheckpointSandboxDeletionAuthorized("sbx_plain"); ok || err != nil {
+		t.Fatal("skipped evidence became deletion authority", ok, err)
+	}
+	// Identity validation is not part of the JuiceFS contract and still holds.
+	if err := juicefsRecordCheckpointSandboxDeletion("cmd_delete", "../sbx_plain"); err == nil {
+		t.Fatal("invalid sandbox identity was accepted on a host without JuiceFS")
+	}
+}
+
+func TestJuiceFSSandboxDeleteEvidenceRequiredByConfigOrDurableInventory(t *testing.T) {
+	for name, arm := range map[string]func(t *testing.T, base string){
+		"configured": func(*testing.T, string) { juicefsHostConfigured = func() bool { return true } },
+		"attachment root": func(t *testing.T, _ string) {
+			if err := os.MkdirAll(juicefsAttachmentRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"checkpoint root": func(t *testing.T, _ string) {
+			if err := os.MkdirAll(juicefsCheckpointQuiesceStateRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unreadable root": func(t *testing.T, base string) {
+			// A regular file where the directory belongs: Stat fails ENOTDIR,
+			// which is not absence and must fail closed.
+			if err := os.WriteFile(filepath.Join(base, "blocker"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			juicefsAttachmentRoot = filepath.Join(base, "blocker", "attachments")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := sandboxDeletionHostWithoutJuiceFS(t)
+			arm(t, base)
+			juicefsCheckpointDeletedSandboxAbsent = func(string) bool { return false }
+			if err := juicefsRecordCheckpointSandboxDeletion("cmd_delete", "sbx_live"); err == nil {
+				t.Fatal("unproven guest death completed a delete on a JuiceFS host")
+			}
+			juicefsCheckpointDeletedSandboxAbsent = func(string) bool { return true }
+			if err := juicefsRecordCheckpointSandboxDeletion("cmd_delete", "sbx_gone"); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := juicefsCheckpointSandboxDeletionAuthorized("sbx_gone"); !ok || err != nil {
+				t.Fatal("proven deletion did not become authority", ok, err)
+			}
+		})
+	}
+}
+
+func TestJuiceFSHostConfiguredProbeFollowsTheOptIn(t *testing.T) {
+	juicefsUnconfigured(t)
+	if juicefsHostConfigured() {
+		t.Fatal("a host that never opted into JuiceFS reported itself configured")
 	}
 }

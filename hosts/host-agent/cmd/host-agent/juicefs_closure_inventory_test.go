@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -52,7 +53,10 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 	if topology == "guardian" {
 		entries = append(entries, juicefsClosureTestDirEntry("12"))
 	}
-	if intruder != "" {
+	// "fd-vanished" is not an intruder: it perturbs a descriptor of the
+	// canonical client, so the topology stays exactly the healthy one and a
+	// failed proof can only mean the vanished descriptor.
+	if intruder != "" && intruder != "fd-vanished" {
 		entries = append(entries, juicefsClosureTestDirEntry("40"))
 	}
 	juicefsClosureInventoryReadDir = func(path string) ([]fs.DirEntry, error) {
@@ -129,7 +133,10 @@ func juicefsClosureProcFixture(t *testing.T, topology, intruder string) {
 		if strings.Contains(path, "/fd/") {
 			// A descriptor closed between the readdir and this readlink. Live
 			// hosts do this constantly; it must be skipped, not fail the proof.
-			if intruder == "fd-vanished" && strings.HasSuffix(path, "/40/fd/8") {
+			// It is one of the canonical client's own descriptors, and the
+			// client keeps fd 7 as its FUSE evidence, so nothing else about the
+			// topology changes when it goes away.
+			if intruder == "fd-vanished" && strings.HasSuffix(path, "/20/fd/8") {
 				return "", &fs.PathError{Op: "readlink", Path: path, Err: syscall.ENOENT}
 			}
 			if strings.Contains(path, "/20/") || (topology == "guardian" && strings.Contains(path, "/12/")) || (intruder == "foreign" && strings.Contains(path, "/40/")) {
@@ -220,8 +227,16 @@ func juicefsClosureCanonicalService() juicefsClosureService {
 // the agent thread in D state forever. The scan must give up and fail the proof.
 func TestJuiceFSClosureInventoryFailsClosedWhenAProcessReadBlocks(t *testing.T) {
 	juicefsClosureProcFixture(t, "guardian", "stuck")
-	juicefsClosureShortReadBound(t, 20*time.Millisecond)
+	// Long enough that the four healthy PIDs cannot trip the bound on a loaded
+	// -race runner (a spurious timeout on the /proc listing fails the scan with
+	// an error that does not wrap the sentinel), short enough to stay quick.
+	juicefsClosureShortReadBound(t, 250*time.Millisecond)
 	prompt := juicefsClosureInventoryRead
+	// Released at cleanup, which runs before the fixture restores the readers,
+	// so the abandoned reader is not left parked for the life of the binary. It
+	// is still unjoinable: it holds the reader snapshot taken before it was
+	// spawned and touches no package state, which is what keeps it race-free
+	// once the fixture reassigns the stubs underneath it.
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	juicefsClosureInventoryRead = func(path string) ([]byte, error) {
@@ -315,8 +330,29 @@ func TestJuiceFSClosureInventorySkipsProcessThatVanishesMidScan(t *testing.T) {
 // "FUSE descriptor inventory is unreadable for pid N: readlink /proc/N/fd/8:
 // no such file or directory", which failed every transport closure.
 func TestJuiceFSClosureVanishedDescriptorIsSkipped(t *testing.T) {
+	// The same topology this suite already proves canonical, with one single
+	// change: fd 8 of the probed client closes between the readdir and the
+	// readlink. Anything else that could fail the proof is held out, so a
+	// failure here can only be the vanishing descriptor.
+	juicefsClosureProcFixture(t, "guardian", "")
+	if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService()); err != nil {
+		t.Fatalf("the control topology was not already canonical: %v", err)
+	}
+
 	juicefsClosureProcFixture(t, "guardian", "fd-vanished")
+	var vanished atomic.Bool
+	fixtureReadlink := juicefsClosureInventoryReadlink
+	juicefsClosureInventoryReadlink = func(path string) (string, error) {
+		link, err := fixtureReadlink(path)
+		if err != nil && strings.HasSuffix(path, "/20/fd/8") {
+			vanished.Store(true)
+		}
+		return link, err
+	}
 	if err := juicefsClosureProcInventory(juicefsConfig{}, 20, juicefsClosureCanonicalService()); err != nil {
 		t.Fatalf("a descriptor that closed mid-scan failed the proof: %v", err)
+	}
+	if !vanished.Load() {
+		t.Fatal("the fixture never presented a descriptor that closed mid-scan")
 	}
 }

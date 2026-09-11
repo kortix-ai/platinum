@@ -2796,8 +2796,25 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 		}
+		// Unconditional on purpose, JuiceFS host or not. This tombstone is the
+		// only durable proof a later checkpoint cancellation or closure has that
+		// an authorized delete finished for this sandbox, and by this line
+		// removeSandboxLocalArtifacts has already removed every attachment state
+		// — so a gate keyed on "does this sandbox have JuiceFS state" is always
+		// false here and would silently stop writing the tombstone on every
+		// delete. It touches nothing JuiceFS-specific: the vms map, one /proc
+		// walk, one small JSON under /var/lib/platinum.
+		//
+		// It refuses only while a hypervisor for this jail may still be alive,
+		// which is precisely when reporting `deleted` would be a lie —
+		// teardownVM returns early on a CH that outlived SIGKILL. Deliberately
+		// NOT phrased as "deferred: another command is still executing": that
+		// string is the benign-retry classifier on both sides (buildfault.go,
+		// buildRetry.ts) and a surviving hypervisor should page, not be filed
+		// as routine.
 		if err := juicefsRecordCheckpointSandboxDeletion(c.ID, p.SandboxID); err != nil {
-			errMsg = fmt.Sprintf("sandbox.delete completion evidence deferred: %v", err)
+			errMsg = fmt.Sprintf("sandbox.delete cleanup finished but completion could not be recorded for %s "+
+				"— a hypervisor for this jail may still be running, or the deletion record was unwritable: %v", p.SandboxID, err)
 			break
 		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}

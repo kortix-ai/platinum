@@ -16,6 +16,9 @@ import (
 
 // Injectable because the proof is tested against a synthetic host view. Every
 // reader is mandatory: an unreadable source is uncertainty, never emptiness.
+// The four /proc readers are loaded in exactly one place — the snapshot in
+// juicefsClosureBounded — and never from inside a bounded read. See
+// juicefsClosureReaders for why that placement is load-bearing.
 var juicefsClosureInventoryRead = os.ReadFile
 var juicefsClosureInventoryReadDir = os.ReadDir
 var juicefsClosureInventoryReadlink = os.Readlink
@@ -57,18 +60,42 @@ const juicefsClosureKernelThreadFlag = 0x00200000
 // silent skip, and never a hang.
 var errJuiceFSClosureUnprovable = errors.New("JuiceFS closure cannot prove absence")
 
+// juicefsClosureReaders is one immutable snapshot of the injected readers
+// above, taken on the calling goroutine before a bounded read is spawned.
+//
+// Taking it is not a convenience. A bounded read that misses its deadline is
+// ABANDONED: its goroutine keeps running, nobody joins it, and no channel ever
+// carries an ordering edge back out of it. Every package variable it would
+// load after that point is therefore unordered against whoever reassigns that
+// variable next — the agent swapping a reader at startup, a test fixture
+// restoring one at cleanup — and unordered is a data race whatever the values
+// happen to be. The `go` statement is the only happens-before edge an
+// abandoned reader ever gets, so everything it touches is captured before it.
+type juicefsClosureReaders struct {
+	read     func(string) ([]byte, error)
+	readDir  func(string) ([]os.DirEntry, error)
+	readlink func(string) (string, error)
+	stat     func(string) (os.FileInfo, error)
+}
+
 // juicefsClosureBounded runs one read under the scan deadline. The channel is
 // buffered so an abandoned reader can still publish and exit if the kernel ever
 // releases it; an unbuffered one would leak that goroutine for the life of the
 // process even after the block clears.
-func juicefsClosureBounded[T any](read func() (T, error)) (T, error) {
+func juicefsClosureBounded[T any](read func(juicefsClosureReaders) (T, error)) (T, error) {
+	readers := juicefsClosureReaders{
+		read:     juicefsClosureInventoryRead,
+		readDir:  juicefsClosureInventoryReadDir,
+		readlink: juicefsClosureInventoryReadlink,
+		stat:     juicefsClosureInventoryStat,
+	}
 	type outcome struct {
 		value T
 		err   error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		value, err := read()
+		value, err := read(readers)
 		done <- outcome{value: value, err: err}
 	}()
 	timer := time.NewTimer(juicefsClosureInventoryReadTimeout)
@@ -122,8 +149,8 @@ type juicefsClosureProcess struct {
 	cmdline     string
 }
 
-func juicefsClosureProcStat(pid string) (state string, parent int, flags uint64, err error) {
-	b, err := juicefsClosureInventoryRead(filepath.Join("/proc", pid, "stat"))
+func juicefsClosureProcStat(r juicefsClosureReaders, pid string) (state string, parent int, flags uint64, err error) {
+	b, err := r.read(filepath.Join("/proc", pid, "stat"))
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -148,12 +175,12 @@ func juicefsClosureInCgroup(raw, group string) bool {
 	return strings.Contains(raw, ":"+group+"\n") || strings.HasSuffix(raw, ":"+group)
 }
 
-func juicefsClosureExeIdentity(pid string) (string, uint64, uint64, error) {
-	exe, err := juicefsClosureInventoryReadlink(filepath.Join("/proc", pid, "exe"))
+func juicefsClosureExeIdentity(r juicefsClosureReaders, pid string) (string, uint64, uint64, error) {
+	exe, err := r.readlink(filepath.Join("/proc", pid, "exe"))
 	if err != nil {
 		return "", 0, 0, err
 	}
-	info, err := juicefsClosureInventoryStat(filepath.Join("/proc", pid, "exe"))
+	info, err := r.stat(filepath.Join("/proc", pid, "exe"))
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -168,8 +195,8 @@ func juicefsClosureExeIdentity(pid string) (string, uint64, uint64, error) {
 // wedges us costs a single abandoned goroutine and ends the scan, rather than
 // one abandonment per field read.
 func juicefsClosureReadProcess(pid int) (juicefsClosureProcess, error) {
-	return juicefsClosureBounded(func() (juicefsClosureProcess, error) {
-		return juicefsClosureReadProcessFields(pid)
+	return juicefsClosureBounded(func(r juicefsClosureReaders) (juicefsClosureProcess, error) {
+		return juicefsClosureReadProcessFields(r, pid)
 	})
 }
 
@@ -182,9 +209,9 @@ func juicefsClosureReadProcess(pid int) (juicefsClosureProcess, error) {
 // A momentary D, an ordinary disk read, is a retryable false negative: the
 // closure caller simply proves again. A hung scan is a lost host. Fail closed
 // on the cheap signal.
-func juicefsClosureReadProcessFields(pid int) (juicefsClosureProcess, error) {
+func juicefsClosureReadProcessFields(r juicefsClosureReaders, pid int) (juicefsClosureProcess, error) {
 	name := strconv.Itoa(pid)
-	state, parent, flags, err := juicefsClosureProcStat(name)
+	state, parent, flags, err := juicefsClosureProcStat(r, name)
 	if err != nil {
 		return juicefsClosureProcess{}, err
 	}
@@ -192,7 +219,7 @@ func juicefsClosureReadProcessFields(pid int) (juicefsClosureProcess, error) {
 	if !kernelThread && strings.HasPrefix(state, "D") {
 		return juicefsClosureProcess{}, fmt.Errorf("%w: pid %d is in uninterruptible sleep", errJuiceFSClosureUnprovable, pid)
 	}
-	cmd, err := juicefsClosureInventoryRead(filepath.Join("/proc", name, "cmdline"))
+	cmd, err := r.read(filepath.Join("/proc", name, "cmdline"))
 	if err != nil {
 		return juicefsClosureProcess{}, err
 	}
@@ -202,13 +229,13 @@ func juicefsClosureReadProcessFields(pid int) (juicefsClosureProcess, error) {
 		}
 		return juicefsClosureProcess{}, errors.New("empty-argv userspace process")
 	}
-	exe, dev, inode, err := juicefsClosureExeIdentity(name)
+	exe, dev, inode, err := juicefsClosureExeIdentity(r, name)
 	if err != nil {
 		// A vanished exe link can also mean a still-live task has hidden or
 		// replaced its executable. Only a second stat proving zombie/vanished
 		// makes the race harmless.
 		if juicefsClosureVanished(err) {
-			state, _, _, stateErr := juicefsClosureProcStat(name)
+			state, _, _, stateErr := juicefsClosureProcStat(r, name)
 			if juicefsClosureVanished(stateErr) || state == "Z" {
 				return juicefsClosureProcess{}, err
 			}
@@ -216,7 +243,7 @@ func juicefsClosureReadProcessFields(pid int) (juicefsClosureProcess, error) {
 		}
 		return juicefsClosureProcess{}, err
 	}
-	cgroup, err := juicefsClosureInventoryRead(filepath.Join("/proc", name, "cgroup"))
+	cgroup, err := r.read(filepath.Join("/proc", name, "cgroup"))
 	if err != nil {
 		return juicefsClosureProcess{}, err
 	}
@@ -231,15 +258,15 @@ func juicefsClosureProcessEvidence(pid int) (bool, map[string]bool, error) {
 		fuse  bool
 		pipes map[string]bool
 	}
-	found, err := juicefsClosureBounded(func() (descriptors, error) {
-		entries, err := juicefsClosureInventoryReadDir(filepath.Join("/proc", strconv.Itoa(pid), "fd"))
+	found, err := juicefsClosureBounded(func(r juicefsClosureReaders) (descriptors, error) {
+		entries, err := r.readDir(filepath.Join("/proc", strconv.Itoa(pid), "fd"))
 		if err != nil {
 			return descriptors{}, err
 		}
 		pipes := map[string]bool{}
 		hasFuse := false
 		for _, entry := range entries {
-			link, err := juicefsClosureInventoryReadlink(filepath.Join("/proc", strconv.Itoa(pid), "fd", entry.Name()))
+			link, err := r.readlink(filepath.Join("/proc", strconv.Itoa(pid), "fd", entry.Name()))
 			if err != nil {
 				// A descriptor closing between the readdir and this readlink is
 				// ordinary: fds open and close constantly, and every live host
@@ -342,8 +369,8 @@ func juicefsClosureVanished(err error) bool {
 // ancestors. A same-executable sibling is an alias, and any other task in the
 // mount service cgroup is an unaccounted actor. Both fail closure.
 func juicefsClosureProcInventory(_ juicefsConfig, rootPID int, service juicefsClosureService) error {
-	procs, err := juicefsClosureBounded(func() ([]os.DirEntry, error) {
-		return juicefsClosureInventoryReadDir("/proc")
+	procs, err := juicefsClosureBounded(func(r juicefsClosureReaders) ([]os.DirEntry, error) {
+		return r.readDir("/proc")
 	})
 	if err != nil {
 		return errors.New("JuiceFS closure process inventory unreadable")
@@ -496,8 +523,8 @@ func juicefsClosureCanonicalMounts(data []byte, c juicefsConfig) ([]juicefsClosu
 // Every read here is bounded, the generation probe included: it re-reads
 // mountinfo through the same lock.
 func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
-	b, err := juicefsClosureBounded(func() ([]byte, error) {
-		return juicefsClosureInventoryRead("/proc/self/mountinfo")
+	b, err := juicefsClosureBounded(func(r juicefsClosureReaders) ([]byte, error) {
+		return r.read("/proc/self/mountinfo")
 	})
 	if err != nil {
 		return errors.New("JuiceFS closure mount inventory unreadable")
@@ -506,8 +533,8 @@ func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
 	if err != nil {
 		return err
 	}
-	clientData, err := juicefsClosureBounded(func() ([]byte, error) {
-		return juicefsClosureInventoryRead(filepath.Join("/proc", strconv.Itoa(rootPID), "mountinfo"))
+	clientData, err := juicefsClosureBounded(func(r juicefsClosureReaders) ([]byte, error) {
+		return r.read(filepath.Join("/proc", strconv.Itoa(rootPID), "mountinfo"))
 	})
 	if err != nil {
 		return errors.New("JuiceFS closure client mount binding is unreadable")
@@ -516,7 +543,7 @@ func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
 	if err != nil || clientMounts[0] != canonical[0] {
 		return errors.New("JuiceFS closure probed client is not bound to canonical root mount")
 	}
-	if _, err := juicefsClosureBounded(func() (string, error) { return juicefsRootMountGeneration(c) }); err != nil {
+	if _, err := juicefsClosureBounded(func(juicefsClosureReaders) (string, error) { return juicefsRootMountGeneration(c) }); err != nil {
 		return errors.New("JuiceFS closure root mount generation is unavailable")
 	}
 	return nil
@@ -529,8 +556,8 @@ func juicefsClosureMountInventory(c juicefsConfig, rootPID int) error {
 func juicefsClosureCgroupInventory(root string) error {
 	var walk func(string, bool) error
 	walk = func(dir string, watched bool) error {
-		ents, err := juicefsClosureBounded(func() ([]os.DirEntry, error) {
-			return juicefsClosureInventoryReadDir(dir)
+		ents, err := juicefsClosureBounded(func(r juicefsClosureReaders) ([]os.DirEntry, error) {
+			return r.readDir(dir)
 		})
 		if err != nil {
 			return errors.New("JuiceFS closure cgroup inventory unreadable")
@@ -547,7 +574,7 @@ func juicefsClosureCgroupInventory(root string) error {
 			if !watched || e.Name() != "cgroup.procs" {
 				continue
 			}
-			b, err := juicefsClosureBounded(func() ([]byte, error) { return juicefsClosureInventoryRead(p) })
+			b, err := juicefsClosureBounded(func(r juicefsClosureReaders) ([]byte, error) { return r.read(p) })
 			if err != nil || strings.TrimSpace(string(b)) != "" {
 				return errors.New("JuiceFS closure found populated or unreadable guest cgroup")
 			}
