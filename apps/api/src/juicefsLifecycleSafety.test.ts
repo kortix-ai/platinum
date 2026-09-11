@@ -291,7 +291,14 @@ test('emergency write lock reports only receipt-proven quiescence for existing R
 });
 
 test('heartbeat-only host loss never re-homes an RW JuiceFS writer without a source fence', () => {
-  const hostLoss = reconciler.slice(reconciler.indexOf('// 1.5) Host-loss auto-failover'), reconciler.indexOf('// 1.51)'));
+  // The host-loss pass moved OUT of cycle() into reconcileLostHostSandboxes so
+  // it could be driven from a test at all -- slicing between the section markers
+  // in cycle() now yields the one-line call, not the logic. Slice the function
+  // body instead: the property being guarded is that the JuiceFS RW source fence
+  // lives in the host-loss path, not that the path happens to be inlined.
+  const hlStart = reconciler.indexOf('export async function reconcileLostHostSandboxes');
+  expect(hlStart, 'the host-loss pass must exist as its own function').toBeGreaterThan(-1);
+  const hostLoss = reconciler.slice(hlStart, reconciler.indexOf('\nexport ', hlStart + 1));
   expect(hostLoss).toContain("entry.driver === 'juicefs' && entry.mode === 'rw'");
   expect(hostLoss).toContain('a live JuiceFS RW attachment has no source power/storage fence');
   expect(hostLoss.indexOf('heartbeatOnlyJuicefsRw')).toBeLessThan(hostLoss.indexOf('if (hasBackup)'));

@@ -9,6 +9,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
@@ -129,8 +130,8 @@ function Pager({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25,
     ),
     h('div', { className: 'flex items-center gap-3' },
       h('div', { className: 'text-zinc-600' }, 'page size'),
-      h('select', {
-        value: limit, onChange: e => onLimit(parseInt(e.target.value)),
+      h(PlatinumSelect, {
+        'aria-label': 'Rows per page', value: limit, onChange: e => onLimit(parseInt(e.target.value)),
         className: 'frame bg-black px-1.5 py-0.5 text-[12px]',
       }, sizes.map(s => h('option', { key: s, value: s }, s))),
       h('div', { className: 'text-zinc-600 tabular-nums ml-3' }, `page ${page} / ${pages}`),
@@ -218,8 +219,8 @@ function TablePager({ page, pages, total, size, setSize, setPage, noun = 'item',
   }, glyph);
   return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
     h('div', { className: 'flex items-center gap-3' },
-      h('select', {
-        value: size, onChange: e => setSize(Number(e.target.value)),
+      h(PlatinumSelect, {
+        'aria-label': 'Rows per page', value: size, onChange: e => setSize(Number(e.target.value)),
         className: 'input text-[12px]',
         style: { width: 'auto', height: '28px', lineHeight: '26px', paddingTop: 0, paddingBottom: 0 },
       }, [10, 25, 50, 100].map(n => h('option', { key: n, value: n }, `${n} / page`))),
@@ -519,7 +520,7 @@ function ConfirmHost() {
     opts.input && h('div', { className: 'mt-4 flex flex-col gap-1' },
       opts.input.label && h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, opts.input.label),
       opts.input.options
-        ? h('select', {
+        ? h(PlatinumSelect, {
             autoFocus: true,
             value: typed,
             onChange: e => setTyped(e.target.value),
@@ -2195,7 +2196,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('div', { className: 'flex-1 min-w-[260px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search sandboxes…' }),
       ),
-      h('select', {
+      h(PlatinumSelect, {
         value: stateFilter, onChange: e => setStateFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 140 },
         title: 'filter by state',
@@ -2203,7 +2204,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
       // Only shown once a second runtime exists: a filter with one choice is noise.
-      runtimes.length > 1 ? h('select', {
+      runtimes.length > 1 ? h(PlatinumSelect, {
         value: runtimeFilter, onChange: e => setRuntimeFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
@@ -4034,11 +4035,11 @@ function Templates({ api, me, authedAt }) {
     // be read.
     if (!await confirm({
       title: `Delete template "${name}"?`,
-      body: 'Sandboxes already running on it keep working; new ones can no longer use it.',
+      body: 'This removes the template from your list. Delete any sandboxes using it first.',
       confirmWord: name, confirmLabel: 'Delete', danger: true,
       action: () => api.del(`/v1/templates/${id}`),
     })) return;
-    setTick(x => x + 1);
+    sel.clear(); setOffset(0); setTick(x => x + 1);
   };
 
   const isAdmin = me?.role === 'admin';
@@ -4062,11 +4063,11 @@ function Templates({ api, me, authedAt }) {
   const bulkDelete = async () => {
     const targets = sorted.filter(t => sel.isSel(tid(t)) && canMutate(t) && t.state !== 'deprecated');
     if (!targets.length) { sel.clear(); return; }
-    if (!await confirm({ title: `Delete ${targets.length} template${targets.length === 1 ? '' : 's'}?`, body: 'Sandboxes already running on them keep working; new ones can no longer use them.', confirmWord: 'delete', confirmLabel: `Delete ${targets.length}`, danger: true })) return;
+    if (!await confirm({ title: `Delete ${targets.length} template${targets.length === 1 ? '' : 's'}?`, body: 'This removes the templates from your list. Delete any sandboxes using them first.', confirmWord: 'delete', confirmLabel: `Delete ${targets.length}`, danger: true })) return;
     let ok = 0, fail = 0;
     await runPool(targets, 6, async (t) => { try { await api.del(`/v1/templates/${t.id}`); ok++; } catch { fail++; } });
     toast.success(`deleted ${ok} template${ok === 1 ? '' : 's'}${fail ? ` · ${fail} failed` : ''}`);
-    sel.clear(); setTick(x => x + 1);
+    sel.clear(); setOffset(0); setTick(x => x + 1);
   };
 
   return h(React.Fragment, null,
@@ -4860,6 +4861,9 @@ function UsageHistoryChart({ api, authedAt }) {
   const tickEvery = Math.max(0, Math.floor(data.length / 8));
   const hasData = data.some(d => d.value > 0);
   const widerHint = rangeIdx < USAGE_RANGES.length - 1; // suggest a wider window unless already at max
+  const emptyHint = metric === 'requests'
+    ? 'No external requests were recorded in this window.'
+    : widerHint ? 'No usage recorded in this window — try a wider range.' : 'No usage recorded in this window yet.';
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
@@ -4880,8 +4884,7 @@ function UsageHistoryChart({ api, authedAt }) {
       : !series ? h('div', { className: 'skeleton skel-chart fade-in', style: { width: '100%', height: '100%' } })
       : !hasData ? h('div', { className: 'h-full flex flex-col items-center justify-center gap-1 text-center' },
           h('div', { className: 'text-zinc-400 text-[13px]' }, `No ${m.label.toLowerCase()} usage in the last ${range.key}`),
-          h('div', { className: 'text-zinc-600 text-[12px]' },
-            widerHint ? 'No sandboxes ran in this window — try a wider range.' : 'No usage recorded in this window yet.'),
+          h('div', { className: 'text-zinc-600 text-[12px]' }, emptyHint),
         )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
@@ -5405,9 +5408,6 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   // this org. Most orgs sit at $0 with enforcement off; painting them red was a
   // false alarm on every Billing open.
   const alarm = enforced && out;
-  const tile = (selected) =>
-    'frame px-3 py-3.5 text-left transition-colors ' +
-    (selected ? 'border-zinc-100 bg-zinc-100/[0.04]' : 'frame-hover');
 
   // The two fields keep themselves legal instead of explaining the rule in prose.
   // Typing a threshold defaults the target to threshold + the minimum gap, and
@@ -5526,7 +5526,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
             h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } }),
             h('span', { className: 'skeleton', style: { display: 'block', width: '38px', height: '0.625rem', marginTop: '0.375rem' } })))
         : packList.map(p =>
-            h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
+            h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), 'aria-pressed': sel === p.id, className: 'billing-amount px-3 py-3.5 text-left' },
               h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + Number(p.usd)),
               // Surface the bonus: a pack with bonus_pct grants MORE credit than
               // its price, so show the credited total (else the user never sees it).
@@ -5534,7 +5534,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
                 ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + Number(p.bonus_pct) + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
                 : h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
             )),
-      packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
+      packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), 'aria-pressed': sel === 'custom', className: 'billing-amount px-3 py-3.5 text-left' },
         h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
         h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
       ),
@@ -5552,7 +5552,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
       ),
     ),
 
-    h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary w-full' },
+    h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-secondary billing-checkout w-full' },
       busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
     h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
       'Secure checkout by Stripe.'),
@@ -5801,7 +5801,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       toast.error(which === 'limit'
         // A 0 hard limit blocks every request while reading as "no limit", so the
         // server refuses to store it.
-        ? 'A limit of $0 is not accepted. Enter an amount above $0, or clear the field to remove the limit.'
+        ? 'A usage limit must be above $0. Enter a positive amount, or clear the field to remove the limit.'
         // A 0 alert is accepted but never fires, so it is not worth storing.
         : 'An alert at $0 never fires. Enter an amount above $0, or clear the field to remove the alert.');
       return;
@@ -6312,6 +6312,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const [sub, setSub] = useState(initialSub || 'overview');
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
+  const [bySandboxErr, setBySandboxErr] = useState('');
   const [err, setErr] = useState('');
   // Bumped whenever the panel below does something that can change whether a card
   // exists (Stripe add-card return, remove). BillingBanners re-checks on it, so
@@ -6329,13 +6330,30 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   useEffect(() => {
     setUsage(null);
     setBySandbox(null);
+    setBySandboxErr('');
+    setErr('');
     if (!canManage) return;
-    api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
+    let alive = true;
+    api.get('/v1/billing/usage').then(data => {
+      if (!alive) return;
+      setUsage(data);
+      setErr('');
+    }).catch(e => {
+      if (alive) setErr(String(e?.message || e));
+    });
+    return () => { alive = false; };
   }, [api, authedAt, canManage]);
   useEffect(() => {
-    if (sub !== 'usage' || bySandbox) return;
-    api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
-  }, [api, authedAt, sub, bySandbox]);
+    if (!canManage || sub !== 'usage' || bySandbox) return;
+    let alive = true;
+    setBySandboxErr('');
+    api.get('/v1/billing/usage?group=sandbox&limit=200').then(data => {
+      if (alive) setBySandbox(data);
+    }).catch(e => {
+      if (alive) setBySandboxErr(String(e?.message || e));
+    });
+    return () => { alive = false; };
+  }, [api, authedAt, canManage, sub, bySandbox]);
 
   // A plain member gets ONE page, not a trimmed copy of the owner's three.
   // Every surface behind these sub-tabs is org money: Overview is the wallet +
@@ -6461,6 +6479,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     banners,
     tabBar,
     h(UsageHistoryChart, { api, authedAt }),
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'usage totals · last 30 days'),
     h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4' },
       cards.map(([label, v]) =>
         h('div', { key: label, className: 'bg-black px-4 py-3.5' },
@@ -6470,7 +6489,9 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
       ),
     ),
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
-    h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null }),
+    bySandbox?.truncated && h('div', { className: 'text-[11px] text-amber-400/80 mb-2' },
+      'Showing the 200 highest-cost sandboxes in this window.'),
+    h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr }),
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
     h(BillingByEventTable, { byEvent }),
   );
@@ -6483,7 +6504,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 // Per-sandbox cost table — sortable, default cost desc. Driven by
 // GET /v1/billing/usage?group=sandbox. Lets an org see exactly which sandbox
 // burned what, not just the org total.
-function BillingBySandboxTable({ rows }) {
+function BillingBySandboxTable({ rows, error = '' }) {
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
     sandbox_name: r.sandbox_name || null,
@@ -6494,6 +6515,7 @@ function BillingBySandboxTable({ rows }) {
   })), [rows]);
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
+  if (error) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-2' }, error);
   if (rows == null) return h('table', { className: 'w-full data-table text-[12px] mb-2 fade-in' },
     h('tbody', { className: 'divide-y divide-zinc-900' },
       SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)));
@@ -7989,7 +8011,7 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
         h('div', { className: 'label' }, shared ? 'sandbox' : `sandbox (${sameHostCount} on the same host)`),
-        h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
+        h(PlatinumSelect, { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
           sandboxes.length === 0
             ? h('option', { value: '', disabled: true }, 'no running sandboxes')
             : sandboxes.map(s => {
@@ -8007,7 +8029,7 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
           h('span', null, 'Couldn’t verify existing mounts. Retry before attaching.'),
           h('button', { type: 'button', className: 'btn-ghost text-[11px]', onClick: () => setMountsLoadRevision(n => n + 1) }, 'retry')),
         shared && h('div', { className: 'grid grid-cols-[96px] gap-3 mb-4' },
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h('select', { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h(PlatinumSelect, { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
         ),
         h('div', { className: 'flex justify-end gap-2' },
           h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
@@ -8205,9 +8227,9 @@ function JuicefsGitWorkspacePanel({ api, volume, juicefsScope, onOperation, onCh
       h('div', { className: 'frame p-3 mb-3' },
         h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Create project workspace'),
         h('div', { className: 'grid sm:grid-cols-2 gap-2' },
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'existing project'), h('select', { className: 'input', value: projectId, onChange: e => { setProjectId(e.target.value); setNewProjectId(''); } }, h('option', { value: '' }, 'new project below'), ...(projects || []).map(p => h('option', { key: p.id, value: p.id }, `${p.id} · ${p.state}`)))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'existing project'), h(PlatinumSelect, { className: 'input', value: projectId, onChange: e => { setProjectId(e.target.value); setNewProjectId(''); } }, h('option', { value: '' }, 'new project below'), ...(projects || []).map(p => h('option', { key: p.id, value: p.id }, `${p.id} · ${p.state}`)))),
           h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'new project ID'), h('input', { className: 'input font-mono', maxLength: 128, placeholder: 'project-id', value: newProjectId, onChange: e => { setNewProjectId(e.target.value); if (e.target.value) setProjectId(''); } })),
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'running sandbox'), h('select', { className: 'input', value: sandboxId, onChange: e => setSandboxId(e.target.value) }, h('option', { value: '' }, 'select sandbox'), ...sandboxes.map(s => h('option', { key: s.id, value: s.id }, `${s.name || s.id} · ${(s.hostId || s.host_id || '').slice(0, 16)}`)))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'running sandbox'), h(PlatinumSelect, { className: 'input', value: sandboxId, onChange: e => setSandboxId(e.target.value) }, h('option', { value: '' }, 'select sandbox'), ...sandboxes.map(s => h('option', { key: s.id, value: s.id }, `${s.name || s.id} · ${(s.hostId || s.host_id || '').slice(0, 16)}`)))),
           h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'branch (optional)'), h('input', { className: 'input font-mono', maxLength: 255, placeholder: 'independent branch', value: branch, onChange: e => setBranch(e.target.value) })),
           h('label', { className: 'flex flex-col gap-1 sm:col-span-2' }, h('span', { className: 'text-[10px] text-zinc-600' }, 'guest mount path'), h('input', { className: 'input font-mono', value: mountPath, onChange: e => setMountPath(e.target.value) })),
         ),
@@ -8873,8 +8895,8 @@ function AuditLog({ api, me, authedAt }) {
     h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
       h('div', { className: 'flex-1' }),
       h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
-      h('select', {
-        value: status, onChange: e => setStatus(e.target.value),
+      h(PlatinumSelect, {
+        'aria-label': 'Filter by status', value: status, onChange: e => setStatus(e.target.value),
         className: 'frame bg-black px-2 py-1.5 text-[13px]',
       }, ['all', 'ok', 'denied', 'error'].map(sv => h('option', { key: sv, value: sv }, sv === 'all' ? 'all statuses' : sv))),
     ),
@@ -9909,7 +9931,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         label: 'Sandbox',
         hint: 'Open, restricted, and custom network policies are supported. Stopped is fine.',
       },
-        h('select', {
+        h(PlatinumSelect, {
           value: target, onChange: e => { setTarget(e.target.value); setBindErr(''); },
           className: 'input w-full',
         },

@@ -462,6 +462,15 @@ export async function prewarmTemplates(): Promise<void> {
   }
 
   for (const r of perHost.values()) {
+    // The selector already guarantees this (`WHERE hot.dir IS NOT NULL`, plus the
+    // keep-set equality above), so this is belt-and-braces for a reason worth
+    // stating: the ::text cast below makes a NULL dir SAFE rather than loud. A
+    // bare parameter would throw 42P18 on it; the cast builds
+    // {"name": null, ...}, which jsonb containment happily matches against any
+    // presence entry with a null name -- so the template would be skipped
+    // forever, silently, with no log line. If either guard upstream is ever
+    // relaxed, fail here instead of going quiet.
+    if (!r.dir) continue;
     try {
       const commandId = await db.transaction(async (tx) => {
         // Coordinate with the on-demand endpoint. Its initial selector and this
@@ -479,7 +488,15 @@ export async function prewarmTemplates(): Promise<void> {
               h.metadata->'templatePresence'->'templates',
               '[]'::jsonb
             ) @> jsonb_build_array(jsonb_build_object(
-              'name', ${r.dir},
+              -- ::text is REQUIRED on the bound parameter. postgres.js sends a
+              -- plain string with NO type OID, and jsonb_build_object is
+              -- variadic "any", so Postgres cannot infer a bare $1 and fails the
+              -- WHOLE statement with 42P18 "could not determine data type of
+              -- parameter $1". The catch at the bottom of this loop turns that
+              -- into one warn line, so the pass goes silently inert rather than
+              -- loud: prod logged 456/hour for nine days and prewarmed nothing.
+              -- Identical trap, identical cast, as hostHealth.ts (PR #473).
+              'name', ${r.dir}::text,
               'hasRootfs', true
             ))
             OR ${recentTemplateMaterialization(r.template_id, sql`h.metadata`)}
