@@ -461,10 +461,12 @@ for H in "${HOSTS[@]}"; do
         /opt/platinum/infra/systemd/platinum-juicefs-health.timer /etc/systemd/system/
       sudo install -m 0644 /opt/platinum/infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
       # The units ExecStart these helpers straight out of the synced tree, and
-      # rsync reproduces their non-executable repository mode. GNU install
-      # cannot fix that here: source and destination are the same path, which
-      # it refuses outright as the same file, aborting the whole roll.
-      sudo chmod 0755 /opt/platinum/infra/scripts/juicefs-bootstrap.sh /opt/platinum/infra/scripts/juicefs-identity.sh /opt/platinum/infra/scripts/juicefs-mount.sh /opt/platinum/infra/scripts/juicefs-umount.sh /opt/platinum/infra/scripts/juicefs-health.sh /opt/platinum/infra/scripts/juicefs-safe-log.sh /opt/platinum/infra/scripts/juicefs-with-meta-password.sh /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
+      # rsync reproduces their non-executable repository mode and the deploy
+      # user's ownership. GNU install cannot fix that here: source and
+      # destination are the same path, which it refuses outright as the same
+      # file, aborting the whole roll. The helper below owns the one list of
+      # root-executed scripts, shared with the fresh-host installer.
+      sudo PT_REPO=/opt/platinum /opt/platinum/infra/scripts/own-root-juicefs-scripts.sh
     fi
     sudo systemctl daemon-reload
     if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
