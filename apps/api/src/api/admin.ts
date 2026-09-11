@@ -2094,7 +2094,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const r = await db.execute(sql`
       UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled})
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled}::boolean)
        WHERE id = ${id}
    RETURNING id, name,
              COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled
@@ -2127,7 +2127,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const r = await db.execute(sql`
       UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled})
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled}::boolean)
        WHERE id = ${id}
    RETURNING id, name,
              COALESCE((metadata->>'internal')::boolean, false) AS internal
