@@ -13,6 +13,8 @@ const cfg: Config = {
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
+  billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
+  billingUnsettledWarnSec: 900, billingUnsettledCritSec: 3600,
 };
 const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -260,6 +262,12 @@ const CHECK_KEYS = [
   // not cut over and cannot fire before one exists.
   'writerFenceHits',
   'fenceMissing',
+  // The uptime sampler's own scan budget: the cause (the fleet no longer fits
+  // in one cycle) and the consequence (watermarks ageing). Appended last, so
+  // the positional script above keeps binding every earlier check to the same
+  // metric it always did.
+  'billingSampleCeilingPct',
+  'billingUnsettledSec',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];

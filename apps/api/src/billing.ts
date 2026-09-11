@@ -32,6 +32,8 @@ import { sweepBalanceNotifications } from './billingNotify';
 import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
+import { noteSampleCycle } from './billingSamplerCounters';
+export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
@@ -344,8 +346,9 @@ import { MAX_SAMPLE_SECS, computeSampleSecs, num,
 // `lit` now lives in billingAccumulator.ts, beside numLit, so the segment
 // writer can import it without importing billing.ts.
 
-const SAMPLE_BATCH = 1000;
-const SAMPLE_MAX_BATCHES = 200;
+// Now defined in billingSamplerCounters.ts so alert-cron can read the ceiling
+// without importing the sampler. Re-exported for the existing call sites here.
+import { SAMPLE_BATCH, SAMPLE_MAX_BATCHES } from './billingSamplerCounters';
 
 export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
@@ -544,6 +547,23 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
 
   const t0 = Date.now();
   const owed = new Map<string, { micros: number; boxes: number }>();
+  // THE OPERATOR-FACING TOTALS, ROUNDED WHERE THE MONEY IS ROUNDED.
+  //
+  // `debited` is a sum of per-org-per-batch Math.round()s, because that is the
+  // integer handed to useCredits. The cycle line used to print `micros` as ONE
+  // Math.round of the unrounded float total, so the two numbers were rounded at
+  // different granularities and could not be subtracted: measured drift of +639
+  // and +2,942 µ$ on a single cycle, always upward (a sum of N roundings is
+  // biased up against one rounding of the sum). An operator reconciling the line
+  // reads that as money that vanished.
+  //
+  // Both are now accumulated the SAME way — per org, per batch, rounded once —
+  // so `meteredMicros - enforcedMicros` is exactly the usage belonging to orgs
+  // enforcement does not cover, and `enforcedMicros - debited` is exactly the
+  // debits that deduped against an existing ledger row. Neither difference is a
+  // rounding artefact any more.
+  let meteredMicros = 0;    // every org, whether or not it is charged
+  let enforcedMicros = 0;   // the subset enforcement covers
   let cursor = '';
   // `metered` is what the meter produced; `persisted` is what actually reached
   // billing_events. They diverge the moment write_mode stops writing rows, and
@@ -1090,20 +1110,36 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
       for (const [orgId, agg] of batchOwed) {
         const cur = owed.get(orgId) ?? { micros: 0, boxes: 0 };
         owed.set(orgId, { micros: cur.micros + agg.micros, boxes: cur.boxes + agg.boxes });
+        // Rounded HERE — same org, same batch, same rounding as the debit that
+        // was just committed for it — so the cycle line's three money numbers
+        // are differences of like for like.
+        const rounded = Math.round(agg.micros);
+        meteredMicros += rounded;
+        if (enforced.get(orgId)) enforcedMicros += rounded;
       }
     }
 
     if (found.length < SAMPLE_BATCH) break;
   }
-  if (batches >= SAMPLE_MAX_BATCHES) {
-    console.warn(`[billing] sample cycle hit the ${SAMPLE_MAX_BATCHES}-batch stop — some sandboxes were not sampled this cycle`);
+  const batchStop = batches >= SAMPLE_MAX_BATCHES;
+  if (batchStop) {
+    // A bare console.warn was the ONLY signal this ever produced: no metric, no
+    // alert rule, nothing in the database. A fleet that outgrew the scan budget
+    // therefore under-settled silently for as long as nobody read the logs.
+    // The counter below feeds platinum_billing_sample_batch_stops_total, and
+    // alert-cron watches the database-side consequence (see billingSampleCeilingPct)
+    // so the condition is still visible when the control plane itself is gone.
+    console.warn(`[billing] sample cycle hit the ${SAMPLE_MAX_BATCHES}-batch stop — ` +
+      `${SAMPLE_BATCH * SAMPLE_MAX_BATCHES} candidates is one cycle's whole budget, so sandboxes beyond it ` +
+      'are settled on a later cycle. Their intervals are DEFERRED, not dropped (the watermark only advances ' +
+      'to what was billed), but settlement latency is now a multiple of the cycle. Watch ' +
+      'platinum_billing_sample_batch_stops_total and platinum_billing_oldest_unsettled_*_s.');
   }
+  noteSampleCycle({ batchStop, capped, forgivenSecs: 0, forgivenSandboxes: 0 });
 
   // Debits already happened, inside each batch's own claim transaction. There is
   // no window here any more: a crash between metering and charging cannot exist,
   // because there is no "between".
-  let totalMicros = 0;
-  for (const [, agg] of owed) totalMicros += agg.micros;
 
   // capped and zeroSecs are the silent-revenue-hole detectors: a climbing
   // zeroSecs means a fleet-wide started_at bump is eating whole intervals with
@@ -1111,10 +1147,18 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
   // `lost` counts intervals another biller claimed first (a stop/delete flush, or a
   // second sampler during a failover window). Non-zero is normal and healthy; a
   // CLIMBING value means two samplers are running concurrently.
+  //
+  // THE THREE MONEY NUMBERS RECONCILE, and the names say how:
+  //   micros    every org's metered µ$ this cycle
+  //   enforced  the subset enforcement covers  (micros - enforced = unenforced orgs)
+  //   debited   what actually moved            (enforced - debited = deduped replays)
+  // All three are accumulated per org per batch and rounded once, so a
+  // difference between them is a fact, not a rounding artefact.
   console.log(`[billing] sample cycle: candidates=${candidates} metered=${metered} persisted=${persisted} ` +
     `mode=${sinks.mode} orgs=${owed.size} ` +
-              `micros=${Math.round(totalMicros)} debited=${debited} capped=${capped} zeroSecs=${zeroSecs} ` +
-              `lost=${lost} ms=${Date.now() - t0}`);
+              `micros=${meteredMicros} enforced=${enforcedMicros} debited=${debited} ` +
+              `capped=${capped} zeroSecs=${zeroSecs} ` +
+              `lost=${lost} batchStop=${batchStop} ms=${Date.now() - t0}`);
   if (candidates === 0) {
     const live = await db.execute(sql`
       SELECT count(*)::int AS n FROM ${sandboxes} WHERE state = 'running' AND deleted_at IS NULL
