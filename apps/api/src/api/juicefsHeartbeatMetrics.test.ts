@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { JuicefsHeartbeatMetrics } from './hosts';
+import { JuicefsHeartbeatMetrics, parseHostHeartbeatBody } from './hosts';
 
 const valid = {
   version: 1,
@@ -37,4 +37,48 @@ test('bootstrap carrier remains a strict separate v0/v1 signal before any mount 
   expect(source).toContain('function validJuicefsBootstrapCapability');
   expect(source).toContain('upd.juicefsBootstrapV = body.juicefsBootstrapV ?? 0;');
   expect(source).toContain('upd.juicefsBootstrapConfigFingerprint = body.juicefsBootstrapConfigFingerprint ?? null;');
+});
+
+// The 2026-09-06 host loss, as a test. A JuiceFS counter is absent at zero on
+// every freshly installed host; the strict schema rejected the WHOLE beat with
+// a 400; the host stopped beating, aged out to `lost`, and lost every unrelated
+// capability and all scheduling with it.
+test('an unparseable telemetry block costs the telemetry, never the host', () => {
+  const beat = {
+    version: 'v1.2.3',
+    capacity: { cpu: 8, ramMb: 16384, diskGb: 500 },
+    runnerKinds: ['microvm'],
+    juicefsVolumeV: 2,
+    casTrashV: 1,
+  } as Record<string, unknown>;
+
+  // Control: the beat without any telemetry is already good.
+  const plain = parseHostHeartbeatBody(beat, 'host_a');
+  expect(plain.juicefsVolumeV).toBe(2);
+  expect(plain.runnerKinds).toEqual(['microvm']);
+
+  // A JuiceFS metrics block the control plane cannot read — a field it has no
+  // parser for is the shape a rolled-forward agent actually produces.
+  const withFutureMetrics = { ...beat, juicefsMetrics: { ...valid, version: 3 } };
+  const salvaged = parseHostHeartbeatBody(withFutureMetrics, 'host_a');
+  expect(salvaged.juicefsVolumeV).toBe(2);           // capability survives
+  expect(salvaged.runnerKinds).toEqual(['microvm']);  // scheduling survives
+  expect(salvaged.juicefsMetrics).toBeUndefined();    // telemetry reads unavailable
+
+  // ...and nothing else is salvageable, sharedVolumeGatewayMetrics included:
+  // its absence is the ROLLBACK signal (the handler clears the stored sample),
+  // so a dropped block there would report a downgrade that did not happen.
+  expect(() => parseHostHeartbeatBody(
+    { ...beat, sharedVolumeGatewayMetrics: { requests: 'many' } }, 'host_a',
+  )).toThrow();
+
+  // A capability, a liveness fact or a lifecycle signal we cannot read is
+  // likewise a host we must not believe. A capability, a liveness fact or a
+  // lifecycle signal we cannot read is a host we must not believe.
+  expect(() => parseHostHeartbeatBody({ ...beat, runnerKinds: ['not-a-runner'] }, 'host_a')).toThrow();
+  expect(() => parseHostHeartbeatBody({ ...beat, juicefsVolumeV: -1 }, 'host_a')).toThrow();
+  expect(() => parseHostHeartbeatBody(
+    { ...beat, juicefsMetrics: { ...valid, version: 3 }, runnerKinds: ['not-a-runner'] },
+    'host_a',
+  )).toThrow();
 });

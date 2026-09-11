@@ -748,10 +748,77 @@ const HeartbeatBody = z.object({
   runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
 });
 
+// The one block whose absence already means "unavailable".
+//
+// DELIBERATELY NOT sharedVolumeGatewayMetrics. That block's absence is the
+// ROLLBACK signal — the handler clears the stored sample and its timestamp so a
+// downgraded agent cannot leave stale gateway activity looking current — so
+// dropping a malformed one would erase the last good sample and report a
+// rollback that did not happen. hostSharedVolumeGatewayMetric.int.test.ts pins
+// the opposite behaviour there on purpose: reject the beat, keep the sample.
+// juicefsMetrics is the other way round; its own comment above says absent is
+// handled "as unavailable, never a stale last-known-good metric", so dropping
+// it loses nothing that was not already lost.
+const HEARTBEAT_TELEMETRY_KEYS = ['juicefsMetrics'] as const;
+
+/** One warning per key per host per interval — a 5s beat would otherwise log
+ * 720 identical lines an hour, and the point is to be noticed, not buried. */
+const telemetryDropLogged = new Map<string, number>();
+const TELEMETRY_DROP_LOG_INTERVAL_MS = 5 * 60_000;
+
 // The route and the executable Go-to-TS wire contract intentionally share the
 // exact same strict parser. Unknown carrier keys must reject the entire beat.
-export function parseHostHeartbeatBody(value: unknown) {
-  return HeartbeatBody.parse(value);
+//
+// EXCEPT the telemetry blocks above. Requiring them outright is what took a
+// whole host offline: every JuiceFS counter is absent at zero, the strict
+// schema rejected the WHOLE beat with a 400, the host aged out to `lost`, and
+// it lost every unrelated capability and all scheduling with it — for a
+// gauge. The counters themselves now default to zero, but the blast radius
+// was never the counters: ANY future shape disagreement in a block nobody
+// schedules on would do the same thing again.
+//
+// So a telemetry block that does not parse is DROPPED, not repaired and not
+// tolerated. The rest of the beat is accepted, and the handler already treats
+// an absent block as "unavailable" rather than as a stale last-known-good
+// reading — so the operator sees telemetry go dark on that host, which is the
+// honest report, instead of the host itself going dark. The block is never
+// stored unvalidated, so the allowlist still holds: this cannot become a
+// raw-metadata side channel.
+export function parseHostHeartbeatBody(value: unknown, hostId?: string) {
+  const first = HeartbeatBody.safeParse(value);
+  if (first.success) return first.data;
+
+  // Only salvage when EVERY complaint is about a telemetry block. One issue
+  // anywhere else and the original error is thrown untouched.
+  const dropped = new Set<string>();
+  for (const issue of first.error.issues) {
+    const key = issue.path[0];
+    if (typeof key !== 'string' || !(HEARTBEAT_TELEMETRY_KEYS as readonly string[]).includes(key)) {
+      throw first.error;
+    }
+    dropped.add(key);
+  }
+
+  const salvaged = { ...(value as Record<string, unknown>) };
+  for (const key of dropped) delete salvaged[key];
+  const second = HeartbeatBody.safeParse(salvaged);
+  // Dropping a key cannot introduce a new failure, but if it somehow did, the
+  // original error is the truthful one to report.
+  if (!second.success) throw first.error;
+
+  for (const key of dropped) {
+    const mapKey = `${hostId ?? 'unknown'}:${key}`;
+    const now = Date.now();
+    const last = telemetryDropLogged.get(mapKey) ?? 0;
+    if (now - last < TELEMETRY_DROP_LOG_INTERVAL_MS) continue;
+    telemetryDropLogged.set(mapKey, now);
+    console.warn(
+      `[hosts] heartbeat from ${hostId ?? 'unknown'}: ${key} did not match the accepted shape and was dropped. ` +
+        'The beat was accepted and the host stays scheduled; this telemetry reads as unavailable until the ' +
+        `agent sends a shape the control plane knows. ${first.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+    );
+  }
+  return second.data;
 }
 
 /** A carrier capability is deliberately a two-field tuple.  Accepting a
@@ -1746,7 +1813,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const body = parseHostHeartbeatBody(await c.req.json());
+    const body = parseHostHeartbeatBody(await c.req.json(), id);
     if (!validJuicefsBootstrapCapability(body.juicefsBootstrapV, body.juicefsBootstrapConfigFingerprint)) {
       return c.json({ error: 'invalid JuiceFS bootstrap carrier capability' }, 400);
     }
