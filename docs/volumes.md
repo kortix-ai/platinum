@@ -6,7 +6,7 @@ description: Persistent disks that outlive sandboxes. Create a volume once, atta
 
 A volume is persistent storage that outlives a sandbox. Platinum has two explicit products with intentionally different guarantees.
 
-Volumes are feature-gated per org. Manage them in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
+Manage volumes in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
 
 ## Choose a volume type
 
