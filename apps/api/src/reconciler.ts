@@ -54,9 +54,15 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds, billingSinks } from './config';
 import { auditRaw } from './audit';
-import { finalizeInterval, isComputeState } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
+// Re-exported, not redefined: the counters moved to billingFinalize.ts so every
+// call site of the flush can reach them (see the comment there), and server.ts's
+// /metrics keeps importing the same name from the same module it always has.
+export { transitionSettlementLosses } from './billingFinalize';
+import { closeOpenSegments } from './billingSegmentWriter';
+import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
@@ -80,6 +86,80 @@ import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { advanceJuicefsFilesystemRecoveryReattach, advanceJuicefsFilesystemRecoveryRootFencing, dispatchPendingJuicefsFilesystemRecoveryIncidentAcks, dispatchPendingJuicefsGitProjectQuotaRecovery, dispatchPendingJuicefsQuotaRecovery, dispatchPendingJuicefsRootRecoveryAcks, finalizeJuicefsFilesystemRecoveryEpoch, releaseQuotaRecoveryAttachmentLeases } from './juicefsQuotaRecovery';
 import { advanceJuicefsQuotaRecoveryHandoffs } from './juicefsQuotaRecoveryHandoff';
 import { dispatchJuicefsTransportClosure, reconcileJuicefsTransportClosure } from './juicefsTransportClosure';
+
+/**
+ * Settle the interval a reconciler transition just ended.
+ *
+ * Every pass in this file that moves a sandbox out of a COMPUTE state — the
+ * phantom reaper, the stuck-'stopping' converge, the host-loss failover — used
+ * to write the new state and stop there. The residual since the last 60 s sample
+ * was simply lost, and lost permanently: the sampler floors the compute base at
+ * started_at, which the next /start re-stamps, so no later cycle can ever reach
+ * those seconds again. The deleted-watermark close-out (§3.53) is not a net for
+ * this either — it only ever looks at rows with deleted_at set, and none of
+ * these transitions tombstones anything.
+ *
+ * `endAt` and `computeUntil` are the caller's CAPTURED transition facts, from
+ * the same statement that wrote the state. Re-reading them here is the over-bill
+ * finalizeInterval was written to make impossible.
+ *
+ * Never terminal: every state these passes converge to is recoverable, so the
+ * watermark stays open. Re-settling is safe regardless — the compare-and-swap
+ * means a second call over an already-settled interval writes nothing.
+ */
+async function settleTransition(args: {
+  id: string; orgId: string; userId: string | null;
+  cpu: number; ramMb: number; diskGb: number;
+  endAt: Date; computeUntil: boolean; label: string;
+  /**
+   * Platform inventory. `pool:true` is the one and only row the sampler
+   * excludes, by exactly this predicate (billing.ts candidate query:
+   * `(s.metadata->>'pool')::text IS DISTINCT FROM 'true'`), so a pool VM's
+   * watermark has never moved and a flush here would book its whole life.
+   */
+  pool?: boolean;
+  /** An open transaction to settle inside, so the claim and its bill are one commit. */
+  tx?: any;
+}): Promise<void> {
+  // Two skips, and they do NOT share a justification — the earlier wording said
+  // the sampler excluded both, and it does not:
+  //   pool:true      — genuinely invisible to the sampler (the predicate above),
+  //                    so its watermark still sits at creation and one flush
+  //                    would bill the whole life of the box in a single row.
+  //   BUILDER_ORG_ID — SAMPLED, like any other org. The candidate query filters
+  //                    on `pool` and nothing else, so a builder-org VM that is
+  //                    not marked pool:true is metered on the normal 60 s
+  //                    cadence and its watermark does advance. Skipping it here
+  //                    therefore drops only the residual since the last sample,
+  //                    which is accepted because the org is our own — not
+  //                    because the sampler had already excluded it.
+  if (args.pool || args.orgId === BUILDER_ORG_ID) return;
+  try {
+    const res = await finalizeInterval({
+      spec: { sandboxId: args.id, orgId: args.orgId, userId: args.userId,
+              cpu: args.cpu, ramMb: args.ramMb, diskGb: args.diskGb },
+      endAt: args.endAt,
+      computeUntil: args.computeUntil,
+      terminal: false,
+      tx: args.tx,
+    });
+    // A deferral is a lost interval, not an ordinary "nothing to bill" — see
+    // noteDeferredSettlement, which every call site of the flush now shares.
+    if (res.deferred) {
+      noteDeferredSettlement(args.id, args.label);
+    } else if (res.billed) {
+      console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
+                  `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
+    }
+  } catch (e: any) {
+    noteFailedSettlement();
+    // Logged, never rethrown. A convergence that cannot be billed must still
+    // converge — a row wedged in a transient state accrues far more than the
+    // residual is worth. The savepoint rolled the claim back, so the interval
+    // stays claimable, but nothing else will come for it: say so loudly.
+    console.error(`[billing] ${args.label} flush FAILED for ${args.id} — residual unbilled: ${e?.message ?? e}`);
+  }
+}
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -4196,248 +4276,8 @@ async function cycle(): Promise<void> {
     RETURNING id`);
   if ((stuckMig as any[]).length) console.warn(`[reconciler] swept ${(stuckMig as any[]).length} stuck 'migrating' row(s) → stopped (orphaned mid-migrate)`);
 
-  // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
-  // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
-  // be recovered locally. Two paths:
-  //   (a) backup_s3_key NOT NULL → schedule onto a fresh host, queue
-  //       sandbox.restore_from_backup, flip state='restoring'. The user
-  //       sees a brief blip but their data survives (up to the last
-  //       sandbox.backup which is up to backup_interval_min stale).
-  //   (b) no backup → flip to failed-start with a clear error message so
-  //       the user/SDK can react. Release capacity. Detach volumes (the
-  //       volume-stranded sweep further down handles the volume side).
-  // Pool VMs are skipped — losing a warm-pool VM is fine, the pool refills.
-  // HOST_LOST_GRACE_MS (10 min, module-level const above) is intentionally
-  // longer than the 5 min "mark host lost" threshold so a brief network blip
-  // doesn't trigger a destructive failover.
-  // Refuse to restore from a backup older than this multiplier × the
-  // sandbox's configured backup_interval_min. A stale backup means the
-  // user's last N minutes of state are lost, AND the restore quietly
-  // succeeds — that's silent data corruption. Default 1.5 = restore is
-  // OK up to half-an-interval past schedule (covers normal queue latency
-  // and one missed cycle); past that we flip to failed-start with a clear
-  // message so the user/SDK can react.
-  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
-  const lostSbx = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.org_id, s.backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min, s.backup_volume_attachment_manifest,
-           -- Which backend to re-place onto. schedule() gates the host on it.
-           s.runtime
-      FROM ${sandboxes} s
-      JOIN hosts h ON h.id = s.host_id
-     WHERE s.state IN ('running', 'starting', 'resuming')
-       AND s.deleted_at IS NULL
-       AND s.org_id <> ${BUILDER_ORG_ID}
-       AND h.state = 'lost'
-       AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
-     LIMIT 50
-  `);
-  for (const row of (lostSbx as any[])) {
-    const sbxId = row.id as string;
-    const hasBackup = !!row.backup_s3_key;
-    const backupManifest = hasBackup
-      ? recoveryVolumeManifest(row.backup_volume_attachment_manifest)
-      : [];
-    // A host heartbeat going silent is not a source power or storage fence. A
-    // partitioned source VM can continue writing a JuiceFS RW export while a
-    // replacement guest starts elsewhere.  Until a provider/power fence is
-    // persisted, automatic host-loss recovery deliberately leaves such
-    // sandboxes stopped and operator-visible rather than risking split-brain.
-    const heartbeatOnlyJuicefsRw = !!backupManifest
-      && backupManifest.some((entry) => entry.driver === 'juicefs' && entry.mode === 'rw');
-    if (hasBackup && (!backupManifest || backupManifest.some((entry) => entry.type === 'local') || heartbeatOnlyJuicefsRw)) {
-      const reason = !backupManifest
-        ? 'backup volume attachment manifest is missing or corrupt'
-        : heartbeatOnlyJuicefsRw
-          ? 'a live JuiceFS RW attachment has no source power/storage fence; automatic host-loss recovery is unsafe'
-          : 'a Local Volume is host-pinned and cannot be moved to a replacement host';
-      const upd = await db.execute(sql`
-        UPDATE ${sandboxes}
-           SET state = 'failed-start', stopped_at = NOW(),
-               error_message = ${`automatic host-loss restore refused: ${reason}; original host disk and backup kept for explicit recovery`}
-         WHERE id = ${sbxId}
-           AND host_id = ${row.host_id}
-           AND state IN ('running', 'starting', 'resuming')
-           AND deleted_at IS NULL
-         RETURNING id
-      `);
-      if ((upd as any[]).length) {
-        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        console.warn(`[reconciler] auto-failover ${sbxId}: ${reason} — refusing automatic re-placement`);
-      }
-      continue;
-    }
-    // Staleness gate: only fires when the sandbox is configured for periodic
-    // backups (backup_interval_min > 0). One-shot backups (interval = 0, set
-    // explicitly by the user) don't have a "staleness" concept — they were
-    // taken once on purpose. last_backup_at is only written when the host-
-    // agent reports the backup completed (hosts.ts:767), so it's a true
-    // "last-good" timestamp rather than "last attempted".
-    if (hasBackup && row.backup_interval_min && row.backup_interval_min > 0) {
-      const intervalMs = (row.backup_interval_min as number) * 60_000;
-      const lastBackup = row.last_backup_at ? new Date(row.last_backup_at as any).getTime() : 0;
-      const ageMs = Date.now() - lastBackup;
-      if (lastBackup === 0 || ageMs > intervalMs * BACKUP_STALE_MULTIPLIER) {
-        // Re-check last_backup_at INSIDE the UPDATE so a concurrent
-        // sandbox.backup completion (which writes last_backup_at = NOW())
-        // can't be clobbered by this stale read. If a backup landed between
-        // our SELECT and this UPDATE, the AND last_backup_at filter fails
-        // and the row is left alone — the next cycle will see fresh data
-        // and take the regular failover path.
-        //
-        // NO deleted_at — the same correction #606 made to the sibling branch
-        // below, which this one was missed by. "The backup is stale" is a fact
-        // about S3, not about the host: the rootfs is sitting on the unreachable
-        // machine, intact, and a stale backup is strictly MORE data than none.
-        // Tombstoning it deleted both copies the moment the host came back.
-        const upd = await db.execute(sql`
-          UPDATE ${sandboxes}
-             SET state = 'failed-start',
-                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
-                 stopped_at = NOW()
-           WHERE id = ${sbxId}
-             AND state IN ('running', 'starting', 'resuming')
-             AND deleted_at IS NULL
-             AND (
-               last_backup_at IS NULL
-               OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
-             )
-           RETURNING id
-        `);
-        if (!(upd as any[]).length) continue; // concurrent backup landed; let next cycle decide
-        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        const { recordHostEvent } = await import('./hostEvents');
-        recordHostEvent({
-          hostId: row.host_id,
-          sandboxId: sbxId,
-          kind: 'restore_stale_backup',
-          severity: 'error',
-          message: `refused failover: backup ${lastBackup ? Math.floor(ageMs / 60_000) + ' min stale' : 'never completed'}`,
-          context: { ageMs, intervalMin: row.backup_interval_min, lastBackupAt: row.last_backup_at },
-        });
-        console.log(`[reconciler] auto-failover ${sbxId}: backup too stale (${Math.floor(ageMs / 60_000)} min, interval ${row.backup_interval_min} min) — flipped to failed-start`);
-        continue;
-      }
-    }
-    if (hasBackup) {
-      // Try to schedule onto a fresh host (NOT the lost one). Skip if no
-      // capacity — we'll try again next cycle.
-      const { schedule } = await import('./scheduler');
-      const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-      const sched = await schedule({
-        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
-        // Re-place onto a host that can RUN this backend, not merely fit it.
-        runtime: row.runtime,
-        // Keep the box IN its region — failover never crosses regions (S3 CAS +
-        // host-local volumes are region-local, so a cross-region restore 404s).
-        region: normalizeToPublicRegion(row.region) ?? undefined,
-        minSecretPolicyV,
-      });
-      if (!sched) {
-        console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
-        continue;
-      }
-      const { templates: tpl } = await import('./db/schema');
-      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-      if (!tplRow) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
-        continue;
-      }
-      // Retarget the sandbox, its stable Shared attachment identities, and the
-      // restore command as one commit. A host-loss recovery cannot otherwise
-      // restore a guest on the target while attachment rows still point at the
-      // lost host (or duplicate them after the completion arrives).
-      let claimed = false;
-      try {
-        claimed = await db.transaction(async (tx) => {
-          await lockJuicefsAttachmentOrgsForSandbox(tx, sbxId);
-          const [locked] = await tx.select({
-            hostId: sandboxes.hostId,
-            state: sandboxes.state,
-            deletedAt: sandboxes.deletedAt,
-            backupVolumeAttachmentManifest: sandboxes.backupVolumeAttachmentManifest,
-          })
-            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
-          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
-          const lockedManifest = recoveryVolumeManifest(locked.backupVolumeAttachmentManifest);
-          if (!lockedManifest || !backupManifest || !recoveryManifestsEqual(lockedManifest, backupManifest)) {
-            throw new Error('backup volume attachment manifest changed before host-loss restore admission');
-          }
-          const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
-          await moveJuicefsVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
-          const volumeAttachmentManifest = await sharedVolumeAttachmentManifest(tx, sbxId);
-          const liveManifest = recoveryVolumeManifest(volumeAttachmentManifest);
-          if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
-            throw new Error('current Shared Volume attachment set differs from the backup manifest');
-          }
-          await tx.update(sandboxes).set({
-            prevHostId: row.host_id,
-            hostId: sched.hostId,
-            vsockCid: sched.vsockCid,
-            internalIp: null,
-            state: 'restoring',
-            errorMessage: null,
-          }).where(eq(sandboxes.id, sbxId));
-          await enqueueHostCommand({
-            hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-            payload: {
-              sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-              kernelPath: (tplRow as any).kernelPath,
-              volumeAttachmentManifest,
-              volumeAttachmentsPreAdmitted: true,
-              supersededAttachmentIds,
-            },
-          }, tx);
-          return true;
-        });
-      } catch (error: any) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        console.warn(`[reconciler] auto-failover ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
-        continue;
-      }
-      if (!claimed) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        continue;
-      }
-      // The previous host is past its loss grace, so release only after the
-      // target claim committed. The target reservation belongs to the restore.
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      wakeHost(sched.hostId);
-      console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
-    } else {
-      // NO deletedAt. Marking it failed-start releases the capacity, which is
-      // the point; TOMBSTONING it schedules the destruction of data that is very
-      // probably still fine.
-      //
-      // "Unreachable for 10 minutes" is not "gone". A rack switch, a wedged
-      // host-agent (the D-state pileup class), or a partition all produce it
-      // while the machine and its Cloud Hypervisor processes keep running the
-      // customer's VM with the disk intact. deletedAt is what makes a row
-      // eligible for sandbox.delete AND puts it in reapDisk once it is 30 min
-      // old — so the moment the host came back, the one surviving copy of that
-      // customer's work was removed.
-      //
-      // And nothing walked it back: restorePhantomReaped() only matches
-      // 'reaped: VM not in host ownedSandboxes%', which this path never writes.
-      // A tombstone here was terminal.
-      //
-      // Leaving the row un-tombstoned costs an orphan jaildir IF the host is
-      // truly dead — and if it is truly dead, that disk is gone with it anyway.
-      // The asymmetry is the whole argument: unnecessary disk on a corpse, or a
-      // live customer's only copy.
-      await db.update(sandboxes).set({
-        state: 'failed-start',
-        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore '
-          + '(disk left INTACT on that host — recoverable if it returns)',
-      }).where(eq(sandboxes.id, sbxId));
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
-    }
-  }
+  // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
+  await reconcileLostHostSandboxes();
 
   // 1.51) A stop that could not snapshot leaves the sandbox unresumable while
   // reporting success (pause.go:427 and :443 both return nil). Recover from the
@@ -4477,7 +4317,11 @@ async function cycle(): Promise<void> {
   // CH with SIGKILL — surfacing as `snapshot: signal: killed`. Observed
   // in e2e flow 34 against the kortix fixture.
   const candidates = await db.execute(sql`
-    SELECT s.id, s.internal_ip, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.org_id
+    SELECT s.id, s.internal_ip, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.org_id,
+           -- Billing attribution for the residual flush on the reap below. The
+           -- pool marker is read here rather than assumed from org_id: this pass
+           -- deliberately includes builder-org VMs, and they must not be billed.
+           s.created_by, (s.metadata->>'pool') AS pool
       FROM ${sandboxes} s
      WHERE s.state = 'running'
        AND s.internal_ip IS NOT NULL
@@ -4606,13 +4450,27 @@ async function cycle(): Promise<void> {
       // COALESCE(deleted_at, stopped_at). state='running' guard: a
       // concurrent /stop may have transitioned the row between the ping
       // and this write — don't clobber it back to failed-start.
-      await db.execute(sql`
+      const reaped = (await db.execute(sql`
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                error_message = 'reconcile: invm-agent unreachable',
                stopped_at = NOW()
          WHERE id = ${id} AND deleted_at IS NULL AND state = 'running'
-      `);
+        RETURNING id, stopped_at
+      `) as any[])[0];
+      // Bill what the reap ended, at the instant it ended. The state guard above
+      // is what makes computeUntil unconditionally true here: the row was
+      // 'running' when this statement matched it, and 'failed-start' is outside
+      // the sampler's candidate states, so this is the last chance to charge
+      // either compute or storage for that span.
+      if (reaped) {
+        await settleTransition({
+          id, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(reaped.stopped_at), computeUntil: true,
+          pool: String(row.pool ?? '') === 'true', label: 'phantom reap',
+        });
+      }
       if (row.host_id) {
         await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('./hostEvents');
@@ -5935,7 +5793,13 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           terminal: true,
           flags,
         });
-        if (res.billed) {
+        // A deferral leaves the watermark OPEN, so this row comes back next
+        // cycle — but only while its deleted_at is still inside the window
+        // above, after which the stale sweep stamps it closed unbilled. Counted
+        // and said out loud like every other call site.
+        if (res.deferred) {
+          noteDeferredSettlement(r.id, 'close-out');
+        } else if (res.billed) {
           console.log(`[reconciler] close-out ${r.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                       `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
         }
@@ -5952,17 +5816,135 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
   // matches rows that are deleted AND still open.
   try {
-    await db.execute(sql`
-      UPDATE sandbox_billing_watermark w
-         SET finalized_at = now(), updated_at = now()
-        FROM ${sandboxes} s
-       WHERE s.id = w.sandbox_id
-         AND s.deleted_at IS NOT NULL
-         AND w.finalized_at IS NULL
-         AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
-              OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
-    `);
+    // ONE snapshot for this whole stale close-out, not re-read per row: the
+    // set-based UPDATE below and the segment close it drives must agree on
+    // whether segments exist to close.
+    const accWrite = billingSinks().accumulators;
+    await db.transaction(async (tx) => {
+      const closed = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark w
+           SET finalized_at = now(), updated_at = now()
+          FROM ${sandboxes} s
+         WHERE s.id = w.sandbox_id
+           AND s.deleted_at IS NOT NULL
+           AND w.finalized_at IS NULL
+           AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+                 -- NOT WHEN THE FENCE IS WHY IT NEVER SETTLED.
+                 --
+                 -- This arm stamps finalized_at with no settlement in between, on
+                 -- the reasoning that a residual nobody could bill in 24 hours is
+                 -- not going to be billed. That reasoning fails for exactly one
+                 -- cause: the DATABASE refused the settlement. closeDeletedWatermarks
+                 -- runs on the reconciler leader and the lease carries no version
+                 -- predicate, so if the leader is a build with no segment writer
+                 -- every retry is fenced -- and then this sweep closes the row and
+                 -- the interval is forfeited for good. The fence is supposed to
+                 -- RETAIN the money until a compatible writer arrives; a deadline
+                 -- that expires it turns a refusal into a write-off.
+                 --
+                 -- So leave those rows open. They stay visible to the same
+                 -- close-out, they keep paging through the fence-hit alert, and a
+                 -- compatible leader settles them whenever it appears.
+                 AND NOT EXISTS (
+                   SELECT 1 FROM billing_writer_fence_hits f
+                    WHERE f.sandbox_id = w.sandbox_id
+                      AND f.terminal
+                      AND f.refused_at >= s.deleted_at))
+                -- Pool boxes are stamped closed deliberately and bill nothing, so
+                -- no interval can be forfeited here.
+                OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
+         RETURNING w.sandbox_id
+      `) as any as any[];
+      // These sandboxes are stamped finalized with no settlement in between —
+      // the fenced close-out this file runs on the fast path never ran for
+      // them, so any segment still open would sit there forever, read by a
+      // windowed usage query as still accruing right up to whenever that query
+      // happens to run. Closing them here with the terminal reason is the only
+      // thing that ever will.
+      if (accWrite && closed.length > 0) {
+        await closeOpenSegments(tx, 'delete', { sandboxIds: closed.map((row: any) => row.sandbox_id) });
+      }
+    });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
+
+  await closeOrphanWatermarks();
+}
+
+/**
+ * Stamp closed every watermark whose SANDBOX ROW IS GONE.
+ *
+ * The sweep above only ever sees rows it can join to `sandboxes`, so it cannot
+ * reach these: sandbox_billing_watermark has no foreign key (usage must outlive
+ * its sandbox — see the table comment in db/schema.ts), and both hard-delete
+ * paths, purgeSoftDeletedSandboxes at 30 days and the failed-start TTL purge,
+ * delete the sandbox and leave the watermark behind, open forever. A live
+ * database had four of them.
+ *
+ * An open orphan watermark is a standing claim on money: anything holding a
+ * stale id can hand it to finalizeInterval, which reads its anchors from this
+ * table alone. That flush now refuses (it checks the sandbox row inside the
+ * settlement transaction), and this closes the row out so nothing has to.
+ *
+ * STAMPED, NEVER DELETED. finalized_at is precisely "no further interval is ever
+ * billed for this sandbox" in this schema; the row itself carries the lifetime
+ * usage totals and the org/user attribution that the sandbox row no longer can,
+ * and deleting a financial record to tidy up a claim is not a trade this codebase
+ * makes anywhere else.
+ *
+ * Bounded per cycle exactly like the billing pass above — a sweep over a table
+ * with no join is the one that can run away on a backlog — and nothing is lost
+ * by the bound: an orphan that misses this cycle is still an orphan on the next.
+ *
+ * `only` scopes the sweep to specific ids. Test seam, the same one the flags DI
+ * gives the passes above: this is otherwise fleet-wide, and a suite that ran it
+ * unscoped against a shared dev database would stamp rows it does not own.
+ */
+export async function closeOrphanWatermarks(only?: readonly string[]): Promise<number> {
+  if (only && only.length === 0) return 0;
+  // Inlined, VALIDATED ids — drizzle binds a JS array as one text parameter,
+  // which Postgres rejects as a malformed array literal. Same lit() the segment
+  // writer and the cutover use.
+  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  try {
+    // ONE snapshot for the whole sweep, like the stale close above: the UPDATE
+    // and the segment close it drives must agree on whether segments exist.
+    const accWrite = billingSinks().accumulators;
+    return await db.transaction(async (tx) => {
+      const closed = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark
+           SET finalized_at = now(), updated_at = now()
+         WHERE sandbox_id IN (
+                 SELECT w.sandbox_id
+                   FROM sandbox_billing_watermark w
+                  WHERE w.finalized_at IS NULL
+                    -- Genuinely absent, not soft-deleted: a tombstoned sandbox
+                    -- still owes its residual and belongs to the billing pass
+                    -- above, which would never get to bill it if this closed it
+                    -- first.
+                    AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = w.sandbox_id)${scope}
+                  ORDER BY w.updated_at
+                  LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
+        RETURNING sandbox_id
+      `) as any as any[];
+      // Same reason as the stale close: no settlement ever closed these, so an
+      // open segment would be read as still accruing right up to whenever a
+      // windowed usage query happens to run. No open_ver bump (which the stale
+      // close also omits): the fence exists to make an IN-FLIGHT settlement lose
+      // its claim, and for a sandbox whose row is gone there can be none — the
+      // sampler's candidate query joins `sandboxes`, and the flush now refuses.
+      if (accWrite && closed.length > 0) {
+        await closeOpenSegments(tx, 'delete', { sandboxIds: closed.map((row: any) => row.sandbox_id) });
+      }
+      if (closed.length > 0) {
+        console.warn(`[reconciler] closed ${closed.length} ORPHAN watermark(s) whose sandbox row is gone — `
+          + 'they were still claimable and a flush handed one of these ids would have debited a ghost');
+      }
+      return closed.length;
+    });
+  } catch (e: any) {
+    console.warn(`[reconciler] orphan watermark close err: ${e.message}`);
+    return 0;
+  }
 }
 
 // Orphan pending-volume sweep — see the call site in cycle() step 3.3. A POST
@@ -7128,6 +7110,8 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
        ORDER BY sandbox_id, created_at DESC
     )
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
+           -- Billing attribution for the residual flush on the 'stopping' converge.
+           s.org_id, s.created_by, (s.metadata->>'pool') AS pool,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            (s.lifecycle_claimed_at IS NOT NULL
              AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
@@ -7162,8 +7146,19 @@ export async function revertStaleStartWithoutCommand(row: any): Promise<boolean>
   return true;
 }
 
-export async function reconcileStuckTransitions(): Promise<void> {
-  const rows = await selectStuckTransitionRows();
+export async function reconcileStuckTransitions(sandboxId?: string): Promise<void> {
+  // Production calls this with no argument, over the whole fleet — that is the
+  // default and it is unchanged. `sandboxId` exists for the integration replay,
+  // because this pass does not merely observe: it converges rows to 'stopped'
+  // and BILLS the residual through settleTransition. A test that drives it
+  // unscoped therefore settles, and charges, every wedged row that happens to
+  // share the database — including sandboxes belonging to orgs the test never
+  // created. Scoping the read is the only thing that bounds the write.
+  // (The `selectStuckTransitionRows()` spelling of the fleet-wide call is also
+  // what destructivePaths.guard.test.ts follows to reach this pass's query and
+  // check the neverHeldData columns it selects; comments are stripped there, so
+  // the call itself has to carry it.)
+  const rows = await (sandboxId ? selectStuckTransitionRows(sandboxId) : selectStuckTransitionRows());
   for (const row of rows) {
     const id: string = row.id;
     // Freeing the resource and destroying the artifacts are two different acts,
@@ -7274,7 +7269,23 @@ export async function reconcileStuckTransitions(): Promise<void> {
         }).catch(() => {});
         console.log(`[reconciler] stuck stopping (guest alive) → re-enqueued stop: ${id}`);
       } else {
-        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping'`);
+        const conv = (await db.execute(sql`
+          UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW()
+           WHERE id=${id} AND state='stopping'
+          RETURNING id, stopped_at`) as any[])[0];
+        // 'stopping' IS a compute state (billingFinalize's COMPUTE_STATES), and
+        // this is the running -> stopped transition for a box whose host never
+        // reported one — so it is the stop flush, and nothing else will run it.
+        // Prod has wedged rows here for ~11 h; converging them without a flush
+        // discarded every second since the last sample.
+        if (conv) {
+          await settleTransition({
+            id, orgId: row.org_id, userId: row.created_by ?? null,
+            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+            endAt: new Date(conv.stopped_at), computeUntil: true,
+            pool: String(row.pool ?? '') === 'true', label: 'stuck-stopping converge',
+          });
+        }
         if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.log(`[reconciler] stuck stopping (guest dead) → stopped: ${id}`);
       }
@@ -8658,5 +8669,339 @@ export async function restoreLostStopSnap(): Promise<void> {
       context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
     });
     console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
+  }
+}
+
+
+// §1.5 Host-loss auto-failover, extracted from cycle() so the settlement it
+// now performs can be driven directly by a test. Behaviour is unchanged: the
+// cycle calls it in the same place, and everything it touches was already
+// module scope.
+export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<void> {
+  // `sandboxId` is optional and defaults to fleet-wide: production (cycle(), §1.5)
+  // calls it with no argument and behaves exactly as before. It exists for the
+  // same reason selectStuckTransitionRows() takes one — every branch below
+  // settles an interval, i.e. WRITES BILLING ROWS, so an integration test that
+  // drives this pass unscoped bills every lost-host sandbox in the database,
+  // including other tenants'. The region predicate is not a scope: it is
+  // satisfied by any row in the CP's own region, which is where a shared dev
+  // database's foreign fixtures live too.
+  const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
+  // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
+  // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
+  // be recovered locally. Two paths:
+  //   (a) backup_s3_key NOT NULL → schedule onto a fresh host, queue
+  //       sandbox.restore_from_backup, flip state='restoring'. The user
+  //       sees a brief blip but their data survives (up to the last
+  //       sandbox.backup which is up to backup_interval_min stale).
+  //   (b) no backup → flip to failed-start with a clear error message so
+  //       the user/SDK can react. Release capacity. Detach volumes (the
+  //       volume-stranded sweep further down handles the volume side).
+  // Pool VMs are skipped — losing a warm-pool VM is fine, the pool refills.
+  // HOST_LOST_GRACE_MS (10 min, module-level const above) is intentionally
+  // longer than the 5 min "mark host lost" threshold so a brief network blip
+  // doesn't trigger a destructive failover.
+  // Refuse to restore from a backup older than this multiplier × the
+  // sandbox's configured backup_interval_min. A stale backup means the
+  // user's last N minutes of state are lost, AND the restore quietly
+  // succeeds — that's silent data corruption. Default 1.5 = restore is
+  // OK up to half-an-interval past schedule (covers normal queue latency
+  // and one missed cycle); past that we flip to failed-start with a clear
+  // message so the user/SDK can react.
+  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const lostSbx = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+           -- created_by: billing attribution for the residual flush each branch
+           -- below now performs. Without it the per-user accumulators would be
+           -- blank for every host-loss settlement.
+           s.gpus, s.region, s.org_id, s.created_by, s.backup_s3_key, s.vsock_cid,
+           s.last_backup_at, s.backup_interval_min, s.backup_volume_attachment_manifest,
+           -- Which backend to re-place onto. schedule() gates the host on it.
+           s.runtime
+      FROM ${sandboxes} s
+      JOIN hosts h ON h.id = s.host_id
+     WHERE s.state IN ('running', 'starting', 'resuming')
+       AND s.deleted_at IS NULL
+       AND s.org_id <> ${BUILDER_ORG_ID}
+       AND h.state = 'lost'
+       AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       ${onlySandbox}
+     LIMIT 50
+  `);
+  for (const row of (lostSbx as any[])) {
+    const sbxId = row.id as string;
+    const hasBackup = !!row.backup_s3_key;
+    // THE METER STOPS HERE, ON EVERY BRANCH BELOW.
+    //
+    // A lost host's sandboxes were still in a compute state when this pass found
+    // them, and no branch settled anything. With a backup the row went to
+    // 'restoring' and the residual — the whole silent window plus the 10 min
+    // grace, at RUNNING rates — was then dropped when the restore re-anchored
+    // it. Without one the row went to 'failed-start' with no stopped_at stamped
+    // at all, so a later DELETE computed endAt = new Date(0) and billed nothing
+    // whatsoever, not even the storage that rootfs is still occupying.
+    //
+    // OPEN PRODUCT QUESTION, deliberately not answered here: whether the silent
+    // window (last heartbeat -> detection) is billable at all. This settles at
+    // the DETECTION instant, which is the conservative plumbing choice — it
+    // stops the bleeding and stops a dead box billing indefinitely — but it does
+    // charge for minutes in which the guest may already have been gone. The
+    // alternative anchor is h.last_heartbeat. Changing endAt to the heartbeat
+    // would REDUCE what customers pay; nothing here should ever raise it. Pick
+    // one when product decides, and change only this instant.
+    const lostAt = new Date();
+    const backupManifest = hasBackup
+      ? recoveryVolumeManifest(row.backup_volume_attachment_manifest)
+      : [];
+    // A host heartbeat going silent is not a source power or storage fence. A
+    // partitioned source VM can continue writing a JuiceFS RW export while a
+    // replacement guest starts elsewhere.  Until a provider/power fence is
+    // persisted, automatic host-loss recovery deliberately leaves such
+    // sandboxes stopped and operator-visible rather than risking split-brain.
+    const heartbeatOnlyJuicefsRw = !!backupManifest
+      && backupManifest.some((entry) => entry.driver === 'juicefs' && entry.mode === 'rw');
+    if (hasBackup && (!backupManifest || backupManifest.some((entry) => entry.type === 'local') || heartbeatOnlyJuicefsRw)) {
+      const reason = !backupManifest
+        ? 'backup volume attachment manifest is missing or corrupt'
+        : heartbeatOnlyJuicefsRw
+          ? 'a live JuiceFS RW attachment has no source power/storage fence; automatic host-loss recovery is unsafe'
+          : 'a Local Volume is host-pinned and cannot be moved to a replacement host';
+      const upd = await db.execute(sql`
+        WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
+        UPDATE ${sandboxes}
+           SET state = 'failed-start', stopped_at = NOW(),
+               error_message = ${`automatic host-loss restore refused: ${reason}; original host disk and backup kept for explicit recovery`}
+         WHERE id = ${sbxId}
+           AND host_id = ${row.host_id}
+           AND state IN ('running', 'starting', 'resuming')
+           AND deleted_at IS NULL
+         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
+      `);
+      const refused = (upd as any[])[0];
+      if (refused) {
+        await settleTransition({
+          id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(refused.stopped_at),
+          computeUntil: isComputeState(refused.prev_state),
+          label: 'host-loss (restore refused)',
+        });
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: ${reason} — refusing automatic re-placement`);
+      }
+      continue;
+    }
+    // Staleness gate: only fires when the sandbox is configured for periodic
+    // backups (backup_interval_min > 0). One-shot backups (interval = 0, set
+    // explicitly by the user) don't have a "staleness" concept — they were
+    // taken once on purpose. last_backup_at is only written when the host-
+    // agent reports the backup completed (hosts.ts:767), so it's a true
+    // "last-good" timestamp rather than "last attempted".
+    if (hasBackup && row.backup_interval_min && row.backup_interval_min > 0) {
+      const intervalMs = (row.backup_interval_min as number) * 60_000;
+      const lastBackup = row.last_backup_at ? new Date(row.last_backup_at as any).getTime() : 0;
+      const ageMs = Date.now() - lastBackup;
+      if (lastBackup === 0 || ageMs > intervalMs * BACKUP_STALE_MULTIPLIER) {
+        // Re-check last_backup_at INSIDE the UPDATE so a concurrent
+        // sandbox.backup completion (which writes last_backup_at = NOW())
+        // can't be clobbered by this stale read. If a backup landed between
+        // our SELECT and this UPDATE, the AND last_backup_at filter fails
+        // and the row is left alone — the next cycle will see fresh data
+        // and take the regular failover path.
+        //
+        // NO deleted_at — the same correction #606 made to the sibling branch
+        // below, which this one was missed by. "The backup is stale" is a fact
+        // about S3, not about the host: the rootfs is sitting on the unreachable
+        // machine, intact, and a stale backup is strictly MORE data than none.
+        // Tombstoning it deleted both copies the moment the host came back.
+        const upd = await db.execute(sql`
+          WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
+          UPDATE ${sandboxes}
+             SET state = 'failed-start',
+                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
+                 stopped_at = NOW()
+           WHERE id = ${sbxId}
+             AND state IN ('running', 'starting', 'resuming')
+             AND deleted_at IS NULL
+             AND (
+               last_backup_at IS NULL
+               OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
+             )
+           RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
+        `);
+        const stale = (upd as any[])[0];
+        if (!stale) continue; // concurrent backup landed; let next cycle decide
+        await settleTransition({
+          id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(stale.stopped_at),
+          computeUntil: isComputeState(stale.prev_state),
+          label: 'host-loss (stale backup)',
+        });
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        const { recordHostEvent } = await import('./hostEvents');
+        recordHostEvent({
+          hostId: row.host_id,
+          sandboxId: sbxId,
+          kind: 'restore_stale_backup',
+          severity: 'error',
+          message: `refused failover: backup ${lastBackup ? Math.floor(ageMs / 60_000) + ' min stale' : 'never completed'}`,
+          context: { ageMs, intervalMin: row.backup_interval_min, lastBackupAt: row.last_backup_at },
+        });
+        console.log(`[reconciler] auto-failover ${sbxId}: backup too stale (${Math.floor(ageMs / 60_000)} min, interval ${row.backup_interval_min} min) — flipped to failed-start`);
+        continue;
+      }
+    }
+    if (hasBackup) {
+      // Try to schedule onto a fresh host (NOT the lost one). Skip if no
+      // capacity — we'll try again next cycle.
+      const { schedule } = await import('./scheduler');
+      const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+      const sched = await schedule({
+        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        // Re-place onto a host that can RUN this backend, not merely fit it.
+        runtime: row.runtime,
+        // Keep the box IN its region — failover never crosses regions (S3 CAS +
+        // host-local volumes are region-local, so a cross-region restore 404s).
+        region: normalizeToPublicRegion(row.region) ?? undefined,
+        minSecretPolicyV,
+      });
+      if (!sched) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
+        continue;
+      }
+      const { templates: tpl } = await import('./db/schema');
+      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+      if (!tplRow) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
+        continue;
+      }
+      // Retarget the sandbox, its stable Shared attachment identities, and the
+      // restore command as one commit. A host-loss recovery cannot otherwise
+      // restore a guest on the target while attachment rows still point at the
+      // lost host (or duplicate them after the completion arrives).
+      let claimed = false;
+      try {
+        claimed = await db.transaction(async (tx) => {
+          await lockJuicefsAttachmentOrgsForSandbox(tx, sbxId);
+          const [locked] = await tx.select({
+            hostId: sandboxes.hostId,
+            state: sandboxes.state,
+            deletedAt: sandboxes.deletedAt,
+            backupVolumeAttachmentManifest: sandboxes.backupVolumeAttachmentManifest,
+          })
+            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
+          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+          const lockedManifest = recoveryVolumeManifest(locked.backupVolumeAttachmentManifest);
+          if (!lockedManifest || !backupManifest || !recoveryManifestsEqual(lockedManifest, backupManifest)) {
+            throw new Error('backup volume attachment manifest changed before host-loss restore admission');
+          }
+          const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+          await moveJuicefsVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+          const volumeAttachmentManifest = await sharedVolumeAttachmentManifest(tx, sbxId);
+          const liveManifest = recoveryVolumeManifest(volumeAttachmentManifest);
+          if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+            throw new Error('current Shared Volume attachment set differs from the backup manifest');
+          }
+          await tx.update(sandboxes).set({
+            prevHostId: row.host_id,
+            hostId: sched.hostId,
+            vsockCid: sched.vsockCid,
+            internalIp: null,
+            state: 'restoring',
+            errorMessage: null,
+          }).where(eq(sandboxes.id, sbxId));
+          // Settle in THIS transaction, so the retarget and the bill for what
+          // ran before it commit together. `locked.state` was read FOR UPDATE
+          // and verified in running/starting/resuming, so it is the exact
+          // pre-transition state — the one fact a later re-read can no longer
+          // recover, since 'restoring' is not a compute state and the restore
+          // re-anchors started_at when the guest comes up on the new host.
+          await settleTransition({
+            id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+            endAt: lostAt, computeUntil: isComputeState(locked.state),
+            label: 'host-loss (failover)', tx,
+          });
+          await enqueueHostCommand({
+            hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+            payload: {
+              sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+              kernelPath: (tplRow as any).kernelPath,
+              volumeAttachmentManifest,
+              volumeAttachmentsPreAdmitted: true,
+              supersededAttachmentIds,
+            },
+          }, tx);
+          return true;
+        });
+      } catch (error: any) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+        continue;
+      }
+      if (!claimed) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        continue;
+      }
+      // The previous host is past its loss grace, so release only after the
+      // target claim committed. The target reservation belongs to the restore.
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      wakeHost(sched.hostId);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
+    } else {
+      // NO deletedAt. Marking it failed-start releases the capacity, which is
+      // the point; TOMBSTONING it schedules the destruction of data that is very
+      // probably still fine.
+      //
+      // "Unreachable for 10 minutes" is not "gone". A rack switch, a wedged
+      // host-agent (the D-state pileup class), or a partition all produce it
+      // while the machine and its Cloud Hypervisor processes keep running the
+      // customer's VM with the disk intact. deletedAt is what makes a row
+      // eligible for sandbox.delete AND puts it in reapDisk once it is 30 min
+      // old — so the moment the host came back, the one surviving copy of that
+      // customer's work was removed.
+      //
+      // And nothing walked it back: restorePhantomReaped() only matches
+      // 'reaped: VM not in host ownedSandboxes%', which this path never writes.
+      // A tombstone here was terminal.
+      //
+      // Leaving the row un-tombstoned costs an orphan jaildir IF the host is
+      // truly dead — and if it is truly dead, that disk is gone with it anyway.
+      // The asymmetry is the whole argument: unnecessary disk on a corpse, or a
+      // live customer's only copy.
+      // stopped_at IS stamped, unlike before. Both sibling branches above always
+      // did; this one did not, and the omission was load-bearing in the wrong
+      // direction: DELETE derives its terminal endAt from stopped_at, so a box
+      // that came through here and was later deleted settled at new Date(0) and
+      // was billed NOTHING — not the compute it had run, not the storage its
+      // rootfs still occupied. It only ever moves the retention clock
+      // (COALESCE(deleted_at, stopped_at, created_at)) FORWARD, so nothing is
+      // aged out sooner by it.
+      const lost = (await db.execute(sql`
+        WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
+        UPDATE ${sandboxes}
+           SET state = 'failed-start',
+               stopped_at = NOW(),
+               error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
+                 + '(disk left INTACT on that host — recoverable if it returns)'}
+         WHERE id = ${sbxId}
+        RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
+      `) as any[])[0];
+      if (lost) {
+        await settleTransition({
+          id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(lost.stopped_at),
+          computeUntil: isComputeState(lost.prev_state),
+          label: 'host-loss (no backup)',
+        });
+      }
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+    }
   }
 }

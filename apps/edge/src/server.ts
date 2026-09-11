@@ -8,9 +8,9 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
+import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
-import { makeWsProxyHandlers } from './wsProxy';
+import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { createBackpressuredWriter } from './socketWrite';
@@ -251,6 +251,7 @@ type WSData = {
   upstream?: WebSocket;      // populated in open()
   pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
   pendingBytes: number;      // running byte total so we can cap the buffer
+  prepared?: PreparedWsProxy;
 };
 
 // Bound the pre-open buffer. If the upstream is genuinely down, the client
@@ -442,8 +443,7 @@ async function forwardViaRawSocket(opts: {
           if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
         }
         if (EDGE_HOP_BY_HOP.has(k)) continue;
-        if (isEdgeOnlyResponseHeader(k)) continue;   // the app cannot vote itself free at the meter
-        respHeaders.append(k, v);
+        appendGuestResponseHeader(respHeaders, k, v); // guest cannot forge edge protocol facts
       }
       chunked = upstreamChunked;
       if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
@@ -453,6 +453,9 @@ async function forwardViaRawSocket(opts: {
       });
       headersDone = true;
       resolved = true;
+      // Only this proxy has established that the response came from the guest.
+      // Strip any guest forgery above, then stamp the reserved protocol marker.
+      stampGuestResponse(respHeaders);
       resolve(new Response(body, { status, headers: respHeaders }));
       if (!chunked && identityRemaining === 0) {
         try { bodyController?.close(); } catch {}
@@ -624,15 +627,32 @@ const server = Bun.serve<WSData>({
       // from the HTTP path below — they disagreed before.
       const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
 
+      let prepared: PreparedWsProxy;
+      try {
+        prepared = await prepareWsProxy({
+          upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
+        }, { pendingBufferBytes: PENDING_BUFFER_BYTES }, req.signal);
+      } catch (e: any) {
+        console.log(`[edge-ws] guest rejected before client acceptance: ${e?.message ?? e}`);
+        return edgeVerdict('WebSocket upstream unavailable', 502, 'upstream-websocket-unavailable');
+      }
+      if (req.signal.aborted) {
+        prepared.close();
+        return edgeVerdict('client aborted', 499, 'client-aborted');
+      }
       const ok = srv.upgrade(req, {
         data: {
           upstreamUrl,
           upstreamHeaders: fwHeaders,
           pendingFromClient: [],
           pendingBytes: 0,
+          prepared,
         },
       });
-      if (!ok) return new Response('upgrade failed', { status: 500 });
+      if (!ok) {
+        prepared.close(1011, 'client upgrade failed');
+        return new Response('upgrade failed', { status: 500 });
+      }
       return undefined as any;
     }
 

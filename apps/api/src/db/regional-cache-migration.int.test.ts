@@ -16,7 +16,6 @@ import { DB_READY } from '../test/integration';
 const migrationsFolder = join(dirname(fileURLToPath(import.meta.url)), '../../drizzle/migrations');
 const migrations = readMigrationFiles({ migrationsFolder });
 const finalMigration = migrations.at(-1)!;
-const latestMigrationMillis = Math.max(...migrations.map((migration) => migration.folderMillis));
 // The "adopts the old draft schema" scenario below tests a property specific
 // to 0049 itself (it was written to be safely re-appliable against a DB that
 // already has its objects from an out-of-band draft apply) — NOT a property
@@ -69,7 +68,6 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
     const [state] = await sql<{
       ledgerCount: number;
       watermark: string;
-      finalMigrationApplied: boolean;
       cacheNodes: boolean;
       bootstrapTokens: boolean;
       cacheBinding: boolean;
@@ -100,18 +98,31 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: number;
       juicefsStorageIdentityAuditColumns: number;
       juicefsRecoveryEpochWithoutBootstrap: number;
+      finalMigrationApplied: boolean;
       juicefsRecoveryHandoffImmutable: boolean;
       juicefsTransportClosureSupersedeState: boolean;
       juicefsRecoveryAuthorityTables: number;
       juicefsRecoveryEvidenceTables: number;
       juicefsRecoveryEvidenceDeferredFences: number;
+      requestWatermarks: boolean;
+      requestWatermarkColumns: number;
+      requestWatermarkIndex: boolean;
+      requestWatermarkChecks: number;
+      segmentCompactColumns: number;
+      segmentOpenPerResource: boolean;
+      segmentLegacyOpenIndexGone: boolean;
+      segmentInvariantChecks: number;
+      segmentFillfactor: boolean;
+      watermarkSegWriterStamp: boolean;
+      writerFenceTable: boolean;
+      writerFenceIndexes: number;
+      writerFenceCondition: boolean;
+      writerFenceEnableAlways: boolean;
+      writerFenceStorageColumns: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
         (select max(created_at)::text from drizzle.__drizzle_migrations) as watermark,
-        exists(select 1 from drizzle.__drizzle_migrations
-               where hash = ${finalMigration.hash}
-                 and created_at = ${finalMigration.folderMillis}) as "finalMigrationApplied",
         to_regclass('public.cache_nodes') is not null as "cacheNodes",
         to_regclass('public.cache_node_bootstrap_tokens') is not null as "bootstrapTokens",
         exists(select 1 from information_schema.columns
@@ -244,9 +255,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and not exists (select 1 from juicefs_filesystem_bootstraps b
                              where b.namespace = e.namespace
                                and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap",
-        -- 0070–0080 are hand-authored recovery authority migrations. 0081
-        -- carries their schema snapshot only, so pin the real tables and
-        -- fences here before advancing the final-migration tripwire.
+        -- 0086–0096 are the append-only JuiceFS recovery authority chain.
+        -- 0097 is its no-op snapshot resync, so pin the actual tables and
+        -- fences as well as the final ledger entry.
+        exists(select 1 from drizzle.__drizzle_migrations
+               where hash = ${finalMigration.hash}
+                 and created_at = ${finalMigration.folderMillis}) as "finalMigrationApplied",
         exists(select 1 from pg_trigger
                 where tgname = 'juicefs_recovery_handoff_immutable'
                   and not tgisinternal) as "juicefsRecoveryHandoffImmutable",
@@ -273,13 +287,142 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
           where tgname in (
             'juicefs_recovery_evidence_attempt_first_submission_trg',
             'juicefs_recovery_evidence_submission_first_attempt_trg'
-          ) and tgdeferrable and tginitdeferred) as "juicefsRecoveryEvidenceDeferredFences"`;
+          ) and tgdeferrable and tginitdeferred) as "juicefsRecoveryEvidenceDeferredFences",
+        -- The cumulative request receipt and frozen policy must be present
+        -- with its complete shape on both fresh and upgraded databases.
+        to_regclass('public.billing_request_watermarks') is not null as "requestWatermarks",
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_request_watermarks'
+            and (
+              (column_name in ('id', 'org_id', 'sandbox_id') and data_type = 'text' and is_nullable = 'NO')
+              or (column_name = 'user_id' and data_type = 'text' and is_nullable = 'YES')
+              or (column_name = 'ts' and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'unit_price_micros' and data_type = 'bigint' and is_nullable = 'NO')
+              or (column_name = 'rows_enabled' and data_type = 'boolean' and is_nullable = 'NO')
+              or (column_name in ('accumulators_enabled', 'enforced') and data_type = 'boolean' and is_nullable = 'YES')
+              or (column_name = 'quantity' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "requestWatermarkColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_request_watermarks'
+            and indexname = 'billing_request_watermarks_org_ts') as "requestWatermarkIndex",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_request_watermarks'::regclass
+            and conname in (
+              'billing_request_watermarks_unit_price_micros_check',
+              'billing_request_watermarks_quantity_check'
+            )) as "requestWatermarkChecks",
+        -- 0074: the compact usage representation. Columns, the per-resource open
+        -- key, and BOTH new CHECKs -- the two writer invariants the windowed
+        -- readers rest on (a segment ends where it last billed; billed_secs never
+        -- exceeds its span). Asserted on fresh AND upgraded databases because an
+        -- upgraded one is where an ADD COLUMN ... NOT NULL would fail if the
+        -- table were ever non-empty.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_usage_segments'
+            and (
+              (column_name in ('period_start', 'settled_through')
+                 and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'settle_count' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "segmentCompactColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_res_uniq') as "segmentOpenPerResource",
+        -- The single-open-row-per-sandbox index this replaced permits only ONE
+        -- open segment, which the two-resources-per-sandbox shape violates.
+        not exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_uniq') as "segmentLegacyOpenIndexGone",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_segments'::regclass
+            and conname in (
+              'billing_usage_segments_close_aligned_chk',
+              'billing_usage_segments_billed_span_chk'
+            )) as "segmentInvariantChecks",
+        -- fillfactor is not expressible in schema.ts and is therefore invisible
+        -- to the db:gen drift check. Without it every settlement update goes
+        -- off-page and the table regains the time-driven growth it exists to
+        -- remove, silently. This is the only thing that would catch its loss.
+        (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
+           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- The fleet-readiness stamp. Without it the cutover cannot tell that
+        -- every process settling writes segments -- only that some writer does --
+        -- and an older control plane would keep writing raw rows that nobody
+        -- counts once the boundary is set.
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'sandbox_billing_watermark'
+            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp",
+        -- 0082's evidence table and its two read paths (the readiness window,
+        -- and "which sandbox is this process settling"). Born with the table, so
+        -- the hot-table index lint does not apply.
+        exists(select 1 from pg_class
+          where relname = 'billing_writer_fence_hits' and relkind = 'r') as "writerFenceTable",
+        (select count(*)::int from pg_indexes
+          where schemaname = 'public' and tablename = 'billing_writer_fence_hits'
+            and indexname in ('bill_wfence_refused_idx', 'bill_wfence_sandbox_idx')) as "writerFenceIndexes",
+        -- THE FENCE ITSELF, and its exact condition. Neither is expressible in
+        -- schema.ts, so db:gen is blind to both: this is the only thing that
+        -- would catch the trigger being dropped, or -- far worse, because it
+        -- fails silently and in the safe-looking direction -- its WHEN clause
+        -- being widened. Each clause is load-bearing and is pinned separately:
+        -- drop the billed_through comparison and the cutover's own open_ver bump
+        -- gets fenced; drop the finalized_at test and an undelete leaves a live
+        -- sandbox with a closed watermark, i.e. running free; drop the
+        -- seg_writer_at test and every settlement in the fleet stops.
+        (select pg_get_triggerdef(t.oid) ~ 'BEFORE UPDATE ON public\.sandbox_billing_watermark'
+            and pg_get_triggerdef(t.oid) ~ 'new\.billed_through > old\.billed_through'
+            -- The storage arm, pinned separately. Compute and storage advance
+            -- INDEPENDENT watermarks, and a stopped box billing storage never
+            -- touches billed_through -- most of a real fleet. A fence that lost
+            -- this clause would still read as though it covered every writer.
+            -- COALESCEd on BOTH sides since 0085, and the pin moved with it
+            -- rather than being relaxed. The column is nullable, and a bare
+            -- a bare new-greater-than-old with old NULL evaluates to NULL rather
+            -- than false, so the whole predicate goes NULL and the trigger does
+            -- not fire at all: an unstamped build advanced the arm from NULL and
+            -- debited the GiB-hours with no evidence. Pinning the coalesced form
+            -- is what stops a later, tidier-looking edit reintroducing it.
+            -- Backslashes DOUBLED. This is a template literal, so a single
+            -- backslash is eaten by JS before Postgres ever sees it: the
+            -- neighbouring pins above degrade from an escaped dot to "any
+            -- character" and still happen to match, but an eaten backslash in
+            -- front of a parenthesis leaves the regex unbalanced and Postgres
+            -- rejects it outright.
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(new\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(old\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'old\.finalized_at IS NULL'
+            and pg_get_triggerdef(t.oid) ~ 'new\.seg_writer_at IS DISTINCT FROM old\.seg_writer_at'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceCondition",
+        -- 0083, re-applied by 0085 because CREATE TRIGGER resets it. 'O'
+        -- (ORIGIN) does not fire under session_replication_role='replica' --
+        -- what pg_restore --disable-triggers sets and a logical replication
+        -- apply worker runs under, i.e. the paths that replay old writes. The
+        -- readiness gate asserts on this flag, so a fence that silently
+        -- reverted to 'O' would pass a presence check while sitting inert.
+        (select t.tgenabled = 'A'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceEnableAlways",
+        -- 0084. Without these a storage-only refusal is recorded against two
+        -- EQUAL compute watermarks and reads as a no-op.
+        (select count(*)::int from information_schema.columns
+          where table_name = 'billing_writer_fence_hits'
+            and column_name in ('old_storage_billed_through',
+                                'new_storage_billed_through')) as "writerFenceStorageColumns"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
-      // 0081's generated metadata timestamp follows the deliberately
-      // future-dated 0080 entry. Pin the final file by its exact ledger row;
-      // the watermark remains the greatest timestamp in the migration journal.
-      watermark: String(latestMigrationMillis),
+      watermark: String(finalMigration.folderMillis),
       finalMigrationApplied: true,
       cacheNodes: true,
       bootstrapTokens: true,
@@ -316,6 +459,21 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsRecoveryAuthorityTables: 7,
       juicefsRecoveryEvidenceTables: 2,
       juicefsRecoveryEvidenceDeferredFences: 2,
+      requestWatermarks: true,
+      requestWatermarkColumns: 10,
+      requestWatermarkIndex: true,
+      requestWatermarkChecks: 2,
+      segmentCompactColumns: 3,
+      segmentOpenPerResource: true,
+      segmentLegacyOpenIndexGone: true,
+      segmentInvariantChecks: 2,
+      segmentFillfactor: true,
+      watermarkSegWriterStamp: true,
+      writerFenceTable: true,
+      writerFenceIndexes: 2,
+      writerFenceCondition: true,
+      writerFenceEnableAlways: true,
+      writerFenceStorageColumns: 2,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -341,16 +499,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
   }
 }
 
-test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
-  // Tripwire: this pins to the CURRENT final migration on purpose. A new
-  // migration landing on top must update this number — the point is to force
-  // a conscious look at assertFinalSchema() below rather than let coverage
-  // silently drift as more migrations stack up.
-  // 0081_schema_snapshot_resync is an EMPTY migration carrying the snapshot
-  // after the hand-authored 0070–0080 recovery authority chain. The assertions
-  // above pin those new tables, immutable/deferred triggers, and closure state
-  // transitions; only then may this tripwire advance to the metadata resync.
-  expect(finalMigration.folderMillis).toBe(1788733148000);
+test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades current main and the old draft schema', async () => {
+  // 0097 is the generated no-op snapshot after the append-only recovery
+  // migrations. The schema assertions above pin both the main billing chain
+  // and the recovery authority objects; this timestamp prevents either side
+  // from being silently omitted from a future chain update.
+  expect(finalMigration.folderMillis).toBe(1789000000011);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -368,7 +522,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
     await assertFinalSchema(databaseUrl(names[0]));
 
     const main = postgres(databaseUrl(names[1]), { max: 1, prepare: false, onnotice: () => {} });
-    await applyPrefix(main, migrations.length - 1);
+    // Exercise the actual published main boundary, not the final no-op
+    // snapshot: every appended JuiceFS recovery migration must run here.
+    const mainBoundary = migrations.findIndex((migration) => migration.folderMillis === 1788998717538); // 0085
+    expect(mainBoundary).toBeGreaterThanOrEqual(0);
+    await applyPrefix(main, mainBoundary + 1);
     await main.end();
     await runMigrator(databaseUrl(names[1]));
     await assertFinalSchema(databaseUrl(names[1]));

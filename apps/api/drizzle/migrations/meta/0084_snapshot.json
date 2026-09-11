@@ -1,6 +1,6 @@
 {
-  "id": "fb0df3e1-67bd-44e8-9714-89920cae540a",
-  "prevId": "17bdc52b-3909-4c24-9d90-ee4e3cebabef",
+  "id": "a15b084c-4c85-4a1a-8c49-04a8aca52433",
+  "prevId": "1770eeb6-b9c1-47ed-b15d-ea7384c4e1d7",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1957,6 +1957,110 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.billing_request_watermarks": {
+      "name": "billing_request_watermarks",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sandbox_id": {
+          "name": "sandbox_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ts": {
+          "name": "ts",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "unit_price_micros": {
+          "name": "unit_price_micros",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rows_enabled": {
+          "name": "rows_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "accumulators_enabled": {
+          "name": "accumulators_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "enforced": {
+          "name": "enforced",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "quantity": {
+          "name": "quantity",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "billing_request_watermarks_org_ts": {
+          "name": "billing_request_watermarks_org_ts",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "ts",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "billing_request_watermarks_unit_price_micros_check": {
+          "name": "billing_request_watermarks_unit_price_micros_check",
+          "value": "\"billing_request_watermarks\".\"unit_price_micros\" >= 0"
+        },
+        "billing_request_watermarks_quantity_check": {
+          "name": "billing_request_watermarks_quantity_check",
+          "value": "\"billing_request_watermarks\".\"quantity\" >= 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.billing_tier_grants": {
       "name": "billing_tier_grants",
       "schema": "",
@@ -2297,6 +2401,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "period_start": {
+          "name": "period_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
         "bill_state": {
           "name": "bill_state",
           "type": "text",
@@ -2374,6 +2484,19 @@
           "notNull": true,
           "default": 0
         },
+        "settled_through": {
+          "name": "settled_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settle_count": {
+          "name": "settle_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "close_reason": {
           "name": "close_reason",
           "type": "text",
@@ -2437,8 +2560,8 @@
           "method": "btree",
           "with": {}
         },
-        "billing_usage_segments_org_time_idx": {
-          "name": "billing_usage_segments_org_time_idx",
+        "billing_usage_segments_org_end_idx": {
+          "name": "billing_usage_segments_org_end_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -2447,10 +2570,10 @@
               "nulls": "last"
             },
             {
-              "expression": "started_at",
+              "expression": "ended_at",
               "isExpression": false,
-              "asc": false,
-              "nulls": "first"
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
@@ -2458,11 +2581,101 @@
           "method": "btree",
           "with": {}
         },
-        "billing_usage_segments_open_uniq": {
-          "name": "billing_usage_segments_open_uniq",
+        "billing_usage_segments_sbx_end_idx": {
+          "name": "billing_usage_segments_sbx_end_idx",
           "columns": [
             {
               "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "ended_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_end_idx": {
+          "name": "billing_usage_segments_end_idx",
+          "columns": [
+            {
+              "expression": "ended_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_org_period_idx": {
+          "name": "billing_usage_segments_org_period_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "period_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_user_period_idx": {
+          "name": "billing_usage_segments_user_period_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "period_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_open_res_uniq": {
+          "name": "billing_usage_segments_open_res_uniq",
+          "columns": [
+            {
+              "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "bill_state",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2490,6 +2703,185 @@
           "onUpdate": "no action"
         }
       },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "billing_usage_segments_sane_chk": {
+          "name": "billing_usage_segments_sane_chk",
+          "value": "\n    \"billing_usage_segments\".\"cpu_secs\" >= 0 AND \"billing_usage_segments\".\"ram_gib_secs\" >= 0 AND \"billing_usage_segments\".\"storage_gib_secs\" >= 0\n    AND \"billing_usage_segments\".\"billed_secs\" >= 0 AND \"billing_usage_segments\".\"settle_count\" >= 0\n    AND \"billing_usage_segments\".\"bill_state\" IN ('compute', 'storage')\n    AND \"billing_usage_segments\".\"settled_through\" >= \"billing_usage_segments\".\"started_at\""
+        },
+        "billing_usage_segments_close_aligned_chk": {
+          "name": "billing_usage_segments_close_aligned_chk",
+          "value": "\"billing_usage_segments\".\"ended_at\" IS NULL OR \"billing_usage_segments\".\"ended_at\" = \"billing_usage_segments\".\"settled_through\""
+        },
+        "billing_usage_segments_billed_span_chk": {
+          "name": "billing_usage_segments_billed_span_chk",
+          "value": "\"billing_usage_segments\".\"billed_secs\" <= EXTRACT(EPOCH FROM (\"billing_usage_segments\".\"settled_through\" - \"billing_usage_segments\".\"started_at\"))"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.billing_writer_fence_hits": {
+      "name": "billing_writer_fence_hits",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "sandbox_id": {
+          "name": "sandbox_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "old_billed_through": {
+          "name": "old_billed_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_billed_through": {
+          "name": "new_billed_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "old_storage_billed_through": {
+          "name": "old_storage_billed_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "new_storage_billed_through": {
+          "name": "new_storage_billed_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "seg_writer_at": {
+          "name": "seg_writer_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "terminal": {
+          "name": "terminal",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "boundary": {
+          "name": "boundary",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "write_mode": {
+          "name": "write_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "db_user": {
+          "name": "db_user",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "application": {
+          "name": "application",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "client_addr": {
+          "name": "client_addr",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "client_port": {
+          "name": "client_port",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "backend_pid": {
+          "name": "backend_pid",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "txid": {
+          "name": "txid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "statement_start": {
+          "name": "statement_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "query": {
+          "name": "query",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "refused_at": {
+          "name": "refused_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "bill_wfence_refused_idx": {
+          "name": "bill_wfence_refused_idx",
+          "columns": [
+            {
+              "expression": "refused_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "bill_wfence_sandbox_idx": {
+          "name": "bill_wfence_sandbox_idx",
+          "columns": [
+            {
+              "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "refused_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -3927,79 +4319,6 @@
           "notNull": true,
           "default": 0
         },
-        "juicefs_transport_closure_v": {
-          "name": "juicefs_transport_closure_v",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "juicefs_transport_closure_boot_id": {
-          "name": "juicefs_transport_closure_boot_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_agent_id": {
-          "name": "juicefs_transport_closure_agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_root_host_id": {
-          "name": "juicefs_transport_closure_root_host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_previous_root_generation": {
-          "name": "juicefs_transport_closure_previous_root_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_root_generation": {
-          "name": "juicefs_transport_closure_root_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_id": {
-          "name": "juicefs_transport_closure_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_fleet_digest": {
-          "name": "juicefs_transport_closure_fleet_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_state": {
-          "name": "juicefs_transport_closure_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_local_mount_generation": {
-          "name": "juicefs_transport_closure_local_mount_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_filesystem_uuid": {
-          "name": "juicefs_transport_closure_filesystem_uuid",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "juicefs_transport_closure_active_fence": {
-          "name": "juicefs_transport_closure_active_fence",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": false
-        },
         "juicefs_bootstrap_v": {
           "name": "juicefs_bootstrap_v",
           "type": "integer",
@@ -4322,24 +4641,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "transport_closure_id": {
-          "name": "transport_closure_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "transport_closure_fleet_digest": {
-          "name": "transport_closure_fleet_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "transport_closure_proof_digest": {
-          "name": "transport_closure_proof_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "previous_root_generation": {
           "name": "previous_root_generation",
           "type": "text",
@@ -4465,19 +4766,6 @@
           ],
           "onDelete": "set null",
           "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_epochs_transport_closure_id_juicefs_transport_closures_id_fk": {
-          "name": "juicefs_filesystem_recovery_epochs_transport_closure_id_juicefs_transport_closures_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_epochs",
-          "tableTo": "juicefs_transport_closures",
-          "columnsFrom": [
-            "transport_closure_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -4495,1399 +4783,6 @@
         "juicefs_filesystem_recovery_epochs_manual_ck": {
           "name": "juicefs_filesystem_recovery_epochs_manual_ck",
           "value": "(\"juicefs_filesystem_recovery_epochs\".\"state\" = 'manual_required' and \"juicefs_filesystem_recovery_epochs\".\"manual_required_at\" is not null) or \"juicefs_filesystem_recovery_epochs\".\"state\" <> 'manual_required'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_evidence_attempts": {
-      "name": "juicefs_filesystem_recovery_evidence_attempts",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'development'"
-        },
-        "round_id": {
-          "name": "round_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "host_id": {
-          "name": "host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "participant_id": {
-          "name": "participant_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "maintenance_member_id": {
-          "name": "maintenance_member_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "command_id": {
-          "name": "command_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "operation_id": {
-          "name": "operation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "attempt": {
-          "name": "attempt",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "command_op": {
-          "name": "command_op",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'volume.juicefs_recovery_absence'"
-        },
-        "action": {
-          "name": "action",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'prove'"
-        },
-        "expected_request": {
-          "name": "expected_request",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "request_hash": {
-          "name": "request_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "obligation_snapshot": {
-          "name": "obligation_snapshot",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "obligation_snapshot_hash": {
-          "name": "obligation_snapshot_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "first_disposition": {
-          "name": "first_disposition",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "first_response_hash": {
-          "name": "first_response_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "first_submission_id": {
-          "name": "first_submission_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "completed_at": {
-          "name": "completed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "juicefs_recovery_evidence_attempt_identity_uq": {
-          "name": "juicefs_recovery_evidence_attempt_identity_uq",
-          "columns": [
-            {
-              "expression": "round_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "operation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "attempt",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_filesystem_recovery_evidence_attempts_round_id_juicefs_filesystem_recovery_rounds_id_fk": {
-          "name": "juicefs_filesystem_recovery_evidence_attempts_round_id_juicefs_filesystem_recovery_rounds_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_evidence_attempts",
-          "tableTo": "juicefs_filesystem_recovery_rounds",
-          "columnsFrom": [
-            "round_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_evidence_attempts_host_id_hosts_id_fk": {
-          "name": "juicefs_filesystem_recovery_evidence_attempts_host_id_hosts_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_evidence_attempts",
-          "tableTo": "hosts",
-          "columnsFrom": [
-            "host_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_evidence_attempts_participant_id_juicefs_filesystem_recovery_participants_id_fk": {
-          "name": "juicefs_filesystem_recovery_evidence_attempts_participant_id_juicefs_filesystem_recovery_participants_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_evidence_attempts",
-          "tableTo": "juicefs_filesystem_recovery_participants",
-          "columnsFrom": [
-            "participant_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_evidence_attempts_maintenance_member_id_juicefs_filesystem_recovery_maintenance_members_id_fk": {
-          "name": "juicefs_filesystem_recovery_evidence_attempts_maintenance_member_id_juicefs_filesystem_recovery_maintenance_members_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_evidence_attempts",
-          "tableTo": "juicefs_filesystem_recovery_maintenance_members",
-          "columnsFrom": [
-            "maintenance_member_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_evidence_attempts_command_id_host_commands_id_fk": {
-          "name": "juicefs_filesystem_recovery_evidence_attempts_command_id_host_commands_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_evidence_attempts",
-          "tableTo": "host_commands",
-          "columnsFrom": [
-            "command_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "juicefs_filesystem_recovery_evidence_attempts_command_id_unique": {
-          "name": "juicefs_filesystem_recovery_evidence_attempts_command_id_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "command_id"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_recovery_evidence_attempts_namespace_ck": {
-          "name": "juicefs_recovery_evidence_attempts_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_attempts\".\"namespace\" = 'development'"
-        },
-        "juicefs_recovery_evidence_attempts_request_hash_ck": {
-          "name": "juicefs_recovery_evidence_attempts_request_hash_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_attempts\".\"request_hash\" ~ '^[0-9a-f]{64}$' and \"juicefs_filesystem_recovery_evidence_attempts\".\"obligation_snapshot_hash\" ~ '^[0-9a-f]{64}$'"
-        },
-        "juicefs_recovery_evidence_attempts_shape_ck": {
-          "name": "juicefs_recovery_evidence_attempts_shape_ck",
-          "value": "jsonb_typeof(\"juicefs_filesystem_recovery_evidence_attempts\".\"expected_request\") = 'object' and jsonb_typeof(\"juicefs_filesystem_recovery_evidence_attempts\".\"obligation_snapshot\") = 'object' and octet_length(\"juicefs_filesystem_recovery_evidence_attempts\".\"expected_request\"::text) <= 16384 and octet_length(\"juicefs_filesystem_recovery_evidence_attempts\".\"obligation_snapshot\"::text) <= 2097152"
-        },
-        "juicefs_recovery_evidence_attempts_command_ck": {
-          "name": "juicefs_recovery_evidence_attempts_command_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_attempts\".\"command_op\" = 'volume.juicefs_recovery_absence' and \"juicefs_filesystem_recovery_evidence_attempts\".\"action\" = 'prove'"
-        },
-        "juicefs_recovery_evidence_attempts_disposition_ck": {
-          "name": "juicefs_recovery_evidence_attempts_disposition_ck",
-          "value": "(\"juicefs_filesystem_recovery_evidence_attempts\".\"first_disposition\" is null and \"juicefs_filesystem_recovery_evidence_attempts\".\"first_response_hash\" is null and \"juicefs_filesystem_recovery_evidence_attempts\".\"first_submission_id\" is null and \"juicefs_filesystem_recovery_evidence_attempts\".\"completed_at\" is null) or (\"juicefs_filesystem_recovery_evidence_attempts\".\"first_disposition\" is not null and \"juicefs_filesystem_recovery_evidence_attempts\".\"first_response_hash\" is not null and \"juicefs_filesystem_recovery_evidence_attempts\".\"first_disposition\" in ('accepted','rejected') and \"juicefs_filesystem_recovery_evidence_attempts\".\"first_response_hash\" ~ '^[0-9a-f]{64}$' and \"juicefs_filesystem_recovery_evidence_attempts\".\"first_submission_id\" is not null and \"juicefs_filesystem_recovery_evidence_attempts\".\"completed_at\" is not null)"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_evidence_submissions": {
-      "name": "juicefs_filesystem_recovery_evidence_submissions",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "attempt_id": {
-          "name": "attempt_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ordinal": {
-          "name": "ordinal",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "response_hash": {
-          "name": "response_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "parser_response_hash": {
-          "name": "parser_response_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "completion_status": {
-          "name": "completion_status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "outcome": {
-          "name": "outcome",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "is_first": {
-          "name": "is_first",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "claimed_inventory_digest": {
-          "name": "claimed_inventory_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "claimed_per_host_proof_digest": {
-          "name": "claimed_per_host_proof_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "computed_inventory_digest": {
-          "name": "computed_inventory_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "computed_per_host_proof_digest": {
-          "name": "computed_per_host_proof_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "envelope_valid": {
-          "name": "envelope_valid",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "semantic_accepted": {
-          "name": "semantic_accepted",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "complete_recovery_coverage": {
-          "name": "complete_recovery_coverage",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "safe_evidence": {
-          "name": "safe_evidence",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "diagnostics": {
-          "name": "diagnostics",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "missing": {
-          "name": "missing",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "conflicts": {
-          "name": "conflicts",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "unsupported": {
-          "name": "unsupported",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "received_at": {
-          "name": "received_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "juicefs_recovery_evidence_submission_hash_uq": {
-          "name": "juicefs_recovery_evidence_submission_hash_uq",
-          "columns": [
-            {
-              "expression": "attempt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "response_hash",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_recovery_evidence_submission_ordinal_uq": {
-          "name": "juicefs_recovery_evidence_submission_ordinal_uq",
-          "columns": [
-            {
-              "expression": "attempt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "ordinal",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_recovery_evidence_submission_first_uq": {
-          "name": "juicefs_recovery_evidence_submission_first_uq",
-          "columns": [
-            {
-              "expression": "attempt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"juicefs_filesystem_recovery_evidence_submissions\".\"is_first\"",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_recovery_evidence_submission_accepted_uq": {
-          "name": "juicefs_recovery_evidence_submission_accepted_uq",
-          "columns": [
-            {
-              "expression": "attempt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"juicefs_filesystem_recovery_evidence_submissions\".\"outcome\" = 'accepted'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_filesystem_recovery_evidence_submissions_attempt_id_juicefs_filesystem_recovery_evidence_attempts_id_fk": {
-          "name": "juicefs_filesystem_recovery_evidence_submissions_attempt_id_juicefs_filesystem_recovery_evidence_attempts_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_evidence_submissions",
-          "tableTo": "juicefs_filesystem_recovery_evidence_attempts",
-          "columnsFrom": [
-            "attempt_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_recovery_evidence_submissions_ordinal_ck": {
-          "name": "juicefs_recovery_evidence_submissions_ordinal_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_submissions\".\"ordinal\" between 1 and 8"
-        },
-        "juicefs_recovery_evidence_submissions_hash_ck": {
-          "name": "juicefs_recovery_evidence_submissions_hash_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_submissions\".\"response_hash\" ~ '^[0-9a-f]{64}$' and (\"juicefs_filesystem_recovery_evidence_submissions\".\"parser_response_hash\" is null or \"juicefs_filesystem_recovery_evidence_submissions\".\"parser_response_hash\" ~ '^[0-9a-f]{64}$') and (\"juicefs_filesystem_recovery_evidence_submissions\".\"claimed_inventory_digest\" is null or \"juicefs_filesystem_recovery_evidence_submissions\".\"claimed_inventory_digest\" ~ '^[0-9a-f]{64}$') and (\"juicefs_filesystem_recovery_evidence_submissions\".\"claimed_per_host_proof_digest\" is null or \"juicefs_filesystem_recovery_evidence_submissions\".\"claimed_per_host_proof_digest\" ~ '^[0-9a-f]{64}$') and (\"juicefs_filesystem_recovery_evidence_submissions\".\"computed_inventory_digest\" is null or \"juicefs_filesystem_recovery_evidence_submissions\".\"computed_inventory_digest\" ~ '^[0-9a-f]{64}$') and (\"juicefs_filesystem_recovery_evidence_submissions\".\"computed_per_host_proof_digest\" is null or \"juicefs_filesystem_recovery_evidence_submissions\".\"computed_per_host_proof_digest\" ~ '^[0-9a-f]{64}$')"
-        },
-        "juicefs_recovery_evidence_submissions_state_ck": {
-          "name": "juicefs_recovery_evidence_submissions_state_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_submissions\".\"completion_status\" in ('done','failed','retryable') and \"juicefs_filesystem_recovery_evidence_submissions\".\"outcome\" in ('accepted','rejected') and \"juicefs_filesystem_recovery_evidence_submissions\".\"complete_recovery_coverage\" = false and (\"juicefs_filesystem_recovery_evidence_submissions\".\"is_first\" = (\"juicefs_filesystem_recovery_evidence_submissions\".\"ordinal\" = 1)) and (\"juicefs_filesystem_recovery_evidence_submissions\".\"outcome\" <> 'accepted' or (\"juicefs_filesystem_recovery_evidence_submissions\".\"is_first\" and \"juicefs_filesystem_recovery_evidence_submissions\".\"completion_status\" = 'done' and \"juicefs_filesystem_recovery_evidence_submissions\".\"envelope_valid\" and \"juicefs_filesystem_recovery_evidence_submissions\".\"semantic_accepted\" and \"juicefs_filesystem_recovery_evidence_submissions\".\"parser_response_hash\" is not null and \"juicefs_filesystem_recovery_evidence_submissions\".\"safe_evidence\" is not null))"
-        },
-        "juicefs_recovery_evidence_submissions_shape_ck": {
-          "name": "juicefs_recovery_evidence_submissions_shape_ck",
-          "value": "juicefs_recovery_evidence_diagnostics_valid(\"juicefs_filesystem_recovery_evidence_submissions\".\"diagnostics\") and juicefs_recovery_evidence_hash_list_valid(\"juicefs_filesystem_recovery_evidence_submissions\".\"missing\", 'missing') and juicefs_recovery_evidence_hash_list_valid(\"juicefs_filesystem_recovery_evidence_submissions\".\"conflicts\", 'conflict') and juicefs_recovery_evidence_hash_list_valid(\"juicefs_filesystem_recovery_evidence_submissions\".\"unsupported\", 'unsupported') and (\"juicefs_filesystem_recovery_evidence_submissions\".\"safe_evidence\" is null or (jsonb_typeof(\"juicefs_filesystem_recovery_evidence_submissions\".\"safe_evidence\") = 'object' and octet_length(\"juicefs_filesystem_recovery_evidence_submissions\".\"safe_evidence\"::text) <= 2097152))"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_maintenance_members": {
-      "name": "juicefs_filesystem_recovery_maintenance_members",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "round_id": {
-          "name": "round_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "host_id": {
-          "name": "host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'active'"
-        },
-        "admitted_at": {
-          "name": "admitted_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "released_at": {
-          "name": "released_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "juicefs_filesystem_recovery_maintenance_members_round_host_uq": {
-          "name": "juicefs_filesystem_recovery_maintenance_members_round_host_uq",
-          "columns": [
-            {
-              "expression": "round_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_filesystem_recovery_maintenance_members_active_host_uq": {
-          "name": "juicefs_filesystem_recovery_maintenance_members_active_host_uq",
-          "columns": [
-            {
-              "expression": "host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"juicefs_filesystem_recovery_maintenance_members\".\"state\" = 'active'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_filesystem_recovery_maintenance_members_active_round_idx": {
-          "name": "juicefs_filesystem_recovery_maintenance_members_active_round_idx",
-          "columns": [
-            {
-              "expression": "round_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"juicefs_filesystem_recovery_maintenance_members\".\"state\" = 'active'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_filesystem_recovery_maintenance_members_round_id_juicefs_filesystem_recovery_rounds_id_fk": {
-          "name": "juicefs_filesystem_recovery_maintenance_members_round_id_juicefs_filesystem_recovery_rounds_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_maintenance_members",
-          "tableTo": "juicefs_filesystem_recovery_rounds",
-          "columnsFrom": [
-            "round_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_maintenance_members_host_id_hosts_id_fk": {
-          "name": "juicefs_filesystem_recovery_maintenance_members_host_id_hosts_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_maintenance_members",
-          "tableTo": "hosts",
-          "columnsFrom": [
-            "host_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_filesystem_recovery_maintenance_members_state_ck": {
-          "name": "juicefs_filesystem_recovery_maintenance_members_state_ck",
-          "value": "(\"juicefs_filesystem_recovery_maintenance_members\".\"state\" = 'active' and \"juicefs_filesystem_recovery_maintenance_members\".\"released_at\" is null) or (\"juicefs_filesystem_recovery_maintenance_members\".\"state\" = 'released' and \"juicefs_filesystem_recovery_maintenance_members\".\"released_at\" is not null)"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_participants": {
-      "name": "juicefs_filesystem_recovery_participants",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'development'"
-        },
-        "global_incident_id": {
-          "name": "global_incident_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "recovery_lease_id": {
-          "name": "recovery_lease_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "host_id": {
-          "name": "host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "local_incident_id": {
-          "name": "local_incident_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "local_previous_root_generation": {
-          "name": "local_previous_root_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "local_root_generation": {
-          "name": "local_root_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "original_agent_generation": {
-          "name": "original_agent_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "quota_recovery_manifest_complete": {
-          "name": "quota_recovery_manifest_complete",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "root_transport_recovery_manifest_complete": {
-          "name": "root_transport_recovery_manifest_complete",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "git_quota_recovery_manifest_complete": {
-          "name": "git_quota_recovery_manifest_complete",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "quota_recovery_count": {
-          "name": "quota_recovery_count",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "root_transport_recovery_count": {
-          "name": "root_transport_recovery_count",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "git_quota_recovery_count": {
-          "name": "git_quota_recovery_count",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "quota_recovery_digest": {
-          "name": "quota_recovery_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "root_transport_recovery_digest": {
-          "name": "root_transport_recovery_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "git_quota_recovery_digest": {
-          "name": "git_quota_recovery_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "bootstrap_config_fingerprint": {
-          "name": "bootstrap_config_fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "config_fingerprint": {
-          "name": "config_fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "storage_identity_hash": {
-          "name": "storage_identity_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "filesystem_uuid": {
-          "name": "filesystem_uuid",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "command_refs": {
-          "name": "command_refs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "receipt_refs": {
-          "name": "receipt_refs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "juicefs_filesystem_recovery_participants_observation_uq": {
-          "name": "juicefs_filesystem_recovery_participants_observation_uq",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "global_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recovery_lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "local_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_filesystem_recovery_participants_global_idx": {
-          "name": "juicefs_filesystem_recovery_participants_global_idx",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "global_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recovery_lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_filesystem_recovery_participants_host_id_hosts_id_fk": {
-          "name": "juicefs_filesystem_recovery_participants_host_id_hosts_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_participants",
-          "tableTo": "hosts",
-          "columnsFrom": [
-            "host_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_filesystem_recovery_participants_namespace_ck": {
-          "name": "juicefs_filesystem_recovery_participants_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_participants\".\"namespace\" = 'development'"
-        },
-        "juicefs_filesystem_recovery_participants_manifest_ck": {
-          "name": "juicefs_filesystem_recovery_participants_manifest_ck",
-          "value": "\"juicefs_filesystem_recovery_participants\".\"quota_recovery_count\" >= 0 and \"juicefs_filesystem_recovery_participants\".\"root_transport_recovery_count\" >= 0 and \"juicefs_filesystem_recovery_participants\".\"git_quota_recovery_count\" >= 0 and \"juicefs_filesystem_recovery_participants\".\"quota_recovery_digest\" ~ '^[0-9a-f]{64}$' and \"juicefs_filesystem_recovery_participants\".\"root_transport_recovery_digest\" ~ '^[0-9a-f]{64}$' and \"juicefs_filesystem_recovery_participants\".\"git_quota_recovery_digest\" ~ '^[0-9a-f]{64}$'"
-        },
-        "juicefs_filesystem_recovery_participants_refs_ck": {
-          "name": "juicefs_filesystem_recovery_participants_refs_ck",
-          "value": "jsonb_typeof(\"juicefs_filesystem_recovery_participants\".\"command_refs\") = 'object' and jsonb_typeof(\"juicefs_filesystem_recovery_participants\".\"receipt_refs\") = 'object'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_resource_obligations": {
-      "name": "juicefs_filesystem_recovery_resource_obligations",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'development'"
-        },
-        "global_incident_id": {
-          "name": "global_incident_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "recovery_lease_id": {
-          "name": "recovery_lease_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "participant_host_id": {
-          "name": "participant_host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "participant_local_incident_id": {
-          "name": "participant_local_incident_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "resource_kind": {
-          "name": "resource_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "resource_id": {
-          "name": "resource_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "organization_id": {
-          "name": "organization_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "canonical_declaration": {
-          "name": "canonical_declaration",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "local_tuple": {
-          "name": "local_tuple",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "command_refs": {
-          "name": "command_refs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "receipt_refs": {
-          "name": "receipt_refs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "juicefs_filesystem_recovery_resource_obligations_uq": {
-          "name": "juicefs_filesystem_recovery_resource_obligations_uq",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "global_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recovery_lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "participant_host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "participant_local_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "resource_kind",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "resource_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_filesystem_recovery_resource_obligations_global_idx": {
-          "name": "juicefs_filesystem_recovery_resource_obligations_global_idx",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "global_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recovery_lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_filesystem_recovery_resource_obligations_participant_host_id_hosts_id_fk": {
-          "name": "juicefs_filesystem_recovery_resource_obligations_participant_host_id_hosts_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_resource_obligations",
-          "tableTo": "hosts",
-          "columnsFrom": [
-            "participant_host_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_filesystem_recovery_resource_obligations_namespace_ck": {
-          "name": "juicefs_filesystem_recovery_resource_obligations_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_resource_obligations\".\"namespace\" = 'development'"
-        },
-        "juicefs_filesystem_recovery_resource_obligations_kind_ck": {
-          "name": "juicefs_filesystem_recovery_resource_obligations_kind_ck",
-          "value": "\"juicefs_filesystem_recovery_resource_obligations\".\"resource_kind\" in ('volume_quota','root_transport','git_project_quota')"
-        },
-        "juicefs_filesystem_recovery_resource_obligations_payload_ck": {
-          "name": "juicefs_filesystem_recovery_resource_obligations_payload_ck",
-          "value": "jsonb_typeof(\"juicefs_filesystem_recovery_resource_obligations\".\"canonical_declaration\") = 'object' and jsonb_typeof(\"juicefs_filesystem_recovery_resource_obligations\".\"local_tuple\") = 'object' and jsonb_typeof(\"juicefs_filesystem_recovery_resource_obligations\".\"command_refs\") = 'object' and jsonb_typeof(\"juicefs_filesystem_recovery_resource_obligations\".\"receipt_refs\") = 'object'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_round_observations": {
-      "name": "juicefs_filesystem_recovery_round_observations",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "round_id": {
-          "name": "round_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "host_id": {
-          "name": "host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "observation_digest": {
-          "name": "observation_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "observed_at": {
-          "name": "observed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "incident": {
-          "name": "incident",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "juicefs_filesystem_recovery_round_observations_round_host_uq": {
-          "name": "juicefs_filesystem_recovery_round_observations_round_host_uq",
-          "columns": [
-            {
-              "expression": "round_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_filesystem_recovery_round_observations_round_id_juicefs_filesystem_recovery_rounds_id_fk": {
-          "name": "juicefs_filesystem_recovery_round_observations_round_id_juicefs_filesystem_recovery_rounds_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_round_observations",
-          "tableTo": "juicefs_filesystem_recovery_rounds",
-          "columnsFrom": [
-            "round_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_filesystem_recovery_round_observations_host_id_hosts_id_fk": {
-          "name": "juicefs_filesystem_recovery_round_observations_host_id_hosts_id_fk",
-          "tableFrom": "juicefs_filesystem_recovery_round_observations",
-          "tableTo": "hosts",
-          "columnsFrom": [
-            "host_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_filesystem_recovery_round_observations_digest_ck": {
-          "name": "juicefs_filesystem_recovery_round_observations_digest_ck",
-          "value": "\"juicefs_filesystem_recovery_round_observations\".\"observation_digest\" ~ '^[0-9a-f]{64}$'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_filesystem_recovery_rounds": {
-      "name": "juicefs_filesystem_recovery_rounds",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'development'"
-        },
-        "global_incident_id": {
-          "name": "global_incident_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "recovery_lease_id": {
-          "name": "recovery_lease_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "round_number": {
-          "name": "round_number",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "enrolled_fleet_digest": {
-          "name": "enrolled_fleet_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "participant_set_digest": {
-          "name": "participant_set_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "obligation_set_digest": {
-          "name": "obligation_set_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sealed_at": {
-          "name": "sealed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "work_issued_at": {
-          "name": "work_issued_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "invalidated_at": {
-          "name": "invalidated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "invalidation_reason": {
-          "name": "invalidation_reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "juicefs_filesystem_recovery_rounds_uq": {
-          "name": "juicefs_filesystem_recovery_rounds_uq",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "global_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recovery_lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "round_number",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_filesystem_recovery_rounds_active_uq": {
-          "name": "juicefs_filesystem_recovery_rounds_active_uq",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "global_incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recovery_lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"juicefs_filesystem_recovery_rounds\".\"state\" = 'sealed'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_filesystem_recovery_rounds_namespace_ck": {
-          "name": "juicefs_filesystem_recovery_rounds_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_rounds\".\"namespace\" = 'development'"
-        },
-        "juicefs_filesystem_recovery_rounds_state_ck": {
-          "name": "juicefs_filesystem_recovery_rounds_state_ck",
-          "value": "(\"juicefs_filesystem_recovery_rounds\".\"state\" = 'sealed' and \"juicefs_filesystem_recovery_rounds\".\"invalidated_at\" is null and \"juicefs_filesystem_recovery_rounds\".\"invalidation_reason\" is null) or (\"juicefs_filesystem_recovery_rounds\".\"state\" = 'invalidated' and \"juicefs_filesystem_recovery_rounds\".\"invalidated_at\" is not null and \"juicefs_filesystem_recovery_rounds\".\"invalidation_reason\" in ('late_observation','immutable_set_changed','fleet_changed'))"
-        },
-        "juicefs_filesystem_recovery_rounds_digest_ck": {
-          "name": "juicefs_filesystem_recovery_rounds_digest_ck",
-          "value": "\"juicefs_filesystem_recovery_rounds\".\"enrolled_fleet_digest\" ~ '^[0-9a-f]{64}$' and \"juicefs_filesystem_recovery_rounds\".\"participant_set_digest\" ~ '^[0-9a-f]{64}$' and \"juicefs_filesystem_recovery_rounds\".\"obligation_set_digest\" ~ '^[0-9a-f]{64}$'"
         }
       },
       "isRLSEnabled": false
@@ -7539,452 +6434,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.juicefs_recovery_handoffs": {
-      "name": "juicefs_recovery_handoffs",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "volume_id": {
-          "name": "volume_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "previous_operation_id": {
-          "name": "previous_operation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "next_lease_id": {
-          "name": "next_lease_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "identity": {
-          "name": "identity",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "drain_proofs": {
-          "name": "drain_proofs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "attachment_manifest_digest": {
-          "name": "attachment_manifest_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "commands": {
-          "name": "commands",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'draining'"
-        },
-        "successor_operation_id": {
-          "name": "successor_operation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "error": {
-          "name": "error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "completed_at": {
-          "name": "completed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "juicefs_recovery_handoffs_previous_uq": {
-          "name": "juicefs_recovery_handoffs_previous_uq",
-          "columns": [
-            {
-              "expression": "previous_operation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "juicefs_recovery_handoffs_reconcile_idx": {
-          "name": "juicefs_recovery_handoffs_reconcile_idx",
-          "columns": [
-            {
-              "expression": "state",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "updated_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_recovery_handoffs_org_id_bauth_organization_id_fk": {
-          "name": "juicefs_recovery_handoffs_org_id_bauth_organization_id_fk",
-          "tableFrom": "juicefs_recovery_handoffs",
-          "tableTo": "bauth_organization",
-          "columnsFrom": [
-            "org_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_recovery_handoffs_volume_id_volumes_id_fk": {
-          "name": "juicefs_recovery_handoffs_volume_id_volumes_id_fk",
-          "tableFrom": "juicefs_recovery_handoffs",
-          "tableTo": "volumes",
-          "columnsFrom": [
-            "volume_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_recovery_handoffs_previous_operation_id_juicefs_volume_operations_id_fk": {
-          "name": "juicefs_recovery_handoffs_previous_operation_id_juicefs_volume_operations_id_fk",
-          "tableFrom": "juicefs_recovery_handoffs",
-          "tableTo": "juicefs_volume_operations",
-          "columnsFrom": [
-            "previous_operation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "juicefs_recovery_handoffs_successor_operation_id_juicefs_volume_operations_id_fk": {
-          "name": "juicefs_recovery_handoffs_successor_operation_id_juicefs_volume_operations_id_fk",
-          "tableFrom": "juicefs_recovery_handoffs",
-          "tableTo": "juicefs_volume_operations",
-          "columnsFrom": [
-            "successor_operation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_recovery_handoffs_state_ck": {
-          "name": "juicefs_recovery_handoffs_state_ck",
-          "value": "\"juicefs_recovery_handoffs\".\"state\" in ('draining','retiring','adopted','manual_required')"
-        },
-        "juicefs_recovery_handoffs_proof_ck": {
-          "name": "juicefs_recovery_handoffs_proof_ck",
-          "value": "(\"juicefs_recovery_handoffs\".\"drain_proofs\" is null and \"juicefs_recovery_handoffs\".\"attachment_manifest_digest\" is null) or (jsonb_typeof(\"juicefs_recovery_handoffs\".\"drain_proofs\") = 'array' and \"juicefs_recovery_handoffs\".\"attachment_manifest_digest\" ~ '^[0-9a-f]{64}$')"
-        },
-        "juicefs_recovery_handoffs_adopted_ck": {
-          "name": "juicefs_recovery_handoffs_adopted_ck",
-          "value": "\"juicefs_recovery_handoffs\".\"state\" <> 'adopted' or (\"juicefs_recovery_handoffs\".\"successor_operation_id\" is not null and \"juicefs_recovery_handoffs\".\"completed_at\" is not null and \"juicefs_recovery_handoffs\".\"drain_proofs\" is not null)"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.juicefs_transport_closures": {
-      "name": "juicefs_transport_closures",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'development'"
-        },
-        "incident_id": {
-          "name": "incident_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "source_host_id": {
-          "name": "source_host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "lease_id": {
-          "name": "lease_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "previous_root_generation": {
-          "name": "previous_root_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "root_generation": {
-          "name": "root_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "agent_generation": {
-          "name": "agent_generation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "namespace_fingerprint": {
-          "name": "namespace_fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "filesystem_uuid": {
-          "name": "filesystem_uuid",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "fleet_digest": {
-          "name": "fleet_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "closure_proof_digest": {
-          "name": "closure_proof_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "enrolled_host_ids": {
-          "name": "enrolled_host_ids",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "proofs": {
-          "name": "proofs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "frozen_proofs": {
-          "name": "frozen_proofs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "commands": {
-          "name": "commands",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "freeze_commands": {
-          "name": "freeze_commands",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "supersede_commands": {
-          "name": "supersede_commands",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "attempt_history": {
-          "name": "attempt_history",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "release_commands": {
-          "name": "release_commands",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "status_commands": {
-          "name": "status_commands",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'proving'"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "completed_at": {
-          "name": "completed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "juicefs_transport_closures_incident_uq": {
-          "name": "juicefs_transport_closures_incident_uq",
-          "columns": [
-            {
-              "expression": "namespace",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "incident_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "source_host_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "lease_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "juicefs_transport_closures_source_host_id_hosts_id_fk": {
-          "name": "juicefs_transport_closures_source_host_id_hosts_id_fk",
-          "tableFrom": "juicefs_transport_closures",
-          "tableTo": "hosts",
-          "columnsFrom": [
-            "source_host_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "juicefs_transport_closures_namespace_ck": {
-          "name": "juicefs_transport_closures_namespace_ck",
-          "value": "\"juicefs_transport_closures\".\"namespace\" = 'development'"
-        },
-        "juicefs_transport_closures_digest_ck": {
-          "name": "juicefs_transport_closures_digest_ck",
-          "value": "\"juicefs_transport_closures\".\"fleet_digest\" ~ '^[0-9a-f]{64}$' and \"juicefs_transport_closures\".\"namespace_fingerprint\" ~ '^[0-9a-f]{64}$'"
-        },
-        "juicefs_transport_closures_state_ck": {
-          "name": "juicefs_transport_closures_state_ck",
-          "value": "\"juicefs_transport_closures\".\"state\" in ('proving','freezing','superseding','reproving','acknowledged','releasing','released','manual_required')"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.juicefs_usage_evidence_outbox": {
       "name": "juicefs_usage_evidence_outbox",
       "schema": "",
@@ -8852,7 +7301,7 @@
       "checkConstraints": {
         "juicefs_volume_operations_kind_ck": {
           "name": "juicefs_volume_operations_kind_ck",
-          "value": "\"juicefs_volume_operations\".\"kind\" in ('bootstrap', 'create', 'resize', 'attach', 'detach', 'quiesce', 'quota_repair', 'root_recovery_ack', 'delete', 'usage', 'checkpoint', 'snapshot_delete', 'restore', 'git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete', 'git_project_quota_repair', 'runtime_recovery_probe', 'runtime_recovery_abort')"
+          "value": "\"juicefs_volume_operations\".\"kind\" in ('bootstrap', 'create', 'resize', 'attach', 'detach', 'quiesce', 'quota_repair', 'root_recovery_ack', 'delete', 'usage', 'checkpoint', 'snapshot_delete', 'restore', 'git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete', 'git_project_quota_repair')"
         },
         "juicefs_volume_operations_state_ck": {
           "name": "juicefs_volume_operations_state_ck",
@@ -9889,6 +8338,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "seg_writer_at": {
+          "name": "seg_writer_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},

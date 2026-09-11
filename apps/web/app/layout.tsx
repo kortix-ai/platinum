@@ -29,7 +29,7 @@ export const metadata: Metadata = {
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — at a third of the price of other sandbox clouds. $10 free credit.",
+    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds. $10 free credit.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
@@ -44,7 +44,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Platinum: the sandbox cloud for AI agents",
     description:
-      "400 ms cold starts, stop/resume, snapshot & fork — a third of the price of other sandbox clouds.",
+      "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
     url: `${SITE_ORIGIN}/`,
     images: ["/aec-cover.png"],
@@ -52,7 +52,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Platinum: the sandbox cloud for AI agents",
-    description: "400 ms cold starts, stop/resume, snapshot & fork — a third of the price of other sandbox clouds.",
+    description: "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     images: ["/aec-cover.png"],
   },
 };
