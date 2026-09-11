@@ -1124,7 +1124,12 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
            AND (s.state IN ('running', 'stopping')
                 OR (COALESCE(f.bill_storage, false) AND s.state = 'stopped'))
-           AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0 OR COALESCE(s.disk_gb, 0) > 0)
+           -- Byte-for-byte the sampler's own billable-shape test, both arms:
+           -- compute needs a compute state AND a cpu/ram shape, storage needs
+           -- the flag AND a disk. OR-ing the three columns would count a stopped
+           -- box with vCPUs and no disk, which is billable for neither.
+           AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
+                OR (COALESCE(f.bill_storage, false) AND COALESCE(s.disk_gb, 0) > 0))
       )
       SELECT (c.n * 100 / GREATEST(${SAMPLE_CEILING}::bigint, 1))::int AS n FROM c`],
     // THE CONSEQUENCE, and the check that also covers a sampler which is simply

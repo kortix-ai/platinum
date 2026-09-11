@@ -354,6 +354,64 @@ import { SAMPLE_BATCH, SAMPLE_MAX_BATCHES } from './billingSamplerCounters';
 export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
+// ── THE SCAN CURSOR, AND WHY IT IS PERSISTED ──────────────────────────────
+//
+// The keyset cursor used to be reset to '' at the top of every cycle, and the
+// candidate query orders by s.id. A fleet larger than SAMPLE_BATCH *
+// SAMPLE_MAX_BATCHES therefore had a FIXED id-ordered tail that no cycle ever
+// reached — not "settled late", never settled. Proven clean-room: 250,000
+// uniformly billable sandboxes, 8 cycles, 28 minutes; id-rank <= 200,000
+// produced 3,766,656 billing events, id-rank > 200,000 produced ZERO, and their
+// watermarks still sat at one distinct updated_at (the seed instant). With
+// flags.bill_storage on the predicate includes 'stopped', so the ceiling is on
+// total non-deleted sandboxes rather than on live VMs.
+//
+// Raising the constant is not a fix; it moves the cliff. Carrying the cursor
+// across cycles is: the scan becomes a rotation, so a sandbox skipped this cycle
+// is at the FRONT of the next one, and the worst case becomes a settlement
+// latency of ceil(N / ceiling) cycles rather than starvation. Combined with the
+// watermark now advancing only to what was billed, a rotation that takes k
+// cycles still bills every second — it is late, not lost.
+//
+// PERSISTED IN app_config, not just in this process. A leader failover or a
+// crash-loop would otherwise reset the rotation to the head of the id order
+// every time and re-starve the same tail, which is the failure mode this
+// removes. The key is deliberately NOT in the config REGISTRY: it is runtime
+// state, not an operator setting, and loadConfig ignores unknown keys. Same
+// pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
+const SAMPLE_CURSOR_KEY = 'billing.sample_cursor';
+
+async function readSampleCursor(): Promise<string> {
+  try {
+    const rows = await db.execute(sql`
+      SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${SAMPLE_CURSOR_KEY}`) as any[];
+    const raw = String(rows[0]?.txt ?? '').trim();
+    const v = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1) : raw;
+    // Only ever a sandbox id. Anything else restarts the rotation from the head,
+    // which is correct-but-slow rather than wrong.
+    return /^[A-Za-z0-9_-]{1,128}$/.test(v) ? v : '';
+  } catch {
+    return '';
+  }
+}
+
+async function writeSampleCursor(cursor: string): Promise<void> {
+  try {
+    // OUTSIDE every settlement transaction. app_config is a hot, tiny, shared
+    // row; taking it inside the claim would add a fleet-wide serialisation point
+    // to the transaction that already holds credit_accounts.
+    await db.execute(sql`
+      INSERT INTO app_config (key, value, updated_by, updated_at)
+      VALUES (${SAMPLE_CURSOR_KEY}, to_jsonb(${cursor}::text), 'billing-sampler', now())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
+  } catch (e: any) {
+    // Never fatal: a cycle that cannot persist its cursor has still billed
+    // everything it read, and the in-process value carries the rotation until
+    // this process ends.
+    console.warn(`[billing] could not persist the sample cursor (rotation resets on restart): ${e?.message ?? e}`);
+  }
+}
+
 export type SampleCandidate = {
   id: string;
   orgId: string;
@@ -595,7 +653,15 @@ function parseOpenSegments(raw: unknown): OpenSegment[] {
 // against an org that suite never created, and would have debited its wallet
 // had enforcement covered it. The production call site passes nothing and is
 // unchanged.
-export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; sandboxId?: string }): Promise<void> {
+export async function sampleUptime(
+  flags?: GateFlags,
+  only?: { orgId?: string; sandboxId?: string },
+  // `budget` exists for the same reason `only` does: the rotation this cycle
+  // implements is only observable across MORE candidates than one cycle reads,
+  // and the production budget is 200,000. Shrinking it is how a test drives a
+  // fleet that does not fit. The production call site passes nothing.
+  budget?: { batch?: number; maxBatches?: number },
+): Promise<void> {
   // cpu+ram are billed for RUNNING sandboxes only. Storage (disk_gb) is billed
   // only when flags.bill_storage is on, and then for STOPPED sandboxes too —
   // their rootfs.ext4 still occupies host NVMe (standby storage).
@@ -615,6 +681,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
   // between two sandboxes of the same cycle.
   const maxArrearsSecs = Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS)));
 
+  const sampleBatch = Math.max(1, Math.floor(budget?.batch ?? SAMPLE_BATCH));
+  const maxBatches = Math.max(1, Math.floor(budget?.maxBatches ?? SAMPLE_MAX_BATCHES));
   const t0 = Date.now();
   const owed = new Map<string, { micros: number; boxes: number }>();
   // THE OPERATOR-FACING TOTALS, ROUNDED WHERE THE MONEY IS ROUNDED.
@@ -634,7 +702,14 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
   // rounding artefact any more.
   let meteredMicros = 0;    // every org, whether or not it is charged
   let enforcedMicros = 0;   // the subset enforcement covers
-  let cursor = '';
+  // A SCOPED call (tests, a targeted ops re-run) never touches the rotation:
+  // it reads one org or one sandbox, so persisting where it stopped would
+  // teleport the fleet-wide scan to an arbitrary point.
+  const scoped = !!(only?.orgId || only?.sandboxId);
+  let cursor = scoped ? '' : await readSampleCursor();
+  const startCursor = cursor;
+  /** The rotation may return to the head at most once per cycle. */
+  let wrapped = false;
   // `metered` is what the meter produced; `persisted` is what actually reached
   // billing_events. They diverge the moment write_mode stops writing rows, and
   // conflating them would make the cutover log claim rows were still being
@@ -694,7 +769,7 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
   // The write-off ledger for this cycle. Counted and named, never merely dropped.
   let forgivenSecs = 0, forgivenSandboxes = 0;
 
-  for (; batches < SAMPLE_MAX_BATCHES; batches++) {
+  for (; batches < maxBatches; batches++) {
     // The LATERAL is this sandbox's billing anchor. HARD CONSTRAINT for any
     // future billing_events retention purge (a rollup table, DATA-B2): it MUST
     // preserve the latest sandbox.uptime/sandbox.create row for every live
@@ -734,11 +809,35 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
        WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped')` : sql`IN ('running', 'stopping')`}
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+         -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
+         --
+         -- cpu=0, ram_mb=0, disk_gb=0 rows are filtered out again a few lines
+         -- later (every quantity is zero, so buildSampleRows returns no rows),
+         -- but only AFTER they have occupied a slot in a batch that is capped.
+         -- Measured: 99,995 of 200,000 slots in one cycle went to rows that
+         -- could never be charged for anything, displacing sandboxes that
+         -- could. They also pin the oldest-unsettled gauges for ever, because a
+         -- watermark that bills nothing never advances.
+         --
+         -- The two arms mirror what is actually billable, rather than OR-ing the
+         -- three columns: compute needs a compute state AND a cpu/ram shape;
+         -- storage needs the flag AND a disk. A stopped box with vCPUs and no
+         -- disk is billable for neither and is excluded by both.
+         AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
+              ${billStorage ? sql`OR COALESCE(s.disk_gb, 0) > 0` : sql``})
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
-       LIMIT ${SAMPLE_BATCH}
+       LIMIT ${sampleBatch}
     `) as any[];
-    if (found.length === 0) break;
+    if (found.length === 0) {
+      // The cursor sits past the last id — the previous cycle ended exactly on a
+      // batch boundary, or the rows beyond it have since been deleted. Wrap ONCE
+      // and keep working: a cycle that returns home empty-handed would otherwise
+      // bill nothing at all while the whole fleet is waiting to be settled.
+      if (cursor !== '' && !wrapped) { wrapped = true; cursor = ''; continue; }
+      cursor = '';
+      break;
+    }
     cursor = found[found.length - 1].id;
     candidates += found.length;
 
@@ -1234,9 +1333,15 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
       }
     }
 
-    if (found.length < SAMPLE_BATCH) break;
+    if (found.length < sampleBatch) {
+      // The id order is exhausted: the rotation wraps to the head so the next
+      // cycle starts a fresh pass rather than reading nothing for ever.
+      cursor = '';
+      break;
+    }
   }
-  const batchStop = batches >= SAMPLE_MAX_BATCHES;
+  if (!scoped && cursor !== startCursor) await writeSampleCursor(cursor);
+  const batchStop = batches >= maxBatches;
   if (batchStop) {
     // A bare console.warn was the ONLY signal this ever produced: no metric, no
     // alert rule, nothing in the database. A fleet that outgrew the scan budget
@@ -1244,8 +1349,8 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
     // The counter below feeds platinum_billing_sample_batch_stops_total, and
     // alert-cron watches the database-side consequence (see billingSampleCeilingPct)
     // so the condition is still visible when the control plane itself is gone.
-    console.warn(`[billing] sample cycle hit the ${SAMPLE_MAX_BATCHES}-batch stop — ` +
-      `${SAMPLE_BATCH * SAMPLE_MAX_BATCHES} candidates is one cycle's whole budget, so sandboxes beyond it ` +
+    console.warn(`[billing] sample cycle hit the ${maxBatches}-batch stop — ` +
+      `${sampleBatch * maxBatches} candidates is one cycle's whole budget, so sandboxes beyond it ` +
       'are settled on a later cycle. Their intervals are DEFERRED, not dropped (the watermark only advances ' +
       'to what was billed), but settlement latency is now a multiple of the cycle. Watch ' +
       'platinum_billing_sample_batch_stops_total and platinum_billing_oldest_unsettled_*_s.');
@@ -1274,7 +1379,7 @@ export async function sampleUptime(flags?: GateFlags, only?: { orgId?: string; s
               `micros=${meteredMicros} enforced=${enforcedMicros} debited=${debited} ` +
               `capped=${capped} forgivenSecs=${forgivenSecs} forgivenSandboxes=${forgivenSandboxes} ` +
               `zeroSecs=${zeroSecs} ` +
-              `lost=${lost} batchStop=${batchStop} ms=${Date.now() - t0}`);
+              `lost=${lost} batchStop=${batchStop} rotated=${!scoped && cursor !== ''} ms=${Date.now() - t0}`);
   if (candidates === 0) {
     const live = await db.execute(sql`
       SELECT count(*)::int AS n FROM ${sandboxes} WHERE state = 'running' AND deleted_at IS NULL
