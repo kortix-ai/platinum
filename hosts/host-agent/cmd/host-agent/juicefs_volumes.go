@@ -6476,7 +6476,16 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		}
 		return nil, juicefsPostEffectUncertain("attachment transport initialization", errors.New("JuiceFS virtiofsd socket did not become ready"))
 	}
-	if _, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", sharedVolumeTag(meta.AttachmentID), sharedVolumeTag(meta.AttachmentID), socket)); err != nil {
+	deviceID, deviceErr := juicefsCHAddFSDeviceID(apiSock, meta.AttachmentID)
+	if deviceErr != nil {
+		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, false)
+		if cleanupErr != nil {
+			juicefsMarkRecovery(m, "replay_required", cleanupErr)
+			return nil, juicefsPostEffectUncertain("attachment transport rollback", cleanupErr)
+		}
+		return nil, juicefsPostEffectUncertain("attachment device identity", deviceErr)
+	}
+	if _, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", deviceID, sharedVolumeTag(meta.AttachmentID), socket)); err != nil {
 		cleanupErr := juicefsRollbackAttachment(m, apiSock, false, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
@@ -6662,14 +6671,46 @@ var errJuiceFSGuestUnmountIndeterminate = errors.New("the guest produced no moun
 // It is not an exit code the probe script can ever produce.
 const juicefsGuestUnknownExitCode = -1
 
-func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (bool, error) {
-	script := "test -r /proc/mounts || exit 82; " + juicefsGuestMountStateScript(mountPath) +
+// juicefsGuestUnmountScript builds the guest command for a mount whose backend
+// is either still serving (`backendDead == false`) or provably gone.
+//
+// WHY THERE ARE TWO. `sync` and an ordinary `umount(2)` both have to talk to the
+// virtio-fs server. When the server is gone the kernel waits for a reply that
+// can never come, so BOTH block for ever — the in-VM agent's exec timeout fires
+// and it answers with its unknown-status sentinel. That is exactly what a
+// stop→start of a sandbox with a JuiceFS attachment produced, on every attempt:
+//
+//	[juicefs] guest unmount of /mnt/shared in sbx_… not confirmed: exit=-1 err=<nil> stderr=""
+//
+// and sandbox start read the missing answer as "the mount may still be held"
+// and terminalised. Retrying cannot help: the guest is blocked in the kernel,
+// not merely slow.
+//
+// For a dead backend the flush is meaningless (there is nothing on the far side
+// to flush TO — those bytes were already lost with the daemon) and MNT_DETACH
+// removes the mount from the namespace with no round trip at all. The read-only
+// placeholder still goes over the path, so the guest still gets EROFS rather
+// than silently writing onto its own root disk.
+func juicefsGuestUnmountScript(mountPath string, backendDead bool) string {
+	teardown := "sync; umount " + shellQuote(mountPath) + " || exit 84; "
+	if backendDead {
+		teardown = "umount -l " + shellQuote(mountPath) + " || exit 84; "
+	}
+	return "test -r /proc/mounts || exit 82; " + juicefsGuestMountStateScript(mountPath) +
 		"case \"$state\" in " +
 		"absent) printf absent ;; " +
 		"held) printf absent ;; " +
-		"present) sync; umount " + shellQuote(mountPath) + " || exit 84; " + juicefsHeldPlaceholderMountCommand(mountPath) + " || exit 85; printf present ;; " +
+		"present) " + teardown + juicefsHeldPlaceholderMountCommand(mountPath) + " || exit 85; printf present ;; " +
 		"*) exit 86 ;; " +
 		"esac"
+}
+
+func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (bool, error) {
+	return juicefsUnmountGuestIfMountedMode(execFn, sandboxID, mountPath, false)
+}
+
+func juicefsUnmountGuestIfMountedMode(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string, backendDead bool) (bool, error) {
+	script := juicefsGuestUnmountScript(mountPath, backendDead)
 	r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
 	rm, ok := r.(map[string]any)
 	if err != nil || !ok || exitCodeOf(rm) != 0 {
@@ -6735,8 +6776,28 @@ const (
 	juicefsGuestReplayReadyBudget     = 10 * time.Second
 )
 
-func juicefsUnmountGuestForReplay(sandboxID, mountPath string) (bool, error) {
-	return juicefsUnmountGuestForReplayWith(guestExec, waitForGuestReady, time.Sleep, sandboxID, mountPath)
+// juicefsGuestTransportBackendDead reports whether the virtio-fs daemon that
+// backed this attachment is provably gone.
+//
+// Replay runs both after a sandbox START — where the previous boot's daemon was
+// torn down with the VM, so the guest's surviving mount is a corpse — and after
+// host-agent ADOPTION of a still-running Cloud Hypervisor, where the daemon can
+// legitimately still be serving. The recorded pid/start pair is the same
+// identity stopRecordedSharedVolumeProcess proves against, so the question is
+// already answerable from evidence the host holds. No record at all means there
+// is nothing that could be serving the mount.
+func juicefsGuestTransportBackendDead(state juicefsAttachmentState) bool {
+	if state.VirtiofsPID <= 0 || state.VirtiofsStart == 0 {
+		return true
+	}
+	dead, err := sharedVolumeRecordedProcessConfirmedDead(state.VirtiofsPID, state.VirtiofsStart)
+	// Anything short of PROOF of death keeps the strict teardown: a flush that
+	// might still reach a live server is never skipped on a guess.
+	return err == nil && dead
+}
+
+func juicefsUnmountGuestForReplay(sandboxID, mountPath string, backendDead bool) (bool, error) {
+	return juicefsUnmountGuestForReplayWith(guestExec, waitForGuestReady, time.Sleep, sandboxID, mountPath, backendDead)
 }
 
 func juicefsUnmountGuestForReplayWith(
@@ -6744,9 +6805,10 @@ func juicefsUnmountGuestForReplayWith(
 	readyFn func(string, time.Duration) bool,
 	sleepFn func(time.Duration),
 	sandboxID, mountPath string,
+	backendDead bool,
 ) (bool, error) {
 	for attempt := 1; ; attempt++ {
-		present, err := juicefsUnmountGuestIfMountedWith(execFn, sandboxID, mountPath)
+		present, err := juicefsUnmountGuestIfMountedMode(execFn, sandboxID, mountPath, backendDead)
 		if err == nil || !errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
 			return present, err
 		}
@@ -7242,8 +7304,80 @@ func juicefsVolumeCheckpointRWAttachmentsQuiesced(volumeID, checkpointLeaseID st
 var juicefsCHInfo = func(api string) ([]byte, error) {
 	return chRemoteCtx(api, 15*time.Second, "info")
 }
-var juicefsCHRemoveDevice = func(api, attachmentID string) ([]byte, error) {
-	return chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(attachmentID))
+
+// The argument is the Cloud Hypervisor DEVICE ID, which is normally the
+// attachment's stable tag but can be a `-rN` generation minted around a ghost —
+// see juicefsCHFreeDeviceID.
+var juicefsCHRemoveDevice = func(api, deviceID string) ([]byte, error) {
+	return chRemoteCtx(api, 15*time.Second, "remove-device", deviceID)
+}
+
+// A hot-plugged virtio-fs device does NOT survive Cloud Hypervisor `--restore`
+// as a removable device, but its identifier does.
+//
+// Measured on hardware, restoring a stopped sandbox that carried a JuiceFS
+// attachment: the device tree still lists `ptsv-…`, `config.fs` is empty, and
+// the two API calls that matter both refuse it —
+//
+//	remove-device ptsv-…  ->  DeviceManager(MissingPciDevice)
+//	add-fs id=ptsv-…      ->  DeviceManager(IdentifierNotUnique("ptsv-…"))
+//
+// so the identifier is permanently taken for the life of that VM and every
+// start failed. Nothing can free it, so the rebuilt transport is given the next
+// free id in the same family instead. The guest-visible TAG is unchanged, so
+// what the guest mounts, and everything that looks a mount up by source, is
+// exactly as before.
+func juicefsCHDeviceIsGhost(output string) bool {
+	return strings.Contains(strings.ToLower(output), "missing pci device")
+}
+
+func juicefsCHDeviceFamilyMember(id, tag string) bool {
+	return id == tag || strings.HasPrefix(id, tag+"-r")
+}
+
+// juicefsCHFreeDeviceID returns the id add-fs may use for this attachment, or
+// "" when the family is exhausted (which would mean 64 restores of one VM each
+// leaving a ghost behind — far past the point where a cold boot is the answer).
+func juicefsCHFreeDeviceID(taken []string, tag string) string {
+	free := func(id string) bool {
+		for _, t := range taken {
+			if t == id {
+				return false
+			}
+		}
+		return true
+	}
+	if free(tag) {
+		return tag
+	}
+	for n := 1; n <= 64; n++ {
+		if id := tag + "-r" + strconv.Itoa(n); free(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+// juicefsCHAddFSDeviceID reads the VM's current identifier registry and picks
+// the id for a fresh add-fs.
+func juicefsCHAddFSDeviceID(api, attachmentID string) (string, error) {
+	tag := sharedVolumeTag(attachmentID)
+	info, err := juicefsCHInfo(api)
+	if err != nil {
+		return "", err
+	}
+	taken, err := juicefsCHDeviceIdentifiers(info)
+	if err != nil {
+		return "", err
+	}
+	id := juicefsCHFreeDeviceID(taken, tag)
+	if id == "" {
+		return "", errors.New("Cloud Hypervisor has no free device identifier for this attachment")
+	}
+	if id != tag {
+		log.Printf("[host-agent] JuiceFS attachment %s: identifier %s is held by a device Cloud Hypervisor cannot remove (restored ghost); publishing as %s with the same guest tag", attachmentID, tag, id)
+	}
+	return id, nil
 }
 
 // juicefsCHConfiguredFSTags parses only the running config's fs[].tag list
@@ -7269,18 +7403,56 @@ func juicefsCHConfiguredFSTags(info []byte) ([]string, error) {
 	return tags, nil
 }
 
+// juicefsCHDeviceIdentifiers is every name Cloud Hypervisor currently considers
+// TAKEN for this VM: the fs tags in its running config AND the node ids in its
+// device tree.
+//
+// THE TWO DISAGREE AFTER A RESTORE, and that is what made a stop→start of a
+// sandbox with a JuiceFS attachment unrecoverable. On a running VM the
+// hot-plugged device appears in `config.fs`, so the stale-device probe saw it
+// and removed it. On a VM brought back with `--restore`, `config.fs` comes back
+// EMPTY while the device tree still carries the node — so the probe reported
+// "absent", no remove-device was issued, and the rebuilt attachment's `add-fs`
+// was rejected by the identifier registry:
+//
+//	ERROR vmm/src/lib.rs -- Error when adding new fs to the VM:
+//	  DeviceManager(IdentifierNotUnique("ptsv-…"))
+//
+// which the agent reported as an uncertain post-effect and sandbox start
+// terminalised. Measured on the rig: the CH journal shows VmInfo at 18.109s
+// followed straight by VmAddFs at 18.573s, with no VmRemoveDevice between them.
+//
+// The device tree is the registry's own view, so asking it is what makes the
+// probe answer the question `add-fs` is actually going to ask.
+func juicefsCHDeviceIdentifiers(info []byte) ([]string, error) {
+	tags, err := juicefsCHConfiguredFSTags(info)
+	if err != nil {
+		return nil, err
+	}
+	var tree struct {
+		DeviceTree map[string]json.RawMessage `json:"device_tree"`
+	}
+	if err := json.Unmarshal(info, &tree); err != nil {
+		return nil, err
+	}
+	for id := range tree.DeviceTree {
+		tags = append(tags, id)
+	}
+	return tags, nil
+}
+
 func juicefsCHDevicePresent(api, attachmentID string) (bool, error) {
 	info, err := juicefsCHInfo(api)
 	if err != nil {
 		return false, err
 	}
-	tags, err := juicefsCHConfiguredFSTags(info)
+	ids, err := juicefsCHDeviceIdentifiers(info)
 	if err != nil {
 		return false, err
 	}
 	want := sharedVolumeTag(attachmentID)
-	for _, tag := range tags {
-		if tag == want {
+	for _, id := range ids {
+		if id == want {
 			return true, nil
 		}
 	}
@@ -7310,35 +7482,76 @@ var (
 // rejected remove-device, and a device CH still advertises after the bounded
 // post-removal poll -- and collapsing them into the single caller-visible
 // "device cleanup is uncertain" left the actual cause undiagnosable.
+// juicefsRemoveStaleCHDevice retires every device Cloud Hypervisor still holds
+// for this attachment before a replacement transport is published.
+//
+// A GHOST — an identifier left by a restore whose PCI device was never
+// re-created — is not a failure and never becomes one: it cannot be removed by
+// anything, and juicefsCHAddFSDeviceID routes the replacement around it. Fencing
+// recovery on it is what made a stop→start of a sandbox with a JuiceFS
+// attachment fail permanently. Every OTHER refusal is still terminal, and a
+// device that is genuinely removable must still be proven gone.
 func juicefsRemoveStaleCHDevice(api, attachmentID string) error {
-	present, err := juicefsCHDevicePresent(api, attachmentID)
+	tag := sharedVolumeTag(attachmentID)
+	info, err := juicefsCHInfo(api)
 	if err != nil {
 		log.Printf("[host-agent] JuiceFS device cleanup for %s: pre-removal inventory unreadable: %v", attachmentID, err)
 		return errors.New("JuiceFS Cloud Hypervisor device inventory is unavailable")
 	}
-	if !present {
-		return nil
+	ids, err := juicefsCHDeviceIdentifiers(info)
+	if err != nil {
+		log.Printf("[host-agent] JuiceFS device cleanup for %s: pre-removal inventory unreadable: %v", attachmentID, err)
+		return errors.New("JuiceFS Cloud Hypervisor device inventory is unavailable")
 	}
-	if out, err := juicefsCHRemoveDevice(api, attachmentID); err != nil {
+	ghosts := map[string]bool{}
+	removed := 0
+	for _, id := range ids {
+		if !juicefsCHDeviceFamilyMember(id, tag) {
+			continue
+		}
+		out, removeErr := juicefsCHRemoveDevice(api, id)
+		if removeErr == nil {
+			removed++
+			continue
+		}
 		// CH can reply to remove-device after the device has already left the
 		// running config -- a retry racing an earlier accepted removal, or a
 		// guest-triggered eject that beat this call. The object_fuse
 		// shared-volume detach path (chRemoveSharedFS) tolerates the identical
 		// class of reply as success; do the same rather than fencing recovery
 		// on a device that is already gone.
-		if !sharedVolumeFSDeviceAlreadyAbsent(string(out)) {
-			log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device was rejected: %v", attachmentID, err)
-			return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+		if sharedVolumeFSDeviceAlreadyAbsent(string(out)) {
+			continue
 		}
+		if juicefsCHDeviceIsGhost(string(out)) {
+			log.Printf("[host-agent] JuiceFS device cleanup for %s: %s is a restored identifier with no PCI device; it cannot be removed and will be routed around", attachmentID, id)
+			ghosts[id] = true
+			continue
+		}
+		log.Printf("[host-agent] JuiceFS device cleanup for %s: remove-device %s was rejected: %v", attachmentID, id, removeErr)
+		return errors.New("JuiceFS Cloud Hypervisor device removal was not confirmed")
+	}
+	if removed == 0 {
+		return nil
 	}
 	deadline := time.Now().Add(juicefsCHDeviceAbsencePollDeadline)
 	for {
-		present, err = juicefsCHDevicePresent(api, attachmentID)
+		info, err = juicefsCHInfo(api)
+		if err == nil {
+			ids, err = juicefsCHDeviceIdentifiers(info)
+		}
 		if err != nil {
 			log.Printf("[host-agent] JuiceFS device cleanup for %s: post-removal inventory unreadable: %v", attachmentID, err)
 			return errors.New("JuiceFS Cloud Hypervisor device absence is not proven")
 		}
-		if !present {
+		lingering := false
+		for _, id := range ids {
+			if juicefsCHDeviceFamilyMember(id, tag) && !ghosts[id] {
+				lingering = true
+				break
+			}
+		}
+		if !lingering {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
@@ -7499,12 +7712,17 @@ func juicefsRecoverTransport(m *juicefsVolumeMount, cpu, ram int) error {
 	if err := startJuiceFSVirtiofsd(m, cpu, ram); err != nil {
 		return err
 	}
-	if _, err := chRemoteCtx(api, 15*time.Second, "add-fs", fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", sharedVolumeTag(m.meta.AttachmentID), sharedVolumeTag(m.meta.AttachmentID), m.socket)); err != nil {
+	deviceID, deviceErr := juicefsCHAddFSDeviceID(api, m.meta.AttachmentID)
+	if deviceErr != nil {
+		_ = juicefsStopVirtiofsd(m)
+		return errors.New("Cloud Hypervisor replacement device identity is unavailable")
+	}
+	if _, err := chRemoteCtx(api, 15*time.Second, "add-fs", fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", deviceID, sharedVolumeTag(m.meta.AttachmentID), m.socket)); err != nil {
 		_ = juicefsStopVirtiofsd(m)
 		return errors.New("Cloud Hypervisor replacement add-fs failed")
 	}
 	if err := mountSharedVolumeInGuest(m.meta.SandboxID, m.meta.MountPath, sharedVolumeTag(m.meta.AttachmentID), m.meta.Mode); err != nil {
-		_, _ = chRemoteCtx(api, 15*time.Second, "remove-device", sharedVolumeTag(m.meta.AttachmentID))
+		_, _ = juicefsCHRemoveDevice(api, deviceID)
 		_ = juicefsStopVirtiofsd(m)
 		return err
 	}
@@ -8181,7 +8399,7 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		// The FIRST exec into a just-restored guest — see
 		// juicefsUnmountGuestForReplay for why waitForGuestReady returning true
 		// is not a sufficient precondition for it.
-		_, guestErr := juicefsUnmountGuestForReplay(sandboxID, state.Meta.MountPath)
+		_, guestErr := juicefsUnmountGuestForReplay(sandboxID, state.Meta.MountPath, juicefsGuestTransportBackendDead(state))
 		if guestErr != nil {
 			unlock()
 			return errors.New("JuiceFS desired attachment guest cleanup is uncertain")
@@ -8848,4 +9066,75 @@ func restoreJuiceFSVolume(source juicefsRestoreRequest) error {
 }
 func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 	return juicefsRunVolumeDelete(p, juicefsDeleteNew)
+}
+
+// quiesceJuiceFSVolumesForPause takes a sandbox's JuiceFS mounts out of the
+// guest BEFORE Cloud Hypervisor snapshots it.
+//
+// THIS IS WHAT MADE stop→start OF A SANDBOX WITH A JUICEFS ATTACHMENT
+// UNRECOVERABLE. Object-FUSE shared volumes have been quiesced at pause since
+// the feature shipped (quiesceSharedVolumesForPause); JuiceFS attachments were
+// not, so the memory image was captured with a LIVE virtio-fs mount whose
+// daemon and device are gone by the time it is restored. Everything the resume
+// path then hit follows from that one fact, and all of it was measured on
+// hardware:
+//
+//   - the guest blocks in the kernel on the first operation that touches the
+//     dead mount, so the first exec after restore never answers and reports the
+//     unknown-status sentinel (exit=-1);
+//   - Cloud Hypervisor brings the hot-plugged device's IDENTIFIER back without
+//     its PCI device, so remove-device answers MissingPciDevice and add-fs
+//     answers IdentifierNotUnique;
+//   - even a lazy detach only moves the block into the kernel's deferred
+//     teardown, which then wedges the guest's mount namespace and every later
+//     mount/umount with it.
+//
+// Unmounting while the daemon is still serving is the one point where the guest
+// can actually flush and the unmount can actually complete. The read-only
+// placeholder goes over the path, exactly as an ordinary detach leaves it, so a
+// restored guest cannot write onto its own root disk through a path it believes
+// is shared. The persisted attachment state is untouched: start replay sees the
+// placeholder, reads it as "not mounted", and rebuilds the transport.
+//
+// Failing the pause is deliberate and matches the object-FUSE twin: a snapshot
+// taken over a mount we could not flush is not a snapshot anybody should be
+// asked to resume.
+func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
+	if v == nil {
+		return nil
+	}
+	vmsMu.Lock()
+	current := vms[sandboxID]
+	stale := current != v || current.epoch != v.epoch
+	vmsMu.Unlock()
+	if stale {
+		return fmt.Errorf("JuiceFS pause quiesce lost sandbox %s ownership", sandboxID)
+	}
+	// Read the DURABLE attachment state, not the in-memory registry. The map is
+	// empty after an agent restart until adoption repopulates it, and a stop
+	// that lands in that window would otherwise quiesce nothing and snapshot a
+	// live mount anyway — which is the exact failure this exists to prevent.
+	// The persisted state is the same source sandbox-start replay reads.
+	persisted, err := juicefsAttachmentStatesForSandbox(sandboxID)
+	if err != nil {
+		return fmt.Errorf("JuiceFS pause quiesce inventory is unavailable: %w", err)
+	}
+	// Deepest path first, so a nested attachment is never orphaned under a
+	// parent that was unmounted before it.
+	sort.SliceStable(persisted, func(i, j int) bool {
+		li, lj := strings.Count(persisted[i].state.Meta.MountPath, "/"), strings.Count(persisted[j].state.Meta.MountPath, "/")
+		if li != lj {
+			return li > lj
+		}
+		return persisted[i].state.Meta.MountPath > persisted[j].state.Meta.MountPath
+	})
+	for _, entry := range persisted {
+		if entry.state.Meta.MountPath == "" {
+			continue
+		}
+		if err := juicefsEnsureGuestUnmounted(sandboxID, entry.state.Meta.MountPath); err != nil {
+			return fmt.Errorf("JuiceFS attachment %s pause quiesce: %w", entry.attachmentID, err)
+		}
+	}
+	return nil
 }

@@ -85,9 +85,12 @@ func newJuiceFSDetachFixture(t *testing.T) *juicefsDetachFixture {
 		}
 		return []byte(fmt.Sprintf(`{"config":{"fs":[{"tag":%q}]}}`, sharedVolumeTag(meta.AttachmentID))), nil
 	}
-	juicefsCHRemoveDevice = func(_, attachment string) ([]byte, error) {
-		if attachment != meta.AttachmentID {
-			return nil, errors.New("wrong attachment")
+	// remove-device takes the Cloud Hypervisor DEVICE ID, which is the
+	// attachment's guest tag (or a `-rN` generation minted around a restored
+	// ghost identifier), never the attachment id.
+	juicefsCHRemoveDevice = func(_, deviceID string) ([]byte, error) {
+		if !juicefsCHDeviceFamilyMember(deviceID, sharedVolumeTag(meta.AttachmentID)) {
+			return nil, errors.New("wrong device")
 		}
 		f.device = false
 		return nil, nil

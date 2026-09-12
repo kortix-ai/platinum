@@ -1864,11 +1864,26 @@ func sharedVolumeSystemdScopeStateForStop(scope string) (sharedVolumeSystemdScop
 // sharedVolumeSystemdScopeCgroupEmpty proves the exact transient scope no
 // longer contains any process. cgroup.events' populated flag covers descendants
 // too; checking only cgroup.procs would miss a surviving helper sub-cgroup.
+// sharedVolumeSystemdScopeCgroupEmpty proves a transient scope holds no
+// processes, from the cgroup systemd reports for it.
+//
+// THE SLICE IS NOT AT THE ROOT OF THE HIERARCHY. systemd derives slice nesting
+// from the unit NAME, so `pt-vms.slice` is a child of `pt.slice` and every scope
+// in it is reported at `/pt.slice/pt-vms.slice/<scope>.scope`. Demanding a
+// `/pt-vms.slice/` PREFIX therefore rejected the path systemd actually returns —
+// on every host, for every scope — and turned "prove this daemon is gone" into a
+// hard error. Live consequence, reproduced on the rig: starting a stopped
+// sandbox that carried a JuiceFS attachment failed with "daemon cleanup is
+// uncertain" for ever, because an empty leftover scope could never be proven
+// empty. Accept the slice wherever the hierarchy puts it; the exact scope-name
+// suffix, the membership of pt-vms.slice and the traversal guard are what make
+// the path safe, not its depth.
 func sharedVolumeSystemdScopeCgroupEmpty(scope, controlGroup string) (bool, error) {
 	if controlGroup == "" {
 		controlGroup = "/pt-vms.slice/" + scope + ".scope"
 	}
-	if !strings.HasPrefix(controlGroup, "/pt-vms.slice/") || !strings.HasSuffix(controlGroup, "/"+scope+".scope") || strings.Contains(controlGroup, "..") {
+	if !strings.HasPrefix(controlGroup, "/") || !strings.Contains(controlGroup, "/pt-vms.slice/") ||
+		!strings.HasSuffix(controlGroup, "/"+scope+".scope") || strings.Contains(controlGroup, "..") {
 		return false, fmt.Errorf("invalid shared-volume scope cgroup %q", controlGroup)
 	}
 	path := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(controlGroup, "/"), "cgroup.events")
