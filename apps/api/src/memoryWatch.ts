@@ -369,6 +369,137 @@ let lastSampleAtMs = 0;
 let lastSampleBytes = 0;
 let excursions = 0;
 
+// ── THE HIGH-WATER MARK THAT SURVIVES THE KILL ──────────────────────────────
+//
+// Everything above is in-process, so an OOM kill erases all of it: the alert
+// fires, the process dies, and the successor starts with peakBytes = 0. That is
+// correct for "what has THIS process done" and useless for "what happened".
+//
+// The two places an operator looks after the fact are both wrong:
+//
+//   - `systemctl show -p MemoryPeak` reads the cgroup of the unit's CURRENT
+//     invocation. After a restart that is the SUCCESSOR's cgroup, which has
+//     been up for seconds. This is not a subtlety — it is how the original
+//     triage of this failure got `MemoryPeak=245.3M` for a process the kernel
+//     had killed at 2 GB, and concluded memory was fine.
+//   - `[mem] rss=… rssPeak=…` in the journal stops at the last report BEFORE
+//     the kill, and the reports are 30 s apart while an excursion is 3 s long.
+//
+// So the peak is written to the state directory, which systemd creates before
+// ExecStart and which OUTLIVES the process — the same directory and the same
+// reasoning as selfHeal.ts's handover budget. The successor reads it at boot
+// and reports what its predecessor reached. Detection is still not mitigation:
+// the excursion alert fires in the same second as the kill, and nothing here
+// changes that. What it changes is that the evidence is still there afterwards.
+//
+// Written from the fast loop, so it captures the samples DURING an excursion
+// (0.13 -> 0.97 -> 1.46 -> 1.98 GB at one second apart, in the measured case),
+// not just the 30 s report cadence. Throttled so an ordinary hour of serving
+// does not write: only a NEW peak at least PEAK_WRITE_DELTA above the one on
+// disk, and at most one write per PEAK_WRITE_MIN_MS.
+const PEAK_WRITE_DELTA = 16 * 1024 ** 2;
+const PEAK_WRITE_MIN_MS = 2_000;
+
+/** systemd's StateDirectory=, when it set one; the shared path otherwise. */
+function stateDir(): string {
+  const d = (process.env.STATE_DIRECTORY ?? '').split(':')[0].trim();
+  return d || '/var/lib/platinum';
+}
+const peakStatePath = (): string => `${stateDir()}/cp-memory-peak.json`;
+
+export interface MemoryPeakRecord {
+  peakBytes: number;
+  peakAt: string;
+  limitBytes: number;
+  fastestBytesPerS: number;
+  excursions: number;
+  pid: number;
+  /** Identifies the WRITING life, so a record cannot be read back as its own predecessor. */
+  instance: string;
+  startedAt: string;
+  sourceVersion: string | null;
+}
+
+let priorPeak: MemoryPeakRecord | null = null;
+let lastPeakWriteAt = 0;
+let lastPeakWriteBytes = 0;
+let peakWriteFailed = false;
+let processStartedAt = new Date().toISOString();
+// Not the pid: a pid is stable across a test's simulated restart and would make
+// the own-record guard untestable, and a recycled pid would make it wrong.
+let instanceId = crypto.randomUUID();
+
+/**
+ * The predecessor's high-water mark, or null when there is no usable record.
+ *
+ * Null is the honest answer for a first boot, a unit with no StateDirectory, a
+ * read-only or missing state directory, and a corrupt file — every one of which
+ * must read as "not known", never as zero.
+ */
+export function previousPeak(): MemoryPeakRecord | null {
+  return priorPeak;
+}
+
+/** True when the peak could not be persisted, so /metrics can say the record is stale. */
+export function peakPersistenceFailed(): boolean {
+  return peakWriteFailed;
+}
+
+async function loadPriorPeak(): Promise<void> {
+  try {
+    const f = Bun.file(peakStatePath());
+    if (!(await f.exists())) return;
+    const r = JSON.parse(await f.text());
+    if (typeof r?.peakBytes !== 'number' || !Number.isFinite(r.peakBytes) || r.peakBytes <= 0) return;
+    // A record this process itself wrote is not a PREDECESSOR's record. Only
+    // possible if the file survived without a restart (a crash-free reload), but
+    // reporting our own peak as the last life's would be a lie of exactly the
+    // kind this exists to stop.
+    if (r.instance === instanceId) return;
+    priorPeak = r as MemoryPeakRecord;
+  } catch {
+    // A corrupt or unreadable record is "not known". It must never be fatal:
+    // this is diagnostics, and a control plane that refuses to boot because it
+    // could not read its own postmortem file is strictly worse than the failure.
+  }
+}
+
+async function persistPeak(usedBytes: number, limitBytes: number, atMs: number): Promise<void> {
+  if (usedBytes < lastPeakWriteBytes + PEAK_WRITE_DELTA) return;
+  if (atMs - lastPeakWriteAt < PEAK_WRITE_MIN_MS) return;
+  lastPeakWriteAt = atMs;
+  lastPeakWriteBytes = usedBytes;
+  const rec: MemoryPeakRecord = {
+    peakBytes: usedBytes,
+    peakAt: new Date(atMs).toISOString(),
+    limitBytes,
+    fastestBytesPerS: Math.round(fastestBytesPerS),
+    excursions,
+    pid: process.pid,
+    instance: instanceId,
+    startedAt: processStartedAt,
+    sourceVersion: process.env.PT_SOURCE_VERSION ?? null,
+  };
+  try {
+    // Whole-file write of a ~200-byte JSON object. Deliberately NOT
+    // write-temp-then-rename: a torn read is already handled (loadPriorPeak
+    // treats unparseable content as "not known"), and a rename per excursion
+    // sample is more filesystem work in the exact seconds this process can least
+    // afford it.
+    await Bun.write(peakStatePath(), JSON.stringify(rec));
+    peakWriteFailed = false;
+  } catch (e: any) {
+    // Once, then silent. A state directory that cannot be written is a
+    // deployment fact, not a per-second event.
+    if (!peakWriteFailed) {
+      peakWriteFailed = true;
+      console.warn(`[mem] could not persist the memory high-water mark to ${peakStatePath()} ` +
+        `(${e?.message ?? e}) — after a restart this unit's peak will be unrecoverable, and ` +
+        `systemctl's MemoryPeak reports the SUCCESSOR's cgroup, not the killed process's`);
+    }
+  }
+}
+
 /**
  * What this process has actually done to memory, for /metrics and /health/deep.
  *
@@ -399,7 +530,18 @@ export function __resetMemoryWatch(): void {
   handoverInProgress = false;
   peakBytes = 0; peakAtMs = 0; fastestBytesPerS = 0; fastestAtMs = 0;
   lastSampleAtMs = 0; lastSampleBytes = 0; excursions = 0;
+  priorPeak = null; lastPeakWriteAt = 0; lastPeakWriteBytes = 0; peakWriteFailed = false;
+  // A reset stands in for a restart, so it must look like a different life.
+  instanceId = crypto.randomUUID();
+  processStartedAt = new Date().toISOString();
 }
+
+/** Test-only: exercise the two halves of the persisted peak without a loop. */
+export const __peakStateForTest = {
+  path: peakStatePath,
+  load: loadPriorPeak,
+  persist: persistPeak,
+};
 
 /**
  * Fold one sample into the high-water state.
@@ -431,6 +573,18 @@ export function startMemoryWatch(): void {
   if (started) return;
   started = true;
   (async () => {
+    // Read the predecessor's record BEFORE anything else can overwrite it, and
+    // say what it found. This is the line that would have prevented the original
+    // misdiagnosis: it names the peak the LAST life reached, in the journal, at
+    // the top of this life.
+    await loadPriorPeak();
+    if (priorPeak) {
+      console.warn(`[mem] previous instance of this unit peaked at ${gb(priorPeak.peakBytes)} ` +
+        `of a ${gb(priorPeak.limitBytes)} limit at ${priorPeak.peakAt} ` +
+        `(pid ${priorPeak.pid}, up since ${priorPeak.startedAt}, ${priorPeak.excursions} excursions, ` +
+        `fastest ${(priorPeak.fastestBytesPerS / 1024 ** 2).toFixed(0)} MB/s). ` +
+        `systemctl's MemoryPeak for this unit now reports THIS process's cgroup, not that one's.`);
+    }
     const first = await readOwnMemory();
     if (!first) {
       // Not fatal — a dev box or a container without cgroup v2. Say so once
@@ -489,6 +643,11 @@ export function startMemoryWatch(): void {
       if (!m) continue;
       const now = Date.now();
       const { bytesPerS, excursion } = observeSample(m.usedBytes, now);
+      // On the FAST loop, so an excursion's own samples reach disk. Awaited
+      // rather than fired and forgotten: an unawaited write per sample is
+      // another unbounded set of live objects, which is the failure mode this
+      // whole file is about.
+      await persistPeak(peakBytes, m.limitBytes, now);
 
       // THE EXCURSION ALERT, raised on the fast loop and independent of level.
       // The level thresholds answer "how close to the cap"; nothing answered
@@ -513,9 +672,14 @@ export function startMemoryWatch(): void {
             `fast as it can accept them is the shape that produced this (see sheddingBrake.ts and the ` +
             `platinum_shed_* counters); a wedge with no throughput is not. ` +
             `WHAT NOT TO BELIEVE: any instantaneous rss from before this event, and systemd's ` +
-            `"memory peak" for this unit — both have been observed reporting healthy numbers for a ` +
-            `process the kernel killed at 6.3 GB. The peak reported here is this process's own ` +
-            `high-water mark and is the number to use.`,
+            `"memory peak" for this unit. \`systemctl show -p MemoryPeak\` reads the CURRENT ` +
+            `invocation's cgroup, so after a restart it describes the SUCCESSOR — that is how a ` +
+            `process the kernel killed at 2 GB was triaged from a reported MemoryPeak of 245.3M. ` +
+            `The peak reported here is this process's own high-water mark and is the number to use; ` +
+            `it is also written to ${peakStatePath()} on every new high, so it survives the kill and ` +
+            `the successor logs it at boot. ` +
+            `AND DETECTION IS NOT MITIGATION: at this rate this alert and the OOM kill land in the ` +
+            `same second. Nothing downstream of here can act in time.`,
           { usedBytes: m.usedBytes, limitBytes: m.limitBytes, peakBytes,
             bytesPerSecond: Math.round(bytesPerS!), sampleIntervalMs: SAMPLE_INTERVAL_MS(),
             excursions, inFlight: q0.now, inFlightPeak: q0.peak },

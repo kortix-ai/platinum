@@ -79,7 +79,7 @@ import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe, memorySnapshot } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
@@ -2684,6 +2684,22 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_sample_age_s Age of the newest memory sample; -1 = the self-watch has never sampled.`,
     `# TYPE platinum_cp_memory_sample_age_s gauge`,
     `platinum_cp_memory_sample_age_s ${memorySnapshot().ageMs < 0 ? -1 : (memorySnapshot().ageMs / 1000).toFixed(1)}`,
+    // THE PREDECESSOR'S PEAK. The series above are in-process, so an OOM kill
+    // zeroes them and the restart looks like a healthy cold start. This one is
+    // read from the state directory at boot, and is the only number that
+    // survives the event it describes — `systemctl show -p MemoryPeak` reports
+    // the successor's cgroup after a restart, which is how a kill at 2 GB was
+    // first triaged as a peak of 245 MB. -1 = no record (first boot, no state
+    // directory, or unreadable).
+    `# HELP platinum_cp_memory_previous_peak_bytes High-water mark of the PREVIOUS instance of this unit; -1 = unknown.`,
+    `# TYPE platinum_cp_memory_previous_peak_bytes gauge`,
+    `platinum_cp_memory_previous_peak_bytes ${previousPeak()?.peakBytes ?? -1}`,
+    `# HELP platinum_cp_memory_previous_excursions Excursions recorded by the PREVIOUS instance; -1 = unknown.`,
+    `# TYPE platinum_cp_memory_previous_excursions gauge`,
+    `platinum_cp_memory_previous_excursions ${previousPeak()?.excursions ?? -1}`,
+    `# HELP platinum_cp_memory_peak_persist_failed 1 = the high-water mark cannot be written, so the next restart will lose it.`,
+    `# TYPE platinum_cp_memory_peak_persist_failed gauge`,
+    `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...hostLines,
     ...memLines,
     ...allocLines,

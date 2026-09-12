@@ -384,6 +384,41 @@ In order of how often, in this session:
 
 ---
 
+## 6a. After a control-plane OOM kill: where the numbers are
+
+The unit carries `MemoryMax`, so the cgroup killer takes the CP alone and
+`Restart=always` brings it back. Two of the three obvious places to look
+afterwards will mislead you.
+
+- **`systemctl show -p MemoryPeak <unit>` is the successor's cgroup.** It reads
+  the unit's *current* invocation. After a restart it describes a process that
+  has been up for seconds. A kill at 2 GB was once triaged from a reported
+  `MemoryPeak=245.3M` this way.
+- **`platinum_cp_memory_peak_bytes` and the `[mem] rssPeak=` journal line are
+  in-process**, so the kill erases them and the successor starts at zero. The
+  journal line is also on a 30 s cadence while an excursion is three seconds
+  long.
+- **What survives:** the CP writes each new high-water mark to
+  `${STATE_DIRECTORY}/cp-memory-peak.json` (`/var/lib/platinum` by default —
+  systemd creates it before `ExecStart` and it outlives the process). The
+  successor reads it at boot, logs `[mem] previous instance of this unit peaked
+  at …`, and publishes `platinum_cp_memory_previous_peak_bytes`. Written from
+  the 1 Hz loop, so it captures the excursion's own samples.
+  `platinum_cp_memory_peak_persist_failed 1` means the state directory is not
+  writable and the next restart will lose the evidence.
+- **The kernel is always right:** `journalctl -k | grep oom-kill:constraint`
+  gives `CONSTRAINT_MEMCG`, the killed pid and its `anon-rss`.
+
+**The excursion alert (`cp.memory.excursion`) is detection, not mitigation.** On
+a measured 250-550 MB/s climb it fires in the same second as the kill. Nothing
+downstream of it — the self-heal handover included, which takes about two
+minutes — can act in time. Treat it as the record of what happened, and look at
+request churn rather than object lifetime: a saturated refusal path answering as
+fast as it can accept is the shape that produces it (`platinum_refusal_braked_total`,
+`platinum_shed_unbraked_total`), a wedge with no throughput is not.
+
+---
+
 ## 6b. Org-secret keyring rotation
 
 **Enable order: hosts first, keyring second.** A host may only carry a
