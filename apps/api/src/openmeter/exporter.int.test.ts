@@ -841,3 +841,44 @@ test.skipIf(!DB_READY)('D22: concurrency claims DISJOINT batches — no row is s
     await fake.close();
   }
 }, 30_000);
+
+// ── D23: two exporters must not both hold the same row ────────────────────
+
+test.skipIf(!DB_READY)('D23: a live lease is not stolen by a concurrent claim', async () => {
+  // Found on the rig, not by reading: three exporters draining one 60,000-row
+  // outbox reported 62,800 deliveries between them. Nothing was double
+  // counted -- ClickHouse held 356,654 events with 356,654 distinct ids -- but
+  // 4.7 % of rows had been claimed and sent twice, which is traffic the
+  // aggregator was charged for and a lease that did not mean what it says.
+  //
+  // The mechanism is the claim's two halves disagreeing about time. `due` is
+  // evaluated once; the locking subquery then re-reads the row AFTER the other
+  // transaction has committed its claim, and it had no state predicate of its
+  // own -- so it locked a row that was, by then, already `delivering` under a
+  // live lease belonging to someone else.
+  const fake = await startFakeAggregator();
+  try {
+    await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 50, `exporter.int.test:${RUNTAG}`);
+    const seeded = await Promise.all(Array.from({ length: 300 }, () => seedRow(pg!, { quantity: 1 })));
+    const ids = seeded.map((s) => s.id);
+
+    const owners = [owner(), owner(), owner()];
+    const results = await Promise.all(owners.map((o) => exportTick(makeDeps(fake), o)));
+
+    const claimedTotal = results.reduce((a, r) => a + r.claimed, 0);
+    const deliveredTotal = results.reduce((a, r) => a + r.delivered, 0);
+    const rows = await getRows(ids);
+    const deliveredRows = rows.filter((r: any) => r.state === 'delivered').length;
+
+    // Nothing lost, nothing quarantined.
+    expect(deliveredRows).toBe(300);
+    expect(rows.some((r: any) => r.state === 'quarantined')).toBe(false);
+    // AND no row counted twice: the exporters between them must account for
+    // exactly the rows that exist, not more.
+    expect(claimedTotal).toBe(300);
+    expect(deliveredTotal).toBe(300);
+  } finally {
+    await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 100, `exporter.int.test:${RUNTAG}`);
+    await fake.close();
+  }
+}, 60_000);

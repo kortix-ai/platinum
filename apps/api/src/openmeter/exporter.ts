@@ -111,8 +111,23 @@ export async function claimBatch(deps: ExporterDeps, owner: string, limit: numbe
       -- SKIP LOCKED, not a plain lock: a second exporter must move on to other
       -- work rather than block behind the first and then re-evaluate onto the
       -- same rows. Blue-green rollout runs two control planes at once.
+      --
+      -- THE PREDICATE IS REPEATED HERE, AND THAT IS THE POINT. The due set is
+      -- evaluated once, from this statement's snapshot. This subquery then
+      -- LOCKS the row, which under READ COMMITTED re-reads whatever version is
+      -- current -- and with only an id membership test it would happily lock a
+      -- row that another exporter claimed and committed in the interval, whose
+      -- lease is live and whose payload is on the wire right now. Measured with
+      -- three exporters draining one 60,000-row outbox: 62,800 claims for
+      -- 60,000 rows, i.e. 4.7 % sent twice. Nothing was double counted, because
+      -- ids are stable and ingest is deduplicated -- but it was duplicate
+      -- traffic charged to the aggregator, and a lease that did not mean what
+      -- it says. Restating the condition makes the lock and the selection agree
+      -- about the same version of the row.
       SELECT id FROM billing_usage_outbox
        WHERE id IN (SELECT id FROM due ORDER BY rn, available_at, created_at LIMIT ${limit})
+         AND ((state = 'pending' AND available_at <= now())
+           OR (state = 'delivering' AND lease_expires_at < now()))
        FOR UPDATE SKIP LOCKED
     )
     UPDATE billing_usage_outbox o

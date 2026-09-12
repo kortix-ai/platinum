@@ -115,6 +115,24 @@ describe('shadow export source guards', () => {
     expect(totalsType).not.toMatch(/Record<\s*string\s*,/);
   });
 
+  test('the claim locks on the same condition it selects on', () => {
+    // `due` is evaluated from the statement's snapshot; the locking subquery
+    // re-reads whatever version is current once it has the lock. Without its
+    // own copy of the condition it can lock -- and hand out -- a row another
+    // exporter claimed in the interval, whose lease is live and whose payload
+    // is already on the wire. The two halves have to agree about the same
+    // version of the row, so the condition appears twice on purpose and a
+    // tidying edit that removes the second copy must fail here.
+    const exporter = stripComments(read('exporter.ts'));
+    const claim = exporter.slice(exporter.indexOf('export async function claimBatch'),
+                                 exporter.indexOf('export async function sendBatch'));
+    expect(claim.length).toBeGreaterThan(0);
+    const locking = claim.slice(claim.indexOf('FOR UPDATE SKIP LOCKED') - 400, claim.indexOf('FOR UPDATE SKIP LOCKED'));
+    expect(locking).toContain("state = 'pending'");
+    expect(locking).toContain("state = 'delivering'");
+    expect(locking).toContain('lease_expires_at < now()');
+  });
+
   test('retention can never delete an undelivered or quarantined row', () => {
     // The one statement that removes rows must be anchored on the delivered
     // state. A predicate that widened -- or a second DELETE that did not carry
