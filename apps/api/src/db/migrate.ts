@@ -17,6 +17,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
+import { unapplied, type Entry } from './assert-journal-applied';
 import postgres from 'postgres';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -107,7 +108,83 @@ async function main() {
   });
   const db = drizzle(lockBoundClient as any);
   await migrate(db, { migrationsFolder });
+  await assertNothingWasSkipped();
   console.log('[migrate] up to date');
+}
+
+// "up to date" is a claim about the LEDGER, and drizzle will make it about a
+// tree it never applied.
+//
+// It reads one watermark, once, before applying anything:
+//
+//   select id, hash, created_at from drizzle.__drizzle_migrations
+//     order by created_at desc limit 1                   -- pg-core/dialect.cjs:59
+//   if (!lastDbMigration || Number(lastDbMigration.created_at) < migration.folderMillis)
+//                                                        -- pg-core/dialect.cjs:64
+//
+// An entry whose `when` is at or below that watermark is not an error and not a
+// warning. The loop does not enter, no row is inserted, the process exits 0 and
+// prints "up to date". The SQL never runs.
+//
+// That is not hypothetical here. Two branches numbered migrations from the same
+// base at the same time; whichever lands second carries `when` values below the
+// watermark the first one left, and on a database that already has the first,
+// every one of the second's migrations is skipped in silence. Reproduced on
+// PostgreSQL 16.11: 91 journal entries, 79 ledger rows, exit code 0, and three
+// tables the next deploy's code reads simply absent.
+//
+// db-migrations.yml already catches this on a pull request, by replaying the
+// base tree first so the shadow ledger carries a real watermark. What it cannot
+// catch is the window AFTER that check passed: main moves, the base a green run
+// measured against is no longer the base being merged into, and nothing
+// re-evaluates. This is the same check at the only other place that is certain
+// to be reached -- the deploy itself, before the code that needs the column.
+//
+// Refusing here is what makes the failure survivable: the migrate step fails,
+// the deploy stops, and the schema and the code stay in step. Shipping code
+// against a table that was skipped is the incident; exiting 1 is not.
+async function assertNothingWasSkipped(): Promise<void> {
+  const files = readMigrationFiles({ migrationsFolder });
+  const journal = JSON.parse(
+    await Bun.file(join(migrationsFolder, 'meta/_journal.json')).text(),
+  ) as { entries: { tag: string; when: number }[] };
+  // readMigrationFiles drops the tag and the tag is the only thing a human can
+  // act on. Re-read the journal for names, in the same order.
+  const entries: Entry[] = files.map((m: any, i: number) => ({
+    tag: journal.entries[i]?.tag ?? `#${i}`,
+    when: m.folderMillis,
+    hash: m.hash,
+  }));
+  const ledger = await sql<{ hash: string; created_at: number }[]>`
+    select hash, created_at from drizzle.__drizzle_migrations`;
+  const missing = unapplied(entries, [...ledger]);
+  if (missing.length === 0) return;
+
+  for (const m of missing) {
+    console.error(
+      m.reason === 'below-watermark'
+        ? `[migrate] ${m.tag} WAS SILENTLY SKIPPED: its "when" (${m.when}) is not above the ledger `
+          + `watermark (${m.watermark}), so drizzle never applied it (pg-core/dialect.cjs:64). Another `
+          + `branch landed a later "when" first. Raise this entry's "when" in `
+          + `apps/api/drizzle/migrations/meta/_journal.json above ${m.watermark} — the SQL file and its `
+          + `hash stay untouched, and re-running then applies it.`
+        : `[migrate] ${m.tag} has no row in drizzle.__drizzle_migrations and the watermark (${m.watermark}) `
+          + `does not explain it — this tree was not applied.`,
+    );
+  }
+  // The escape hatch is deliberately explicit and deliberately per-run. An
+  // operator who has decided a skipped entry is genuinely acceptable says so on
+  // the command line; nothing about a normal deploy can set it by accident.
+  if (process.env.PT_MIGRATE_ALLOW_SKIPPED === '1') {
+    console.error(`[migrate] continuing anyway: PT_MIGRATE_ALLOW_SKIPPED=1 (${missing.length} entr`
+      + `${missing.length === 1 ? 'y' : 'ies'} not applied)`);
+    return;
+  }
+  throw new Error(
+    `${missing.length} of ${entries.length} migration(s) did not reach the ledger. `
+    + `The schema is NOT what this tree describes, so the deploy must not continue. `
+    + `Fix the journal and re-run, or set PT_MIGRATE_ALLOW_SKIPPED=1 to proceed deliberately.`,
+  );
 }
 
 main()
