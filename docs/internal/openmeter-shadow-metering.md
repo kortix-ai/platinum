@@ -461,7 +461,18 @@ must stay there rather than moving to the hand-written lane.
 
 Real-stack files (`e2e.int.test.ts`, `outage.e2e.int.test.ts`) skip unless
 `PT_USAGE_EXPORT_URL` is set, and the outage file also needs `PT_OM_RIG_SSH`
-because it stops and starts real containers.
+because it stops and starts real containers; `PT_OM_RIG_DIR` points at the
+checkout's `infra/openmeter-rig` when the rig is not at `/opt/pt-om-rig`.
+
+Reach a rig on a remote host over a tunnel -- it binds loopback only and has no
+authentication:
+
+```
+ssh -N -L 49888:127.0.0.1:49888 <rig-host> &
+PT_USAGE_EXPORT_URL=http://127.0.0.1:49888 \
+PT_OM_RIG_SSH=<rig-host> PT_OM_RIG_DIR=<checkout>/infra/openmeter-rig \
+DATABASE_URL=... bun test src/openmeter/e2e.int.test.ts
+```
 
 ## Limits
 

@@ -12,7 +12,7 @@ import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY } from '../test/integration';
 import { buildUsageEvent } from './contract';
-import type { ReconcileDeps, RemoteReader } from './reconcile';
+import { sumWindows, windowSizeFor, type ReconcileDeps, type RemoteReader } from './reconcile';
 import {
   reconcileSweepOnce, sweepPeriods, reconcileDiagnostics, recordSweep, recordSweepFailure,
   __resetReconcileDiagnosticsForTest, type SweepConfig, type SweepResult,
@@ -264,4 +264,45 @@ describe('reconcile diagnostics', () => {
     __resetReconcileDiagnosticsForTest();
     expect(Object.keys(reconcileDiagnostics(NOW).totals).sort()).toEqual(['gap', 'match', 'mismatch', 'pending']);
   });
+});
+
+// ── S8: the remote window must match the period grain ─────────────────────
+
+describe('remote window size', () => {
+  test('an hour is asked for in HOUR windows, a month in DAY windows', () => {
+    expect(windowSizeFor('2026-05-10T09:00:00.000Z', '2026-05-10T10:00:00.000Z')).toBe('HOUR');
+    expect(windowSizeFor('2026-05-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')).toBe('DAY');
+    expect(windowSizeFor('2026-05-10T09:00:00.000Z', '2026-05-10T09:01:00.000Z')).toBe('MINUTE');
+  });
+
+  test('a DAY window over an hour period sums to ZERO — which is why the size travels with the period', () => {
+    // The failure this guards against, stated as arithmetic. Every window is
+    // attributed by its own start against a half-open period, so a window that
+    // starts before the period simply is not in it. Measured on the rig: an
+    // hour whose native, captured and aggregated totals were all 119 220
+    // reported remote 0, and would have done so for every hour for ever.
+    const dayWindow = [{ windowStart: '2026-05-10T00:00:00.000Z', value: 119220 }];
+    expect(sumWindows(dayWindow, '2026-05-10T09:00:00.000Z', '2026-05-10T10:00:00.000Z')).toBe(0);
+    const hourWindow = [{ windowStart: '2026-05-10T09:00:00.000Z', value: 119220 }];
+    expect(sumWindows(hourWindow, '2026-05-10T09:00:00.000Z', '2026-05-10T10:00:00.000Z')).toBe(119220);
+  });
+});
+
+dbTest('S8: an hour whose three totals agree reports MATCH, and the reader was asked for HOUR windows', async () => {
+  const o = org('hourwin');
+  const h = hourAt(2);
+  await native(o, 4242, h);
+  await captured(o, `ref_${ID}_hw`, 0, 4242, h);
+  remoteByHour.set(h, 4242);
+
+  const seen: string[] = [];
+  const deps: ReconcileDeps = {
+    ...mkDeps(),
+    remote: async (args) => { seen.push(String(args.windowSize)); return remote(args); },
+  };
+  const r = await reconcileSweepOnce(deps, cfg());
+  expect(r.totals.match).toBe(1);
+  expect(r.totals.mismatch).toBe(0);
+  expect(seen).toContain('HOUR');
+  expect(seen).not.toContain('DAY');
 });

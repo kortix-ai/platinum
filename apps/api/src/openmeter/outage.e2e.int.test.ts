@@ -29,7 +29,12 @@ let deps: ExporterDeps;
 function rig(cmd: string) {
   return Bun.spawnSync(['ssh', '-i', `${process.env.HOME}/.ssh/id_ed25519`, '-o', 'BatchMode=yes', RIG, cmd]);
 }
-const compose = (args: string) => rig(`cd /opt/pt-om-rig && docker compose -p ptom-shadow ${args}`);
+// The rig's directory is not fixed: it lives wherever the checkout under test
+// was placed, and hardcoding one path silently pointed this file at a DIFFERENT
+// compose file than the one it is meant to be exercising -- same project name,
+// so `stop` and `start` still appeared to work.
+const RIG_DIR = process.env.PT_OM_RIG_DIR || '/opt/pt-om-rig';
+const compose = (args: string) => rig(`cd ${RIG_DIR} && docker compose -p ptom-shadow ${args}`);
 
 async function seed(n: number) {
   for (let i = 0; i < n; i++) {

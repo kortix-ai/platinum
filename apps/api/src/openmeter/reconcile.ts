@@ -77,17 +77,42 @@ export function sumWindows(rows: Array<{ windowStart: string; value: number }>, 
   return total;
 }
 
+export type WindowSize = 'MINUTE' | 'HOUR' | 'DAY';
+
+/** The aggregator's window must never be COARSER than the period being
+ *  compared.
+ *
+ * Every returned window is attributed by its own `windowStart` against a
+ * half-open period, which is what keeps the boundary safe -- and it is also
+ * what makes a coarse window vanish entirely. Asked for DAY windows over the
+ * hour 04:00-05:00, the aggregator answers with one window starting at 00:00,
+ * `windowStart >= periodStart` is false, and the period sums to ZERO. Measured:
+ * an hour whose native, captured and aggregated totals were all 119 220
+ * reported as a mismatch with a remote of 0, and it would have done so for
+ * every hour, for ever -- a reconciler that reports total disagreement about a
+ * pipeline that is working perfectly.
+ *
+ * DAY was correct for the only caller the reader originally had, which compared
+ * whole months. The sweep compares hours. So the size travels with the period
+ * instead of being fixed by the transport. */
+export function windowSizeFor(periodStart: string, periodEnd: string): WindowSize {
+  const ms = new Date(periodEnd).getTime() - new Date(periodStart).getTime();
+  if (ms <= 60_000) return 'MINUTE';
+  if (ms <= 3600_000) return 'HOUR';
+  return 'DAY';
+}
+
 export type RemoteReader = (args: {
-  meterSlug: string; subject: string; from: string; to: string;
+  meterSlug: string; subject: string; from: string; to: string; windowSize?: WindowSize;
 }) => Promise<Array<{ windowStart: string; value: number }>>;
 
-/** Read the aggregator over HTTP. Windowed by DAY and summed client-side. */
+/** Read the aggregator over HTTP, summed client-side by window start. */
 export function httpRemoteReader(endpoint: string, token: string | null, doFetch: typeof fetch = fetch): RemoteReader {
-  return async ({ meterSlug, subject, from, to }) => {
+  return async ({ meterSlug, subject, from, to, windowSize }) => {
     const u = new URL(`${endpoint.replace(/\/$/, '')}/api/v1/meters/${encodeURIComponent(meterSlug)}/query`);
     u.searchParams.set('from', from);
     u.searchParams.set('to', to);
-    u.searchParams.set('windowSize', 'DAY');
+    u.searchParams.set('windowSize', windowSize ?? windowSizeFor(from, to));
     u.searchParams.set('windowTimeZone', 'UTC');
     u.searchParams.set('subject', subject);
     const res = await doFetch(u.toString(), { headers: token ? { authorization: `Bearer ${token}` } : {} });
@@ -155,6 +180,7 @@ export async function reconcilePeriod(deps: ReconcileDeps, orgId: string, meter:
     meterSlug: deps.meterSlug(meter),
     subject: exportSubject(deps.environment, orgId),
     from: periodStart, to: periodEnd,
+    windowSize: windowSizeFor(periodStart, periodEnd),
   });
 
   const nativeQuantity = Number(nativeRow?.q ?? 0);
