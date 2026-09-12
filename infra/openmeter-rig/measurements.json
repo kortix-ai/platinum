@@ -1,4 +1,11 @@
 {
+ "_meta": {
+  "what": "Raw container samples from the OpenMeter evaluation rig. Two campaigns, kept apart on purpose: they measured different things and neither supersedes the other.",
+  "idle_normal_burst": "The STACK ALONE, driven by direct ingest. Useful as a floor for what the six services cost with nothing else on the box.",
+  "platinum_path_2026_09_12": "The stack under the WHOLE Platinum path -- real request traffic through the request meter, real settlement transactions, real capture, the real exporter -- with the control plane and its Postgres on the same host. This is the one to size from.",
+  "host": "8 vCPU / 15.6 GiB, PT_DB_POOL_MAX=8. Not an approved deployment target; nothing here establishes production capacity.",
+  "narrative": "docs/internal/openmeter-shadow-metering.md"
+ },
  "idle": {
   "phase": "idle",
   "services": {
@@ -125,6 +132,93 @@
     "cpu": "1.52%",
     "mem": "587.4MiB / 2GiB"
    }
+  }
+ },
+ "platinum_path_2026_09_12": {
+  "driver": "2 000 / 10 000 / 16 000 concurrent request streams through reserveRequest(); export volume follows settlements, not requests",
+  "settlements_per_s": {
+   "2000_streams_1_process": 26.8,
+   "10000_streams_1_process": 157.5,
+   "16000_streams_2_processes": 259.7
+  },
+  "at_157_settlements_per_s": {
+   "kafka": {
+    "cpu_avg_pct": 39.4,
+    "cpu_max_pct": 237.3,
+    "mem": "918.6MiB"
+   },
+   "clickhouse": {
+    "cpu_avg_pct": 9.8,
+    "cpu_max_pct": 41.5,
+    "mem": "696.7MiB"
+   },
+   "sink-worker": {
+    "cpu_avg_pct": 1.9,
+    "cpu_max_pct": 6.2,
+    "mem": "62.22MiB"
+   },
+   "openmeter": {
+    "cpu_avg_pct": 1.8,
+    "cpu_max_pct": 9.8,
+    "mem": "143.7MiB"
+   },
+   "redis": {
+    "cpu_avg_pct": 1.0,
+    "cpu_max_pct": 3.4,
+    "mem": "18.57MiB"
+   },
+   "postgres": {
+    "cpu_avg_pct": 0.4,
+    "cpu_max_pct": 4.5,
+    "mem": "53.44MiB"
+   }
+  },
+  "settlement_latency_ms": {
+   "capture_off": {
+    "p50": 1.364,
+    "p95": 2.46,
+    "p99": 4.832,
+    "per_s": 646.2
+   },
+   "capture_on": {
+    "p50": 1.844,
+    "p95": 4.721,
+    "p99": 7.764,
+    "per_s": 449.5
+   },
+   "note": "settlement runs on a private max-one connection, so c1 is the production shape"
+  },
+  "export_throughput_per_s": {
+   "batch100_conc1_default": 250,
+   "batch500_conc4": 2306
+  },
+  "backlog_probe_ms": {
+   "avg": [
+    1.9,
+    3.8
+   ],
+   "max": 20,
+   "at_backlog_rows": 514
+  },
+  "kafka_consumer_lag": {
+   "steady_max": 1370,
+   "steady_final": 0,
+   "wedged_after_restarts": 90000
+  },
+  "redis": {
+   "dedup_keys": 47916,
+   "evicted": 0
+  },
+  "dedup": {
+   "events_stored": 551547,
+   "distinct_ids": 551547,
+   "duplicates": 0
+  },
+  "volumes_after_campaign": {
+   "kafka": "665M",
+   "clickhouse": "318M",
+   "postgres": "67M",
+   "redis": "41M"
   }
  }
 }
