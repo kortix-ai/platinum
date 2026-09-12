@@ -248,11 +248,36 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
 | `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
-| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. |
+| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
 | `PT_AUTH_MAX_CONC_INTERNAL` | 8 | reserved lane for `/internal/*` + host bootstrap tokens, so a `/v1` flood cannot stop the fleet authenticating |
 | `PT_AUTH_MAX_CONC_SESSION` | 12 | lane for the better-auth session path (`/api/auth/*` and cookie auth) |
+
+### Confirming a knob actually took effect
+
+**Do not use `systemctl show -p Environment`.** It reports the unit's
+`Environment=` directives and says nothing about `EnvironmentFile=`, whose
+values *override* them. A drop-in can be present, correct, and visible in
+`systemctl` while the process runs the old number — measured on the rig: a unit
+with `EnvironmentFile=` setting `X=from_file` plus a drop-in
+`Environment=X=from_dropin` reports `Environment=X=from_dropin` and hands the
+process `from_file`. This cost an overload experiment two arms' worth of runs,
+whose refusals kept reading `(20/s sustained)` with both knobs raised to 100000.
+
+Two things that do answer the question:
+
+```bash
+# What the running process actually received.
+tr '\0' '\n' < /proc/$(systemctl show <unit> -p MainPID --value)/environ | grep '^PT_'
+
+# What the control plane is enforcing right now, from the control plane.
+curl -s localhost:3000/metrics | grep -E 'platinum_org_mut_(rate_per_s|burst)'
+```
+
+If a value must win over an `EnvironmentFile=`, put it in a *later*
+`EnvironmentFile=` (drop-ins are merged after the main unit, and files override
+`Environment=`), not in an `Environment=` line.
 
 Exempt from the pre-auth gate entirely: CORS preflights, sandbox preview /
 compat service hosts (tenant application traffic), `/health`, `/status`,

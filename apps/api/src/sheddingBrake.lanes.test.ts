@@ -137,6 +137,11 @@ function site(src: string, needle: string, before = 0, after = 600): string {
   return src.slice(Math.max(0, i - before), i + after);
 }
 
+test('the per-org mutation 429 is braked — the lane that carried 99.2% of refusals', () => {
+  const s = site(SERVER, 'too many write requests for this org', 900, 300);
+  expect(s).toContain("await brakeShed('ratelimit')");
+});
+
 test('both spawn 429 buckets are braked', () => {
   const s = site(SANDBOXES, 'spawn rate limit exceeded', 700, 500);
   expect(s).toContain("await brakeShed('ratelimit')");

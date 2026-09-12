@@ -11,11 +11,12 @@ import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
-import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
+import { preAuthGate, rateLimitCounters } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
+import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -1577,13 +1578,22 @@ app.use('/v1/*', async (c: any, next: any) => {
   // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
   // rotatable the way a forwarded IP is. Admins exempt, matching the spawn
   // bucket's precedent. DELETE is included: it mutates and it costs host work.
+  //
+  // BRAKED, and this is the lane that made the brake worth generalising. With
+  // the 503 shed braked and the create pool unwedged, this limiter still
+  // produced 99.2% of all refusals under the paired overload — 148,245 of them
+  // in 60 s, at up to 2,636 rps, p50 3 ms, every one carrying a constant
+  // `Retry-After: 1` that every well-behaved client honours in the same
+  // millisecond. Nothing is held while the brake runs: the decision is a token
+  // bucket in memory, and no pool connection, transaction or middleware slot
+  // has been taken yet. See orgMutationLimit.ts and sheddingBrake.ts.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
-    const rate = parseInt(process.env.PT_ORG_MUT_RATE ?? '20');
-    const burst = parseInt(process.env.PT_ORG_MUT_BURST ?? '60');
-    if (rate > 0 && !rateAllow(`orgmut:${auth.orgId}`, rate, burst)) {
-      c.header('Retry-After', '1');
+    const d = orgMutationCheck(auth.orgId);
+    if (!d.ok) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
       return c.json({
-        error: `too many write requests for this org (${rate}/s sustained) — retry shortly`,
+        error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
       }, 429);
     }
@@ -2639,6 +2649,20 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_shed_max_delayed Bound on the delayed set (PT_SHED_MAX_DELAYED).`,
     `# TYPE platinum_shed_max_delayed gauge`,
     `platinum_shed_max_delayed ${shedBrakeCounters().maxDelayed}`,
+    // THE PER-ORG MUTATION CEILING, AS ACTUALLY ENFORCED BY THIS PROCESS.
+    //
+    // This is the answer to "did my PT_ORG_MUT_RATE change take effect?", and it
+    // has to come from the process. `systemctl show -p Environment` reports the
+    // unit's Environment= directives and nothing about EnvironmentFile=, whose
+    // values override them — so a drop-in can be present, correct and visible in
+    // systemctl while the process runs the old number. Read this gauge instead.
+    `# HELP platinum_org_mut_rate_per_s Per-org sustained write rate this process is enforcing right now (0 = disabled).`,
+    `# TYPE platinum_org_mut_rate_per_s gauge`,
+    `platinum_org_mut_rate_per_s ${orgMutationCounters().ratePerS}`,
+    `# HELP platinum_org_mut_burst Per-org write burst this process is enforcing right now.`,
+    `# TYPE platinum_org_mut_burst gauge`,
+    `platinum_org_mut_burst ${orgMutationCounters().burst}`,
+    `platinum_ratelimit_denied_total{reason="org_mutation"} ${orgMutationCounters().denied}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was
