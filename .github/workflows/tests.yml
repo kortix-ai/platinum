@@ -44,6 +44,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      # This job RUNS bun (the JuiceFS verifier guards below execute `bun test`,
+      # and one shell guard drives a runner that requires it), and it had no
+      # toolchain. So that step could not pass on any branch, in any run, since
+      # the day it was added — the exact failure it was written to prevent, one
+      # level up. Pinned to the same version as the suites: 'latest' would let a
+      # bun point-release turn a BLOCKING job red with no repo change.
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
       - name: no committed focused tests (.only)
         # grep exits 1 on no match (= clean for us), 0 on match, >=2 on error.
         run: |
@@ -94,6 +102,10 @@ jobs:
         # host — so discovery cannot drag a live-rig suite into this job.
         run: |
           set -euo pipefail
+          # Say it here, once, rather than letting it surface 100 lines deep in
+          # a runner as "required local tool missing: bun" — which reads as a
+          # defect in the runner instead of a missing toolchain in this job.
+          command -v bun >/dev/null || { echo "::error::bun is not installed in the test-guards job; the JuiceFS verifier guards cannot run"; exit 1; }
           python3 -m unittest discover -s verify -p 'test_*.py'
           bash -n verify/juicefs-outage-vm/*.sh
           ran=0
