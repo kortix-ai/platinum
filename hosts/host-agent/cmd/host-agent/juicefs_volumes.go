@@ -6611,6 +6611,21 @@ func juicefsUnmountGuestIfMounted(sandboxID, mountPath string) (bool, error) {
 	return juicefsUnmountGuestIfMountedWith(guestExec, sandboxID, mountPath)
 }
 
+// errJuiceFSGuestUnmountIndeterminate distinguishes "the guest never produced a
+// verdict" from "the guest answered, and the answer was bad".
+//
+// The guest exec transport failing, or the in-VM agent answering with its
+// unknown-status sentinel (exit_code -1: the command was killed at the timeout
+// or its wait never produced a status), says NOTHING about the mount. Exit
+// codes 82-86 do: the mount table was unreadable, the scan failed, umount(8)
+// refused, the barrier could not be mounted, or the state was unclassifiable.
+// Only the first class is worth asking again.
+var errJuiceFSGuestUnmountIndeterminate = errors.New("the guest produced no mount verdict")
+
+// juicefsGuestUnknownExitCode is the in-VM agent's "there is no status" value.
+// It is not an exit code the probe script can ever produce.
+const juicefsGuestUnknownExitCode = -1
+
 func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duration) (any, error), sandboxID, mountPath string) (bool, error) {
 	script := "test -r /proc/mounts || exit 82; " + juicefsGuestMountStateScript(mountPath) +
 		"case \"$state\" in " +
@@ -6633,6 +6648,13 @@ func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duratio
 		}
 		log.Printf("[juicefs] guest unmount of %s in %s not confirmed: exit=%d err=%v stderr=%q",
 			mountPath, sandboxID, code, err, strings.TrimSpace(asString(rm["stderr"])))
+		// A transport failure and the -1 unknown-status sentinel both mean the
+		// guest never answered the question. Say so in the error so a caller
+		// that can afford to ask again knows asking again is meaningful; a
+		// caller that cannot still sees the same refusal it always did.
+		if err != nil || !ok || code == juicefsGuestUnknownExitCode {
+			return false, fmt.Errorf("guest mount absence/unmount was not confirmed: %w", errJuiceFSGuestUnmountIndeterminate)
+		}
 		return false, errors.New("guest mount absence/unmount was not confirmed")
 	}
 	switch strings.TrimSpace(asString(rm["stdout"])) {
@@ -6648,6 +6670,63 @@ func juicefsUnmountGuestIfMountedWith(execFn func(string, []string, time.Duratio
 func juicefsEnsureGuestUnmounted(sandboxID, mountPath string) error {
 	_, err := juicefsUnmountGuestIfMounted(sandboxID, mountPath)
 	return err
+}
+
+// Replay's first exec into a RESTORED guest gets its own budget.
+//
+// waitForGuestReady() proves the in-VM agent's vsock listener is up and that it
+// answered a ping. It does not prove the guest can fork, exec and complete a
+// shell pipeline: immediately after `--restore`, guest RAM is still being
+// faulted in on demand and the first real command is by far the most expensive
+// one the guest ever runs. Under load that command exceeded the 15 s exec
+// timeout, the in-VM agent answered with its unknown-status sentinel, and
+// recoverJuiceFSVolumesForSandbox turned "we did not get an answer" into a
+// terminal `failed-start`: stopVMKeepDisk, max_attempts=1, box left down, and
+// no retry anywhere. Reproduced twice on the two-host rig; the journal line was
+//
+//	[juicefs] guest unmount of /mnt/shared in sbx_… not confirmed: exit=-1 err=<nil> stderr=""
+//
+// which is precisely "the status is unknown", never "the mount is still held".
+//
+// Same reasoning as the volume-free start fixed above: an uncertain answer is
+// only a failure once it is still uncertain after we have actually given the
+// guest a chance. A determinate refusal (exit 82-86) still fails on the first
+// attempt — nothing here weakens the fence that keeps a stale RW transport from
+// being overwritten.
+const (
+	juicefsGuestReplayUnmountAttempts = 3
+	juicefsGuestReplayUnmountBackoff  = 1500 * time.Millisecond
+	juicefsGuestReplayReadyBudget     = 10 * time.Second
+)
+
+func juicefsUnmountGuestForReplay(sandboxID, mountPath string) (bool, error) {
+	return juicefsUnmountGuestForReplayWith(guestExec, waitForGuestReady, time.Sleep, sandboxID, mountPath)
+}
+
+func juicefsUnmountGuestForReplayWith(
+	execFn func(string, []string, time.Duration) (any, error),
+	readyFn func(string, time.Duration) bool,
+	sleepFn func(time.Duration),
+	sandboxID, mountPath string,
+) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		present, err := juicefsUnmountGuestIfMountedWith(execFn, sandboxID, mountPath)
+		if err == nil || !errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
+			return present, err
+		}
+		if attempt >= juicefsGuestReplayUnmountAttempts {
+			return false, err
+		}
+		log.Printf("[juicefs] guest %s gave no mount verdict for %s on attempt %d/%d; re-probing readiness and asking again",
+			sandboxID, mountPath, attempt, juicefsGuestReplayUnmountAttempts)
+		sleepFn(juicefsGuestReplayUnmountBackoff)
+		// A guest that has gone away answers the readiness probe negatively, so
+		// this also stops the retry loop from spending its whole budget on a VM
+		// that is never going to answer.
+		if !readyFn(sandboxID, juicefsGuestReplayReadyBudget) {
+			return false, err
+		}
+	}
 }
 
 var juicefsAttachmentExportMountState = sharedVolumeMountState
@@ -8063,7 +8142,10 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 			unlock()
 			return errors.New("JuiceFS runtime checkpoint holds transport recovery")
 		}
-		_, guestErr := juicefsUnmountGuestIfMounted(sandboxID, state.Meta.MountPath)
+		// The FIRST exec into a just-restored guest — see
+		// juicefsUnmountGuestForReplay for why waitForGuestReady returning true
+		// is not a sufficient precondition for it.
+		_, guestErr := juicefsUnmountGuestForReplay(sandboxID, state.Meta.MountPath)
 		if guestErr != nil {
 			unlock()
 			return errors.New("JuiceFS desired attachment guest cleanup is uncertain")

@@ -1172,7 +1172,7 @@ func TestJuiceFSCheckpointBarrierPrecedesGenericRecoveryAndOnlyAdoptsProvenTrans
 	src := srcOf(t, "juicefs_volumes.go")
 	recover := funcBody(t, src, "func recoverJuiceFSVolumesForSandbox(")
 	barrier := strings.Index(recover, "readJuiceFSCheckpointQuiesceState(attachmentID)")
-	guestUnmount := strings.Index(recover, "juicefsUnmountGuestIfMounted(sandboxID, state.Meta.MountPath)")
+	guestUnmount := strings.Index(recover, "juicefsUnmountGuestForReplay(sandboxID, state.Meta.MountPath)")
 	if barrier < 0 || guestUnmount < 0 || barrier > guestUnmount {
 		t.Fatal("generic attachment recovery can unmount before checking the checkpoint barrier")
 	}
