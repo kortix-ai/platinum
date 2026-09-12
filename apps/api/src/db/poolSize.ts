@@ -1,0 +1,36 @@
+/**
+ * The request pool's ACTUAL size, published separately from the pool itself.
+ *
+ * WHY ITS OWN MODULE, and it is the same reason spendGatePolicy.ts exists.
+ * Several route suites `mock.module('../db/client', …)` with a partial stub, so
+ * ANY new export on db/client breaks those files at load with
+ * "Export named '…' not found" — six suites broke on the first attempt at
+ * putting this there. A constant that a non-database module needs is exactly the
+ * shape that keeps happening, so it lives where it can be imported without
+ * dragging the client in, and without widening the client's surface.
+ *
+ * WHY A SETTER RATHER THAN A CONSTANT. The requested pool size is CLAMPED at
+ * boot against the server's real connection budget (db/client.ts decidePoolSize
+ * — a prod outage came from oversubscribing it). A cap derived from the
+ * unclamped env would therefore not be strictly below the pool on exactly the
+ * deployments where that property matters most. db/client.ts publishes the
+ * clamped number here once it knows it.
+ *
+ * The default matches db/client.ts's own `PT_DB_POOL_MAX ?? 8`, so a consumer
+ * that somehow reads before the client has loaded gets the same answer the
+ * client would have given, never zero.
+ */
+let poolMax = (() => {
+  const n = parseInt(process.env.PT_DB_POOL_MAX ?? '8', 10);
+  return Number.isFinite(n) && n > 0 ? n : 8;
+})();
+
+/** Called once by db/client.ts with the CLAMPED size. */
+export function publishRequestPoolMax(n: number): void {
+  if (Number.isFinite(n) && n > 0) poolMax = n;
+}
+
+/** The request pool's real size. */
+export function requestPoolMax(): number {
+  return poolMax;
+}

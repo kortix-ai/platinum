@@ -1,6 +1,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
+import { publishRequestPoolMax } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
@@ -285,6 +286,12 @@ if (poolMax < POOL_FLOOR) {
 // retried onto a different one instead of surfacing as a 503 (incident
 // 2026-08-11; see db/readOnlyRetry.ts). Wrapped BEFORE drizzle() is built on it
 // so the ORM inherits it rather than needing its own pass.
+// Publish the CLAMPED pool size for the admission cap that has to stay strictly
+// below it (spawnAdmission.ts). Deliberately NOT a new export on this module:
+// several route suites mock.module this file with a partial stub, so any export
+// added here breaks them at load — see db/poolSize.ts.
+publishRequestPoolMax(poolMax);
+
 export const sql = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: poolMax,

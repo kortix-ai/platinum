@@ -39,9 +39,46 @@ mkdir -p /etc/platinum
 
 cur=$(cat "$STATE" 2>/dev/null || echo "")
 case "$cur" in
-  blue) next=green; hp=3002 ;;
-  *)    next=blue;  hp=3001 ;;   # empty (first run) or green -> blue
+  blue) next=green ;;
+  *)    next=blue  ;;            # empty (first run) or green -> blue
 esac
+
+# READ the colour's health port; do not assume it.
+#
+# This used to hardcode 3001/3002 to match the two env files seeded above. That
+# made PT_HEALTH_PORT a setting the control plane honours and the deploy ignores:
+# an operator who moved a colour's health port (to clear a conflict, to run a
+# second stack on one box) got a gate that probed the OLD port, saw nothing for
+# thirty seconds, declared the new colour unhealthy and rolled back a perfectly
+# good deploy — or, worse, probed a port a DIFFERENT process was answering on
+# and declared the wrong instance healthy. The same hardcoding reaches the
+# memory self-heal, which drives this same script through cp-handover.sh.
+health_port_of() {
+  local f="/etc/platinum/cp-$1.env" p=""
+  [ -f "$f" ] && p=$(grep -oE '^PT_HEALTH_PORT=[0-9]+' "$f" | head -1 | cut -d= -f2 || true)
+  if [ -z "$p" ]; then
+    case "$1" in blue) p=3001 ;; green) p=3002 ;; esac
+  fi
+  echo "$p"
+}
+hp=$(health_port_of "$next")
+other_hp=$(health_port_of "$([ "$next" = blue ] && echo green || echo blue)")
+
+# Two colours on one health port is the failure this gate cannot survive: the
+# probe below polls until SOMETHING answers status:ok with the wanted version,
+# and with a shared port that only has to happen once in thirty tries for the
+# WRONG instance to be declared healthy and the right one drained.
+if [ -n "$hp" ] && [ "$hp" = "$other_hp" ]; then
+  echo "✗ cp-swap: blue and green both use health port :$hp."
+  echo "    The gate below cannot tell the two colours apart on a shared port,"
+  echo "    so it can declare the wrong instance healthy and drain the good one."
+  echo "    Give each colour its own PT_HEALTH_PORT in /etc/platinum/cp-{blue,green}.env."
+  exit 1
+fi
+if [ -z "$hp" ]; then
+  echo "✗ cp-swap: no health port resolved for $next — refusing to deploy without a gate"
+  exit 1
+fi
 
 # `|| true`: with `set -euo pipefail`, a no-match grep makes this pipeline exit
 # non-zero and the script would die SILENTLY mid-assignment (no output at all) —

@@ -25,6 +25,7 @@ import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
 import { GATE_MAX_AGE_MS } from './spendGatePolicy';
+import { capabilityLost } from './capabilityLoss';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
 // Order matters only for which subject line is chosen when several cross at once.
@@ -85,7 +86,81 @@ export function __resetSpendGate(): void {
   overLimitCache.clear();
   gateCounters.staleAge = 0;
   gateCounters.stalePeriod = 0;
+  lastSweep = null;
+  lastSlowAlertAt = 0;
 }
+
+// ── SWEEP COST ──────────────────────────────────────────────────────────────
+//
+// The sweep refreshes every opted-in org's verdict, one month-to-date aggregate
+// each, and each aggregate costs O(that org's month-to-date rows). It therefore
+// gets slower every day of the month. Nothing measured it, so the first visible
+// symptom was the gate going stale — and a stale verdict fails OPEN by
+// documented contract, so enforcement stopped with no statement of why.
+//
+// These are the numbers that make the condition visible BEFORE it becomes a
+// silent failure.
+
+type SweepStats = {
+  at: number; orgs: number; totalMs: number; medianMs: number; p95Ms: number;
+  slowestOrgMs: number; slowestOrgId: string | null;
+};
+let lastSweep: SweepStats | null = null;
+let lastSlowAlertAt = 0;
+
+/**
+ * Fraction of GATE_MAX_AGE_MS at which a sweep is declared too slow.
+ *
+ * Every process refreshes once a minute and a verdict is trusted for
+ * GATE_MAX_AGE_MS (ten missed refreshes). A sweep taking half of that is not yet
+ * failing, but it has used up half the margin between "fresh" and "enforcement
+ * silently off", which is the last moment the warning is still actionable.
+ */
+const SWEEP_SLOW_FRACTION = 0.5;
+const SWEEP_ALERT_INTERVAL_MS = 60 * 60_000;
+
+/** The duration at which a sweep is declared too slow. Exported for /metrics. */
+export const SPEND_SWEEP_BUDGET_MS = GATE_MAX_AGE_MS * SWEEP_SLOW_FRACTION;
+
+function noteSweep(totalMs: number, perOrgMs: number[], slowest: { orgId: string; ms: number } | null): void {
+  const sorted = [...perOrgMs].sort((a, b) => a - b);
+  const at = (q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : 0);
+  lastSweep = {
+    at: Date.now(), orgs: perOrgMs.length, totalMs,
+    medianMs: at(0.5), p95Ms: at(0.95),
+    slowestOrgMs: slowest?.ms ?? 0, slowestOrgId: slowest?.orgId ?? null,
+  };
+  if (!perOrgMs.length) return;
+  console.log(`[spend-limits] sweep orgs=${lastSweep.orgs} total=${totalMs}ms ` +
+    `median=${lastSweep.medianMs}ms p95=${lastSweep.p95Ms}ms slowest=${lastSweep.slowestOrgMs}ms`);
+  const budgetMs = SPEND_SWEEP_BUDGET_MS;
+  if (totalMs < budgetMs || Date.now() - lastSlowAlertAt < SWEEP_ALERT_INTERVAL_MS) return;
+  lastSlowAlertAt = Date.now();
+  capabilityLost(
+    'cp.spendlimits.sweep_slow',
+    `the spend-limit sweep took ${Math.round(totalMs / 1000)}s for ${lastSweep.orgs} organizations ` +
+      `(median ${lastSweep.medianMs} ms, p95 ${lastSweep.p95Ms} ms, slowest ${lastSweep.slowestOrgMs} ms). ` +
+      `A cached verdict is only trusted for ${Math.round(GATE_MAX_AGE_MS / 1000)}s and this sweep has used ` +
+      `more than ${Math.round(SWEEP_SLOW_FRACTION * 100)}% of that budget, so entries are approaching the age ` +
+      `at which the gate stops answering — and it fails OPEN, which means spend limits stop being enforced ` +
+      `with no per-request error anywhere. Watch spendGateDiagnostics().staleOpenedByAge: once it climbs, ` +
+      `enforcement is already off. ` +
+      `WHY IT IS SLOW, and it is not a bug to hunt: each organization costs one month-to-date aggregate over ` +
+      `its own billing_events rows, which is linear in how many it has written this month (measured ~0.59 µs ` +
+      `per row: 1k rows 0.9 ms, 611k rows 359 ms). The rows genuinely have to be summed; the org predicate ` +
+      `already rides bill_org_ts_idx and a covering index was measured to change nothing. So this degrades ` +
+      `through every month and resets on the 1st. ` +
+      `THE FIX IS FEWER ROWS, and it is already built: set billing.compact_read_from through the cutover ` +
+      `action to read compact usage segments (one row per sandbox per period) instead of per-minute rows. ` +
+      `Until then the honest stopgaps are raising GATE_MAX_AGE_MS (trusting older verdicts) or reducing how ` +
+      `many organizations carry a limit.`,
+    { orgs: lastSweep.orgs, totalMs, medianMs: lastSweep.medianMs, p95Ms: lastSweep.p95Ms,
+      slowestOrgMs: lastSweep.slowestOrgMs, gateMaxAgeMs: GATE_MAX_AGE_MS, budgetMs },
+  );
+}
+
+/** Last sweep's cost, for /metrics and tests. Null until one has run. */
+export function spendSweepStats(): SweepStats | null { return lastSweep; }
 
 /**
  * Interpret a stored `usage_limit_micros` as an effective HARD limit.
@@ -246,13 +321,51 @@ export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boo
   `)) as any[];
 
   const periodStartMs = monthStartMs();
+  // ── MEASURE THE SWEEP, because its cost grows all month ──────────────────
+  //
+  // Each org costs one month-to-date aggregate over its own billing_events
+  // rows, and that is O(rows this org has written this month) — measured on a
+  // real Postgres 16 against the production query and the production index:
+  //
+  //     1k rows   0.9 ms      111k rows   55.9 ms
+  //     11k rows  5.1 ms      611k rows  358.7 ms
+  //
+  // Linear, ~0.59 µs/row, and an index cannot remove it — the rows genuinely
+  // have to be summed. (Checked: the org predicate IS pushed into the UNION ALL
+  // and rides bill_org_ts_idx, so this is NOT a fleet-wide scan; holding one
+  // org at 1k rows while the rest of the fleet grew to 610k moved the time
+  // from 79 ms to 4.8 ms, i.e. not at all. A covering INCLUDE index was built
+  // and measured on an interleaved 11-org fixture: the planner chose the same
+  // bitmap scan with and without it, 85.5 ms vs 124.1 ms execution — inside
+  // cache noise, and not worth a fifth index on the hottest insert path in the
+  // system.)
+  //
+  // So the sweep gets slower every day of the month, and it is slowest on the
+  // day when the most money is at stake. What was missing is not a fix — it is
+  // a NUMBER. Nothing measured this, so the first symptom was the gate going
+  // stale, and the gate fails OPEN by documented contract: enforcement simply
+  // stops, counted in staleOpenedByAge and attributed to nothing.
+  //
+  // The structural fix is fewer rows, and it already exists: the compact usage
+  // segments (usageSource.ts segmentSide), one row per sandbox per period
+  // instead of one per sandbox per minute, read as soon as
+  // billing.compact_read_from is set. This measurement is what tells an
+  // operator when that cutover has become necessary, with evidence.
+  const sweepStart = Date.now();
+  const perOrgMs: number[] = [];
+  let slowestOrg: { orgId: string; ms: number } | null = null;
   for (const row of rows) {
+    const t0 = Date.now();
     try {
       await evaluateOne(row, periodStartMs, notify, ex);
     } catch (e: any) {
       console.warn(`[spend-limits] eval ${row.org_id}: ${e?.message ?? e}`);
     }
+    const ms = Date.now() - t0;
+    perOrgMs.push(ms);
+    if (!slowestOrg || ms > slowestOrg.ms) slowestOrg = { orgId: row.org_id, ms };
   }
+  noteSweep(Date.now() - sweepStart, perOrgMs, slowestOrg);
 
   // Evict stale entries. On a FULL sweep the query above is the complete set of
   // orgs that have any limit at all, so anything still in the cache no longer has

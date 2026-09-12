@@ -31,13 +31,16 @@ import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
-import { rateAllow } from '../rateLimit';
+import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
+  reconcileHostCapacity, newCapacityReconcileDeferral,
 } from '../scheduler';
+import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
@@ -1874,7 +1877,14 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   const { sbx, auth, id } = await loadSbxCached(c);
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-  if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  // Braked: an in-memory per-sandbox bucket, so the refusal is a Map lookup and
+  // would otherwise set its own arrival rate (sheddingBrake.ts). The guest RPC
+  // this protects has not been issued at this point.
+  if (execFlood(id, auth)) {
+    await brakeShed('ratelimit');
+    c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+    return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  }
   bumpActivity(id);
   return { sbx, auth, id };
 }
@@ -2022,14 +2032,29 @@ async function shareDispatch(
 
 // Per-IP spawn rate-limit knobs — the typical attack is one abusive script
 // burning a stolen token. Defaults are operator-loose: 5 spawns/s sustained,
-// 20-burst. Read at module load, so they need a restart to change.
+// 20-burst.
 // PT_SPAWN_RATE_PER_S=0 disables ONLY this per-IP bucket; the per-org bucket
 // (limits.spawn_org_rate_per_s, live config) keeps working, and vice versa.
 // That is on purpose: behind a NAT where every client shares one source IP an
 // operator zeroes the IP bucket and the org bucket is the only one still doing
 // useful work.
-const SPAWN_RATE_PER_S = parseFloat(process.env.PT_SPAWN_RATE_PER_S ?? '5');
-const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
+//
+// READ PER CALL, and through rateLimit.ts's own helpers rather than a local
+// parseFloat, because that module states the rule these two knobs were the sole
+// exception to: "Env knobs are read PER CALL, never cached at module load. Every
+// number here is an incident dial: an operator who has to restart the CP to
+// loosen a limiter that is mis-tuned during a flood has no escape hatch at all."
+// These were `const … = parseFloat(process.env… )` at module load, so the one
+// limiter most likely to be mis-tuned during a spawn flood was the one that
+// needed a restart — and restarting a control plane mid-flood is the thing an
+// operator is least able to afford. The org axis beside them was already live
+// config, which made the asymmetry invisible.
+//
+// The helpers also fix a second, quieter thing: a garbage value used to become
+// NaN, and `rateAllow(key, NaN, NaN)` refuses or admits according to arithmetic
+// nobody intended. envFloat/envInt fall back to the default instead.
+const spawnRatePerS = () => envFloat('PT_SPAWN_RATE_PER_S', 5);
+const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 
 // Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code): each
 // is a vsock RPC through the host-agent shared with co-tenants. 50/s sustained,
@@ -2056,7 +2081,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   const r = spawnAdmit(
     auth.orgId, ip,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
-    SPAWN_RATE_PER_S, SPAWN_BURST,
+    spawnRatePerS(), spawnBurst(),
   );
   if (r.ok) return null;
   const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;
@@ -2069,6 +2094,18 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
       metadata: { bucket: r.bucket, limit_per_s: r.limitPerS, burst: r.burst },
     }));
   }
+  // Braked, like every other refusal decided from memory. Both buckets are
+  // in-process token buckets, so without this the answer costs a Map lookup and
+  // the refusal rate is set by how fast this process can refuse. Nothing is
+  // held: the decision happens before the spawn transaction, before the spawn
+  // admission slot and before any pooled connection is taken.
+  //
+  // The header is SPREAD UPWARD from the bucket's own answer, never replaced by
+  // it: spreadRetryAfterSeconds(r.retryAfterS) returns at least what the bucket
+  // computed, so a caller that honours it is genuinely admitted when it returns.
+  // `retry_after_seconds` in the body keeps the bucket's exact figure, because
+  // that is the limiter's statement about itself and SDKs read it as one.
+  await brakeShed('ratelimit');
   return c.json(
     {
       error: `${r.bucket === 'org' ? 'org' : 'per-IP'} spawn rate limit exceeded`,
@@ -2079,7 +2116,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
       retry_after_seconds: r.retryAfterS,
     },
     429,
-    { 'retry-after': String(r.retryAfterS) },
+    { 'retry-after': String(spreadRetryAfterSeconds(r.retryAfterS)) },
   );
 }
 
@@ -2728,8 +2765,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     let outcome!: SpawnOutcome;
 
+    // Slot for the inline capacity recompute the scheduler wanted but must not
+    // run from inside this transaction. schedule()/scheduleOnHost() hold the
+    // request-pool connection this transaction reserved AND the per-org spawn
+    // advisory lock; asking the same pool for the recompute's connection there
+    // consumed the entire pool (1 holder + N-1 waiters on the same lock, zero
+    // completions). The recompute runs below instead, after the transaction has
+    // ended, and the whole admission is retried ONCE — same zero-recovery-window
+    // behaviour for a leaked allocation, without the nested checkout.
+    let deferral = newCapacityReconcileDeferral();
+    // Exactly one extra attempt. A second leaked-allocation recompute cannot
+    // find anything the first did not, and an unbounded loop under a spawn flood
+    // is its own outage.
+    let reconcileRetriesLeft = 1;
+
     try {
-    await withRetry(() => db.transaction(async (tx) => {
+    while (true) {
+    // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
+    // Wraps the ENTIRE transaction, not a part of it: what has to be bounded is
+    // how many requests hold a pooled connection at once, and that begins at
+    // BEGIN. Deliberately inside the retry loop so a deferred-recompute retry
+    // re-admits rather than holding its slot across the recompute.
+    await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -2988,6 +3045,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
+            deferCapacityReconcile: deferral,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
@@ -2997,6 +3055,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
+            deferCapacityReconcile: deferral,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
@@ -3348,8 +3407,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
-    }), { alsoRetry: isVsockCidCollision });
+    }), { alsoRetry: isVsockCidCollision }));
+    // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
+    // so the advisory lock is released and this request holds no pooled
+    // connection. Retry the whole admission once — a leaked allocation dropped
+    // by the recompute is exactly the case the inline retry existed to serve.
+    if (outcome?.kind === 'no_capacity' && deferral.wanted && reconcileRetriesLeft > 0) {
+      reconcileRetriesLeft--;
+      await reconcileHostCapacity(null).catch(() => {});
+      deferral = newCapacityReconcileDeferral();
+      continue;
+    }
+    break;
+    }
     } catch (e: any) {
+      // Spawn admission shed. This control plane is already running as many
+      // spawn transactions as it can without starving the rest of its database
+      // pool. 503 (not 429): nothing about the CALLER is wrong and nothing was
+      // created — it is this process that is out of room, and the next attempt
+      // may well land on another instance. Braked and given a spread
+      // Retry-After so the refusal cannot become its own load. See
+      // spawnAdmission.ts and sheddingBrake.ts.
+      if (e instanceof SpawnBusyError) {
+        await brakeShed();
+        c.header('Retry-After', String(shedRetryAfterSeconds()));
+        return c.json({ error: e.message, code: 'spawn_busy', cap: e.cap }, 503);
+      }
       // The in-transaction secrets re-check refusing (see the binding INSERTs).
       // Answered with the SAME status and code the unlocked pre-check produces,
       // because to the caller they are the same refusal — the only difference is
@@ -3826,7 +3909,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -3933,7 +4016,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') {
       return err(c, 409, 'sandbox_not_running', 'sandbox not running — start it to read its guest logs', { state: sbx.state });
     }
-    if (execFlood(id, auth)) return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox');
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
     let r: Awaited<ReturnType<typeof execInvm>>;
     try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
@@ -6636,7 +6719,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
-    if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
 
     const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we
