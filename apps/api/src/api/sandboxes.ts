@@ -40,7 +40,7 @@ import {
   reconcileHostCapacity, newCapacityReconcileDeferral,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
-import { brakeShed, shedRetryAfterSeconds } from '../sheddingBrake';
+import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
@@ -1877,7 +1877,14 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   const { sbx, auth, id } = await loadSbxCached(c);
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-  if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  // Braked: an in-memory per-sandbox bucket, so the refusal is a Map lookup and
+  // would otherwise set its own arrival rate (sheddingBrake.ts). The guest RPC
+  // this protects has not been issued at this point.
+  if (execFlood(id, auth)) {
+    await brakeShed('ratelimit');
+    c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+    return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  }
   bumpActivity(id);
   return { sbx, auth, id };
 }
@@ -2087,6 +2094,18 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
       metadata: { bucket: r.bucket, limit_per_s: r.limitPerS, burst: r.burst },
     }));
   }
+  // Braked, like every other refusal decided from memory. Both buckets are
+  // in-process token buckets, so without this the answer costs a Map lookup and
+  // the refusal rate is set by how fast this process can refuse. Nothing is
+  // held: the decision happens before the spawn transaction, before the spawn
+  // admission slot and before any pooled connection is taken.
+  //
+  // The header is SPREAD UPWARD from the bucket's own answer, never replaced by
+  // it: spreadRetryAfterSeconds(r.retryAfterS) returns at least what the bucket
+  // computed, so a caller that honours it is genuinely admitted when it returns.
+  // `retry_after_seconds` in the body keeps the bucket's exact figure, because
+  // that is the limiter's statement about itself and SDKs read it as one.
+  await brakeShed('ratelimit');
   return c.json(
     {
       error: `${r.bucket === 'org' ? 'org' : 'per-IP'} spawn rate limit exceeded`,
@@ -2097,7 +2116,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
       retry_after_seconds: r.retryAfterS,
     },
     429,
-    { 'retry-after': String(r.retryAfterS) },
+    { 'retry-after': String(spreadRetryAfterSeconds(r.retryAfterS)) },
   );
 }
 
@@ -3890,7 +3909,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -3997,7 +4016,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') {
       return err(c, 409, 'sandbox_not_running', 'sandbox not running — start it to read its guest logs', { state: sbx.state });
     }
-    if (execFlood(id, auth)) return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox');
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
     let r: Awaited<ReturnType<typeof execInvm>>;
     try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
@@ -6700,7 +6719,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
-    if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
 
     const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we

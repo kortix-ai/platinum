@@ -15,7 +15,7 @@ import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
-import { brakeShed, shedRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
+import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -2609,18 +2609,36 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_spawn_tx_waiting Spawn requests waiting for an admission slot.`,
     `# TYPE platinum_spawn_tx_waiting gauge`,
     `platinum_spawn_tx_waiting ${spawnAdmissionCounters().waiting}`,
-    // The shed brake. `unbraked` climbing means the delayed set hit its bound
+    // The refusal brake. `unbraked` climbing means the delayed set hit its bound
     // and refusals are being answered at full speed again — the condition under
     // which the shed was measured to amplify into an OOM.
-    `# HELP platinum_shed_braked_total Shed responses held on the brake before being answered.`,
+    //
+    // The totals cover EVERY braked refusal, not only the 503 shed: the brake
+    // took a lane when the per-org mutation 429 was measured producing 99.2% of
+    // refusals with the shed already braked. Read the {lane=...} series to tell
+    // an overloaded process (lane="shed") from a limiter refusing one tenant
+    // (lane="ratelimit") — an alert on the totals alone cannot.
+    `# HELP platinum_shed_braked_total Refusals held on the brake before being answered (all lanes).`,
     `# TYPE platinum_shed_braked_total counter`,
     `platinum_shed_braked_total ${shedBrakeCounters().braked}`,
-    `# HELP platinum_shed_unbraked_total Shed responses answered immediately because the brake was full or disabled.`,
+    `# HELP platinum_shed_unbraked_total Refusals answered immediately because the brake was full or disabled (all lanes).`,
     `# TYPE platinum_shed_unbraked_total counter`,
     `platinum_shed_unbraked_total ${shedBrakeCounters().unbraked}`,
-    `# HELP platinum_shed_delayed Shed responses waiting on the brake right now.`,
+    `# HELP platinum_refusal_braked_total Refusals held on the brake, by lane.`,
+    `# TYPE platinum_refusal_braked_total counter`,
+    ...Object.entries(shedBrakeCounters().brakedByLane).map(([lane, n]) => `platinum_refusal_braked_total{lane="${lane}"} ${n}`),
+    `# HELP platinum_refusal_unbraked_total Refusals answered at full speed because the brake was full or disabled, by lane.`,
+    `# TYPE platinum_refusal_unbraked_total counter`,
+    ...Object.entries(shedBrakeCounters().unbrakedByLane).map(([lane, n]) => `platinum_refusal_unbraked_total{lane="${lane}"} ${n}`),
+    `# HELP platinum_shed_delayed Refusals waiting on the brake right now.`,
     `# TYPE platinum_shed_delayed gauge`,
     `platinum_shed_delayed ${shedBrakeCounters().delayed}`,
+    `# HELP platinum_shed_delayed_peak High-water mark of the delayed set. At or above platinum_shed_max_delayed means the brake degraded to answering immediately.`,
+    `# TYPE platinum_shed_delayed_peak gauge`,
+    `platinum_shed_delayed_peak ${shedBrakeCounters().peakDelayed}`,
+    `# HELP platinum_shed_max_delayed Bound on the delayed set (PT_SHED_MAX_DELAYED).`,
+    `# TYPE platinum_shed_max_delayed gauge`,
+    `platinum_shed_max_delayed ${shedBrakeCounters().maxDelayed}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was
@@ -3042,7 +3060,14 @@ const server = Bun.serve({
         (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
           (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
       const limited = preAuthGate(reqWithPeer, req.method, url, isPreviewHost);
-      if (limited) return limited;
+      // Braked HERE rather than inside the gate, so preAuthGate stays what its
+      // docblock promises: pure, synchronous, no awaits, running on 100% of
+      // ingress. The brake belongs to the response, not to the decision — the
+      // gate has already decided, nothing is held, and this is the only ingress
+      // path a denied request can leave by. Same argument as every other lane:
+      // this refusal costs a Map lookup and would otherwise set its own arrival
+      // rate. Retry-After is left exactly as deniedResponse() set it.
+      if (limited) { await brakeShed('ratelimit'); return limited; }
     } catch (e: any) {
       console.warn(`[preauth] gate error (fail-open): ${e?.message ?? e}`);
     }

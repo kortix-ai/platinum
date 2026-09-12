@@ -264,9 +264,33 @@ accidents and unsophisticated floods: behind our own reverse proxy the TCP peer
 is loopback and the forwarded chain is client-suppliable, so a determined
 attacker can rotate the bucket key at will. The load-bearing defences are the
 reserved control-loop DB pool (`PT_DB_POOL_CONTROL_MAX`) and the auth
-concurrency lanes, which shed as `503` + `Retry-After: 1` instead of queueing on
+concurrency lanes, which shed as `503` + `Retry-After` instead of queueing on
 the pool. Clients do NOT retry `429`, so a mis-tuned limit surfaces as hard
 errors: that is why `log` mode exists.
+
+**Every refusal decided from memory is braked.** A refusal answered in a
+millisecond invites a retry a millisecond later, so the refusal rate ends up set
+by how fast the control plane can refuse. `sheddingBrake.ts` holds each one for a
+jittered ~250 ms (`PT_SHED_DELAY_MS`, `0` disables) and spreads `Retry-After`
+upward from whatever the limiter itself computed. This covers the `503` shed
+lanes and the `429` lanes alike — the per-org mutation ceiling, both spawn
+buckets, the pre-auth gate, the per-sandbox exec guard, the internal host
+buckets and the verification-email gate. Read `platinum_refusal_braked_total`
+by `lane` to tell an overloaded process (`shed`) from a limiter refusing one
+tenant (`ratelimit`), and `platinum_shed_unbraked_total` to see whether the
+delayed set hit `PT_SHED_MAX_DELAYED` and the brake degraded to answering at
+full speed. A refusal that had to run a query to be decided (template quota,
+create in-flight cap) is deliberately *not* braked: it already paces itself.
+
+`PT_SHED_MAX_DELAYED` (512) is the ceiling on how much the brake can help, and
+it bites at exactly the offered concurrency that equals it. Measured on a
+2 GB-capped control plane: 512 offered survives with `platinum_shed_delayed_peak`
+sitting *on* 512; 768 offered is OOM-killed; 768 offered with
+`PT_SHED_MAX_DELAYED=4096` survives at 1.28 GB. Holding more requests used less
+memory, because the alternative to holding them is answering instantly and
+accepting far more. **`platinum_shed_delayed_peak == platinum_shed_max_delayed`
+is the signal to raise it**, and it moves the surviving concurrency regardless of
+which lanes are braked.
 
 **Rollout procedure.**
 
