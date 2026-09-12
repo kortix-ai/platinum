@@ -2360,10 +2360,13 @@ app.get('/metrics', async (c) => {
     // in the reconcile log line and behind the admin token, not in a gauge.
     //
     // ALERT ON, in rough order of how much they mean:
-    //   platinum_usage_export_sampler_age_s > 3x the sample interval, or -1 on
-    //     a process that is up: the backlog ceiling is not being enforced HERE,
-    //     and the outbox can grow without bound inside the settlement
-    //     transaction's table.
+    //   platinum_usage_export_sampler_age_s > 3x the sample interval, or -1,
+    //     ON A PROCESS WHERE platinum_usage_export_enabled{gate="capture"} IS 1.
+    //     The sampler only probes while capture is on, so -1 with capture off
+    //     is the correct idle state and not an alert. With capture on it means
+    //     the backlog ceiling is not being enforced in THIS process, and the
+    //     outbox can grow without bound in the table the settlement transaction
+    //     writes to.
     //   platinum_usage_export_reconcile_age_s > 3x the sweep interval, or -1
     //     with the flag on: nothing is proving the export is correct, and a
     //     silent drop looks exactly like a healthy fleet.
