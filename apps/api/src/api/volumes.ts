@@ -326,6 +326,44 @@ function publicJuicefsOperationSettled(row: Pick<typeof juicefsVolumeOperations.
   return ['succeeded', 'failed', 'cancelled'].includes(row.state) || Boolean(row.manualRequiredAt);
 }
 
+/**
+ * The HTTP status a replayed JuiceFS operation gets.
+ *
+ * 202 means "accepted, still being processed". Every replay answered
+ * `succeeded ? 200 : 202`, so replaying a request whose operation had already
+ * FAILED — or been cancelled — answered 202 Accepted with `state: "failed"`
+ * buried in the body. A client that retries on a transport error, gets a 2xx,
+ * and moves on then believes its delete/attach/detach is in flight when nothing
+ * is in flight and nothing ever will be.
+ *
+ * Reproduced as a bulk teardown that left volumes behind with no evidence on
+ * the row that a delete had ever been attempted, found only by counting rows
+ * afterwards. A settled operation is reported as settled.
+ */
+export function juicefsReplayStatus(row: Pick<typeof juicefsVolumeOperations.$inferSelect, 'state' | 'manualRequiredAt'>): 200 | 202 {
+  return publicJuicefsOperationSettled(row) ? 200 : 202;
+}
+
+/**
+ * A JuiceFS delete that is refused BEFORE it can be admitted leaves nothing on
+ * the volume: no deletion_started_at, no operation row, no deletion_error. The
+ * caller is told (503), but if the caller drops that answer the volume is
+ * indistinguishable from one nobody ever tried to delete.
+ *
+ * Record the refusal where a later census can see it. State and
+ * deletion_started_at are deliberately untouched — the volume is still fully
+ * usable and a later delete still has to pass every fence — and admission
+ * clears deletion_error as it always did, so a successful retry erases the
+ * note. The text is a fixed code, never host coordinates.
+ */
+export async function noteJuicefsDeleteRefused(volumeId: string, code: string): Promise<void> {
+  await db.update(volumes)
+    .set({ deletionError: `delete refused: ${code}` })
+    .where(and(eq(volumes.id, volumeId), eq(volumes.driver, 'juicefs'), isNull(volumes.deletionStartedAt), isNull(volumes.deletedAt)))
+    .catch(() => undefined);
+}
+
+
 /** Operation polling is an org boundary, not an opaque globally-readable
  * command id. A bare operator token can inspect cross-org lifecycle state;
  * dashboard/admin sessions retain their active organization scope. */
@@ -470,7 +508,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (earlyReplay) {
         const [replayed] = earlyReplay.volumeId
           ? await db.select().from(volumes).where(eq(volumes.id, earlyReplay.volumeId)).limit(1) : [];
-        return c.json(juicefsCreateReplayBody(earlyReplay, replayed ?? null), earlyReplay.state === 'succeeded' ? 200 : 202);
+        return c.json(juicefsCreateReplayBody(earlyReplay, replayed ?? null), juicefsReplayStatus(earlyReplay));
       }
       if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       if (!body.inode_quota) return c.json({ error: 'inode_quota is required for JuiceFS volumes', code: 'inode_quota_required' }, 400);
@@ -530,7 +568,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (admitted.replayed && operation) {
           const [replayed] = operation.volumeId
             ? await db.select().from(volumes).where(eq(volumes.id, operation.volumeId)).limit(1) : [];
-          return c.json(juicefsCreateReplayBody(operation, replayed ?? null), operation.state === 'succeeded' ? 200 : 202);
+          return c.json(juicefsCreateReplayBody(operation, replayed ?? null), juicefsReplayStatus(operation));
         }
       } catch (error) {
         const response = juicefsLifecycleError(c, error);
@@ -786,7 +824,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
       orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest,
     }));
-    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
     // Formatting/mount enrollment is not an administrative bypass around the
     // Development beta grant. An explicit granted org must own the durable
     // bootstrap operation before any host-side JuiceFS command is admitted.
@@ -858,7 +896,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'ready') return c.json({ namespace: 'development', state: 'ready', filesystem_name: outcome.bootstrap.filesystemName, filesystem_uuid: outcome.bootstrap.filesystemUuid }, 200);
     if (outcome.kind === 'mismatch') return c.json({ error: 'recorded JuiceFS bootstrap identity does not match Development configuration', code: 'juicefs_bootstrap_identity_mismatch' }, 409);
-    if (outcome.kind === 'replay') return c.json(publicJuicefsOperation(outcome.operation), outcome.operation.state === 'succeeded' ? 200 : 202);
+    if (outcome.kind === 'replay') return c.json(publicJuicefsOperation(outcome.operation), juicefsReplayStatus(outcome.operation));
     wakeHost(outcome.hostId);
     await audit(auth, 'juicefs_filesystem.bootstrap', 'development', c, { operation_id: outcome.operation.id });
     return c.json(publicJuicefsOperation(outcome.operation), 202);
@@ -1023,7 +1061,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
         orgId: v.orgId, kind: 'resize', idempotencyKey, request: resizeRequest,
       }));
-      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
       if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       // JuiceFS itself is the hard enforcement boundary.  Lowering below
       // current use is valid: it prevents further growth while preserving
@@ -1097,7 +1135,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       if (operation.hostId) wakeHost(operation.hostId);
       await audit(auth, 'juicefs_volume.resize', v.id, c, { operation_id: operation.id, size_gb: body.size_gb });
-      return c.json(publicJuicefsOperation(operation), operation.state === 'succeeded' ? 200 : 202);
+      return c.json(publicJuicefsOperation(operation), juicefsReplayStatus(operation));
     }
     if (v.type !== 'shared') return c.json({ error: 'online Local Volume resize is not supported' }, 409);
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
@@ -1124,7 +1162,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
       orgId: v.orgId, kind: 'usage', idempotencyKey, request: usageRequest,
     }));
-    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
     if (v.deletedAt) return c.json({ error: 'JuiceFS volume not found' }, 404);
     if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
     const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -1189,7 +1227,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (operation.hostId) wakeHost(operation.hostId);
     await audit(auth, 'juicefs_volume.usage_reconcile', v.id, c, { operation_id: operation.id });
-    return c.json(publicJuicefsOperation(operation), operation.state === 'succeeded' ? 200 : 202);
+    return c.json(publicJuicefsOperation(operation), juicefsReplayStatus(operation));
   })
 
   // Explicit volume snapshots are deliberately separate from sandbox
@@ -1270,7 +1308,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (replay) return c.json({
         id: replay.snapshotId, volume_id: replay.volumeId, driver: 'juicefs',
         operation: publicJuicefsOperation(replay),
-      }, replay.state === 'succeeded' ? 200 : 202);
+      }, juicefsReplayStatus(replay));
     }
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
     if (volumeDriver(v) === 'juicefs') {
@@ -1378,7 +1416,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (admittedSnapshot.replayed && operation) return c.json({
           id: operation.snapshotId, volume_id: operation.volumeId, driver: 'juicefs',
           operation: publicJuicefsOperation(operation),
-        }, operation.state === 'succeeded' ? 200 : 202);
+        }, juicefsReplayStatus(operation));
       } catch (error) {
         const response = juicefsLifecycleError(c, error);
         if (response) return response;
@@ -1487,7 +1525,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (earlyReplay) return c.json({
         operation: publicJuicefsOperation(earlyReplay), target_volume_id: earlyReplay.targetVolumeId,
         source_volume_id: earlyReplay.volumeId, snapshot_id: earlyReplay.snapshotId,
-      }, earlyReplay.state === 'succeeded' ? 200 : 202);
+      }, juicefsReplayStatus(earlyReplay));
       if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
       if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -1608,7 +1646,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const snapshotDeleteRequest = { volumeId: v.id, snapshotId, volumeGeneration: v.generation };
       try {
       const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'snapshot_delete', idempotencyKey, request: snapshotDeleteRequest }));
-      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
       if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
       if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
@@ -1653,7 +1691,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'creating') return c.json({ error: 'cancel or finish the active checkpoint and verify its writer barriers before deleting it', code: 'juicefs_checkpoint_in_progress' }, 409);
       if (admitted.kind === 'referenced') return c.json({ error: 'JuiceFS checkpoint is referenced by an active fork restore', code: 'juicefs_snapshot_restore_active' }, 409);
       if (admitted.kind === 'deleting') return c.json({ error: 'JuiceFS checkpoint deletion is already awaiting a verified host receipt', code: 'juicefs_snapshot_delete_active' }, 409);
-      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), juicefsReplayStatus(admitted.operation));
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.checkpoint_delete', v.id, c, { operation_id: admitted.operation.id, snapshot_id: snapshotId });
       return c.json(publicJuicefsOperation(admitted.operation), 202);
@@ -2002,7 +2040,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const attachEpoch = 1;
       const attachRequest = { attachmentId, volumeId: v.id, sandboxId: body.sandbox_id, mountPath: body.mount_path, subpath: body.subpath, mode: body.mode, volumeGeneration: v.generation, attachEpoch };
       const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'attach', idempotencyKey, request: attachRequest }));
-      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
       if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
       if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -2120,7 +2158,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw error;
       });
       if (admitted.kind === 'error') return admitted.response;
-      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), juicefsReplayStatus(admitted.operation));
       if (admitted.kind === 'sandbox') return c.json({ error: 'sandbox not running' }, 409);
       if (admitted.kind === 'host') return c.json({ error: 'sandbox host lacks a fresh matching JuiceFS capability', code: 'juicefs_host_incompatible' }, 409);
       if (admitted.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
@@ -2374,7 +2412,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         | { kind: 'ok'; operation: typeof juicefsVolumeOperations.$inferSelect; hostId: string };
       try {
         const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'detach', idempotencyKey, request: detachRequest }));
-        if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+        if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
         if (v.deletedAt) return c.json({ error: 'volume not found' }, 404);
         // Disablement stops new attachment admission, never a tenant's ability
         // to flush/detach an already-owned writer.
@@ -2410,7 +2448,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'missing') return c.json({ error: 'JuiceFS attachment is not attached', code: 'juicefs_attachment_not_attached' }, 409);
       if (admitted.kind === 'locked') return c.json({ error: 'JuiceFS checkpoint, restore, or emergency write lock blocks this attachment mutation', code: 'juicefs_write_locked' }, 409);
       if (admitted.kind === 'host') return c.json({ error: 'attachment host lacks a fresh matching JuiceFS capability', code: 'juicefs_host_incompatible' }, 409);
-      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), juicefsReplayStatus(admitted.operation));
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.detach', v.id, c, { operation_id: admitted.operation.id });
       return c.json(publicJuicefsOperation(admitted.operation), 202);
@@ -2557,14 +2595,20 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         | { kind: 'ok'; operation: typeof juicefsVolumeOperations.$inferSelect; hostId: string };
       try {
         const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'delete', idempotencyKey, request: deleteRequest }));
-        if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+        if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
         if (v.deletedAt) return c.json({ error: 'not found' }, 404);
         // This destructive cleanup remains available after admission is
         // disabled; its host/fingerprint and empty-volume fences still apply.
         const namespaceFingerprint = await readyJuicefsConfigFingerprint();
-        if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+        if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) {
+          await noteJuicefsDeleteRefused(v.id, 'juicefs_storage_mismatch');
+          return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+        }
         const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).orderBy(desc(hosts.lastHeartbeat)).limit(1);
-        if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+        if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) {
+          await noteJuicefsDeleteRefused(v.id, 'juicefs_host_incompatible');
+          return c.json({ error: 'no fresh host advertises the required JuiceFS filesystem', code: 'juicefs_host_incompatible' }, 503);
+        }
         admitted = await db.transaction(async (tx) => {
           // Checkpoint admission takes this exact advisory lock before it locks
           // the volume row. Keep delete in the same order so delete/checkpoint
@@ -2635,7 +2679,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'missing') return c.json({ error: 'not found' }, 404);
       if (admitted.kind === 'lifecycle_busy') return c.json({ error: 'wait for the active JuiceFS lifecycle operation before deleting this volume', code: 'juicefs_volume_lifecycle_busy' }, 409);
       if (admitted.kind === 'blocked') return c.json({ error: 'delete JuiceFS attachments and checkpoints before deleting the volume', code: 'juicefs_volume_not_empty' }, 409);
-      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), admitted.operation.state === 'succeeded' ? 200 : 202);
+      if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), juicefsReplayStatus(admitted.operation));
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.delete_requested', v.id, c, { operation_id: admitted.operation.id });
       return c.json(publicJuicefsOperation(admitted.operation), 202);
