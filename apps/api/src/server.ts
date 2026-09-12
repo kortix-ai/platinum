@@ -15,7 +15,7 @@ import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
-import { shedBrakeCounters } from './sheddingBrake';
+import { brakeShed, shedRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -273,8 +273,15 @@ app.use('*', async (c: any, next: any) => {
   // Heartbeats keep their exemption here too: shedding them would make the
   // fleet read as dead and turn a slow database into `no capacity` on top of
   // it — the 2026-07-27 failure, arriving by a different road.
+  //
+  // Braked for the same reason as the auth-lane shed in app.onError below: this
+  // is the other instant refusal, and an instant refusal sets its own arrival
+  // rate. The brake runs BEFORE the counter is incremented, so a braked request
+  // still occupies no admission slot — it is already refused; the brake only
+  // decides how quickly the caller is told.
   if (inFlight >= MAX_INFLIGHT && !drainExempt) {
-    c.header('Retry-After', '2');
+    await brakeShed();
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'server overloaded, retry shortly', code: 'overloaded' }, 503);
   }
   inFlight++;
@@ -305,7 +312,9 @@ app.notFound((c: any) => {
   return c.json({ error: 'no such route', code: 'not_found' }, 404);
 });
 
-app.onError((err: any, c: any) => {
+// ASYNC. The overload branch below awaits the shed brake; Hono resolves a
+// promise returned from onError exactly as it does from a handler.
+app.onError(async (err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
     // All 400-class responses now share the same shape: {error, code, ...}.
@@ -326,8 +335,22 @@ app.onError((err: any, c: any) => {
   // Auth concurrency shed. MUST be checked before the auth branch below: an
   // overloaded CP is not an unauthorized caller, and answering 401 would log
   // users out and make host agents discard credentials during a load spike.
+  //
+  // BRAKED. This refusal used to be answered in about a millisecond, and a
+  // client refused in a millisecond retries in a millisecond — so the refusal
+  // rate was set by how fast this process could refuse, which is very fast.
+  // Driven at concurrency 64 the generator reached 10,331 rps against 23,452
+  // shed 503s while the cgroup went 0.23 -> 5.45 GB in four seconds and was
+  // OOM-killed. Concurrency 48 — a total wedge, zero successes — did not OOM,
+  // because nothing was churning. The faster it shed, the faster it died.
+  // sheddingBrake.ts holds the refusal for a jittered interval (bounded, so the
+  // brake cannot become the memory problem itself) and hands back a Retry-After
+  // spread over a window rather than a constant every client honours in the
+  // same millisecond. The semaphore slot is already released here; nothing is
+  // held while the brake runs.
   if (err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError') {
-    c.header('Retry-After', '1');
+    await brakeShed();
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'overloaded, retry', code: 'overloaded' }, 503);
   }
   const isAuth = m === 'auth';
