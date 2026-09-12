@@ -106,10 +106,55 @@ async function main() {
       return Reflect.get(target, prop, recv);
     },
   });
+  await realignRenumberedMigrations();
   const db = drizzle(lockBoundClient as any);
   await migrate(db, { migrationsFolder });
   await assertNothingWasSkipped();
   console.log('[migrate] up to date');
+}
+
+// A migration that was RENUMBERED after this database applied it must not be
+// applied a second time.
+//
+// drizzle decides by timestamp and records by hash, and those two do not have
+// to agree. Raise an entry's `when` above the ledger watermark — which is the
+// only fix for the opposite failure below — and drizzle re-runs it, even though
+// the hash of the exact SQL it is about to run is already sitting in the ledger.
+// The second run then dies on `relation … already exists`, which reads like a
+// broken migration rather than what it is.
+//
+// The ledger already holds the answer. A hash match is a match on the SHA of
+// the SQL text itself, so it cannot mean anything except "this database has
+// already run precisely these statements". When such a row's recorded position
+// is BELOW the position the journal now gives it, the migration moved; record
+// it where it now lives and let drizzle skip it.
+//
+// Deliberately one-directional. An entry renumbered DOWNWARD would need the
+// watermark lowered, and lowering it can make drizzle re-run everything above —
+// so that case is left alone and, if it hides an unapplied migration, the check
+// below refuses the run rather than guessing.
+async function realignRenumberedMigrations(): Promise<void> {
+  const [{ present }] = await sql<{ present: boolean }[]>`
+    select to_regclass('drizzle.__drizzle_migrations') is not null as present`;
+  if (!present) return;
+  const ledger = await sql<{ hash: string; created_at: number }[]>`
+    select hash, created_at from drizzle.__drizzle_migrations`;
+  if (ledger.length === 0) return;
+  const at = new Map(ledger.map((r) => [r.hash, Number(r.created_at)]));
+  const files = readMigrationFiles({ migrationsFolder });
+  const journal = JSON.parse(
+    await Bun.file(join(migrationsFolder, 'meta/_journal.json')).text(),
+  ) as { entries: { tag: string; when: number }[] };
+  const moved = files
+    .map((m: any, i: number) => ({ tag: journal.entries[i]?.tag ?? `#${i}`, hash: m.hash, when: m.folderMillis }))
+    .filter((e) => at.has(e.hash) && at.get(e.hash)! < e.when);
+  for (const e of moved) {
+    await sql`update drizzle.__drizzle_migrations
+                 set created_at = ${e.when}
+               where hash = ${e.hash} and created_at < ${e.when}`;
+    console.log(`[migrate] ${e.tag} was renumbered after this database applied it `
+      + `(${at.get(e.hash)} -> ${e.when}); recorded at its new position instead of re-running it`);
+  }
 }
 
 // "up to date" is a claim about the LEDGER, and drizzle will make it about a

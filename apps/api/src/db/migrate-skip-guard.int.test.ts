@@ -100,3 +100,38 @@ test.skipIf(!DB_READY)('a fresh database still migrates and still reports succes
     expect(n).toBe(migrations.length);
   });
 }, 120_000);
+
+
+test.skipIf(!DB_READY)('a migration renumbered after this database applied it is recorded, not re-run', async () => {
+  // The other half of the same disagreement: drizzle decides by timestamp and
+  // records by hash. Raising an entry's `when` -- the only fix when another
+  // branch landed a later one first -- makes drizzle re-run SQL whose hash is
+  // already in the ledger, and the second run dies on "already exists", which
+  // reads like a broken migration rather than a moved one.
+  await withScratchDb(async (dbUrl, pg) => {
+    const first = runMigrator(dbUrl);
+    expect(await first.exited).toBe(0);
+    // The entry the journal places last in time, whatever order the files are
+    // read in.
+    const last = migrations.reduce((a, b) => (a.folderMillis > b.folderMillis ? a : b));
+    const before = await pg<{ created_at: string }[]>`
+      SELECT created_at FROM drizzle.__drizzle_migrations WHERE hash = ${last.hash}`;
+    expect(Number(before[0]!.created_at)).toBe(last.folderMillis);
+
+    // Put the ledger BELOW the journal for that entry, which is the state a
+    // renumber leaves behind: same SQL, same hash, a later `when`.
+    await pg`UPDATE drizzle.__drizzle_migrations SET created_at = ${last.folderMillis - 1000}
+              WHERE hash = ${last.hash}`;
+    const proc = runMigrator(dbUrl);
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    expect(code).toBe(0);
+    expect(out).toContain('was renumbered after this database applied it');
+    expect(out).toContain('recorded at its new position instead of re-running it');
+    // Recorded at the journal's position, and still exactly one row for it.
+    const after = await pg<{ n: number; created_at: string }[]>`
+      SELECT count(*)::int AS n, max(created_at) AS created_at FROM drizzle.__drizzle_migrations
+       WHERE hash = ${last.hash}`;
+    expect(after[0]!.n).toBe(1);
+    expect(Number(after[0]!.created_at)).toBe(last.folderMillis);
+  });
+}, 120_000);
