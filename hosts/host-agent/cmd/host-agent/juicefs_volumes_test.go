@@ -1271,7 +1271,10 @@ func TestJuiceFSCompletionErrorsNeverReflectCoordinatesOrSecrets(t *testing.T) {
 	// failing attach/detach/quiesce reported only "JuiceFS command failed" to
 	// the control plane AND to the host journal, so there was nowhere left to
 	// learn why. The raw error must still reach the root-only agent log.
-	if !strings.Contains(completion, "failed on this host: %v") {
+	// it must be the GATED message, not the optional typed error, which most
+	// handlers never set and which therefore printed a bare `<nil>`.
+	if !strings.Contains(completion, "failed on this host: %s") ||
+		!strings.Contains(completion, "juicefsHostFailureDiagnosis(errMsg, juicefsOperationErr)") {
 		t.Fatal("JuiceFS command failures are redacted without keeping the cause in the root-only host journal")
 	}
 }

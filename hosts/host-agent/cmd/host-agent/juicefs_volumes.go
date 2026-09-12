@@ -169,6 +169,36 @@ func juicefsCompletionError(operation, message string, uncertain bool) string {
 	}
 	return "JuiceFS command failed"
 }
+// juicefsHostFailureDiagnosis is what the root-only agent journal records for a
+// failed `volume.juicefs_*` command, before juicefsCompletionError() redacts
+// the copy the control plane is allowed to see.
+//
+// It reads errMsg — the string EVERY handler sets, and the one the command's
+// error branch is gated on — and appends the typed operation error only when
+// that says something the string does not. Logging the typed error ALONE
+// printed a bare `<nil>` for every handler that sets no typed error: usage,
+// create, delete, attach, detach, quiesce, bootstrap, join and the whole git
+// family. So the single place an operator was pointed at ("keep the raw error
+// in the root-only agent journal") held no diagnosis at all for most of the
+// command surface, while the CP had already been given the redacted
+// "JuiceFS command failed". Observed live as
+// `[juicefs] volume.juicefs_usage failed on this host: <nil>`.
+func juicefsHostFailureDiagnosis(errMsg string, opErr error) string {
+	if opErr == nil {
+		if errMsg == "" {
+			return "no diagnosis was recorded for this failure"
+		}
+		return errMsg
+	}
+	detail := opErr.Error()
+	if errMsg == "" {
+		return detail
+	}
+	if detail == errMsg || strings.Contains(errMsg, detail) {
+		return errMsg
+	}
+	return errMsg + " (" + detail + ")"
+}
 
 // Bounded aggregate telemetry for the Development rig. Fields are deliberately
 // unlabelled: no org, volume, filename, path, endpoint, database coordinate or

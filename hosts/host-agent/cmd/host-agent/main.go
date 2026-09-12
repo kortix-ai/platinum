@@ -5290,7 +5290,7 @@ commandCompletion:
 		// on the host either. Keep the raw error in the root-only agent
 		// journal, which already carries mount paths and command lines, so an
 		// operator has one place to look before the CP boundary erases it.
-		log.Printf("[juicefs] %s failed on this host: %v", c.Op, juicefsOperationErr)
+		log.Printf("[juicefs] %s failed on this host: %s", c.Op, juicefsHostFailureDiagnosis(errMsg, juicefsOperationErr))
 		errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
 	}
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" && !juicefsReplayed && errMsg == "" {
