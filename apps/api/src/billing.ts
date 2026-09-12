@@ -327,7 +327,7 @@ async function debitCredits(
 // under-bill, which is the same direction as the old flat-60 behavior and is
 // customer-favourable.
 export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
-import { deltaFor, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
+import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
          type SandboxDelta } from './billingAccumulator';
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
@@ -1107,7 +1107,10 @@ export async function sampleUptime(
       // more than one chunk to make.
       for (const claims of settlementChunks(allClaims, settleOrgsPerTx)) {
       const pending: SampleRow[] = [];
-      const batchOwed = new Map<string, { micros: number; boxes: number }>();
+      // Keyed by (org, period), not org: one batch can settle usage that ended
+      // in two different months, and each month is its own accrual row and its
+      // own ledger debit.
+      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number }>();
       let claimedIds: string[] = [];
       let batchDebited = 0;
       try {
@@ -1311,36 +1314,70 @@ export async function sampleUptime(
             await applySegmentPlans(tx, plans);
           }
 
-          // Settle what was just written, aggregated per org, in THIS
-          // transaction. Only winners are charged, and only for the rows the
-          // insert above actually persisted.
+          // The period a settlement belongs to is the period its INTERVAL ENDS
+          // IN, never the period the sampler happened to run in. They were the
+          // same until a clamped settlement could cover an interval ending
+          // before the sample: an anchor at 23:00 on the 31st sampled at 00:10
+          // the next month bills 23:00-23:15, which is last month's usage. The
+          // row already carries that instant as its ts, the segment already
+          // derives its period from it (planSegments), and both the terminal
+          // flush and the request meter already accrue this way. The sampler was
+          // the one place that read the clock instead.
+          //
+          // The fallback exists only for a row whose ts is somehow unusable;
+          // that money accrues to the sample's own period rather than vanishing.
+          const samplePeriodMs = periodStartMs(sampledAt.getTime());
+          const periodOf = (tsMs: number) =>
+            Number.isFinite(tsMs) ? periodStartMs(tsMs) : samplePeriodMs;
+          const isoPeriod = (ms: number) => new Date(ms).toISOString();
+
+          // Settle what was just written, aggregated per org AND PER PERIOD, in
+          // THIS transaction. Only winners are charged, and only for the rows the
+          // insert above actually persisted. One debit per (org, period): a
+          // single debit carrying one period label cannot pay for two months, and
+          // two debits under one idempotency key would silently drop the second.
           const wonSet = new Set(claimedIds);
           for (const c of claims) {
             if (!wonSet.has(c.id)) continue;
-            const agg = batchOwed.get(c.orgId) ?? { micros: 0, boxes: 0 };
-            agg.boxes++;
-            for (const row of rowsBySandbox.get(c.id) ?? []) agg.micros += row.micros;
-            batchOwed.set(c.orgId, agg);
+            const seen = new Set<number>();
+            for (const row of rowsBySandbox.get(c.id) ?? []) {
+              const periodMs = periodOf(row.tsMs);
+              const k = `${c.orgId} ${periodMs}`;
+              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0 };
+              // Counted once per (sandbox, period), matching what `boxes`
+              // reports: how many sandboxes this debit is paying for.
+              if (!seen.has(periodMs)) { agg.boxes++; seen.add(periodMs); }
+              agg.micros += row.micros;
+              batchOwed.set(k, agg);
+            }
           }
           // Period accumulators: the enforcement read path. TWO statements per
           // BATCH (not per sandbox), aggregated in JS first, so a 1,000-sandbox
           // cycle adds two statements to this transaction rather than 2,000.
           // Only winners contribute — a sandbox whose CAS lost wrote no rows and
           // must accrue nothing.
-          // One period literal for the whole batch, shared by the accrual upsert and
-          // the debit update below. ISO text with an explicit cast: a Date bound
+          //
+          // The VALUES list carries a period PER ROW rather than one literal for
+          // the batch, so a catch-up settlement that ended last month accrues
+          // there. ISO text with an explicit cast throughout: a Date bound
           // through this path is handed to the driver as a value it will not
           // serialise, and that failure only surfaces once enforcement is ON.
-          const periodStart = new Date(periodStartMs(sampledAt.getTime())).toISOString();
           if (accWrite) {
             const winnerRefs = claims.filter((c) => winners.has(c.id)).map((c) => ({
               id: c.id, orgId: c.orgId,
               userId: (rowsBySandbox.get(c.id) ?? [])[0]?.userId ?? null,
             }));
-            const { org: orgDeltas, user: userDeltas } = periodDeltas(winnerRefs, deltaById);
+            // Split by the period each row's interval ends in. Derived from the
+            // rows this transaction just inserted, exactly like deltaById — the
+            // accumulator never meters independently of what it shadows.
+            const periodDeltaById = new Map<string, Map<number, SandboxDelta>>();
+            for (const w of winnerRefs) {
+              periodDeltaById.set(w.id, deltasByPeriod(rowsBySandbox.get(w.id) ?? [], samplePeriodMs));
+            }
+            const { org: orgDeltas, user: userDeltas } = periodDeltas(winnerRefs, periodDeltaById);
             if (orgDeltas.length > 0) {
               const vals = orgDeltas.map((o) =>
-                `(${lit(o.orgId)},${lit(periodStart)}::timestamptz,${numLit(o.micros, 'accrued_micros')},${numLit(o.settles, 'settle_count')})`).join(',');
+                `(${lit(o.orgId)},${lit(isoPeriod(o.periodMs))}::timestamptz,${numLit(o.micros, 'accrued_micros')},${numLit(o.settles, 'settle_count')})`).join(',');
               await tx.execute(sql`
                 INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
                 VALUES ${sql.raw(vals)}
@@ -1351,7 +1388,7 @@ export async function sampleUptime(
             }
             if (userDeltas.length > 0) {
               const vals = userDeltas.map((u) =>
-                `(${lit(u.orgId)},${lit(u.userId)},${lit(periodStart)}::timestamptz,${numLit(u.micros, 'accrued_micros')},${numLit(u.settles, 'settle_count')})`).join(',');
+                `(${lit(u.orgId)},${lit(u.userId)},${lit(isoPeriod(u.periodMs))}::timestamptz,${numLit(u.micros, 'accrued_micros')},${numLit(u.settles, 'settle_count')})`).join(',');
               await tx.execute(sql`
                 INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
                 VALUES ${sql.raw(vals)}
@@ -1362,21 +1399,27 @@ export async function sampleUptime(
             }
           }
 
-          // Largest org first, purely so the log reads in the order that matters;
+          // Largest first, purely so the log reads in the order that matters;
           // the transaction makes all of them all-or-nothing anyway. The key is
           // the batch's own database-clock sample instant, so a replay of this
-          // exact batch collapses to one ledger row.
-          for (const [orgId, agg] of [...batchOwed.entries()].sort((a, b) => b[1].micros - a[1].micros)) {
+          // exact batch collapses to one ledger row per period.
+          for (const agg of [...batchOwed.values()].sort((a, b) => b.micros - a.micros)) {
+            const orgId = agg.orgId;
             if (!enforced.get(orgId)) continue;
-            // `period` carries the accrual period onto the debit itself. The
-            // sampler's own exposure is practically nil (periodStart and the
-            // ledger's created_at both come from the same database-clock
-            // sample), but every usage row must carry the key uniformly or the
-            // reconciler has to guess which producer wrote a row before it can
-            // decide whether the absence of a stamp is meaningful.
+            const periodStart = isoPeriod(agg.periodMs);
+            // `period` carries the accrual period onto the debit itself, and it
+            // is the period of the usage — an interval clamped to 23:15 on the
+            // 31st is last month's charge however long after midnight it
+            // settles. created_at still records when the money actually moved.
+            //
+            // THE PERIOD IS PART OF THE IDEMPOTENCY KEY, and has to be: a batch
+            // that spans a month boundary makes two debits, and under one key
+            // the second would dedupe against the first and be silently
+            // forgiven. It cannot collide with the old shape either, since the
+            // sample instant differs every cycle.
             const applied = await debitCredits(tx, orgId, agg.micros,
               { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
-              `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}`);
+              `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}:p${periodStart}`);
             // ZERO WHEN THE DEBIT DEDUPED. A replayed key applies nothing, so
             // counting it here would report money that never moved and — via
             // debited_micros below — permanently corrupt the column the
@@ -1407,15 +1450,17 @@ export async function sampleUptime(
       metered += pending.length;
       if (sinks.rows) persisted += pending.length;
       debited += batchDebited;   // committed, so it counts
-      for (const [orgId, agg] of batchOwed) {
-        const cur = owed.get(orgId) ?? { micros: 0, boxes: 0 };
-        owed.set(orgId, { micros: cur.micros + agg.micros, boxes: cur.boxes + agg.boxes });
-        // Rounded HERE — same org, same batch, same rounding as the debit that
-        // was just committed for it — so the cycle line's three money numbers
-        // are differences of like for like.
+      for (const agg of batchOwed.values()) {
+        const cur = owed.get(agg.orgId) ?? { micros: 0, boxes: 0 };
+        owed.set(agg.orgId, { micros: cur.micros + agg.micros, boxes: cur.boxes + agg.boxes });
+        // Rounded HERE — same org, same period, same batch, same rounding as the
+        // debit that was just committed for it — so the cycle line's three money
+        // numbers are differences of like for like. Per PERIOD now, because the
+        // debit is: rounding the merged total would no longer match the sum of
+        // the debits it is compared against.
         const rounded = Math.round(agg.micros);
         meteredMicros += rounded;
-        if (enforced.get(orgId)) enforcedMicros += rounded;
+        if (enforced.get(agg.orgId)) enforcedMicros += rounded;
       }
       }
     }

@@ -795,9 +795,12 @@ export async function finalizeInterval(args: {
 
     // Period accrual, same transaction, winners only (we hold the claim).
     if (accWrite && micros > 0) {
+      // One period, and it is `endAt`'s — every row this flush writes is
+      // stamped with endAt (insertRows above), so there is nothing to split.
+      // The sampler's equivalent has to split; see billing.ts.
       const { org, user } = periodDeltas(
         [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
-        new Map([[spec.sandboxId, d]]));
+        new Map([[spec.sandboxId, new Map([[periodStartMs(endAt.getTime()), d]])]]));
       // ISO text + an explicit cast: a Date bound through this path is handed to
       // the driver as a raw value it will not serialise.
       for (const o of org) {
