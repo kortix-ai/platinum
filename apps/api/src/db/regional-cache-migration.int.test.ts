@@ -102,6 +102,17 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       requestWatermarkColumns: number;
       requestWatermarkIndex: boolean;
       requestWatermarkChecks: number;
+      segmentCompactColumns: number;
+      segmentOpenPerResource: boolean;
+      segmentLegacyOpenIndexGone: boolean;
+      segmentInvariantChecks: number;
+      segmentFillfactor: boolean;
+      watermarkSegWriterStamp: boolean;
+      writerFenceTable: boolean;
+      writerFenceIndexes: number;
+      writerFenceCondition: boolean;
+      writerFenceEnableAlways: boolean;
+      writerFenceStorageColumns: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -262,7 +273,114 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and conname in (
               'billing_request_watermarks_unit_price_micros_check',
               'billing_request_watermarks_quantity_check'
-            )) as "requestWatermarkChecks"`;
+            )) as "requestWatermarkChecks",
+        -- 0074: the compact usage representation. Columns, the per-resource open
+        -- key, and BOTH new CHECKs -- the two writer invariants the windowed
+        -- readers rest on (a segment ends where it last billed; billed_secs never
+        -- exceeds its span). Asserted on fresh AND upgraded databases because an
+        -- upgraded one is where an ADD COLUMN ... NOT NULL would fail if the
+        -- table were ever non-empty.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_usage_segments'
+            and (
+              (column_name in ('period_start', 'settled_through')
+                 and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'settle_count' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "segmentCompactColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_res_uniq') as "segmentOpenPerResource",
+        -- The single-open-row-per-sandbox index this replaced permits only ONE
+        -- open segment, which the two-resources-per-sandbox shape violates.
+        not exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_uniq') as "segmentLegacyOpenIndexGone",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_segments'::regclass
+            and conname in (
+              'billing_usage_segments_close_aligned_chk',
+              'billing_usage_segments_billed_span_chk'
+            )) as "segmentInvariantChecks",
+        -- fillfactor is not expressible in schema.ts and is therefore invisible
+        -- to the db:gen drift check. Without it every settlement update goes
+        -- off-page and the table regains the time-driven growth it exists to
+        -- remove, silently. This is the only thing that would catch its loss.
+        (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
+           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- The fleet-readiness stamp. Without it the cutover cannot tell that
+        -- every process settling writes segments -- only that some writer does --
+        -- and an older control plane would keep writing raw rows that nobody
+        -- counts once the boundary is set.
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'sandbox_billing_watermark'
+            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp",
+        -- 0082's evidence table and its two read paths (the readiness window,
+        -- and "which sandbox is this process settling"). Born with the table, so
+        -- the hot-table index lint does not apply.
+        exists(select 1 from pg_class
+          where relname = 'billing_writer_fence_hits' and relkind = 'r') as "writerFenceTable",
+        (select count(*)::int from pg_indexes
+          where schemaname = 'public' and tablename = 'billing_writer_fence_hits'
+            and indexname in ('bill_wfence_refused_idx', 'bill_wfence_sandbox_idx')) as "writerFenceIndexes",
+        -- THE FENCE ITSELF, and its exact condition. Neither is expressible in
+        -- schema.ts, so db:gen is blind to both: this is the only thing that
+        -- would catch the trigger being dropped, or -- far worse, because it
+        -- fails silently and in the safe-looking direction -- its WHEN clause
+        -- being widened. Each clause is load-bearing and is pinned separately:
+        -- drop the billed_through comparison and the cutover's own open_ver bump
+        -- gets fenced; drop the finalized_at test and an undelete leaves a live
+        -- sandbox with a closed watermark, i.e. running free; drop the
+        -- seg_writer_at test and every settlement in the fleet stops.
+        (select pg_get_triggerdef(t.oid) ~ 'BEFORE UPDATE ON public\.sandbox_billing_watermark'
+            and pg_get_triggerdef(t.oid) ~ 'new\.billed_through > old\.billed_through'
+            -- The storage arm, pinned separately. Compute and storage advance
+            -- INDEPENDENT watermarks, and a stopped box billing storage never
+            -- touches billed_through -- most of a real fleet. A fence that lost
+            -- this clause would still read as though it covered every writer.
+            -- COALESCEd on BOTH sides since 0085, and the pin moved with it
+            -- rather than being relaxed. The column is nullable, and a bare
+            -- a bare new-greater-than-old with old NULL evaluates to NULL rather
+            -- than false, so the whole predicate goes NULL and the trigger does
+            -- not fire at all: an unstamped build advanced the arm from NULL and
+            -- debited the GiB-hours with no evidence. Pinning the coalesced form
+            -- is what stops a later, tidier-looking edit reintroducing it.
+            -- Backslashes DOUBLED. This is a template literal, so a single
+            -- backslash is eaten by JS before Postgres ever sees it: the
+            -- neighbouring pins above degrade from an escaped dot to "any
+            -- character" and still happen to match, but an eaten backslash in
+            -- front of a parenthesis leaves the regex unbalanced and Postgres
+            -- rejects it outright.
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(new\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(old\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'old\.finalized_at IS NULL'
+            and pg_get_triggerdef(t.oid) ~ 'new\.seg_writer_at IS DISTINCT FROM old\.seg_writer_at'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceCondition",
+        -- 0083, re-applied by 0085 because CREATE TRIGGER resets it. 'O'
+        -- (ORIGIN) does not fire under session_replication_role='replica' --
+        -- what pg_restore --disable-triggers sets and a logical replication
+        -- apply worker runs under, i.e. the paths that replay old writes. The
+        -- readiness gate asserts on this flag, so a fence that silently
+        -- reverted to 'O' would pass a presence check while sitting inert.
+        (select t.tgenabled = 'A'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceEnableAlways",
+        -- 0084. Without these a storage-only refusal is recorded against two
+        -- EQUAL compute watermarks and reads as a no-op.
+        (select count(*)::int from information_schema.columns
+          where table_name = 'billing_writer_fence_hits'
+            and column_name in ('old_storage_billed_through',
+                                'new_storage_billed_through')) as "writerFenceStorageColumns"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -300,6 +418,17 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
       requestWatermarkChecks: 2,
+      segmentCompactColumns: 3,
+      segmentOpenPerResource: true,
+      segmentLegacyOpenIndexGone: true,
+      segmentInvariantChecks: 2,
+      segmentFillfactor: true,
+      watermarkSegWriterStamp: true,
+      writerFenceTable: true,
+      writerFenceIndexes: 2,
+      writerFenceCondition: true,
+      writerFenceEnableAlways: true,
+      writerFenceStorageColumns: 2,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -329,7 +458,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788814428259);
+  expect(finalMigration.folderMillis).toBe(1788998717538);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

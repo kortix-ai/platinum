@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { EDGE_VERDICT_HEADER, edgeVerdict, isEdgeOnlyResponseHeader } from './verdict';
+import { EDGE_SERVED_HEADER, EDGE_VERDICT_HEADER, appendGuestResponseHeader, edgeVerdict, isEdgeOnlyResponseHeader, stampGuestResponse } from './verdict';
 import { readFileSync } from 'node:fs';
 
 test('an edge verdict carries the reason in the contract header, with the status and headers it was given', async () => {
@@ -18,12 +18,21 @@ test('every response server.ts generates itself is a verdict — a bare `new Res
   expect(bare, bare.join('\n')).toEqual([]);
 });
 
-test('the verdict header is the edge\'s alone — a sandbox response carrying it is stripped, so an app cannot make its requests free', () => {
+test('reserved edge headers are stripped from guest responses before the edge stamps its own positive proof', () => {
   expect(isEdgeOnlyResponseHeader(EDGE_VERDICT_HEADER)).toBe(true);
+  expect(isEdgeOnlyResponseHeader(EDGE_SERVED_HEADER)).toBe(true);
   expect(isEdgeOnlyResponseHeader('content-type')).toBe(false);
+  const headers = new Headers();
+  appendGuestResponseHeader(headers, 'content-type', 'text/plain');
+  appendGuestResponseHeader(headers, EDGE_VERDICT_HEADER, 'token-required');
+  appendGuestResponseHeader(headers, EDGE_SERVED_HEADER, '2');
+  stampGuestResponse(headers);
+  expect(headers.get('content-type')).toBe('text/plain');
+  expect(headers.get(EDGE_VERDICT_HEADER)).toBeNull();
+  expect(headers.get(EDGE_SERVED_HEADER)).toBe('1');
   const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-  // The strip must sit in the upstream-response header copy, before append.
-  const i = src.indexOf('isEdgeOnlyResponseHeader(k)'); const j = src.indexOf('respHeaders.append(k, v)');
+  // Guest copying must precede the edge-owned proof stamp in the HTTP path.
+  const i = src.indexOf('appendGuestResponseHeader(respHeaders, k, v)'); const j = src.indexOf('stampGuestResponse(respHeaders)');
   expect(i).toBeGreaterThan(0);
   expect(i).toBeLessThan(j);
 });

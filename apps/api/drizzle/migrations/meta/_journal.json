@@ -505,6 +505,41 @@
       "when": 1788814428259,
       "tag": "0071_request_policy_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1788911087543,
+      "tag": "0074_compact_usage_segments",
+      "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1788985307403,
+      "tag": "0082_billing_writer_fence",
+      "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "7",
+      "when": 1788996545350,
+      "tag": "0083_billing_fence_enable_always",
+      "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "7",
+      "when": 1788998685939,
+      "tag": "0084_billing_fence_storage_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 85,
+      "version": "7",
+      "when": 1788998717538,
+      "tag": "0085_billing_fence_storage_null",
+      "breakpoints": true
     }
   ]
 }

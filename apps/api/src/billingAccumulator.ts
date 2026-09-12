@@ -94,6 +94,27 @@ export function numLit(n: number, what: string): string {
   return s;
 }
 
+/**
+ * A TEXT SQL literal, validated rather than escaped.
+ *
+ * Lives here beside numLit because the segment writer needs it too, and it must
+ * be importable without dragging billing.ts in — billing.ts is mock.module'd
+ * wholesale by several route suites, and a partial stub there does not carry
+ * this export. (Same reasoning as usageSource.ts.)
+ *
+ * Sandbox ids (`sbx_<ulid>`), org/user ids and timestamptz text
+ * (`2026-07-25 18:52:03.123456+00`) only. Anything outside that charset is a bug
+ * in the caller, so it is refused rather than escaped: these strings are
+ * concatenated into a VALUES list because drizzle cannot parameterise a VALUES
+ * join, and "escape it and hope" is not a thing to do on the money path.
+ */
+export function lit(v: string): string {
+  if (!/^[A-Za-z0-9_:.+ -]+$/.test(v)) {
+    throw new Error(`billing: refusing to inline unexpected literal ${JSON.stringify(v)}`);
+  }
+  return `'${v}'`;
+}
+
 /** Per-(org, period) totals for one batch, for the period upserts. */
 export type PeriodDelta = { orgId: string; micros: number; settles: number };
 export type PeriodUserDelta = PeriodDelta & { userId: string };

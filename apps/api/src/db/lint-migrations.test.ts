@@ -85,8 +85,21 @@ test('reported line number points at the offending statement', () => {
 
 test('the HOT list and the grandfather list stay explicit', () => {
   expect(HOT_TABLES.has('billing_events')).toBe(true);
+  // One upsert per settled request stream per flush tick. It was absent, so a
+  // plain CREATE INDEX on it in the transactional dir passed this lint and
+  // would have taken a SHARE lock on the receipt table for the whole deploy.
+  expect(HOT_TABLES.has('billing_request_watermarks')).toBe(true);
   expect(HOT_TABLES.has('templates')).toBe(false);
   expect(GRANDFATHERED.has('0000_baseline.sql')).toBe(true);
+});
+
+test('R1: the request-receipt table is covered', () => {
+  const p = lintMigrations([
+    D('0021_receipt_ts.sql', 'CREATE INDEX x ON billing_request_watermarks(ts);'),
+  ]);
+  expect(p.length).toBe(1);
+  expect(p[0].rule).toBe('R1');
+  expect(p[0].message).toContain('billing_request_watermarks');
 });
 
 test('importing the module does not exit the process (CLI is import.meta.main-guarded)', () => {
