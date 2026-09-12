@@ -359,11 +359,22 @@ function juicefsVolumeBundleError(at: string, bundle: Record<string, unknown>): 
   if (typeof perVolume === 'number' && typeof total === 'number' && perVolume > total) {
     return `${at}.juicefsVolumeMaxSizeGiB cannot exceed juicefsVolumeMaxTotalGiB`;
   }
-  const mounted = bundle.juicefsVolumeMaxMountedPerSandbox;
-  const rw = bundle.juicefsVolumeMaxRwAttachments;
-  if (typeof mounted === 'number' && typeof rw === 'number' && rw > mounted) {
-    return `${at}.juicefsVolumeMaxRwAttachments cannot exceed juicefsVolumeMaxMountedPerSandbox`;
-  }
+  // juicefsVolumeMaxRwAttachments and juicefsVolumeMaxMountedPerSandbox are
+  // NOT comparable, and the rule that compared them capped the headline
+  // capability with an unrelated number.
+  //
+  //   juicefsVolumeMaxRwAttachments   — how many read-write attachments ONE
+  //                                     VOLUME may carry at once, across every
+  //                                     sandbox and every host
+  //                                     (juicefsRwAttachmentCapExceededVolume)
+  //   juicefsVolumeMaxMountedPerSandbox — how many volumes ONE SANDBOX may
+  //                                     mount at once
+  //
+  // "many sandboxes writing one volume" is the whole point of a shared
+  // filesystem, and refusing rw > mounted meant an organization that mounts one
+  // volume per sandbox could never have more than one writer for it. Each field
+  // is bounded on its own by the hard safety maximum above; there is no
+  // relationship between them to enforce.
   const perMinute = bundle.juicefsVolumeCreatePerMinute;
   const perHour = bundle.juicefsVolumeCreatePerHour;
   if (typeof perMinute === 'number' && typeof perHour === 'number' && perMinute > perHour) {
