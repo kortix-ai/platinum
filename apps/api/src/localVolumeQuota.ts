@@ -123,7 +123,17 @@ async function enforceRate(
       ];
   for (const window of windows) {
     if (window.maximum <= 0) {
-      throw new LocalVolumeLimitError(window.code, `${input.action.replace('_', ' ')} is disabled for this organization`, 429);
+      // Say what is true. This is a RATE limit whose window budget is zero —
+      // the `free` tier ships 0/minute — and it answered "is disabled for this
+      // organization", which names a different thing entirely: the feature
+      // gate (localVolumeAllowCreate / the product grant). A caller reading
+      // "disabled" stops retrying and asks for the feature to be turned on,
+      // when the feature is on and the budget is what needs raising.
+      throw new LocalVolumeLimitError(
+        window.code,
+        `${input.action.replace('_', ' ')} rate limit for this organization is 0 per ${window.interval} — ask the operator to raise it`,
+        429,
+      );
     }
     const orgRows = await tx.execute(sql`
       SELECT count(*)::int AS count FROM local_volume_rate_events
