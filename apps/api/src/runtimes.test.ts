@@ -136,14 +136,13 @@ test('a cell MODELS itself as an isolate but is BILLED as a microVM — and that
 
   // But what it is CHARGED for is identical to a microVM, because billing.ts is
   // runtime-blind and meters the sandbox row. This assertion used to read
-  // `expect(r.billed).toContain('requests')` — encoding the model the runtime
-  // WANTS as though the platform implemented it. Nothing counts a request.
-  //
-  // Per-request is the right unit for a runtime whose cells hibernate to
-  // nothing, and building it is one of the things that must happen before the
-  // operator flag is turned on. Until then this says so out loud.
-  expect([...r.billed].sort()).toEqual([...RUNTIMES.microvm.resources.billed].sort());
-  expect(r.billed).not.toContain('requests');
+  // `expect(r.billed).not.toContain('requests')` while nothing counted one.
+  // Requests are metered now — at the control plane's sandbox proxy, for every
+  // runtime (src/requestMeter.ts) — so the cell claims them, and only the cell:
+  // a microVM's value is its reserved cores, a cell's is what it answered.
+  expect(new Set(r.billed)).toEqual(new Set([...RUNTIMES.microvm.resources.billed, 'requests']));
+  expect(r.billed).toContain('requests');
+  expect(RUNTIMES.microvm.resources.billed).not.toContain('requests');
 });
 
 test('a cell lands on no host until an isolate runner advertises itself', () => {

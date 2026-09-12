@@ -20,7 +20,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=39
+// EXPECTED_PASSES=41
 
 import { PlatinumStore } from "../platinum-store.js";
 import { bindingsFor, withPlatinumBindings } from "../runtime.js";
@@ -95,6 +95,22 @@ try {
 } finally { globalThis.fetch = spy; }
 check("an R2 binding talks to the PLATFORM's endpoint, whatever the manifest says",
   reached?.startsWith("http://platform.invalid/mine"), String(reached));
+// INSIDE A CELL the platform also hands over ITS bucket and a folder: a config's
+// bucket name becomes workers/<name>/r2/<bucket>/ under the deployment, so two
+// Workers naming the same bucket cannot see each other's objects.
+{
+  let reached = "";
+  const spy = globalThis.fetch;
+  globalThis.fetch = async (url) => { reached = String(url); return new Response("", { status: 500 }); };
+  try {
+    const cellEnv = bindingsFor(envWith(
+      { r2: [{ binding: "MEDIA", bucket: "r2test" }] },
+      { PT_S3_ENDPOINT: "http://gateway.invalid", PT_S3_ACCESS_KEY_ID: "id", PT_S3_SECRET_ACCESS_KEY: "k", PT_S3_REGION: "fr-par", PT_S3_BUCKET: "platform-bucket", PT_S3_PREFIX: "workers/shop/r2/" }));
+    await cellEnv.MEDIA.get("photo.jpg").catch(() => {});
+  } finally { globalThis.fetch = spy; }
+  check("in a cell an R2 object lives in the PLATFORM bucket under workers/<name>/r2/<bucket>/ — the config's bucket is a folder, not a bucket",
+    reached === "http://gateway.invalid/platform-bucket/workers/shop/r2/r2test/photo.jpg", reached);
+}
 // The binding holds the platform's credentials so the Worker does not have to
 // — and must not be able to. runtime.js said "a Worker never sees an access
 // key" while spreading the whole env into what user code receives.
@@ -121,7 +137,7 @@ const qs = bindingsFor({
   [MANIFEST_VAR]: JSON.stringify({
     queues: {
       producers: [{ binding: "JOBS", queue: "jobs" }],
-      consumers: [{ queue: "other", maxBatchSize: 99, maxRetries: 99 }, { queue: "jobs", maxBatchSize: 7, maxRetries: 2 }],
+      consumers: [{ queue: "other", maxBatchSize: 99, maxRetries: 99, retryDelaySeconds: 99 }, { queue: "jobs", maxBatchSize: 7, maxRetries: 2, retryDelaySeconds: 45 }],
     },
   }),
   [STORE_BINDING]: spyNs,
@@ -129,6 +145,11 @@ const qs = bindingsFor({
 await qs.JOBS.send("x");
 check("a producer is configured by the consumer whose queue MATCHES, not the first one listed",
   sentConfig?.maxBatchSize === 7 && sentConfig?.maxRetries === 2, JSON.stringify(sentConfig));
+// The third leg of retry_delay's path. The translator keeps the key and the
+// store honours it (queue-logic); this is the line in between, which the guard
+// runner's mutants of those two never touched.
+check("and the consumer's retry_delay travels with it — a translated key the store never receives is a key that does nothing",
+  sentConfig?.retryDelaySeconds === 45, JSON.stringify(sentConfig));
 const orphan = bindingsFor(envWith({ queues: { producers: [{ binding: "SOLO", queue: "solo" }] } }));
 check("and a producer with no consumer at all still builds", typeof orphan.SOLO?.send === "function");
 

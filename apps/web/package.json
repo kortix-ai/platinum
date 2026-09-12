@@ -17,6 +17,7 @@
     "@ai-sdk/openai-compatible": "^3.0.5",
     "@ai-sdk/react": "^4.0.16",
     "@paper-design/shaders-react": "^0.0.76",
+    "@radix-ui/react-select": "^2.3.7",
     "@types/three": "^0.184.1",
     "@vercel/analytics": "^2.0.1",
     "ai": "^7.0.15",

@@ -685,7 +685,8 @@ func main() {
 		log.Printf("[secrets] process hardening incomplete: %v — org secrets will not be armed on this host", err)
 	}
 	if publicIP == "" {
-		publicIP = detectPublicIP()
+		// Tried three times, then the last known address — see publicip.go.
+		publicIP = resolvePublicIP(detectPublicIP, filepath.Join(dataRoot, "public-ip"), 3, 2*time.Second)
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s family=%q", agentVersion, hostID, region, zone, publicIP, hostFamily)
 
@@ -1618,6 +1619,7 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
+			body["peering"] = peerStatsSnapshot()
 			// Aggregate counters only: no endpoint, token path, certificate path,
 			// object key, tenant, or hash is ever placed in heartbeat metadata.
 			// Field absence means the optional cache is disabled.
@@ -2505,6 +2507,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// row. See cell_s3_gateway.go.
 			Runtime string `json:"runtime,omitempty"`
 			OrgID   string `json:"orgId,omitempty"`
+			// The Worker this cell serves: its folder under the org prefix.
+			// Absent (older CP, or a cell created without one) means the org root.
+			Worker string `json:"worker,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2544,7 +2549,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// exactly the rollout window where it would matter.
 		env := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
-			managed, err := prepareCellStorage(p.SandboxID, p.OrgID)
+			managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)
 			if err != nil {
 				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
 				break
@@ -3800,8 +3805,10 @@ func handle(ctx context.Context, c hostCommand) {
 	case "sandbox.stop":
 		var p struct {
 			SandboxID string `json:"sandboxId"`
+			Runtime   string `json:"runtime,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteStopRuntime(p.SandboxID, p.Runtime)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
@@ -3858,6 +3865,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// from. Absent on an older CP, which reads as "not a cell".
 			Runtime string `json:"runtime,omitempty"`
 			OrgID   string `json:"orgId,omitempty"`
+			// The Worker this cell serves: its folder under the org prefix.
+			// Absent (older CP, or a cell created without one) means the org root.
+			Worker string `json:"worker,omitempty"`
 			// The sandbox's stored policy, replayed by the control plane.
 			// teardownTAP deleted the nft chain when it stopped, so a start
 			// with no policy in the payload means a locked-down sandbox comes
@@ -3882,7 +3892,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
 		// says so.
 		if cellRuntimeManagesStorage(p.Runtime) {
-			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID); err != nil {
+			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {

@@ -38,6 +38,8 @@ export interface SandboxRef {
   orgId: string | null;
   hostId: string | null;
   vsockCid?: number;
+  /** A cell's Worker folder under the org prefix; absent = the org root. */
+  worker?: string | null;
 }
 
 // What to materialize on provision. Units are interpreted per the runtime's

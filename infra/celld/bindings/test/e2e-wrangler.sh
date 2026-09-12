@@ -24,9 +24,15 @@ docker image inspect "$CELLD_IMAGE" >/dev/null 2>&1 || { echo "  SKIP: celld ima
 IMG="$CELLD_IMAGE"
 # celld deploy runs in a throwaway container of the same image, with the fixture
 # mounted — no long-lived node is borrowed for it.
-deploy() { docker run --rm --platform linux/amd64 --add-host=host.docker.internal:host-gateway \
+deploy_once() { docker run --rm --platform linux/amd64 --add-host=host.docker.internal:host-gateway \
   -v "$(pwd)/test/fixture-app:/shop" -e AWS_ACCESS_KEY_ID="$MINIO_ACCESS" -e AWS_SECRET_ACCESS_KEY="$SECRET" -e AWS_REGION=us-east-1 \
   --entrypoint sh "$IMG" -c "cd /shop/.platinum-build && celld deploy --bucket s3://cells/shop --endpoint http://host.docker.internal:${MINIO_PORT} --region us-east-1 $1" 2>&1; }
+# The fixture's .platinum-build is deleted and rebuilt seconds before this mount.
+# On macOS a fresh container can still see the OLD, empty directory for a moment
+# ("no wrangler.jsonc or wrangler.json in .") — seen once in 18 sweeps on
+# 2026-09-05 while every later step passed. One retry after a second absorbs the
+# stale mount; a real missing config fails twice and is still reported.
+deploy() { local out; out=$(deploy_once "$1"); case "$out" in *"no wrangler.jsonc or wrangler.json"*) sleep 1; out=$(deploy_once "$1") ;; esac; printf '%s\n' "$out"; }
 
 echo "== 1. a stock Cloudflare config builds =="
 rm -rf test/fixture-app/.platinum-build
@@ -147,11 +153,14 @@ esac
 # AN OUTSIDER CANNOT INVENT A BATCH. /__queue is how the queue store reaches the
 # Worker; on Cloudflare no such route exists. A POST from outside carries no
 # delivery token, so it falls through to the Worker's own fetch, unprocessed.
-curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:${NODE_PORT}/__queue" -H 'content-type: application/json' \
+# The forged POST CARRIES a token header with a made-up value: a guard that only
+# checks the header exists would accept it, and the unit claim for that case
+# lives in queue-logic.mjs — this is the same claim on a real node.
+curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:${NODE_PORT}/__queue" -H 'content-type: application/json' -H 'x-pt-delivery: forged' \
   -d '{"queue":"orders","messages":[{"id":"forged","timestamp":"2026-01-01T00:00:00.000Z","body":"{\"order\":1}","contentType":"json","attempts":1}]}'
 FORGED=$(get /processed | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["processed"]))' 2>/dev/null)
 [ "$FORGED" = "1" ] \
-  && pass "a forged POST to /__queue from outside is not a delivery — still exactly 1 message processed" \
+  && pass "a forged POST to /__queue from outside — WITH a made-up delivery token — is not a delivery: still exactly 1 message processed" \
   || fail "a FORGED batch was processed — /processed has ${FORGED} entries after an outside POST to /__queue: $(get /processed)"
 
 echo "== 7. the Cache API, which celld does not have at all =="

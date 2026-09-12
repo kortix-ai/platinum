@@ -388,13 +388,17 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	}
 	errs := make(chan ferr, 2)
 	pending := 0
+	var rootfsStats, memoryStats cas.MaterializeStats
 
 	if refs.HasRootfs() {
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.MaterializePinnedFrom(ctx, refsBucket(refs), sandboxID+":rootfs", refs.RootfsManifestKey,
-				filepath.Join(jailDir, "rootfs.ext4"), refs.RootfsSizeBytes, rootfsManifestSHA)
+			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
+				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
+				RootfsPath: filepath.Join(jailDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
+				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
+			})
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
 		}()
 	}
@@ -402,8 +406,11 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.MaterializePinnedFrom(ctx, refsBucket(refs), sandboxID+":memory", refs.MemManifestKey,
-				filepath.Join(snapDir, "memory-ranges"), refs.MemSizeBytes, memoryManifestSHA)
+			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
+				Bucket: refsBucket(refs), TemplateID: sandboxID + ":memory", ManifestS3Key: refs.MemManifestKey,
+				RootfsPath: filepath.Join(snapDir, "memory-ranges"), ExpectedSize: refs.MemSizeBytes,
+				ManifestSHA256: memoryManifestSHA, Stats: &memoryStats,
+			})
 			materializeMS := time.Since(phaseAt).Milliseconds()
 			var prefaultMS int64
 			if err == nil {
@@ -428,9 +435,16 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	}
 	var firstErr *ferr
 	for i := 0; i < pending; i++ {
+		// The <-errs receive is the happens-before edge for rootfsStats /
+		// memoryStats: each goroutine above finishes its MaterializeWith call
+		// (which fills in its stats out-param) strictly before sending on
+		// errs, so reading the corresponding stats value here is race-free.
 		fe := <-errs
 		timing.setPhaseMS(fe.name+"_materialize", time.Duration(fe.materializeMS)*time.Millisecond)
-		if fe.name == "memory" {
+		if fe.name == "rootfs" {
+			timing.setTierStats("rootfs", &rootfsStats)
+		} else {
+			timing.setTierStats("memory", &memoryStats)
 			timing.setPhaseMS("memory_pagecache_warm", time.Duration(fe.prefaultMS)*time.Millisecond)
 		}
 		if fe.err != nil && firstErr == nil {

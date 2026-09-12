@@ -78,9 +78,12 @@ test('neither drawer keeps an editable mount-path or subpath control', () => {
   expect(attachDrawer).not.toMatch(/setSubpath|\[subpath,|>subpath<|'subpath'/);
 });
 
-test('size, inode quota, sandbox selection, modes, partial retry, and durable identity remain wired', () => {
+test('size, default inode quota, sandbox selection, modes, partial retry, and durable identity remain wired', () => {
   expect(createDrawer).toContain('size_gb: Number(size)');
-  expect(createDrawer).toContain('inode_quota: Number(inodeQuota)');
+  // The inode quota is no longer an editable field — it is a fixed default
+  // sent for every JuiceFS create, so advanced/server-side behaviour is
+  // unchanged even though the customer-facing control is gone.
+  expect(createDrawer).toContain('inode_quota: DEFAULT_JUICEFS_INODE_QUOTA');
   expect(createDrawer).toContain('sandbox_id: t.id');
   expect(createDrawer).toContain('mode: t.mode');
   expect(createDrawer).toContain('setCreatedVolume(r)');

@@ -60,10 +60,15 @@ export const KEY_SETS = { PASSTHROUGH, TRANSLATED, UNSUPPORTED };
 export function translate(input, options = {}) {
   const src = { ...input };
   const warnings = [];
-  // The token is how a queue delivery proves it came from the store and not
-  // from a client that found the /__queue route. New per translation; only the
-  // deployment's own env ever holds it.
-  const manifest = { kv: [], r2: [], queues: { producers: [], consumers: [] }, token: crypto.randomUUID() };
+  // NOTHING RANDOM RIDES HERE. This manifest is a version's config, and the
+  // platform identifies a version by its bundle: an unchanged bundle re-uploaded
+  // with a different manifest is refused (409 version_manifest_conflict). Until
+  // 2026-09-05 a fresh crypto.randomUUID() delivery token landed in every
+  // translation, so the SECOND deploy of unchanged code always failed. The queue
+  // delivery token is derived at runtime from the deployment's storage secret
+  // instead (queue.js deliveryToken); a `token` here is honoured only as the
+  // explicit fallback for a node without one.
+  const manifest = { kv: [], r2: [], queues: { producers: [], consumers: [] } };
 
   const config = {};
   for (const [k, v] of Object.entries(src)) {
@@ -106,6 +111,8 @@ export function translate(input, options = {}) {
       maxBatchSize: c.max_batch_size ?? 10,
       maxBatchTimeout: c.max_batch_timeout ?? 5,
       maxRetries: c.max_retries ?? 3,
+      // Cloudflare's default wait before a retried message is visible again.
+      retryDelaySeconds: c.retry_delay ?? 0,
       deadLetterQueue: c.dead_letter_queue,
     });
   }

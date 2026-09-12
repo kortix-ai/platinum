@@ -7,6 +7,7 @@
 // Implementation: vanilla React.createElement (no JSX) so the diff against the
 // original is line-for-line readable. Convert to JSX during the redesign pass.
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -176,6 +177,8 @@ export function SpawnSandboxModal({
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
   const [runtime, setRuntime] = useState<string>('microvm');
+  // A cell's Worker: its folder under the org prefix (workers/<name>). Only meaningful for runtime 'cell'.
+  const [worker, setWorker] = useState<string>('');
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
@@ -236,7 +239,7 @@ export function SpawnSandboxModal({
 
   // This modal stays mounted while the caller's `templates` fetch is still in
   // flight, so `tpl` can initialize to '' (no ready templates yet) and then
-  // stay '' forever — the <select value=""> shows the first option (looks
+  // stay '' forever — the original native select showed the first option (looked
   // picked) while state is empty, which keeps the submit button disabled
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
@@ -360,6 +363,7 @@ export function SpawnSandboxModal({
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
+        ...(runtime === 'cell' && worker.trim() ? { worker: worker.trim() } : {}),
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
@@ -473,7 +477,7 @@ export function SpawnSandboxModal({
       // ── 1. Template ──────────────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Template'),
-        h('select', {
+        h(PlatinumSelect, {
           value: tpl,
           onChange: (e: any) => setTpl(e.target.value),
           disabled: ready.length === 0,
@@ -496,7 +500,7 @@ export function SpawnSandboxModal({
       // the title so the reason is one hover away.
       (runtimes && runtimes.length > 1) ? h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Runtime'),
-        h('select', {
+        h(PlatinumSelect, {
           value: runtime,
           onChange: (e: any) => setRuntime(e.target.value),
           className: fieldCls,
@@ -505,6 +509,16 @@ export function SpawnSandboxModal({
           runtimes.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
             (r.label || r.key) + (r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
         ),
+      ) : null,
+      // ── 1c. Worker — only for a cell: the folder it boots from ───────────
+      runtime === 'cell' ? h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Worker'),
+        h('input', {
+          value: worker, onChange: (e: any) => setWorker(e.target.value),
+          placeholder: 'pi-agent — one plain segment, [a-z0-9-]', spellCheck: false,
+          className: fieldCls,
+          title: 'The Worker this cell serves: its own deploy/, cells/ and fleet/ under workers/<name>. Empty = the org root (one Worker per org).',
+        }),
       ) : null,
 
       // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same
@@ -657,7 +671,7 @@ export function SpawnSandboxModal({
               attachment && h('div', { className: 'grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_72px] gap-1.5 px-3 pb-3 pt-1' },
                 h('input', { value: attachment.mountPath, onChange: (e: any) => updateSharedAttachment(v.id, { mountPath: e.target.value }), placeholder: '/mnt/project', className: fieldCls + ' font-mono', 'aria-label': `mount path for ${v.name || v.id}` }),
                 h('input', { value: attachment.subpath, onChange: (e: any) => updateSharedAttachment(v.id, { subpath: e.target.value }), placeholder: 'subpath (optional)', className: fieldCls + ' font-mono', 'aria-label': `subpath for ${v.name || v.id}` }),
-                h('select', { value: attachment.mode, onChange: (e: any) => updateSharedAttachment(v.id, { mode: e.target.value as 'rw' | 'ro' }), className: fieldCls, 'aria-label': `mode for ${v.name || v.id}` },
+                h(PlatinumSelect, { value: attachment.mode, onChange: (e: any) => updateSharedAttachment(v.id, { mode: e.target.value as 'rw' | 'ro' }), className: fieldCls, 'aria-label': `mode for ${v.name || v.id}` },
                   h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only')),
               ),
             );
@@ -709,7 +723,7 @@ export function SpawnSandboxModal({
                   'aria-label': `alias for ${s.name}`,
                   className: fieldCls + ' font-mono flex-1 h-8',
                 }),
-                hdrs.length > 1 && h('select', {
+                hdrs.length > 1 && h(PlatinumSelect, {
                   value: sel.header || hdrs[0],
                   onChange: (e: any) => updateSecret(s.id, 'header', e.target.value),
                   'aria-label': `header for ${s.name}`,

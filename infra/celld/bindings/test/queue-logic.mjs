@@ -15,7 +15,7 @@
 // section that ran and produced nothing; it cannot catch an exit partway
 // through, because that skips the tail. This is the other half, and the shell
 // suites already declared it — the .mjs ones did not.
-// EXPECTED_PASSES=60
+// EXPECTED_PASSES=71   // +1 on 2026-09-05: a WRONG delivery token is not a delivery (the count guard caught the drift first — INCOMPLETE: 71 of 70)
 
 import { DELIVERY_HEADER, handleQueueDelivery, queueProducer } from "../queue.js";
 import { MANIFEST_VAR } from "../wrangler.js";
@@ -163,12 +163,18 @@ consumer = async (batch) => {
 const t2 = Date.now() + 2e6;
 await Q.send({ n: "slow" });
 const first = deliver(t2);                     // still inside the consumer
-const second = await deliver(t2 + 1);
+// RACED, NOT AWAITED BARE. Without the lease, the second delivery hands the
+// same batch to the consumer that is still hanging on attempt 1, and this
+// await never returns — the suite hangs instead of failing (measured under
+// exactly that mutant, 2026-09-05: 27 claims, then silence). A delivery that
+// has not answered in 5 s is the failure, stated as one.
+const bounded = (p, ms = 5000) => Promise.race([p, new Promise((r) => setTimeout(() => r({ timedOut: ms }), ms))]);
+const second = await bounded(deliver(t2 + 1));
 check("a batch still in the consumer's hands is not handed out again",
-  second.delivered === 0 && seen.length === 1, JSON.stringify({ second, seen }));
-const third = await deliver(t2 + 60_001);
+  !second.timedOut && second.delivered === 0 && seen.length === 1, JSON.stringify({ second, seen }));
+const third = await bounded(deliver(t2 + 60_001));
 check("and IS handed out again once its lease expires, as attempt 2 — a hung consumer is a crash, not a hold",
-  third.delivered === 1 && seen.length === 2 && seen[1][0] === 2, JSON.stringify({ third, seen }));
+  !third.timedOut && third.delivered === 1 && seen.length === 2 && seen[1][0] === 2, JSON.stringify({ third, seen }));
 release(); await first;
 check("the late ack from attempt 1 neither duplicates nor resurrects the message",
   (await peek()).depth === 0 && seen.length === 2, JSON.stringify(await peek()));
@@ -254,11 +260,42 @@ check('an unknown contentType is rejected', /Unsupported contentType/.test(await
     () => {}, env, {});
   check("a POST at /__queue WITHOUT the delivery token is not a delivery — an outsider cannot invent a batch",
     forged === null, String(forged?.constructor?.name ?? forged));
+  // PRESENCE IS NOT PROOF. The claim above passes a guard that merely checks
+  // the header EXISTS; only a wrong value tells the two apart. Hand-mutated
+  // 2026-09-05 to `!req.headers.get(DELIVERY_HEADER)`: the only claim that
+  // failed was the secret-derivation one below (it happens to send a stale
+  // value), and the e2e on a real node stayed green because its forged POST
+  // carried no header at all. This names the property; the e2e now forges one.
+  const wrongToken = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "not-the-token" },
+      body: JSON.stringify({ queue: "q", messages: [] }) }),
+    () => {}, env, {});
+  check("a POST at /__queue with a WRONG delivery token is not a delivery either — the value is checked, not the header's presence",
+    wrongToken === null, String(wrongToken?.constructor?.name ?? wrongToken));
   const isDelivery = await handleQueueDelivery(
     new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "unit-token" },
       body: JSON.stringify({ queue: "q", messages: [] }) }),
     () => {}, env, {});
   check("and answers one that carries it", isDelivery instanceof Response, String(isDelivery?.constructor?.name));
+
+  // ON THE PLATFORM the token is DERIVED from the storage secret the cell was
+  // handed, not read from the manifest: a rebuild cannot change it, and no
+  // manifest — which any version of the bundle can read — carries it.
+  const { deliveryToken } = await import("../queue.js");
+  const secretEnv = { PT_S3_SECRET_ACCESS_KEY: "s3cret-of-this-deployment", [MANIFEST_VAR]: JSON.stringify({ token: "unit-token" }) };
+  const derived = await deliveryToken(secretEnv);
+  check("with a platform secret in the env the token is derived from it — 64 hex, not the manifest's",
+    /^[0-9a-f]{64}$/.test(derived ?? "") && derived !== "unit-token", String(derived));
+  check("and it is a pure function of the secret (a rebuild, a new manifest, cannot move it)",
+    derived === await deliveryToken({ PT_S3_SECRET_ACCESS_KEY: "s3cret-of-this-deployment" }));
+  const withManifestToken = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: "unit-token" },
+      body: JSON.stringify({ queue: "q", messages: [] }) }), () => {}, secretEnv, {});
+  check("a delivery signed with the manifest's token is NOT accepted once a secret is present", withManifestToken === null);
+  const withDerived = await handleQueueDelivery(
+    new Request("http://w/__queue", { method: "POST", headers: { "content-type": "application/json", [DELIVERY_HEADER]: derived },
+      body: JSON.stringify({ queue: "q", messages: [] }) }), () => {}, secretEnv, {});
+  check("and one signed with the derived token is", withDerived instanceof Response);
 }
 
 // ── the alarm is what makes it durable ──────────────────────────────────────
@@ -272,6 +309,45 @@ check("sending arms an alarm", store().alarmAt !== null, String(store().alarmAt)
 await nsWithSelf.settle();
 check("and the alarm alone delivers the message", seen.includes("via-alarm"), JSON.stringify(seen));
 check("leaving the queue empty", (await peek()).depth === 0);
+
+// ── the consumer's retry_delay ──────────────────────────────────────────────
+// Cloudflare's `retry_delay` is the default wait before a retried message is
+// visible again: for a consumer that throws, and for retry() called with no
+// delaySeconds. Without it a broken consumer is re-run in a hot loop until
+// max_retries burns the message. Before 2026-09-04 the translator dropped the
+// key and the store read `outcome.retryDelaySeconds`, which nothing set.
+{
+  const Qd = queueProducer(nsWithSelf, "slow-retry", { maxBatchSize: 10, maxRetries: 10, retryDelaySeconds: 30 });
+  const sd = () => nsWithSelf.get(nsWithSelf.idFromName("queue:slow-retry"));
+  const post = (path, b) => sd().fetch(`http://queue${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+  const dl = async (now) => await (await post("/deliver", { now })).json();
+  const pk = async () => await (await post("/peek", {})).json();
+  let calls = 0;
+  consumer = async () => { calls++; throw new Error("still broken"); };
+  await Qd.send({ n: 1 });
+  const T = Date.now() + 1_000;                           // after the send, so the row is due at T
+  await dl(T);
+  check("a consumer that throws is not re-run at once when retry_delay is set — a deliver 29s later finds nothing due",
+    (await dl(T + 29_000)).delivered === 0 && calls === 1, `calls=${calls}`);
+  await dl(T + 30_000);
+  check("and one at 30s does — attempt 2 arrives after the configured delay, not before it",
+    calls === 2 && (await pk()).messages[0]?.attempts === 2, `calls=${calls} ${JSON.stringify((await pk()).messages)}`);
+  consumer = async (b) => { b.messages[0].retry(); };
+  await dl(T + 60_000);                                   // attempt 3, retried with no delay of its own
+  check("retry() without delaySeconds waits the consumer's retry_delay too — an omitted delay is not a zero delay",
+    (await dl(T + 89_000)).delivered === 0 && (await dl(T + 90_000)).delivered === 1);
+  consumer = async (b) => { b.retryAll(); };
+  await dl(T + 120_000);                                  // attempt 5, the whole batch retried with no delay of its own
+  check("retryAll() without delaySeconds waits the consumer's retry_delay too — the batch-level call has the same default as the per-message one",
+    (await dl(T + 149_000)).delivered === 0 && (await dl(T + 150_000)).delivered === 1);
+  consumer = async (b) => { b.messages[0].retry({ delaySeconds: 0 }); };
+  await dl(T + 180_000);                                  // attempt 7, retried with an EXPLICIT zero
+  check("while an explicit delaySeconds of 0 is honoured over the default — zero is a choice, not an omission",
+    (await dl(T + 180_000)).delivered === 1);
+  consumer = async (b) => b.ackAll();
+  await dl(T + 180_000);
+  check("and acking drains it", (await pk()).depth === 0, JSON.stringify(await pk()));
+}
 
 // ── when the store, or the wiring to the consumer, is not there ─────────────
 {
