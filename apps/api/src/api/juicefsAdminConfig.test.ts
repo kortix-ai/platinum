@@ -69,3 +69,26 @@ describe('JuiceFS admin configuration merges', () => {
     expect(juicefsDevelopmentEnvironment({})).toBe(false);
   });
 });
+
+// A 'mismatched' verdict has to be diffable.
+//
+// The fingerprint is a digest over fifteen framed fields, several of which are
+// per-host operator settings (the cache size, the metadata role and host, the
+// mount root). When two of them disagree the host is silently unschedulable for
+// shared volumes: its own configuration is valid and self-consistent, so it
+// logs nothing, and the control plane's scheduling gate is a SQL equality that
+// simply fails to match. Until this projection returned both values, an
+// operator could learn THAT a host disagreed and had no way to learn with what.
+describe('JuiceFS admin fleet projection', () => {
+  test('the audit route returns both sides of the fingerprint comparison', async () => {
+    const source = await Bun.file(new URL('./admin.ts', import.meta.url)).text();
+    // The per-host value, beside its verdict.
+    expect(source).toContain('juicefs_config_fingerprint: typeof host.juicefs_config_fingerprint');
+    // ...and what it is compared against, not merely whether one was recorded.
+    expect(source).toContain('expected_config_fingerprint: expectedFingerprint ?? null');
+    expect(source).toContain('expected_fingerprint_recorded: Boolean(expectedFingerprint)');
+    // The comparison itself still decides the verdict; the two values above are
+    // reported, never re-derived in the projection.
+    expect(source).toContain("host.juicefs_config_fingerprint !== expectedFingerprint) compatibility = 'mismatched'");
+  });
+});
