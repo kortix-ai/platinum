@@ -2756,6 +2756,11 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         } else {
           await tx.update(volumes).set({ juicefsUsageOperationId: null })
             .where(and(eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.juicefsUsageOperationId, row.id)));
+          // Do NOT stamp usage_reconciled_at here: it is public and means "last
+          // completed reconciliation". Back the next attempt off in process
+          // instead, so a volume that cannot be sampled stops re-dispatching
+          // every 10 seconds for ever.
+          deferJuicefsUsageSample(row.volume_id);
           await finish('failed', done ? 'invalid JuiceFS usage result' : failure, null);
         }
         return;
@@ -3032,6 +3037,79 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
  * nothing, avoiding hidden background filesystem work when the feature is
  * off.
  */
+/**
+ * How often ONE JuiceFS volume is sampled, and how many samples may be
+ * dispatched per reconciler cycle.
+ *
+ * Usage sampling is one host command per volume, and the command queue is
+ * PER HOST — so this path's cost scales linearly with the number of volumes an
+ * organization holds, and it saturates the queue long before the filesystem
+ * notices. Measured on a tenant holding ~155 volumes: 141 `volume.juicefs_usage`
+ * commands in 3.3 minutes (~43/min) against 29 `volume.juicefs_delete` in the
+ * same window, and deletes through the public API crawled at 6.0/min.
+ *
+ * The fixed 15-minute interval was the whole policy, so the rate was whatever
+ * the volume count made it. Bound the RATE instead and let the interval follow:
+ *
+ *   interval = max(15 min, ceil(volumes / JUICEFS_USAGE_SAMPLES_PER_MINUTE))
+ *
+ * which holds the steady-state dispatch at the budget regardless of scale:
+ *
+ *   volumes | interval        | commands/min
+ *       100 | 17 min          | 5.9
+ *     1,000 | 2 h 47 min      | 6.0
+ *    10,000 | 27 h 47 min     | 6.0
+ *
+ * State the cost of that plainly: the RATE is fixed, so the STALENESS is what
+ * grows, and past roughly a thousand volumes a 27-hour-old sample is not
+ * evidence anybody should price from. The fix at that scale is a batched
+ * sample — one command covering many volumes — which needs the host wire and
+ * the per-volume operation fence to change together, and is deliberately not
+ * folded into this change. Until then this bounds the damage instead of
+ * letting one large tenant crowd deletes and attaches off its host's queue.
+ */
+export const JUICEFS_USAGE_SAMPLES_PER_MINUTE = 6;
+export const JUICEFS_USAGE_MIN_INTERVAL_MINUTES = 15;
+/** Reconciler cycles per minute (cycle=10s), i.e. how the budget is spread. */
+const JUICEFS_USAGE_CYCLES_PER_MINUTE = 6;
+
+export function juicefsUsageSamplingPlan(volumeCount: number): { intervalMinutes: number; perCycleLimit: number } {
+  const volumes = Number.isFinite(volumeCount) && volumeCount > 0 ? Math.floor(volumeCount) : 0;
+  return {
+    intervalMinutes: Math.max(JUICEFS_USAGE_MIN_INTERVAL_MINUTES, Math.ceil(volumes / JUICEFS_USAGE_SAMPLES_PER_MINUTE)),
+    perCycleLimit: Math.max(1, Math.ceil(JUICEFS_USAGE_SAMPLES_PER_MINUTE / JUICEFS_USAGE_CYCLES_PER_MINUTE)),
+  };
+}
+
+/**
+ * A sample that FAILED must not be re-dispatched on the next 10-second cycle.
+ *
+ * The failure path clears juicefsUsageOperationId and deliberately leaves
+ * usage_reconciled_at alone — it is a public field meaning "last COMPLETED
+ * reconciliation" and must not be stamped by a failure. That left a volume
+ * whose sample keeps failing eligible again immediately, for ever, which is the
+ * multiplier that turned a steady ~10/min into the 43/min that was measured.
+ *
+ * In-process, so a control-plane restart costs at most one extra attempt per
+ * volume. This is rate control, not a fence: correctness never depends on it.
+ */
+const juicefsUsageDeferredUntil = new Map<string, number>();
+const JUICEFS_USAGE_FAILURE_BACKOFF_MS = 15 * 60_000;
+
+export function deferJuicefsUsageSample(volumeId: string, nowMs = Date.now()): void {
+  juicefsUsageDeferredUntil.set(volumeId, nowMs + JUICEFS_USAGE_FAILURE_BACKOFF_MS);
+}
+
+export function juicefsUsageSampleDeferred(volumeId: string, nowMs = Date.now()): boolean {
+  const until = juicefsUsageDeferredUntil.get(volumeId);
+  if (until === undefined) return false;
+  if (until <= nowMs) { juicefsUsageDeferredUntil.delete(volumeId); return false; }
+  return true;
+}
+
+/** Test-only: clear the in-process usage backoff. */
+export function __resetJuicefsUsageBackoff(): void { juicefsUsageDeferredUntil.clear(); }
+
 export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number> {
   const fingerprint = await readyJuicefsConfigFingerprint();
   if (!fingerprint) return 0;
@@ -3039,22 +3117,29 @@ export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number
     eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(fingerprint),
   )).orderBy(sql`${hosts.lastHeartbeat} DESC`).limit(1);
   if (!selectedHost || !hostSupportsJuicefs(selectedHost, fingerprint)) return 0;
+  const [sampled] = await db.execute(sql`
+    SELECT count(*)::int AS count FROM ${volumes}
+     WHERE driver = 'juicefs' AND state = 'available' AND deleted_at IS NULL
+  `) as unknown as Array<{ count: number }>;
+  const plan = juicefsUsageSamplingPlan(Number(sampled?.count ?? 0));
+  const staleBefore = new Date(Date.now() - plan.intervalMinutes * 60_000);
   const candidates = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'juicefs'), eq(volumes.state, 'available'), isNull(volumes.deletedAt),
     isNull(volumes.juicefsUsageOperationId),
-    sql`(${volumes.usageReconciledAt} IS NULL OR ${volumes.usageReconciledAt} < NOW() - INTERVAL '15 minutes')`,
-  )).orderBy(volumes.usageReconciledAt).limit(Math.min(Math.max(limit, 0), 50));
+    sql`(${volumes.usageReconciledAt} IS NULL OR ${volumes.usageReconciledAt} < ${staleBefore})`,
+  )).orderBy(volumes.usageReconciledAt).limit(Math.min(Math.max(limit, 0), plan.perCycleLimit));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
   for (const candidate of candidates) {
     if (!juicefsBillingEvidenceEnabled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
+    if (juicefsUsageSampleDeferred(candidate.id)) continue;
     const hostId = await db.transaction(async (tx) => {
       await lockJuicefsVolumeOrgInTransaction(tx, candidate.orgId);
       const [volume] = await tx.select().from(volumes).where(and(eq(volumes.id, candidate.id), eq(volumes.orgId, candidate.orgId))).limit(1).for('update');
       if (!volume || volume.driver !== 'juicefs' || volume.state !== 'available' || volume.deletedAt || volume.deletionStartedAt
         || volume.snapshottingAt || volume.writeLocked || volume.juicefsResizeOperationId
         || volume.storageConfigFingerprint !== fingerprint || volume.juicefsUsageOperationId || !volume.inodeQuota
-        || (volume.usageReconciledAt && volume.usageReconciledAt > new Date(Date.now() - 15 * 60_000))) return null;
+        || (volume.usageReconciledAt && volume.usageReconciledAt > staleBefore)) return null;
       const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
         or(eq(juicefsVolumeOperations.volumeId, volume.id), eq(juicefsVolumeOperations.targetVolumeId, volume.id)),
         inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
