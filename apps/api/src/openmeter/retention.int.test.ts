@@ -64,10 +64,10 @@ async function bulk(orgId: string, n: number, ageDays: number) {
   const tag = `${ID}_${seq++}`;
   await pg`INSERT INTO billing_usage_outbox (id, schema_version, meter, org_id, sandbox_id, user_id,
       usage_ts, quantity, unit, settlement_ref, settlement_from, settlement_to, payload, state, delivered_at)
-    SELECT 'ob_' || ${tag} || '_' || g, 1, 'requests', ${orgId}, 'sbx', NULL,
+    SELECT 'ob_' || ${tag}::text || '_' || g, 1, 'requests', ${orgId}, 'sbx', NULL,
            date_trunc('hour', ${new Date(NOW - ageDays * DAY).toISOString()}::timestamptz), 1, 'request',
-           'ref_' || ${tag} || '_' || g, 0, 1,
-           jsonb_build_object('id', 'ob_' || ${tag} || '_' || g,
+           'ref_' || ${tag}::text || '_' || g, 0, 1,
+           jsonb_build_object('id', 'ob_' || ${tag}::text || '_' || g,
                               'data', jsonb_build_object('quantity', 1)),
            'delivered', ${new Date(NOW - ageDays * DAY).toISOString()}::timestamptz
       FROM generate_series(1, ${n}) g`;
