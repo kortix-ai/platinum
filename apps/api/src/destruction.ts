@@ -113,6 +113,14 @@ export const DESTROY_SITES = {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',
   },
+  'cell-backend-destroy': {
+    file: 'backends/cell.ts', sites: 1, safety: 'user-requested',
+    why: 'SandboxBackend.destroy() for the cell runtime — the interface method a delete route calls, '
+       + 'so it inherits that route\'s justification and adds none of its own. UNREACHABLE TODAY: nothing '
+       + 'dispatches through BACKENDS yet and RUNTIMES.cell.status is still planned, so no cell row can exist '
+       + 'to destroy. Registered anyway rather than left out, because a destructive call site with no caller '
+       + 'is exactly the one that acquires a caller without anyone rereading it.',
+  },
 
   // ── SAFE: never a customer row ────────────────────────────────────────────
   'probation-probe-teardown': {
@@ -156,6 +164,22 @@ export const DESTROY_SITES = {
   'local-volume-lease-release': {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: "The SQL reads an already-terminal sandbox state but writes only the Local Volume row, releasing its exclusive lease after the sandbox is deleted.",
+  },
+  'juicefs-git-workspace-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones an isolated JuiceFS Git workspace row; it never changes a sandbox row.',
+  },
+  'juicefs-git-project-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones an isolated JuiceFS Git project row only after its canonical bare repository and quota are proven absent.',
+  },
+  'juicefs-snapshot-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones a JuiceFS snapshot generation row; it is not a sandbox lifecycle write.',
+  },
+  'juicefs-volume-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
   },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',

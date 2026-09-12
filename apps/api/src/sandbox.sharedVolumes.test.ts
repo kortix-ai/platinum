@@ -62,10 +62,11 @@ test('successful CH-graph lifecycle completions rearm only their prior Shared ge
 });
 
 test('shared attachment listing is available independently of legacy attached_to', () => {
-  const list = volumes.slice(volumes.indexOf(".get('/:id/attachments'"), volumes.indexOf(".get('/:id',"));
+  const start = volumes.indexOf(".get('/:id/attachments'");
+  const list = volumes.slice(start, volumes.indexOf(".get('/:id',", start));
   expect(list).toContain('volumeAttachments');
   expect(list).toContain('include_detached');
-  expect(list).toContain('sharedVolumesEnabled(v.orgId');
+  expect(list).toContain('volumeReadableForOrg(v, auth.role === \'admin\')');
   expect(volumes).toContain('activeAttachmentCount');
   expect(volumes).toContain('a.detached_at IS NULL');
 });

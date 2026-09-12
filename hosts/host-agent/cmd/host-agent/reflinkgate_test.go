@@ -27,6 +27,7 @@ package main
 //    time). The tail is a number.
 
 import (
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -95,9 +96,14 @@ func TestWaitersAreServedInArrivalOrder(t *testing.T) {
 				t.Fatalf("round %d: waiter %d never got a slot", round, want)
 			}
 		}
-		if in, bg, fgw := g.stats(); in != 0 || bg != 0 || fgw != 0 {
-			t.Fatalf("round %d: gate not empty afterwards: inUse=%d bgInUse=%d fgWaiting=%d", round, in, bg, fgw)
-		}
+		// Each waiter signals `served` BEFORE it releases, so the instant the last
+		// signal lands the slot can still be in use. Wait for that release rather
+		// than reading the counters at once: read at once, 2 of 300 local runs and
+		// one CI run failed here with inUse=1 — the gate was fine, the test raced it.
+		awaitGate(t, fmt.Sprintf("round %d: gate not empty afterwards", round), func() bool {
+			in, bg, fgw := g.stats()
+			return in == 0 && bg == 0 && fgw == 0
+		})
 	}
 }
 

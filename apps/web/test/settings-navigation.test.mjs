@@ -7,14 +7,14 @@ const source = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.ur
 // The point of these guards is not the tab strip itself — it is that making
 // Settings navigable did not quietly drop a section or a config key on the way.
 
-test('Settings still renders all three sections, none dropped by the tab split', () => {
-  for (const view of ['SharedVolumeLimitsView', 'LocalVolumeLimitsView', 'ConfigView']) {
+test('Settings still renders all storage sections plus runtime config', () => {
+  for (const view of ['SharedVolumeLimitsView', 'LocalVolumeLimitsView', 'JuicefsAdminView', 'ConfigView']) {
     assert.match(source, new RegExp(`\\$\\{${view}\\}`), `${view} is no longer rendered by the settings page`);
   }
 });
 
 test('every Settings sub-tab has a branch that renders something', () => {
-  const subs = ['shared-volumes', 'local-volumes', 'runtime'];
+  const subs = ['shared-volumes', 'local-volumes', 'juicefs-volumes', 'runtime'];
   for (const id of subs) {
     assert.match(source, new RegExp(`id: '${id}'`), `sub-tab ${id} is missing from SETTINGS_SUBS`);
     assert.match(source, new RegExp(`current === '${id}'`), `sub-tab ${id} renders nothing`);
@@ -29,13 +29,14 @@ test('Settings sub-tabs are registered in NAV so the hash deep-links them', () =
 });
 
 test('runtime config is the first tab, and the default matches it', () => {
-  // Fixed window forward from the declaration: `const current =` also appears
-  // earlier in the file, so an indexOf-to-indexOf slice runs backwards and
-  // silently matches nothing.
+  // Bound the slice at this declaration's close. `const current =` also
+  // appears earlier in the file, while a fixed character window starts
+  // matching the following NAV as settings descriptors grow.
   const start = source.indexOf('const SETTINGS_SUBS');
-  const subs = source.slice(start, start + 420);
+  const end = source.indexOf('\n];', start) + 3;
+  const subs = source.slice(start, end);
   const order = [...subs.matchAll(/id: '([a-z-]+)'/g)].map((m) => m[1]);
-  assert.deepEqual(order, ['runtime', 'shared-volumes', 'local-volumes']);
+  assert.deepEqual(order, ['runtime', 'shared-volumes', 'local-volumes', 'juicefs-volumes']);
   // Landing on #settings must open the tab the strip marks active.
   assert.match(source, /\?\? SETTINGS_SUBS\[0\]\.id/);
   const nav = source.slice(source.indexOf("id: 'settings'"), source.indexOf("id: 'settings'") + 400);

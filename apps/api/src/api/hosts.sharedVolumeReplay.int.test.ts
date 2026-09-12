@@ -177,6 +177,24 @@ dbTest('successful graph rebuild rearms prior Shared rows but not a concurrent h
   expect(byId.get(concurrentId)?.attached_at).not.toBeNull();
 });
 
+dbTest('periodic backup completion preserves the JuiceFS driver discriminator', async () => {
+  const sandboxId = await sandbox(hostA);
+  const commandId = unique('cmd_backup_juicefs_driver');
+  const manifest = [{
+    volumeId: unique('vol_backup_juicefs'), type: 'shared', driver: 'juicefs',
+    mountPath: '/mnt/juicefs', subpath: 'workspace', mode: 'rw',
+  }];
+  await pg!`
+    INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, max_attempts)
+    VALUES (${commandId}, ${hostA}, ${sandboxId}, 'sandbox.backup',
+      ${pg!.json({ sandboxId, volumeAttachmentManifest: manifest })}, 'in_progress', NOW(), 1)`;
+
+  const response = await complete(hostA, { commandId, status: 'done', result: { s3Key: 'backups/test.tar' } });
+  expect(response.status).toBe(200);
+  const [row] = await pg!`SELECT backup_volume_attachment_manifest FROM sandboxes WHERE id = ${sandboxId}`;
+  expect(row.backup_volume_attachment_manifest).toEqual(manifest);
+});
+
 dbTest('shared command visibility outlives the 60 second HTTP wait', async () => {
   const sandboxId = await sandbox(hostA);
   for (const op of ['volume.shared_attach', 'volume.shared_detach'] as const) {

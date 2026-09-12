@@ -7,13 +7,22 @@ test('gated Shared Volumes are hidden from discovery but delete remains explicit
   const list = volumes.slice(volumes.indexOf(".get('/',"), volumes.indexOf(".get('/:id/attachments'"));
   const detail = volumes.slice(volumes.indexOf(".get('/:id',"), volumes.indexOf(".patch('/:id'"));
   const remove = volumes.slice(volumes.indexOf(".delete('/:id'"));
-  expect(list).toContain("row.type !== 'shared' || sharedVolumesEnabled(row.orgId");
-  expect(detail).toContain("v.type === 'shared' && !sharedVolumesEnabled(v.orgId");
+  // Driver-aware discovery keeps the original object-FUSE gate while making
+  // the default-off JuiceFS gate independently enforceable.
+  expect(list).toContain('volumeReadableForOrg(row, auth.role === \'admin\')');
+  expect(detail).toContain('volumeReadableForOrg(v, auth.role === \'admin\')');
   expect(remove).not.toContain("sharedVolumesEnabled(v.orgId");
 });
 
 test('gated-off reattach is denied before placement and rechecked while locked', () => {
-  const helpers = sandboxes.slice(sandboxes.indexOf('async function sharedReattachPlans'), sandboxes.indexOf('function volumePolicyResponse'));
-  expect(helpers.match(/if \(!sharedVolumesEnabled\(orgId, false\)\)/g)).toHaveLength(2);
-  expect(helpers).toContain("new VolumePolicyError('shared_volumes_disabled'");
+  const start = sandboxes.indexOf('async function sharedReattachPlans');
+  const lockedStart = sandboxes.indexOf('async function lockedSharedReattachPlans', start);
+  const end = sandboxes.indexOf('function volumePolicyResponse', lockedStart);
+  const paths = [sandboxes.slice(start, lockedStart), sandboxes.slice(lockedStart, end)];
+  for (const path of paths) {
+    expect(path).toContain("if (objectFuse.length && !sharedVolumesEnabled(orgId, false))");
+    expect(path).toContain("new VolumePolicyError('shared_volumes_disabled'");
+    expect(path).toContain("if (juicefs.length && !juicefsVolumesEnabled(orgId, false))");
+    expect(path).toContain("new VolumePolicyError('juicefs_volumes_disabled'");
+  }
 });

@@ -74,7 +74,7 @@ export async function rearmAttachedSharedVolumeAttachments(
        AND a.state = 'attached'
        AND a.detached_at IS NULL
        AND s.deleted_at IS NULL
-       AND v.type = 'shared'
+       AND v.driver = 'object_fuse'
        AND v.deleted_at IS NULL
     RETURNING a.id
   `) as Array<{ id: string }>;
@@ -104,7 +104,7 @@ export async function repairLegacySharedVolumeReplayAttachments(
          AND a.host_id IS NOT NULL
          AND a.host_id = s.host_id
          AND s.deleted_at IS NULL
-         AND v.type = 'shared'
+         AND v.driver = 'object_fuse'
          AND v.deleted_at IS NULL
          AND (${options.sandboxId ?? null}::text IS NULL OR a.sandbox_id = ${options.sandboxId ?? null})
        ORDER BY a.updated_at ASC, a.id ASC
@@ -152,7 +152,7 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
        WHERE a.state = 'pending'
          AND a.detached_at IS NULL
          AND a.host_id IS NOT NULL
-         AND v.type = 'shared'
+         AND v.driver = 'object_fuse'
          AND v.deleted_at IS NULL
          AND s.host_id = a.host_id
          AND s.state = 'running'
@@ -281,7 +281,7 @@ export async function moveSharedVolumeAttachmentsToHost(
       JOIN ${volumes} v ON v.id = a.volume_id
      WHERE a.sandbox_id = ${sandboxId}
        AND a.detached_at IS NULL
-       AND v.type = 'shared'
+       AND v.driver = 'object_fuse'
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
   `) as Array<{ id: string; state: string; mode: 'ro' | 'rw'; snapshotting_at: Date | null; storage_config_fingerprint: string | null }>;
@@ -321,21 +321,27 @@ export async function moveSharedVolumeAttachmentsToHost(
   return ids;
 }
 
+/**
+ * Historical name retained for callers. The manifest is the complete
+ * guest-visible shared attachment set, partitioned by immutable driver; it is
+ * deliberately not an object-FUSE-only projection.
+ */
 export async function sharedVolumeAttachmentManifest(tx: any, sandboxId: string) {
   const rows = await tx.execute(sql`
-    SELECT a.volume_id, a.mount_path, a.subpath, a.mode
+    SELECT a.volume_id, a.mount_path, a.subpath, a.mode, v.driver
       FROM ${volumeAttachments} a
       JOIN ${volumes} v ON v.id = a.volume_id
      WHERE a.sandbox_id = ${sandboxId}
        AND a.detached_at IS NULL
-       AND v.type = 'shared'
+       AND v.driver IN ('object_fuse', 'juicefs')
        AND v.deleted_at IS NULL
      ORDER BY a.mount_path ASC, a.volume_id ASC
      FOR UPDATE OF a
-  `) as Array<{ volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro' }>;
+  `) as Array<{ volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro'; driver: 'object_fuse' | 'juicefs' }>;
   return rows.map((row) => ({
     volumeId: row.volume_id,
     type: 'shared' as const,
+    driver: row.driver,
     mountPath: row.mount_path,
     subpath: row.subpath,
     mode: row.mode,

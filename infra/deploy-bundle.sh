@@ -220,6 +220,16 @@ fi
 # Always reconcile the preserved dependency tree with the committed lockfile.
 # --frozen-lockfile makes package/lock drift fatal; --force repairs stale or
 # incomplete nested dependency layouts instead of trusting node_modules.
+# The sandbox preview edge. Caddy is hand-installed on a CP (DEPLOY.md), and on
+# Development it never had the *.sbx-dev block, so every exposed-port URL was
+# dead. The installer is idempotent, validates before reloading and restores
+# the file on failure; it never fails the deploy, only says what it could not do.
+SBX_DOMAIN=\$(grep -m1 '^PT_SBX_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SBX_DOMAIN" ]; then
+  bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
+else
+  echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
+fi
 echo "▶ installing control-plane dependencies from frozen lockfile"
 (
   cd /opt/platinum/apps/api

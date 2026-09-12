@@ -40,7 +40,10 @@ test('RW policy rejection terminalizes attach work before detaching the authorit
 test('lifecycle replay is Shared-only, stable-id, host-fenced, and legacy repair is bounded', () => {
   expect(dispatcher).toContain('export async function rearmAttachedSharedVolumeAttachments');
   expect(dispatcher).toContain("a.state = 'attached'");
-  expect(dispatcher).toContain("v.type = 'shared'");
+  // Lifecycle replay is deliberately limited to the legacy object-FUSE
+  // driver. JuiceFS has a separately fenced recovery protocol and must not
+  // be rearmed through this dispatcher merely because it is also `shared`.
+  expect(dispatcher).toContain("v.driver = 'object_fuse'");
   expect(dispatcher).toContain('a.host_id = ${options.hostId}');
   expect(dispatcher).toContain('s.host_id = ${options.hostId}');
   expect(dispatcher).toContain('const createdBefore = options.createdBefore.toISOString()');
@@ -98,4 +101,22 @@ test('automatic recovery treats missing historical attachment metadata as unknow
     reconciler.indexOf('function recoveryManifestsEqual'),
   );
   expect(parser).toContain('if (!Array.isArray(value)) return null');
+});
+
+test('periodic backups emit a canonical driver in their persisted attachment manifest', () => {
+  const backup = reconciler.slice(
+    reconciler.indexOf('// 3.6) Continuous backup'),
+    reconciler.indexOf('// 4) Capacity reconciliation'),
+  );
+
+  // The attached relation carries JuiceFS as `shared` just like object-FUSE;
+  // the driver is the discriminator recovery needs to choose the right path.
+  expect(backup).toContain("COALESCE(v.driver, CASE WHEN v.type = 'local' THEN 'local' ELSE 'object_fuse' END) AS driver");
+  // Pre-attachment local volumes use only the historical attached_to column.
+  // Their type is fixed to local, so do not omit the discriminator there either.
+  expect(backup).toContain("SELECT v.id, v.type, 'local' AS driver");
+  expect(backup).toContain("'driver', driver");
+  // The query result, rather than a reconstructed subset, is sent to the host
+  // and later persisted by sandbox.backup completion.
+  expect(backup).toContain('volumeAttachmentManifest: attachmentManifest?.manifest ?? []');
 });

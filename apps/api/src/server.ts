@@ -29,7 +29,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
-import { hostsRoute } from './api/hosts';
+import { hostsRoute, JuicefsHeartbeatMetrics } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
@@ -37,7 +37,8 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
-import { volumesRoute } from './api/volumes';
+import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
+import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
 import { sharedVolumeWriteGatewayMetricSnapshot } from './sharedVolumeWriteGateway';
 import { secretsRoute } from './api/secrets';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
@@ -55,24 +56,29 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
+import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics } from './requestMeter';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
-import { startReconciler } from './reconciler';
+import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
-import { isOverLimit } from './spendLimits';
+import { usageWindow, compactReadFrom } from './usageSource';
+import { isOverLimit, spendGateDiagnostics } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
-import { isUserOverLimit } from './userSpendLimits';
+import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
-import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
+import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
+import { startBoundarySentinel, sentinelReport } from './billingCutover';
+import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -84,10 +90,12 @@ import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import { sharedVolumeS3Cfg } from './sharedVolumeStorage';
 import {
-  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
+  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { tlsAsk } from './tlsAsk';
+import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
@@ -1056,6 +1064,11 @@ fi
 // endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
 let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
 const HEALTH_TTL_MS = 500;
+// Caddy's on-demand TLS asks here before issuing a certificate for a preview
+// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
+// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+app.get('/internal/tls-ask', tlsAsk);
+
 app.get('/health', async (c) => {
   const now = Date.now();
   if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
@@ -1581,6 +1594,13 @@ app.use('/v1/*', async (c: any, next: any) => {
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
+  // to. Its allowlist is hostConfinement (above): a /v1 route that reached
+  // this point with a host credential is one confinement admitted — today only
+  // the host edge's auto-resume — so the resource-scope check does not apply.
+  // Measured on dev 2026-09-05: with the route allowlisted, the edge's wake
+  // was still 403'd here and every request to a stopped sandbox ended 404.
+  if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
   // Refuse a path this gate and Hono's router could read differently, BEFORE
@@ -1701,12 +1721,24 @@ app.route('/v1/sandboxes', sandboxesRoute);
 // apps is off. The rest of /v1/templates stays open. MUST precede the route.
 app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
+app.route('/v1/workers', workersRoute);
 // Persistent volumes (flags.volumes_enabled). When the master flag is OFF the
 // whole namespace 404s — invisible, not fingerprintable, no volumes code runs.
 // The gate MUST precede the route registration so it wins.
 app.use('/v1/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volumes', volumesRoute);
+// Development-only Git workspaces are a separate default-off JuiceFS surface.
+// The route itself additionally requires the per-org grant, so the global gate
+// merely keeps it invisible with the rest of volumes when the master is off.
+app.use('/v1/git-workspaces', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/git-workspaces/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/git-projects', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/git-projects/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v1', juicefsGitWorkspacesRoute);
+app.use('/v1/volume-operations', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/volume-operations/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v1/volume-operations', juicefsVolumeOperationsRoute);
 // Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
 // /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
 // them (the apps rollout loopback and the apps route loopback) run no scope
@@ -1943,6 +1975,10 @@ app.get('/metrics', async (c) => {
     sharedVolumeRwOperations: sharedVolumeOperationsT,
     sharedVolumeRwMultipartUploads: sharedVolumeUploadsT,
     sharedVolumeUsageReconciliation: sharedVolumeReconciliationT,
+    volumeSnapshots: volumeSnapshotsT,
+    juicefsVolumeOperations: juicefsVolumeOperationsT,
+    juicefsUsageEvidenceSamples: juicefsUsageEvidenceSamplesT,
+    juicefsUsageEvidenceOutbox: juicefsUsageEvidenceOutboxT,
   } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
   const hRows = await db.execute(sqlExpr`
@@ -1953,6 +1989,31 @@ app.get('/metrics', async (c) => {
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'stopped' AND deleted_at IS NULL) AS sandboxes_stopped,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed,
+      -- Cells, separately. aec_sandboxes counts every runtime together, so a
+      -- fleet could go from zero cells to hundreds without a single series
+      -- moving — there is nothing to build a dashboard on.
+      (SELECT count(*)::int FROM ${sbxT}
+        WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL) AS cells_running,
+      -- The durability one. An org with exactly ONE running cell on a host has
+      -- no peer, so its durable writes ride the BUCKET (~90 ms, surviving only
+      -- object storage) instead of the fleet (~4 ms, surviving a lost microVM).
+      -- Same predicate as peerGroups.ts, which drops these groups, and as
+      -- cellPairingWatch.ts, which alerts on them: the alert says WHEN, this
+      -- says HOW MANY, and a dashboard needs the second.
+      (SELECT COALESCE(count(*)::int, 0) FROM (
+         SELECT 1 FROM ${sbxT}
+          WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL
+            AND host_id IS NOT NULL AND org_id IS NOT NULL
+            -- The SAME ten-minute grace cellPairingWatch applies. Without it
+            -- the gauge counts a cell whose partner is still provisioning, so
+            -- it spikes on every pair creation and disagrees with the alert
+            -- about the same fleet at the same instant. Verified against a
+            -- seeded database: a 2-minute-old lone cell made this read 3 while
+            -- the alert reported 2.
+            AND started_at IS NOT NULL
+            AND started_at < NOW() - INTERVAL '10 minutes'
+          GROUP BY host_id, org_id HAVING count(*) = 1
+       ) unpaired) AS cells_unpaired,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
@@ -1965,9 +2026,9 @@ app.get('/metrics', async (c) => {
       -- reader in billing.ts applies.
       (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                                 ELSE quantity * unit_price_micros END), 0)::bigint
-         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour,
+         FROM ${usageWindow(Date.now() - 3600_000)} usage_events) AS billing_micros_last_hour,
       (SELECT COALESCE(SUM(usage_bytes), 0)::bigint
-         FROM ${volumesT} WHERE type = 'shared' AND deleted_at IS NULL) AS shared_volume_used_bytes,
+         FROM ${volumesT} WHERE driver = 'object_fuse' AND deleted_at IS NULL) AS shared_volume_used_bytes,
       (SELECT COALESCE(SUM(bytes), 0)::bigint
          FROM ${sharedVolumeReservationsT}
         WHERE durable AND state IN ('active', 'ambiguous')) AS shared_volume_reserved_bytes,
@@ -1978,10 +2039,61 @@ app.get('/metrics', async (c) => {
       (SELECT COALESCE(SUM(drift_bytes), 0)::bigint
          FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_drift_bytes,
       (SELECT COALESCE(MAX(ABS(drift_bytes)), 0)::bigint
-         FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_max_abs_drift_bytes
+         FROM ${sharedVolumeReconciliationT}) AS shared_volume_reconciliation_max_abs_drift_bytes,
+      (SELECT COALESCE(SUM(usage_bytes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_logical_bytes,
+      (SELECT COALESCE(SUM(usage_inodes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_logical_inodes,
+      (SELECT COALESCE(SUM(usage_drift_bytes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_usage_drift_bytes,
+      (SELECT COALESCE(SUM(quota_drift_bytes), 0)::bigint FROM ${volumesT}
+        WHERE driver = 'juicefs' AND deleted_at IS NULL) AS juicefs_quota_drift_bytes,
+      (SELECT count(*)::int FROM ${volumeSnapshotsT}
+        WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS juicefs_snapshots_ready,
+      (SELECT count(*)::int FROM ${juicefsVolumeOperationsT}
+        WHERE state = 'uncertain') AS juicefs_operations_uncertain,
+      -- Observe-only evidence. These are neither pricing nor wallet/credit
+      -- counters and intentionally exclude S3 allocation, cache and rootfs.
+      (SELECT count(*)::int FROM ${juicefsUsageEvidenceSamplesT}) AS juicefs_billing_evidence_samples,
+      (SELECT count(*)::int FROM ${juicefsUsageEvidenceOutboxT} WHERE state = 'pending') AS juicefs_billing_evidence_outbox_pending,
+      (SELECT count(*)::int FROM ${juicefsUsageEvidenceOutboxT} WHERE state = 'delivered') AS juicefs_billing_evidence_outbox_delivered,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(observed_at)))::int, -1)
+         FROM ${juicefsUsageEvidenceSamplesT}) AS juicefs_billing_evidence_last_observed_age_s
   `);
   const m = (hRows as any[])[0] ?? {};
   const sharedVolumeGatewayCounters = sharedVolumeWriteGatewayMetricSnapshot();
+  // ── billing health ────────────────────────────────────────────────────────
+  // Bounded cardinality by construction: fleet totals, never a series per
+  // organization. Everything here answers a question an operator currently has
+  // no way to ask — how far behind settlement is, how much work is buffered in
+  // process memory that a crash would lose, whether the replay guard is
+  // enforcing, and whether the accounting still adds up.
+  //
+  // The lag/size query reads catalogue estimates (reltuples) rather than
+  // counting rows: a count(*) over billing_events is a full scan of the largest
+  // table in the database, on a scrape interval. It lives in billingHealth.ts
+  // behind a 30s cache so the monitoring cost stops scaling with the scrape
+  // rate; see that module for what it no longer computes and why.
+  const meter = requestMeterDiagnostics();
+  const proxyMeter = sandboxProxyMeteringDiagnostics();
+  const orgGate = spendGateDiagnostics();
+  const userGate = userSpendGateDiagnostics();
+  // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
+  // probe is driven by ledgerDedupReady, which only the Stripe money path calls,
+  // so on a quiet control plane the gauge would report the state at boot for
+  // ever and an index that stopped enforcing at 03:00 would still read healthy.
+  // Awaiting the predicate here re-probes on its own 60s TTL: at most one
+  // catalogue query per minute regardless of scrape interval.
+  await ledgerDedupReady().catch(() => {});
+  const guard = ledgerGuardReport();
+  const bhm = await readBillingHealth(db);
+  // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
+  // path. The three checks behind it are bounded but they are still three
+  // statements against the accounting tables, and running them per scrape would
+  // put the monitoring cost back on an interval nobody here chooses.
+  const sentinel = sentinelReport();
+  const rsum = sentinel.summary;
+
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
@@ -2044,6 +2156,64 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_shared_volume_gateway_host_metrics_age_s Seconds since the host-agent gateway metrics sample`,
     `# TYPE platinum_shared_volume_gateway_host_metrics_age_s gauge`,
   ];
+  const juicefsHostLines: string[] = [
+    `# HELP platinum_juicefs_host_mount_healthy JuiceFS host-only mount health; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_mount_healthy gauge`,
+    `# HELP platinum_juicefs_host_active_attachments Current JuiceFS virtio-fs attachments on this host; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_active_attachments gauge`,
+    `# HELP platinum_juicefs_host_cache_free_bytes Free bytes at the bounded JuiceFS SSD cache; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_cache_free_bytes gauge`,
+    `# HELP platinum_juicefs_host_cache_pressure JuiceFS cache free-space floor breached; -1 = unavailable or stale.`,
+    `# TYPE platinum_juicefs_host_cache_pressure gauge`,
+    `# HELP platinum_juicefs_host_commands_total Aggregate JuiceFS host command completions since host-agent start.`,
+    `# TYPE platinum_juicefs_host_commands_total counter`,
+    `# HELP platinum_juicefs_host_command_errors_total Aggregate JuiceFS host command failures since host-agent start.`,
+    `# TYPE platinum_juicefs_host_command_errors_total counter`,
+    `# HELP platinum_juicefs_host_command_latency_micros_total Aggregate JuiceFS command latency in microseconds since host-agent start.`,
+    `# TYPE platinum_juicefs_host_command_latency_micros_total counter`,
+    `# HELP platinum_juicefs_host_metadata_operations_total Aggregate JuiceFS metadata operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_metadata_operations_total counter`,
+    `# HELP platinum_juicefs_host_metadata_errors_total Aggregate JuiceFS metadata operation errors since host-agent start.`,
+    `# TYPE platinum_juicefs_host_metadata_errors_total counter`,
+    `# HELP platinum_juicefs_host_metadata_latency_micros_total Aggregate JuiceFS metadata latency in microseconds since host-agent start.`,
+    `# TYPE platinum_juicefs_host_metadata_latency_micros_total counter`,
+    `# HELP platinum_juicefs_host_object_store_errors_total Aggregate JuiceFS object-store errors since host-agent start.`,
+    `# TYPE platinum_juicefs_host_object_store_errors_total counter`,
+    `# HELP platinum_juicefs_host_recovery_failures_total Aggregate JuiceFS recovery failures since host-agent start.`,
+    `# TYPE platinum_juicefs_host_recovery_failures_total counter`,
+    `# HELP platinum_juicefs_host_attach_operations_total Aggregate JuiceFS attachment operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_attach_operations_total counter`,
+    `# HELP platinum_juicefs_host_detach_operations_total Aggregate JuiceFS detachment operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_detach_operations_total counter`,
+    `# HELP platinum_juicefs_host_snapshot_operations_total Aggregate JuiceFS checkpoint/restore operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_snapshot_operations_total counter`,
+    `# HELP platinum_juicefs_host_git_operations_total Aggregate JuiceFS Git operations since host-agent start.`,
+    `# TYPE platinum_juicefs_host_git_operations_total counter`,
+    `# HELP platinum_juicefs_host_quota_reconciliations_total Aggregate JuiceFS quota reconciliation samples since host-agent start.`,
+    `# TYPE platinum_juicefs_host_quota_reconciliations_total counter`,
+    `# HELP platinum_juicefs_host_quota_drift_total Aggregate JuiceFS quota-drift samples since host-agent start.`,
+    `# TYPE platinum_juicefs_host_quota_drift_total counter`,
+    `# HELP platinum_juicefs_host_metrics_age_s Age of the JuiceFS heartbeat snapshot; -1 = unavailable.`,
+    `# TYPE platinum_juicefs_host_metrics_age_s gauge`,
+    `# HELP platinum_juicefs_host_active_clients Current host-global JuiceFS clients; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_active_clients gauge`,
+    `# HELP platinum_juicefs_host_cache_used_bytes Current bounded SSD cache use; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_cache_used_bytes gauge`,
+    `# HELP platinum_juicefs_host_cache_configured_bytes Configured bounded SSD cache ceiling; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_cache_configured_bytes gauge`,
+    `# HELP platinum_juicefs_host_metadata_db_healthy Direct metadata DB probe state; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_metadata_db_healthy gauge`,
+    `# HELP platinum_juicefs_host_object_store_healthy Direct object-store probe state; -1 = unavailable until v2.`,
+    `# TYPE platinum_juicefs_host_object_store_healthy gauge`,
+    `# HELP platinum_juicefs_host_mount_recovery_attempts_total Supervised JuiceFS mount recovery attempts.`,
+    `# TYPE platinum_juicefs_host_mount_recovery_attempts_total counter`,
+    `# HELP platinum_juicefs_host_mount_recovery_successes_total Supervised JuiceFS mount recovery successes.`,
+    `# TYPE platinum_juicefs_host_mount_recovery_successes_total counter`,
+    `# HELP platinum_juicefs_host_lifecycle_latency_micros_total Host lifecycle latency by a fixed non-tenant operation kind.`,
+    `# TYPE platinum_juicefs_host_lifecycle_latency_micros_total counter`,
+    `# HELP platinum_juicefs_host_lifecycle_failures_total Host lifecycle failures by a fixed non-tenant operation kind.`,
+    `# TYPE platinum_juicefs_host_lifecycle_failures_total counter`,
+  ];
   const boundedMetric = (value: unknown): number => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return 0;
     return value;
@@ -2074,6 +2244,55 @@ app.get('/metrics', async (c) => {
     gatewayHostLines.push(`platinum_shared_volume_gateway_host_spool_bytes${lbl} ${gatewaySpool}`);
     gatewayHostLines.push(`platinum_shared_volume_gateway_host_cache_bytes${lbl} ${gatewayCache}`);
     gatewayHostLines.push(`platinum_shared_volume_gateway_host_metrics_age_s${lbl} ${gatewayAge}`);
+    // Strict host ingestion has already allowlisted this object, but metrics is
+    // also a security boundary: validate once more before turning it into a
+    // public series. No tenant, path, filename, endpoint or URL becomes a
+    // label; host_id is a bounded fleet identity.
+    const parsedJuicefs = JuicefsHeartbeatMetrics.safeParse(r.metadata?.juicefsMetrics);
+    const juicefs = parsedJuicefs.success ? parsedJuicefs.data : null;
+    const juicefsAt = typeof r.metadata?.juicefsMetricsAt === 'string' ? Date.parse(r.metadata.juicefsMetricsAt) : NaN;
+    const juicefsAge = Number.isFinite(juicefsAt) ? Math.max(0, Math.floor((Date.now() - juicefsAt) / 1000)) : -1;
+    const juicefsFresh = juicefs !== null && juicefsAge >= 0 && juicefsAge <= 60;
+    const juicefsInt = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+    const juicefsV2 = juicefs?.version === 2 ? juicefs : null;
+    const juicefsV2Int = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+    const jlbl = `{host_id="${r.id}"}`;
+    juicefsHostLines.push(`platinum_juicefs_host_mount_healthy${jlbl} ${juicefsFresh && typeof juicefs.mountHealthy === 'boolean' ? (juicefs.mountHealthy ? 1 : 0) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_active_attachments${jlbl} ${juicefsInt(juicefs?.activeAttachments)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_free_bytes${jlbl} ${juicefsInt(juicefs?.cacheFreeBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_pressure${jlbl} ${juicefsFresh && typeof juicefs.cachePressure === 'boolean' ? (juicefs.cachePressure ? 1 : 0) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_commands_total${jlbl} ${juicefsInt(juicefs?.commands)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_command_errors_total${jlbl} ${juicefsInt(juicefs?.commandErrors)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_command_latency_micros_total${jlbl} ${juicefsInt(juicefs?.commandLatencyMicros)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_operations_total${jlbl} ${juicefsInt(juicefs?.metadataOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_errors_total${jlbl} ${juicefsInt(juicefs?.metadataErrors)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_latency_micros_total${jlbl} ${juicefsInt(juicefs?.metadataLatencyMicros)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_object_store_errors_total${jlbl} ${juicefsInt(juicefs?.objectStoreErrors)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_recovery_failures_total${jlbl} ${juicefsInt(juicefs?.recoveryFailures)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_attach_operations_total${jlbl} ${juicefsInt(juicefs?.attachOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_detach_operations_total${jlbl} ${juicefsInt(juicefs?.detachOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_snapshot_operations_total${jlbl} ${juicefsInt(juicefs?.snapshotOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_git_operations_total${jlbl} ${juicefsInt(juicefs?.gitOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_quota_reconciliations_total${jlbl} ${juicefsInt(juicefs?.quotaReconciliations)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_quota_drift_total${jlbl} ${juicefsInt(juicefs?.quotaDrift)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_active_clients${jlbl} ${juicefsV2Int(juicefsV2?.activeClients)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_used_bytes${jlbl} ${juicefsV2Int(juicefsV2?.cacheUsedBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_cache_configured_bytes${jlbl} ${juicefsV2Int(juicefsV2?.cacheConfiguredBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_metadata_db_healthy${jlbl} ${juicefsV2 ? (juicefsFresh ? (juicefsV2.metadataDbHealthy ? 1 : 0) : -1) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_object_store_healthy${jlbl} ${juicefsV2 ? (juicefsFresh ? (juicefsV2.objectStoreHealthy ? 1 : 0) : -1) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_host_mount_recovery_attempts_total${jlbl} ${juicefsV2Int(juicefsV2?.mountRecoveryAttempts)}`);
+    juicefsHostLines.push(`platinum_juicefs_host_mount_recovery_successes_total${jlbl} ${juicefsV2Int(juicefsV2?.mountRecoverySuccesses)}`);
+    for (const [kind, latency, failures] of [
+      ['attach', juicefsV2?.attachLatencyMicros, juicefsV2?.attachFailures],
+      ['detach', juicefsV2?.detachLatencyMicros, juicefsV2?.detachFailures],
+      ['snapshot', juicefsV2?.snapshotLatencyMicros, juicefsV2?.snapshotFailures],
+      ['git', juicefsV2?.gitLatencyMicros, juicefsV2?.gitFailures],
+    ] as const) {
+      const kindLabel = `{host_id="${r.id}",kind="${kind}"}`;
+      juicefsHostLines.push(`platinum_juicefs_host_lifecycle_latency_micros_total${kindLabel} ${juicefsV2Int(latency)}`);
+      juicefsHostLines.push(`platinum_juicefs_host_lifecycle_failures_total${kindLabel} ${juicefsV2Int(failures)}`);
+    }
+    juicefsHostLines.push(`platinum_juicefs_host_metrics_age_s${jlbl} ${juicefsAge}`);
   }
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
@@ -2088,6 +2307,12 @@ app.get('/metrics', async (c) => {
     `aec_sandboxes{state="stopped"} ${m.sandboxes_stopped ?? 0}`,
     `aec_sandboxes{state="archived"} ${m.sandboxes_archived ?? 0}`,
     `aec_sandboxes{state="failed-start"} ${m.sandboxes_failed ?? 0}`,
+    `# HELP aec_cells_running Running sandboxes on the cell runtime`,
+    `# TYPE aec_cells_running gauge`,
+    `aec_cells_running ${m.cells_running ?? 0}`,
+    `# HELP aec_cells_unpaired Running cells with no peer on their host — their durable writes ride the bucket (~90ms) instead of the fleet (~4ms), surviving object storage only`,
+    `# TYPE aec_cells_unpaired gauge`,
+    `aec_cells_unpaired ${m.cells_unpaired ?? 0}`,
     `# HELP aec_commands Host commands by status`,
     `# TYPE aec_commands gauge`,
     `aec_commands{status="pending"} ${m.commands_pending ?? 0}`,
@@ -2099,6 +2324,124 @@ app.get('/metrics', async (c) => {
     `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
     `# TYPE aec_billing_micros_last_hour counter`,
     `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    // ── billing settlement, admission and accounting health ────────────────
+    `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox. Climbs when the sampler stalls; MAX_SAMPLE_SECS caps what a single cycle can recover, so a sustained climb is lost revenue.`,
+    `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,
+    `platinum_billing_oldest_unsettled_compute_s ${Number(bhm.oldest_unsettled_compute_s ?? 0)}`,
+    `# HELP platinum_request_meter_backlog Requests captured in PROCESS MEMORY and not yet settled. An abrupt termination loses exactly this (see #933), so it is the size of the accepted data-loss window, not a queue depth.`,
+    `# TYPE platinum_request_meter_backlog gauge`,
+    `platinum_request_meter_backlog{state="active"} ${meter.active}`,
+    `platinum_request_meter_backlog{state="pending"} ${meter.pending}`,
+    `platinum_request_meter_backlog{state="reserved"} ${meter.reserved}`,
+    `# HELP platinum_request_meter_streams Hourly request streams held in memory, and how many are in backoff.`,
+    `# TYPE platinum_request_meter_streams gauge`,
+    `platinum_request_meter_streams{state="total"} ${meter.streams}`,
+    `platinum_request_meter_streams{state="failing"} ${meter.failingStreams}`,
+    `# HELP platinum_request_meter_oldest_ms Age of the oldest unsettled capture in memory.`,
+    `# TYPE platinum_request_meter_oldest_ms gauge`,
+    `platinum_request_meter_oldest_ms ${meter.oldestMs}`,
+    `# HELP platinum_request_meter_admissions_total Settlement attempts, and requests refused because the in-memory backlog hit its cap.`,
+    `# TYPE platinum_request_meter_admissions_total counter`,
+    `platinum_request_meter_admissions_total{outcome="attempted"} ${meter.attempts}`,
+    `platinum_request_meter_admissions_total{outcome="rejected"} ${meter.rejected}`,
+    `# HELP platinum_request_meter_legacy_edge_responses_total Unmarked or invalid edge replies skipped during compatibility rollout.`,
+    `# TYPE platinum_request_meter_legacy_edge_responses_total counter`,
+    `platinum_request_meter_legacy_edge_responses_total ${proxyMeter.ambiguousLegacyEdgeResponses}`,
+    `# HELP platinum_spend_gate_entries Cached spend-limit verdicts, how many are blocking, and how many are too old or from another period to serve.`,
+    `# TYPE platinum_spend_gate_entries gauge`,
+    `platinum_spend_gate_entries{scope="org",state="cached"} ${orgGate.entries}`,
+    `platinum_spend_gate_entries{scope="org",state="blocking"} ${orgGate.blocked}`,
+    `platinum_spend_gate_entries{scope="org",state="stale"} ${orgGate.stale}`,
+    `platinum_spend_gate_entries{scope="user",state="cached"} ${userGate.entries}`,
+    `platinum_spend_gate_entries{scope="user",state="blocking"} ${userGate.blocked}`,
+    `platinum_spend_gate_entries{scope="user",state="stale"} ${userGate.stale}`,
+    `# HELP platinum_spend_gate_failopen_total Gate reads that fell open because the cached verdict was stale or belonged to another period. A climbing count means the evaluator is not running.`,
+    `# TYPE platinum_spend_gate_failopen_total counter`,
+    `platinum_spend_gate_failopen_total{scope="org",reason="age"} ${orgGate.staleOpenedByAge}`,
+    `platinum_spend_gate_failopen_total{scope="org",reason="period"} ${orgGate.staleOpenedByPeriod}`,
+    `platinum_spend_gate_failopen_total{scope="user",reason="age"} ${userGate.staleOpenedByAge}`,
+    `platinum_spend_gate_failopen_total{scope="user",reason="period"} ${userGate.staleOpenedByPeriod}`,
+    `# HELP platinum_billing_ledger_guard 1 when every uniqueness key the money path claims through is enforcing. 0 means grants and debits are NOT idempotent. -1 means the guard has not been probed yet.`,
+    `# TYPE platinum_billing_ledger_guard gauge`,
+    `platinum_billing_ledger_guard ${guard === null ? -1 : guard.ok ? 1 : 0}`,
+    `# HELP platinum_billing_ledger_guard_breached Uniqueness keys that are absent or not enforcing, by failure mode.`,
+    `# TYPE platinum_billing_ledger_guard_breached gauge`,
+    `platinum_billing_ledger_guard_breached{severity="silent"} ${guard?.breached.length ?? 0}`,
+    `platinum_billing_ledger_guard_breached{severity="degraded"} ${guard?.degraded.length ?? 0}`,
+    `# HELP platinum_billing_table_rows_estimated Planner row estimates for the billing tables. Estimates, not counts: a count(*) over billing_events is a full scan of the largest table in the database.`,
+    `# TYPE platinum_billing_table_rows_estimated gauge`,
+    `platinum_billing_table_rows_estimated{table="billing_events"} ${Number(bhm.billing_events_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="billing_request_watermarks"} ${Number(bhm.request_receipt_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="credit_ledger"} ${Number(bhm.credit_ledger_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="billing_usage_segments"} ${Number(bhm.usage_segment_rows_est ?? 0)}`,
+    `platinum_billing_table_rows_estimated{table="sandbox_billing_watermark"} ${Number(bhm.watermark_rows_est ?? 0)}`,
+    `# HELP platinum_billing_table_bytes Total relation size (heap plus indexes plus TOAST) of the billing tables. None of them is reaped today.`,
+    `# TYPE platinum_billing_table_bytes gauge`,
+    `platinum_billing_table_bytes{table="billing_events"} ${Number(bhm.billing_events_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="billing_request_watermarks"} ${Number(bhm.request_receipt_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="credit_ledger"} ${Number(bhm.credit_ledger_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="billing_usage_segments"} ${Number(bhm.usage_segment_bytes ?? 0)}`,
+    `platinum_billing_table_bytes{table="sandbox_billing_watermark"} ${Number(bhm.watermark_bytes ?? 0)}`,
+    // ── the compact-read boundary, and what watches it ────────────────────
+    //
+    // Read from CONFIG, not from the sentinel, so every process answers it:
+    // whether the cutover has happened is a fact about the fleet, and a
+    // follower that reported 0 here would make "is the boundary set" depend on
+    // which process the scraper hit.
+    `# HELP platinum_billing_cutover_boundary_set 1 once billing.compact_read_from is set, i.e. once readers count segments above the boundary instead of raw rows. 0 before the cutover.`,
+    `# TYPE platinum_billing_cutover_boundary_set gauge`,
+    `platinum_billing_cutover_boundary_set ${compactReadFrom() ? 1 : 0}`,
+    // Everything below comes from the leader's sentinel loop as a SNAPSHOT.
+    // -1 is "this process has not scanned", never "clean": the loop is
+    // leader-only, so on a follower — or on a leader in the first seconds after
+    // an election — a confident 0 would be a claim nobody measured. Same
+    // convention as platinum_billing_ledger_guard above. Alert on max() across
+    // the fleet and -1 can never mask a real finding.
+    `# HELP platinum_billing_cutover_sentinel_age_s Seconds since the post-cutover sentinel last completed a scan. -1 when this process has never scanned (follower, or no boundary set). A climbing value means the watcher itself is dead.`,
+    `# TYPE platinum_billing_cutover_sentinel_age_s gauge`,
+    `platinum_billing_cutover_sentinel_age_s ${sentinel.at === 0 ? -1 : Math.round((Date.now() - sentinel.at) / 1000)}`,
+    `# HELP platinum_billing_cutover_uncovered_rows Metered uptime rows ABOVE the boundary with no segment covering them, over the last 30 minutes. Nonzero means a control plane without the segment writer is still settling: that usage is counted by NEITHER representation while the wallet is still debited for it. -1 = not scanned.`,
+    `# TYPE platinum_billing_cutover_uncovered_rows gauge`,
+    `platinum_billing_cutover_uncovered_rows ${sentinel.at === 0 ? -1 : sentinel.uncoveredRows}`,
+    `# HELP platinum_billing_cutover_straddling_segments Segments spanning the boundary that absorbed more than one settlement, so the seconds below it are counted as raw rows AND inside the segment. Zero is the only acceptable value. -1 = not scanned.`,
+    `# TYPE platinum_billing_cutover_straddling_segments gauge`,
+    `platinum_billing_cutover_straddling_segments ${sentinel.at === 0 ? -1 : sentinel.straddling}`,
+    // The one gauge above that is not an inference. The two before it read what a
+    // writer LEFT BEHIND, so neither can see a build in 'accumulators' mode with
+    // no segment writer: it writes no raw row and no segment, so there is nothing
+    // to count. This counts settlements the database itself refused, which is the
+    // writer caught in the act.
+    `# HELP platinum_billing_writer_fence_hits Settlements REFUSED by the database fence in the last 30 minutes, i.e. a control plane advancing the billing watermark without writing a segment while the compact-read boundary is set. The intervals are retained (the watermark stays open and the next compatible settlement bills them), but nothing that process meters is being recorded — find it and drain it. -1 = not scanned.`,
+    `# TYPE platinum_billing_writer_fence_hits gauge`,
+    `platinum_billing_writer_fence_hits ${sentinel.at === 0 ? -1 : sentinel.writerFenceHits}`,
+    `# HELP platinum_billing_segment_invariant_breaches Segment rows breaching a writer invariant every reader's apportionment rests on (duplicate open, misaligned close, billed over span, non-uniform). -1 = not scanned.`,
+    // Transitions whose residual nobody settled. Climbing means either the
+    // ledger dedup index is missing (deferred) or the settlement threw (failed);
+    // both leave seconds owed that the next start makes unrecoverable.
+    `# HELP platinum_billing_transition_settlement_losses Lifecycle transitions whose billing was deferred or failed`,
+    `# TYPE platinum_billing_transition_settlement_losses counter`,
+    `platinum_billing_transition_settlement_losses{kind="deferred"} ${transitionSettlementLosses().deferred}`,
+    `platinum_billing_transition_settlement_losses{kind="failed"} ${transitionSettlementLosses().failed}`,
+    `# TYPE platinum_billing_segment_invariant_breaches gauge`,
+    `platinum_billing_segment_invariant_breaches ${sentinel.at === 0 ? -1 : sentinel.invariantBreaches}`,
+    // Fixed label set, eight series, never a series per organization — the same
+    // rule the reconcile summary itself is built around.
+    `# HELP platinum_billing_reconcile_findings Reconciliation findings by check, from the sentinel's slower summary pass. -1 = no summary has completed on this process.`,
+    `# TYPE platinum_billing_reconcile_findings gauge`,
+    `platinum_billing_reconcile_findings{check="wallet_unbacked"} ${rsum ? rsum.walletsUnbacked : -1}`,
+    `platinum_billing_reconcile_findings{check="wallet_mismatch"} ${rsum ? rsum.walletsMismatched : -1}`,
+    `platinum_billing_reconcile_findings{check="accrual_ledger_mismatch"} ${rsum ? rsum.accrualLedgerMismatches : -1}`,
+    `platinum_billing_reconcile_findings{check="accrual_over_debited"} ${rsum ? rsum.accrualOverDebited : -1}`,
+    `platinum_billing_reconcile_findings{check="segment_drift"} ${rsum ? rsum.segmentDrift : -1}`,
+    `platinum_billing_reconcile_findings{check="segment_invariant"} ${rsum ? rsum.segmentInvariantBreaches : -1}`,
+    `# HELP platinum_billing_reconcile_checked Rows compared by the reconcile summary, by check. Coverage for the findings above: a zero finding count over zero checked rows is not a clean bill of health.`,
+    `# TYPE platinum_billing_reconcile_checked gauge`,
+    `platinum_billing_reconcile_checked{check="wallets"} ${rsum ? rsum.walletsChecked : -1}`,
+    `platinum_billing_reconcile_checked{check="accrual_periods"} ${rsum ? rsum.accrualPeriodsChecked : -1}`,
+    `platinum_billing_reconcile_checked{check="segment_periods"} ${rsum ? rsum.segmentPeriodsChecked : -1}`,
+    `# HELP platinum_billing_wallet_drift_abs_micros Absolute micro-dollars of drift between wallet balances and the signed sum of their own ledgers. -1 = no summary has completed on this process.`,
+    `# TYPE platinum_billing_wallet_drift_abs_micros gauge`,
+    `platinum_billing_wallet_drift_abs_micros ${rsum ? rsum.walletDriftAbsMicros : -1}`,
     `# HELP platinum_shared_volume_used_bytes Logical bytes currently accounted to live Shared Volumes`,
     `# TYPE platinum_shared_volume_used_bytes gauge`,
     `platinum_shared_volume_used_bytes ${m.shared_volume_used_bytes ?? 0}`,
@@ -2129,6 +2472,36 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_shared_volume_reconciliation_max_abs_drift_bytes Largest absolute per-organization Shared Volume reconciliation drift`,
     `# TYPE platinum_shared_volume_reconciliation_max_abs_drift_bytes gauge`,
     `platinum_shared_volume_reconciliation_max_abs_drift_bytes ${m.shared_volume_reconciliation_max_abs_drift_bytes ?? 0}`,
+    `# HELP platinum_juicefs_logical_bytes Logical JuiceFS live bytes reconciled by directory quota; not cache or object allocation.`,
+    `# TYPE platinum_juicefs_logical_bytes gauge`,
+    `platinum_juicefs_logical_bytes ${m.juicefs_logical_bytes ?? 0}`,
+    `# HELP platinum_juicefs_logical_inodes Logical JuiceFS live inode count reconciled by directory quota.`,
+    `# TYPE platinum_juicefs_logical_inodes gauge`,
+    `platinum_juicefs_logical_inodes ${m.juicefs_logical_inodes ?? 0}`,
+    `# HELP platinum_juicefs_usage_drift_bytes Signed JuiceFS observed logical usage minus recorded usage.`,
+    `# TYPE platinum_juicefs_usage_drift_bytes gauge`,
+    `platinum_juicefs_usage_drift_bytes ${m.juicefs_usage_drift_bytes ?? 0}`,
+    `# HELP platinum_juicefs_quota_drift_bytes Signed JuiceFS observed hard quota minus desired hard quota.`,
+    `# TYPE platinum_juicefs_quota_drift_bytes gauge`,
+    `platinum_juicefs_quota_drift_bytes ${m.juicefs_quota_drift_bytes ?? 0}`,
+    `# HELP platinum_juicefs_snapshots_ready Ready immutable JuiceFS checkpoint count.`,
+    `# TYPE platinum_juicefs_snapshots_ready gauge`,
+    `platinum_juicefs_snapshots_ready ${m.juicefs_snapshots_ready ?? 0}`,
+    `# HELP platinum_juicefs_operations_uncertain Durable JuiceFS operations awaiting positive completion evidence.`,
+    `# TYPE platinum_juicefs_operations_uncertain gauge`,
+    `platinum_juicefs_operations_uncertain ${m.juicefs_operations_uncertain ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_samples Observe-only verified JuiceFS logical-usage samples; never wallet settlement or physical allocation.`,
+    `# TYPE platinum_juicefs_billing_evidence_samples gauge`,
+    `platinum_juicefs_billing_evidence_samples ${m.juicefs_billing_evidence_samples ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_outbox_pending Durable observe-only JuiceFS evidence awaiting local outbox convergence.`,
+    `# TYPE platinum_juicefs_billing_evidence_outbox_pending gauge`,
+    `platinum_juicefs_billing_evidence_outbox_pending ${m.juicefs_billing_evidence_outbox_pending ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_outbox_delivered Durable observe-only JuiceFS evidence delivered to the internal audit projection.`,
+    `# TYPE platinum_juicefs_billing_evidence_outbox_delivered gauge`,
+    `platinum_juicefs_billing_evidence_outbox_delivered ${m.juicefs_billing_evidence_outbox_delivered ?? 0}`,
+    `# HELP platinum_juicefs_billing_evidence_last_observed_age_s Age of the newest verified observe-only JuiceFS sample; -1 = unavailable.`,
+    `# TYPE platinum_juicefs_billing_evidence_last_observed_age_s gauge`,
+    `platinum_juicefs_billing_evidence_last_observed_age_s ${m.juicefs_billing_evidence_last_observed_age_s ?? -1}`,
     // Admission-control counters. These are what an operator reads before
     // flipping PT_PREAUTH_MODE from log to enforce: a non-zero reason="internal"
     // or a large reason="preauth_default" means the defaults are wrong.
@@ -2142,6 +2515,7 @@ app.get('/metrics', async (c) => {
     ...loadLines,
     ...hbLines,
     ...gatewayHostLines,
+    ...juicefsHostLines,
     ``,
   ];
   return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
@@ -2258,6 +2632,18 @@ const hiddenApiPrefixes = (): string[] => [
   ...(!cfgBool(K.SHARED_VOLUMES_ENABLED) && cfgBool(K.VOLUMES_ENABLED)
     ? ['/v1/volumes/{id}/files']
     : []),
+  // JuiceFS uses a separate global gate. Its operation namespace and the
+  // reconciliation mutation must not be advertised merely because legacy
+  // object-FUSE Shared Volumes are enabled.
+  ...(!cfgBool(K.JUICEFS_VOLUMES_ENABLED) && cfgBool(K.VOLUMES_ENABLED)
+    ? ['/v1/volume-operations', '/v1/volumes/{id}/usage/reconcile']
+    : []),
+  // Git workspaces require the independent organization/capability feature.
+  // Keep the complete namespace invisible when it is globally dark-launched,
+  // even though regular JuiceFS volumes can remain discoverable.
+  ...(!cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED)
+    ? ['/v1/git-projects', '/v1/git-workspaces', '/v1/volumes/{id}/git']
+    : []),
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
@@ -2271,7 +2657,7 @@ app.get('/openapi.json', async (c) => {
   }
   const f = Bun.file(OPENAPI_PATH);
   if (await f.exists()) return new Response(await f.text(), { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
-  return c.json(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED) }), 200, { 'cache-control': 'public, max-age=60' });
+  return c.json(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED), juicefsVolumes: cfgBool(K.JUICEFS_VOLUMES_ENABLED), juicefsGitWorkspaces: cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED) }), 200, { 'cache-control': 'public, max-age=60' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
@@ -2394,6 +2780,7 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+startRequestMeter();
 // Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
 // path aren't wired — flipping that flag today would silently allow unbounded
 // negative balances and 402 every new signup. See src/billingGuard.ts.
@@ -2411,6 +2798,23 @@ globalLeader.runAsLeader(() => {
   startWebhookRetryLoop();
   startCasChunkGc();
 });
+// The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
+// it issues NO queries at all until billing.compact_read_from is set.
+//
+// It exists because the cutover pre-flight is honest about a failure it cannot
+// prevent: fleet readiness is evidence, not proof — it can only see control
+// planes that actually settled inside the readiness window, so one that is up,
+// old and IDLE passes every check and then starts settling after the boundary
+// is stamped. Its raw rows land above the boundary with no segment, no reader
+// counts them, and the wallet is debited anyway. Nothing watched for that;
+// uncoveredMeteredRows and verifyCutover both ran only when a human typed the
+// command. See startBoundarySentinel.
+//
+// Started OUTSIDE runAsLeader's callback with the predicate injected, the way
+// startSpendLimitRefresher is: the callback fires once on election, and this
+// loop has to keep its own leadership check so a lost lease stops the scans
+// rather than leaving two processes asking the same question.
+startBoundarySentinel(() => globalLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -2434,6 +2838,10 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
+// only the bucket — and nothing else says so: the sandbox is running, its
+// health check passes, and requests are served. See cellPairingWatch.ts.
+startCellPairingWatch(() => globalLeader.isLeader());
 
 const server = Bun.serve({
   port,
@@ -2711,6 +3119,28 @@ const server = Bun.serve({
         if (authRole !== 'admin' && sbx.orgId !== authOrgId) {
           ws.close(1008, 'forbidden'); return;
         }
+        // CAPABILITY GATE, for the same short-circuit reason as the auth, host
+        // confinement and scope checks above: the upgrade is handled before
+        // app.fetch(), so the runtimeGate middleware in api/sandboxes.ts never
+        // sees it.
+        //
+        // Without this a runtime that declares `pty: false` still gets a root
+        // PTY. Measured on a dev cell: /exec, /files, /snapshots, /fork,
+        // /resize and /volumes all answered 501
+        // runtime_capability_unsupported, and this WebSocket handed over
+        //   root@aec-sandbox:/# echo PTYPROOF_$((6*7))
+        //   PTYPROOF_42
+        // A shell is the most powerful thing this API grants; a runtime that
+        // says it has no terminal must not be the exception that gives one.
+        //
+        // Fails OPEN on an unknown runtime, exactly as runtimeRefusal() does —
+        // a row written by a newer control plane must not lose its terminal.
+        const { runtimeCapabilities } = await import('./runtimes');
+        const caps = runtimeCapabilities(sbx.runtime ?? 'microvm');
+        if (caps && !caps.pty) {
+          ws.close(1008, `runtime '${sbx.runtime}' does not support an interactive terminal`);
+          return;
+        }
         // The CP can't reach the in-VM agent directly — it lives on AF_VSOCK
         // inside Cloud Hypervisor on a sandbox host. So we tunnel through the
         // host-agent's vsock-rpc proxy, using a custom HTTP Upgrade ("aec-pty")
@@ -2859,7 +3289,7 @@ const server = Bun.serve({
 if (import.meta.main) {
   try {
     const { writeFileSync } = await import('node:fs');
-    bootOpenApiJSON = JSON.stringify(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED) }), null, 2);
+    bootOpenApiJSON = JSON.stringify(generateOpenApi(app, hiddenApiPrefixes(), { sharedVolumes: cfgBool(K.SHARED_VOLUMES_ENABLED), juicefsVolumes: cfgBool(K.JUICEFS_VOLUMES_ENABLED), juicefsGitWorkspaces: cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED) }), null, 2);
     writeFileSync(OPENAPI_PATH, bootOpenApiJSON);
     console.log('[openapi] generated', OPENAPI_PATH);
   } catch (e: any) { console.warn('[openapi] write failed:', e?.message ?? e); }
@@ -2941,6 +3371,9 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Stop metering admission, join any running flush, and drain with a hard deadline.
+  // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
+  await drainRequestUsage(5_000);
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}

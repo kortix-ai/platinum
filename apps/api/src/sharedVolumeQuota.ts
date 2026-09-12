@@ -45,10 +45,10 @@ async function accountedBytes(tx: Tx, orgId: string): Promise<number> {
   const rows = await tx.execute(sql`
     SELECT
       COALESCE((SELECT SUM(usage_bytes) FROM volumes
-                 WHERE org_id = ${orgId} AND type = 'shared'
+                 WHERE org_id = ${orgId} AND driver = 'object_fuse'
                    AND deletion_completed_at IS NULL), 0)::bigint
       + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots
-                   WHERE org_id = ${orgId} AND type = 'shared'
+                   WHERE org_id = ${orgId} AND driver = 'object_fuse'
                      AND deleted_at IS NULL), 0)::bigint
       + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations
                    WHERE org_id = ${orgId}
@@ -114,7 +114,7 @@ export async function createSharedVolumeWithLimits(input: {
     if (input.sizeGiB > limits.sharedVolumeMaxSizeGiB) throw new SharedVolumeLimitError('shared_volume_max_size', `volume size exceeds the ${limits.sharedVolumeMaxSizeGiB} GiB organization limit`, 413);
     const count = await tx.execute(sql`
       SELECT count(*)::int AS count FROM volumes
-       WHERE org_id = ${input.orgId} AND type = 'shared'
+       WHERE org_id = ${input.orgId} AND driver = 'object_fuse'
          AND deletion_completed_at IS NULL
     `) as Array<{ count: number }>;
     if (Number(count[0]?.count ?? 0) >= limits.sharedVolumeMaxCount) throw new SharedVolumeLimitError('shared_volume_max_count', `organization has reached its ${limits.sharedVolumeMaxCount} Shared Volume limit`);
@@ -122,7 +122,7 @@ export async function createSharedVolumeWithLimits(input: {
     await tx.insert(volumes).values({
       id: input.id, orgId: input.orgId, name: input.name, type: 'shared',
       sizeGb: input.sizeGiB, state: 'available', backingType: 'shared_s3', mountPath: null,
-      storageConfigFingerprint: input.storageConfigFingerprint,
+      driver: 'object_fuse', storageConfigFingerprint: input.storageConfigFingerprint,
     });
   });
 }
@@ -135,7 +135,7 @@ export async function resizeSharedVolumeWithLimits(input: { orgId: string; volum
     if (input.sizeGiB > limits.sharedVolumeMaxSizeGiB) throw new SharedVolumeLimitError('shared_volume_max_size', `volume size exceeds the ${limits.sharedVolumeMaxSizeGiB} GiB organization limit`, 413);
     const rows = await tx.execute(sql`
       SELECT usage_bytes, deleted_at FROM volumes
-       WHERE id = ${input.volumeId} AND org_id = ${input.orgId} AND type = 'shared'
+       WHERE id = ${input.volumeId} AND org_id = ${input.orgId} AND driver = 'object_fuse'
        FOR UPDATE
     `) as Array<{ usage_bytes: string | number; deleted_at: Date | null }>;
     const row = rows[0];
@@ -178,7 +178,7 @@ export async function reserveSharedVolumeBytes(input: {
     if (input.volumeId) {
       const volumeRows = await tx.execute(sql`
         SELECT usage_bytes, size_gb, deleted_at FROM volumes
-         WHERE id = ${input.volumeId} AND org_id = ${input.orgId} AND type = 'shared'
+         WHERE id = ${input.volumeId} AND org_id = ${input.orgId} AND driver = 'object_fuse'
          FOR UPDATE
       `) as Array<{ usage_bytes: string | number; size_gb: number; deleted_at: Date | null }>;
       const volume = volumeRows[0];
@@ -236,7 +236,7 @@ export async function admitSharedSnapshot(input: {
     if (!limits.allowSnapshots || limits.sharedVolumeMaxSnapshotsPerVolume <= 0) throw new SharedVolumeLimitError('shared_volume_snapshots_disabled', 'Shared Volume snapshots are disabled for this organization');
     const snapshots = await tx.execute(sql`
       SELECT count(*)::int AS count FROM volume_snapshots
-       WHERE volume_id = ${input.volumeId} AND type = 'shared' AND deleted_at IS NULL
+       WHERE volume_id = ${input.volumeId} AND driver = 'object_fuse' AND deleted_at IS NULL
     `) as Array<{ count: number }>;
     if (Number(snapshots[0]?.count ?? 0) >= limits.sharedVolumeMaxSnapshotsPerVolume) throw new SharedVolumeLimitError('shared_volume_snapshot_count', `volume has reached its ${limits.sharedVolumeMaxSnapshotsPerVolume} snapshot limit`);
     const used = await accountedBytes(tx, input.orgId);
@@ -250,7 +250,7 @@ export async function admitSharedSnapshot(input: {
     });
     await tx.insert(volumeSnapshots).values({
       id: input.snapshotId, volumeId: input.volumeId, orgId: input.orgId,
-      type: 'shared', state: 'creating',
+      type: 'shared', driver: 'object_fuse', state: 'creating',
     });
     return reservationId;
   });

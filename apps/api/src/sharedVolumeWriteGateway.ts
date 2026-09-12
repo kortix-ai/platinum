@@ -176,7 +176,7 @@ async function lockBoundCapability(
   const volume = await tx.execute(sql`
     SELECT id FROM volumes
      WHERE id = (SELECT volume_id FROM volume_attachments WHERE id = ${identity.attachmentId})
-       AND org_id = ${preliminary[0].org_id} AND type = 'shared' AND deletion_completed_at IS NULL
+       AND org_id = ${preliminary[0].org_id} AND driver = 'object_fuse' AND deletion_completed_at IS NULL
      FOR UPDATE
   `) as unknown as Array<{ id: string }>;
   if (!volume[0]) fail('shared_volume_gateway_stale_capability', 'Shared Volume no longer exists');
@@ -208,7 +208,7 @@ async function lockBoundCapability(
          s.state = ANY(${`{${(options.sandboxStates ?? ['running']).join(',')}}`}::text[])
          AND s.deleted_at IS NULL
        `}
-       AND v.org_id = c.org_id AND v.type = 'shared' AND v.deletion_completed_at IS NULL
+       AND v.org_id = c.org_id AND v.driver = 'object_fuse' AND v.deletion_completed_at IS NULL
        AND ${options.lifecycleCleanup ? sql`true` : sql`
          h.shared_volume_v = ${1} AND h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_VERSION}
          AND h.state = 'ready'
@@ -284,7 +284,7 @@ export async function openSharedVolumeWriteGateway(input: { hostId: string; orga
          AND a.volume_id = ${input.volumeId} AND a.sandbox_id = ${input.sandboxId}
          AND a.subpath = ${input.subpath} AND v.org_id = ${input.organizationId}
          AND a.mode = 'rw' AND a.detached_at IS NULL AND a.state IN ('pending', 'attached')
-         AND v.org_id = ${preliminary[0].org_id} AND v.type = 'shared' AND v.deletion_completed_at IS NULL
+         AND v.org_id = ${preliminary[0].org_id} AND v.driver = 'object_fuse' AND v.deletion_completed_at IS NULL
          AND s.org_id = v.org_id AND s.host_id = ${input.hostId}
          AND s.state IN ('running', 'starting', 'resuming', 'restoring') AND s.deleted_at IS NULL
          AND h.shared_volume_v = ${1} AND h.shared_volume_write_gateway_v = ${SHARED_VOLUME_WRITE_GATEWAY_VERSION}
@@ -532,8 +532,8 @@ export async function reserveSharedVolumeGatewayMutation(input: GatewayIdentity 
       const volumeMax = Math.min(cap.size_gb, limits.sharedVolumeMaxSizeGiB) * GIB;
       if (Number(cap.volume_usage_bytes) + pending.bytes + reservedBytes > volumeMax) fail('shared_volume_volume_quota', 'volume quota would be exceeded', 413);
       const aggregate = await tx.execute(sql`
-        SELECT COALESCE((SELECT SUM(usage_bytes) FROM volumes WHERE org_id = ${orgId} AND type = 'shared' AND deletion_completed_at IS NULL), 0)::bigint
-          + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots WHERE org_id = ${orgId} AND type = 'shared' AND deleted_at IS NULL), 0)::bigint
+        SELECT COALESCE((SELECT SUM(usage_bytes) FROM volumes WHERE org_id = ${orgId} AND driver = 'object_fuse' AND deletion_completed_at IS NULL), 0)::bigint
+          + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots WHERE org_id = ${orgId} AND driver = 'object_fuse' AND deleted_at IS NULL), 0)::bigint
           + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations WHERE org_id = ${orgId}
               AND ((durable AND state IN ('active', 'ambiguous'))
                 OR (NOT durable AND state = 'active' AND expires_at > NOW()))), 0)::bigint AS total

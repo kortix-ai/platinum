@@ -93,6 +93,7 @@ import { ulid } from 'ulid';
 import { and, asc, desc, eq, isNull, inArray, lt, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
+import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import {
   orgSecrets, orgSecretVersions, sandboxSecretBindings, SECRET_NAME_RE,
 } from '../orgSecrets/schema';
@@ -859,8 +860,8 @@ export async function bumpSecretsEpoch(tx: any, sandboxIds: string[]): Promise<v
  * collision as a name collision, so each constraint gets its own answer.
  */
 function uniqueViolation(e: any): { error: string; code: string } | null {
-  if (String(e?.code ?? '') !== '23505') return null;
-  const constraint = String(e?.constraint_name ?? e?.constraint ?? '');
+  if (!isUniqueViolation(e)) return null;
+  const constraint = pgConstraintName(e) ?? '';
   if (constraint.includes('sandbox_env')) {
     return { error: 'this sandbox already has a live binding under that env_name', code: 'env_name_conflict' };
   }

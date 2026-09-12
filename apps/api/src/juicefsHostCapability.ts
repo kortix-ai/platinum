@@ -1,0 +1,124 @@
+// JuiceFS host capability contract.
+//
+// The control plane deliberately does not know how to mount JuiceFS. It owns
+// only Development enablement, a filesystem display name, and a precomputed
+// non-secret bootstrap fingerprint. Metadata URLs/passwords, object-store
+// endpoint/credentials, mount/cache paths and discovered UUIDs stay in the
+// root-only host carrier. The first verified host bootstrap records the full
+// config fingerprint; every scheduler decision thereafter compares that hash.
+
+import { eq, sql } from 'drizzle-orm';
+import { hosts, juicefsFilesystemBootstraps } from './db/schema';
+import { db } from './db/client';
+
+export const JUICEFS_VOLUME_WIRE_VERSION = 3;
+export const JUICEFS_GIT_WIRE_VERSION = 1;
+export const JUICEFS_SNAPSHOT_WIRE_VERSION = 1;
+export const JUICEFS_BOOTSTRAP_WIRE_VERSION = 1;
+
+const Hash = /^[0-9a-f]{64}$/;
+const Development = 'development';
+
+/** CP-safe carrier input. This must be precomputed by the host-only carrier
+ * renderer from the complete non-secret mount identity; the API process never
+ * parses a metadata URL or object-store coordinate. */
+export function juicefsBootstrapConfigFingerprint(env: Record<string, string | undefined> = process.env): string | null {
+  if (env.PT_JUICEFS_ENVIRONMENT !== Development) return null;
+  const filesystemName = env.PT_JUICEFS_FILESYSTEM_NAME?.trim() ?? '';
+  const fingerprint = env.PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT?.trim().toLowerCase() ?? '';
+  if (!filesystemName || /[\r\n\0]/.test(filesystemName) || !Hash.test(fingerprint)) return null;
+  return fingerprint;
+}
+
+/** Kept as a narrow non-secret helper for callers/tests. A scheduler must use
+ * `readyJuicefsConfigFingerprint`, because the full value is host-discovered
+ * and stored only after the one-winner format/bootstrap receipt succeeds. */
+export function juicefsConfigFingerprint(env: Record<string, string | undefined> = process.env): string | null {
+  const value = env.PT_JUICEFS_CONFIG_FINGERPRINT?.trim().toLowerCase() ?? '';
+  return Hash.test(value) ? value : null;
+}
+
+/** Ready bootstrap is the durable handoff from the host-only carrier. No raw
+ * location, credential, role, UUID env value, or filesystem path is accepted
+ * from the CP process. */
+export async function readyJuicefsConfigFingerprint(): Promise<string | null> {
+  const expectedBootstrapFingerprint = juicefsBootstrapConfigFingerprint();
+  if (!expectedBootstrapFingerprint) return null;
+  const [row] = await db.select({
+    state: juicefsFilesystemBootstraps.state,
+    filesystemUuid: juicefsFilesystemBootstraps.filesystemUuid,
+    bootstrapConfigFingerprint: juicefsFilesystemBootstraps.bootstrapConfigFingerprint,
+    configFingerprint: juicefsFilesystemBootstraps.configFingerprint,
+    storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
+  }).from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, Development)).limit(1);
+  if (!row || row.state !== 'ready' || !row.filesystemUuid
+    || row.bootstrapConfigFingerprint !== expectedBootstrapFingerprint
+    || !row.configFingerprint || !Hash.test(row.configFingerprint)
+    || !row.storageIdentityHash || !Hash.test(row.storageIdentityHash)) return null;
+  return row.configFingerprint;
+}
+
+export type JuicefsHostCapability = {
+  juicefsVolumeV?: number | null;
+  juicefsConfigFingerprint?: string | null;
+  juicefsGitV?: number | null;
+  juicefsSnapshotV?: number | null;
+  juicefsBootstrapV?: number | null;
+  juicefsBootstrapConfigFingerprint?: string | null;
+};
+
+/** A pre-mount carrier is sufficient only for the one formatter selection.
+ * It never satisfies normal scheduler/mount eligibility: hosts remain v0/null
+ * until they have joined and heartbeat the discovered filesystem fingerprint. */
+export function hostSupportsJuicefsBootstrap(
+  host: JuicefsHostCapability | null | undefined,
+  bootstrapFingerprint: string | null,
+): boolean {
+  return !!bootstrapFingerprint
+    && Hash.test(bootstrapFingerprint)
+    && host?.juicefsBootstrapV === JUICEFS_BOOTSTRAP_WIRE_VERSION
+    && host?.juicefsBootstrapConfigFingerprint === bootstrapFingerprint;
+}
+
+export function hostSupportsJuicefs(
+  host: JuicefsHostCapability | null | undefined,
+  fingerprint: string | null,
+): boolean {
+  return !!fingerprint
+    && Hash.test(fingerprint)
+    && host?.juicefsVolumeV === JUICEFS_VOLUME_WIRE_VERSION
+    && host?.juicefsConfigFingerprint === fingerprint;
+}
+
+export function hostSupportsJuicefsSnapshots(host: JuicefsHostCapability | null | undefined, fingerprint: string | null): boolean {
+  return hostSupportsJuicefs(host, fingerprint) && host?.juicefsSnapshotV === JUICEFS_SNAPSHOT_WIRE_VERSION;
+}
+
+export function hostSupportsJuicefsGit(host: JuicefsHostCapability | null | undefined, fingerprint: string | null): boolean {
+  return hostSupportsJuicefs(host, fingerprint) && host?.juicefsGitV === JUICEFS_GIT_WIRE_VERSION;
+}
+
+/** Scheduler-ready SQL gate. Every caller must additionally require the usual
+ * fresh heartbeat; this helper is intentionally only the compatibility tuple. */
+export function juicefsHostSqlGate(fingerprint: string | null) {
+  if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
+  return sql`${hosts.juicefsVolumeV} = ${JUICEFS_VOLUME_WIRE_VERSION}
+    AND ${hosts.juicefsConfigFingerprint} = ${fingerprint}`;
+}
+
+/** Carrier-only SQL gate used by the first formatter selector. It must never
+ * be substituted for `juicefsHostSqlGate`, because it intentionally precedes
+ * a mounted UUID/fingerprint. */
+export function juicefsBootstrapHostSqlGate(bootstrapFingerprint: string | null) {
+  if (!bootstrapFingerprint || !Hash.test(bootstrapFingerprint)) return sql`false`;
+  return sql`${hosts.juicefsBootstrapV} = ${JUICEFS_BOOTSTRAP_WIRE_VERSION}
+    AND ${hosts.juicefsBootstrapConfigFingerprint} = ${bootstrapFingerprint}`;
+}
+
+export function juicefsSnapshotHostSqlGate(fingerprint: string | null) {
+  return sql`${juicefsHostSqlGate(fingerprint)} AND ${hosts.juicefsSnapshotV} = ${JUICEFS_SNAPSHOT_WIRE_VERSION}`;
+}
+
+export function juicefsGitHostSqlGate(fingerprint: string | null) {
+  return sql`${juicefsHostSqlGate(fingerprint)} AND ${hosts.juicefsGitV} = ${JUICEFS_GIT_WIRE_VERSION}`;
+}

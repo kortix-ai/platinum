@@ -31,6 +31,7 @@ export const DB_READY: boolean = await (async () => {
   try {
     const p = postgres(url, { max: 1, connect_timeout: 5, idle_timeout: 1 });
     await p`SELECT 1`;
+    await warnIfMoneyPathUnprotected(p);
     await p.end();
     return true;
   } catch {
@@ -41,6 +42,58 @@ export const DB_READY: boolean = await (async () => {
     return false;
   }
 })();
+
+/**
+ * SAY IT ONCE, UP FRONT, WHEN THE SECOND MIGRATION LANE WAS NOT APPLIED.
+ *
+ * `bun run db:migrate` runs apps/api/drizzle/migrations/ only. The uniqueness
+ * keys the money path claims through are built CONCURRENTLY from
+ * apps/api/migrations/, because a plain CREATE INDEX on credit_ledger blocks
+ * writers for the whole build. A database with only the first lane therefore has
+ * no replay protection at all.
+ *
+ * WHY THIS BELONGS IN THE HARNESS. billingLedgerGuards.int.test.ts fails
+ * explicitly on that state, but only for someone who runs that file. Everyone
+ * else gets a suite that mostly passes and one assertion somewhere else failing
+ * with `Expected: false / Received: true` — which reads as a flaky dedup test,
+ * not as a missing index. That has now cost two people an afternoon. Worse are
+ * the suites that PASS: several exercise idempotent writes without asserting the
+ * dedup, so on such a database they go green while proving nothing.
+ *
+ * A WARNING, NOT A FAILURE. The harness is loaded by every *.int.test.ts,
+ * including many that never touch money, and turning a local database's state
+ * into a red suite for all of them would be worse than the confusion it
+ * prevents. The dedicated guard test is where this is an error.
+ *
+ * Never throws: a catalogue query failing must not stop the suite from running.
+ */
+async function warnIfMoneyPathUnprotected(p: ReturnType<typeof postgres>): Promise<void> {
+  try {
+    const rows = await p`
+      SELECT i.relname AS idx, x.indisready AS ready, x.indisunique AS uniq
+        FROM pg_index x
+        JOIN pg_class i ON i.oid = x.indexrelid
+        JOIN pg_class c ON c.oid = x.indrelid
+       WHERE c.relname = 'credit_ledger'
+         AND i.relname = 'credit_ledger_idempotency_key_key'` as any[];
+    const r = rows[0];
+    if (r && r.ready === true && r.uniq === true) return;
+    console.warn(
+      '\n[integration] ******************************************************************\n'
+      + `[integration] ${!r ? 'credit_ledger_idempotency_key_key is MISSING'
+                            : 'credit_ledger_idempotency_key_key exists but is NOT ENFORCING'} `
+      + 'on this database.\n'
+      + '[integration] Credit grants and usage debits are NOT idempotent here, so a replay applies\n'
+      + '[integration] TWICE. Any dedup assertion will fail, and suites that exercise idempotent\n'
+      + '[integration] writes without asserting it will PASS while proving nothing.\n'
+      + '[integration] Both migration lanes are required (CLAUDE.md rule 5). Apply the second:\n'
+      + '[integration]   cd apps/api && for f in migrations/*.sql; do \\\n'
+      + '[integration]     [ "$f" = "migrations/bauth_cutover.sql" ] && continue; \\\n'
+      + '[integration]     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"; done\n'
+      + '[integration] ******************************************************************\n',
+    );
+  } catch { /* a catalogue read must never stop the suite */ }
+}
 
 /** A fresh max-pooled client for a suite. Remember to `.end()` in afterAll. */
 export const intPg = (max = 4) => postgres(url, { max, connect_timeout: 5 });

@@ -643,7 +643,13 @@ describe('the consequence chain this deadline is argued from', () => {
     expect(rec, 'the failed-start reap is no longer restricted to starting/resuming')
       .toContain("if ((row.state === 'starting' || row.state === 'resuming') && row.cmd_status !== 'done') {");
     // …and the convergence a stopping row takes instead must still be there.
-    expect(rec, "the stuck-stopping path no longer converges the row to 'stopped'")
+    // Whitespace-normalised. The property is that the converge sets 'stopped'
+    // guarded on 'stopping'; how the statement happens to be wrapped across
+    // lines is not that property, and pinning the literal made this go red when
+    // a RETURNING clause was added so the transition could be settled. Same
+    // reason db/lint-migrations.ts strips comments before matching.
+    const flat = rec.replace(/\s+/g, ' ');
+    expect(flat, "the stuck-stopping path no longer converges the row to 'stopped'")
       .toContain("SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping'");
   });
 

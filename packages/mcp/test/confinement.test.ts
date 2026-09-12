@@ -183,7 +183,12 @@ describe('T2 confinement', () => {
     const idTools = (await client.listTools()).tools
       .filter((t) => (t.inputSchema as { properties?: Record<string, unknown> })?.properties?.sandbox_id)
       .map((t) => t.name).sort();
-    expect(idTools).toEqual([...SANDBOX_BOUND_TOOLS].sort());
+    // Git workspace creation carries a sandbox ID as control-plane metadata,
+    // but every volume surface is deliberately unregistered for a confined
+    // MCP session. It must not be added to SANDBOX_BOUND_TOOLS unless its
+    // handler itself resolves a guest sandbox through resolveSandbox.
+    const explicitlyNonConfined = ['volume_git_workspace_create'];
+    expect(idTools).toEqual([...SANDBOX_BOUND_TOOLS, ...explicitlyNonConfined].sort());
     await close();
   });
 });

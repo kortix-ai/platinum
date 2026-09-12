@@ -89,10 +89,30 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeWriteGatewayConstraint: boolean;
       sharedVolumeGatewayLedgerTables: number;
       sharedVolumeGatewayReservationColumns: number;
-      sharedVolumeOneLiveRwIndex: boolean;
+      sharedVolumeLegacyOneLiveRwIndex: boolean;
       sharedVolumeGatewayDeleteFence: boolean;
       sharedVolumeGatewayRateAction: boolean;
       sharedVolumeGatewayHashKeyVersion: boolean;
+      juicefsGitProjects: boolean;
+      juicefsGitProjectDeleteKind: boolean;
+      juicefsIdentityBindingFences: number;
+      juicefsStorageIdentityAuditColumns: number;
+      juicefsRecoveryEpochWithoutBootstrap: number;
+      requestWatermarks: boolean;
+      requestWatermarkColumns: number;
+      requestWatermarkIndex: boolean;
+      requestWatermarkChecks: number;
+      segmentCompactColumns: number;
+      segmentOpenPerResource: boolean;
+      segmentLegacyOpenIndexGone: boolean;
+      segmentInvariantChecks: number;
+      segmentFillfactor: boolean;
+      watermarkSegWriterStamp: boolean;
+      writerFenceTable: boolean;
+      writerFenceIndexes: number;
+      writerFenceCondition: boolean;
+      writerFenceEnableAlways: boolean;
+      writerFenceStorageColumns: number;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -184,15 +204,183 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and column_name in ('durable', 'attachment_id', 'capability_generation',
                                 'operation_key', 'state')) as "sharedVolumeGatewayReservationColumns",
         exists(select 1 from pg_indexes
-          where schemaname = 'public' and indexname = 'volume_attachments_one_live_rw_per_volume_uq') as "sharedVolumeOneLiveRwIndex",
+          where schemaname = 'public' and indexname = 'volume_attachments_one_live_rw_per_legacy_volume_uq') as "sharedVolumeLegacyOneLiveRwIndex",
         exists(select 1 from pg_trigger
           where tgname = 'shared_volume_gateway_reservation_delete_fence' and not tgisinternal) as "sharedVolumeGatewayDeleteFence",
         exists(select 1 from pg_constraint
           where conname = 'shared_volume_rate_events_action_ck'
             and pg_get_constraintdef(oid) like '%gateway_mutation%') as "sharedVolumeGatewayRateAction",
         exists(select 1 from information_schema.columns
-          where table_schema = 'public' and table_name = 'shared_volume_rw_capabilities'
-            and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion"`;
+                where table_schema = 'public' and table_name = 'shared_volume_rw_capabilities'
+                  and column_name = 'object_hash_key_version' and is_nullable = 'NO') as "sharedVolumeGatewayHashKeyVersion",
+        -- Canonical 0066: a fresh graph carries opaque Git project metadata and
+        -- the final project-purge operation is admitted by the DB constraint.
+        to_regclass('public.juicefs_git_projects') is not null as "juicefsGitProjects",
+        exists(select 1 from pg_constraint
+                where conname = 'juicefs_volume_operations_kind_ck'
+                  and conrelid = 'juicefs_volume_operations'::regclass
+                  and pg_get_constraintdef(oid) like '%git_project_delete%') as "juicefsGitProjectDeleteKind",
+        -- Canonical 0066: every durable JuiceFS graph edge is write-once after the
+        -- documented initial bind, rather than merely tenant-scoped.
+        (select count(*)::int from pg_trigger
+          where tgname in (
+            'juicefs_volume_attachment_identity_immutable_fence',
+            'juicefs_snapshot_identity_immutable_fence',
+            'juicefs_git_project_identity_immutable_fence',
+            'juicefs_git_workspace_identity_immutable_fence',
+            'juicefs_git_checkpoint_identity_immutable_fence',
+            'juicefs_git_merge_identity_immutable_fence',
+            'juicefs_operation_identity_binding_immutable_fence'
+          ) and not tgisinternal) as "juicefsIdentityBindingFences",
+        -- Canonical 0066: the control plane records only a redacted storage identity
+        -- hash, never host-only storage coordinates or credentials.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and (table_name, column_name) in (
+              ('hosts', 'juicefs_storage_identity_hash'),
+              ('juicefs_filesystem_bootstraps', 'storage_identity_hash')
+            )) as "juicefsStorageIdentityAuditColumns",
+        -- Canonical 0067: a recovery epoch is a fence ON a filesystem, so one
+        -- must not survive the chain for a namespace with no ready bootstrap.
+        -- Such a row fences the very bootstrap that would create the filesystem
+        -- and is unrecoverable from any surface that exists today.
+        (select count(*)::int from juicefs_filesystem_recovery_epochs e
+          where e.state = 'manual_required'
+            and not exists (select 1 from juicefs_filesystem_bootstraps b
+                             where b.namespace = e.namespace
+                               and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap",
+        -- The cumulative request receipt and frozen policy must be present
+        -- with its complete shape on both fresh and upgraded databases.
+        to_regclass('public.billing_request_watermarks') is not null as "requestWatermarks",
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_request_watermarks'
+            and (
+              (column_name in ('id', 'org_id', 'sandbox_id') and data_type = 'text' and is_nullable = 'NO')
+              or (column_name = 'user_id' and data_type = 'text' and is_nullable = 'YES')
+              or (column_name = 'ts' and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'unit_price_micros' and data_type = 'bigint' and is_nullable = 'NO')
+              or (column_name = 'rows_enabled' and data_type = 'boolean' and is_nullable = 'NO')
+              or (column_name in ('accumulators_enabled', 'enforced') and data_type = 'boolean' and is_nullable = 'YES')
+              or (column_name = 'quantity' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "requestWatermarkColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_request_watermarks'
+            and indexname = 'billing_request_watermarks_org_ts') as "requestWatermarkIndex",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_request_watermarks'::regclass
+            and conname in (
+              'billing_request_watermarks_unit_price_micros_check',
+              'billing_request_watermarks_quantity_check'
+            )) as "requestWatermarkChecks",
+        -- 0074: the compact usage representation. Columns, the per-resource open
+        -- key, and BOTH new CHECKs -- the two writer invariants the windowed
+        -- readers rest on (a segment ends where it last billed; billed_secs never
+        -- exceeds its span). Asserted on fresh AND upgraded databases because an
+        -- upgraded one is where an ADD COLUMN ... NOT NULL would fail if the
+        -- table were ever non-empty.
+        (select count(*)::int from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'billing_usage_segments'
+            and (
+              (column_name in ('period_start', 'settled_through')
+                 and data_type = 'timestamp with time zone' and is_nullable = 'NO')
+              or (column_name = 'settle_count' and data_type = 'bigint' and is_nullable = 'NO')
+            )) as "segmentCompactColumns",
+        exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_res_uniq') as "segmentOpenPerResource",
+        -- The single-open-row-per-sandbox index this replaced permits only ONE
+        -- open segment, which the two-resources-per-sandbox shape violates.
+        not exists(select 1 from pg_indexes
+          where schemaname = 'public'
+            and tablename = 'billing_usage_segments'
+            and indexname = 'billing_usage_segments_open_uniq') as "segmentLegacyOpenIndexGone",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_segments'::regclass
+            and conname in (
+              'billing_usage_segments_close_aligned_chk',
+              'billing_usage_segments_billed_span_chk'
+            )) as "segmentInvariantChecks",
+        -- fillfactor is not expressible in schema.ts and is therefore invisible
+        -- to the db:gen drift check. Without it every settlement update goes
+        -- off-page and the table regains the time-driven growth it exists to
+        -- remove, silently. This is the only thing that would catch its loss.
+        (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
+           from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- The fleet-readiness stamp. Without it the cutover cannot tell that
+        -- every process settling writes segments -- only that some writer does --
+        -- and an older control plane would keep writing raw rows that nobody
+        -- counts once the boundary is set.
+        exists(select 1 from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'sandbox_billing_watermark'
+            and column_name = 'seg_writer_at') as "watermarkSegWriterStamp",
+        -- 0082's evidence table and its two read paths (the readiness window,
+        -- and "which sandbox is this process settling"). Born with the table, so
+        -- the hot-table index lint does not apply.
+        exists(select 1 from pg_class
+          where relname = 'billing_writer_fence_hits' and relkind = 'r') as "writerFenceTable",
+        (select count(*)::int from pg_indexes
+          where schemaname = 'public' and tablename = 'billing_writer_fence_hits'
+            and indexname in ('bill_wfence_refused_idx', 'bill_wfence_sandbox_idx')) as "writerFenceIndexes",
+        -- THE FENCE ITSELF, and its exact condition. Neither is expressible in
+        -- schema.ts, so db:gen is blind to both: this is the only thing that
+        -- would catch the trigger being dropped, or -- far worse, because it
+        -- fails silently and in the safe-looking direction -- its WHEN clause
+        -- being widened. Each clause is load-bearing and is pinned separately:
+        -- drop the billed_through comparison and the cutover's own open_ver bump
+        -- gets fenced; drop the finalized_at test and an undelete leaves a live
+        -- sandbox with a closed watermark, i.e. running free; drop the
+        -- seg_writer_at test and every settlement in the fleet stops.
+        (select pg_get_triggerdef(t.oid) ~ 'BEFORE UPDATE ON public\.sandbox_billing_watermark'
+            and pg_get_triggerdef(t.oid) ~ 'new\.billed_through > old\.billed_through'
+            -- The storage arm, pinned separately. Compute and storage advance
+            -- INDEPENDENT watermarks, and a stopped box billing storage never
+            -- touches billed_through -- most of a real fleet. A fence that lost
+            -- this clause would still read as though it covered every writer.
+            -- COALESCEd on BOTH sides since 0085, and the pin moved with it
+            -- rather than being relaxed. The column is nullable, and a bare
+            -- a bare new-greater-than-old with old NULL evaluates to NULL rather
+            -- than false, so the whole predicate goes NULL and the trigger does
+            -- not fire at all: an unstamped build advanced the arm from NULL and
+            -- debited the GiB-hours with no evidence. Pinning the coalesced form
+            -- is what stops a later, tidier-looking edit reintroducing it.
+            -- Backslashes DOUBLED. This is a template literal, so a single
+            -- backslash is eaten by JS before Postgres ever sees it: the
+            -- neighbouring pins above degrade from an escaped dot to "any
+            -- character" and still happen to match, but an eaten backslash in
+            -- front of a parenthesis leaves the regex unbalanced and Postgres
+            -- rejects it outright.
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(new\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'COALESCE\\(old\\.storage_billed_through, ''-infinity'
+            and pg_get_triggerdef(t.oid) ~ 'old\.finalized_at IS NULL'
+            and pg_get_triggerdef(t.oid) ~ 'new\.seg_writer_at IS DISTINCT FROM old\.seg_writer_at'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceCondition",
+        -- 0083, re-applied by 0085 because CREATE TRIGGER resets it. 'O'
+        -- (ORIGIN) does not fire under session_replication_role='replica' --
+        -- what pg_restore --disable-triggers sets and a logical replication
+        -- apply worker runs under, i.e. the paths that replay old writes. The
+        -- readiness gate asserts on this flag, so a fence that silently
+        -- reverted to 'O' would pass a presence check while sitting inert.
+        (select t.tgenabled = 'A'
+           from pg_trigger t
+           join pg_class c on c.oid = t.tgrelid
+          where c.relname = 'sandbox_billing_watermark'
+            and t.tgname = 'trg_billing_refuse_unstamped_settlement'
+            and not t.tgisinternal) as "writerFenceEnableAlways",
+        -- 0084. Without these a storage-only refusal is recorded against two
+        -- EQUAL compute watermarks and reads as a no-op.
+        (select count(*)::int from information_schema.columns
+          where table_name = 'billing_writer_fence_hits'
+            and column_name in ('old_storage_billed_through',
+                                'new_storage_billed_through')) as "writerFenceStorageColumns"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -217,10 +405,30 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeWriteGatewayConstraint: true,
       sharedVolumeGatewayLedgerTables: 5,
       sharedVolumeGatewayReservationColumns: 5,
-      sharedVolumeOneLiveRwIndex: true,
+      sharedVolumeLegacyOneLiveRwIndex: true,
       sharedVolumeGatewayDeleteFence: true,
       sharedVolumeGatewayRateAction: true,
       sharedVolumeGatewayHashKeyVersion: true,
+      juicefsGitProjects: true,
+      juicefsGitProjectDeleteKind: true,
+      juicefsIdentityBindingFences: 7,
+      juicefsStorageIdentityAuditColumns: 2,
+      juicefsRecoveryEpochWithoutBootstrap: 0,
+      requestWatermarks: true,
+      requestWatermarkColumns: 10,
+      requestWatermarkIndex: true,
+      requestWatermarkChecks: 2,
+      segmentCompactColumns: 3,
+      segmentOpenPerResource: true,
+      segmentLegacyOpenIndexGone: true,
+      segmentInvariantChecks: 2,
+      segmentFillfactor: true,
+      watermarkSegWriterStamp: true,
+      writerFenceTable: true,
+      writerFenceIndexes: 2,
+      writerFenceCondition: true,
+      writerFenceEnableAlways: true,
+      writerFenceStorageColumns: 2,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -247,11 +455,10 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
 }
 
 test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
-  // Tripwire: this pins to the CURRENT final migration on purpose. A new
-  // migration landing on top must update this number — the point is to force
-  // a conscious look at assertFinalSchema() below rather than let coverage
-  // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787896800000);
+  // Tripwire: this pins the CURRENT final migration timestamp while the schema
+  // assertion below pins every object introduced by it. A new migration must
+  // update both deliberately; changing only a timestamp cannot pass.
+  expect(finalMigration.folderMillis).toBe(1788998717538);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -289,6 +496,112 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
     for (const name of names) {
       await admin.unsafe(`drop database if exists "${name}" with (force)`).catch(() => {});
     }
+    await admin.end();
+  }
+}, 120_000);
+
+
+test.skipIf(!DB_READY)('canonical JuiceFS migration keeps fork edges per-operation while allowing one checkpoint to produce multiple targets', async () => {
+  const name = `pt_juicefs_identity_${process.pid}_${Date.now()}`;
+  if (!/^pt_juicefs_identity_[0-9]+_[0-9]+$/.test(name)) throw new Error('unsafe scratch database name');
+  const admin = postgres(baseUrl, { max: 1, prepare: false });
+  try {
+    await admin.unsafe(`create database "${name}"`);
+    const scratchUrl = databaseUrl(name);
+    await runMigrator(scratchUrl);
+    const scratch = postgres(scratchUrl, { max: 1, prepare: false, onnotice: () => {} });
+    try {
+      const org = 'org_juicefs_identity';
+      const source = 'vol_juicefs_identity_source';
+      const targetOne = 'vol_juicefs_identity_target_one';
+      const targetTwo = 'vol_juicefs_identity_target_two';
+      const snapshot = 'snap_juicefs_identity';
+      const operation = 'jfop_juicefs_identity_one';
+      const operationTwo = 'jfop_juicefs_identity_two';
+      await scratch`INSERT INTO bauth_organization (id, name, slug)
+                    VALUES (${org}, 'identity', 'juicefs-identity')`;
+      for (const [id, volumeName] of [[source, 'source'], [targetOne, 'target-one'], [targetTwo, 'target-two']] as const) {
+        await scratch`INSERT INTO volumes
+          (id, org_id, name, type, driver, size_gb, inode_quota, state, backing_type)
+          VALUES (${id}, ${org}, ${volumeName}, 'shared', 'juicefs', 1, 1000, 'available', 'juicefs')`;
+      }
+      await scratch`INSERT INTO volume_snapshots
+        (id, volume_id, org_id, type, driver, state, source_generation)
+        VALUES (${snapshot}, ${source}, ${org}, 'shared', 'juicefs', 'ready', 1)`;
+
+      // The user-visible scalar is a latest-restore projection. A second
+      // distinct fork may advance it without retargeting either restore op.
+      await scratch`UPDATE volume_snapshots SET restore_volume_id = ${targetOne} WHERE id = ${snapshot}`;
+      await scratch`UPDATE volume_snapshots SET restore_volume_id = ${targetTwo} WHERE id = ${snapshot}`;
+      const [projection] = await scratch<{ restoreVolumeId: string }[]>`
+        SELECT restore_volume_id AS "restoreVolumeId" FROM volume_snapshots WHERE id = ${snapshot}`;
+      expect(projection?.restoreVolumeId).toBe(targetTwo);
+
+      // The restore route inserts the complete immutable graph in one write.
+      // This executes against the migrated 0087 trigger rather than merely
+      // source-matching the route: a later target/snapshot/expected UPDATE
+      // would be rejected after a host create may already have run.
+      await scratch`INSERT INTO juicefs_volume_operations
+        (id, org_id, volume_id, target_volume_id, snapshot_id, kind, idempotency_key, request_hash, expected)
+        VALUES (
+          ${operation}, ${org}, ${source}, ${targetOne}, ${snapshot}, 'restore',
+          'restore-identity-key-one', ${'a'.repeat(64)},
+          ${JSON.stringify({ sourceVolumeId: source, targetVolumeId: targetOne, snapshotId: snapshot, sourceGeneration: 1, targetGeneration: 1, volumeGeneration: 1 })}
+        )`;
+      // A second caller key is a distinct immutable fork edge, not a mutation
+      // of the first operation or the checkpoint's source identity.
+      await scratch`INSERT INTO juicefs_volume_operations
+        (id, org_id, volume_id, target_volume_id, snapshot_id, kind, idempotency_key, request_hash, expected)
+        VALUES (
+          ${operationTwo}, ${org}, ${source}, ${targetTwo}, ${snapshot}, 'restore',
+          'restore-identity-key-two', ${'b'.repeat(64)},
+          ${JSON.stringify({ sourceVolumeId: source, targetVolumeId: targetTwo, snapshotId: snapshot, sourceGeneration: 1, targetGeneration: 1, volumeGeneration: 1 })}
+        )`;
+      const [restoreEdges] = await scratch<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM juicefs_volume_operations
+        WHERE id IN (${operation}, ${operationTwo})
+          AND volume_id = ${source} AND snapshot_id = ${snapshot}`;
+      expect(restoreEdges?.count).toBe(2);
+      let retargetError: unknown;
+      try {
+        await scratch`UPDATE juicefs_volume_operations
+          SET target_volume_id = ${targetTwo} WHERE id = ${operation}`;
+      } catch (error) {
+        retargetError = error;
+      }
+      expect(String(retargetError)).toContain('juicefs operation restore target binding is immutable');
+      let sourceError: unknown;
+      try {
+        await scratch`UPDATE volume_snapshots
+          SET volume_id = ${targetOne} WHERE id = ${snapshot}`;
+      } catch (error) {
+        sourceError = error;
+      }
+      expect(String(sourceError)).toContain('juicefs snapshot source identity is immutable');
+
+      // Attribution IDs are immutable application data except for the FK's
+      // deliberate ON DELETE SET NULL anonymization path. This must not turn a
+      // normal user/account cleanup into a history-retention outage.
+      const actor = 'usr_juicefs_identity';
+      const project = 'jfgp_juicefs_identity';
+      const merge = 'jfgm_juicefs_identity';
+      await scratch`INSERT INTO bauth_user (id, email)
+        VALUES (${actor}, 'juicefs-identity@example.invalid')`;
+      await scratch`INSERT INTO juicefs_git_projects
+        (id, org_id, project_key, quota_bytes, inode_quota, state)
+        VALUES (${project}, ${org}, 'identity-project', 1073741824, 100000, 'ready')`;
+      await scratch`INSERT INTO juicefs_git_merges
+        (id, org_id, project_id, operation_id, source_branch, target_branch, actor_user_id, actor_type)
+        VALUES (${merge}, ${org}, ${project}, 'jfop_git_identity', 'feature', 'main', ${actor}, 'user')`;
+      await scratch`DELETE FROM bauth_user WHERE id = ${actor}`;
+      const [anonymized] = await scratch<{ actorUserId: string | null }[]>`
+        SELECT actor_user_id AS "actorUserId" FROM juicefs_git_merges WHERE id = ${merge}`;
+      expect(anonymized?.actorUserId).toBeNull();
+    } finally {
+      await scratch.end();
+    }
+  } finally {
+    await admin.unsafe(`drop database if exists "${name}" with (force)`).catch(() => {});
     await admin.end();
   }
 }, 120_000);

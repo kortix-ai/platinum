@@ -12,6 +12,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
@@ -548,7 +549,7 @@ const Field = ({ label, hint, children }) => html`
 
 const Input = ({ className = '', ...p }) => html`<input class=${`input ${className}`} ...${p} />`;
 
-const Select = ({ className = '', children, ...p }) => html`<select class=${`input ${className}`} ...${p}>${children}</select>`;
+const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} className=${`input ${className}`} ...${p}>${children}<//>`;
 
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
@@ -628,10 +629,10 @@ const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true,
       </div>
       <div class="flex items-center gap-2 sm:gap-3 ml-auto">
         <span class="text-zinc-600 hidden sm:inline">size</span>
-        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
-                class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
+        <${PlatinumSelect} value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
+                className="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
           ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page}${pages === null ? '' : ` / ${pages}`}</span>
         <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
                 class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
@@ -1101,6 +1102,12 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
           <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
+          ${/* runner kinds the host advertised on heartbeat — what the scheduler
+               gates a runtime's placement on. Absent means an agent older than
+               the field, which the CP treats as microvm-only. */
+            Array.isArray(h.metadata?.runnerKinds) && h.metadata.runnerKinds.length
+              ? html`<div class="text-[10px] text-zinc-500 mt-0.5" title="runner kinds advertised on heartbeat — the scheduler places a runtime only where its runner is">runs ${h.metadata.runnerKinds.join(' · ')}</div>`
+              : null}
         </div>
         <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
       </div>
@@ -1252,6 +1259,7 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
       <td class="text-zinc-500">${s.orgId.slice(0, 12)}</td>
       <td><${Badge} state=${s.state} /></td>
       <td class="text-zinc-300 tabular-nums text-[11px]">${s.cpu}c·${(s.ramMb/1024).toFixed(1)}g${s.gpus?`·${s.gpus}gpu`:''}</td>
+      <td class="text-violet-300 font-mono text-[11px]" title="the Worker this cell boots from (runtime cell)">${s.worker || '—'}</td>
       <td class="text-zinc-300 text-[11px]">${s.internalIp || '—'}</td>
       <td class="text-zinc-500 text-[11px]">${ageStr(s.createdAt)}</td>
       <td class="px-3">
@@ -1300,7 +1308,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
           <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-                <th>id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="text-right">actions</th>
+                <th>id</th><th>org</th><th>state</th><th>spec</th><th>worker</th><th>ip</th><th>age</th><th class="text-right">actions</th>
               </tr></thead>
               <tbody class="divide-y divide-zinc-900">${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
             </table>
@@ -1501,9 +1509,9 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
       <form onSubmit=${submit}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
           <${Field} label="zone">
-            <select value=${zone} onChange=${(e) => setZone(e.target.value)} class="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
+            <${PlatinumSelect} value=${zone} onChange=${(e) => setZone(e.target.value)} className="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
               ${['fr-par-1','fr-par-2','fr-par-3','nl-ams-1','nl-ams-2','pl-waw-1','pl-waw-2','pl-waw-3'].map(z => html`<option key=${z} value=${z}>${z}</option>`)}
-            </select>
+            <//>
           <//>
           <${Field} label="commercial_type" hint="scaleway offer name">
             <${Input} value=${commercialType} onInput=${(e) => setCt(e.target.value)} placeholder="EM-B130E-NVMe-64G" />
@@ -2496,9 +2504,9 @@ const CommandsTab = ({ token }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
                  placeholder="search op · compute · host · error…" class="input disabled:opacity-40" />
         </div>
-        <select value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} class="input disabled:opacity-40" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} className="input disabled:opacity-40" style=${{ width: 'auto' }}>
           ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <button onClick=${() => setStuckOnly(v => !v)} title="show only host-commands stuck >2m"
           class=${`badge ${stuckOnly ? 'b-err' : 'b-mut'}`} style=${{ height: 'var(--ctl-h)', display: 'inline-flex', alignItems: 'center', padding: '0 .6rem', cursor: 'pointer' }}>
           stuck >2m${stuckRows.length ? ` · ${stuckRows.length}` : ''}
@@ -2561,10 +2569,10 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)}
                  placeholder="search id · template · ip · org…" class="input" />
         </div>
-        <select value=${state} onChange=${e => setState(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${state} onChange=${e => setState(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         ${onCreate && html`<button onClick=${onCreate} class="btn-primary ml-auto">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
@@ -2644,22 +2652,22 @@ const EventsView = ({ token }) => {
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3 text-[12px]">
-        <select value=${kind} onChange=${e => setKind(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${kind} onChange=${e => setKind(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
-        </select>
-        <select value=${severity} onChange=${e => setSev(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${severity} onChange=${e => setSev(e.target.value)} className="input" style=${{ width: 'auto' }}>
           <option value="">all severity</option>
           <option value="error">error</option>
           <option value="warn">warn</option>
           <option value="info">info</option>
-        </select>
-        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} className="input" style=${{ width: 'auto' }}>
           <option value=${1}>last 1h</option>
           <option value=${6}>last 6h</option>
           <option value=${24}>last 24h</option>
           <option value=${72}>last 3d</option>
           <option value=${168}>last 7d</option>
-        </select>
+        <//>
         <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
@@ -2691,7 +2699,7 @@ const BillingView = ({ token }) => {
   // whole day's GROUP BY 120 times an hour. The server also caches and
   // single-flights it now (analyticsCache.ts); this halves the work again.
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
@@ -2703,13 +2711,14 @@ const BillingView = ({ token }) => {
           <div class="table-scroll">
           <table class="w-full text-xs data-table">
             <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>usd</th>
+              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>requests</th><th>usd</th>
             </tr></thead>
             <tbody class="divide-y divide-zinc-900">${rows.map((b, i) => html`
               <tr key=${i}>
                 <td class="text-zinc-300 font-mono">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.cpuSeconds || b.cpu_seconds || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.ramMbSeconds || b.ram_mb_seconds || 0).toLocaleString()}</td>
+                <td class="tabular-nums text-zinc-300">${Number(b.requests || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
               </tr>`)}</tbody></table></div>`}
     </div>`;
@@ -2724,7 +2733,26 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
       cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
       theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
     });
-    const fit = new FitAddon.FitAddon();
+    // The IMPORTED class, not `FitAddon.FitAddon`.
+    //
+    // This read `new FitAddon.FitAddon()`, which is correct only against the
+    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
+    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
+    // Here the identifier resolves to the module-scope `import { FitAddon }`
+    // instead, which IS the class, so `.FitAddon` is undefined and this threw
+    //
+    //   TypeError: FitAddon.FitAddon is not a constructor
+    //
+    // inside useEffect, on every attempt to open a compute unit's terminal from
+    // the admin panel. An effect that throws is not caught by rendering: React
+    // unmounts the tree, and /admin has no error boundary, so the whole page
+    // went to "This page couldn't load" rather than the modal failing.
+    //
+    // The window shim on line ~50 stays — dashboard/page.tsx and
+    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
+    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
+    // file simply has the real import in scope and should use it.
+    const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(containerRef.current);
     fit.fit();
@@ -3037,9 +3065,9 @@ const TopOrgsView = ({ token }) => {
         <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
         <div class="flex items-center gap-1 shrink-0">
           <span class="text-zinc-600">sort</span>
-          <select class="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
+          <${PlatinumSelect} className="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
             ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
-          </select>
+          <//>
           <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
         </div>
       </div>
@@ -4152,6 +4180,21 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 // older control plane must never block the dialog — it degrades to "unavailable".
 const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
 const KEY_AUTO_TOPUP = 'flags.auto_topup';
+const KEY_BILLING_WRITE_MODE = 'billing.write_mode';
+const BILLING_WRITE_MODES = {
+  disabled: 'Stop usage metering. Time while disabled is not billed on resume.',
+  events: 'Record usage in per-minute billing events.',
+  dual: 'Write both billing events and accumulators for reconciliation.',
+  // The conditions are named rather than summarised as "cutover checks": this
+  // used to say a completed cutover was the requirement, which was true and
+  // useless -- the transition was then refused for a 24h wait the operator had
+  // no way to see coming. The wait is gone; these four are what the server
+  // actually evaluates, and it returns the failing ones verbatim.
+  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read '
+    + 'cutover whose boundary has passed, the database writer fence installed and armed and proven to '
+    + 'refuse an unstamped settlement, no fenced settlement in the last 30 minutes, and recent '
+    + 'segment-writing settlements on every arm that has work.',
+};
 const fetchBlastRadius = async (token) => {
   try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
   catch (e) { return { _err: String(e?.message || e) || 'unavailable' }; }
@@ -4235,15 +4278,20 @@ const ConfigView = ({ token }) => {
     // category === 'pricing', so flags.billing_enforced (category 'flags') was
     // one unconfirmed click away from enforcing real money fleet-wide.
     const key = item.key;
+    const modeChange = key === KEY_BILLING_WRITE_MODE;
+    if (modeChange && !Object.hasOwn(BILLING_WRITE_MODES, value)) return;
     const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
     const moneyish = item.category === 'pricing' || item.category === 'billing'
-      || /^flags\.(bill|auto_topup)/.test(key) || hardGate;
+      || /^flags\.(bill|auto_topup)/.test(key) || hardGate || modeChange;
     if (moneyish) {
       const on = value === true;
       let title = 'Change billing config?';
       let body = `Set ${key} = ${shortJson(value)}`;
       let tone = 'warn';
-      if (item.category === 'pricing') {
+      if (modeChange) {
+        title = 'Change metering mode?';
+        body = `Change ${item.value} → ${value}.\n\n${BILLING_WRITE_MODES[value]}\n\nApplies fleet-wide. Server cutover checks still apply.`;
+      } else if (item.category === 'pricing') {
         title = 'Change pricing config?';
         body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
       } else if (key === KEY_BILLING_ENFORCED) {
@@ -4285,7 +4333,7 @@ const ConfigView = ({ token }) => {
       const ok = await uiConfirm({
         title, subtitle: key, body, tone,
         confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
-        requireType: hardGate ? (on ? 'enable' : 'disable') : undefined,
+        requireType: modeChange ? value : hardGate ? (on ? 'enable' : 'disable') : undefined,
       });
       if (!ok) return;
     }
@@ -4303,7 +4351,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?` + (item.key === KEY_BILLING_WRITE_MODE ? `\n\nChange ${item.value} → ${item.default}. ${BILLING_WRITE_MODES[item.default] || ''} Applies fleet-wide. Server cutover checks still apply.` : ''), confirmLabel: 'Revert', tone: 'warn', requireType: item.key === KEY_BILLING_WRITE_MODE ? String(item.default) : undefined }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -4390,7 +4438,22 @@ const ConfigView = ({ token }) => {
                     <div class="text-zinc-600 text-[11px]">${item.description}</div>
                   </td>
                   <td class="px-3 py-2">
-                    ${item.type === 'boolean'
+                    ${item.key === KEY_BILLING_WRITE_MODE
+                      ? html`<div class="flex flex-col gap-2" style=${{ minWidth: '16rem' }}>
+                          <div class="flex items-center gap-2">
+                            <${PlatinumSelect} aria-label="Billing write mode" className="input font-mono" style=${{ width: '16rem' }}
+                              value=${cur ?? ''} disabled=${busy === item.key}
+                              onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}>
+                              ${!Object.hasOwn(BILLING_WRITE_MODES, cur) && html`<option value=${cur ?? ''} disabled>${cur || 'Unknown mode'}</option>`}
+                              ${Object.keys(BILLING_WRITE_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
+                            <//>
+                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!changed || cur === item.value || !Object.hasOwn(BILLING_WRITE_MODES, cur) || busy === item.key}
+                              onClick=${() => put(item, String(cur))}>save</button>
+                          </div>
+                          <div class="text-[11px] text-zinc-500">${BILLING_WRITE_MODES[cur] || 'Select a supported metering mode.'}</div>
+                        </div>`
+                      : item.type === 'boolean'
                       ? html`<button
                           class=${'badge ' + (cur ? 'b-run' : 'b-mut')}
                           style=${{ cursor: 'pointer', opacity: busy === item.key ? 0.5 : 1 }}
@@ -4915,12 +4978,12 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
         </div>
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
-          <select value=${stripeReason} class="input" style=${{ width: '13rem' }}
+          <${PlatinumSelect} value=${stripeReason} className="input" style=${{ width: '13rem' }}
             onChange=${e => setStripeReason(e.target.value)}>
             <option value="requested_by_customer">requested by customer</option>
             <option value="duplicate">duplicate</option>
             <option value="fraudulent">fraudulent</option>
-          </select>
+          <//>
         </div>
         <div class="flex-1" style=${{ minWidth: '15rem' }}>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required, audited)</div>
@@ -5178,14 +5241,14 @@ const PaymentsView = ({ token }) => {
         </div>
         <!-- .input is width:100%, so these must be pinned or each select eats a
              whole toolbar row and pushes the table off the first screen. -->
-        <select value=${type} class="input" style=${{ width: '10rem' }}
+        <${PlatinumSelect} value=${type} className="input" style=${{ width: '10rem' }}
           onChange=${e => setFilter(setType)(e.target.value)}>
           ${PAY_TYPES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
-        <select value=${state} class="input" style=${{ width: '13rem' }}
+        <//>
+        <${PlatinumSelect} value=${state} className="input" style=${{ width: '13rem' }}
           onChange=${e => setFilter(setState)(e.target.value)}>
           ${PAY_STATES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
+        <//>
         ${data?.stripe_configured === false && html`
           <span class="badge b-err" title="STRIPE_SECRET_KEY is unset on this control plane">refunds unavailable</span>`}
         <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${reload}>refresh</button>
@@ -5589,9 +5652,9 @@ const StuckBadge = ({ token }) => {
 // divider at the foot of the sidebar (Settings).
 // ── FINANCE · pricing vs competitor + profitability ───────────────────────
 // Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
-// "target" column modeling price at ⅓ of the competitor reference. The factor
+// "target" column modeling price at a factor (default 0.67) of the competitor reference. The factor
 // input edits the MODEL only; live billing rates are untouched (change those in
-// settings if you ever decide to actually apply ⅓-of-competitor pricing).
+// settings if you ever decide to actually apply the modeled factor).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   // 24h default and no 30d option: this view runs four aggregations over the raw
@@ -5667,7 +5730,7 @@ const ProfitabilityView = ({ token }) => {
         <div class="space-y-2">
           ${bar('competitor', usd(compV, 4), w(compV), 'bg-zinc-600')}
           ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
-          ${bar('target ⅓', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
+          ${bar('target', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
         </div>
       </div>`;
   };
@@ -5779,7 +5842,7 @@ const ProfitabilityView = ({ token }) => {
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         ${pnlCard('at current pricing', cur, false)}
-        ${pnlCard('at ⅓-of-competitor pricing', tgt, true)}
+        ${pnlCard('at target-of-competitor pricing', tgt, true)}
       </div>
 
       <div class="frame p-4 sm:p-5">
@@ -6073,6 +6136,123 @@ const InvitesTab = ({ token }) => {
     </div>`;
 };
 
+const JUICEFS_ADMIN_LIMIT_FIELDS = [
+  ['juicefsVolumeMaxCount', 'volumes'], ['juicefsVolumeMaxSizeGiB', 'GiB / volume'], ['juicefsVolumeMaxTotalGiB', 'aggregate GiB'],
+  ['juicefsVolumeMaxInodes', 'inodes / volume'], ['juicefsVolumeMaxSnapshotsPerVolume', 'checkpoints / volume'],
+  ['juicefsSnapshotMaxTotalGiB', 'checkpoint GiB'], ['juicefsSnapshotMaxTotalInodes', 'checkpoint inodes'], ['juicefsSnapshotRetentionDays', 'retention days'],
+  ['juicefsVolumeMaxMountedPerSandbox', 'mounts / sandbox'], ['juicefsVolumeMaxRwAttachments', 'RW attachments'],
+  ['juicefsVolumeCreatePerMinute', 'creates / min'], ['juicefsVolumeCreatePerHour', 'creates / hour'],
+  ['juicefsVolumeSnapshotPerTenMinutes', 'checkpoints / 10m'], ['juicefsVolumeSnapshotPerDay', 'checkpoints / day'],
+  ['juicefsGitProjectMaxCount', 'Git projects'], ['juicefsGitProjectMaxSizeGiB', 'Git GiB / project'],
+  ['juicefsGitProjectMaxTotalGiB', 'Git aggregate GiB'], ['juicefsGitProjectMaxInodes', 'Git inodes / project'],
+];
+const JUICEFS_ADMIN_FLAG_DEFS = [
+  ['juicefsVolumesEnabled', 'juicefs_volumes_enabled', 'volume driver'],
+  ['juicefsMultiRwEnabled', 'juicefs_multi_rw_enabled', 'multi-RW'],
+  ['juicefsSnapshotsEnabled', 'juicefs_snapshots_enabled', 'checkpoints'],
+  ['juicefsGitWorkspacesEnabled', 'juicefs_git_workspaces_enabled', 'Git workspaces'],
+  ['juicefsBillingEvidenceEnabled', 'juicefs_billing_evidence_enabled', 'billing evidence'],
+];
+
+// Development-only operator rail. It does not reuse the generic config editor:
+// its server endpoints row-lock and merge only JuiceFS fields, preserving every
+// Local/object-FUSE/tier attribute even when two panels edit concurrently.
+const JuicefsAdminView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/juicefs.json', token, 5000);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [tierEdit, setTierEdit] = useState(null);
+  const [tierDraft, setTierDraft] = useState({});
+  const [orgId, setOrgId] = useState('');
+  const [orgDraft, setOrgDraft] = useState({});
+  const [orgGrant, setOrgGrant] = useState(false);
+  const call = async (path, body, label) => {
+    setBusy(label); setMsg(null);
+    try {
+      const r = await apiFetch(path, token, { method: 'PUT', body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setMsg({ ok: true, text: `${label} saved` }); await reload(); return j;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return null; }
+    finally { setBusy(''); }
+  };
+  const saveTier = async () => {
+    const patch = {};
+    for (const [field] of JUICEFS_ADMIN_LIMIT_FIELDS) {
+      const n = Number(tierDraft[field]);
+      if (!Number.isSafeInteger(n) || n < 0) { setMsg({ ok: false, text: `${field} must be a non-negative integer` }); return; }
+      patch[field] = n;
+    }
+    patch.juicefsVolumeAllowRwMount = tierDraft.juicefsVolumeAllowRwMount === true;
+    const out = await call('/internal/admin/juicefs/tiers/' + encodeURIComponent(tierEdit), patch, `${tierEdit} JuiceFS limits`);
+    if (out) setTierEdit(null);
+  };
+  const chooseOrg = (id) => {
+    setOrgId(id);
+    const o = data?.org_overrides?.[id] || {};
+    setOrgGrant(o.juicefsVolumes === true);
+    setOrgDraft(Object.fromEntries(JUICEFS_ADMIN_LIMIT_FIELDS.map(([field]) => [field, o[field] ?? 0])));
+  };
+  const saveOrg = async () => {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) { setMsg({ ok: false, text: 'select a valid organization' }); return; }
+    const limits = {};
+    for (const [field] of JUICEFS_ADMIN_LIMIT_FIELDS) {
+      const n = Number(orgDraft[field]);
+      if (!Number.isSafeInteger(n) || n < 0) { setMsg({ ok: false, text: `${field} must be a non-negative integer` }); return; }
+      limits[field] = n;
+    }
+    limits.juicefsVolumeAllowRwMount = orgDraft.juicefsVolumeAllowRwMount === true;
+    await call('/internal/admin/juicefs/orgs/' + encodeURIComponent(orgId), { grant: orgGrant, limits }, 'organization JuiceFS grant + override');
+  };
+  if (loading && !data) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err && !data) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  if (data?.state === 'unavailable') return html`<div class="p-4"><div class="rounded border border-amber-900/60 bg-amber-950/15 p-3 text-xs text-amber-200"><div class="font-medium">JuiceFS is unavailable</div><div class="mt-1 text-amber-200/70">This operator surface only activates on the Development control plane. No gates or limits can be changed here.</div></div></div>`;
+  const flags = data?.flags || {};
+  const hosts = data?.hosts || [];
+  const summary = data?.summary || {};
+  return html`<div class="space-y-5">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+    <div class="rounded border border-violet-900/50 bg-violet-950/10 p-3">
+      <div class="flex items-start gap-3"><div><div class="text-[11px] uppercase tracking-wider text-violet-300">JuiceFS Shared Volumes · Development</div><div class="text-[10px] text-zinc-500 mt-1">Every gate defaults off. Zero limits disable the matching operation; grants are explicit per organization.</div></div>
+      <button class=${'btn-secondary ml-auto text-[11px] ' + (flags.emergency_write_lock ? '!border-red-800 !text-red-300' : '')} disabled=${busy === 'write lock'} onClick=${() => call('/internal/admin/juicefs/emergency-write-lock', { enabled: !flags.emergency_write_lock }, 'write lock')}>${flags.emergency_write_lock ? 'unlock writes' : 'emergency read-only lock'}</button></div>
+      <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2 mt-3">${JUICEFS_ADMIN_FLAG_DEFS.map(([bodyKey, flagKey, label]) => { const enabled = flags[flagKey] === true; return html`<button key=${flagKey} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-violet-800 bg-violet-950/30' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === label} onClick=${() => call('/internal/admin/juicefs/flags', { [bodyKey]: !enabled }, label)}><div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-violet-300' : 'text-zinc-600')}>${enabled ? 'enabled' : 'disabled'}</div></button>`; })}</div>
+    </div>
+
+    <div class="grid md:grid-cols-2 xl:grid-cols-4 gap-3">
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">bootstrap</div><div class="mt-1 text-sm text-zinc-200">${data?.bootstrap?.state || 'uninitialized'}</div><div class="text-[10px] text-zinc-600 mt-1">${data?.bootstrap?.uuid_recorded ? 'filesystem UUID recorded' : 'UUID unavailable — scheduling refused'}</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">metadata database</div><div class="mt-1 text-sm text-zinc-200">${data?.metadata_database?.status || 'unavailable'}</div><div class="text-[10px] text-zinc-600 mt-1">latency ${data?.metadata_database?.latency_ms ?? 'unavailable'} · URL never shown</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">object storage</div><div class="mt-1 text-sm text-zinc-200">unavailable</div><div class="text-[10px] text-zinc-600 mt-1">v1 reports only aggregate errors; no endpoint or bucket is shown</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">cache</div><div class="mt-1 text-sm text-zinc-200">v1 free-space only</div><div class="text-[10px] text-zinc-600 mt-1">used/configured bytes require a future verified heartbeat</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">live usage</div><div class="mt-1 text-sm text-zinc-200 tabular-nums">${fmtBytes(Number(summary.logical_bytes || 0))} · ${Number(summary.logical_inodes || 0).toLocaleString()} inodes</div><div class="text-[10px] text-zinc-600 mt-1">${summary.active_attachments || 0} attachments · ${summary.active_rw_attachments || 0} RW · ${summary.uncertain_operations || 0} uncertain${Number(summary.manual_required_operations || 0) ? ` · ${summary.manual_required_operations} manual` : ''}</div>${flags.emergency_write_lock && html`<div class=${'text-[10px] mt-1 ' + (Number(summary.emergency_rw_outstanding || 0) ? 'text-amber-300' : 'text-emerald-300')}>${Number(summary.emergency_rw_outstanding || 0) ? `${summary.emergency_rw_outstanding} RW export(s) awaiting verified quiesce · ${summary.emergency_quiesce_uncertain || 0} uncertain` : 'all RW exports quiesced'}</div>`}</div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3"><div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">host compatibility + mount health</div><div class="text-[10px] text-zinc-600 mb-3">Missing/stale telemetry is unavailable and refused. The panel never infers green health from a version alone.</div>
+      <div class="table-scroll rounded border border-zinc-900"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left"><th>host</th><th>compatibility</th><th>heartbeat</th><th>mount</th><th>cache</th><th>Git</th><th>attachments</th><th>metadata/object errors</th></tr></thead><tbody class="divide-y divide-zinc-900">${hosts.map((h) => html`<tr key=${h.id}><td class="font-mono text-zinc-300">${h.id}</td><td><span class=${'badge ' + (h.compatibility === 'compatible' ? 'b-run' : h.compatibility === 'degraded' ? 'b-mut' : 'b-err')}>${h.compatibility}</span></td><td class="tabular-nums text-zinc-500">${h.heartbeat_age_s == null ? '—' : h.heartbeat_age_s + 's'}</td><td>${h.metrics == null ? 'unavailable' : h.metrics.mount_healthy ? 'healthy' : 'failed'}</td><td>${h.metrics == null ? 'unavailable' : (h.metrics.cache_pressure ? 'pressure' : fmtBytes(h.metrics.cache_free_bytes))}</td><td>${h.juicefs_git_v === 1 ? 'v1' : 'unavailable'}</td><td class="tabular-nums">${h.metrics?.active_attachments ?? '—'}</td><td class="tabular-nums text-zinc-500">${h.metrics == null ? '—' : `${h.metrics.metadata_errors ?? 0} / ${h.metrics.object_store_errors ?? 0}`}</td></tr>`)}</tbody></table></div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3"><div class="flex items-center"><div><div class="text-[11px] uppercase tracking-wider text-zinc-400">tier policy</div><div class="text-[10px] text-zinc-600 mt-1">Live, checkpoint and canonical-Git caps. Editing merges only these fields under a server-side row lock.</div></div></div>
+      <div class="table-scroll rounded border border-zinc-900 mt-3"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left"><th>tier</th><th>volumes</th><th>GiB / total</th><th>inode cap</th><th>checkpoint cap / retention</th><th>RW cap</th><th>Git projects · GiB / total</th><th></th></tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(data?.tiers || {}).map(([tier, v]) => html`<tr key=${tier}><td class="font-mono text-zinc-200">${tier}</td><td>${v.juicefsVolumeMaxCount ?? 0}</td><td>${v.juicefsVolumeMaxSizeGiB ?? 0} / ${v.juicefsVolumeMaxTotalGiB ?? 0}</td><td>${Number(v.juicefsVolumeMaxInodes ?? 0).toLocaleString()}</td><td>${v.juicefsVolumeMaxSnapshotsPerVolume ?? 0} / ${v.juicefsSnapshotRetentionDays ?? 0}d</td><td>${v.juicefsVolumeMaxRwAttachments ?? 0}</td><td>${v.juicefsGitProjectMaxCount ?? 0} · ${v.juicefsGitProjectMaxSizeGiB ?? 0} / ${v.juicefsGitProjectMaxTotalGiB ?? 0}</td><td><button class="btn-secondary text-[11px]" onClick=${() => { setTierEdit(tier); setTierDraft({ ...Object.fromEntries(JUICEFS_ADMIN_LIMIT_FIELDS.map(([f]) => [f, v[f] ?? 0])), juicefsVolumeAllowRwMount: v.juicefsVolumeAllowRwMount === true }); }}>edit</button></td></tr>`)}</tbody></table></div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3 space-y-3"><div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant + override</div><div class="text-[10px] text-zinc-600">Grant/revoke is isolated to <span class="font-mono">juicefsVolumes</span>; Local and object-FUSE policy remains intact.</div></div>
+      <${Select} value=${orgId} onChange=${(e) => chooseOrg(e.target.value)}><option value="">select organization…</option>${(orgsData || []).map((o) => html`<option key=${o.id} value=${o.id}>${o.name || o.id} · ${o.id}</option>`)}<//>
+      ${orgId && html`<div class="frame p-3"><div class="flex gap-2 items-center mb-3"><span class="font-mono text-xs text-zinc-300">${orgId}</span><span class=${'badge ' + (orgGrant ? 'b-run' : 'b-mut')}>${orgGrant ? 'granted' : 'not granted'}</span><button class="btn-secondary ml-auto text-[11px]" onClick=${() => setOrgGrant(!orgGrant)}>${orgGrant ? 'revoke' : 'grant'}</button><button class="btn-ghost text-[11px]" disabled=${busy === 'reset JuiceFS override'} onClick=${() => call('/internal/admin/juicefs/orgs/' + encodeURIComponent(orgId), { resetLimits: true }, 'reset JuiceFS override')}>reset override</button></div><div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2">${JUICEFS_ADMIN_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${label}><${Input} type="number" min="0" step="1" value=${orgDraft[field] ?? 0} onInput=${(e) => setOrgDraft((d) => ({ ...d, [field]: Number(e.target.value) }))} /><//>`)}</div><label class="flex items-center gap-2 text-xs text-zinc-300 mt-3"><input type="checkbox" checked=${orgDraft.juicefsVolumeAllowRwMount === true} onChange=${(e) => setOrgDraft((d) => ({ ...d, juicefsVolumeAllowRwMount: e.target.checked }))} /> organization may use RW mounts within global/tier cap</label><div class="flex justify-end mt-3"><button class="btn-primary" disabled=${busy} onClick=${saveOrg}>save grant + override</button></div></div>`}
+    </div>
+
+    <div class="grid md:grid-cols-2 xl:grid-cols-4 gap-3"><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">usage drift</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${fmtBytes(Math.abs(Number(summary.usage_drift_bytes || 0)))} / ${Number(summary.usage_drift_inodes || 0).toLocaleString()} i</div><div class="text-[10px] text-zinc-600 mt-1">quota drift ${fmtBytes(Math.abs(Number(summary.quota_drift_bytes || 0)))}</div></div><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">checkpoint retention</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${summary.ready_snapshots || 0} ready · ${fmtBytes(Number(summary.snapshot_logical_bytes || 0))}</div><div class="text-[10px] text-zinc-600 mt-1">versions accounted separately from /live quota</div></div><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">Git project state</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${summary.git_projects || 0} projects · ${summary.git_workspaces || 0} workspaces</div><div class="text-[10px] text-zinc-600 mt-1">reserved ${fmtBytes(Number(summary.git_quota_bytes || 0))} · ${Number(summary.git_inode_quota || 0).toLocaleString()} i</div><div class="text-[10px] text-zinc-600 mt-1">${summary.git_logical_bytes == null ? 'logical usage unavailable pending verified host receipt' : `${fmtBytes(Number(summary.git_logical_bytes))} · ${Number(summary.git_logical_inodes || 0).toLocaleString()} i`}</div><div class="text-[10px] text-zinc-600 mt-1">drift ${fmtBytes(Math.abs(Number(summary.git_usage_drift_bytes || 0)))} · ${summary.git_billing_evidence_samples || 0} verified samples</div><div class="text-[10px] text-zinc-600 mt-1">${summary.git_retained_workspaces || 0} retained/deleting · ${summary.git_next_retention_until ? `next ${fmtDate(summary.git_next_retention_until)}` : 'no retention deadline'}</div></div><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">billing evidence</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${flags.juicefs_billing_evidence_enabled ? 'observe-only enabled' : 'disabled'}</div><div class="text-[10px] text-zinc-600 mt-1">${summary.billing_evidence_samples || 0} volume samples · ${summary.git_billing_evidence_samples || 0} Git samples</div><div class="text-[10px] text-zinc-600 mt-1">${summary.billing_evidence_outbox_pending || 0} / ${summary.git_billing_evidence_outbox_pending || 0} pending · no pricing, credits, cache or object allocation</div></div></div>
+    ${(data?.uncertain_operations || []).length > 0 && html`<div class="rounded border border-amber-900/60 bg-amber-950/15 p-3"><div class="text-[11px] uppercase tracking-wider text-amber-300 mb-2">uncertain durable operations</div><div class="text-[10px] text-amber-200/70 mb-2">Timeout/lost response is not treated as failure. Reconciliation retains the fence until a verified host receipt resolves it; a manual-required receipt stops automated retries without releasing the fence.</div><div class="font-mono text-[11px] text-zinc-400 space-y-1">${data.uncertain_operations.map((o) => html`<div key=${o.id}>${o.kind} · ${o.id} · attempt ${o.attempt}${o.manual_required_at ? ` · manual:${o.manual_resolution || 'required'}` : ''}</div>`)}</div></div>`}
+    ${tierEdit && html`<${Modal} title=${tierEdit + ' · JuiceFS limits'} onClose=${() => setTierEdit(null)} wide><div class="text-[10px] text-zinc-500 mb-3">Zero disables the operation. Backend validation also enforces consistent aggregate, rate and RW relationships.</div><div class="grid sm:grid-cols-2 gap-x-4">${JUICEFS_ADMIN_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${label}><${Input} type="number" min="0" step="1" value=${tierDraft[field] ?? 0} onInput=${(e) => setTierDraft((d) => ({ ...d, [field]: Number(e.target.value) }))} /><//>`)}</div><label class="flex items-center gap-2 text-xs text-zinc-300 mt-3"><input type="checkbox" checked=${tierDraft.juicefsVolumeAllowRwMount === true} onChange=${(e) => setTierDraft((d) => ({ ...d, juicefsVolumeAllowRwMount: e.target.checked }))} /> tier permits RW mounts</label><div class="flex justify-end gap-2 mt-4"><button class="btn-secondary" onClick=${() => setTierEdit(null)}>cancel</button><button class="btn-primary" disabled=${busy} onClick=${saveTier}>save limits</button></div><//>`}
+  </div>`;
+};
+
+const SETTINGS_SUBS = [
+  { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
+  { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
+  { id: 'local-volumes', label: 'local volumes', hint: 'host disk · hard limits' },
+  { id: 'juicefs-volumes', label: 'JuiceFS · development', hint: 'distributed POSIX · default off' },
+];
+
 const NAV = [
   { id: 'overview',      label: 'overview',      icon: Gauge },
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
@@ -6105,6 +6285,7 @@ const NAV = [
     { id: 'runtime',        label: 'runtime config' },
     { id: 'shared-volumes', label: 'shared volumes' },
     { id: 'local-volumes',  label: 'local volumes' },
+    { id: 'juicefs-volumes', label: 'JuiceFS · development' },
   ] },
 ];
 
@@ -6241,15 +6422,10 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'settings': {
-        // One page, three sections, reachable horizontally. The sidebar and the
+        // One page, four sections, reachable horizontally. The sidebar and the
         // mobile strip already route these (NAV.settings.subs); this strip is
         // what makes them reachable on desktop without hunting the rail, and it
         // shares the same navigate() so the hash stays deep-linkable.
-        const SETTINGS_SUBS = [
-          { id: 'runtime',        label: 'runtime config', hint: 'flags · limits · pricing' },
-          { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
-          { id: 'local-volumes',  label: 'local volumes',  hint: 'host disk · hard limits' },
-        ];
         // Keep this fallback aligned with SETTINGS_SUBS[0] and NAV.settings.subs[0],
         // or landing on #settings shows one tab while another reads as active.
         const current = SETTINGS_SUBS.find((s) => s.id === activeSub)?.id ?? SETTINGS_SUBS[0].id;
@@ -6267,6 +6443,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           </div>
           ${current === 'shared-volumes' && html`<${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//>`}
           ${current === 'local-volumes'  && html`<${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//>`}
+          ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes · Development"><${JuicefsAdminView} token=${token} /><//>`}
           ${current === 'runtime'        && html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
         </div>`;
       }
