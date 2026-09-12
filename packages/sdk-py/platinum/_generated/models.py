@@ -9,6 +9,38 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
 
 
+class Worker(BaseModel):
+    """
+    A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.
+    """
+    name: str
+    script_name: str | None = Field(None, description='The wrangler `name` of the active version; null before the first activation.')
+    version: str | None = Field(None, description='Active version (16 hex, content-addressed); null before the first activation.')
+    prefix: str | None = None
+    cells: Any | None = Field(None, description='Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}.')
+
+
+class WorkerVersion(BaseModel):
+    name: str
+    script_name: str
+    version: str = Field(..., description="First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version.")
+    prefix: str
+    bytes: int
+
+
+class Cell(BaseModel):
+    id: str | None = None
+    state: str | None = None
+
+
+class WorkerActivation(BaseModel):
+    name: str
+    script_name: str
+    version: str
+    cells: list[Cell]
+    restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
+
+
 class ExposedPort(BaseModel):
     port: int
     url: str
@@ -65,6 +97,15 @@ class ProcLogs(BaseModel):
     drained: bool | None = Field(None, description='Both output streams reached EOF. When false, final bytes may still arrive even if running is false.')
     exit_code: int
     timed_out: bool | None = None
+
+
+class SandboxLogs(BaseModel):
+    source: str = Field(..., description='The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app.')
+    path: str = Field(..., description='Where that log lives inside the guest.')
+    sources: list[str] = Field(..., description="Every source this sandbox's runtime offers, so a client can build its tabs from one call.")
+    exists: bool = Field(..., description='false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty.')
+    lines: list[str] = Field(..., description='The last ?tail= lines (default 200, max 2000), oldest first, without line terminators.')
+    truncated: bool = Field(..., description='The file has more lines than were returned.')
 
 
 class State(Enum):
@@ -917,6 +958,8 @@ class SandboxState(BaseModel):
     cpu: int
     ramMb: int
     diskGb: int
+    runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
+    worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
     vsockCid: int | None = None
     internalIp: str | None = None
     exposedPorts: list[int] | None = None

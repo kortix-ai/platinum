@@ -41,6 +41,7 @@ on:
       - 'infra/deploy-hosts.sh'
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-volume-env.sh'
+      - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
       - 'infra/scripts/apply-host-juicefs-env.sh'
       - 'infra/scripts/reconcile-shared-volume-runtime.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'

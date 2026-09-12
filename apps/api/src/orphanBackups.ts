@@ -152,20 +152,40 @@ function backupPrefix(cfg: { prefix: string }): string {
 }
 
 /**
+ * Every prefix backups may live under: the control plane's own, plus whatever
+ * prefix the hosts have actually been writing — read off the keys they
+ * reported. The two are meant to agree (PT_S3_PREFIX on both), and on dev they
+ * did not: the CP scanned dev/backups/ (0 objects) while its hosts had written
+ * 196 backups, 117 GB, under prod/backups/ on the same bucket — never reaped,
+ * never shown (measured 2026-09-05). A scan that only looks where it would
+ * have written cannot see that; one that also looks where hosts DID write can.
+ */
+export function backupPrefixesFor(cfg: { prefix: string }, reportedKeys: Iterable<string | null | undefined>): string[] {
+  const out = new Set<string>([backupPrefix(cfg)]);
+  for (const k of reportedKeys) {
+    const m = typeof k === 'string' ? /^((?:[^/]+\/)*backups\/)[^/]+$/.exec(k) : null;
+    if (m) out.add(m[1]);
+  }
+  return [...out];
+}
+
+/**
  * List the bucket, diff against the DB, and record what has no row. Idempotent:
  * re-seeing an orphan only moves last_seen_at, so the retention clock is set by
  * the FIRST observation and cannot be reset by re-running the scan.
  */
-export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: number; bytes: number; firstSeen: number }> {
+export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: number; bytes: number; firstSeen: number; prefixes: string[] }> {
   const cfg = s3Cfg();
   if (!cfg) throw new Error('S3 is not configured (PT_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY)');
-  const objects = await listPrefix(makeClient(cfg), backupPrefix(cfg));
-
   const rows = await db.execute(sql`SELECT id, backup_s3_key FROM sandboxes`) as any[];
+  const prefixes = backupPrefixesFor(cfg, rows.map(r => r.backup_s3_key as string | null));
+  if (prefixes.length > 1) console.warn(`[orphan-backups] hosts write backups under ${prefixes.filter(p => p !== backupPrefix(cfg)).join(', ')} while this control plane's prefix is ${backupPrefix(cfg)} — PT_S3_PREFIX differs between hosts and CP; scanning all`);
+  const client = makeClient(cfg);
+  const objects = (await Promise.all(prefixes.map(p => listPrefix(client, p)))).flat();
   const liveIds = new Set<string>(rows.map(r => r.id as string));
   const liveKeys = new Set<string>(rows.filter(r => r.backup_s3_key).map(r => r.backup_s3_key as string));
   const { orphans } = classifyBackupObjects(objects, liveIds, liveKeys);
-  if (!orphans.length) return { scanned: objects.length, orphans: 0, bytes: 0, firstSeen: 0 };
+  if (!orphans.length) return { scanned: objects.length, orphans: 0, bytes: 0, firstSeen: 0, prefixes };
 
   // Ownership is PROVED, never supplied: billing_events.org_id is NOT NULL and
   // the table has no FK to sandboxes, so it is the one durable answer to "whose
@@ -197,7 +217,7 @@ export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: n
   }
   const bytes = orphans.reduce((a, o) => a + o.sizeBytes, 0);
   console.log(`[orphan-backups] scan: ${objects.length} objects, ${orphans.length} with no sandboxes row (${bytes} bytes), ${firstSeen} newly recorded`);
-  return { scanned: objects.length, orphans: orphans.length, bytes, firstSeen };
+  return { scanned: objects.length, orphans: orphans.length, bytes, firstSeen, prefixes };
 }
 
 /** The manifest, newest-first, with the reaper's verdict attached. */

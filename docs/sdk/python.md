@@ -80,7 +80,7 @@ Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the h
 |---|---|
 | `sandboxes.get(id)` | raw row (`dict`) |
 | `sandboxes.connect(id)` | hydrated `Sandbox` handle (404 raises `NotFoundError`) |
-| `sandboxes.list(limit=50, offset=0, state=None)` | `{rows, total, has_more}` |
+| `sandboxes.list(limit=50, offset=0, state=None, runtime=None)` | `{rows, total, has_more}` |
 | `sandboxes.iter(state=None, page_size=100)` | generator over every page |
 | `sandboxes.rename(id, name)` | set or clear the name (`None` clears; 409 if taken) |
 | `sandboxes.delete(id)` | delete (also `sbx.delete()`) |
@@ -312,3 +312,10 @@ except RateLimitError as e:
 ```
 
 Branch on `.code` for conflict detail, for example `sandbox_not_running`.
+## Workers
+
+```python
+client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.jsonc").read_text()), bundle=Path("dist/worker.js").read_bytes())
+client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
+client.workers.activate("pi-agent", version)
+```

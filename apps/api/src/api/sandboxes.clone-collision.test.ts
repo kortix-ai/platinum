@@ -89,6 +89,12 @@ test('clone survives a vsock-cid collision: re-rolls and does NOT 500', async ()
   // loadSbx → [sbx]; snapshot ownership check → [{id}]; active + legacy
   // volume manifests → []; templates → [tpl]
   selectQueue = [
+    // The runtime capability gate (src/runtimeGate.ts) loads the sandbox before
+    // the route does, to learn its runtime — /clone and /fork are gated because
+    // forking a CELL would produce two celld nodes owning one cell. Same row,
+    // and the loader caches it, so the route's own read is free; this queue is
+    // sequenced, so it needs the entry.
+    [{ id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null }],
     [{ id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null }],
     [{ id: 'snap_1' }],
     [], [],

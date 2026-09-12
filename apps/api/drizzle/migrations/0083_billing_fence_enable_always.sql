@@ -1,0 +1,25 @@
+-- THE FENCE WAS SKIPPABLE, AND THE ONE SETTING THAT SKIPS IT IS THE ONE A
+-- RESTORE USES.
+--
+-- CREATE TRIGGER produces tgenabled='O' (ORIGIN). An ORIGIN trigger does not
+-- fire while `session_replication_role='replica'`, and that is not an exotic
+-- state: it is what `pg_restore --disable-triggers` sets, what a logical
+-- replication apply worker runs under, and what restore runbooks reach for to
+-- make a reload finish. Measured on Postgres 16 against this exact migration:
+-- inside `SET LOCAL session_replication_role='replica'` an unstamped advance
+-- moved billed_through and wrote ZERO evidence rows. The fence was not merely
+-- quiet, it was absent.
+--
+-- Scope it honestly: that GUC is superuser-only, so the application role cannot
+-- reach this on its own and this is not a live escape for a stray control
+-- plane. It is the restore and replication paths -- exactly the paths that
+-- replay old writes -- and a fence whose whole purpose is to be trustworthy
+-- during a version transition may not have an off switch that maintenance
+-- tooling flips as a matter of course.
+--
+-- ENABLE ALWAYS fires in every replication role. It is also the property the
+-- readiness gate asserts on (tgenabled='A'): a fence that can be disabled by a
+-- session setting cannot be the evidence that replaces the deploy-window wait,
+-- because the catalog check would pass while the fence sat inert.
+ALTER TABLE "sandbox_billing_watermark"
+  ENABLE ALWAYS TRIGGER trg_billing_refuse_unstamped_settlement;

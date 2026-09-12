@@ -6773,6 +6773,69 @@ func deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID string) {
 	})
 }
 
+type juicefsSandboxAttachmentState struct {
+	attachmentID string
+	state        juicefsAttachmentState
+}
+
+// juicefsAttachmentStateMentionsSandbox extracts only the ownership fields from
+// a structurally damaged record. It lets a matching sandbox fail closed without
+// making an unrelated sandbox pay for damage outside its attachment inventory.
+func juicefsAttachmentStateMentionsSandbox(attachmentID, sandboxID string) (bool, error) {
+	var envelope struct {
+		Meta struct {
+			SandboxID string `json:"sandboxId"`
+		} `json:"meta"`
+		SandboxID string `json:"sandboxId"`
+	}
+	if err := readJuiceFSJSON(juicefsAttachmentStatePath(attachmentID), &envelope); err != nil {
+		return false, err
+	}
+	if envelope.Meta.SandboxID != "" && envelope.SandboxID != "" && envelope.Meta.SandboxID != envelope.SandboxID {
+		return envelope.Meta.SandboxID == sandboxID || envelope.SandboxID == sandboxID, errors.New("JuiceFS attachment state has conflicting sandbox identity")
+	}
+	return envelope.Meta.SandboxID == sandboxID || envelope.SandboxID == sandboxID, nil
+}
+
+func juicefsAttachmentStatesForSandbox(sandboxID string) ([]juicefsSandboxAttachmentState, error) {
+	entries, err := os.ReadDir(juicefsAttachmentRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	states := make([]juicefsSandboxAttachmentState, 0)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		attachmentID := strings.TrimSuffix(entry.Name(), ".json")
+		state, stateErr := readJuiceFSAttachmentState(attachmentID)
+		if stateErr == nil && (state.Meta.AttachmentID != attachmentID || state.Meta.VolumeID == "" || state.Meta.OrganizationID == "" || state.Meta.SandboxID == "") {
+			stateErr = errors.New("JuiceFS attachment state lacks recovery identity")
+		}
+		if stateErr != nil {
+			// Corrupt durable attachment state always retracts the global JuiceFS
+			// capability. It must not, however, turn every ordinary sandbox.start
+			// into failed-start merely because this per-sandbox recovery pass cannot
+			// attribute the record to that sandbox.
+			juicefsRootMountState.Lock()
+			juicefsRootMountState.fenced = true
+			juicefsRootMountState.Unlock()
+			mentionsSandbox, _ := juicefsAttachmentStateMentionsSandbox(attachmentID, sandboxID)
+			if mentionsSandbox {
+				return nil, errors.New("JuiceFS attachment state is unreadable")
+			}
+			continue
+		}
+		if state.Meta.SandboxID == sandboxID {
+			states = append(states, juicefsSandboxAttachmentState{attachmentID: attachmentID, state: state})
+		}
+	}
+	return states, nil
+}
+
 // recoverJuiceFSVolumesForSandbox is used both after host-agent adoption of a
 // running Cloud Hypervisor and after a normal sandbox start. It tears down any
 // exact persisted transport identity before rebuilding it; replay never guesses
@@ -6801,23 +6864,14 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 	// and reporting one is how a feature nobody enabled took down everyone's
 	// resume path. The `os.IsNotExist → nil` arm already said as much; it simply
 	// sat behind the gate that made it unreachable.
-	entries, err := os.ReadDir(juicefsAttachmentRoot)
+	states, err := juicefsAttachmentStatesForSandbox(sandboxID)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	// The directory can also exist and be EMPTY — the agent creates it on
-	// startup — so an absent root is not the only "no work" shape.
-	hasState := false
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
-			hasState = true
-			break
-		}
-	}
-	if !hasState {
+	// The root may contain valid or damaged state for other sandboxes. Neither
+	// is work for this start, so neither is allowed to resurrect the carrier
+	// requirement for a volume-free sandbox.
+	if len(states) == 0 {
 		return nil
 	}
 	c, configErr := juicefsConfigFromEnv()
@@ -6825,18 +6879,8 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		return errors.New("JuiceFS attachment recovery carrier is unavailable")
 	}
 	currentRootGeneration, generationErr := juicefsMountGenerationProbe(c)
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		attachmentID := strings.TrimSuffix(entry.Name(), ".json")
-		state, err := readJuiceFSAttachmentState(attachmentID)
-		if err != nil {
-			return errors.New("JuiceFS attachment state is unreadable")
-		}
-		if state.Meta.SandboxID != sandboxID {
-			continue
-		}
+	for _, persisted := range states {
+		attachmentID, state := persisted.attachmentID, persisted.state
 		// A durable checkpoint barrier is a distinct lifecycle.  Generic
 		// attachment recovery below deliberately unmounts and rebuilds stale
 		// transports, which is correct for normal attach replay but would expose

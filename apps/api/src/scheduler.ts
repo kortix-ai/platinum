@@ -8,7 +8,9 @@ import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
+import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { juicefsHostSqlGate } from './juicefsHostCapability';
+import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -144,6 +146,42 @@ export const hostHealthGate = () => sql`
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
+
+// Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
+// runtimes.ts — both answer the same question, so the default lives in exactly
+// one place (DEFAULT_RUNNER_KINDS) and this reads it rather than restating it.
+//
+// NO LONGER INERT. This said "no host writes metadata.runnerKinds, so every row
+// takes the ELSE branch"; the host-agent now sends the field on every heartbeat,
+// unconditionally (host-agent/cmd/host-agent/main.go, advertisedRunnerKinds).
+// So the WHEN branch is the live one, and this gate really does filter: a host
+// advertises "isolate" only when it has PT_S3_* credentials, and one without
+// them stops attracting cells here rather than failing the spawn later.
+//
+// microvm is seeded into that array structurally and only ever appended to, so
+// the change cannot cost a host its microVM work. Absent, non-array and empty
+// still mean microVM — an old agent that sends nothing keeps its placements,
+// exactly as hostRunnerKinds() decides it.
+//
+// jsonb_exists() rather than the `?` operator: `?` is a placeholder character
+// in several drivers, and this fragment travels through drizzle's parameter
+// binder. The function form has no such ambiguity.
+export const hostRunnerKindGate = (runtimeKey: string, metadata = sql`${hosts.metadata}`) => {
+  const kind = runnerKindForRuntime(runtimeKey);
+  // An unregistered runtime has no runner and belongs on no host. The create
+  // path already 400s it; this keeps the two answers identical rather than
+  // letting an unknown string fall through to "anywhere".
+  if (!kind) return sql`false`;
+  const defaultAllows = DEFAULT_RUNNER_KINDS.includes(kind);
+  return sql`(
+    CASE
+      WHEN jsonb_typeof(${metadata}->'runnerKinds') = 'array'
+       AND jsonb_array_length(${metadata}->'runnerKinds') > 0
+      THEN jsonb_exists(${metadata}->'runnerKinds', ${kind})
+      ELSE ${defaultAllows ? sql`true` : sql`false`}
+    END
+  )`;
+};
 
 // A successful exact materialization is visible before the next heartbeat
 // publishes templatePresence. Keep this bridge on the host row so the create
@@ -325,7 +363,7 @@ export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 // and Bun reports 'free_ram_mb is not defined'.)
 async function tryAllocateOnAnyHost(
   dbOrTx: DBOrTx,
-  req: { cpu: number; ramMb: number; diskGb: number },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -357,6 +395,9 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        -- Runner-kind gate: a host may only be offered work it can execute.
+        -- Inert while every host runs microVMs (see hostRunnerKindGate).
+        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
         AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
         AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
@@ -549,6 +590,8 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
+       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
@@ -607,6 +650,18 @@ export async function schedule(
     // Any create-time RW attachment requires the exact v1 gateway/fingerprint
     // during atomic placement, not only during later command dispatch.
     requireSharedVolumeWriteGateway?: boolean;
+    // Execution backend to place for (src/runtimes.ts). Omitted = 'microvm',
+    // which is every sandbox today and every host's only runner, so the gate
+    // this feeds is inert until a second backend lands.
+    //
+    // NOT YET PASSED BY THE RELOCATION CALLERS — the failover, phantom-restore
+    // and auto-migrate paths in reconciler.ts / api/sandboxes.ts still default.
+    // That is unreachable while `cell` is 'planned' (create 501s, so no non-
+    // microvm row can exist), and it is fenced: runtimes.test.ts fails the
+    // moment a second runtime is flipped to 'available' with those call sites
+    // still defaulting, so the omission cannot outlive the thing that makes it
+    // wrong.
+    runtime?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -667,6 +722,11 @@ export async function scheduleOnHost(
     // Stateful moves keep the CID stored in stop-meta. Reject this named host
     // when another live row already owns it.
     requiredVsockCid?: number | null;
+    // See schedule().runtime. Omitted = 'microvm'.
+    runtime?: string | null;
+    // See schedule(): the row being (re)placed is excluded from the inline
+    // capacity recompute so its own stale allocation cannot be counted twice.
+    capacityReconcileExcludeSandboxId?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -675,7 +735,7 @@ export async function scheduleOnHost(
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
   const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
-  const upd = await dbOrTx.execute(sql`
+  const attempt = () => dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
            ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
@@ -696,6 +756,12 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Same runner-kind gate as schedule(). A NAMED host is still a host that
+       -- has to be able to run the thing, and every caller here is NEW work
+       -- (seed baker, admin-pinned create, replica placement) with a fallback —
+       -- unlike reserveCapacity below, which backs /start and /resize of a box
+       -- already pinned here and has none.
+       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${req.requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
@@ -716,6 +782,21 @@ export async function scheduleOnHost(
        )` : sql`true`}
      RETURNING id
   `);
+  let upd = await attempt();
+  if (!(upd as any[])[0]) {
+    // The same zero-recovery-window rule schedule() applies: a refusal may be a
+    // LEAKED allocation (a delete whose completion never arrived, a burst whose
+    // release had not landed), not a full host. Recompute the counters from the
+    // live rows, then run the SAME attempt once more. Measured 2026-09-05 in
+    // sandboxes.delete-releases-capacity.int.test.ts: with the release disabled
+    // a FREE template's next create fit (schedule() recomputes) while a PINNED
+    // template's stayed 503 until the 10 s reconciler — two recovery windows
+    // for one leak. A live box's allocation is not touched by the recompute, so
+    // a genuinely full host is still refused (claimed in
+    // sandboxes.pinned-recompute.int.test.ts).
+    await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
+    upd = await attempt();
+  }
   if (!(upd as any[])[0]) return null;
   const vsockCid = req.requiredVsockCid ?? await allocVsockCid(hostId, tx);
   return { hostId, vsockCid };
@@ -852,8 +933,7 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
 export function isVsockCidCollision(e: any): boolean {
-  return e?.code === '23505'
-    && String(e?.constraint_name ?? e?.constraint ?? '').includes('host_vsock_cid');
+  return isUniqueViolation(e) && !!pgConstraintName(e)?.includes('host_vsock_cid');
 }
 
 // Allocate a vsock cid, run `write(cid)` to stamp it onto a row, and re-roll +

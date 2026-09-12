@@ -17,8 +17,10 @@
 import { db } from './db/client';
 import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
+import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
+import { closeOpenSegments } from './billingSegmentWriter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -609,6 +611,18 @@ export function validateMicrosPrice(unit: string): (v: unknown) => string | null
  * so a corrupt row can never silently stop metering, but that fallback is a last
  * line of defence — the value should never get into the table in the first place.
  */
+// The compact-read boundary is an INSTANT, and an unparseable one would make
+// every usage reader either drop the raw side or drop the segment side with no
+// error anywhere. Empty means unset, which is the default and the only value a
+// fresh deploy has.
+function validateCompactReadFrom(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (s === '') return null;
+  const t = Date.parse(s);
+  if (!Number.isFinite(t)) return `must be an ISO-8601 instant or empty, got ${JSON.stringify(v)}`;
+  return null;
+}
+
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
@@ -619,23 +633,33 @@ function validateBillingWriteMode(v: unknown): string | null {
 export const REGISTRY: Record<string, CfgDef> = {
   // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
   // Changing these is NOT retroactive: rows already billed keep their price.
-  // Defaults set to undercut the AI-sandbox market (competitors ≈ $0.05/vCPU-hr,
-  // $0.0162/GiB-hr, $0.000108/GiB-hr) by ~15–30%, cheaper but sustainable.
-  //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
-  //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
-  //   storage 90 µ$/GiB-h= $0.065/GiB-month (~17% under)
+  // Defaults set ONE THIRD UNDER the AI-sandbox market reference (Daytona/E2B:
+  // $0.0504/vCPU-hr = 14 µ$/s, $0.0162/GiB-hr = 4.5 µ$/s, $0.000108/GiB-hr =
+  // 108 µ$/GB-h), rounded to whole µ$ (see the validators below):
+  //   cpu 9 µ$/vCPU-s    = $0.0324/vCPU-hr  (−36%)
+  //   ram 3 µ$/GiB-s     = $0.0108/GiB-hr   (−33%)
+  //   storage 72 µ$/GB-h = $0.0526/GB-month (−33%)
+  // The public site (apps/web: economics.tsx, faq.tsx, page.tsx JSON-LD) quotes
+  // these same numbers — change both together.
   // NOTE the integer validators: the emit paths round these, so a fractional
   // rate silently bills FREE. min stays 0 (a free resource is a valid policy).
-  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
-  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
-  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
+  'pricing.cpu_second_micros':       { type: 'number', default: 9, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
+  'pricing.ram_gib_second_micros':   { type: 'number', default: 3,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
+  'pricing.storage_gb_hour_micros':  { type: 'number', default: 72, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
+  // Per REQUEST, not per second — the unit a cell runtime is billed in. A
+  // hibernated cell burns no CPU and no RAM, so cpu/ram/storage all meter it at
+  // zero while it serves traffic; this is the only unit that charges for what it
+  // actually does. Default 0 so enabling the path bills NOTHING until an
+  // operator sets a price deliberately: a default that silently started charging
+  // every org on deploy is not a default, it is an incident.
+  'pricing.requests_micros':         { type: 'number', default: 0,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per request served by a cell runtime (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per request') },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
   // NOT change live billing — they drive the read-only pricing/margin view.
   // Reference rates seeded from a representative market competitor (2026):
   // $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s, $0.000108/GiB-hr=108µ$/GB-h.
   // Modeled Platinum "target" price = competitor reference × factor.
   'pricing.competitor_reference':         { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
-  'pricing.platinum_target_factor':       { type: 'number', default: 0.3333, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.3333 = ⅓). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
+  'pricing.platinum_target_factor':       { type: 'number', default: 0.67, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.67 = a third cheaper). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
   'pricing.infra_cost_per_host_hour_usd': { type: 'number', default: 1.0, min: 0, max: 1000, category: 'pricing', description: 'Fallback infra cost per host-hour (USD) for the profitability P&L when a host has no price_per_hour_cents set. Set real per-host cost via admin host pricing to override.' },
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
@@ -778,6 +802,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
   'flags.promotions': { type: 'boolean', default: false, category: 'flags', description: 'Promo-code redemption (/v1/billing/promotions/redeem). OFF = redemption is closed (404) though admins may still create campaigns. A promo grants FIXED prepaid wallet credit, once per org, within the campaign window.' },
+  // The `cell` runtime (celld durable objects). OFF by default, and the default
+  // is the point: `cell` is status:'available' in the registry and every host
+  // with PT_S3_* advertises the `isolate` runner, so without this flag a deploy
+  // would make cells creatable the moment anyone built a template named
+  // pt-celld — a gate by accident rather than by design.
+  //
+  // It has never run on a real Platinum host. Turn this on deliberately, per
+  // environment, after it has.
+  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
@@ -834,7 +867,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
-  'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere, and a single enum makes those unrepresentable. Re-enabling from disabled re-anchors every live sandbox to the moment of enablement, so a disabled period is never retro-billed.' },
+  'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere. Re-enabling records a global resume epoch; each next settlement floors its interval there, so disabled time is never retro-billed.' },
+  // Written only by the write-mode transition.  Every watermark writer floors
+  // its own anchor at this instant, which lets a resume be atomic without
+  // locking the entire fleet of watermark rows in an admin transaction.
+  'billing.resume_at': { type: 'string', default: '', category: 'billing', validate: validateEligibilityStartedAt, description: 'Internal metering-resume epoch. Do not edit directly.' },
+  'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -1079,6 +1117,7 @@ export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
+  REQUESTS_PRICE:   'pricing.requests_micros',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
@@ -1098,6 +1137,7 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
   SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',
@@ -1121,6 +1161,8 @@ export const K = {
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   BILLING_WRITE_MODE: 'billing.write_mode',
+  BILLING_RESUME_AT: 'billing.resume_at',
+  COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
@@ -1243,6 +1285,13 @@ function isValid(def: CfgDef, v: unknown): boolean {
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
+let boundaryWrittenAtMs: number | null = null;
+
+/** When `billing.compact_read_from` was last written, or null if it is unset. */
+export function boundarySetAtMs(): number | null {
+  return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
+}
+
 export async function loadConfig(): Promise<void> {
   try {
     const rows = await db.select().from(appConfig);
@@ -1257,6 +1306,16 @@ export async function loadConfig(): Promise<void> {
     }
     cache.clear();
     for (const [k, v] of next) cache.set(k, v);
+    // WHEN the coverage boundary was written, kept alongside the value.
+    //
+    // The gate that decides whether the per-minute rows may be switched off asks
+    // "has this boundary survived a deploy window", and the boundary's own value
+    // cannot answer that: a deliberately backdated boundary would satisfy it the
+    // moment it was written. app_config already records the write time; this is
+    // the only place it is in scope, so it is captured here rather than fetched
+    // from a synchronous refusal.
+    const bRow = rows.find((r) => r.key === K.COMPACT_READ_FROM);
+    boundaryWrittenAtMs = bRow?.updatedAt ? new Date(bRow.updatedAt).getTime() : null;
     everLoaded = true;
   } catch (e: any) {
     console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
@@ -1268,6 +1327,31 @@ export async function loadConfig(): Promise<void> {
 export function startConfigRefresh(): void {
   setInterval(() => { void loadConfig(); }, REFRESH_MS).unref();
 }
+
+/**
+ * Has the configuration ever been read from the database?
+ *
+ * loadConfig never throws — on a DB error it keeps the last-known cache, or, if
+ * it has never succeeded, leaves the cache EMPTY, which reads as the shipped
+ * code defaults. For most keys that is the right fallback. For the billing
+ * controls it is not:
+ *
+ *   • billing.write_mode defaults to 'events'. An operator who set 'disabled'
+ *     because billing is not live would have the sampler start metering, write
+ *     rows and move watermarks for a period they declared unbillable.
+ *   • pricing.* default to the shipped rates. An operator's own prices would be
+ *     replaced by ours for the whole window — and those rates are FROZEN into
+ *     every row and every request receipt written while it lasts, so the damage
+ *     outlives the outage.
+ *
+ * "Never loaded" and "loaded, and the operator set nothing" are different
+ * states, and only the second one licenses a default. An empty app_config table
+ * is a successful load, so a genuinely fresh install is unaffected.
+ */
+export function configLoaded(): boolean { return everLoaded; }
+
+/** Test seam: drive the never-loaded state without a database. */
+export function __setConfigLoadedForTest(v: boolean): void { everLoaded = v; }
 
 function effective(key: string): number | boolean | string | object {
   const def = REGISTRY[key];
@@ -1928,35 +2012,373 @@ export async function patchOrgOverride(
 }
 
 // Validated write. Throws on unknown key or out-of-bounds value (caller -> 400).
+/**
+ * RE-ANCHOR ON RE-ENABLE, for EVERY path that can change billing.write_mode.
+ *
+ * Leaving billing off for a week and switching it back on must not bill that
+ * week. A global resume epoch floors each later settlement, so the first cycle
+ * bills from that epoch rather than from whenever metering stopped.
+ * Without it, MAX_SAMPLE_SECS bounds the damage to 15 minutes per sandbox —
+ * bounded, still wrong, and silent.
+ *
+ * IT IS A FUNCTION BECAUSE THERE ARE TWO WRITERS. This used to be inline in
+ * setConfig, so `DELETE /internal/admin/config/billing.write_mode` — which
+ * reverts the key to its shipped default of 'events' — resumed metering with
+ * every watermark still frozen at the moment metering stopped, reproducing
+ * exactly the retro-bill setConfig was written to prevent. The enum removed the
+ * two-boolean version of that hole; it did not remove this one, because the
+ * default this key reverts TO is a metering mode. A mode transition has one
+ * handler now, and both writers go through it.
+ *
+ * Called in the SAME transaction as the row change.  It records one global
+ * resume epoch; settlement writers apply that epoch lazily under their ordinary
+ * per-watermark CAS.  Taking every watermark lock here looked atomic, but on a
+ * large fleet it held thousands of locks while a single flush waited, exhausted
+ * the pool, and stalled unrelated requests.
+ */
+async function reanchorIfMeteringResumes(
+  tx: { execute: (q: any) => Promise<any> },
+  key: string,
+  oldValue: unknown,
+  newValue: unknown,
+  updatedBy: string,
+): Promise<string | null> {
+  if (key !== K.BILLING_WRITE_MODE) return null;
+  if (oldValue !== 'disabled' || newValue === 'disabled') return null;
+  // `clock_timestamp`, unlike transaction-start `now()`, names the instant the
+  // operator's transition actually happens.  It is persisted before the mode
+  // row in this same transaction, so observers see both or neither.
+  const rows = await tx.execute(sql`
+    INSERT INTO app_config (key, value, updated_by, updated_at)
+    VALUES (
+      ${K.BILLING_RESUME_AT},
+      to_jsonb(date_trunc('milliseconds', clock_timestamp())::text),
+      ${updatedBy},
+      clock_timestamp()
+    )
+    ON CONFLICT (key) DO UPDATE
+      SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
+    RETURNING value #>> '{}' AS at
+  `) as unknown as Array<{ at: string }>;
+  return String(rows[0]?.at ?? '');
+}
+
+/**
+ * The lock every write that can change the readable/unreadable PAIRING takes.
+ *
+ * `billing.write_mode` and `billing.compact_read_from` are not two settings, they
+ * are one state with two halves, and only some of the four combinations record
+ * usage anywhere a reader can see it. Each half is written by a different code
+ * path — the mode through setConfig/resetConfig, the boundary through the
+ * cutover — so without a shared lock the check and the write of one half
+ * straddle the other half changing underneath them.
+ *
+ * hashtext collisions can only serialize two unrelated config writers; they
+ * cannot weaken this. Transaction-scoped, so nothing leaks on an error path.
+ */
+export const BILLING_CONFIG_LOCK = 'billing-config';
+
+/** The boundary as the refusals must judge it: from the row, under the lock. */
+export type BoundaryNow = { text: string; setAtMs: number | null;
+  /** billing.write_mode as the row holds it, read under the same lock. */
+  mode: string;
+  /** Latest disabled -> enabled epoch, as an ISO string or empty when absent. */
+  resumeAt: string;
+};
+
+/**
+ * Take the billing-config lock and read the CURRENT boundary under it.
+ *
+ * THE CACHE CANNOT ANSWER THIS. Every value the refusals below test lives in a
+ * map refreshed on a REFRESH_MS timer, so on any process other than the one that
+ * wrote it the answer is up to a full refresh interval out of date — and the
+ * write being judged is precisely the one that arrives during that window. An
+ * operator moving the boundary on node A and backing the mode out to 'events' on
+ * node B walks straight through a refusal that exists because the resulting
+ * state was measured reporting 49.8% of true month-to-date usage while wallets
+ * kept being debited. Reading the row under the lock makes the check and the
+ * write one decision.
+ */
+export async function lockBillingConfig(
+  tx: { execute: (q: any) => Promise<any> },
+  lockMode: 'exclusive' | 'shared' | 'try-shared' = 'exclusive',
+): Promise<BoundaryNow | null> {
+  if (lockMode === 'try-shared') {
+    const rows = await tx.execute(sql`
+      SELECT pg_try_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK})) AS ok
+    `) as unknown as Array<{ ok: boolean }>;
+    if (!rows[0]?.ok) return null;
+  } else await tx.execute(lockMode === 'shared'
+    ? sql`SELECT pg_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK}))`
+    : sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
+  const rows = await tx.execute(sql`
+    SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
+  `) as unknown as Array<{ txt: string | null; updated_at: unknown }>;
+  const r = rows[0];
+  // `value` is jsonb and the extraction is bare or quoted depending on which
+  // driver wrote the row -- drizzle binds the parameter as text, postgres.js
+  // JSON-encodes it a second time. Both are "set"; only an absent row is not.
+  const raw = String(r?.txt ?? '').trim();
+  const text = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1).trim() : raw;
+  const at = r?.updated_at ? new Date(r.updated_at as any).getTime() : NaN;
+  // The MODE, read under the same lock and from the same row store as the
+  // boundary. Both halves of the state have to be judged from the database once
+  // the lock is held: a caller that re-reads one and trusts its cache for the
+  // other is protected against interleaving and not against ORDERING, which is
+  // the case that actually happens.
+  const mrows = await tx.execute(sql`
+    SELECT key, value #>> '{}' AS txt FROM app_config
+     WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
+  `) as unknown as Array<{ txt: string | null }>;
+  const valueFor = (key: string) => String((mrows as any[]).find((x) => x.key === key)?.txt ?? '').trim();
+  const mraw = valueFor(K.BILLING_WRITE_MODE);
+  const mode = (mraw.length >= 2 && mraw.startsWith('"') && mraw.endsWith('"')
+    ? mraw.slice(1, -1).trim() : mraw) || String(REGISTRY[K.BILLING_WRITE_MODE].default);
+  const resumeRaw = valueFor(K.BILLING_RESUME_AT);
+  const resumeAt = resumeRaw.length >= 2 && resumeRaw.startsWith('"') && resumeRaw.endsWith('"')
+    ? resumeRaw.slice(1, -1).trim() : resumeRaw;
+  return { text, setAtMs: text === '' || !Number.isFinite(at) ? null : at, mode, resumeAt };
+}
+
+/** Both halves of that one state, and therefore both writes that must serialize. */
+const BILLING_PAIRED_KEYS = new Set<string>([K.BILLING_WRITE_MODE, K.COMPACT_READ_FROM]);
+
+/**
+ * 'accumulators' RECORDS USAGE NOWHERE ANY READER CAN SEE IT.
+ *
+ * The mode stops the per-minute rows and keeps metering into the accumulators.
+ * That half works — the watermark moves, the accrual lands, the wallet is
+ * debited. The other half was never built: `billing_usage_segments` has a
+ * schema, no writer and no reader, and every reader of metered usage still
+ * aggregates `billing_events`. So selecting it turns off, silently and at once:
+ *
+ *   • GET /v1/billing/usage, the usage series, and per-sandbox usage — a
+ *     customer sees $0.00 while their wallet is being debited;
+ *   • org spend limits and per-member caps, both of which read those same
+ *     aggregates, so NO limit can ever trigger again;
+ *   • the admin revenue, usage and P&L panels.
+ *
+ * Measured on a seeded sandbox: identical metering, 8400 µ$ accrued in both
+ * modes, and every reader reporting 0 in this one.
+ *
+ * 'dual' is the migration path — it writes both representations, which is what
+ * makes the eventual cutover provable — and stays available. This refuses to
+ * SET the value; it deliberately does not make it invalid, because a validator
+ * rejection would make loadConfig ignore an already-stored row and flip a live
+ * fleet into 'events' at the next refresh with no re-anchor.
+ */
+async function refuseUnreadableWriteMode(
+  key: string, value: unknown, now: BoundaryNow,
+  ex: { execute: (q: any) => Promise<any> },
+): Promise<void> {
+  if (key !== K.BILLING_WRITE_MODE) return;
+  const c = now.text;
+
+  // THE OTHER UNREADABLE COMBINATION, and the easier one to reach by accident.
+  //
+  // With the boundary set, the readers count raw uptime rows only BELOW it and
+  // segments only above it. In 'events' no segment is ever written, so nothing
+  // records the usage above the boundary and NOBODY counts it -- including the
+  // enforcement reads. Measured: 600 minutes of uptime with the boundary at the
+  // 300-minute mark reported 49.8% of the true month-to-date figure, growing
+  // without bound the longer it stands, while wallets kept being debited.
+  //
+  // 'events' is the default value and the obvious way to back out of 'dual',
+  // which is exactly why it needs refusing rather than documenting.
+  if (value === 'events' && c !== '') {
+    throw new Error(
+      `billing.write_mode='events' is refused while ${K.COMPACT_READ_FROM} is set: the readers count `
+      + 'raw rows only below the boundary and segments only above it, so in this mode the usage above '
+      + 'it would be recorded by neither and counted by neither -- including the organization spend '
+      + "limits and per-member caps. Stay on 'dual', or clear the boundary first (which is itself "
+      + 'refused while the raw rows are off, for the mirror-image reason).',
+    );
+  }
+
+  if (value !== 'accumulators') return;
+  if (c === '') {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: nothing reads the accumulators yet. "
+      + `${K.COMPACT_READ_FROM} is unset, so every usage reader is still reading the per-minute rows `
+      + 'that this mode stops writing. Selecting it would report $0.00 usage to every customer whose '
+      + 'wallet is still being debited, and would silently stop every organization spend limit and '
+      + "per-member cap, which read the same aggregates. Run the cutover action first, or use 'dual'.",
+    );
+  }
+  // C IS SET, SO THE SEGMENTS ARE READ. What remains is the question the timer
+  // used to answer with a clock: IS EVERY PROCESS THAT CAN ADVANCE A WATERMARK
+  // ONE THAT WRITES A SEGMENT?
+  //
+  // The sampler runs under a single fleet-wide leader lease, so the cutover's
+  // own staleness check does prove the SAMPLER writes segments. The stop and
+  // delete flushes do not -- they run on whichever process served the request. A
+  // process still on a pre-segment build would, in 'accumulators', advance a
+  // watermark while writing neither a row nor a segment, and those seconds would
+  // be charged and recorded nowhere.
+  //
+  // THERE IS STILL NO FLEET VERSION REGISTRY, and there does not need to be one.
+  // The old gate required the boundary to have survived a 24h deploy window, on
+  // the reasoning that a survived window makes a stale process unlikely. That
+  // proxy was weak in both directions -- a fleet that rolled in nine minutes
+  // waited a day for nothing, and a process up for 25 hours satisfied it
+  // completely -- and it was not free: the wait is paid in a full day of
+  // duplicate writes to the hottest table in the system.
+  //
+  // It is replaced by conditions that are enforceable rather than probable. See
+  // accumulatorsReadiness: the fence is armed (and ENABLE ALWAYS, so a restore
+  // cannot silence it), it is PROVED to be firing by an actual refused write on
+  // both arms inside this transaction, and compatible writers have positively
+  // been seen settling on every arm that has work.
+  //
+  // WHAT THIS DOES AND DOES NOT CLAIM. It does not claim no stale process
+  // exists; nothing can, and the timer never did either. It claims the outcome
+  // is removed rather than made unlikely: an unstamped settlement is REFUSED, so
+  // there is no watermark movement and no debit, the interval stays owed and the
+  // next compatible settlement bills it in full, and an evidence row names the
+  // process to drain. That is strictly stronger than a clock for the one case
+  // the clock was kept for -- a process that is up, old and idle -- because such
+  // a process is invisible to both, and only one of the two is still standing
+  // there when it finally wakes up and tries to settle.
+  //
+  // AND THE ONE PIECE OF DIRECT EVIDENCE THERE IS.
+  //
+  // Everything above this line is a proxy, because there is no fleet version
+  // registry. This is not a proxy: a row in billing_writer_fence_hits is a
+  // settlement the DATABASE refused, from a process that advanced a watermark
+  // without the segment-writer stamp while the boundary was set. It names the
+  // offender's application_name, address and backend pid. If one arrived inside
+  // the readiness window, an incompatible control plane is not hypothetical —
+  // it is settling right now, and 'accumulators' is precisely the mode in which
+  // its intervals stop being recorded anywhere at all.
+  //
+  // Queried on `ex`, the same transaction that holds the billing-config lock, so
+  // the evidence and the write are ONE decision — the same reasoning that put
+  // the boundary read under the lock rather than in the cache.
+  const [hit] = await ex.execute(sql`
+    SELECT count(*)::int AS n, max(refused_at)::text AS newest,
+           string_agg(DISTINCT coalesce(application, '?') || ' @ '
+             || coalesce(host(client_addr::inet), 'unix-socket'), ', ') AS who
+      FROM billing_writer_fence_hits
+     WHERE refused_at > now() - ${sql.raw(`interval '${Math.round(WRITER_FENCE_WINDOW_MS / 60000)} minutes'`)}
+  `) as any[];
+  if (Number(hit?.n ?? 0) > 0) {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: the database has fenced "
+      + `${hit.n} settlement(s) in the last ${Math.round(WRITER_FENCE_WINDOW_MS / 60_000)} minutes `
+      + `(newest ${hit.newest}) from ${hit.who}. Those came from a control plane that advances the `
+      + 'watermark without writing a segment, which in this mode would debit the wallet and record the '
+      + 'interval neither as a row nor as a segment. This is direct evidence, not the deploy-window proxy: '
+      + 'drain or upgrade the process(es) named above, confirm GET /internal/admin/billing/cutover reports '
+      + 'no writer_fenced blocker, and retry.',
+    );
+  }
+
+  // Every check runs on `ex`, the transaction holding the billing-config lock
+  // EXCLUSIVELY and performing the write, so there is no check-then-switch
+  // window for a settlement to slip through.
+  const checks = await accumulatorsReadiness(ex, WRITER_FENCE_WINDOW_MS, c, K.BILL_STORAGE);
+  const failed = checks.filter((c) => !c.ok);
+  if (failed.length > 0) {
+    throw new Error(
+      "billing.write_mode='accumulators' is refused: "
+      + `${failed.length} of ${checks.length} readiness condition(s) are not met.\n`
+      + failed.map((c) => `  [${c.code}] ${c.detail}`).join('\n')
+      + `\nPassing: ${(checks.filter((c) => c.ok).map((c) => c.code).join(', ') || 'none')}. `
+      + "Stay on 'dual' until every condition is met -- in this mode a segment is the only "
+      + 'record a metered interval has.',
+    );
+  }
+}
+
+/**
+ * How far back a fenced settlement counts as evidence that an incompatible
+ * control plane is LIVE.
+ *
+ * The same 30 minutes as the cutover's fleet-readiness window, and for the same
+ * reason: long enough to span a rolling deploy's drain, short enough that a
+ * fleet which finished upgrading an hour ago is not held back by history.
+ *
+ * It lives here rather than beside that window in billingCutover so the config
+ * refusal and the cutover blocker can share one number without an import cycle —
+ * billingCutover imports this module, never the reverse.
+ */
+export const WRITER_FENCE_WINDOW_MS = 30 * 60_000;
+
+
+
+/**
+ * The coverage boundary may not be set by hand.
+ *
+ * Moving C is not a configuration change, it is a three-part atomic operation:
+ * close every open segment, bump every open_ver, then record C. Do only the last
+ * and a settlement already in flight — one that read the pre-cutover segments —
+ * still wins its claim and folds seconds whose raw rows are BEFORE C into a
+ * segment whose settled_through is AFTER it. Both sides then count those
+ * seconds, and the customer is billed for them twice in every report.
+ *
+ * Refused rather than validated away: making the value invalid would let
+ * loadConfig ignore an already-stored row and silently revert a cut-over fleet
+ * to reading raw rows that are no longer being written.
+ */
+function refuseFreeformCutover(key: string, updatedBy: string): void {
+  if (key === K.BILLING_RESUME_AT) {
+    throw new Error(`${K.BILLING_RESUME_AT} is an internal transition epoch and cannot be set directly`);
+  }
+  if (key !== K.COMPACT_READ_FROM) return;
+  if (updatedBy.startsWith(CUTOVER_ACTOR_PREFIX)) return;
+  throw new Error(
+    `${K.COMPACT_READ_FROM} cannot be set directly: it must be moved by the cutover action, `
+    + 'which closes every open segment and bumps every open_ver in the same transaction. '
+    + 'Setting it alone lets an in-flight settlement fold pre-boundary seconds into a '
+    + 'post-boundary segment, and both representations then count them.',
+  );
+}
+
+/** Only a caller that identifies itself this way may move the boundary. */
+export const CUTOVER_ACTOR_PREFIX = 'cutover:';
+
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
-  const old = cache.has(key) ? cache.get(key) : def.default;
+  refuseFreeformCutover(key, updatedBy);
+  let old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
-  // on must not bill that week. Every live sandbox's watermark is stamped to the
-  // moment of enablement, so the first cycle bills from NOW rather than from
-  // whenever metering stopped. Without this, MAX_SAMPLE_SECS bounds the damage
+  // on must not bill that week. A persisted epoch floors each later settlement,
+  // so the first cycle starts at enablement rather than whenever metering
+  // stopped. Without this, MAX_SAMPLE_SECS bounds the damage
   // to 15 minutes per sandbox — bounded, still wrong, and silent.
   //
-  // Done BEFORE the config row lands, so a sampler on another node cannot start
-  // metering against stale anchors in the window between the two writes.
-  if (key === K.BILLING_WRITE_MODE && old === 'disabled' && value !== 'disabled') {
-    const res: any = await db.execute(sql`
-      UPDATE sandbox_billing_watermark w
-         SET billed_through = now(),
-             storage_billed_through = now(),
-             updated_at = now()
-        FROM sandboxes s
-       WHERE s.id = w.sandbox_id
-         AND w.finalized_at IS NULL
-         AND s.deleted_at IS NULL`);
-    console.log(`[billing] re-enabling metering (${old} -> ${value}): re-anchored ` +
-                `${res?.count ?? res?.rowCount ?? '?'} live watermark(s) to now; the disabled period is not billed`);
+  // This makes the DATABASE transition atomic. A sampler with a stale cache
+  // observes the DB generation before claiming and skips until it refreshes.
+  let reanchored: string | null = null;
+  if (BILLING_PAIRED_KEYS.has(key)) {
+    // The refusal and the write are ONE decision, under the lock the cutover
+    // takes — see lockBillingConfig. Checking against the cache and then writing
+    // let a boundary move on another node slip between the two.
+    //
+    await db.transaction(async (tx) => {
+      // A config transition must fail visibly rather than park an admin request
+      // behind a long-running settlement.  The lock is constant-time now, but
+      // it still conflicts with the shared generation lock held by a writer.
+      await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '15s'`);
+      const now = (await lockBillingConfig(tx))!;
+      await refuseUnreadableWriteMode(key, value, now, tx);
+      if (key === K.BILLING_WRITE_MODE) {
+        old = now.mode;
+        reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, value, updatedBy);
+      }
+      await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+    });
+  } else {
+    await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   }
-  await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
-    .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+  if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${value}): ` +
+    `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
   return { old, value };
 }
@@ -2007,9 +2429,50 @@ export async function mergeJsonConfig(
 }
 
 // Revert a key to its default (deletes the override row).
+//
+// A reset is a mode TRANSITION like any other: reverting billing.write_mode
+// resumes metering at the shipped default of 'events'. It therefore goes through
+// the same handler setConfig does — see reanchorIfMeteringResumes for what a
+// resume that skipped it cost.
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
-  if (!REGISTRY[key]) throw new Error(`unknown config key: ${key}`);
-  await db.delete(appConfig).where(eq(appConfig.key, key));
+  const def = REGISTRY[key];
+  if (!def) throw new Error(`unknown config key: ${key}`);
+  // A RESET IS A WRITE. It was not going through either refusal, so
+  // `DELETE /internal/admin/config/billing.compact_read_from` -- the ordinary
+  // "put billing config back to defaults" gesture -- unset the coverage boundary
+  // on a fleet that had already stopped writing raw rows. Every builder then
+  // degenerates to the raw side, which is empty from the boundary onward:
+  // customers see $0.00, and usagePeriod (the ENFORCEMENT read for org spend
+  // limits and per-member caps) returns 0, so no limit ever fires while the
+  // sampler keeps debiting wallets.
+  //
+  // This is the same shape as the incident at reanchorIfMeteringResumes above,
+  // which was fixed by having both writers call one function. Repeating the
+  // mistake one key over is why the refusals are called from here too.
+  refuseFreeformCutover(key, _updatedBy);
+  let old = cache.has(key) ? cache.get(key) : def.default;
+  let reanchored: string | null = null;
+  if (BILLING_PAIRED_KEYS.has(key)) {
+    // Same lock, same reason as setConfig: a reset is the likelier half of this
+    // race, because the value it lands on ('events') is the one the boundary
+    // makes unreadable, and "put the billing config back to defaults" is a
+    // gesture nobody thinks of as a cutover.
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '15s'`);
+      const now = (await lockBillingConfig(tx))!;
+      await refuseUnreadableWriteMode(key, def.default, now, tx);
+      if (key === K.BILLING_WRITE_MODE) {
+        old = now.mode;
+        reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, def.default, _updatedBy);
+      }
+      await tx.delete(appConfig).where(eq(appConfig.key, key));
+    });
+  } else {
+    await db.delete(appConfig).where(eq(appConfig.key, key));
+  }
+  if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${def.default}): ` +
+    `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
 }
 
@@ -2027,8 +2490,34 @@ export type BillingSinks = {
   mode: BillingWriteMode;
 };
 
+let warnedUnreadableMode = 0;
+
 export function billingSinks(): BillingSinks {
   const raw = String(cfgString(K.BILLING_WRITE_MODE) ?? 'events');
+  // A stored 'accumulators' is honoured rather than coerced — flipping a live
+  // fleet's mode at a config refresh would resume row writes with every
+  // watermark unmoved. It is not silent, though: see refuseUnreadableWriteMode
+  // for what is dark while it is set.
+  //
+  // ONLY WHILE THE BOUNDARY IS UNSET, and that condition is the whole point of
+  // the line. What follows is true of 'accumulators' BEFORE a cutover: nothing
+  // reads segments, so the accumulators are written into the dark. After a
+  // legitimate cutover it is simply false — the readers count segments above the
+  // boundary, which is the state refuseUnreadableWriteMode permits this mode in
+  // and nothing else. Unconditional, it fired every five minutes forever on a
+  // correctly cut-over fleet, contradicting the refusal that let the mode be
+  // selected, and teaching an operator to read a CRITICAL from this subsystem as
+  // noise — which is the one thing a money-path alarm must never become.
+  const boundarySet = String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() !== '';
+  if (raw === 'accumulators' && !boundarySet && Date.now() - warnedUnreadableMode > 300_000) {
+    warnedUnreadableMode = Date.now();
+    console.error(
+      "[billing] CRITICAL: billing.write_mode='accumulators' — usage is metered and wallets are "
+      + 'debited, but NOTHING reads it back. Customer usage endpoints, the usage series, per-sandbox '
+      + 'usage, organization spend limits, per-member caps and the admin revenue panels all report zero. '
+      + "Move to 'dual' (both representations) or 'disabled' (stop metering).",
+    );
+  }
   const mode: BillingWriteMode =
     raw === 'disabled' || raw === 'dual' || raw === 'accumulators' ? raw : 'events';
   const metering = mode !== 'disabled';

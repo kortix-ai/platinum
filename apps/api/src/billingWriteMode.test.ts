@@ -15,7 +15,16 @@ import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const read = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
+// Comments are blanked (newlines preserved, so offsets still map to lines)
+// before any structural assertion runs. These tests match on the SHAPE of the
+// code, and a prose explanation added between two clauses is not a change in
+// shape -- but a windowed regex cannot tell the difference, and one of them went
+// red for a comment that documented the very fix it was guarding.
+// db/lint-migrations.ts and usageReaderConsistency.int.test.ts strip for the
+// same reason.
+const stripComments = (src: string) =>
+  src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m) => m.replace(/[^\n]/g, ' '));
+const read = (f: string) => stripComments(readFileSync(join(import.meta.dir, f), 'utf8'));
 const SAMPLER = read('billing.ts');
 const FINALIZE = read('billingFinalize.ts');
 
@@ -46,6 +55,27 @@ test('a settlement resolves the mode exactly once', () => {
   }
 });
 
+// THE SAME HAZARD ONE VALUE OVER, and it needs the same structural pin. The
+// compact-read boundary is read from the database rather than the cache, which
+// removes staleness — but a read taken BEFORE the watermark's `FOR UPDATE` is
+// simply a read from before the lock: a cutover that commits in between hands
+// this settlement a boundary of `null`, and it then wins its compare-and-swap
+// and extends a segment straight across C, whose lower half is counted as raw
+// rows AND inside the segment. The integration suite reproduces it by holding
+// the watermark row on a second connection; this pins the ordering so it cannot
+// drift back.
+test('the flush reads the boundary INSIDE the watermark row lock', () => {
+  const body = bodyOf(FINALIZE, 'export async function finalizeInterval');
+  expect(body.length).toBeGreaterThan(0);
+  const lock = body.indexOf('FOR UPDATE');
+  const read = body.indexOf('K.COMPACT_READ_FROM');
+  expect(lock, 'finalizeInterval must lock the watermark row').toBeGreaterThan(-1);
+  expect(read, 'finalizeInterval must read the boundary from app_config').toBeGreaterThan(-1);
+  expect(read > lock,
+    'the boundary must be read AFTER the FOR UPDATE — a cutover committing between the two '
+    + 'gives a settlement that wins its claim but was planned with no boundary at all').toBe(true);
+});
+
 test('metering is checked before anything is claimed or written', () => {
   expect(/if \(!sinks\.metering\) return;/.test(SAMPLER),
     'sampleUptime must bail before metering when the mode is disabled').toBe(true);
@@ -53,12 +83,62 @@ test('metering is checked before anything is claimed or written', () => {
     'finalizeInterval must settle nothing when the mode is disabled').toBe(true);
 });
 
-test('re-enabling from disabled re-anchors live watermarks', () => {
+test('re-enabling from disabled records a lazy resume epoch', () => {
   const CONFIG = read('config.ts');
-  expect(/old === 'disabled' && value !== 'disabled'/.test(CONFIG),
-    'setConfig must detect the disabled -> enabled transition').toBe(true);
-  expect(/UPDATE sandbox_billing_watermark[\s\S]{0,400}finalized_at IS NULL/.test(CONFIG),
-    're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor').toBe(true);
+  expect(/oldValue !== 'disabled' \|\| newValue === 'disabled'/.test(CONFIG),
+    'the transition handler must detect disabled -> enabled').toBe(true);
+  expect(CONFIG.includes('K.BILLING_RESUME_AT'),
+    'the transition must persist a resume epoch instead of locking every watermark row').toBe(true);
+  expect(CONFIG.includes("date_trunc('milliseconds', clock_timestamp())"),
+    'the epoch must name the actual transition instant, not transaction-start now()').toBe(true);
+});
+
+// THE RESET PATH IS A TRANSITION TOO. The enum's "safe default" argument below
+// has a hole: billing.write_mode defaults to 'events', not to 'disabled', so
+// DELETE /internal/admin/config/billing.write_mode RESUMES metering. It did so
+// without re-anchoring — every live watermark still frozen at the moment
+// metering stopped — which is exactly the retro-bill setConfig was written to
+// prevent. Both writers go through one handler now.
+test('resetConfig goes through the same transition handler as setConfig', () => {
+  const CONFIG = read('config.ts');
+  // Per writer, not a global count: the paired billing keys are written inside a
+  // locked transaction and every other key outside one, so each writer has two
+  // arms — what must hold is that NEITHER writer can reach its write without the
+  // handler, which a total would stop checking the moment an arm was added.
+  for (const decl of ['export async function setConfig', 'export async function resetConfig']) {
+    const fn = CONFIG.slice(CONFIG.indexOf(decl));
+    const body = fn.slice(0, fn.indexOf('\n}\n') + 3);
+    expect(/await reanchorIfMeteringResumes\(/.test(body),
+      `${decl} must call the transition handler`).toBe(true);
+  }
+  const reset = CONFIG.slice(CONFIG.indexOf('export async function resetConfig'));
+  const body = reset.slice(0, reset.indexOf('\n}\n') + 3);
+  expect(/const now = \(await lockBillingConfig\(tx\)\)!/.test(body),
+    'resetConfig must read the current mode from the locked row, not its process cache').toBe(true);
+  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, def\.default, _updatedBy\)/.test(body),
+    'resetConfig must re-anchor from the locked old mode and in its config transaction').toBe(true);
+  expect(body.indexOf('reanchorIfMeteringResumes') < body.indexOf('tx.delete'),
+    'the re-anchor must be committed with the row delete, or a failed reset forfeits usage').toBe(true);
+});
+
+test('mode changes use the locked database transition and commit anchors atomically', () => {
+  const CONFIG = read('config.ts');
+  const set = CONFIG.slice(CONFIG.indexOf('export async function setConfig'));
+  const body = set.slice(0, set.indexOf('\n}\n') + 3);
+  expect(/reanchorIfMeteringResumes\(tx, key, now\.mode, value, updatedBy\)/.test(body),
+    'setConfig must decide disabled -> enabled from the mode read under its advisory lock').toBe(true);
+  const handler = CONFIG.slice(CONFIG.indexOf('async function reanchorIfMeteringResumes'));
+  const handlerBody = handler.slice(0, handler.indexOf('\n}\n') + 3);
+  expect(/tx: \{ execute:/.test(handlerBody),
+    'the re-anchor handler must receive its caller transaction').toBe(true);
+  expect(/db\.transaction/.test(handlerBody),
+    'a nested re-anchor transaction can commit even when the requested config write rolls back').toBe(false);
+  expect(handlerBody.includes('K.BILLING_RESUME_AT'),
+    'the atomic transition must commit the persisted resume epoch with the mode').toBe(true);
+  expect(SAMPLER.includes("lockBillingConfig(tx, 'try-shared')"),
+    'sampler claims must non-blockingly fence the config generation').toBe(true);
+  expect(FINALIZE.includes("lockBillingConfig(tx, 'try-shared')"),
+    'flush claims must non-blockingly fence the config generation').toBe(true);
 });
 
 test('insertRows takes the decision as a parameter, never reads config', () => {

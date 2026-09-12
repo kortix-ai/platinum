@@ -143,6 +143,11 @@ jobs:
       # inserts don't pay for real disk fsync. Nothing here is persisted.
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+      # a real S3 for the suites that write object storage (workers deploy API)
+      PT_INT_S3_ENDPOINT: http://localhost:19000
+      PT_INT_S3_BUCKET: pt-int
+      PT_INT_S3_ACCESS_KEY: platinum
+      PT_INT_S3_SECRET_KEY: platinum-int-secret
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -163,6 +168,11 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+      - name: Start MinIO (a real S3 for the suites that write object storage)
+        run: |
+          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
+          docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |

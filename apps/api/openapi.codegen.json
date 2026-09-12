@@ -17,6 +17,108 @@
       }
     },
     "schemas": {
+      "Worker": {
+        "type": "object",
+        "description": "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The wrangler `name` of the active version; null before the first activation."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active version (16 hex, content-addressed); null before the first activation."
+          },
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cells": {
+            "description": "Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "WorkerVersion": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string",
+            "description": "First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version."
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "script_name",
+          "version",
+          "prefix",
+          "bytes"
+        ]
+      },
+      "WorkerActivation": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "cells": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "restart_required": {
+            "type": "boolean",
+            "description": "celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place."
+          }
+        },
+        "required": [
+          "name",
+          "script_name",
+          "version",
+          "cells",
+          "restart_required"
+        ]
+      },
       "ExposedPort": {
         "type": "object",
         "properties": {
@@ -196,6 +298,49 @@
           "exit_code"
         ]
       },
+      "SandboxLogs": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where that log lives inside the guest."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every source this sandbox's runtime offers, so a client can build its tabs from one call."
+          },
+          "exists": {
+            "type": "boolean",
+            "description": "false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last ?tail= lines (default 200, max 2000), oldest first, without line terminators."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "The file has more lines than were returned."
+          }
+        },
+        "required": [
+          "source",
+          "path",
+          "sources",
+          "exists",
+          "lines",
+          "truncated"
+        ]
+      },
       "SandboxState": {
         "type": "object",
         "properties": {
@@ -284,6 +429,17 @@
           },
           "diskGb": {
             "type": "integer"
+          },
+          "runtime": {
+            "type": "string",
+            "description": "Execution backend; one of GET /v1/runtimes. Default microvm."
+          },
+          "worker": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root."
           },
           "vsockCid": {
             "type": [
@@ -4116,6 +4272,22 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "runtime",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "worker",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "security": [
@@ -4614,6 +4786,57 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/logs": {
+      "get": {
+        "operationId": "getV1SandboxesIdLogs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxLogs"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"
@@ -5330,6 +5553,13 @@
                     "type": "string",
                     "description": "Local Volume default mount path. Shared Volume paths belong to individual attachments."
                   },
+                  "mount_path_policy": {
+                    "type": "string",
+                    "enum": [
+                      "volume_id"
+                    ],
+                    "description": "Opt-in, additive. When set to \"volume_id\", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`."
+                  },
                   "sandbox_id": {
                     "type": "string",
                     "description": "Local Volume only: pick this sandbox host and attach when it is running."
@@ -5726,6 +5956,77 @@
                       "$ref": "#/components/schemas/JuicefsCheckpointResponse"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers": {
+      "get": {
+        "operationId": "getV1Workers",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "workers": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Worker"
+                      }
+                    }
+                  },
+                  "required": [
+                    "workers"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers/{name}": {
+      "get": {
+        "operationId": "getV1WorkersName",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Worker"
                 }
               }
             }
@@ -7713,6 +8014,119 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/JuicefsVolumeOperation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers/{name}/activate": {
+      "post": {
+        "operationId": "postV1WorkersNameActivate",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "string",
+                    "description": "16 hex, from POST …/versions"
+                  }
+                },
+                "required": [
+                  "version"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerActivation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/workers/{name}/versions": {
+      "post": {
+        "operationId": "postV1WorkersNameVersions",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "description": "multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.",
+                "properties": {
+                  "bundle": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The built main module (esbuild output), ≤ 32 MiB."
+                  },
+                  "manifest": {
+                    "type": "string",
+                    "description": "JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations."
+                  }
+                },
+                "required": [
+                  "bundle",
+                  "manifest"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerVersion"
                 }
               }
             }

@@ -66,7 +66,7 @@ async function readyHost(family: string, o: { alive?: boolean; s3?: boolean } = 
       public_ip = ${`198.51.100.${(hostIds.length % 200) + 10}`},
       last_heartbeat = ${o.alive === false ? pg!`now() - interval '10 minutes'` : pg!`now()`},
       metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5,
-                                    's3Configured', ${o.s3 !== false}, 'dataRoot', '/var/platinum/data')
+                                    's3Configured', ${o.s3 !== false}::boolean, 'dataRoot', '/var/platinum/data')
     WHERE id = ${id}`;
   return id;
 }

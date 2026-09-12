@@ -115,7 +115,9 @@ curl -X PATCH -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/templates/tpl
 
 ## Delete a template
 
-Sandboxes already running from the template keep running. New sandboxes cannot use it. The name is free again at once.
+Delete sandboxes using the template before deleting it. An active build must finish or be cancelled first.
+
+Deletion removes the template from lists and frees its name. Historical records remain available for audit.
 
 ```ts
 await client.templates.delete("tpl_01K…");

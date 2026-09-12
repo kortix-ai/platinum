@@ -2184,3 +2184,28 @@ def test_parity_manifest_implemented_on_async_client():
             if not ok:
                 missing.append(f"async {root}.{e['py']}")
     assert not missing, f"async client missing: {missing}"
+
+
+def test_list_runtime_filter_reaches_the_query_string():
+    """runtime= rides next to state=; unset, it is absent rather than 'None'."""
+    seen = []
+    def handler(req):
+        seen.append(dict(req.url.params))
+        return httpx.Response(200, json={"rows": [], "total": 0, "has_more": False})
+    with Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+        dn.sandboxes.list(runtime="cell")
+        dn.sandboxes.list(state="running")
+    assert seen[0]["runtime"] == "cell"
+    assert "runtime" not in seen[1]
+
+
+def test_create_runtime_reaches_the_body_and_is_omitted_when_unset():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "sbx_1", "state": "provisioning"})
+    with Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+        dn.sandboxes.create(template="pt-base", runtime="cell")
+        dn.sandboxes.create(template="pt-base")
+    assert seen[0]["runtime"] == "cell"
+    assert "runtime" not in seen[1]

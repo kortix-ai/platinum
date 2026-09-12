@@ -86,6 +86,7 @@ class AsyncPlatinum:
                                        transport=transport)
         self.sandboxes = _AsyncSandboxes(self)
         self.templates = _AsyncTemplates(self)
+        self.workers = _AsyncWorkers(self)
         self.regions = _AsyncRegions(self)
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
@@ -106,6 +107,8 @@ class AsyncPlatinum:
                       json: Optional[dict[str, Any]] = None,
                       query: Optional[Dict[str, Any]] = None,
                       content: Optional[Any] = None,
+                      files: Optional[Dict[str, Any]] = None,
+                      data: Optional[Dict[str, Any]] = None,
                       headers: Optional[Dict[str, str]] = None,
                       raw: bool = False,
                       timeout: Optional[float] = None) -> Any:
@@ -115,6 +118,10 @@ class AsyncPlatinum:
             kwargs["json"] = json
         if content is not None:
             kwargs["content"] = content
+        if files is not None:
+            kwargs["files"] = files
+        if data is not None:
+            kwargs["data"] = data
         if headers is not None:
             kwargs["headers"] = headers
         if query:
@@ -159,6 +166,8 @@ class _AsyncSandboxes:
                      image: Optional[Union[Template, dict[str, Any]]] = None,
                      type: Optional[str] = None,
                      region: Optional[str] = None,
+                     runtime: Optional[str] = None,
+                     worker: Optional[str] = None,
                      name: Optional[str] = None,
                      cpu: Optional[int] = None,
                      ram_mb: Optional[int] = None,
@@ -195,7 +204,7 @@ class _AsyncSandboxes:
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("name", name), ("cpu", cpu),
+            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
@@ -234,7 +243,8 @@ class _AsyncSandboxes:
                             host_id=s.get("hostId"))
 
     async def list(self, *, limit: int = 50, offset: int = 0,
-                   state: Optional[str] = None, parent_id: Optional[str] = None,
+                   state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
+                 parent_id: Optional[str] = None,
                    roots_only: bool = False) -> dict[str, Any]:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
 
@@ -244,7 +254,7 @@ class _AsyncSandboxes:
         """
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/sandboxes",
                                      query={"paginated": "true", "limit": limit,
-                                            "offset": offset, "state": state,
+                                            "offset": offset, "state": state, "runtime": runtime, "worker": worker,
                                             "parent_id": "none" if roots_only else parent_id}))
 
     # Annotated with typing.List, not the builtin: `list` is shadowed by the
@@ -1276,3 +1286,29 @@ class _AsyncSandboxProcesses:
         """One record by handle; ``NotFoundError`` once it has been GC'd."""
         return AsyncProcess(self._c, self._id, await self._c.request(
             "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes/{_resource_id_segment(handle, 'process handle')}"))
+
+
+class _AsyncWorkers:
+    """``client.workers`` — deploy without storage credentials."""
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def list(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/workers"))
+
+    async def get(self, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/workers/{_resource_id_segment(name, 'worker name')}"))
+
+    async def deploy_version(self, name: str, *, bundle: bytes, manifest: Dict[str, Any]) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/versions",
+            files={"bundle": ("index.js", bundle, "application/javascript")}, data={"manifest": _json.dumps(manifest)}))
+
+    async def activate(self, name: str, version: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
+
+    async def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
+        from . import manifest_from_wrangler
+        v = await self.deploy_version(name, bundle=bundle, manifest=manifest_from_wrangler(wrangler))
+        return await self.activate(name, str(v["version"]))
