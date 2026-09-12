@@ -201,6 +201,13 @@ aggregator:
 | 100 | 1 (shipped default) | 250 | 100 |
 | 500 | 4 | **2 306** | 500 |
 
+The shipped defaults sustained 261.4 delivered/s against a live 259.7
+settlements/s -- keeping up, with a backlog averaging 121 rows and an oldest
+pending age of 2 s, and draining fully afterwards. They are keeping up **at
+capacity**, not with headroom: ten times the measured rate is roughly where
+batch 100 at concurrency 1 runs out. Raising them to 500 and 4 moves the
+ceiling to ~2 300/s.
+
 Before the drain loop this was `batch_size / tick` — 50/s at the defaults,
 chosen by a sleep rather than by anything about the workload. The per-round cost
 is dominated by the aggregator round trip (~350-400 ms for a 100-event POST), so
@@ -376,7 +383,17 @@ reported side by side, never collapsed into a percentage: `gap` and `pending`
 have to be visible next to `match`, or a fleet that is not being observed reads
 as a fleet with nothing wrong.
 
-Measured: 26 (organization, hour) comparisons over a 4-hour window in **603 ms**.
+Measured: 25 (organization, hour) comparisons over a 2-hour window in **499 ms**,
+returning 5 `match` and 20 `mismatch`.
+
+The 20 were real. Those organizations' outbox rows had been deleted between
+phases of this campaign, so native and the aggregator both reported 238 560 and
+the captured record reported nothing. The sweep refused to call that a match
+even though two of the three numbers agreed -- which is what "capture stopped
+and nobody noticed" looks like from the outside.
+
+The 5 matches are an hour whose three totals agreed to the event: 119 220
+native, 119 220 captured, 119 220 aggregated, per organization.
 
 ### Metrics, and what is deliberately not in them
 
