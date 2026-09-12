@@ -88,6 +88,31 @@ creation — or serialise the work outside the sandboxes. This is the same class
 of caveat as uncoordinated overlapping writes to one byte range, which are not
 merged; the difference is that locking *looks* like it works.
 
+### Confirmed again on two hosts, 2026-09-12
+
+The layer was isolated rather than inferred. On a host's own mount BSD `flock(2)`
+and POSIX `fcntl(F_SETLKW)` both serialise, and they serialise **across hosts** —
+one host waited 4.1 s for the other to release. Inside two sandboxes on those
+same hosts, both acquired immediately. Concurrent `O_APPEND` from two sandboxes
+lost nothing: 400 lines written, 400 lines present.
+
+So the locks are lost precisely at the virtio-fs re-export into the guest, and
+nowhere else. Passing guest lock operations through is deliberately not
+attempted here; until it is, the caller-facing rule above is the contract.
+
+## Restoring a checkpoint is refused before the checkpoint is looked up
+
+Checkpoints are gated off: the host pins the snapshot wire version to 0 with
+the comment that checkpoint v2 is not routed until the sealed clone/restart
+proof suite is an explicit release gate, so every checkpoint answers `503`
+`juicefs_snapshot_host_incompatible`. The refusal is clean — attachments and
+data are untouched — and it is the intended state, not a defect.
+
+Restoring a checkpoint that **does not exist** now answers `404`
+`juicefs_snapshot_not_found` rather than that same `503`: the checkpoint is
+looked up before the host-capability gate, so a typo is distinguishable from an
+unrolled fleet.
+
 ## A checkpoint whose quiesce returns `retryable` never finishes
 
 Measured on two hosts, 2026-09-02, with writers live on both.
