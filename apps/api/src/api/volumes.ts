@@ -1492,6 +1492,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
       if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) return c.json({ error: 'JuiceFS storage configuration does not match the volume namespace', code: 'juicefs_storage_mismatch' }, 503);
+      // A checkpoint that does not exist is a 404, and it is a 404 whatever the
+      // fleet's snapshot capability happens to be. The capability gate below
+      // used to run first, so restoring a made-up snapshot id answered
+      // "no fresh host advertises the required JuiceFS snapshot capability"
+      // (503) — a caller cannot tell a typo from an unrolled fleet. The
+      // authoritative FOR UPDATE re-read inside insertPending is unchanged and
+      // is still what admits the restore.
+      const [candidateSnapshot] = await db.select({ id: volumeSnapshots.id, state: volumeSnapshots.state })
+        .from(volumeSnapshots)
+        .where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs')))
+        .limit(1);
+      if (!candidateSnapshot) return c.json({ error: 'checkpoint not found', code: 'juicefs_snapshot_not_found', snapshot_id: snapshotId }, 404);
       const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint, juicefsSnapshotV: hosts.juicefsSnapshotV }).from(hosts).where(and(eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsSnapshotHostSqlGate(namespaceFingerprint))).limit(1);
       if (!host || !hostSupportsJuicefsSnapshots(host, namespaceFingerprint)) return c.json({ error: 'no fresh host advertises the required JuiceFS snapshot capability', code: 'juicefs_snapshot_host_incompatible' }, 503);
       const targetId = `vol_${ulid()}`; const targetName = body.name ?? `${v.name}-restore-${snapshotId.slice(-6)}`;
