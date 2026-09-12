@@ -39,7 +39,7 @@ import {
   reconcileDiagnostics, reconcileSweepOnce, recordSweep, recordSweepFailure,
   setSweepRunning, sweepConfig,
 } from './reconcileSweep';
-import { pruneDelivered, type RetentionDeps } from './retention';
+import { pruneDelivered, retentionLag, type RetentionDeps } from './retention';
 
 // Ops-only, boot-time knobs. The endpoint is not a DB flag because pointing a
 // fleet at a new aggregator mid-flight would split one period across two
@@ -53,9 +53,16 @@ const TOKEN = () => process.env.PT_USAGE_EXPORT_TOKEN || null;
 const DEDUP_WINDOW_MS = () => Math.max(0, Number(process.env.PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS || 768)) * 3600_000;
 
 const TICK_MS = 2_000;
-/** Retention is scheduled slowly on purpose: it removes history, and nothing
- *  goes wrong if it runs an hour late. */
-const PRUNE_INTERVAL_MS = 3600_000;
+/** The cadence of a pruner that is KEEPING UP. Retention removes history and
+ *  nothing goes wrong if a drained run comes back an hour later.
+ *
+ * It is not the cadence of a pruner that is behind, and that distinction is the
+ * defect this replaced: one hour multiplied by one bounded run is a ceiling on
+ * rows removed per hour, and a ceiling below the ingest rate makes retention
+ * decorative. A run that stops with work left is rescheduled at the busy
+ * interval instead, so the ceiling becomes the drain rate rather than the
+ * schedule. */
+const PRUNE_IDLE_INTERVAL_MS = 3600_000;
 
 /** The aggregator's meter slug for a Platinum meter. The version is in the slug
  *  as well as in the event type, so a change in value semantics becomes a new
@@ -76,6 +83,9 @@ const gauges = {
   delivered: 0, deferred: 0, quarantinedTotal: 0, requests: 0, splits: 0,
   rounds: 0, throttledMs: 0, drained: true, ticks: 0, tickErrors: 0,
   pruned: 0, rolled: 0, pruneErrors: 0, lastPruneAt: 0,
+  pruneRuns: 0, pruneBudgetHits: 0, pruneSlowBatches: 0, pruneRunMs: 0,
+  pruneDrained: true, retentionLagSec: 0, oldestDeliveredAgeSec: 0,
+  retentionEnabled: false, retentionProbeAt: 0,
 };
 
 /** Everything an operator needs about this process's shadow export, in one
@@ -125,11 +135,27 @@ export function usageExportDiagnostics(now: number = Date.now()) {
      *  queue -- the signal that delivery is not keeping up. */
     drained: gauges.drained,
 
-    // Retention.
+    // Retention. `retentionLagSec` is the one an operator should page on: it
+    // is how much history sits behind the cutoff that nothing has removed, and
+    // it is 0 for a pruner that is keeping up regardless of how much it prunes.
     pruned: gauges.pruned,
     rolled: gauges.rolled,
     pruneErrors: gauges.pruneErrors,
     lastPruneAgeSec: gauges.lastPruneAt === 0 ? -1 : Math.round((now - gauges.lastPruneAt) / 1000),
+    pruneRuns: gauges.pruneRuns,
+    /** Runs that stopped on their budget with eligible history remaining. */
+    pruneBudgetHits: gauges.pruneBudgetHits,
+    pruneSlowBatches: gauges.pruneSlowBatches,
+    pruneRunMs: gauges.pruneRunMs,
+    /** False when the last run stopped on its budget -- the same meaning
+     *  `drained` has for delivery. */
+    pruneDrained: gauges.pruneDrained,
+    retentionEnabled: gauges.retentionEnabled,
+    retentionLagSec: gauges.retentionLagSec,
+    /** Age of the oldest delivered row. Meaningful with retention DISABLED
+     *  too, where it is the age of an outbox nothing prunes. */
+    oldestDeliveredAgeSec: gauges.oldestDeliveredAgeSec,
+    retentionProbeAgeSec: gauges.retentionProbeAt === 0 ? -1 : Math.round((now - gauges.retentionProbeAt) / 1000),
 
     // Reconciliation.
     reconcile: reconcileDiagnostics(now),
@@ -275,28 +301,55 @@ function startReconcileLoop(db: ExporterDeps['db']): void {
   })();
 }
 
-/** Retention, on the leader, and a no-op until an operator sets a retention. */
+/** Retention, on the leader, and a no-op until an operator sets a retention.
+ *
+ * The loop measures its own lag every pass, INCLUDING the passes where
+ * retention is disabled and it deletes nothing. That is deliberate: with
+ * retention off the outbox grows for ever, and the age of its oldest delivered
+ * row is the only number that shows it. A gauge that only exists once the
+ * feature is switched on cannot warn anyone that it never was. */
 function startRetentionLoop(db: ExporterDeps['db']): void {
   const deps: RetentionDeps = { db, now: () => Date.now(), dedupWindowMs: DEDUP_WINDOW_MS };
   (async () => {
     await Bun.sleep(30_000 + Math.floor(Math.random() * 30_000));
     while (!stopping) {
+      let behind = false;
       try {
+        // The reconciler's own window is a floor on what may be pruned: a
+        // period it still re-checks still needs its rows.
+        const lookbackMs = Math.max(1, Math.round(cfgNumber(K.USAGE_EXPORT_RECONCILE_LOOKBACK_HOURS))) * 3600_000;
         if (cfgNumber(K.USAGE_EXPORT_RETENTION_DAYS) > 0) {
-          // The reconciler's own window is a floor on what may be pruned: a
-          // period it still re-checks still needs its rows.
-          const lookbackMs = Math.max(1, Math.round(cfgNumber(K.USAGE_EXPORT_RECONCILE_LOOKBACK_HOURS))) * 3600_000;
           const r = await pruneDelivered(deps, lookbackMs);
           gauges.pruned += r.pruned;
           gauges.rolled += r.rolled;
+          gauges.pruneRuns++;
+          gauges.pruneRunMs = r.runMs;
+          gauges.pruneSlowBatches += r.slowBatches;
+          gauges.pruneDrained = r.drained;
+          if (!r.drained) gauges.pruneBudgetHits++;
           gauges.lastPruneAt = Date.now();
-          if (r.pruned > 0) console.log(`[usage-export] retention pruned=${r.pruned} rolled=${r.rolled} cutoff=${r.cutoff}`);
+          behind = !r.drained;
+          if (r.pruned > 0) {
+            console.log(`[usage-export] retention pruned=${r.pruned} rolled=${r.rolled} batches=${r.batches}`
+              + ` ms=${r.runMs} batch=${r.batchAtEnd} drained=${r.drained} cutoff=${r.cutoff}`);
+          }
         }
+        // One index probe, taken whether or not anything was pruned, so the
+        // gauge is never stale in the state that most needs it.
+        const lag = await retentionLag(deps, lookbackMs);
+        gauges.retentionEnabled = lag.enabled;
+        gauges.retentionLagSec = lag.lagSec;
+        gauges.oldestDeliveredAgeSec = lag.oldestDeliveredAgeSec;
+        gauges.retentionProbeAt = Date.now();
+        if (lag.lagSec > Math.max(60, Math.round(cfgNumber(K.USAGE_EXPORT_RETENTION_LAG_ALERT_SECONDS)))) behind = true;
       } catch (e: any) {
         gauges.pruneErrors++;
         console.warn(`[usage-export] retention err: ${e?.message}`);
       }
-      await Bun.sleep(PRUNE_INTERVAL_MS);
+      // A run that left work behind comes back in seconds. A drained one waits
+      // the hour: pruning history has no urgency once there is none to prune.
+      const busyMs = Math.max(1, Math.round(cfgNumber(K.USAGE_EXPORT_RETENTION_BUSY_INTERVAL_SECONDS))) * 1000;
+      await Bun.sleep(behind ? busyMs : PRUNE_IDLE_INTERVAL_MS);
     }
   })();
 }

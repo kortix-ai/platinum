@@ -440,6 +440,66 @@ is never below the aggregator's deduplication window plus the exporter's own
 margin, nor below the reconciler's lookback, whatever `limits.usage_export_retention_days`
 is set to. `0`, the shipped default, deletes nothing.
 
+### How fast it removes them, which is a separate question
+
+What may be deleted and how much of it actually is are different questions, and
+only the first one has floors. A pruner whose ceiling sits below the ingest rate
+reports a successful run every hour and still loses ground for ever, which is
+the shape of the `billing_events` growth already on record in this codebase.
+
+The drain rate was measured on PostgreSQL 16.11 against a 950,000-row outbox
+across 10,000 organizations, one row per organization-hour so every row in a
+batch is its own rollup group -- the worst case for the fold:
+
+| rows/statement | ms/statement | rows/s |
+|---|---|---|
+| 1,000 | 63 | 15,800 |
+| 2,500 | 152 | 16,400 |
+| 5,000 | 282 | 17,700 |
+| 10,000 | 635 | 15,700 |
+| 20,000 | 3,731 | 5,400 |
+
+Throughput is flat from 1k to 10k and collapses above it, so a bigger statement
+buys nothing and only lengthens the lock hold. The batch size is therefore a
+lock-hold bound and throughput comes from the run budget and the cadence:
+
+* a run works until it drains, hits `limits.usage_export_retention_run_budget_ms`
+  (5 s), or runs out of eligible history;
+* a run that DRAINED sleeps an hour -- there is no urgency in pruning history
+  once there is none left to prune;
+* a run that stopped on its budget sleeps
+  `limits.usage_export_retention_busy_interval_seconds` (30 s) instead;
+* `limits.usage_export_retention_pace_ms` (25 ms) is paid between statements,
+  never inside one, so the connection is back in the pool for the pause. This,
+  not the batch size, is what stops a long catch-up from holding one slot of a
+  `PT_DB_POOL_MAX=8` pool continuously;
+* a statement slower than 750 ms halves the batch, to a floor of 100. Under
+  contention the answer is a shorter transaction, not a longer one.
+
+Measured end to end on that rig: **49,833 rows per 5.06 s run**, one run every
+35.1 s while behind, i.e. **1,421 rows/s or 5.1M rows/hour sustained**, at a
+14.4% duty cycle on one connection. Against the rig's measured settlement rates
+that is 9.0x headroom at 157.5/s and 5.5x at 260/s.
+
+### When it is not keeping up
+
+Both ways this fails are failures of absence, so both are measured as the age of
+the oldest row rather than as a count of anything that happened:
+
+* `platinum_usage_export_retention_lag_s` -- seconds of delivered history
+  sitting behind the cutoff that nothing has removed. 0 while retention keeps
+  up. One index probe (`min(delivered_at)` on the partial retention index), so
+  it stays O(log n) on the table size it exists to prevent.
+* `platinum_usage_export_oldest_delivered_age_s` -- reported whether or not
+  retention is enabled. With retention off, which is the shipped default, this
+  is the age of a table nothing prunes and the only gauge that shows it growing.
+* `platinum_usage_export_retention_drained` -- 0 means every run is stopping on
+  its budget.
+
+`alert-cron` pages on both: `usage_export_retention_behind` (lag over
+`PT_ALERT_USAGE_EXPORT_LAG_SEC`, 6 h) and `usage_export_retention_off` (capture
+on, no retention window, oldest row over 30 days).
+
 ## The one switch
 
 `billing.metering_source` chooses which system is authoritative for metering and

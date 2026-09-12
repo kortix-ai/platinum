@@ -886,6 +886,20 @@ export const REGISTRY: Record<string, CfgDef> = {
   // per-period rollup first, which is what reconciliation reads afterwards.
   // 0 means keep everything, which is the shipped default.
   'limits.usage_export_retention_days': { type: 'number', default: 0, min: 0, max: 3650, category: 'limits', description: 'Days a DELIVERED shadow usage row is kept before being folded into the durable per-period rollup and removed. Pending, delivering and quarantined rows are never pruned, and the effective floor is never below the aggregator deduplication window. 0 keeps every row for ever.' },
+  // How a retention run is bounded. None of these widen what is ELIGIBLE --
+  // that is limits.usage_export_retention_days and its floors. They decide how
+  // fast eligible history is actually removed, which is a separate question and
+  // the one that decides whether an append-only table has a ceiling at all.
+  //
+  // The measured drain rate is ~16,000 rows/s and is flat across batch sizes
+  // from 1,000 to 10,000, so a run's throughput comes from its budget and its
+  // cadence, not from a bigger statement. Defaults sustain roughly 30x the
+  // 260 settlements/s the two-process rig measured.
+  'limits.usage_export_retention_batch_rows': { type: 'number', default: 1_000, min: 100, max: 10_000, category: 'limits', description: 'Delivered shadow usage rows folded into the rollup and removed per retention statement. This is a lock-hold bound, not a throughput knob: measured drain rate is flat from 1,000 to 10,000 rows and collapses above it. The pruner lowers it by itself while statements are slow.' },
+  'limits.usage_export_retention_run_budget_ms': { type: 'number', default: 5_000, min: 250, max: 60_000, category: 'limits', description: 'Wall-clock a single retention run may spend. A run that reaches it stops with work remaining and is rescheduled at the busy interval instead of the idle one, so a backlog is worked down by running more often rather than by deleting more per statement.' },
+  'limits.usage_export_retention_pace_ms': { type: 'number', default: 25, min: 0, max: 1_000, category: 'limits', description: 'Pause between retention statements. The connection is returned to the pool for this pause, which is what stops a long catch-up from holding one slot of PT_DB_POOL_MAX continuously. 0 paces as fast as the database allows.' },
+  'limits.usage_export_retention_busy_interval_seconds': { type: 'number', default: 30, min: 1, max: 3600, category: 'limits', description: 'Seconds before the next retention run when the last one stopped on its budget or left history behind the cutoff. The idle interval is one hour and applies only once a run drains.' },
+  'limits.usage_export_retention_lag_alert_seconds': { type: 'number', default: 21_600, min: 60, max: 2_592_000, category: 'limits', description: 'How far the oldest unpruned delivered row may fall behind the retention cutoff before retention is reported as not keeping up. Reaching it means the outbox is growing faster than it is pruned.' },
   // Reconciliation sweep bounds. Each is a ceiling on one run, not a target.
   'limits.usage_export_reconcile_interval_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'limits', description: 'Minutes between shadow usage reconciliation sweeps on the leader.' },
   'limits.usage_export_reconcile_lookback_hours': { type: 'number', default: 6, min: 1, max: 168, category: 'limits', description: 'How many recent settled UTC hours one reconciliation sweep re-checks. A period is re-checked until it reports match or mismatch, so this is also how long a pending period has to settle before it stops being watched.' },
@@ -1216,6 +1230,11 @@ export const K = {
   USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
   USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',
   USAGE_EXPORT_RETENTION_DAYS:   'limits.usage_export_retention_days',
+  USAGE_EXPORT_RETENTION_BATCH_ROWS: 'limits.usage_export_retention_batch_rows',
+  USAGE_EXPORT_RETENTION_RUN_BUDGET_MS: 'limits.usage_export_retention_run_budget_ms',
+  USAGE_EXPORT_RETENTION_PACE_MS: 'limits.usage_export_retention_pace_ms',
+  USAGE_EXPORT_RETENTION_BUSY_INTERVAL_SECONDS: 'limits.usage_export_retention_busy_interval_seconds',
+  USAGE_EXPORT_RETENTION_LAG_ALERT_SECONDS: 'limits.usage_export_retention_lag_alert_seconds',
   USAGE_EXPORT_RECONCILE_INTERVAL_MINUTES: 'limits.usage_export_reconcile_interval_minutes',
   USAGE_EXPORT_RECONCILE_LOOKBACK_HOURS: 'limits.usage_export_reconcile_lookback_hours',
   USAGE_EXPORT_RECONCILE_SETTLEMENT_DELAY_MINUTES: 'limits.usage_export_reconcile_settlement_delay_minutes',

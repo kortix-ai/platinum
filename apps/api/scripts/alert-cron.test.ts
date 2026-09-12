@@ -13,6 +13,7 @@ const cfg: Config = {
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
+  usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
 };
 const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -260,6 +261,11 @@ const CHECK_KEYS = [
   // not cut over and cannot fire before one exists.
   'writerFenceHits',
   'fenceMissing',
+  // Shadow-usage retention. Both are one index probe on the partial
+  // (delivered_at) WHERE state = 'delivered' index and both return 0 on a fleet
+  // that has never captured anything.
+  'usageExportRetentionLagSec',
+  'usageExportUnprunedAgeSec',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -377,6 +383,75 @@ describe('gather', () => {
     const g = await gather(sql, cfg);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('the retention alert measures the window the pruner actually enforces', () => {
+  // Two copies of the floor arithmetic is how a page starts describing a cutoff
+  // that nothing enforces: the alert would go quiet at one age and the pruner
+  // would delete at another, and the disagreement is invisible until someone
+  // reads both files. There is no import to share here -- src/config.ts opens a
+  // second connection pool at import time and this cron deliberately owns its
+  // own client -- so the agreement is asserted against the source instead.
+  const retention = readFileSync(join(import.meta.dir, '..', 'src', 'openmeter', 'retention.ts'), 'utf8');
+  const cron = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+
+  test('the deduplication margin is the same two days on both sides', () => {
+    expect(retention).toContain('const DEDUP_MARGIN_MS = 2 * 24 * 3600_000;');
+    expect(cron).toContain('2 * 86400');
+  });
+
+  test('both raise the configured window to the same two floors', () => {
+    const at = retention.indexOf('export function effectiveRetentionMs');
+    expect(at).toBeGreaterThan(0);
+    const body = retention.slice(at, retention.indexOf('export type PruneResult'));
+    expect(body).toContain('o.dedupWindowMs + DEDUP_MARGIN_MS');
+    expect(body).toContain('o.reconcileLookbackMs');
+    const check = cron.slice(cron.indexOf("['usageExportRetentionLagSec'"));
+    expect(check).toContain('usage_export_reconcile_lookback_hours');
+    expect(check).toContain('usageExportDedupHours');
+  });
+
+  test('the alert reads the deduplication window from the exporter\'s own variable', () => {
+    expect(cron).toContain("num('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS', 768)");
+    const runtime = readFileSync(join(import.meta.dir, '..', 'src', 'openmeter', 'runtime.ts'), 'utf8');
+    expect(runtime).toContain('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS || 768');
+  });
+});
+
+describe('shadow-usage retention has to page on the silent failures', () => {
+  // Both of these are failures of ABSENCE. A pruner that is losing ground logs
+  // a successful run every time, and a fleet with retention disabled has no
+  // pruner to log anything at all. Neither shows up in a counter of things that
+  // happened, which is why both are measured as the age of the oldest row.
+  const base: Metrics = { ...zero };
+
+  test('retention falling behind its own cutoff pages, and says which knobs move it', () => {
+    const a = evaluate({ ...base, usageExportRetentionLagSec: 9 * 3600 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['usage_export_retention_behind']);
+    expect(a[0].message).toContain('9h behind');
+    expect(a[0].message).toContain('usage_export_retention_run_budget_ms');
+    // It must not read as lost usage: nothing prunable is undelivered.
+    expect(a[0].message).toContain('never pruned');
+  });
+
+  test('lag inside the threshold is the schedule, not an incident', () => {
+    // Retention deletes rows that are weeks old. Minutes of lag is the pruner
+    // waiting for its next run, and a page for that is a page nobody reads.
+    expect(evaluate({ ...base, usageExportRetentionLagSec: 900 }, cfg)).toHaveLength(0);
+  });
+
+  test('capture on with no retention window at all pages separately', () => {
+    // Distinct from the lag alert on purpose: there is no cutoff to be behind,
+    // and the fix is different -- set a window rather than widen a budget.
+    const a = evaluate({ ...base, usageExportUnprunedAgeSec: 45 * 86400 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['usage_export_retention_off']);
+    expect(a[0].message).toContain('45 days old');
+    expect(a[0].message).toContain('append-only');
+  });
+
+  test('a young outbox with no retention window is not yet a finding', () => {
+    expect(evaluate({ ...base, usageExportUnprunedAgeSec: 3 * 86400 }, cfg)).toHaveLength(0);
   });
 });
 

@@ -85,7 +85,7 @@ describe('shadow export source guards', () => {
       state: ['pending', 'quarantined'],
       gate: ['capture', 'delivery', 'reconcile'],
       part: ['sampler', 'exporter'],
-      outcome: ['delivered', 'quarantined', 'attempted', 'failed', 'pruned', 'errors'],
+      outcome: ['delivered', 'quarantined', 'attempted', 'failed', 'pruned', 'errors', 'budget_exhausted'],
       status: ['match', 'mismatch', 'gap', 'pending'],
     };
     for (const line of lines) {
