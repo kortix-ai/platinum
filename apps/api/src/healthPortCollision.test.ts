@@ -30,7 +30,7 @@ import { join } from 'node:path';
 /** An ephemeral port nobody else on this machine is using. */
 function freePort(): number {
   const s = Bun.serve({ port: 0, fetch: () => new Response('') });
-  const p = s.port;
+  const p = s.port!;
   s.stop(true);
   return p;
 }

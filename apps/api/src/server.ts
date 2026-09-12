@@ -13,7 +13,7 @@ import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
-import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { isDashboardOrigin } from './dashboardOrigins';
@@ -87,7 +87,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
-import { isReadOnlyDbError } from './dbErrors';
+import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import { sharedVolumeS3Cfg } from './sharedVolumeStorage';
@@ -353,6 +353,26 @@ app.onError(async (err: any, c: any) => {
     c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'overloaded, retry', code: 'overloaded' }, 503);
   }
+  // THE CREDENTIAL COULD NOT BE CHECKED, which is not the same statement as
+  // "the credential is bad" — and answering 401 for it logs dashboard users out
+  // and makes host agents discard credentials, exactly as the overload branch
+  // above says. Same placement and same reason: BEFORE the auth branch.
+  //
+  // The session resolver raises this; the API-key path has no catch at all, so
+  // its infrastructure errors arrive as raw database errors and are handled by
+  // the classes below. Both end at 503 with a Retry-After, never at 401.
+  if (err instanceof AuthUnavailableError || err?.name === 'AuthUnavailableError') {
+    const cause = (err as AuthUnavailableError).cause as any;
+    console.warn(`[server] ${c.req.method} ${path} auth could not reach the database ` +
+      `(${cause?.code ?? String(cause?.message ?? cause).slice(0, 64)}) → 503, not 401`);
+    try { captureException(cause ?? err, { method: c.req.method, path, authUnavailable: true }); }
+    catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
+    return c.json({
+      error: 'could not verify your credentials right now — the database is unavailable, retry',
+      code: 'auth_unavailable',
+    }, 503);
+  }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
   // Transient DB pooler drop — PlanetScale/PSBouncer reaps a pooled connection
@@ -404,6 +424,22 @@ app.onError(async (err: any, c: any) => {
       captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
     } catch { /* enrichment must never mask the original error */ }
     return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
+  }
+  // The rest of the "the database could not serve this" classes: connection
+  // exception (08), insufficient resources (53), operator intervention (57 —
+  // including a statement_timeout cancel), system error (58). None of them can
+  // be produced by a wrong credential, and before this they fell through to the
+  // unhandled-500 bucket, where an API-key request arriving during a pool
+  // stumble was indistinguishable from a bug in a handler. Reported, not
+  // swallowed — the grouping key in dbErrors.ts keeps one episode to one alert.
+  if (isDatabaseUnavailableError(err)) {
+    console.warn(`[server] ${c.req.method} ${path} database unavailable (SQLSTATE ${err?.code}) → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbUnavailable: err?.code });
+    } catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
+    return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything

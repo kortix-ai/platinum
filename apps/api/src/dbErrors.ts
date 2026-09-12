@@ -52,5 +52,43 @@ export function isTransientDbConnectionError(err: unknown): boolean {
 export function infraFingerprint(err: unknown): string | null {
   if (isReadOnlyDbError(err)) return 'db-read-only';
   if (isTransientDbConnectionError(err)) return 'db-connection-transient';
+  if (isDatabaseUnavailableError(err)) return 'db-unavailable';
   return null;
+}
+
+/**
+ * SQLSTATE classes that mean "the database could not serve this", never "the
+ * caller presented a bad credential".
+ *
+ *   08  connection exception      — the link failed or was never established
+ *   53  insufficient resources    — out of connections, memory, or disk
+ *   57  operator intervention     — cancelled, shutting down, cannot connect yet
+ *   58  system error              — I/O failure underneath Postgres
+ *
+ * CLASS, not a list of codes. The codes inside these classes are added to by
+ * Postgres releases and by poolers, and an allowlist that has to be kept current
+ * fails in the direction that matters: an unlisted 53-class code would be read
+ * as an application fault. Nothing in these four classes can be produced by a
+ * wrong password, a missing session row, or an expired key.
+ *
+ * 57014 (query_canceled) lives here deliberately. It is what a server-side
+ * statement_timeout produces, and a statement_timeout firing is the database
+ * declining to finish the work — not a statement about who asked.
+ */
+export function isDatabaseUnavailableError(err: unknown): boolean {
+  const e = err as { code?: string } | null | undefined;
+  const code = typeof e?.code === 'string' ? e.code : '';
+  if (!/^[0-9A-Z]{5}$/.test(code)) return false;
+  return ['08', '53', '57', '58'].includes(code.slice(0, 2));
+}
+
+/**
+ * Anything the application cannot cause and cannot fix by being written better.
+ *
+ * One predicate so the request path, the auth path and the background workers
+ * cannot drift apart about what counts as infrastructure — the drift is what
+ * let a pool stumble surface to a dashboard user as `401 unauthorized`.
+ */
+export function isInfrastructureDbError(err: unknown): boolean {
+  return infraFingerprint(err) !== null;
 }
