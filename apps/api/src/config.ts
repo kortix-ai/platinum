@@ -168,7 +168,11 @@ const TIER_NUMERIC_FIELDS = new Set([
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
 const TIER_BOOLEAN_FIELDS = new Set([
   'sharedVolumes', 'localVolumes', 'sharedVolumeAllowRwMount', 'localVolumeAllowCreate',
-  'juicefsVolumeAllowRwMount',
+  // juicefsVolumes is the per-org grant juicefsVolumesEnabled() reads, and it
+  // is mandatory — the feature is off for every organization without it. It
+  // was the one product grant that was neither validated as a boolean nor
+  // writable through the scoped patch API.
+  'juicefsVolumes', 'juicefsVolumeAllowRwMount',
 ]);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
@@ -191,6 +195,23 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'localVolumeAllowCreate', 'localVolumeCreatePerMinute',
   'localVolumeCreatePerHour', 'localVolumeSnapshotPerTenMinutes',
   'localVolumeSnapshotPerDay',
+  // JuiceFS. Every field below was missing, so this endpoint answered
+  // `field "juicefsVolumeMaxRwAttachments" is not patchable` for all of them
+  // while the whole-map PUT is 409-refused by design — leaving direct SQL as
+  // the only way to move a JuiceFS limit on one organization. The values are
+  // validated exactly as the rest of the map is: TIER_NUMERIC_FIELDS bounds
+  // the numbers, TIER_BOOLEAN_FIELDS the two grants, and the bundle rules
+  // below check them against each other before anything is written.
+  'juicefsVolumes',
+  'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
+  'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
+  'juicefsVolumeAllowRwMount',
+  'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
+  'juicefsVolumeSnapshotPerTenMinutes', 'juicefsVolumeSnapshotPerDay',
+  'juicefsGitProjectMaxCount', 'juicefsGitProjectMaxSizeGiB',
+  'juicefsGitProjectMaxTotalGiB', 'juicefsGitProjectMaxInodes',
 ]);
 
 /**
