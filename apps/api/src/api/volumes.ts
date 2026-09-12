@@ -292,6 +292,33 @@ export function publicJuicefsOperation(row: typeof juicefsVolumeOperations.$infe
   };
 }
 
+/**
+ * A JuiceFS create REPLAY must look like the create it is replaying.
+ *
+ * The first call answers the volume — `{id: "vol_…", state, operation_id:
+ * "jfop_…"}`. The replay answered the operation row, whose `id` is the
+ * OPERATION id, so a client comparing `id` across a retry sees a different
+ * resource and concludes its request forked when nothing forked at all. Same
+ * identity, same shape; the operation stays reachable under `operation_id` and,
+ * in full, under `operation`.
+ */
+export function juicefsCreateReplayBody(
+  operation: typeof juicefsVolumeOperations.$inferSelect,
+  volume: { id: string; name: string; sizeGb: number; inodeQuota: number | null; state: string } | null,
+) {
+  return {
+    id: volume?.id ?? operation.volumeId ?? null,
+    name: volume?.name ?? null,
+    type: 'shared' as const,
+    driver: 'juicefs' as const,
+    size_gb: volume?.sizeGb ?? null,
+    inode_quota: volume?.inodeQuota ?? null,
+    state: volume?.state ?? 'pending',
+    operation_id: operation.id,
+    operation: publicJuicefsOperation(operation),
+  };
+}
+
 function publicJuicefsOperationSettled(row: Pick<typeof juicefsVolumeOperations.$inferSelect, 'state' | 'manualRequiredAt'>): boolean {
   // This only settles public polling. It never changes the durable resource
   // state: a manual-required receipt leaves all writes/attachments/checkpoint
@@ -440,7 +467,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
         orgId: auth.orgId, kind: 'create', idempotencyKey, request: createRequest,
       }));
-      if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), earlyReplay.state === 'succeeded' ? 200 : 202);
+      if (earlyReplay) {
+        const [replayed] = earlyReplay.volumeId
+          ? await db.select().from(volumes).where(eq(volumes.id, earlyReplay.volumeId)).limit(1) : [];
+        return c.json(juicefsCreateReplayBody(earlyReplay, replayed ?? null), earlyReplay.state === 'succeeded' ? 200 : 202);
+      }
       if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       if (!body.inode_quota) return c.json({ error: 'inode_quota is required for JuiceFS volumes', code: 'inode_quota_required' }, 400);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -497,7 +528,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           },
         });
         if (admitted.replayed && operation) {
-          return c.json(publicJuicefsOperation(operation), operation.state === 'succeeded' ? 200 : 202);
+          const [replayed] = operation.volumeId
+            ? await db.select().from(volumes).where(eq(volumes.id, operation.volumeId)).limit(1) : [];
+          return c.json(juicefsCreateReplayBody(operation, replayed ?? null), operation.state === 'succeeded' ? 200 : 202);
         }
       } catch (error) {
         const response = juicefsLifecycleError(c, error);
