@@ -78,7 +78,7 @@ import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, memorySnapshot } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
@@ -2562,6 +2562,27 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_shed_delayed Shed responses waiting on the brake right now.`,
     `# TYPE platinum_shed_delayed gauge`,
     `platinum_shed_delayed ${shedBrakeCounters().delayed}`,
+    // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
+    // An instantaneous rss is a fair answer to "what is it now" and a false
+    // answer to "what has this process done" — `rss=0.17 GB level=ok` was
+    // logged sixteen seconds before an OOM kill at 6.3 GB. `sample_age_s` is
+    // part of the answer too: a gauge from a sampler that has not run recently
+    // must say so rather than read healthy.
+    `# HELP platinum_cp_memory_bytes This control plane's cgroup memory.current at the last sample.`,
+    `# TYPE platinum_cp_memory_bytes gauge`,
+    `platinum_cp_memory_bytes ${memorySnapshot().usedBytes}`,
+    `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
+    `# TYPE platinum_cp_memory_peak_bytes gauge`,
+    `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
+    `# HELP platinum_cp_memory_max_rate_bytes_per_s Fastest one-sample climb observed; the number a 30 s sampler could not see.`,
+    `# TYPE platinum_cp_memory_max_rate_bytes_per_s gauge`,
+    `platinum_cp_memory_max_rate_bytes_per_s ${memorySnapshot().fastestBytesPerS}`,
+    `# HELP platinum_cp_memory_excursions_total Samples whose climb rate exceeded the excursion threshold.`,
+    `# TYPE platinum_cp_memory_excursions_total counter`,
+    `platinum_cp_memory_excursions_total ${memorySnapshot().excursions}`,
+    `# HELP platinum_cp_memory_sample_age_s Age of the newest memory sample; -1 = the self-watch has never sampled.`,
+    `# TYPE platinum_cp_memory_sample_age_s gauge`,
+    `platinum_cp_memory_sample_age_s ${memorySnapshot().ageMs < 0 ? -1 : (memorySnapshot().ageMs / 1000).toFixed(1)}`,
     ...hostLines,
     ...memLines,
     ...allocLines,
