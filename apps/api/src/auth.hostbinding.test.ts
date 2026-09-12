@@ -68,6 +68,7 @@ describe('host_id is the binding', () => {
   test('a freshly minted host key binds to its host_id column', async () => {
     const ctx = await authenticate(TOKEN);
     expect(ctx!.hostId).toBe('host_1');
+    expect(ctx!.hostIdSource).toBe('binding');
     expect(ctx!.role).toBe('host');
   });
 
@@ -78,6 +79,7 @@ describe('host_id is the binding', () => {
     keyRow.hostId = 'host_1';
     const ctx = await authenticate(TOKEN);
     expect(ctx!.hostId).toBe('host_1');
+    expect(ctx!.hostIdSource).toBe('binding');
     expect(ctx!.hostId).not.toBe('host_VICTIM');
   });
 
@@ -93,6 +95,7 @@ describe('the name fallback covers pre-backfill rows only', () => {
     keyRow.hostId = null;
     const ctx = await authenticate(TOKEN);
     expect(ctx!.hostId).toBe('host_1');
+    expect(ctx!.hostIdSource).toBe('legacy-name');
   });
 
   test('a legacy row whose name does not parse leaves hostId undefined, role still host', async () => {
@@ -101,6 +104,7 @@ describe('the name fallback covers pre-backfill rows only', () => {
     keyRow.name = 'not-a-host-name';
     const ctx = await authenticate(TOKEN);
     expect(ctx!.hostId).toBeUndefined();
+    expect(ctx!.hostIdSource).toBeUndefined();
     expect(ctx!.role).toBe('host');
   });
 

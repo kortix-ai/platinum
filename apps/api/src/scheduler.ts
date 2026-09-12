@@ -2,11 +2,15 @@
 // Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
+import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
+import { juicefsHostSqlGate } from './juicefsHostCapability';
+import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -143,6 +147,57 @@ export const hostHealthGate = () => sql`
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 
+// Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
+// runtimes.ts — both answer the same question, so the default lives in exactly
+// one place (DEFAULT_RUNNER_KINDS) and this reads it rather than restating it.
+//
+// NO LONGER INERT. This said "no host writes metadata.runnerKinds, so every row
+// takes the ELSE branch"; the host-agent now sends the field on every heartbeat,
+// unconditionally (host-agent/cmd/host-agent/main.go, advertisedRunnerKinds).
+// So the WHEN branch is the live one, and this gate really does filter: a host
+// advertises "isolate" only when it has PT_S3_* credentials, and one without
+// them stops attracting cells here rather than failing the spawn later.
+//
+// microvm is seeded into that array structurally and only ever appended to, so
+// the change cannot cost a host its microVM work. Absent, non-array and empty
+// still mean microVM — an old agent that sends nothing keeps its placements,
+// exactly as hostRunnerKinds() decides it.
+//
+// jsonb_exists() rather than the `?` operator: `?` is a placeholder character
+// in several drivers, and this fragment travels through drizzle's parameter
+// binder. The function form has no such ambiguity.
+export const hostRunnerKindGate = (runtimeKey: string, metadata = sql`${hosts.metadata}`) => {
+  const kind = runnerKindForRuntime(runtimeKey);
+  // An unregistered runtime has no runner and belongs on no host. The create
+  // path already 400s it; this keeps the two answers identical rather than
+  // letting an unknown string fall through to "anywhere".
+  if (!kind) return sql`false`;
+  const defaultAllows = DEFAULT_RUNNER_KINDS.includes(kind);
+  return sql`(
+    CASE
+      WHEN jsonb_typeof(${metadata}->'runnerKinds') = 'array'
+       AND jsonb_array_length(${metadata}->'runnerKinds') > 0
+      THEN jsonb_exists(${metadata}->'runnerKinds', ${kind})
+      ELSE ${defaultAllows ? sql`true` : sql`false`}
+    END
+  )`;
+};
+
+// A successful exact materialization is visible before the next heartbeat
+// publishes templatePresence. Keep this bridge on the host row so the create
+// hot path reads one already-loaded JSON value instead of scanning the command
+// ledger for every candidate host.
+export const recentTemplateMaterialization = (
+  templateId: string,
+  metadata = sql`${hosts.metadata}`,
+) => sql`(
+  CASE
+    WHEN jsonb_typeof(${metadata}->'recentMaterializations'->${templateId}) = 'number'
+    THEN (${metadata}->'recentMaterializations'->>${templateId})::bigint
+    ELSE 0
+  END > (extract(epoch from NOW()) * 1000 - 60000)::bigint
+)`;
+
 // Per-sandbox WORST-CASE rootfs footprint, in bytes. A sandbox's rootfs.ext4 is
 // thin-provisioned: the sandboxes.disk_gb the caller requests (Zod max 100, but
 // in practice ~2) is NOT the ext4 ceiling — the image is built to grow-to-fit up
@@ -235,6 +290,51 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
         <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
       true)`;
 
+// How deep the disk-work queue is on a candidate host RIGHT NOW: every command
+// the CP has handed it that has not terminalized. This is the queue the clone we
+// are about to schedule will join.
+//
+// WHY THIS AND NOT A REFLINK-CHILDREN COUNT (prod, measured 2026-08-14 from
+// host_commands). A create's own work is cheap and identical on every host.
+// Queue-free (same-host create depth ≤ 2, 72 h) p50 was 3.28 / 3.86 / 3.43 s on
+// ams-1/2/3; for the ONE template that dominated the 08-13 burst it was
+// 3.22 / 3.33 / 3.35 s — on hosts holding 40 / 94 / 318 on-disk reflink children
+// OF THAT TEMPLATE. An 8× spread in extent-tree children buys a 4% spread in
+// clone cost, so a children term would be a number with no measurement under it.
+// It would also never drain, and a placement term that only grows can only ever
+// end in starvation. What costs is the QUEUE. Same 72 h, by same-host in-flight
+// create depth at pick time:
+//     depth 0-1  n=466  p50   3.34 s
+//     depth 2-3  n= 53  p50  19.28 s
+//     depth 4-7  n= 49  p50 104.02 s
+//     depth 8-15 n= 55  p50 253.56 s
+//     depth 16+  n= 28  p50 490.46 s
+// Dividing the two closed buckets past the knee by their midpoints gives 18.9
+// and 22.0 s per unit of depth (104.02/5.5, 253.56/11.5) — the wait a create
+// inherits is roughly LINEAR in the depth it lands on. Nothing else in the row
+// moves like that; every other stage of a create was flat under the burst.
+//
+// COUNTS EVERY OP, not just clones. Holding same-host create depth ≤ 1 and
+// varying the depth of everything ELSE, create p50 went 3.21 s (0 others) → 4.76
+// (1-2) → 64.74 (3-5). The ops overlapping slow (>60 s) creates were
+// sandbox.backup 990, warm_chunks 180, stop 137, archive 54, materialize 44 —
+// five different gates (cloneGate, backupPauseGate, archiveGate, heavyOpsGate,
+// buildGate), one XFS, nothing bounding the total. An op-filtered count would
+// also lose its grip silently every time an op is added; sandbox.egress_policy
+// is the only op here that misses the disk and it ran 64 times in a week.
+//
+// A row is only visible to other transactions once the create tx COMMITS
+// (schedule() and enqueueHostCommand run in the same tx — api/sandboxes.ts), so
+// creates whose transactions genuinely overlap can still pick the same host.
+// The exposure is one tx duration against the arrival rate: the busiest 30 s
+// bucket of the whole 08-13 burst held 20 creates fleet-wide, 0.67/s. And it
+// self-corrects — the host they double-booked is the deeper one on the very
+// next placement.
+export const hostInFlightDepth = () => sql`(
+        SELECT count(*) FROM ${hostCommands} c
+         WHERE c.host_id = ${hosts}.id
+           AND c.status IN ('pending', 'in_progress'))`;
+
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
@@ -263,16 +363,20 @@ export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 // and Bun reports 'free_ram_mb is not defined'.)
 async function tryAllocateOnAnyHost(
   dbOrTx: DBOrTx,
-  req: { cpu: number; ramMb: number; diskGb: number },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
+  preferTemplateId: string | null,
   excludeHostIds: string[] | null = null,
   family: string | null = null,
   preferSnapshotName: string | null = null,
   requireS3Configured = false,
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
+  requiredSharedVolumeFingerprint: string | null = null,
+  requireSharedVolumeWriteGateway = false,
+  requiredJuicefsVolumeFingerprint: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -291,6 +395,12 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        -- Runner-kind gate: a host may only be offered work it can execute.
+        -- Inert while every host runs microVMs (see hostRunnerKindGate).
+        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+        AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
         -- Some placements have no source-host fallback: a stopped sandbox on a
@@ -369,15 +479,20 @@ async function tryAllocateOnAnyHost(
               ) THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
-        ${preferTemplateDir
+        ${preferTemplateDir || preferTemplateId
           ? sql`(
-              CASE WHEN EXISTS (
-                SELECT 1 FROM jsonb_array_elements(
-                         COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
-                       ) p
-                 WHERE p->>'name' = ${preferTemplateDir}
-                   AND (p->>'hasRootfs')::boolean = true
-              ) THEN 1 ELSE 0 END
+              CASE WHEN
+                ${preferTemplateDir ? sql`EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(
+                           COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
+                         ) p
+                   WHERE p->>'name' = ${preferTemplateDir}
+                     AND COALESCE((p->>'hasRootfs')::boolean, false)
+                )` : sql`false`}
+                OR ${preferTemplateId
+                  ? recentTemplateMaterialization(preferTemplateId)
+                  : sql`false`}
+              THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
@@ -401,6 +516,56 @@ async function tryAllocateOnAnyHost(
         -- CPU used to. CPU-idle stays as a linear tie-breaker so a host that is
         -- thrashing still loses to an equally-RAM-free peer. random() keeps bursts
         -- from herding onto one host while cpu_used_pct is stale (5 s heartbeat lag).
+        --
+        -- SHALLOWEST DISK QUEUE FIRST, ranked above the resource lottery below
+        -- and below the two locality keys above.
+        --
+        -- Every term in that lottery is released the moment a sandbox STOPS:
+        -- reconcileHostCapacity excludes 'stopped' from cpu/ram_allocated, and
+        -- correctly so — the CH process is gone. A stopped sandbox's rootfs.ext4
+        -- is NOT gone. It stays on the XFS as a reflink child, and clones landing
+        -- on that host still queue behind the same disk. So a host accumulating
+        -- stopped boxes got monotonically MORE attractive here while getting no
+        -- cheaper to clone onto. Prod 2026-08-14: ams-3 holds 507 on-disk rootfs
+        -- (502 stopped, 5 running) against ams-2's 187 and ams-1's 97, and it is
+        -- the FREEST host in the lottery — free-RAM% 86.7 vs 56.3 and 63.6.
+        -- Today's live numbers through the weight below: ams-1 63.6²×95.8 =
+        -- 387,507, ams-2 56.3²×95.9 = 303,974, ams-3 86.7²×93.5 = 702,830.
+        -- In the 03:00-03:10 burst of 2026-08-13 ams-3 took 38 of the 89 creates
+        -- host_commands recorded and its mean create ran 188.1 s against
+        -- 94.7 / 116.4 s. The funnel TIGHTENED as it went: from 03:02:00 on it
+        -- took 23 of the last 27 while its in-flight create depth peaked at 21
+        -- against 16 and 17. The RAM feedback loop worked exactly as designed and
+        -- aimed every remaining create at the host that could not absorb them.
+        --
+        -- A KEY, NOT A MULTIPLIER, and that is the whole difference. As a divisor
+        -- (weight ÷ (1+depth)) the steady state is depth ∝ weight — it lowers the
+        -- variance of the split and leaves its MEAN alone. Simulated against real
+        -- Postgres, 8 × 101-create bursts on this exact fleet, worst host's share:
+        -- 47.1 today, 43.6 as a divisor, 34.0 as a key (n/3 = 33.7, i.e. optimal).
+        -- Depth is what the customer waits on, so equalising it is the objective,
+        -- not weighting by it.
+        --
+        -- Comparing raw depths across unequal hosts is sound because the queue's
+        -- service rate is a per-host CONSTANT: cloneGate is newHeavyGate(4, 3),
+        -- hardcoded (host-agent buildio.go), not sized from the host's CPU, RAM or
+        -- disk. A bigger host drains clones no faster.
+        --
+        -- DEPRIORITISES, NEVER STARVES. It reorders candidates; it removes none.
+        -- A host is passed over only while it is strictly the deepest, wins
+        -- outright the moment the fleet is level (freest RAM still decides ties),
+        -- and needs nothing but its own queue draining to recover — which happens
+        -- by itself as commands terminalize, bounded by the reconciler's
+        -- visibility-timeout reaper: zero non-terminal rows older than 30 min
+        -- exist anywhere in the week host_commands retains.
+        --
+        -- Deliberately BELOW the two locality keys. On 08-13 all three hosts held
+        -- the burst's template (40 / 94 / 318 children each), so locality never
+        -- discriminated and this key is what would have split the burst. Trading
+        -- warm-snapshot or rootfs locality against queue depth is a different
+        -- change with a different measurement behind it — template.materialize
+        -- runs p50 0.1 s but p99 1489 s — and is not made here.
+        ${hostInFlightDepth()} ASC,
         (
             power(GREATEST(
               (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
@@ -425,6 +590,11 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
+       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+       AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
      RETURNING id
   `);
   return (result as any[])[0];
@@ -439,6 +609,9 @@ export async function schedule(
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
     // placements (warm-pool snapshot builders, manual scheduleOnHost).
     preferTemplateDir?: string | null;
+    // Exact immutable template id. A successful materialize command grants
+    // locality for 60 seconds while host heartbeat presence catches up.
+    preferTemplateId?: string | null;
     // Skip these hosts entirely. Used by the auto-failover retry loop so a
     // restore_from_backup that already failed on host A doesn't land on
     // host A again on the next attempt. Empty/omitted = no exclusion.
@@ -467,6 +640,28 @@ export async function schedule(
     // A sandbox carrying bound org secrets must only land on a host whose
     // heartbeat advertises an enforced, live secrets datapath.
     minSecretPolicyV?: number;
+    // New Shared attachments may only land where the host reports the same
+    // non-secret endpoint/region/bucket/prefix identity as this CP.
+    requiredSharedVolumeFingerprint?: string | null;
+    // JuiceFS is a separate shared-volume driver.  This exact capability gate
+    // prevents a scheduled sandbox from ever reaching an object-FUSE path or
+    // a host mounting a different filesystem namespace.
+    requiredJuicefsVolumeFingerprint?: string | null;
+    // Any create-time RW attachment requires the exact v1 gateway/fingerprint
+    // during atomic placement, not only during later command dispatch.
+    requireSharedVolumeWriteGateway?: boolean;
+    // Execution backend to place for (src/runtimes.ts). Omitted = 'microvm',
+    // which is every sandbox today and every host's only runner, so the gate
+    // this feeds is inert until a second backend lands.
+    //
+    // NOT YET PASSED BY THE RELOCATION CALLERS — the failover, phantom-restore
+    // and auto-migrate paths in reconciler.ts / api/sandboxes.ts still default.
+    // That is unreachable while `cell` is 'planned' (create 501s, so no non-
+    // microvm row can exist), and it is fenced: runtimes.test.ts fails the
+    // moment a second runtime is flipped to 'available' with those call sites
+    // still defaulting, so the omission cannot outlive the thing that makes it
+    // wrong.
+    runtime?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -477,15 +672,19 @@ export async function schedule(
   // (capacity fallback across them); empty/unknown → null = anywhere.
   const datacenters = resolveRegionToDatacenters(req.region && req.region.length ? req.region : null);
   const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
+  const preferTplId = req.preferTemplateId && req.preferTemplateId.length ? req.preferTemplateId : null;
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
   const preferSnap = req.preferSnapshotName && req.preferSnapshotName.length ? req.preferSnapshotName : null;
   const requireS3Configured = req.requireS3Configured === true;
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
+  const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
+  const requireSharedVolumeWriteGateway = req.requireSharedVolumeWriteGateway === true;
+  const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway, requiredJuicefsVolumeFingerprint,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -496,7 +695,7 @@ export async function schedule(
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway, requiredJuicefsVolumeFingerprint,
     );
     if (!row) return null;
   }
@@ -513,6 +712,9 @@ export async function scheduleOnHost(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    requiredSharedVolumeFingerprint?: string | null;
+    requireSharedVolumeWriteGateway?: boolean;
+    requiredJuicefsVolumeFingerprint?: string | null;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -520,13 +722,20 @@ export async function scheduleOnHost(
     // Stateful moves keep the CID stored in stop-meta. Reject this named host
     // when another live row already owns it.
     requiredVsockCid?: number | null;
+    // See schedule().runtime. Omitted = 'microvm'.
+    runtime?: string | null;
+    // See schedule(): the row being (re)placed is excluded from the inline
+    // capacity recompute so its own stale allocation cannot be counted twice.
+    capacityReconcileExcludeSandboxId?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
-  const upd = await dbOrTx.execute(sql`
+  const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
+  const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
+  const attempt = () => dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
            ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
@@ -547,6 +756,15 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Same runner-kind gate as schedule(). A NAMED host is still a host that
+       -- has to be able to run the thing, and every caller here is NEW work
+       -- (seed baker, admin-pinned create, replica placement) with a fallback —
+       -- unlike reserveCapacity below, which backs /start and /resize of a box
+       -- already pinned here and has none.
+       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+       AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${req.requireSharedVolumeWriteGateway ? sharedVolumeWriteGatewayHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- A cordon must stop ALL new placement, not only free-choice scheduling.
@@ -564,6 +782,21 @@ export async function scheduleOnHost(
        )` : sql`true`}
      RETURNING id
   `);
+  let upd = await attempt();
+  if (!(upd as any[])[0]) {
+    // The same zero-recovery-window rule schedule() applies: a refusal may be a
+    // LEAKED allocation (a delete whose completion never arrived, a burst whose
+    // release had not landed), not a full host. Recompute the counters from the
+    // live rows, then run the SAME attempt once more. Measured 2026-09-05 in
+    // sandboxes.delete-releases-capacity.int.test.ts: with the release disabled
+    // a FREE template's next create fit (schedule() recomputes) while a PINNED
+    // template's stayed 503 until the 10 s reconciler — two recovery windows
+    // for one leak. A live box's allocation is not touched by the recompute, so
+    // a genuinely full host is still refused (claimed in
+    // sandboxes.pinned-recompute.int.test.ts).
+    await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
+    upd = await attempt();
+  }
   if (!(upd as any[])[0]) return null;
   const vsockCid = req.requiredVsockCid ?? await allocVsockCid(hostId, tx);
   return { hostId, vsockCid };
@@ -582,6 +815,8 @@ export async function reserveCapacity(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    requiredSharedVolumeFingerprint?: string | null;
+    requiredJuicefsVolumeFingerprint?: string | null;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must
@@ -604,6 +839,8 @@ export async function reserveCapacity(
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
+  const requiredSharedVolumeFingerprint = req.requiredSharedVolumeFingerprint ?? null;
+  const requiredJuicefsVolumeFingerprint = req.requiredJuicefsVolumeFingerprint ?? null;
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -627,6 +864,8 @@ export async function reserveCapacity(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
+       AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
        -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the
@@ -694,8 +933,7 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
 export function isVsockCidCollision(e: any): boolean {
-  return e?.code === '23505'
-    && String(e?.constraint_name ?? e?.constraint ?? '').includes('host_vsock_cid');
+  return isUniqueViolation(e) && !!pgConstraintName(e)?.includes('host_vsock_cid');
 }
 
 // Allocate a vsock cid, run `write(cid)` to stamp it onto a row, and re-roll +

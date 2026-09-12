@@ -23,6 +23,15 @@ ExecStart=/root/.bun/bin/bun run src/server.ts
 # Both instances of the blue-green pair get this; each color is its own cgroup.
 LimitCORE=0
 MemorySwapMax=0
+# /var/lib/platinum, created by systemd before ExecStart and shared by BOTH
+# colours (the directory name is not templated on %i on purpose). The memory
+# self-heal keeps its handover budget there — see apps/api/src/selfHeal.ts.
+#
+# It MUST outlive the process and be visible to the successor: the whole point
+# of the per-24h cap is to bound handovers ACROSS restarts, and a handover ends
+# this process. State held only in memory would give every new instance a fresh
+# budget, which is precisely the loop the cap exists to prevent.
+StateDirectory=platinum
 # ── The CP must never be able to take the whole node down ───────────────────
 # Without a ceiling this process is the only thing on the box big enough to
 # exhaust it, and it did — EIGHT times between 2026-08-07 and 2026-08-08, each
@@ -70,6 +79,18 @@ MemorySwapMax=0
 # ~30x the measured idle working set of 0.17-0.24 GB, so there is no restart-loop
 # risk. If you raise it, check that multiplication first.
 MemoryMax=6G
+# As of 2026-08-14 the OOM kill is the BACKSTOP, not the first line. At 50% of
+# this limit (3.0 GB) the CP hands over to the peer colour through the ordinary
+# cp-swap.sh path — peer started, health-gated, then this one drains and exits —
+# so the common case is a clean handover with nothing dropped, ~12 minutes
+# before the kill would land. See apps/api/src/selfHeal.ts for the derivation
+# and infra/cp-handover.sh for the mechanism. Everything below still applies
+# unchanged: if the handover is refused, fails, or is outrun by a faster climb,
+# the cgroup killer is what stops this from becoming a node problem.
+#
+# This is also why the 2*MemoryMax < node RAM arithmetic below is load-bearing
+# for the self-heal and not just for deploys: during a handover the outgoing
+# colour is at ~3 GB and still climbing while the incoming one boots.
 # Kill every process in the cgroup on OOM rather than just the trigger, so a
 # restart never inherits a half-dead child.
 OOMPolicy=kill

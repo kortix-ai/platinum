@@ -66,6 +66,7 @@ export type HostEventKind =
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
   | 'build_retry'             // template.build_* reported a TRANSIENT failure (see buildRetry.ts) → re-enqueued on the same host, template stays 'building'
+  | 'cmd_retry'               // any NON-build command was re-enqueued under a fresh id after a 'failed' completion with retry budget left. warn, never pages. Exists because a retry that later succeeds leaves no queryable trace otherwise: the command row is rewritten in place, so the failing attempt's error_message is gone and the terminal row reads 'done'. On 2026-08-29 a fleet-wide search for a backup failure signature that had demonstrably happened returned 0 rows.
   | 'build_failed_terminal'   // template.build_* failed terminally (deterministic) or exhausted BUILD_MAX_ATTEMPTS → template marked 'failed'
   | 'template_build_host_lost_retry' // reconciler: build's target host went 'lost' before claiming the command → re-enqueued on a fresh host
   | 'template_build_host_lost'       // reconciler: build's target host went 'lost' and no retry was possible/left → template terminalized to failed
@@ -75,7 +76,7 @@ export type HostEventKind =
   | 'template_build_stall_detected'  // OBSERVE-ONLY: stall-detector matched a build but enforcement is disabled (rollout gate) — logged, NOT terminalized
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
-  | 'idle_hard_cap_stop'      // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
+  | 'idle_hard_cap_stop'      // historical: emitted by the removed 7-day override; retained so stored events remain representable
   | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
@@ -187,16 +188,91 @@ export async function insertEvent(e: HostEventInput): Promise<string | undefined
 const CAPTURE_WINDOW_MS = Math.max(0, Number(process.env.PT_EVENT_CAPTURE_WINDOW_MS ?? 5 * 60_000));
 const lastCapture = new Map<string, { at: number; suppressed: number }>();
 
+// ── The one kind whose page is keyed PER SANDBOX, on a long window ─────────
+//
+// A per-KIND window is right for a storm and wrong for a SIEGE.
+//
+// vm_disk_pressure reports a guest that has filled its own rootfs. It is a real
+// signal and it stays an error — 100% used is a sandbox about to fail at
+// everything it does, and the operator should hear it. But it is a HELD
+// condition, not an event: the guest stays full until someone inside it deletes
+// something, and the CP's only lever (freeTempSpaceInvm, reconciler §disk) is a
+// /tmp sweep that cannot reclaim the tenant's own data.
+//
+// MEASURED, prod, the 7 days to 2026-09-02 — and the first cut of this comment
+// got the number wrong, so here it is split the way severity actually splits it:
+//
+//   69 events  86-94%  severity warn   → never paged (shouldCapture drops warn)
+//    1 event   95%     severity error  → paged, 2026-08-29
+//    1 event   100%    severity error  → paged, 2026-09-02
+//
+// All 71 are the same sandbox, sbx_01M12R2XWZ…, and in that window the in-guest
+// self-heal ran five times and freed 140 KB in total, twice freeing nothing —
+// the disk is full of the tenant's own data and freeTempSpaceInvm only sweeps
+// /tmp. So the box really is stuck, but "71 pages" was wrong: only the ≥95%
+// band pages at all, and it did so twice here.
+//
+// THE FIX IS STILL RIGHT, FOR THE CASE THIS WINDOW HAPPENED NOT TO CONTAIN. The
+// reconciler emits per sandbox once an hour (dedupeWithinMinutes = 60) and the
+// 5-minute per-kind capture window never binds at that cadence — so a box that
+// SITS at 96% pages every hour for as long as it sits there, ~168 times a week,
+// each page carrying the sentence before it. This box spent most of the window
+// at 91%, in the warn band, which is why the count is 2 rather than 168. Better
+// Stack's "10th occurrence of Error" rollup is from the issue's whole lifetime,
+// which is longer than the 7-day host_events retention this was measured over.
+//
+// Worth stating plainly because it bounds the benefit: against the 7 days above
+// this change suppresses NOTHING — 95% and 100% are different bands and both
+// still page. It earns its place on the sustained-critical case, not on this one.
+//
+// So the ROW keeps its hourly cadence — the timeline must stay complete, which
+// is the whole lesson of the sandbox_id dedupe fix above — and only the PAGE is
+// narrowed. Same trade the host-agent makes for the frozen-capture refusal
+// (capture_page_dedupe.go): keep the record, narrow the page, and key it so
+// that a DIFFERENT box going critical still pages immediately rather than
+// hiding inside the first box's open window.
+//
+// A new band on the same box also pages: 86% and 99% are different facts, and
+// the second is the one that says this is not stabilising.
+const PER_SANDBOX_PAGE_WINDOW_MS: Record<string, number> = {
+  vm_disk_pressure: Math.max(0, Number(process.env.PT_VM_DISK_PAGE_WINDOW_MS ?? 24 * 3_600_000)),
+};
+
+// The band a %-used lands in, so a box crossing from 'critical' into 'full'
+// re-pages. Bucketed rather than exact: a guest that oscillates 97/98/99 is one
+// fact, and keying on the raw integer would page three times for it.
+function pressureBand(context: Record<string, unknown> | undefined): string {
+  const pct = Number((context as any)?.usedPct);
+  if (!Number.isFinite(pct)) return 'unknown';
+  return pct >= 99 ? 'full' : pct >= 95 ? 'critical' : 'high';
+}
+
 // Exported for tests: the decision is pure, the transport is not.
-export function shouldCapture(kind: string, severity: string, now: number): { send: boolean; suppressed: number } {
+//
+// `sandboxId` and `band` are optional and ignored for every kind that is not in
+// PER_SANDBOX_PAGE_WINDOW_MS, so the storm-collapse behaviour every other kind
+// depends on is unchanged — including its "suppressed since last" count, which
+// is the number that says how often a storm is really happening.
+export function shouldCapture(
+  kind: string,
+  severity: string,
+  now: number,
+  sandboxId?: string | null,
+  band?: string,
+): { send: boolean; suppressed: number } {
   if (severity !== 'error') return { send: false, suppressed: 0 };
-  const seen = lastCapture.get(kind);
-  if (seen && now - seen.at < CAPTURE_WINDOW_MS) {
+  const perSandboxWindow = PER_SANDBOX_PAGE_WINDOW_MS[kind];
+  const key = perSandboxWindow === undefined
+    ? kind
+    : `${kind} ${sandboxId ?? ''} ${band ?? ''}`;
+  const window = perSandboxWindow ?? CAPTURE_WINDOW_MS;
+  const seen = lastCapture.get(key);
+  if (seen && now - seen.at < window) {
     seen.suppressed++;
     return { send: false, suppressed: seen.suppressed };
   }
   const suppressed = seen?.suppressed ?? 0;
-  lastCapture.set(kind, { at: now, suppressed: 0 });
+  lastCapture.set(key, { at: now, suppressed: 0 });
   return { send: true, suppressed };
 }
 
@@ -204,7 +280,9 @@ export function _resetCaptureWindows(): void { lastCapture.clear(); }
 
 function captureHostEvent(e: HostEventInput, eventId: string | undefined): void {
   try {
-    const { send, suppressed } = shouldCapture(e.kind, e.severity, Date.now());
+    const { send, suppressed } = shouldCapture(
+      e.kind, e.severity, Date.now(), e.sandboxId, pressureBand(e.context),
+    );
     if (!send) return;
     // The message is the fingerprint: Better Stack groups by it, so leading
     // with the kind keeps ONE issue per failure class, not one per sandbox.

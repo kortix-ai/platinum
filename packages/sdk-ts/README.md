@@ -99,6 +99,22 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `volumes.*` (create/list/get/delete/attach/detach) · `regions.list` · `me()` · `health.check` |
 
+### JuiceFS Shared Volumes
+
+When `features.juicefsVolumesEnabled` is enabled for the organization, use
+`volumes.create({ type: 'shared', driver: 'juicefs', size_gb, inode_quota })`.
+JuiceFS and Git lifecycle writes require a caller-owned `{ idempotencyKey }`.
+Persist it before the request and reuse it after a lost response; the SDK never
+generates a process-local fallback. Mixed Local/object-FUSE calls may omit the
+header. Durable operations are read with `volumes.operations.get/wait` without
+resubmitting.
+`snapshots.restore` is fork-only and returns its target volume id. The complete
+cross-client contract is in [the JuiceFS client parity guide](../../docs/juicefs-client-parity.md).
+When `juicefsGitWorkspacesEnabled` is discovered, `volumes.git` exposes the
+public Git project/workspace lifecycle and project usage reconciliation. Git
+reads are a content-or-`{ pending: true, error }` union and never surface an
+internal command id, repository path, remote, gitdir, or credential.
+
 Watch for file changes:
 
 ```ts

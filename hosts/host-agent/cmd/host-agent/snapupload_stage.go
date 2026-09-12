@@ -76,10 +76,10 @@ package main
 // correlated with the moment evacuation is needed.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -262,22 +262,34 @@ func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, fun
 	// Released by DEFER, not after the timing line: #585 nearly shipped a version
 	// that leaked a slot on the failure path, and four such failures throttle
 	// every clone on the host to zero — strictly worse than having no gate.
+	//
+	// THE MOST EXPENSIVE REFLINK ON THE HOST, measured on ams-3 over the 24 h to
+	// 2026-08-14 12:00: n=161, work p50 42,073 ms, p90 125,552 ms, max 490,358 ms
+	// — one to two orders of magnitude above a spawn clone's 2-4 s. Which is why
+	// it is BACKGROUND on both gates: rule 1 (bgCap < cap) is the only reason a
+	// customer's create never queues behind one of these, and the same 24 h shows
+	// what happens without a bounded wait — staging clones queued 1,130,260 /
+	// 1,254,295 / 1,379,269 ms on cloneGate, 23 minutes for a 42 s operation.
 	tq := time.Now()
 	cloneGate.acquire(true)
 	defer cloneGate.release(true)
-	queuedMs := time.Since(tq).Milliseconds()
-	t0 := time.Now()
-	out, err := exec.Command("cp", "--reflink=always", "-r",
+	out, rq, workMs, err := runReflink("stop-snap "+sandboxID, true, "cp", "--reflink=always", "-r",
 		filepath.Join(jailDir, "rootfs.ext4"),
 		filepath.Join(jailDir, "stop-snap"),
-		staging).CombinedOutput()
+		staging)
+	// Both queues, not just cloneGate's: a wait hidden from this line is a wait
+	// nobody can find.
+	queuedMs := time.Since(tq).Milliseconds() - workMs
 	if err != nil {
 		cleanup()
+		if errors.Is(err, errReflinkBusy) {
+			return "", nil, err // saturated, not incapable
+		}
 		return "", nil, fmt.Errorf("reflink snap for upload (data root must be reflink-capable, XFS reflink=1): %w: %s",
 			err, strings.TrimSpace(string(out)))
 	}
-	log.Printf("[host-agent] sandbox %s snap staged for upload in %dms (queued %dms, clone=%s)",
-		sandboxID, time.Since(t0).Milliseconds(), queuedMs, staging)
+	log.Printf("[host-agent] sandbox %s snap staged for upload in %dms (queued %dms of which %dms on the "+
+		"reflink bound, clone=%s)", sandboxID, workMs, queuedMs, rq, staging)
 	return staging, cleanup, nil
 }
 

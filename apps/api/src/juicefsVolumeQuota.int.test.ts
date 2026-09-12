@@ -1,0 +1,103 @@
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { sql } from 'drizzle-orm';
+import type postgres from 'postgres';
+import { cfgBool, cfgJson, K, loadConfig, setConfig } from './config';
+import { db } from './db/client';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
+import { DB_READY, dbTest, intPg } from './test/integration';
+import {
+  assertJuicefsRwAttachmentCapsAfterOrgLock,
+  JuicefsVolumeLimitError,
+  lockJuicefsVolumeOrgInTransaction,
+} from './juicefsVolumeQuota';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let originalOverrides: Record<string, unknown> = {};
+let originalMultiRw = false;
+let originalEmergencyLock = false;
+const fixtures: Array<{ orgId: string; hostId: string; templateId: string }> = [];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg(12);
+  originalOverrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  originalMultiRw = cfgBool(K.JUICEFS_MULTI_RW_ENABLED);
+  originalEmergencyLock = cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK);
+  await setConfig(K.JUICEFS_MULTI_RW_ENABLED, true, 'juicefsVolumeQuota.int.test');
+  await setConfig(K.JUICEFS_EMERGENCY_WRITE_LOCK, false, 'juicefsVolumeQuota.int.test');
+  await loadConfig();
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  for (const fixture of fixtures) {
+    await pg`DELETE FROM volume_attachments WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${fixture.orgId})`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${fixture.orgId}`;
+    await pg`DELETE FROM volumes WHERE org_id = ${fixture.orgId}`;
+    await pg`DELETE FROM templates WHERE id = ${fixture.templateId}`;
+    await pg`DELETE FROM hosts WHERE id = ${fixture.hostId}`;
+    await cleanupOrg(pg, fixture.orgId);
+  }
+  await setConfig(K.ORG_OVERRIDES, originalOverrides, 'juicefsVolumeQuota.int.test.restore');
+  await setConfig(K.JUICEFS_MULTI_RW_ENABLED, originalMultiRw, 'juicefsVolumeQuota.int.test.restore');
+  await setConfig(K.JUICEFS_EMERGENCY_WRITE_LOCK, originalEmergencyLock, 'juicefsVolumeQuota.int.test.restore');
+  await loadConfig();
+  await pg.end();
+});
+
+async function fixture(cap: number, states: Array<'pending' | 'attached' | 'detaching'>) {
+  const orgId = await makeOrg(pg!);
+  const hostId = await makeHost(pg!, { state: 'ready' });
+  const templateId = await makeTemplate(pg!, { id: `tpl_jf_quota_${orgId}` });
+  fixtures.push({ orgId, hostId, templateId });
+  const overrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, {
+    ...overrides,
+    [orgId]: { tier: 't2', juicefsVolumeAllowRwMount: true, juicefsVolumeMaxRwAttachments: cap },
+  }, 'juicefsVolumeQuota.int.test');
+  await loadConfig();
+
+  const volumeId = `vol_jf_quota_${orgId}`;
+  await pg!`INSERT INTO volumes (id, org_id, name, type, driver, size_gb, state, inode_quota, storage_config_fingerprint)
+    VALUES (${volumeId}, ${orgId}, ${volumeId}, 'shared', 'juicefs', 1, 'available', 1024, ${'a'.repeat(64)})`;
+  for (const [index, state] of states.entries()) {
+    const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId });
+    await pg!`INSERT INTO volume_attachments
+      (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, driver, state)
+      VALUES (${`vatt_jf_quota_${orgId}_${index}`}, ${volumeId}, ${sandboxId}, ${hostId},
+              ${`/mnt/jf-${index}`}, '', 'rw', 'juicefs', ${state})`;
+  }
+  return { orgId, volumeId };
+}
+
+async function admit(input: { orgId: string; volumeId: string; attachments: Array<{ volumeId: string; mode: 'ro' | 'rw' }> }) {
+  return db.transaction(async (tx) => {
+    // This is the clone/fork/restore order: org fence, volume resource, then
+    // the shared batch helper's live pending/attached/detaching count.
+    await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+    await tx.execute(sql`SELECT id FROM volumes WHERE id = ${input.volumeId} FOR UPDATE`);
+    await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, { orgId: input.orgId, attachments: input.attachments });
+  });
+}
+
+dbTest('actual JuiceFS cap helper counts pending, attached, and detaching writers at the cap', async () => {
+  const f = await fixture(3, ['pending', 'attached', 'detaching']);
+  await expect(admit({ ...f, attachments: [{ volumeId: f.volumeId, mode: 'rw' }] }))
+    .rejects.toBeInstanceOf(JuicefsVolumeLimitError);
+  await expect(admit({ ...f, attachments: [{ volumeId: f.volumeId, mode: 'rw' }] }))
+    .rejects.toMatchObject({ code: 'juicefs_rw_attachment_limit' });
+});
+
+dbTest('actual JuiceFS cap helper permits RO and no-new-entry reattach at the RW cap', async () => {
+  const f = await fixture(1, ['attached']);
+  await expect(admit({ ...f, attachments: [{ volumeId: f.volumeId, mode: 'ro' }] })).resolves.toBeUndefined();
+  await expect(admit({ ...f, attachments: [] })).resolves.toBeUndefined();
+});
+
+dbTest('actual JuiceFS cap helper sums duplicate new RW manifest entries before admitting', async () => {
+  const f = await fixture(3, ['pending', 'attached']);
+  await expect(admit({ ...f, attachments: [
+    { volumeId: f.volumeId, mode: 'rw' },
+    { volumeId: f.volumeId, mode: 'rw' },
+  ] })).rejects.toMatchObject({ code: 'juicefs_rw_attachment_limit' });
+});

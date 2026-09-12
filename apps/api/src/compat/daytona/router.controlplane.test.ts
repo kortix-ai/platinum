@@ -39,7 +39,7 @@ function neutral(over: Partial<NeutralSandbox> = {}): NeutralSandbox {
 let volumesOn = false;
 let volumeMountPaths: Record<string, string> = {};
 let forkResult: NeutralSandbox;
-let forkCalls: string[] = [];
+let forkCalls: Array<{ id: string; volumePolicy?: string }> = [];
 let forkThrow: unknown = null;
 let renameCalls: Array<{ id: string; name: string | null }> = [];
 let renameThrow: unknown = null;
@@ -59,8 +59,8 @@ mock.module('../../config', () => ({
 mock.module('../core/sandboxService', () => ({
   ...actualSvc,
   createSandbox: async (_a: any, spec: NeutralCreateSpec) => { createSpecs.push(spec); return neutral(); },
-  forkSandbox: async (_a: any, id: string) => {
-    forkCalls.push(id);
+  forkSandbox: async (_a: any, id: string, volumePolicy?: string) => {
+    forkCalls.push({ id, volumePolicy });
     if (forkThrow) throw forkThrow;
     return forkResult;
   },
@@ -119,7 +119,7 @@ describe('POST /:id/fork', () => {
     const res = await post('/abc123/fork');
     expect(res.status).toBe(200);
     const b: any = await res.json();
-    expect(forkCalls).toEqual(['abc123']);
+    expect(forkCalls).toEqual([{ id: 'abc123', volumePolicy: undefined }]);
     expect(b.id).toBe('fork1');
     expect(b.state).toBe('starting');
     expect(b.organizationId).toBe('org_test');
@@ -136,6 +136,19 @@ describe('POST /:id/fork', () => {
     expect(res.status).toBe(200);
     expect(renameCalls).toEqual([{ id: 'fork1', name: 'my-fork' }]);
     expect((await res.json() as any).name).toBe('my-fork');
+  });
+
+  it('maps the explicit Platinum volumePolicy extension instead of discarding it', async () => {
+    const res = await post('/abc123/fork', { volumePolicy: 'omit' });
+    expect(res.status).toBe(200);
+    expect(forkCalls).toEqual([{ id: 'abc123', volumePolicy: 'omit' }]);
+  });
+
+  it('rejects an invalid volumePolicy before invoking the native fork', async () => {
+    const res = await post('/abc123/fork', { volumePolicy: 'copy-everything' });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ statusCode: 400, message: 'volumePolicy must be one of omit, reattach, or clone', code: 'invalid_volume_policy' });
+    expect(forkCalls).toEqual([]);
   });
 
   it('a rejected NAME does not fail the fork (the sandbox already exists)', async () => {
@@ -443,79 +456,63 @@ describe('POST / create gate', () => {
     expect(createSpecs.length).toBe(0);     // no create attempted → no dangling-reference failure
   });
 
-  it('volume ids reach the create once the flag is on', async () => {
+  it('legacy ids and explicit descriptors reach the create once the flag is on', async () => {
     volumesOn = true;
     const res = await post('/', {
       snapshot: 'pt-base',
-      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data' }, { volumeId: 'vol_2' }],
+      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }, 'vol_2'],
     });
     expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeIds).toEqual(['vol_1', 'vol_2']);
+    expect(createSpecs[0].volumeIds).toEqual(['vol_2']);
+    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }]);
   });
 
-  // A mount carries three fields and only the id survives the mapping. Silently
-  // dropping the other two is the failure mode this whole change set exists to
-  // remove: the caller asks for a narrowed, relocated mount and gets a 200 for
-  // a whole-volume mount somewhere else.
-  it('501s a subpath mount instead of mounting the whole volume', async () => {
+  it('forwards a subpath mount instead of silently widening it', async () => {
     volumesOn = true;
     const res = await post('/', {
       snapshot: 'pt-base',
       volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'tenant-a' }],
     });
-    expect(res.status).toBe(501);
-    const b: any = await res.json();
-    expect(b.message).toContain('subpath');
-    expect(b.message).toContain('tenant-a');
-    // The isolation request must not be downgraded into a wider mount.
-    expect(createSpecs.length).toBe(0);
+    expect(res.status).toBe(200);
+    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'tenant-a' }]);
   });
 
   it('accepts the snake_case spelling of subpath too', async () => {
     volumesOn = true;
     const res = await post('/', {
-      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', sub_path: 'x' }],
+      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', sub_path: 'x' }],
     });
-    expect(res.status).toBe(501);
-    expect(createSpecs.length).toBe(0);
+    expect(res.status).toBe(200);
+    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'x' }]);
   });
 
-  // The mountPath half needs a volume the lookup can actually SEE. The first
-  // version of this guard asked the compat dispatcher for /v1/volumes/:id, which
-  // mounts only sandboxesRoute — so every lookup 404'd, the not-visible branch
-  // swallowed it, and the guard passed every mismatch it existed to catch. A
-  // test that never resolves a volume cannot tell the two apart.
-  it('501s a mountPath that disagrees with where the volume is actually mounted', async () => {
+  it('forwards a per-attachment mountPath instead of silently using a volume default', async () => {
     volumesOn = true;
     volumeMountPaths = { vol_1: '/mnt/data' };
     const res = await post('/', {
       snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/somewhere/else' }],
     });
-    expect(res.status).toBe(501);
-    const b: any = await res.json();
-    expect(b.message).toContain('/somewhere/else');
-    expect(b.message).toContain('/mnt/data');       // names where it really is
-    expect(createSpecs.length).toBe(0);             // writes must not land on overlay
-  });
-
-  it('accepts a mountPath that agrees, since the client always sends one', async () => {
-    volumesOn = true;
-    volumeMountPaths = { vol_1: '/mnt/data' };
-    const res = await post('/', {
-      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data' }],
-    });
     expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeIds).toEqual(['vol_1']);
+    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/somewhere/else' }]);
   });
 
-  it('leaves an invisible volume to the create to reject', async () => {
+  it('requires mountPath on an explicit descriptor rather than dropping it', async () => {
+    volumesOn = true;
+    const res = await post('/', {
+      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1' }],
+    });
+    expect(res.status).toBe(400);
+    expect(createSpecs.length).toBe(0);
+  });
+
+  it('leaves an invisible explicit volume to native create to reject', async () => {
     volumesOn = true;
     volumeMountPaths = {};        // wrong org / deleted / never existed
     const res = await post('/', {
       snapshot: 'pt-base', volumes: [{ volumeId: 'vol_gone', mountPath: '/mnt/data' }],
     });
     expect(res.status).toBe(200); // the attach fails downstream with its own error
-    expect(createSpecs[0].volumeIds).toEqual(['vol_gone']);
+    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_gone', mountPath: '/mnt/data' }]);
   });
 
   it('an empty volumes array is not a volumes request', async () => {

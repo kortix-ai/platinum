@@ -78,6 +78,12 @@ type req struct {
 	// children, while an explicit false must still mean the direct child only.
 	Group  *bool  `json:"group,omitempty"`
 	SHA256 string `json:"sha256,omitempty"` // agent_upgrade: hex digest of the staged binary
+	// fs_freeze: how long the guest may hold the freeze before thawing itself.
+	// The caller names it because only the caller knows how long its capture
+	// takes; the agent clamps it (see freezeMaxHold). Absent/0 takes the clamp,
+	// which is the safe direction — a freeze with no deadline is the one thing
+	// this verb must never be able to express.
+	FreezeTimeoutMs int `json:"freeze_timeout_ms,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -413,6 +419,14 @@ func handle(c net.Conn) {
 			out = doMkdir(r.Path, r.Mode)
 		case "prep_snapshot":
 			out = doPrepSnapshot(r)
+		// Quiesce the root filesystem so a host-side clone lands on a consistent
+		// image rather than one that merely was consistent a moment ago. See
+		// fsfreeze.go for the 2026-08-20 backup this exists for. Always paired:
+		// the caller thaws, and the guest thaws itself if the caller never does.
+		case "fs_freeze":
+			out = doFsFreeze(r)
+		case "fs_thaw":
+			out = doFsThaw()
 		case "disk_stats":
 			out = doDiskStats()
 		case "free_temp_space":
@@ -667,8 +681,12 @@ func doPrepSnapshot(r req) resp {
 		}
 	}
 
-	// 1. Sync filesystem caches to disk.
-	_ = exec.Command("sync").Run()
+	// 1. Sync filesystem caches to disk. This is the crash-consistency point for
+	// the host's atomic reflink backup; reporting OK after a failed sync creates
+	// an archive that can need structural fsck repair only when a host is gone.
+	if err := exec.Command(binPath("sync")).Run(); err != nil {
+		return resp{OK: false, Error: fmt.Sprintf("prep_snapshot sync: %v", err)}
+	}
 	// 2. Drop page/dentry/inode caches (root-only proc file).
 	_ = os.WriteFile("/proc/sys/vm/drop_caches", []byte("3"), 0644)
 	// 3. Allocate a big zero buffer then MADV_DONTNEED it back. Forces the kernel to

@@ -17,7 +17,7 @@
 // real free tiers for ALL, prorated for ALL.
 //
 //   PROVIDER            $/vCPU·hr  $/GB RAM·hr  disk $/GB·mo   free disk   source (observed 2026-07-23)
-//   Platinum            0.0168     0.0054       0.026          —           (our list rate; billed by the second)
+//   Platinum            0.0324     0.0108       0.0526         —           (our list rate; billed by the second — one third under Daytona/E2B: 9 µ$/vCPU·s, 3 µ$/GiB·s, 72 µ$/GB·h)
 //   E2B                 0.0504     0.0162       0 (see note)   10 GB       e2b.dev/pricing  ($0.000014/vCPU·s, $0.0000045/GiB·s ×3600)
 //                       └ storage overage is UNPUBLISHED (free ≤10 GiB Hobby / 20 GiB Pro, then "on request"). Modeled $0 =
 //                         conservative (never overstate a competitor's cost); 10 GB default sits inside the free allowance anyway.
@@ -56,7 +56,7 @@ type Rates = { cpu: number; ram: number; disk: number; diskFree?: number }; // $
 type Provider = { name: string; rates: Rates; hero?: boolean; url?: string };
 
 const PROVIDERS: Provider[] = [
-  { name: 'Platinum',       rates: { cpu: 0.0168, ram: 0.0054,  disk: 0.026 }, hero: true },
+  { name: 'Platinum',       rates: { cpu: 0.0324, ram: 0.0108,  disk: 0.0526 }, hero: true },
   { name: 'E2B',            rates: { cpu: 0.0504, ram: 0.0162,  disk: 0,     diskFree: 10 },   url: 'https://e2b.dev/pricing' },
   { name: 'Daytona',        rates: { cpu: 0.0504, ram: 0.0162,  disk: 0.0788, diskFree: 5 },   url: 'https://www.daytona.io/pricing' },
   { name: 'Modal',          rates: { cpu: 0.0710, ram: 0.0240,  disk: 0.09,  diskFree: 1024 }, url: 'https://modal.com/pricing' },
@@ -198,9 +198,9 @@ export default function Economics() {
             </div>
           ))}
           <div className="pt-3 text-[11.5px]" style={{ color: 'var(--pt-400)' }}>
-            Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0168</span> / vCPU·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0054</span> / GB RAM·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.026</span> / GB disk·mo
+            Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0324</span> / vCPU·hr
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0108</span> / GB RAM·hr
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0526</span> / GB disk·mo
           </div>
           <div className="pt-2 text-[10.5px]" style={{ color: 'var(--pt-500)' }}>
             Published list prices · verified Jul 2026 · compute &amp; disk billed per running hour (disk $/GB·mo prorated ÷ 730, after each vendor's free storage) ·

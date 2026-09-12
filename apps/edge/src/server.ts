@@ -8,7 +8,12 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
+import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './verdict';
+import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
+import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
+import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
+import { createBackpressuredWriter } from './socketWrite';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -138,83 +143,19 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   return route;
 }
 
-// Auto-resume on inbound HTTP — E2B parity. If a sandbox has an exposed port
-// but is stopped or archived, fire a /resume against the control plane, poll
-// until it's running, then carry on. The request waits up to AUTO_RESUME_MS;
-// 30 s is generous for archive-rehydrate, fine for a normal pause-resume cycle.
+// Auto-resume on inbound HTTP — E2B parity: apps/edge/src/autoResume.ts, with
+// its two failure modes claimed in autoResume.test.ts. The request waits up to
+// AUTO_RESUME_MS; 30 s is generous for archive-rehydrate, fine for a normal
+// pause-resume cycle.
 const CP_BASE   = process.env.CONTROL_PLANE_URL ?? 'http://127.0.0.1:3000';
 const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
-const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
-const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent wakeups
-
-// Post-wake state poll. Sandbox hosts are firewalled away from Postgres
-// (only the CP can reach it), so polling MUST go through the CP API — the
-// previous direct-DB poll threw CONNECT_TIMEOUT on every host and silently
-// killed auto-resume fleet-wide (caught live 2026-06-10).
-async function routeViaCP(fullId: string): Promise<Route | null> {
-  try {
-    const r = await fetch(`${CP_BASE}/v1/sandboxes/${fullId}`, {
-      headers: { 'Authorization': 'Bearer ' + CP_TOKEN },
-    });
-    if (!r.ok) return null;
-    const d: any = await r.json();
-    return {
-      fullId: d.id,
-      internalIp: d.internalIp ?? d.internal_ip ?? null,
-      ports: d.exposedPorts ?? d.exposed_ports ?? [],
-      orgId: d.orgId ?? d.org_id,
-      state: d.state,
-      deleted: !!(d.deletedAt ?? d.deleted_at),
-      exposures: d.metadata?.exposures ?? {},
-    } as Route;
-  } catch { return null; }
-}
-
-async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null> {
-  if (route.state === 'running' && route.internalIp) return route;
-  // Only auto-resume from explicitly-stopped states. failed-start / provisioning
-  // shouldn't trigger a resume.
-  if (!['stopped', 'archived'].includes(route.state)) return route;
-
-  if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
-  const p = (async () => {
-    const t0 = Date.now();
-    try {
-      const r = await fetch(`${CP_BASE}/v1/sandboxes/${route.fullId}/resume`, {
-        method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
-      });
-      console.log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
-      // Definitive refusal — don't burn the 30s poll loop (~60 CP GETs) on a
-      // resume the CP just refused. 402 = org out of credits (billing gate):
-      // the box will NOT come up until they top up, so fail fast; every
-      // repeat hit fails fast again until /resume starts succeeding. Same
-      // short-circuit for 409 in-progress races' terminal cousins 403/404.
-      if ([402, 403, 404].includes(r.status)) {
-        console.log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
-        return null;
-      }
-    } catch (e: any) {
-      console.log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
-    }
-    // Poll fresh state every 500 ms via the CP API.
-    const deadline = Date.now() + AUTO_RESUME_MS;
-    while (Date.now() < deadline) {
-      const r = await routeViaCP(route.fullId);
-      if (r && r.state === 'running' && r.internalIp) {
-        console.log(`[auto-resume] ${route.fullId} running after ${Date.now() - t0}ms`);
-        cache.delete(shortId);
-        return r;
-      }
-      if (r && r.deleted) return r;
-      await new Promise(res => setTimeout(res, 500));
-    }
-    console.log(`[auto-resume] ${route.fullId} did not reach running within ${AUTO_RESUME_MS}ms`);
-    return null;
-  })().finally(() => wakingNow.delete(shortId));
-  wakingNow.set(shortId, p);
-  return p;
-}
+const AUTO_RESUME_MS = parseResumeMs(process.env.AUTO_RESUME_MS);
+const autoResume = makeAutoResume({
+  cpBase: CP_BASE, cpToken: CP_TOKEN, resumeMs: AUTO_RESUME_MS,
+  onRunning: (shortId) => { cache.delete(shortId); },
+});
+const wakeIfNeeded = (shortId: string, route: Route): Promise<Route | null> =>
+  autoResume.wakeIfNeeded(shortId, route as ResumeRoute) as Promise<Route | null>;
 
 const DEFAULT_HMAC_SECRET = 'dev-hmac-secret-change-in-production-please';
 const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_HMAC_SECRET;
@@ -295,15 +236,12 @@ function parseHost(host: string): { port: number; shortId: string } | null {
 }
 
 async function notFound(reason: string): Promise<Response> {
-  return new Response(`<!doctype html><meta charset=utf-8><title>404</title>
+  return edgeVerdict(`<!doctype html><meta charset=utf-8><title>404</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
   <h1 style="color:#fff">404</h1>
   <p>This sandbox URL is not active.</p>
   <p style="color:#666;font-size:12px">${reason}</p>
-</body>`, {
-    status: 404,
-    headers: { 'content-type': 'text/html; charset=utf-8' },
-  });
+</body>`, 404, reason, { 'content-type': 'text/html; charset=utf-8' });
 }
 
 // Upgrade-data shape attached when the proxy accepts a WebSocket from the client.
@@ -313,6 +251,7 @@ type WSData = {
   upstream?: WebSocket;      // populated in open()
   pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
   pendingBytes: number;      // running byte total so we can cap the buffer
+  prepared?: PreparedWsProxy;
 };
 
 // Bound the pre-open buffer. If the upstream is genuinely down, the client
@@ -420,6 +359,9 @@ async function forwardViaRawSocket(opts: {
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
 
+  // Preamble + body, drained across `drain` events so a body larger than the
+  // socket send buffer is not silently truncated (see socketWrite.ts).
+  const writer = createBackpressuredWriter([reqBytes, reqBodyBytes]);
   return await new Promise<Response>((resolve, _reject) => {
     let headerBuf = new Uint8Array(0);
     let headersDone = false;
@@ -501,7 +443,7 @@ async function forwardViaRawSocket(opts: {
           if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
         }
         if (EDGE_HOP_BY_HOP.has(k)) continue;
-        respHeaders.append(k, v);
+        appendGuestResponseHeader(respHeaders, k, v); // guest cannot forge edge protocol facts
       }
       chunked = upstreamChunked;
       if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
@@ -511,6 +453,9 @@ async function forwardViaRawSocket(opts: {
       });
       headersDone = true;
       resolved = true;
+      // Only this proxy has established that the response came from the guest.
+      // Strip any guest forgery above, then stamp the reserved protocol marker.
+      stampGuestResponse(respHeaders);
       resolve(new Response(body, { status, headers: respHeaders }));
       if (!chunked && identityRemaining === 0) {
         try { bodyController?.close(); } catch {}
@@ -534,13 +479,21 @@ async function forwardViaRawSocket(opts: {
       socket: {
         open(s) {
           sock = s;
-          s.write(reqBytes);
-          if (reqBodyBytes) s.write(reqBodyBytes);
+          // Bun's socket.write() SHORT-WRITES once the kernel send buffer fills
+          // and drops the rest silently. A single write() truncated every body
+          // past the send buffer (~64 KiB–1 MiB per net.ipv4.tcp_wmem), so the
+          // upstream hung on the missing Content-Length bytes and the request
+          // 502'd — every file upload above that size. Drain the request across
+          // `drain` events instead. See socketWrite.ts (mirror of the CP fix).
+          writer.pump((b) => s.write(b));
           // If the client (browser / curl) gives up while we're still
           // waiting on the upstream, propagate by closing the socket.
           // No app-level timer — the client's own deadline is the only
           // honest one.
           opts.signal?.addEventListener('abort', () => { try { s.end(); } catch {} });
+        },
+        drain(s) {
+          try { writer.pump((b) => s.write(b)); } catch {}
         },
         data(_s, chunk) {
           if (headersDone) { feedBody(new Uint8Array(chunk)); return; }
@@ -550,7 +503,7 @@ async function forwardViaRawSocket(opts: {
           if (headerBuf.length > EDGE_MAX_HEADER_BYTES) {
             if (!resolved) {
               resolved = true;
-              resolve(new Response(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, { status: 502 }));
+              resolve(edgeVerdict(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, 502, 'upstream-headers-too-large'));
             }
             try { sock?.end?.(); } catch {}
             return;
@@ -561,14 +514,14 @@ async function forwardViaRawSocket(opts: {
           if (bodyController) try { bodyController.close(); } catch {}
           else if (!resolved) {
             resolved = true;
-            resolve(new Response('upstream-closed-before-headers', { status: 502 }));
+            resolve(edgeVerdict('upstream-closed-before-headers', 502, 'upstream-closed-before-headers'));
           }
         },
         error(_s, e) {
           if (bodyController) try { bodyController.error(e); } catch {}
           else if (!resolved) {
             resolved = true;
-            resolve(new Response(`upstream-error: ${e?.message ?? e}`, { status: 502 }));
+            resolve(edgeVerdict(`upstream-error: ${e?.message ?? e}`, 502, 'upstream-error'));
           }
         },
       },
@@ -577,7 +530,7 @@ async function forwardViaRawSocket(opts: {
       // crashing the process. Resolve a 502 so the request fails cleanly.
       if (!resolved) {
         resolved = true;
-        resolve(new Response(`upstream-unreachable: ${(e as any)?.message ?? e}`, { status: 502 }));
+        resolve(edgeVerdict(`upstream-unreachable: ${(e as any)?.message ?? e}`, 502, 'upstream-unreachable'));
       }
     });
   });
@@ -636,10 +589,12 @@ const server = Bun.serve<WSData>({
     // Auto-resume: if the sandbox is stopped/archived but a port is exposed,
     // wake it up on the first inbound HTTP and let the request through. E2B
     // calls this "auto-resume on tunneled port". Bounded by AUTO_RESUME_MS.
+    let justWoke = false;
     if (route.state !== 'running' || !route.internalIp) {
       const woke = await wakeIfNeeded(parsed.shortId, route);
       if (woke && woke.state === 'running' && woke.internalIp) {
         route = woke;
+        justWoke = true;
       } else {
         return notFound('not-running');
       }
@@ -672,15 +627,32 @@ const server = Bun.serve<WSData>({
       // from the HTTP path below — they disagreed before.
       const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
 
+      let prepared: PreparedWsProxy;
+      try {
+        prepared = await prepareWsProxy({
+          upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
+        }, { pendingBufferBytes: PENDING_BUFFER_BYTES }, req.signal);
+      } catch (e: any) {
+        console.log(`[edge-ws] guest rejected before client acceptance: ${e?.message ?? e}`);
+        return edgeVerdict('WebSocket upstream unavailable', 502, 'upstream-websocket-unavailable');
+      }
+      if (req.signal.aborted) {
+        prepared.close();
+        return edgeVerdict('client aborted', 499, 'client-aborted');
+      }
       const ok = srv.upgrade(req, {
         data: {
           upstreamUrl,
           upstreamHeaders: fwHeaders,
           pendingFromClient: [],
           pendingBytes: 0,
+          prepared,
         },
       });
-      if (!ok) return new Response('upgrade failed', { status: 500 });
+      if (!ok) {
+        prepared.close(1011, 'client upgrade failed');
+        return new Response('upgrade failed', { status: 500 });
+      }
       return undefined as any;
     }
 
@@ -698,104 +670,30 @@ const server = Bun.serve<WSData>({
     );
 
     try {
-      const resp = await forwardViaRawSocket({
+      // The request that woke the sandbox may arrive before the guest listens
+      // (a resume is a cold boot): wakeRetry.ts retries connect-level failures
+      // for GET/HEAD for a few seconds. Every other request forwards once.
+      const upstream = route;
+      const resp = await forwardWithWakeRetry(() => forwardViaRawSocket({
         method:    req.method,
-        hostname:  route.internalIp,
+        hostname:  upstream.internalIp!,
         port:      parsed.port,
         pathAndQs,
         headers:   fwHeaders,
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
         signal:    req.signal,
-      });
+      }), { justWoke, method: req.method, log: (l) => console.log(l) });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
       return resp;
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
-      return new Response(`Upstream error: ${e?.message ?? e}`, { status: 502 });
+      return edgeVerdict(`Upstream error: ${e?.message ?? e}`, 502, 'upstream-error');
     }
   },
 
-  websocket: {
-    open(ws) {
-      const data = ws.data;
-      console.log(`[edge-ws] open → ${data.upstreamUrl}`);
-      // Open client WebSocket to upstream. WS constructors can throw
-      // synchronously for malformed URLs / DNS / refused TCP — without this
-      // try/catch a bad upstreamUrl would crash the whole edge proxy.
-      let upstream: WebSocket;
-      try {
-        upstream = new WebSocket(data.upstreamUrl, {
-          // @ts-ignore — Bun-specific extension
-          headers: data.upstreamHeaders,
-        });
-      } catch (e: any) {
-        console.log(`[edge-ws] upstream ctor failed: ${e?.message ?? e}`);
-        try { ws.close(1011, 'upstream unavailable'); } catch {}
-        return;
-      }
-      data.upstream = upstream;
-      upstream.binaryType = 'arraybuffer';
-
-      // No wall-clock dial timer. The bot's WS upstream is reached over a
-      // local bridge — TCP RTO retries cap the worst-case connect wait at
-      // ~75 s, and the client's own deadline closes our `close` handler
-      // sooner if they give up. An arbitrary 10-30 s app-level timer
-      // would just bias against legit slow connects during host CPU
-      // saturation (the false-negative pattern the user reported).
-      upstream.addEventListener('open', () => {
-        // Drain any pending client messages that arrived before upstream connected.
-        for (const m of data.pendingFromClient) {
-          try { upstream.send(m as any); }
-          catch (e: any) { console.log(`[edge-ws] drain err: ${e.message}`); }
-        }
-        data.pendingFromClient = [];
-        data.pendingBytes = 0;
-      });
-      upstream.addEventListener('message', (ev) => {
-        try {
-          if (typeof ev.data === 'string') ws.send(ev.data);
-          else ws.send(new Uint8Array(ev.data as ArrayBuffer));
-        } catch (e: any) { console.log(`[edge-ws] client send err: ${e.message}`); }
-      });
-      upstream.addEventListener('close', (ev) => {
-        try { ws.close(ev.code || 1000, ev.reason || 'upstream closed'); } catch {}
-      });
-      upstream.addEventListener('error', (ev: any) => {
-        console.log(`[edge-ws] upstream err: ${ev?.message ?? 'unknown'}`);
-        try { ws.close(1011, 'upstream error'); } catch {}
-      });
-    },
-    message(ws, message) {
-      const u = ws.data.upstream;
-      if (u && u.readyState === WebSocket.OPEN) {
-        try {
-          if (typeof message === 'string') u.send(message);
-          else u.send(message);
-        } catch (e: any) { console.log(`[edge-ws] upstream send err: ${e.message}`); }
-        return;
-      }
-      // Upstream not open yet — buffer briefly. Cap memory so a chatty
-      // client can't OOM the edge by sending megabytes during the connect
-      // window.
-      const size = typeof message === 'string' ? message.length : message.byteLength;
-      if (ws.data.pendingBytes + size > PENDING_BUFFER_BYTES) {
-        console.log(`[edge-ws] pre-open buffer cap reached (${ws.data.pendingBytes} + ${size} > ${PENDING_BUFFER_BYTES}) — closing`);
-        try { ws.close(1009, 'pre-open buffer overflow'); } catch {}
-        try { u?.close(); } catch {}
-        return;
-      }
-      ws.data.pendingFromClient.push(message);
-      ws.data.pendingBytes += size;
-    },
-    close(ws, code, reason) {
-      const u = ws.data.upstream;
-      if (u && u.readyState <= WebSocket.OPEN) {
-        try { u.close(code || 1000, reason || 'client closed'); } catch {}
-      }
-      console.log(`[edge-ws] close ${code} ${reason}`);
-    },
-  },
+  // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
+  websocket: makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }),
 });
 
 console.log(`[edge-proxy] listening on :${server.port}`);

@@ -2,14 +2,11 @@ package cas
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
-	"path"
 	"sync"
 	"time"
 
@@ -53,8 +50,9 @@ type WarmTarget struct {
 // Warmer is process-wide. Wire it up once at host-agent boot and call
 // Run() in a goroutine. Enqueue() is called from the heartbeat handler.
 type Warmer struct {
-	mc     *minio.Client
-	bucket string
+	mc           *minio.Client
+	bucket       string
+	materializer *Materializer
 
 	// throttle returns true when the host is too busy to spend cycles
 	// pre-warming. Polled before each template's worth of work.
@@ -67,14 +65,26 @@ type Warmer struct {
 }
 
 func NewWarmer(mc *minio.Client, bucket string, throttle func() bool) *Warmer {
+	return NewWarmerWithMaterializer(mc, bucket, throttle, NewMaterializer(mc, bucket, ""))
+}
+
+// NewWarmerWithMaterializer makes pre-warming use the exact same verified
+// L1 -> optional regional cache -> S3/trash resolver as a foreground restore.
+// Keeping one Materializer instance also shares the configured L2 client and
+// its fail-open policy; the warmer cannot silently bypass the regional tier.
+func NewWarmerWithMaterializer(mc *minio.Client, bucket string, throttle func() bool, materializer *Materializer) *Warmer {
 	if throttle == nil {
 		throttle = func() bool { return false }
 	}
+	if materializer == nil {
+		materializer = NewMaterializer(mc, bucket, "")
+	}
 	return &Warmer{
-		mc:       mc,
-		bucket:   bucket,
-		throttle: throttle,
-		done:     make(map[string]bool),
+		mc:           mc,
+		bucket:       bucket,
+		materializer: materializer,
+		throttle:     throttle,
+		done:         make(map[string]bool),
 	}
 }
 
@@ -250,46 +260,8 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 }
 
 func (w *Warmer) fetchAndCache(ctx context.Context, chunkPrefix, sha string, expectedLen int) error {
-	key := path.Join(chunkPrefix, ChunkKeyPrefix, sha[:2], sha)
 	gctx, gcancel := context.WithTimeout(ctx, 60*time.Second)
 	defer gcancel()
-	obj, err := w.mc.GetObject(gctx, w.bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return fmt.Errorf("chunk %s GET: %w", sha, err)
-	}
-	blob, err := io.ReadAll(obj)
-	_ = obj.Close()
-	if err != nil {
-		return fmt.Errorf("chunk %s read: %w", sha, err)
-	}
-	// S3 may hold a zstd-compressed (v2) chunk; the manifest length + SHA are
-	// over the RAW bytes and the local cache must store RAW (see codec.go), so
-	// decode first — same as Materializer.fetchChunk. Without this, every v2
-	// chunk fails the size check below and the warm cache silently no-ops.
-	data, err := decodeChunk(blob)
-	if err != nil {
-		return fmt.Errorf("chunk %s decode: %w", sha, err)
-	}
-	if len(data) != expectedLen {
-		return fmt.Errorf("chunk %s size mismatch: got %d want %d", sha, len(data), expectedLen)
-	}
-	h := sha256.Sum256(data)
-	if hex.EncodeToString(h[:]) != sha {
-		return fmt.Errorf("chunk %s sha mismatch", sha)
-	}
-	// Same publish path as the materializer's, and for the same reason: the
-	// warmer runs CONCURRENTLY with real spawns, so its writer for a sha and a
-	// materialize's writer for that same sha are two goroutines racing one
-	// destination. A temp name derived from the sha made them share the temp too
-	// — see publishChunkFile for the short chunk that produced.
-	localPath := LocalChunkPath(sha)
-	if err := publishChunkFile(localPath, data); err != nil {
-		// Losing the race is not a failure. Chunks are content-addressed, so
-		// whoever got there first published byte-for-byte what we would have.
-		if _, e := os.Stat(localPath); e == nil {
-			return nil
-		}
-		return fmt.Errorf("chunk %s cache write: %w", sha, err)
-	}
-	return nil
+	_, _, err := w.materializer.fetchChunk(gctx, w.bucket, sha, expectedLen, chunkPrefix)
+	return err
 }

@@ -118,7 +118,9 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 	//    1/2=errors corrected (fine); 4=uncorrected, 8=operational, 16=usage all
 	//    fail. There is NO downstream resize2fs integrity gate here, so e2fsck IS
 	//    the check — anything past "corrected" must fail the patch.
-	if err := fsckExt4(rootfs); err != nil {
+	// A correction here is the repair this step exists to make, so the whole
+	// outcome is deliberately dropped — see fsckExt4.
+	if _, err := fsckExt4(rootfs); err != nil {
 		return nil, fmt.Errorf("template.patch: %w", err)
 	}
 
@@ -186,16 +188,325 @@ func assertStagedFileSize(path string) (int64, error) {
 // fsckExt4 runs e2fsck and interprets its BITMASK exit: 0=clean, 1/2=errors
 // corrected (acceptable); anything else — 4=uncorrected, 8=operational, 16=usage,
 // or -1=couldn't run — fails so a corrupt image never ships.
-func fsckExt4(ext4Path string) error {
-	cmd := exec.Command("e2fsck", "-fy", ext4Path)
-	out, err := cmd.CombinedOutput()
+//
+// It RETURNS whether anything was corrected, because the two callers mean
+// opposite things by it:
+//
+//   - template.patch has just rewritten inodes in place with debugfs, so a
+//     correction is the repair it asked for. Expected. Not worth a word.
+//   - restore_from_backup is checking an image that came back from S3 and
+//     should have been byte-identical to what was written. A correction there
+//     means THE BACKUP WAS DAMAGED — the exact 2026-08-15 failure — and
+//     collapsing it into "no error" throws away the only warning available
+//     before the next restore of that image.
+//
+// Measured on a prod host (ams-3, e2fsck 1.47.0) before relying on this,
+// because a check that fires on healthy input is worse than no check:
+//
+//	clean unmount .................................. exit 0
+//	image copied while mounted and DIRTY ........... exit 0 ("recovering journal")
+//	fsfreeze then copy ............................. exit 0
+//	scribbled inode table (the incident's shape) ... exit 1, 200 corrections
+//	image copied while the fs is ACTIVELY
+//	  allocating and freeing ....................... exit 1, free-count fixups
+//
+// THE LAST ROW IS THE ONE THAT WAS MISSING, and it is the row production runs.
+//
+// The fsfreeze row also carried a false label: it read "fsfreeze then copy
+// (WHAT PREP_SNAPSHOT DOES)". prep_snapshot does not fsfreeze — doPrepSnapshot
+// (hosts/invm-agent) runs sync(2) then drop_caches, and `fsfreeze` appears
+// nowhere else in this repo. That distinction is the whole bug: ext4_freeze
+// commits the journal AND folds the free counters into the superblock, which is
+// exactly why that row measured exit 0 and exactly the step production never
+// performs. sync commits the journal and leaves the counters stale. So the row
+// that was believed to model production modelled the one operation that would
+// have made the gate safe.
+// "Mounted and DIRTY" was measured on a quiescent filesystem: the capture is a
+// coherent point in time, journal replay puts it right, exit 0 — reproduced.
+// A capture taken while the guest is still ALLOCATING AND FREEING is different.
+// ext4 keeps the superblock's free-block/free-inode summary lazily and does not
+// journal it the way it journals metadata blocks, so an image caught mid-flight
+// carries counters that no journal replay can reconcile; e2fsck recomputes them
+// and exits 1. Nothing is wrong with the image — the counters are advisory and
+// e2fsck has just corrected them — but the exit code is identical to the one
+// real corruption produces.
+//
+// That is not hypothetical. #596 deliberately stopped pausing the guest for a
+// backup, so EVERY backup is now taken from a live, actively-writing filesystem.
+// On prod node-2-replacement over 7 days: 20 restores reported "DAMAGED", ZERO
+// reported clean, and the only corrections in the whole window were 12 ×
+// "Free blocks count wrong" and 12 × "Free inodes count wrong". A gate that
+// fires on 100% of healthy input is not a gate.
+//
+// So the exit code alone cannot carry the verdict, and Structural is what the
+// caller must judge on: the corrections that are NOT explained by a live
+// capture. Reproduced both directions on a real ext4 image — a capture under
+// write load yields only the counter lines (4/4 runs), while a scribbled inode
+// yields "Deleted inode N has zero dtime", "Entry 'x' in /d has deleted/unused
+// inode N", and bitmap differences ALONGSIDE those counters, and still exits 1.
+// `-E no_optimize_extents` IS PART OF THE GATE, not a performance knob, and
+// every caller gets it — see the comment on benignFsckFix's extent-tree
+// alternative for the prod evidence. e2fsck's pass 1E offers to REBALANCE an
+// extent tree that is structurally valid ("Inode N extent tree (at level 1)
+// could be shorter.  Optimize? yes"); with -fy it answers yes, exits 1, and the
+// line lands in a classifier that treats anything it does not recognise as
+// structural damage. The optimization is offered only on sound extents, so it
+// carries zero damage signal for ANY caller, and suppressing it at the source
+// fixes all three call paths at once:
+//
+//   - the backup gate, which refused 475 commands / 1425 attempts on one
+//     sandbox in 9.4h (prod node-1, 2026-08-29/30);
+//   - the RESTORE gate, which has the identical false positive today and would
+//     page 'restore-fsck-repaired' on a perfectly good restored image that
+//     happens to carry this line;
+//   - template.patch, where fsck is a post-debugfs repair step that loses
+//     nothing at all by skipping an optional optimization.
+//
+// It does not weaken the gate. Genuinely damaged extent trees surface as
+// DIFFERENT lines — "invalid extent", dangling directory entries, bitmap
+// damage — and those stay structural and keep paging.
+//
+// VERSION FLOOR: -E no_optimize_extents needs e2fsprogs >= 1.43. An older
+// e2fsck exits 16 (usage), which fsckExt4Command turns into a hard failure for
+// every backup AND every restore on that host. The live fleet runs e2fsck
+// 1.47.0, so this is safe today; it is the one thing to check before this
+// binary is ever deployed onto an older base image.
+func fsckExt4(ext4Path string) (fsckOutcome, error) {
+	return fsckExt4Command(ext4Path, "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
+}
+
+// fsckExt4Idle gives recurring backup validation the lowest CPU and I/O
+// priority. Restore uses fsckExt4 directly because a user is waiting; a backup
+// is hourly maintenance and must yield to foreground VM work.
+func fsckExt4Idle(ext4Path string) (fsckOutcome, error) {
+	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
+}
+
+func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, error) {
+	cmd := exec.Command(program, args...)
+	// structuralFsckFindings deliberately matches e2fsck's stable English
+	// diagnostics; do not let an operator locale turn a structural repair into
+	// an unclassified/benign-looking line.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, cerr := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
-		return fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, err)
+		return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
 	}
-	if code := cmd.ProcessState.ExitCode(); code < 0 || code > 2 {
-		return fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
+	code := cmd.ProcessState.ExitCode()
+	if code < 0 || code > 2 {
+		return fsckOutcome{}, fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
-	return nil
+	o := fsckOutcome{Repaired: code != 0, Output: truncateBytes(out, 400)}
+	if o.Repaired {
+		// Classify against the FULL output, never the truncated copy: the bound
+		// exists so an alert cannot carry a whole fsck log, and classifying the
+		// truncated text would let a structural finding past simply by being the
+		// 401st byte.
+		o.Structural = structuralFsckFindings(string(out))
+	}
+	return o, nil
+}
+
+// repairBackupRootfs makes the immutable artifact safe before it is packaged.
+// It holds one BACKGROUND disk slot while e2fsck walks the offline clone, so an
+// hourly integrity pass cannot run alongside an unbounded number of foreground
+// clones. The caller additionally holds backupPauseGate, serialising backups
+// with each other but never their tar/S3 work.
+func repairBackupRootfs(ext4Path string) (fsckOutcome, error) {
+	if !reflinkGate.acquireWithin(true, reflinkMaxWait) {
+		inUse, bgInUse, fgWaiting := reflinkGate.stats()
+		return fsckOutcome{}, fmt.Errorf("backup rootfs integrity check waited %s for one of the host's %d disk slots (%d in flight, %d background, %d foreground queued): %w",
+			reflinkMaxWait, reflinkGate.cap, inUse, bgInUse, fgWaiting, errReflinkBusy)
+	}
+	defer reflinkGate.release(true)
+	return repairBackupRootfsWith(ext4Path, fsckExt4Idle)
+}
+
+// repairBackupRootfsWith isolates the backup admission decision from the
+// subprocess runner. Tests exercise the actual sequence: structural damage is
+// rejected before packaging, while benign live-capture counter repair must be
+// followed by a clean second pass.
+func repairBackupRootfsWith(ext4Path string, run func(string) (fsckOutcome, error)) (fsckOutcome, error) {
+	first, err := run(ext4Path)
+	if err != nil || !first.Repaired {
+		return first, err
+	}
+	if len(first.Structural) > 0 {
+		return first, fmt.Errorf("refusing to upload %s: e2fsck corrected structural damage: %s", ext4Path, strings.Join(first.Structural, " ~ "))
+	}
+	second, err := run(ext4Path)
+	if err != nil {
+		return first, err
+	}
+	if second.Repaired {
+		return first, fmt.Errorf("e2fsck still repaired %s after the first repair: %s", ext4Path, second.Output)
+	}
+	return first, nil
+}
+
+// unfrozenCaptureRefusalPrefix marks an integrity-gate refusal of a capture
+// that was NOT quiesced (the guest agent predates fs_freeze, or the clone
+// outran the freeze window). The prefix is the wire contract three readers
+// share: the host's own page gate (isSelfHealingCaptureRefusal), the control
+// plane's host_event severity (api/hosts.ts), and the failed_commands alert
+// query (scripts/alert-cron.ts). Reworded, all three regress at once — so
+// don't.
+const unfrozenCaptureRefusalPrefix = "backup rootfs integrity gate (unfrozen capture, retrying): "
+
+// frozenCaptureRefusalPrefix marks the OPPOSITE verdict: the filesystem was
+// quiesced across the clone and e2fsck still found corrections a live capture
+// cannot explain, so the corrections are real damage and the refusal pages.
+//
+// Extracted from the format site in the sandbox.backup handler byte-for-byte —
+// the wire text is unchanged, which is what lets the page-dedupe in
+// capture_page_dedupe.go recognise this class without inventing a new one.
+//
+// Unlike its unfrozen sibling this prefix has NO reader outside this binary,
+// verified rather than assumed: buildRetry.ts matches only the unfrozen prefix,
+// and alert-cron.ts excludes on a recorded event kind, not on the message text.
+// The documented three-reader wire contract belongs to the UNFROZEN prefix
+// above; this one is host-local, and the constant exists so it stays that way
+// by construction instead of by two string literals happening to agree.
+const frozenCaptureRefusalPrefix = "backup rootfs integrity gate (FROZEN capture — this is real): "
+
+// isSelfHealingCaptureRefusal reports whether this failed command is an
+// integrity-gate refusal of an UNFROZEN capture — a torn instant of a moving
+// filesystem whose next attempt re-rolls the dice. On 2026-08-21/22 every such
+// refusal (zero-dtime, unattached-inode, multiply-claimed shapes alike) was
+// followed by a clean upload within ~2 minutes, while each one paged. The
+// refusal itself stays: it is what keeps a possibly-torn image out of S3. What
+// changes is who hears about it — a retry, not an operator. If refusals stop
+// healing, the backup_stale alert pages within its window, so a box that can
+// never produce a clean capture still surfaces; and a FROZEN capture tripping
+// the gate never matches this prefix, so real damage still pages immediately.
+func isSelfHealingCaptureRefusal(op, errMsg string) bool {
+	return op == "sandbox.backup" && strings.HasPrefix(errMsg, unfrozenCaptureRefusalPrefix)
+}
+
+// fsckOutcome is what the restore gate has to know about an e2fsck run. The exit
+// code answers "was anything corrected"; only Structural answers "is this image
+// actually damaged", and those are not the same question on a filesystem that
+// was captured while running.
+type fsckOutcome struct {
+	Repaired   bool     // e2fsck exited 1 or 2 — something was corrected
+	Structural []string // corrections a live capture does NOT explain; empty means benign
+	Output     string   // bounded, for alert payloads and errorMessage
+}
+
+// benignFsckFix matches the corrections a crash-consistent capture of a BUSY
+// filesystem legitimately produces. These are summary counters that ext4
+// maintains lazily; e2fsck recomputes them from the bitmaps it just verified,
+// which is bookkeeping, not repair of damage.
+//
+// Deliberately narrow, and an ALLOWLIST rather than a denylist of known-bad
+// strings: an unrecognised correction is treated as structural and still pages.
+// A denylist would silently swallow the next corruption signature nobody has
+// seen yet, which is the failure mode this whole gate exists to prevent.
+var benignFsckFix = regexp.MustCompile(`^(` +
+	`Free blocks count wrong( for group #\d+)?\b` +
+	`|Free inodes count wrong( for group #\d+)?\b` +
+	`|Directories count wrong( for group #\d+)?\b` +
+	`|Padding at end of (inode|block) bitmap is not set\b` +
+	// An inode unlinked while still open at capture time is on the orphan list;
+	// replay processes that list and e2fsck reports the cleanup. It is the other
+	// artefact of capturing a running filesystem, and it says nothing about the
+	// image's soundness.
+	`|(Clearing|Truncating) orphaned inode \d+` +
+	// The SAME unlink-while-open cleanup, as it appears when the capture caught
+	// the orphan mid-processing: the inode is already deleted (links 0) but its
+	// final wipe had not committed, so pass 1 finishes the job instead of the
+	// orphan-list replay. PROD 2026-08-21, sbx_01KYCGYMSX… (a guest whose invm-
+	// agent predates fs_freeze, so every capture is unfrozen): six such inodes,
+	// byte-identical across clones taken minutes apart, on a perfectly healthy
+	// box — refused every ~15s in an endless reconciler->retry alert storm. A
+	// SCRIBBLED inode (2026-08-15) still refuses: it also leaves a directory
+	// entry pointing at the dead inode, and that line stays structural.
+	`|Deleted inode \d+ has zero dtime\.` +
+	// The CREATE-side twin of the zero-dtime artifact. PROD 2026-08-21 22:20
+	// UTC, two boxes minutes apart: an unfrozen capture caught files mid-
+	// creation — inode allocated and written, its directory entry not yet
+	// committed. e2fsck reconnects the inode to /lost+found and trues up the
+	// link count; a crash at that instant leaves the identical image, so this
+	// is crash-consistency, not damage. Both boxes' RETRY clones (a different
+	// instant) passed clean and uploaded — the definition of an instant
+	// artifact. A dangling dirent (\"has deleted/unused inode\") is the
+	// opposite shape — a name pointing at nothing, which no consistent
+	// instant produces — and stays structural, which is what still catches
+	// the 2026-08-15 scribbled image.
+	`|Unattached (zero-length )?inode \d+\b` +
+	`|Inode \d+ ref count is \d+, should be \d+\.` +
+	// Bitmap slack in EITHER direction, anchored to the line end. '-' entries
+	// are the delete-side slack (freed inodes/blocks not yet committed); '+'
+	// entries are the create-side slack (allocated inodes/blocks whose bitmap
+	// update had not committed — observed 2026-08-21 22:20 as exactly the
+	// unattached inodes' own numbers). Both are what an uncommitted allocator
+	// transaction looks like; anything on a bitmap line that is NOT a clean
+	// signed entry stays structural.
+	`|(Block|Inode) bitmap differences:(\s+[+-](\d+|\(\d+--\d+\)))+$` +
+	// NOT A CORRECTION AT ALL — an OPTIMIZATION. e2fsck's pass 1E offers to
+	// rebalance an extent tree that is already structurally valid, so the line
+	// says the tree could be represented in fewer blocks, not that anything is
+	// wrong with it. PROD node-1 2026-08-29/30, sandbox
+	// sbx_01M12R2XWZNZSJHTTF09Y279D1: 475 failed backup commands / 1425
+	// attempts in 9.4h and 1428 Better Stack pages — 100% of that host's alert
+	// volume for the window — every single one carrying the same line:
+	//
+	//   Inode 1247352 extent tree (at level 1) could be shorter.  Optimize? yes
+	//
+	// And it could NEVER self-heal, which is what separates it from every other
+	// entry here. e2fsck runs against a throwaway reflink clone, so the
+	// optimization is discarded with the clone; the live rootfs is untouched and
+	// reproduces the identical line on the next backup, and the one after that,
+	// for ever. The retry that rescues an unfrozen torn capture has nothing to
+	// re-roll.
+	//
+	// -E no_optimize_extents (see fsckExt4) now stops the line being emitted at
+	// all, which is the primary fix. This alternative stays anyway: it documents
+	// the class with the prod line as its evidence, and it keeps the gate
+	// correct if the flag is ever dropped in a refactor or the tool stops
+	// honouring it. With the flag on, this never matches. Without it, the first
+	// pass optimizes the throwaway clone, Structural comes back empty, and
+	// repairBackupRootfsWith's second pass verifies clean.
+	//
+	// Prefix match is enough: benignFsckFix is `^(`-anchored and the `-y`
+	// answer echo ("  Optimize? yes") trails on the same line. Both wordings in
+	// the class are covered — 1.47 emits "shorter", older builds "narrower".
+	`|Inode \d+ extent tree \(at level \d+\) could be (shorter|narrower)\.` +
+	`)`)
+
+// fsckNoiseLine matches e2fsck's own scaffolding — banners, pass headers, the
+// answer echo, and the final summary. Not findings, so not evidence either way.
+var fsckNoiseLine = regexp.MustCompile(`^(` +
+	`e2fsck \d|Pass \d|Fix\? |Clear\? |Connect to /lost\+found\? |Yes\b|yes\b|\s*$` +
+	`|.*: \*+ FILE SYSTEM WAS MODIFIED \*+` +
+	`|.*: \d+/\d+ files \(|.*: recovering journal` +
+	`|.*: clean, \d+/\d+ files` +
+	`)`)
+
+// structuralFsckFindings returns the correction lines that a live capture does
+// not account for. Empty means every correction was summary-counter bookkeeping
+// or unlink-while-open cleanup.
+//
+// The 2026-08-15 incident shows up here and must keep showing up here: a
+// scribbled inode table produces "Entry 'f5' in /dir1 has deleted/unused inode
+// N" — a directory entry pointing at a dead inode, which no live capture
+// explains — and that line is what keeps the case structural now that the
+// zero-dtime and '-'-only bitmap lines (which a live capture DOES explain,
+// prod 2026-08-21) are benign.
+func structuralFsckFindings(full string) []string {
+	var found []string
+	for _, line := range strings.Split(full, "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || fsckNoiseLine.MatchString(l) || benignFsckFix.MatchString(l) {
+			continue
+		}
+		found = append(found, l)
+		if len(found) >= 20 {
+			// Enough to identify the failure; the host journal keeps the rest.
+			break
+		}
+	}
+	return found
 }
 
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)

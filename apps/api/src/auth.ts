@@ -16,7 +16,7 @@
 // else. Per-org role (owner/admin/member) lives in `orgRole`.
 
 import { db } from './db/client';
-import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
+import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
@@ -184,7 +184,7 @@ export type AuthCtx = {
   //   'org'   — everyone else.
   // 'host' exists precisely so the ~68 `role === 'admin'` checks fail CLOSED
   // for a stolen host key without each one needing to remember `&& !hostId`.
-  role: 'admin' | 'host' | 'org';
+  role: 'admin' | 'host' | 'cache' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
   // API-key permission scopes (see scopes.ts). Set for user-minted pt_live_
   // keys AND for host keys (which carry their literal ['host:*'], matching no
@@ -203,6 +203,14 @@ export type AuthCtx = {
   // it is absent for bootstrap tokens and for a host key whose name failed to
   // parse. Test `role === 'host'`, which is derived fail-CLOSED from scopes.
   hostId?: string;
+  // Provenance for hostId. Only 'binding' is a cryptographically authenticated
+  // machine identity: api_keys.host_id is stamped at registration and protected
+  // by its FK. 'legacy-name' keeps old host routes working for pre-migration
+  // rows, but must not be used to narrow a destructive/reclamation decision.
+  hostIdSource?: 'binding' | 'legacy-name';
+  // Structural identity for a `cache:*` machine credential. Never inferred
+  // from a display name; registration stamps api_keys.cache_node_id once.
+  cacheNodeId?: string;
   // Set when a platform admin is impersonating this session's user (better-auth
   // admin plugin stamps bauth_session.impersonated_by). Audit rows written
   // during impersonation carry it in metadata so "who really did this" is
@@ -228,7 +236,7 @@ export type AuthCtx = {
  */
 export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
   if (!token) return null;
-  const lane: AuthLane = token.startsWith('htok_') ? 'internal' : laneHint;
+  const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_')) ? 'internal' : laneHint;
   return withAuthSlot(lane, () => authenticateInner(token));
 }
 
@@ -245,6 +253,25 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // captured off the install command line (it rides in a curl|bash URL) was
     // an operator credential. Confined by requireHostConfinement like any host.
     return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' };
+  }
+  // Cache-node enrollment credentials are distinct from host bootstrap
+  // credentials. They can call only the cache registration route (enforced by
+  // cacheConfinement) and carry the pre-allocated node id from the hashed row.
+  if (token.startsWith('ctok_')) {
+    // Minted tokens are exactly ctok_ + 39 Crockford-base32 characters. Reject
+    // malformed/oversized attacker input before hashing or touching Postgres.
+    if (!/^ctok_[0-9a-hjkmnp-tv-z]{39}$/i.test(token)) return null;
+    const tokenHash = await sha256Hex(token);
+    const [row] = await db.select().from(cacheNodeBootstrapTokens)
+      .where(eq(cacheNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
+    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+    return {
+      orgId: await getAdminOrgId(),
+      apiKeyId: `bootstrap-cache:${row.id}`,
+      role: 'cache',
+      scopes: ['cache:*'],
+      cacheNodeId: row.nodeId,
+    };
   }
   if (ctEq(token, ADMIN_TOKEN)) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
@@ -299,6 +326,13 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // into any org's sandbox, drain/delete the fleet, mint bootstrap tokens.
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
+    const hasCacheScope = scopes.includes('cache:*') || scopes.includes('cache');
+    // A cache role is granted only by BOTH the structural DB binding and its
+    // machine scope. A user-created key labelled/scoped "cache" cannot turn
+    // itself into a cache node. Contradictory machine bindings fail closed.
+    const isCacheKey = hasCacheScope && !!key.cacheNodeId;
+    if (key.hostId && key.cacheNodeId) return null;
+    if ((isHostKey && isCacheKey) || (!!key.cacheNodeId && !hasCacheScope)) return null;
     // Bound host id, so the /internal/hosts/:id/* handlers can pin the
     // credential to one host. `api_keys.host_id` is the real binding: it is
     // stamped once at mint time by /internal/hosts/register and nothing
@@ -310,22 +344,30 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // Fail-open on shape: an unparseable name leaves hostId undefined rather
     // than risking a false 403 — role 'host' (derived from scopes, above) is
     // the fail-CLOSED half of this pair.
-    const hostId = isHostKey
-      ? ((key.hostId || undefined) ?? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined))
+    const boundHostId = isHostKey ? (key.hostId || undefined) : undefined;
+    const legacyHostId = isHostKey && !boundHostId
+      ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined)
       : undefined;
+    const hostId = boundHostId ?? legacyHostId;
     return {
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
-      role: isHostKey ? 'host' : 'org',
+      role: isHostKey ? 'host' : isCacheKey ? 'cache' : 'org',
       orgRole,
       hostId,
+      hostIdSource: boundHostId ? 'binding' : legacyHostId ? 'legacy-name' : undefined,
+      cacheNodeId: isCacheKey ? key.cacheNodeId! : undefined,
       // Host keys keep their literal ['host:*'] rather than `undefined`. The
       // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both
       // treat a non-array `scopes` as "unscoped ⇒ full access", so handing a
       // host key `undefined` would re-open the very surfaces the 'host' role
       // closes. 'host:*' matches no /v1 resource, so those gates deny.
-      scopes: isHostKey ? (scopes.length ? scopes : ['host:*']) : (scopes.length ? scopes : ['*']),
+      scopes: isHostKey
+        ? (scopes.length ? scopes : ['host:*'])
+        : isCacheKey
+          ? (scopes.length ? scopes : ['cache:*'])
+          : (scopes.length ? scopes : ['*']),
     };
   }
   return null;

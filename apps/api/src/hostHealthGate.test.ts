@@ -62,6 +62,32 @@ test('hostHealthGate refuses on MEASURED memory, fail-open on the un-rolled flee
   expect([def.min, def.max]).toEqual([1, 100]);   // same bounds as the cpu twin
 });
 
+// THE COUPLING. ram_alloc_ratio may exceed 1.0 — i.e. SELL MORE GUEST RAM THAN
+// THE HOST HAS — only while something measures real memory and refuses
+// placement on it. Measured on prod 2026-08-13/14: a cold-booted guest is 16.7%
+// resident (35,821 MB of 215,040 MB declared, 76 guests) but a RESTORED one is
+// 100.1% (32,800 MB of 32,768 MB, 7 guests), so overcommit is only ever backed
+// by the current cold/restore mix — a property no accounting ceiling can see and
+// only the measured gate can observe. Delete the gate and the ratio must go back
+// to a pure reserve in the same commit; that is what this test enforces.
+test('ram_alloc_ratio can express overcommit, and only while the measured gate exists', () => {
+  const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
+  expect(def.max).toBe(1.5);            // > 1.0 ⇒ overcommittable
+  expect(def.min).toBe(0.5);
+  // The BOUND moved, the fleet did not: raising the ceiling must never be a
+  // silent capacity change. 0.8 stays until an operator ramps it deliberately.
+  expect(def.default).toBe(0.8);
+  expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(0.8);
+  if ((def.max ?? 0) > 1.0) {
+    const s = render(hostHealthGate());
+    expect(s, 'overcommit without a measured RAM refuse is unshippable').toContain("metadata->>'mem_used_pct'");
+    // …and on the shared knob, not a frozen literal: an operator who ramps the
+    // ratio must be able to tighten the refuse in the same admin panel.
+    const params = new PgDialect().sqlToQuery(hostHealthGate()).params;
+    expect(params).toContain(cfgNumber(K.RAM_REFUSE_PCT));
+  }
+});
+
 // The measured RAM refuse is deliberately NOT on the pinned-host paths, and that
 // is a decision rather than an oversight: scheduleOnHost and reserveCapacity
 // back /start, /resize, /clone and /fork of a box that ALREADY lives on the

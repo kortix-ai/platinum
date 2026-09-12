@@ -65,8 +65,7 @@ test('the authoritative reap is restricted to starting/resuming (a failed STOP s
 // 'stopping' ~11h, leaking capacity. The reconciler now converges when the HOST
 // is provably up (fresh heartbeat) and the driving cmd has been terminal a while.
 test('reconcileStuckTransitions computes host_fresh + cmd_settled in its query', () => {
-  const i = SRC.indexOf('async function reconcileStuckTransitions');
-  const seg = fnBody('async function reconcileStuckTransitions');
+  const seg = fnBody('export async function selectStuckTransitionRows');
   expect(/last_heartbeat[\s\S]*AS host_fresh/.test(seg), 'host_fresh derived from hosts.last_heartbeat').toBe(true);
   expect(/finished_at[\s\S]*AS cmd_settled/.test(seg), 'cmd_settled derived from the driving cmd finished_at').toBe(true);
   expect(seg.includes('LEFT JOIN'), 'joins hosts for the heartbeat').toBe(true);

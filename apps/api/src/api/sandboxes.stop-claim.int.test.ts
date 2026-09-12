@@ -1,0 +1,143 @@
+// The stop claim and its host command must commit atomically.  This also races
+// concurrent callers to prove that the one winning state transition produces
+// exactly one command.
+
+import { afterAll, beforeAll, expect } from 'bun:test';
+import type postgres from 'postgres';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { db } from '../db/client';
+import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let orgId = '';
+let hostId = '';
+let templateId = '';
+let sandboxId = '';
+const sandboxIds: string[] = [];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg(12);
+  orgId = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  templateId = await makeTemplate(pg, { hostId });
+  sandboxId = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(sandboxId);
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  for (const id of sandboxIds) await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
+  for (const id of sandboxIds) await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+dbTest('concurrent stop admissions commit one stopping row with one command', async () => {
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () => claimAndEnqueueSandboxStop(db, { sandboxId, hostId })),
+  );
+  expect(results.filter(Boolean)).toHaveLength(1);
+
+  const [sandbox] = await pg!`SELECT state FROM sandboxes WHERE id=${sandboxId}`;
+  const commands = await pg!`
+    SELECT id, status FROM host_commands
+     WHERE sandbox_id=${sandboxId} AND op='sandbox.stop'`;
+  expect(sandbox.state).toBe('stopping');
+  expect(commands).toHaveLength(1);
+  expect(commands[0].status).toBe('pending');
+  expect(commands[0].id).toBe(results.find(Boolean));
+});
+
+dbTest('the exact 134ms incident window cannot expose stopping without its command', async () => {
+  const id = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(id);
+  await makeHostCommand(pg!, { hostId, sandboxId: id }, {
+    op: 'sandbox.stop', status: 'done', finishedAt: new Date(Date.now() - 1_000),
+  });
+
+  // Hold the command INSERT after the state UPDATE has executed. This creates
+  // the widest possible version of production's 134ms claim/enqueue gap. The
+  // trigger is target-scoped so unrelated lifecycle tests remain unaffected.
+  const lockKey = 751134;
+  const blocker = intPg(1);
+  await pg!`CREATE TABLE test_stop_admission_block_targets (sandbox_id text PRIMARY KEY)`;
+  await pg!`INSERT INTO test_stop_admission_block_targets VALUES (${id})`;
+  await pg!.unsafe(`
+    CREATE FUNCTION test_block_stop_command_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.op = 'sandbox.stop' AND EXISTS (
+        SELECT 1 FROM test_stop_admission_block_targets WHERE sandbox_id = NEW.sandbox_id
+      ) THEN
+        PERFORM pg_advisory_xact_lock(751134);
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_block_stop_command_insert
+      BEFORE INSERT ON host_commands FOR EACH ROW
+      EXECUTE FUNCTION test_block_stop_command_insert();
+  `);
+  let admitted: Promise<string | null> | undefined;
+  let lockHeld = false;
+  try {
+    await blocker`SELECT pg_advisory_lock(${lockKey})`;
+    lockHeld = true;
+    admitted = claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId });
+    let insertIsBlocked = false;
+    for (let attempt = 0; attempt < 100 && !insertIsBlocked; attempt++) {
+      const [waiting] = await pg!`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_locks
+           WHERE locktype = 'advisory' AND classid = 0 AND objid = ${lockKey} AND NOT granted
+        ) AS yes`;
+      insertIsBlocked = waiting.yes;
+      if (!insertIsBlocked) await Bun.sleep(5);
+    }
+    expect(insertIsBlocked).toBe(true);
+
+    await Bun.sleep(134);
+    const [during] = await pg!`SELECT state FROM sandboxes WHERE id = ${id}`;
+    const [duringCommands] = await pg!`
+      SELECT count(*)::int AS n FROM host_commands
+       WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
+    // The reconciler's statement snapshot sees the old coherent world, never
+    // `stopping` plus the previous terminal command that caused the duplicate.
+    expect(during.state).toBe('running');
+    expect(duringCommands.n).toBe(1);
+    await blocker`SELECT pg_advisory_unlock(${lockKey})`;
+    lockHeld = false;
+
+    const commandId = await admitted;
+    expect(commandId).not.toBeNull();
+    await Bun.sleep(134);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId })).toBeNull();
+    const [after] = await pg!`SELECT state FROM sandboxes WHERE id = ${id}`;
+    const [afterCommands] = await pg!`
+      SELECT count(*)::int AS n FROM host_commands
+       WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
+    expect(after.state).toBe('stopping');
+    expect(afterCommands.n).toBe(2); // one historical terminal + exactly one new stop
+  } finally {
+    if (lockHeld) await blocker`SELECT pg_advisory_unlock(${lockKey})`.catch(() => {});
+    if (admitted) await admitted.catch(() => {});
+    await blocker.end();
+    await pg!.unsafe('DROP TRIGGER IF EXISTS test_block_stop_command_insert ON host_commands');
+    await pg!.unsafe('DROP FUNCTION IF EXISTS test_block_stop_command_insert()');
+    await pg!.unsafe('DROP TABLE IF EXISTS test_stop_admission_block_targets');
+  }
+});
+
+dbTest("the stop command carries the sandbox's runtime — a host whose memory of a cell is gone still stops it disk-only", async () => {
+  const cell = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running', runtime: 'cell' } as any);
+  const id = await claimAndEnqueueSandboxStop(db, { sandboxId: cell, hostId });
+  expect(id).toBeTruthy();
+  const [cmd] = await pg!`SELECT payload FROM host_commands WHERE id = ${id}`;
+  const payload = typeof cmd.payload === 'string' ? JSON.parse(cmd.payload) : cmd.payload;
+  expect(payload).toMatchObject({ sandboxId: cell, runtime: 'cell' });
+  await pg!`DELETE FROM host_commands WHERE sandbox_id = ${cell}`;   // this test's own rows, before the shared afterAll
+  await pg!`DELETE FROM sandboxes WHERE id = ${cell}`;
+});
+

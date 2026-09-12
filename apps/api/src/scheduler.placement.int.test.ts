@@ -261,15 +261,16 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
 // code default, and the registry bounds must keep an operator from setting a
 // value that would either disable the reserve silently or starve the fleet.
 //
-// max 1.0 means this knob CANNOT express overcommit — 1.0 is "no reserve", not
-// ">100% of RAM". Raising it past 1.0 is a separate, observed, config-only step
-// and must not ride along with the measured guard; adding the guard is what
-// makes that step survivable, not the step itself. Unchanged here on purpose.
+// The max was 1.0 while nothing measured real memory: the knob could only ever
+// RESERVE. It is now 1.5, so it can OVERCOMMIT — derived from residency measured
+// on prod 2026-08-13/14 (cold guests 16.7% resident, restored 100.1%, 40.2% of
+// boots restore) against the 90 refuse; see the config.ts block. The bound and
+// the measured gate are pinned together in hostHealthGate.test.ts.
 test('overcommit.ram_alloc_ratio defaults to the replica literal and stays bounded', () => {
   expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(RAM_RATIO);   // defs-map fallback, no DB row
   const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
   expect(def.source).toBe('default');
-  expect([def.min, def.max]).toEqual([0.5, 1.0]);         // 2.0 / 0 are rejected by isValid
+  expect([def.min, def.max]).toEqual([0.5, 1.5]);         // 1.6 / 0 are rejected by isValid
 });
 
 // ── secrets datapath floor ───────────────────────────────────────────────────

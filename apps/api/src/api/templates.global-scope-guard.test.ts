@@ -46,9 +46,20 @@ test('GUARD: no template insert may mint a global by role — all go through the
   const src = readFileSync(new URL('./templates.ts', import.meta.url), 'utf8');
   expect(/auth\.role === 'admin' \? null/.test(src), 'admin auto-global ternary is back').toBe(false);
   expect(/orgId: auth\.role/.test(src), 'orgId assigned directly from role').toBe(false);
-  const inserts = (src.match(/insert\(templates\)/g) || []).length;
+  const directInserts = (src.match(/db\.insert\(templates\)/g) || []).length;
+  const admittedInserts = (src.match(/admitBaseTemplateBuild\(auth,/g) || []).length;
+  const buildHostPicks = (src.match(/pickBuildHost\(auth,/g) || []).length;
+  const transactionInserts = (src.match(/tx\.insert\(templates\)/g) || []).length;
   const scoped  = (src.match(/orgId: (scope\.orgId|orgScope)\b/g) || []).length;
-  expect(scoped, `every insert(templates) must set a resolved orgId (${inserts} inserts vs ${scoped} scoped)`).toBe(inserts);
+  expect(transactionInserts, 'base-template admission must have one transaction insert').toBe(1);
+  expect(
+    admittedInserts,
+    `every build-host pick must use atomic base-template admission (${buildHostPicks} picks vs ${admittedInserts} admissions)`,
+  ).toBe(buildHostPicks);
+  expect(
+    scoped,
+    `every direct or admitted insert must set a resolved orgId (${directInserts} direct + ${admittedInserts} admitted vs ${scoped} scoped)`,
+  ).toBe(directInserts + admittedInserts);
   // A global (org_id NULL) is minted in exactly ONE place: resolveTemplateScope.
   const nulls = (src.match(/return \{ orgId: null \}/g) || []).length;
   expect(nulls, 'a global (org_id null) is minted outside resolveTemplateScope').toBe(1);

@@ -112,9 +112,20 @@ func snapshotLaunchState(t *testing.T) {
 
 func TestLaunchCHArgvByMode(t *testing.T) {
 	snapshotLaunchState(t)
+	t.Setenv("PT_JUICEFS_META_PASSWORD", "must-not-reach-ch")
+	t.Setenv("PT_JUICEFS_S3_ACCESS_KEY", "must-not-reach-ch")
+	t.Setenv("PT_JUICEFS_S3_SECRET_KEY", "must-not-reach-ch")
 
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true, BuildSlice: true})
 	cmd := launchCH("sbx1", 2, 1024, []string{"--api-socket", "/tmp/x.sock"})
+	for _, entry := range cmd.Env {
+		if strings.HasPrefix(entry, "PT_JUICEFS_") || strings.Contains(entry, "must-not-reach-ch") {
+			t.Fatalf("Cloud Hypervisor inherited root-only JuiceFS carrier entry %q", entry)
+		}
+	}
+	if cmd.Env == nil {
+		t.Fatal("Cloud Hypervisor launch inherited the host-agent environment")
+	}
 	joined := strings.Join(cmd.Args, " ")
 	if !strings.Contains(joined, "systemd-run") ||
 		!strings.Contains(joined, "--slice=pt-vms.slice") ||

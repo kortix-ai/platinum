@@ -41,9 +41,26 @@ dbTest('every check executes against real Postgres', async () => {
   expect(g.total).toBeGreaterThan(0);
 });
 
+// Two metrics are INVERTED: they count headroom rather than badness, so their
+// alert fires when they go DOWN and their "check could not answer" value must
+// therefore be +Infinity, not 0. Zero on an inverted metric would mean "no
+// capacity at all" and page catastrophically on a run that measured nothing —
+// which is precisely the trap diskDaysToValve was caught in before shipping.
+//
+// They are named here rather than the assertion being loosened for everyone:
+// every OTHER metric must still be finite, and a new metric that quietly starts
+// returning Infinity has to be added to this list deliberately.
+const INVERTED_METRICS = new Set(['fleetSlots', 'diskDaysToValve']);
+
 dbTest('every metric comes back a finite number', async () => {
   const g = await gather(pg!, readConfig({}));
   for (const [k, v] of Object.entries(g.metrics)) {
+    if (INVERTED_METRICS.has(k)) {
+      // Infinity is the legitimate "not known" reading; NaN and undefined are not.
+      expect(typeof v === 'number' && !Number.isNaN(v), `inverted metric ${k} must be a number`).toBe(true);
+      expect(v as number, `inverted metric ${k} must never go negative`).toBeGreaterThanOrEqual(0);
+      continue;
+    }
     expect(Number.isFinite(v as number), `metric ${k} must be numeric`).toBe(true);
     expect(v as number).toBeGreaterThanOrEqual(0);
   }
@@ -574,13 +591,23 @@ dbTest('a backlog on a DOWN host does not count — silentHosts owns that', asyn
 // observed drain stall (1.15 h), doubled.
 
 /** A running sandbox whose newest off-host copy is `ageMin` minutes old. */
+// startedMin is how long the sandbox has been RUNNING, and it defaults to the
+// full age of the row because that is what every case below meant before the
+// clock changed: a box that came up when it was created and never stopped.
+//
+// It is set EXPLICITLY rather than left NULL. Measured on prod: 81 running
+// sandboxes, 0 with a NULL started_at and 0 with started_at < created_at — so a
+// fixture that leaves it NULL exercises only the COALESCE fallback and would
+// have passed every assertion in this file while the real column went untested.
+// That is the same fixture defect as the 32-char SHAs in casGC's suite.
 async function staleSbx(
   rel: { orgId: string; templateId: string; hostId: string },
-  o: { ageMin: number; never?: boolean; set?: string },
+  o: { ageMin: number; never?: boolean; set?: string; startedMin?: number },
 ): Promise<string> {
   const id = await makeSandbox(pg!, rel, { state: 'running' });
   await pg!`UPDATE sandboxes
                SET created_at          = now() - make_interval(mins => ${o.ageMin + 60}),
+                   started_at          = now() - make_interval(mins => ${o.startedMin ?? o.ageMin + 60}),
                    last_backup_at      = ${o.never ? null : pg!`now() - make_interval(mins => ${o.ageMin})`},
                    backup_interval_min = 60,
                    backup_state        = 'pending'
@@ -655,6 +682,150 @@ dbTest('sandboxes the platform never backs up are not counted as unprotected', a
     await staleSbx(f, { ageMin: old, set: `state = 'stopped'` });
     await staleSbx(f, { ageMin: old, set: 'deleted_at = now()' });
     expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+// ── 2026-08-17: the clock charged a sandbox for the hours it spent STOPPED ────
+//
+// 12:02:02Z, one RUNNING sandbox reported unprotected. sbx_01KY6DGQ… had
+// started at 12:00:10; its backup was created at 12:00:12 and finished at
+// 12:02:46. The page landed 44 SECONDS BEFORE the backup it was complaining
+// about completed, and claimed a 12-hour deficit for a box that had been
+// running for 112 seconds — it was stopped for the other 11 hours, a scheduled
+// 00:00/12:00 workload.
+//
+// What is at risk is WORK DONE SINCE THE LAST COPY, and a stopped sandbox does
+// no work: its disk is at rest behind the stop-snapshot. Ageing on the backup
+// alone charges it for time in which nothing could be lost.
+//
+// MEASURED over 7 days of host_commands — immutable, because last_backup_at is
+// mutable and cannot answer a question about the past (the 2026-08-13
+// torn-manifest trap):
+//
+//   12,972 backups, of which 155 began >6 h after the previous one finished
+//   141 of those 155 — 91% — the sandbox was STOPPED in the gap (avg 22.0 h)
+//    14 of those 155 the sandbox RAN the whole gap (avg 40.4 h)
+//
+// So the old clock was wrong 91% of the time it fired, and the 14 real ones
+// must survive the fix.
+
+dbTest('a sandbox that just started is NOT unprotected, however old its last backup', async () => {
+  // The 2026-08-17 firing, reproduced: a 12-hour-old backup on a box that has
+  // been running for two minutes. At most two minutes of work is at risk.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 12 * 60, startedMin: 2 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a sandbox that RAN the whole gap still pages — the 14 real ones survive', async () => {
+  // The other side, and the one that makes this a fix rather than a silencer.
+  // A box running 20 h on a 12-h-old copy has 12 h of work on one disk. Under
+  // GREATEST the started_at is older than the backup, so the backup wins and it
+  // fires exactly as before.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 12 * 60, startedMin: 20 * 60 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(before + 1);
+    expect(evaluate(g.metrics, readConfig({})).find((a) => a.key === 'backup_stale')?.severity)
+      .toBe('critical');
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a long-running sandbox with a FRESH backup is not counted', async () => {
+  // The other way to get this wrong, and the one a negative control caught:
+  // ageing on started_at ALONE passes every other test in this file while
+  // paging about a box backed up ten minutes ago, purely for having been up a
+  // long time — which is most of the fleet. GREATEST is what makes a fresh copy
+  // count; a bare started_at would page on 20 h of uptime regardless.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 10, startedMin: 20 * 60 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a NEVER-backed-up sandbox that just started is not counted either', async () => {
+  // Deliberate, and the case most likely to look wrong. A row created 50 h ago
+  // that has never been backed up but started 2 minutes ago holds 2 minutes of
+  // work; the rest of its disk came off the stop-snapshot. The never-backed-up
+  // case that DOES matter — created long ago and running ever since — is the
+  // existing test above, and it still counts.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 3000, never: true, startedMin: 2 });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a NULL started_at falls back to created_at rather than excusing the sandbox', async () => {
+  // Defensive. Prod has no NULLs today, but COALESCE(started_at, created_at)
+  // must fail toward PAGING: a row whose start we cannot date is judged on its
+  // full age, exactly as the old predicate did. The opposite default would make
+  // one missing timestamp silently protect a sandbox forever.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: Math.round(4.81 * 24 * 60), set: 'started_at = NULL' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('an IN-FLIGHT backup does not excuse a real deficit', async () => {
+  // The obvious second clause, deliberately not written. A sandbox that ran 20 h
+  // without a copy is 20 h unprotected, and starting a backup does not
+  // retroactively protect those hours — suppressing it would blind the alert at
+  // the exact moment the deficit is being remedied. Pinned so nobody "finishes
+  // the fix" by adding it.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    const id = await staleSbx(f, { ageMin: 12 * 60, startedMin: 20 * 60 });
+    await makeHostCommand(pg!, { hostId: f.hostId, sandboxId: id }, { op: 'sandbox.backup', status: 'in_progress' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('the count and the named detail agree under the new clock', async () => {
+  // The two queries are one predicate, and the drift between them is its own
+  // bug class. A body naming a box the headline does not count is how an
+  // operator learns to distrust both.
+  const f = await backupFixture();
+  try {
+    const g0 = await gather(pg!, readConfig({}));
+    const justStarted = await staleSbx(f, { ageMin: 12 * 60, startedMin: 2 });
+    const reallyStale = await staleSbx(f, { ageMin: 12 * 60, startedMin: 20 * 60 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(g0.metrics.staleBackups + 1);
+    expect(g.staleBackupDetail).toContain(reallyStale);
+    expect(g.staleBackupDetail).not.toContain(justStarted);
+    // The number in the body is unprotected RUNNING time, not the backup's age:
+    // 20 h since the box came up on a 12-h-old copy reads as 12 h, not 20 h.
+    expect(g.staleBackupDetail).toMatch(new RegExp(`${reallyStale} \\(host_[^,]+, 1[12](\\.\\d)?h running since last backup\\)`));
   } finally {
     await dropFixture(f);
   }
@@ -754,6 +925,88 @@ dbTest('an ordinary USER delete of a backed-up sandbox does NOT page', async () 
   }
 });
 
+// ── 2026-08-17: the alert said "not a user delete" about a user delete ──────
+//
+// 14:14:20Z it paged: "1 sandbox(es) DESTROYED BY THE PLATFORM ... recoverable
+// customer data we deleted, not a user delete". sbx_01KZGZQ6WD… had failed to
+// start at 14:11:22 on a duplicate-guest-IP refusal (#681); the customer
+// retried into three 503s over two minutes, read its secrets, wrote them
+// somewhere safe, and issued DELETE /v1/sandboxes/… at 14:13:27 — 200, their
+// own org, their own API key.
+//
+// error_message <> '' cannot carry the claim the alert makes. It means the
+// SANDBOX had an error, and a customer deleting a box after a failed start is
+// an ordinary way for one to end. The audit log has the distinction: a user
+// delete is action='sandbox.delete' with actor_type='api_key' (or a user),
+// while everything the platform does is actor_type='system' under host.*.
+//
+// MEASURED over 30 days before narrowing it, because loosening a data-loss
+// alert is the dangerous direction: 7 ledger rows matched the old predicate,
+// 1 had a user-actor delete (today's false page), 6 did not and still fire —
+// including sbx_01KZP370WDB8DGYNAQM1B875VR, the 2026-08-12 reconciler deletion
+// this whole check was built for.
+
+async function rdAudit(sandboxId: string, actorType: string | null, action = 'sandbox.delete') {
+  await pg!`INSERT INTO audit_events (id, action, resource_id, actor_type, created_at)
+            VALUES (${'aud_test_' + sandboxId + '_' + action}, ${action}, ${sandboxId}, ${actorType}, now())`;
+}
+
+dbTest('a USER delete of a sandbox that CARRIED AN ERROR does not page', async () => {
+  // The exact 2026-08-17 shape, and the one the old predicate could not see:
+  // a failed start leaves error_message set, so every customer who deletes
+  // after one was reported as data the platform destroyed.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdSandbox({ suffix: 'usererr', cause: 'resume: guest IP 10.42.1.101 is already reserved', backup: true });
+  try {
+    await rdAudit(id, 'api_key');
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed, 'the query must type-check against the real schema').toEqual([]);
+    expect(g.metrics.restorableDestroyed, 'the customer asked for this delete').toBe(before);
+    expect(g.destroyedDetail, 'and it is never named in the page').not.toContain(id);
+  } finally {
+    await pg!`DELETE FROM audit_events WHERE resource_id LIKE ${RD + '%'}`;
+    await rdCleanup();
+  }
+});
+
+dbTest('a PLATFORM delete still pages even though the platform audits itself', async () => {
+  // The other side, and the one that makes this a fix rather than a silencer.
+  // The platform writes its own audit rows (host.sandbox.delete.done,
+  // actor_type='system'). Matching on ANY audit row would suppress every real
+  // incident; only a NON-system actor on action='sandbox.delete' counts as
+  // "the user asked".
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdSandbox({ suffix: 'platform', cause: 'reconcile: stuck starting, guest dead', backup: true });
+  try {
+    await rdAudit(id, 'system', 'host.sandbox.delete.done');
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed, 'a system-actor audit row is the platform auditing ITSELF').toBe(before + 1);
+    expect(g.destroyedDetail).toContain(id);
+  } finally {
+    await pg!`DELETE FROM audit_events WHERE resource_id LIKE ${RD + '%'}`;
+    await rdCleanup();
+  }
+});
+
+dbTest('a user delete recorded on a DIFFERENT sandbox does not excuse this one', async () => {
+  // The exclusion is keyed on resource_id. A neighbouring user delete in the
+  // same window must not suppress a real destruction.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const victim = await rdSandbox({ suffix: 'victim', cause: 'reconcile: stuck starting, guest dead', backup: true });
+  try {
+    await rdAudit('sbx_rdestroyed_someone_else', 'api_key');
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed).toBe(before + 1);
+    expect(g.destroyedDetail).toContain(victim);
+  } finally {
+    await pg!`DELETE FROM audit_events WHERE resource_id LIKE ${RD + '%'}`;
+    await rdCleanup();
+  }
+});
+
 dbTest('the auto_delete_days RETENTION sweep does NOT page — the trap this check had to avoid', async () => {
   // THE ADJACENT-ALERT TRAP, caught with data before it shipped. The obvious
   // predicate — had_backup AND a non-empty error_message — matches 18 rows over
@@ -776,6 +1029,100 @@ dbTest('the auto_delete_days RETENTION sweep does NOT page — the trap this che
     const g = await gather(pg!, readConfig({}));
     expect(g.metrics.restorableDestroyed, 'a customer-configured retention expiring is not us destroying data')
       .toBe(before);
+  } finally {
+    await rdCleanup();
+  }
+});
+
+// ── AND THE HARD DELETES, WHICH THIS CHECK COULD NOT SEE AT ALL ─────────────
+//
+// #633 keyed on sandbox_deletions, and until migration 0044 that ledger fired on
+// UPDATE OF deleted_at only. So the most destructive path on the platform — a
+// hard `DELETE FROM sandboxes`, after which the S3 object has nothing left to
+// restore onto — was also the one that never paged. Measured on prod 2026-08-14:
+// 972 ledger rows against 2 666 tombstoned sandboxes.
+//
+// The fixtures below hard-delete for real, because the ledger row is written by
+// a trigger; inserting a synthetic row would test the query against data
+// production never produces.
+async function rdHardDelete(o: { suffix: string; backup: boolean; state?: string; tombstonedDaysAgo?: number }): Promise<string> {
+  if (!rdOrg) { rdOrg = await makeOrg(pg!); rdTpl = await makeTemplate(pg!); }
+  const id = `${RD}${o.suffix}_${Date.now()}`;
+  await pg!`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, created_at)
+            VALUES (${id}, ${rdOrg}, ${rdTpl}, ${o.state ?? 'failed-start'}, 1, 512, 2, now())`;
+  await pg!`UPDATE sandboxes
+               SET backup_state  = ${o.backup ? 'completed' : null},
+                   backup_s3_key = ${o.backup ? `prod/backups/${id}.tar.zst` : null}
+             WHERE id = ${id}`;
+  if (o.tombstonedDaysAgo !== undefined) {
+    await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes SET deleted_at = now() - make_interval(days => ${o.tombstonedDaysAgo}) WHERE id = ${id}`;
+  }
+  await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
+  return id;
+}
+
+dbTest('a LIVE sandbox hard-deleted with a completed backup PAGES — and the page carries the S3 key', async () => {
+  // The 2026-08-12 incident was attributable only because it was a TOMBSTONE, so
+  // 0038's UPDATE trigger fired. Had the same reaper hard-deleted the row, the
+  // report's own sentence — "Without it this would have been unattributable" —
+  // would have been the outcome. This is that case.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdHardDelete({ suffix: 'harddel', backup: true, state: 'running' });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed, 'the query must type-check against the real schema').toEqual([]);
+    expect(g.metrics.restorableDestroyed, 'a hard delete is the WORST case, not an invisible one').toBe(before + 1);
+    expect(g.destroyedDetail).toContain(id);
+    expect(g.destroyedDetail, 'the page must say the row is unrecoverable').toContain('HARD DELETE');
+    // There is no sandbox row left to look up: the key IS the remaining handle.
+    expect(g.destroyedDetail, 'and carry the only surviving handle on the data')
+      .toContain(`prod/backups/${id}.tar.zst`);
+    const a = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail, g.destroyedDetail);
+    expect(a.find((x) => x.key === 'restorable_destroyed')?.severity).toBe('critical');
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('a hard delete with NO error_message still pages — the operator-at-a-psql-prompt case', async () => {
+  // error_message is the "the platform did this, a user did not" tell for a
+  // TOMBSTONE. It is not admitted as a filter for hard deletes: no user-facing
+  // path hard-deletes a sandbox (three DELETE statements against sandboxes exist
+  // in apps/api, all in reconciler.ts, all system), and a hand-typed DELETE
+  // leaves error_message empty — which is exactly the event that must page
+  // loudest, not the one that gets filtered out.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  await rdHardDelete({ suffix: 'psql', backup: true, state: 'running' });
+  try {
+    expect((await gather(pg!, readConfig({}))).metrics.restorableDestroyed).toBe(before + 1);
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('the 30-day RETENTION purge does NOT page — the adjacent-alert trap, again', async () => {
+  // Hard deletes are admitted without the error_message test, so the noise this
+  // check spent #633 learning to avoid has to be excluded by something else. It
+  // is excluded by the 60-minute window itself, at zero extra predicate: the
+  // purge can only ever delete a row whose deleted_at is ≥30 days old, and the
+  // trigger keeps that original timestamp instead of stamping now(). A live box
+  // destroyed outright has deleted_at = now and is always in the window.
+  //
+  // Without this the check would page on every routine retention purge of a
+  // backed-up sandbox — prod holds 2 666 tombstones, so it would be muted in a
+  // day, which is precisely how #633's naive predicate would have died.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdHardDelete({ suffix: 'retention30', backup: true, state: 'stopped', tombstonedDaysAgo: 31 });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed, 'retention reaping an old tombstone on schedule is not an incident')
+      .toBe(before);
+    expect(g.destroyedDetail).not.toContain(id);
   } finally {
     await rdCleanup();
   }

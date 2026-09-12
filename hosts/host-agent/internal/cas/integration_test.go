@@ -10,18 +10,27 @@
 //	PT_TEST_S3_BUCKET=cas-test \
 //	PT_TEST_S3_KEY=test PT_TEST_S3_SECRET=testtest \
 //	go test ./internal/cas -run TestE2E -v
+//
+// A real-lane run can additionally set PT_TEST_S3_USE_SSL, REGION and PREFIX.
+// PT_TEST_CACHE_CONFIG_FILE plus PT_TEST_CACHE_ENDPOINT enables the signed L2
+// producer-fill and S3-vs-L2 comparison. Every random chunk and manifest created
+// by this test is removed from Object Storage during cleanup.
 package cas
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
@@ -47,9 +56,11 @@ func TestE2EChunkUploadAndMaterializeRoundTrip(t *testing.T) {
 		t.Skip("S3 test env not set (PT_TEST_S3_ENDPOINT / BUCKET / KEY / SECRET)")
 	}
 
+	secure := strings.EqualFold(os.Getenv("PT_TEST_S3_USE_SSL"), "true") || os.Getenv("PT_TEST_S3_USE_SSL") == "1"
 	mc, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(access, secret, ""),
-		Secure: false,
+		Secure: secure,
+		Region: os.Getenv("PT_TEST_S3_REGION"),
 	})
 	if err != nil {
 		t.Fatalf("minio new: %v", err)
@@ -58,17 +69,27 @@ func TestE2EChunkUploadAndMaterializeRoundTrip(t *testing.T) {
 	defer cancel()
 	exists, _ := mc.BucketExists(ctx, bucket)
 	if !exists {
-		if err := mc.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
+		if os.Getenv("PT_TEST_S3_CREATE_BUCKET") != "1" {
+			t.Fatal("S3 bucket is absent or unreadable; set PT_TEST_S3_CREATE_BUCKET=1 only for a disposable local test server")
+		}
+		if err := mc.MakeBucket(ctx, bucket, minio.MakeBucketOptions{Region: os.Getenv("PT_TEST_S3_REGION")}); err != nil {
 			t.Fatalf("make bucket: %v", err)
 		}
 	}
 
-	// Build a deterministic ~3.5 MiB blob with some structure so we can
-	// detect any off-by-one chunking bugs (first chunk all 0x01, second
-	// all 0x02, third all 0x03, last half-chunk = random bytes).
+	// The default retains the original boundary test. Live performance runs can
+	// request a larger file without changing source or silently reusing a chunk
+	// that may already belong to another test.
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "rootfs.ext4")
 	srcSize := int64(ChunkSize)*3 + int64(ChunkSize)/2
+	if raw := strings.TrimSpace(os.Getenv("PT_TEST_S3_BENCH_MIB")); raw != "" {
+		mib, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || mib < 1 || mib > 1024 {
+			t.Fatalf("PT_TEST_S3_BENCH_MIB must be 1..1024, got %q", raw)
+		}
+		srcSize = mib << 20
+	}
 	if err := buildTestBlob(srcPath, srcSize); err != nil {
 		t.Fatalf("build test blob: %v", err)
 	}
@@ -78,52 +99,108 @@ func TestE2EChunkUploadAndMaterializeRoundTrip(t *testing.T) {
 	}
 
 	tplID := "tpl_test_" + hex.EncodeToString(randBytes(6))
-	uploader := &fakeUploader{mc: mc, bucket: bucket, prefix: "test-prefix"}
-	manifest, err := ChunkAndUpload(ctx, uploader, srcPath, tplID, UploadOptions{Parallelism: 4})
+	prefix := strings.Trim(strings.TrimSpace(os.Getenv("PT_TEST_S3_PREFIX")), "/")
+	if prefix == "" {
+		prefix = "test-prefix"
+	}
+	uploader := &fakeUploader{mc: mc, bucket: bucket, prefix: prefix}
+	l2 := liveProducerCache(t)
+	uploadStarted := time.Now()
+	manifest, err := ChunkAndUpload(ctx, uploader, srcPath, tplID, UploadOptions{
+		Parallelism:               8,
+		ProducerEncodedChunkCache: l2,
+	})
+	uploadElapsed := time.Since(uploadStarted)
 	if err != nil {
 		t.Fatalf("chunk upload: %v", err)
 	}
-	if manifest.ChunkCount != 4 {
-		t.Errorf("expected 4 chunks for %d bytes, got %d", srcSize, manifest.ChunkCount)
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for _, sha := range manifest.Chunks {
+			if err := mc.RemoveObject(cleanupCtx, bucket, ChunkKey(prefix, sha), minio.RemoveObjectOptions{}); err != nil {
+				t.Errorf("remove live-test chunk: %v", err)
+			}
+		}
+		if err := mc.RemoveObject(cleanupCtx, bucket, ManifestKey(prefix, tplID), minio.RemoveObjectOptions{}); err != nil {
+			t.Errorf("remove live-test manifest: %v", err)
+		}
+	})
+	if want := int((srcSize + ChunkSize - 1) / ChunkSize); manifest.ChunkCount != want {
+		t.Errorf("expected %d chunks for %d bytes, got %d", want, srcSize, manifest.ChunkCount)
 	}
 	if manifest.TotalSize != srcSize {
 		t.Errorf("manifest totalSize %d, want %d", manifest.TotalSize, srcSize)
 	}
+	if l2 != nil {
+		metrics := l2.Snapshot()
+		if metrics.FillsStored != uint64(manifest.ChunkCount) || metrics.FillErrors != 0 {
+			t.Fatalf("producer fill did not warm every unique live chunk before manifest use: manifest=%d metrics=%+v", manifest.ChunkCount, metrics)
+		}
+	}
 
-	// Materialize into a fresh location, with isolated chunk cache to
-	// guarantee we're pulling everything from S3.
-	tmpChunkDir := t.TempDir()
+	// Materialize into fresh L1 directories so every measured run is genuinely
+	// remote. The old test claimed isolation but never changed LocalChunkDir.
 	origChunkDir := LocalChunkDir
-	t.Cleanup(func() {
-		// Restore the package-level chunk dir on test exit. We mutate it
-		// via the override below for isolation.
-	})
-	_ = origChunkDir
-	dstRootfs := filepath.Join(tmpDir, "materialized.ext4")
-
-	// Inject a temp chunk dir by exporting an env-style override. The
-	// production code uses the package const directly; for the test we
-	// bypass that by setting up a Materializer + cleaning up afterwards.
-	// (We can't actually rebind the const at runtime, so this test asserts
-	// the round-trip via the manifest math even when the local cache is
-	// the default global dir. The verification below catches any data
-	// mismatch regardless.)
-	_ = tmpChunkDir
-	m := NewMaterializer(mc, bucket, "test-prefix")
-	manKey := ManifestKey("test-prefix", tplID)
-	if err := m.Materialize(ctx, tplID, manKey, dstRootfs, srcSize); err != nil {
-		t.Fatalf("materialize: %v", err)
+	t.Cleanup(func() { LocalChunkDir = origChunkDir })
+	manKey := ManifestKey(prefix, tplID)
+	repetitions := 1
+	if raw := strings.TrimSpace(os.Getenv("PT_TEST_S3_BENCH_REPETITIONS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 50 {
+			t.Fatalf("PT_TEST_S3_BENCH_REPETITIONS must be 1..50, got %q", raw)
+		}
+		repetitions = parsed
+	}
+	materialize := func(label string, cache EncodedChunkCache, iteration int) time.Duration {
+		t.Helper()
+		LocalChunkDir = t.TempDir()
+		dstRootfs := filepath.Join(tmpDir, label+"-"+strconv.Itoa(iteration)+".ext4")
+		m := NewMaterializerWithOptions(mc, bucket, prefix, MaterializerOptions{
+			Parallelism:              64,
+			EncodedChunkCache:        cache,
+			EncodedChunkCacheTimeout: time.Second,
+		})
+		started := time.Now()
+		if err := m.Materialize(ctx, tplID, manKey, dstRootfs, srcSize); err != nil {
+			t.Fatalf("%s materialize %d: %v", label, iteration, err)
+		}
+		elapsed := time.Since(started)
+		dstSha, err := SHA256File(dstRootfs)
+		if err != nil {
+			t.Fatalf("sha of %s destination: %v", label, err)
+		}
+		if dstSha != srcSha {
+			t.Fatalf("%s materialized rootfs sha mismatch:\n  src=%s\n  dst=%s", label, srcSha, dstSha)
+		}
+		return elapsed
 	}
 
-	dstSha, err := SHA256File(dstRootfs)
-	if err != nil {
-		t.Fatalf("sha of dst: %v", err)
+	s3Durations := make([]time.Duration, repetitions)
+	for i := range s3Durations {
+		s3Durations[i] = materialize("s3", nil, i)
 	}
-	if dstSha != srcSha {
-		t.Fatalf("materialized rootfs sha mismatch:\n  src=%s\n  dst=%s", srcSha, dstSha)
+	l2Durations := make([]time.Duration, 0, repetitions)
+	var l2Metrics regionalcache.Metrics
+	if l2 != nil {
+		for i := 0; i < repetitions; i++ {
+			l2Durations = append(l2Durations, materialize("l2", l2, i))
+		}
+		l2Metrics = l2.Snapshot()
+		if os.Getenv("PT_TEST_CACHE_REQUIRE_ALL_HITS") == "1" && l2Metrics.Hits < uint64(manifest.ChunkCount*repetitions) {
+			t.Fatalf("L2 materialize did not hit every chunk: metrics=%+v", l2Metrics)
+		}
 	}
+	t.Logf("LIVE_CAS bytes=%d chunks=%d upload=%s s3=%s l2=%s l2_metrics=%+v", srcSize, manifest.ChunkCount,
+		uploadElapsed, durationSummary(s3Durations), durationSummary(l2Durations), l2Metrics)
 
 	// Second materialize must short-circuit (file already present).
+	LocalChunkDir = t.TempDir()
+	dstRootfs := filepath.Join(tmpDir, "short-circuit.ext4")
+	m := NewMaterializer(mc, bucket, prefix)
+	if err := m.Materialize(ctx, tplID, manKey, dstRootfs, srcSize); err != nil {
+		t.Fatalf("short-circuit primer: %v", err)
+	}
 	tBefore := time.Now()
 	if err := m.Materialize(ctx, tplID, manKey, dstRootfs, srcSize); err != nil {
 		t.Fatalf("materialize 2nd: %v", err)
@@ -133,42 +210,94 @@ func TestE2EChunkUploadAndMaterializeRoundTrip(t *testing.T) {
 	}
 }
 
-// buildTestBlob writes a deterministic blob to path with the requested
-// size. Structure: chunk 0 = repeating 0x01, chunk 1 = repeating 0x02,
-// chunk 2 = repeating 0x03, chunk 3 (tail, half chunk) = pseudorandom.
-// Verifies offsets + tail-chunk handling in one shot.
+func liveProducerCache(t *testing.T) *regionalcache.Client {
+	t.Helper()
+	configPath := strings.TrimSpace(os.Getenv("PT_TEST_CACHE_CONFIG_FILE"))
+	endpoint := strings.TrimSpace(os.Getenv("PT_TEST_CACHE_ENDPOINT"))
+	if configPath == "" && endpoint == "" {
+		return nil
+	}
+	if configPath == "" || endpoint == "" {
+		t.Fatal("PT_TEST_CACHE_CONFIG_FILE and PT_TEST_CACHE_ENDPOINT must be supplied together")
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Endpoints []regionalcache.Endpoint `json:"endpoints"`
+		Grant     string                   `json:"grant"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	selected := cfg.Endpoints
+	if endpoint != "all" {
+		selected = nil
+		for _, candidate := range cfg.Endpoints {
+			if candidate.URL == endpoint {
+				selected = append(selected, candidate)
+				break
+			}
+		}
+	}
+	if len(selected) == 0 || cfg.Grant == "" {
+		t.Fatalf("live cache endpoint %q or signed grant is absent", endpoint)
+	}
+	hostID := strings.TrimSpace(os.Getenv("PT_TEST_CACHE_HOST_ID"))
+	if hostID == "" {
+		hostID = "host_allen_pr650_live"
+	}
+	client, err := regionalcache.NewClient(regionalcache.Config{
+		Endpoints:      selected,
+		BearerToken:    cfg.Grant,
+		HostID:         hostID,
+		RequestTimeout: 200 * time.Millisecond,
+		FillTimeout:    2 * time.Second,
+		SlowThreshold:  100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetVerifier(DecodeVerifyEncodedChunk)
+	t.Cleanup(client.Close)
+	return client
+}
+
+func durationSummary(samples []time.Duration) string {
+	if len(samples) == 0 {
+		return "disabled"
+	}
+	sorted := append([]time.Duration(nil), samples...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	percentile := func(p float64) time.Duration {
+		return sorted[int(float64(len(sorted)-1)*p+0.5)]
+	}
+	return "p50=" + percentile(.50).String() + " p95=" + percentile(.95).String() + " p99=" + percentile(.99).String()
+}
+
+// buildTestBlob writes unique random chunks so a real-bucket run can safely
+// remove every exact object it created without risking a pre-existing shared
+// chunk. The requested size still exercises full and tail-chunk boundaries.
 func buildTestBlob(path string, size int64) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	written := int64(0)
-	for chunkIdx := 0; written < size; chunkIdx++ {
-		var b [ChunkSize]byte
-		if chunkIdx < 3 {
-			for i := range b {
-				b[i] = byte(chunkIdx + 1)
-			}
-			_, err = f.Write(b[:])
-		} else {
-			tail := size - written
-			rnd := make([]byte, tail)
-			// Deterministic "random" via sha256 expansion — avoids
-			// flaky tests while still being non-trivial bytes.
-			seed := sha256.Sum256([]byte("cas-test-seed"))
-			for i := range rnd {
-				rnd[i] = seed[i%32] ^ byte(i)
-			}
-			_, err = f.Write(rnd)
+	for written := int64(0); written < size; {
+		n := int64(ChunkSize)
+		if remaining := size - written; remaining < n {
+			n = remaining
 		}
-		if err != nil {
+		chunk := make([]byte, int(n))
+		if _, err := rand.Read(chunk); err != nil {
 			return err
 		}
-		written += ChunkSize
-		if written > size {
-			written = size
+		if _, err := f.Write(chunk); err != nil {
+			return err
 		}
+		written += n
 	}
 	return nil
 }

@@ -28,6 +28,7 @@
 package l2iso
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -41,6 +42,25 @@ const (
 	BridgeTable = "pt_l2_v1"
 	SetTapIP    = "tap_ip"
 	SetTapMAC   = "tap_mac"
+	// SetPeerPairs / SetPeerIPs are the ONLY way guest-to-guest traffic is ever
+	// permitted, and they are EMPTY unless the control plane explicitly seeds
+	// them. An empty set is byte-for-byte today's behaviour: the two drops below
+	// are unchanged and still catch everything.
+	//
+	// Membership is an explicit ORDERED PAIR of interfaces (and of addresses, on
+	// the routed side), both directions seeded separately. There is deliberately
+	// no "same tenant" predicate in the datapath — the agent cannot know an org,
+	// and a wildcard here would be a cross-tenant hole. The CP decides who may
+	// pair and writes elements, exactly as it does for tap_ip / tap_mac.
+	//
+	// Why this exists: a cell runtime (runtimes.ts) acknowledges a durable write
+	// once every follower holds the segment on disk. Co-locating both followers
+	// in ONE microVM makes them share a failure domain — measured on dev, killing
+	// that VM lost 37.2% of ACKNOWLEDGED writes (1070 of 2874). Peering across
+	// microVMs is the only arrangement that is both fast and durable. See
+	// infra/celld/PEERING.md for the measurements and the rollout steps.
+	SetPeerPairs = "peer_pairs"
+	SetPeerIPs   = "peer_ips"
 	// NOT "fwd": that is a reserved word in the nft parser (it is the verdict
 	// keyword used by `fwd to <dev>`), so `add chain bridge pt_l2_v1 fwd {...}`
 	// fails with "unexpected fwd, expecting string or last" and the WHOLE
@@ -84,9 +104,14 @@ const (
 const (
 	CounterXtenant       = "c_xtenant"
 	CounterXtenantRouted = "c_xtenant_routed"
-	CounterSpoofIP       = "c_spoof_ip"
-	CounterSpoofARP      = "c_spoof_arp"
-	CounterSpoofMAC      = "c_spoof_mac"
+	// CounterPeer / CounterPeerRouted make an allowed pair auditable: c_peer
+	// rising while c_xtenant stays flat is exactly what a healthy peering looks
+	// like, and a nonzero c_peer on a host that should have no pairs is a bug.
+	CounterPeer       = "c_peer"
+	CounterPeerRouted = "c_peer_routed"
+	CounterSpoofIP    = "c_spoof_ip"
+	CounterSpoofARP   = "c_spoof_arp"
+	CounterSpoofMAC   = "c_spoof_mac"
 )
 
 // Mode selects how the ANTI-SPOOF rules behave. The two cross-tenant drops are
@@ -145,7 +170,8 @@ func L2Ruleset() string {
 	p("add table bridge %s", BridgeTable)
 	p("add set bridge %s %s { type ifname . ipv4_addr ; }", BridgeTable, SetTapIP)
 	p("add set bridge %s %s { type ifname . ether_addr ; }", BridgeTable, SetTapMAC)
-	for _, c := range []string{CounterXtenant, CounterSpoofIP, CounterSpoofARP, CounterSpoofMAC} {
+	p("add set bridge %s %s { type ifname . ifname ; }", BridgeTable, SetPeerPairs)
+	for _, c := range []string{CounterXtenant, CounterPeer, CounterSpoofIP, CounterSpoofARP, CounterSpoofMAC} {
 		p("add counter bridge %s %s", BridgeTable, c)
 	}
 	p("add chain bridge %s %s { type filter hook prerouting priority %d ; policy accept ; }",
@@ -153,6 +179,11 @@ func L2Ruleset() string {
 	p("add chain bridge %s %s { type filter hook forward priority %d ; policy accept ; }",
 		BridgeTable, FwdChain, FwdPriority)
 	p("flush chain bridge %s %s", BridgeTable, FwdChain)
+	// ORDER IS THE MECHANISM. nft evaluates in order and the chain policy is
+	// accept, so this allow must precede the drop; with the set empty it matches
+	// nothing and the drop below is reached for every frame, as today.
+	p("add rule bridge %s %s iifname . oifname @%s counter name %s accept",
+		BridgeTable, FwdChain, SetPeerPairs, CounterPeer)
 	p("add rule bridge %s %s iifname %q oifname %q counter name %s drop",
 		BridgeTable, FwdChain, TapPrefix, TapPrefix, CounterXtenant)
 	return b.String()
@@ -165,10 +196,15 @@ func L3Ruleset() string {
 	var b strings.Builder
 	p := func(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
 	p("add table inet %s", FilterTable)
+	p("add set inet %s %s { type ipv4_addr . ipv4_addr ; }", FilterTable, SetPeerIPs)
 	p("add counter inet %s %s", FilterTable, CounterXtenantRouted)
+	p("add counter inet %s %s", FilterTable, CounterPeerRouted)
 	p("add chain inet %s %s { type filter hook forward priority %d ; policy accept ; }",
 		FilterTable, XtenantChain, XtenantPriority)
 	p("flush chain inet %s %s", FilterTable, XtenantChain)
+	// Same ordering rule as the bridge layer, and the same empty-set default.
+	p("add rule inet %s %s ip saddr . ip daddr @%s counter name %s accept",
+		FilterTable, XtenantChain, SetPeerIPs, CounterPeerRouted)
 	p("add rule inet %s %s iifname %q oifname %q counter name %s drop",
 		FilterTable, XtenantChain, BridgeIface, BridgeIface, CounterXtenantRouted)
 	return b.String()
@@ -359,6 +395,21 @@ func (d *Doc) Elements(set string) []Elem {
 	return out
 }
 
+// PeerElements reads an ordered-pair set as PeerElems. Both peer sets are
+// two-field concatenations (ifname . ifname, ipv4_addr . ipv4_addr), so the
+// generic element parser already handles them; this only renames the halves,
+// because in a peer set neither side is a "value" belonging to the other —
+// they are two symmetric endpoints, and calling one of them Tap would invite
+// exactly the wrong reading at the call site.
+func (d *Doc) PeerElements(set string) []PeerElem {
+	raw := d.Elements(set)
+	out := make([]PeerElem, 0, len(raw))
+	for _, e := range raw {
+		out = append(out, PeerElem{A: e.Tap, B: e.Val})
+	}
+	return out
+}
+
 func parseElem(raw json.RawMessage) (Elem, bool) {
 	var concat struct {
 		Concat []string `json:"concat"`
@@ -413,6 +464,46 @@ func (d *Doc) hasDropRule(chain string) bool {
 	return false
 }
 
+// hasSetAcceptBeforeDrop reports whether CHAIN holds a rule that matches
+// against @SET and accepts, with no drop ahead of it. Rule ORDER is the whole
+// guarantee: a peer accept that sits after the cross-tenant drop is dead code,
+// which is exactly what a bare `add rule` onto an old chain would produce.
+// The install scripts flush the chain before re-adding both rules for that
+// reason, and this check is what makes them run on a host whose ruleset
+// predates peering — dev on 2026-09-04 passed every other check with
+// `add element … peer_pairs` failing "No such file or directory" for hours.
+func (d *Doc) hasSetAcceptBeforeDrop(chain, set string) bool {
+	ref := []byte(`"@` + set + `"`)
+	for _, it := range d.Nftables {
+		if it.Rule == nil || it.Rule.Chain != chain {
+			continue
+		}
+		refersToSet, accepts, drops := false, false, false
+		for _, e := range it.Rule.Expr {
+			if bytes.Contains(e, ref) {
+				refersToSet = true
+			}
+			var m map[string]json.RawMessage
+			if json.Unmarshal(e, &m) != nil {
+				continue
+			}
+			if _, ok := m["accept"]; ok {
+				accepts = true
+			}
+			if _, ok := m["drop"]; ok {
+				drops = true
+			}
+		}
+		if refersToSet && accepts {
+			return true
+		}
+		if drops {
+			return false
+		}
+	}
+	return false
+}
+
 // RuleCount returns how many rules a chain holds.
 func (d *Doc) RuleCount(chain string) int {
 	n := 0
@@ -435,6 +526,7 @@ func VerifyL2(d *Doc) error {
 	}{
 		{SetTapIP, []string{"ifname", "ipv4_addr"}},
 		{SetTapMAC, []string{"ifname", "ether_addr"}},
+		{SetPeerPairs, []string{"ifname", "ifname"}},
 	} {
 		got, ok := d.setKeyType(s.name)
 		if !ok {
@@ -463,6 +555,9 @@ func VerifyL2(d *Doc) error {
 	if !d.hasDropRule(FwdChain) {
 		return fmt.Errorf("chain bridge %s %s has no cross-tenant drop", BridgeTable, FwdChain)
 	}
+	if !d.hasSetAcceptBeforeDrop(FwdChain, SetPeerPairs) {
+		return fmt.Errorf("chain bridge %s %s has no @%s accept ahead of the drop (ruleset predates peering)", BridgeTable, FwdChain, SetPeerPairs)
+	}
 	return nil
 }
 
@@ -477,6 +572,14 @@ func VerifyL3(d *Doc) error {
 	}
 	if !d.hasDropRule(XtenantChain) {
 		return fmt.Errorf("chain inet %s %s has no routed cross-tenant drop", FilterTable, XtenantChain)
+	}
+	if got, ok := d.setKeyType(SetPeerIPs); !ok {
+		return fmt.Errorf("set inet %s %s missing", FilterTable, SetPeerIPs)
+	} else if want := []string{"ipv4_addr", "ipv4_addr"}; !equalStrings(got, want) {
+		return fmt.Errorf("set inet %s %s has key type %v, want %v", FilterTable, SetPeerIPs, got, want)
+	}
+	if !d.hasSetAcceptBeforeDrop(XtenantChain, SetPeerIPs) {
+		return fmt.Errorf("chain inet %s %s has no @%s accept ahead of the drop (ruleset predates peering)", FilterTable, XtenantChain, SetPeerIPs)
 	}
 	return nil
 }
@@ -494,6 +597,7 @@ func NeedsRebuild(d *Doc) bool {
 	}{
 		{SetTapIP, []string{"ifname", "ipv4_addr"}},
 		{SetTapMAC, []string{"ifname", "ether_addr"}},
+		{SetPeerPairs, []string{"ifname", "ifname"}},
 	} {
 		if got, ok := d.setKeyType(s.name); ok && !equalStrings(got, s.want) {
 			return true
@@ -642,4 +746,153 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// Peer-pair reconciliation (infra/celld/PEERING.md)
+// ---------------------------------------------------------------------------
+
+// PeerGroup is one set of sandboxes the CONTROL PLANE has decided may talk to
+// each other — in practice the cell runners of a single org on this host.
+//
+// The agent deliberately does not compute membership. It cannot see an org, a
+// runtime or a sandbox state, and inferring any of those from a TAP name would
+// be exactly the cross-tenant hole this package exists to close. The CP sends
+// groups; the agent only turns them into elements and withdraws what is no
+// longer sent.
+type PeerGroup struct {
+	// ID is opaque and used only for logging.
+	ID      string
+	Members []Binding
+}
+
+// PeerPlan is the work needed to make the peer sets agree with the CP's groups.
+type PeerPlan struct {
+	AddPairs []PeerElem // bridge peer_pairs: ifname . ifname
+	DelPairs []PeerElem
+	AddIPs   []PeerElem // inet peer_ips: ipv4_addr . ipv4_addr
+	DelIPs   []PeerElem
+}
+
+// PeerElem is one ordered pair. Both directions are separate elements, because
+// nft concatenations are ordered and a reply is a distinct forward decision.
+type PeerElem struct{ A, B string }
+
+// Empty reports whether the plan changes nothing.
+func (p PeerPlan) Empty() bool {
+	return len(p.AddPairs)+len(p.DelPairs)+len(p.AddIPs)+len(p.DelIPs) == 0
+}
+
+// AddPeerPairArgs / DelPeerPairArgs build the bridge-family element argv.
+func AddPeerPairArgs(e PeerElem) []string {
+	return []string{"add", "element", "bridge", BridgeTable, SetPeerPairs,
+		fmt.Sprintf("{ %q . %q }", e.A, e.B)}
+}
+func DelPeerPairArgs(e PeerElem) []string {
+	return []string{"delete", "element", "bridge", BridgeTable, SetPeerPairs,
+		fmt.Sprintf("{ %q . %q }", e.A, e.B)}
+}
+
+// AddPeerIPArgs / DelPeerIPArgs build the routed-layer element argv.
+func AddPeerIPArgs(e PeerElem) []string {
+	return []string{"add", "element", "inet", FilterTable, SetPeerIPs,
+		fmt.Sprintf("{ %s . %s }", e.A, e.B)}
+}
+func DelPeerIPArgs(e PeerElem) []string {
+	return []string{"delete", "element", "inet", FilterTable, SetPeerIPs,
+		fmt.Sprintf("{ %s . %s }", e.A, e.B)}
+}
+
+// DesiredPeerElems expands groups into the ordered pairs they authorise.
+//
+// Rules, all of them load-bearing:
+//   - only members of the SAME group are paired; groups never cross
+//   - both directions, as separate elements
+//   - never a self-pair: a TAP talking to itself is not a thing, and emitting
+//     one would put a wildcard-looking element in an allowlist
+//   - a member missing its TAP (bridge layer) or IP (routed layer) is skipped
+//     for that layer rather than guessed at
+//   - a group of fewer than two usable members authorises nothing
+//
+// Output is sorted so a plan is deterministic and diffable.
+func DesiredPeerElems(groups []PeerGroup) (pairs []PeerElem, ips []PeerElem) {
+	seenPair := map[PeerElem]bool{}
+	seenIP := map[PeerElem]bool{}
+	for _, g := range groups {
+		taps := make([]string, 0, len(g.Members))
+		addrs := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
+			if m.Tap != "" {
+				taps = append(taps, m.Tap)
+			}
+			if m.IP != "" {
+				addrs = append(addrs, m.IP)
+			}
+		}
+		emit := func(vals []string, seen map[PeerElem]bool, out *[]PeerElem) {
+			for _, a := range vals {
+				for _, b := range vals {
+					if a == b { // no self-pair
+						continue
+					}
+					e := PeerElem{A: a, B: b}
+					if seen[e] {
+						continue
+					}
+					seen[e] = true
+					*out = append(*out, e)
+				}
+			}
+		}
+		emit(taps, seenPair, &pairs)
+		emit(addrs, seenIP, &ips)
+	}
+	sortPeerElems(pairs)
+	sortPeerElems(ips)
+	return pairs, ips
+}
+
+func sortPeerElems(v []PeerElem) {
+	sort.Slice(v, func(i, j int) bool {
+		if v[i].A != v[j].A {
+			return v[i].A < v[j].A
+		}
+		return v[i].B < v[j].B
+	})
+}
+
+// ReconcilePeers computes the element deltas for both peer sets.
+//
+// AUTHORITATIVE, and fail-CLOSED in the direction that matters: any element the
+// CP no longer authorises is DELETED, including every element when the CP sends
+// no groups at all. There is no "leave it if we are unsure" branch here, and
+// that asymmetry is deliberate — the anti-spoof reconciler tolerates an unknown
+// TAP because deleting one would blackhole a live guest, whereas a stale peer
+// element does the opposite: it keeps a hole open after the CP has closed it.
+func ReconcilePeers(groups []PeerGroup, actualPairs, actualIPs []PeerElem) PeerPlan {
+	wantPairs, wantIPs := DesiredPeerElems(groups)
+	var p PeerPlan
+	diff := func(want, actual []PeerElem, add, del *[]PeerElem) {
+		w := make(map[PeerElem]bool, len(want))
+		for _, e := range want {
+			w[e] = true
+		}
+		have := make(map[PeerElem]bool, len(actual))
+		for _, e := range actual {
+			have[e] = true
+			if !w[e] {
+				*del = append(*del, e)
+			}
+		}
+		for _, e := range want {
+			if !have[e] {
+				*add = append(*add, e)
+			}
+		}
+		sortPeerElems(*add)
+		sortPeerElems(*del)
+	}
+	diff(wantPairs, actualPairs, &p.AddPairs, &p.DelPairs)
+	diff(wantIPs, actualIPs, &p.AddIPs, &p.DelIPs)
+	return p
 }
