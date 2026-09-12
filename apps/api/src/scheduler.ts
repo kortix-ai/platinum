@@ -148,6 +148,52 @@ export const hostHealthGate = () => sql`
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 
+/**
+ * WHY the fleet had nothing to offer.
+ *
+ * `{"error":"no capacity"}` is the only thing a caller ever sees when every
+ * host is excluded, and it is actively misleading for the exclusions that are
+ * not about capacity at all. A host cordoned `edge_down` — or one this control
+ * plane cannot reach on :18048 — is healthy, idle, and invisible: the create
+ * reads as a resource shortage and an operator goes looking for a bigger
+ * machine. Measured on the two-host rig, where one fully healthy host was
+ * unschedulable for a whole campaign and the refusal never once said so.
+ *
+ * Classification order matches hostHealthGate's predicates so the answer is the
+ * FIRST reason that gate would have refused on. Deliberately bounded and
+ * best-effort: this runs only on the refusal path and must never turn a 503
+ * into a 500.
+ */
+export type PlacementExclusion = { host_id: string; reason: string };
+
+export async function placementExclusions(
+  region?: string | null, dbOrTx: DBOrTx = db,
+): Promise<PlacementExclusion[]> {
+  const dcs = region ? resolveRegionToDatacenters(region) : null;
+  const rows = await dbOrTx.execute(sql`
+    SELECT id AS host_id,
+           CASE
+             WHEN COALESCE(metadata->>'cordoned', '') = 'true'
+               THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
+             WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
+             WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
+             WHEN COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                              / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
+               THEN 'disk_saturated'
+             WHEN COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
+             ELSE NULL
+           END AS reason
+      FROM ${hosts}
+     WHERE state = 'ready'
+       AND ${dcs && dcs.length ? sql`region = ANY(${dcs})` : sql`TRUE`}
+     LIMIT 64
+  `).catch(() => []);
+  return ((rows ?? []) as Array<{ host_id: string; reason: string | null }>)
+    .filter((r) => Boolean(r.reason))
+    .map((r) => ({ host_id: r.host_id, reason: r.reason as string }));
+}
+
 // Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
 // runtimes.ts — both answer the same question, so the default lives in exactly
 // one place (DEFAULT_RUNNER_KINDS) and this reads it rather than restating it.
