@@ -4,11 +4,27 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// juicefsSyncFSOpenError preserves the only errno sandbox-delete may use to
+// select its separately-proven ghost-export path. Callers other than that path
+// continue to receive the same public error text.
+type juicefsSyncFSOpenError struct{ err error }
+
+func (e *juicefsSyncFSOpenError) Error() string {
+	return "JuiceFS export cannot be opened for host flush"
+}
+func (e *juicefsSyncFSOpenError) Unwrap() error { return e.err }
+
+func juicefsSyncFSOpenENOENT(err error) bool {
+	var openErr *juicefsSyncFSOpenError
+	return errors.As(err, &openErr) && errors.Is(openErr.err, unix.ENOENT)
+}
 
 // juicefsSyncFSNative is the actual second, host-side write barrier. A guest
 // sync reaches its virtio-fs client, but it is not proof that the pinned host
@@ -16,7 +32,7 @@ import (
 var juicefsSyncFSNative = func(path string) error {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return errors.New("JuiceFS export cannot be opened for host flush")
+		return &juicefsSyncFSOpenError{err: fmt.Errorf("open export: %w", err)}
 	}
 	defer unix.Close(fd)
 	if err := unix.Syncfs(fd); err != nil {

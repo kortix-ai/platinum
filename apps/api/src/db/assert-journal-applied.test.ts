@@ -7,6 +7,8 @@
 // #660's 0047 carries when 1786712920522, and #663's 0048 carries 1786712921522.
 import { test, expect } from 'bun:test';
 import { unapplied, type Entry, type LedgerRow } from './assert-journal-applied';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const W46 = 1786712919522; // 0046_hard_delete_ledger — prod ledger max, read 2026-08-14
 const W47 = 1786712920522; // 0047_refuse_sandbox_truncate, PR #660
@@ -14,6 +16,15 @@ const W48 = 1786712921522; // 0048_heal_failed_start_voided_stop_snaps, PR #663
 
 const e = (tag: string, when: number): Entry => ({ tag, when, hash: `h_${tag}` });
 const applied = (...es: Entry[]): LedgerRow[] => es.map((x) => ({ hash: x.hash, created_at: x.when }));
+
+test('unmerged journal entries are strictly ordered after 0069 and not future-dated', () => {
+  const journal = JSON.parse(readFileSync(join(import.meta.dir, '../../drizzle/migrations/meta/_journal.json'), 'utf8'));
+  const entries = journal.entries as { idx: number; when: number }[];
+  const prior = entries.find((entry) => entry.idx === 69)!.when;
+  const unmerged = entries.filter((entry) => entry.idx >= 70);
+  expect(unmerged.every((entry, i) => entry.when > (i === 0 ? prior : unmerged[i - 1].when))).toBe(true);
+  expect(Math.max(...unmerged.map((entry) => entry.when))).toBeLessThanOrEqual(Date.now());
+});
 
 test('every entry in the ledger: nothing reported', () => {
   const es = [e('0046', W46), e('0047', W47), e('0048', W48)];

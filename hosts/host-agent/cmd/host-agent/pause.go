@@ -763,6 +763,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// attach; any pause/snapshot failure below reattaches before returning.
 	sharedVolumeSnapshotMu.Lock()
 	snapshotVolumeFenceHeld := true
+	// JuiceFS attachments first: they are a separate registry and, unlike the
+	// object-FUSE mounts below, were never taken out of the guest before the
+	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
+	if err := quiesceJuiceFSVolumesForPause(sandboxID, v); err != nil {
+		sharedVolumeSnapshotMu.Unlock()
+		return err
+	}
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
 		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
@@ -1281,6 +1288,11 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return "", err
+	}
+	defer leaveAdmission()
 	resumeStartedAt := time.Now()
 	// FENCE FIRST, before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live

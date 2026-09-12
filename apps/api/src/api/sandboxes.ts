@@ -36,7 +36,7 @@ import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } fro
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct, hostRamRefusePct,
+  hostCpuRefusePct, hostRamRefusePct, placementExclusions,
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -3508,7 +3508,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (outcome.kind === 'no_capacity') {
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
-      return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
+      // Say which ready hosts were skipped and why. "no capacity" is the same
+      // answer whether the fleet is full or a healthy host is cordoned, and the
+      // second case sends an operator looking for a resource problem that does
+      // not exist. Best-effort and bounded; never blocks the refusal.
+      const excluded = await placementExclusions(effectiveRegion).catch(() => []);
+      return c.json({
+        error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId,
+        ...(excluded.length ? { excluded_hosts: excluded } : {}),
+      }, 503);
     }
 
     // cold-boot post-tx side effects

@@ -471,6 +471,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // storage endpoint, bucket, physical prefix, project ID, or secret is
         // read by or returned from the control plane.
         storage_identity_hash: storageIdentityHash,
+        // The host's own mount fingerprint, beside the expected one below.
+        //
+        // WHY IT IS RETURNED. `compatibility: 'mismatched'` used to be the end
+        // of the trail: an operator learned THAT a host disagreed and nothing
+        // more. The host does not log it either — a host whose configuration is
+        // valid and self-consistent but different believes it is perfectly
+        // healthy and says nothing — so the only remaining move was to read
+        // juicefsConfigFingerprint in Go and diff env by hand across the fleet.
+        // Meanwhile the host is silently unschedulable for shared volumes.
+        //
+        // Non-secret by construction, which is the point of the design: the
+        // metadata URL is reduced to a digest of a REBUILT identity with the
+        // password excluded, and every other framed field is a filesystem name,
+        // a UUID, an endpoint, a region, a bucket, a prefix, a mount root, a
+        // cache size or a CA digest. Super-admin only, like the rest of this
+        // route.
+        juicefs_config_fingerprint: typeof host.juicefs_config_fingerprint === 'string' ? host.juicefs_config_fingerprint : null,
         compatibility, metrics_age_s: metricsAgeS, metrics,
       };
     });
@@ -588,6 +605,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
       object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
       expected_fingerprint_recorded: Boolean(expectedFingerprint),
+      // The value each host's own fingerprint above is compared against: what
+      // the host that formatted this filesystem recorded at bootstrap. A
+      // boolean alone cannot be diffed against anything.
+      expected_config_fingerprint: expectedFingerprint ?? null,
       hosts: hostProjection,
       summary,
       uncertain_operations: uncertain,

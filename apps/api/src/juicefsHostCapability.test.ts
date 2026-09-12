@@ -48,5 +48,6 @@ test('JuiceFS hosts fail closed on stale/rolled-back/mismatched capabilities', (
   expect(hostSupportsJuicefs({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: '0'.repeat(64) }, full)).toBe(false);
   expect(hostSupportsJuicefs(undefined, full)).toBe(false);
   expect(hostSupportsJuicefsSnapshots({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: full, juicefsSnapshotV: JUICEFS_SNAPSHOT_WIRE_VERSION }, full)).toBe(true);
+  expect(hostSupportsJuicefsSnapshots({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: full, juicefsSnapshotV: 1 }, full)).toBe(false);
   expect(hostSupportsJuicefsGit({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: full, juicefsGitV: JUICEFS_GIT_WIRE_VERSION }, full)).toBe(true);
 });

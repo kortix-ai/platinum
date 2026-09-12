@@ -196,10 +196,20 @@ dbTest('the per-minute creation window refuses the next create', async () => {
   await expect(createVolume(orgId, 1)).rejects.toMatchObject({ code: 'local_volume_create_rate_minute' });
 });
 
-dbTest('a zero rate means disabled, never unlimited', async () => {
+dbTest('a zero rate means refused, never unlimited — and it says rate, not disabled', async () => {
   const orgId = await freshOrg('t3', { localVolumeCreatePerMinute: 0 });
   await makeCapableHost();
-  await expect(createVolume(orgId, 1)).rejects.toMatchObject({ code: 'local_volume_create_rate_minute' });
+  // `free` ships 0/minute, so this is the refusal most callers actually meet.
+  // It used to answer "volume create is disabled for this organization", which
+  // names the FEATURE GATE (localVolumeAllowCreate / the product grant) rather
+  // than the window budget — so a caller stopped retrying and asked for a
+  // feature that was already on, while the number that needed raising went
+  // unmentioned.
+  const refusal = await createVolume(orgId, 1).then(() => null, (e) => e);
+  expect(refusal).toMatchObject({ code: 'local_volume_create_rate_minute' });
+  expect(refusal.message).toContain('rate limit');
+  expect(refusal.message).toContain('0 per 1 minute');
+  expect(refusal.message).not.toContain('is disabled for this organization');
 });
 
 // ── host capacity ───────────────────────────────────────────────────────────

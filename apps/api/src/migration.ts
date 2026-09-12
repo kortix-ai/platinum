@@ -19,6 +19,7 @@ import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
 import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
@@ -573,10 +574,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // booting a sandbox whose credential transform cannot be enforced.
   const requiredNow = await requiredSecretPolicyVForSandbox(sandboxId);
   const [targetNow] = await db.select({ secretPolicyV: hosts.secretPolicyV })
-    .from(hosts).where(eq(hosts.id, tgt.id)).limit(1);
+    .from(hosts).where(and(eq(hosts.id, tgt.id), juicefsRecoveryMaintenanceHostGate(hosts.id))).limit(1);
   if (Number(targetNow?.secretPolicyV ?? 0) < requiredNow) {
     throw new Error(
-      `target host ${tgt.id} lost required secrets capability during migration `
+      `target host ${tgt.id} is unavailable for migration because it lost required secrets capability or entered recovery maintenance `
       + `(requires secret_policy_v >= ${requiredNow}, advertises ${targetNow?.secretPolicyV ?? 0})`,
     );
   }

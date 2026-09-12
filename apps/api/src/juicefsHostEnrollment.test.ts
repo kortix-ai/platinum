@@ -29,5 +29,5 @@ test('join dispatch only targets a fresh matching bootstrap carrier or an alread
   expect(body).toContain('hostSupportsJuicefsBootstrap(host, bootstrap.bootstrapConfigFingerprint)');
   expect(body).toContain('if (!mounted && !carrier) return;');
   expect(body).toContain('if (mounted) {');
-  expect(body).toContain("state: 'succeeded', commandId: null");
+  expect(body).toContain("if (enrollment.state === 'dispatched' && enrollment.commandId) return;");
 });

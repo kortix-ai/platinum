@@ -35,6 +35,6 @@ test('the same rule guards heartbeat, vsock-cert and capability routes — not j
 });
 
 test("a host credential acting as ITSELF passes the guard — the request goes on to body validation (400 for garbage), not 403", async () => {
-  const res = await post(appAs('host_A'), '/h/host_A/heartbeat', { vms: 'not-an-array' });
+  const res = await post(appAs('host_A'), '/h/host_A/heartbeat', { ownedSandboxes: 'not-an-array' });
   expect(res.status).toBe(400);
 });

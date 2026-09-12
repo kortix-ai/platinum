@@ -23,6 +23,23 @@ The Shared Volumes created in this guide are not suitable for databases, SQLite,
 
 [Sandbox snapshots and backups](snapshots.md) do not include volume contents. Use [volume snapshots](#volume-snapshots) to save volume data.
 
+### File locking does not work between sandboxes
+
+`flock(2)` and `fcntl(F_SETLKW)` succeed inside a sandbox, and two sandboxes
+holding a lock on the same file will **both** believe they hold it. The locks
+are real on the filesystem itself — taken on a host they serialise correctly,
+including between hosts — but they are not carried across the boundary where
+the volume is re-exported into the sandbox, and each sandbox has its own
+exporter. Nothing reports an error; the second lock is simply granted.
+
+That makes locking worse than an unsupported feature: it looks like it works.
+Use something that is genuinely shared instead — atomic `rename(2)`, exclusive
+`O_EXCL` creation, or a lock held outside the sandboxes.
+
+Concurrent appends are a separate question and are not affected: two sandboxes
+appending to one file with `O_APPEND` were measured losing no lines. Overlapping
+writes to the same byte range are still not merged.
+
 ## Create a volume
 
 Choose a name and a volume type. Volume names must be unique within your organization, regardless of capitalization.

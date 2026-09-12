@@ -234,9 +234,9 @@ async function reconcileEdgeHealth(
 //
 // Any HTTP status counts as alive: the edge answers 404 for an unrouted Host
 // header, which is a healthy answer. Only a connection failure/timeout is dead.
-async function probeHostEdge(publicIp: string, timeoutMs = 4000): Promise<boolean> {
+async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolean> {
   try {
-    const res = await fetch(`http://${publicIp}/`, {
+    const res = await fetch(`http://${address}/`, {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
@@ -246,6 +246,35 @@ async function probeHostEdge(publicIp: string, timeoutMs = 4000): Promise<boolea
   } catch {
     return false;
   }
+}
+
+/**
+ * Which addresses count as "the edge answered", and why there are two.
+ *
+ * This probe only ever tried public_ip, while the :18048 probe next to it
+ * PREFERS internal_ip precisely because the public address is not always a path
+ * the control plane has (probeHostProxy in invmAgent.ts). So a host whose edge
+ * process was perfectly healthy, but that this control plane reaches over a
+ * private/tailnet path, failed the edge probe, was cordoned `edge_down`, was
+ * dropped by hostHealthGate, and produced exactly one symptom anywhere:
+ * {"error":"no capacity"}. Measured on the two-host rig — the second host was
+ * unschedulable for that reason alone.
+ *
+ * The cordon exists to stop placing work on a host whose edge is DEAD. An edge
+ * that answers on any address this control plane can reach is not dead, so
+ * either address clears it. The public probe still runs FIRST and its result is
+ * still what `edgeOk` reports when it succeeds, so the original signal — a host
+ * serving nothing on :80, which is what this was built for — is unchanged.
+ */
+export async function probeHostEdgeAddresses(
+  publicIp: string | null, internalIp: string | null, timeoutMs = 4000,
+  probe: (address: string, timeoutMs: number) => Promise<boolean> = edgeAnswersAt,
+): Promise<{ ok: boolean; via: 'public' | 'internal' | null }> {
+  if (publicIp && await probe(publicIp, timeoutMs)) return { ok: true, via: 'public' };
+  if (internalIp && internalIp !== publicIp && await probe(internalIp, timeoutMs)) {
+    return { ok: true, via: 'internal' };
+  }
+  return { ok: false, via: null };
 }
 
 async function probeAllHosts(): Promise<void> {
@@ -288,9 +317,19 @@ async function probeAllHosts(): Promise<void> {
   // deploy that breaks every host at once must not cordon the entire fleet and
   // turn a degradation into a total outage.
   const edgeOk = new Map<string, boolean>();
+  const edgeVia = new Map<string, 'public' | 'internal' | null>();
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
-    edgeOk.set(h.id, await probeHostEdge(h.public_ip));
+    const verdict = await probeHostEdgeAddresses(h.public_ip, h.internal_ip);
+    edgeOk.set(h.id, verdict.ok);
+    edgeVia.set(h.id, verdict.via);
+    if (verdict.via === 'internal') {
+      // Worth one line: the edge is up, but this control plane could not reach
+      // it on the address that serves public preview URLs. That is real
+      // information about the datapath, and it used to be indistinguishable
+      // from a dead edge because both simply cordoned the host.
+      console.warn(`[host-health] host ${h.id} edge answered on its private address but not on ${h.public_ip} — public preview URLs from this vantage point may be unreachable; NOT cordoning a live edge`);
+    }
   }));
   const anyEdgeHealthy = [...edgeOk.values()].some(Boolean);
 

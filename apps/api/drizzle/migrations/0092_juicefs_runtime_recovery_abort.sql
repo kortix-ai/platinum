@@ -1,0 +1,2 @@
+ALTER TABLE juicefs_volume_operations DROP CONSTRAINT IF EXISTS juicefs_volume_operations_kind_ck;
+ALTER TABLE juicefs_volume_operations ADD CONSTRAINT juicefs_volume_operations_kind_ck CHECK (kind IN ('bootstrap','create','resize','attach','detach','quiesce','quota_repair','root_recovery_ack','delete','usage','checkpoint','snapshot_delete','restore','git_workspace_create','git_checkpoint','git_restore','git_workspace_delete','git_merge','git_project_usage','git_project_delete','git_project_quota_repair','runtime_recovery_probe','runtime_recovery_abort'));
