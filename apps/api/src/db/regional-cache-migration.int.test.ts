@@ -500,11 +500,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
 }
 
 test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades current main and the old draft schema', async () => {
-  // 0097 is the generated no-op snapshot after the append-only recovery
+  // 0099 is the generated no-op snapshot after the append-only recovery
   // migrations. The schema assertions above pin both the main billing chain
   // and the recovery authority objects; this timestamp prevents either side
   // from being silently omitted from a future chain update.
-  expect(finalMigration.folderMillis).toBe(1789000000011);
+  //
+  // It moved with the renumber from 0086-0097 to 0088-0099. The value is what
+  // matters, not the number in it: it has to sit ABOVE the entries the other
+  // branch numbered from the same base, or drizzle skips this whole chain on
+  // any database that took that branch first.
+  expect(finalMigration.folderMillis).toBe(1789224051632);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
