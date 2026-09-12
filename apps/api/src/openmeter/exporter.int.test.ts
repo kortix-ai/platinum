@@ -786,3 +786,58 @@ dbTest('D20: consecutive transport failures push available_at further out each t
     expect(Number(done.defer_count)).toBe(0);
   } finally { await fake.close(); }
 });
+
+// ── D21/D22: draining, and what concurrency actually buys ────────────────
+
+test.skipIf(!DB_READY)('D21: one tick drains a queue many batches deep', async () => {
+  // One batch per two-second sleep was a hard ceiling of batch_size/2 events
+  // per second per process, chosen by the sleep rather than by the workload. A
+  // backlog built during an outage could not drain faster than it was created.
+  const fake = await startFakeAggregator();
+  try {
+    await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 25, `exporter.int.test:${RUNTAG}`);
+    await setConfig(K.USAGE_EXPORT_CONCURRENCY, 1, `exporter.int.test:${RUNTAG}`);
+    const seeded = await Promise.all(Array.from({ length: 200 }, () => seedRow(pg!, { quantity: 1 })));
+    const ids = seeded.map((s) => s.id);
+
+    const res = await exportTick(makeDeps(fake), owner());
+
+    expect(res.delivered).toBe(200);
+    expect(res.rounds).toBeGreaterThanOrEqual(8);
+    expect(res.drained).toBe(true);
+    const rows = await getRows(ids);
+    expect(rows.every((r: any) => r.state === 'delivered')).toBe(true);
+  } finally {
+    await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 100, `exporter.int.test:${RUNTAG}`);
+    await fake.close();
+  }
+}, 30_000);
+
+test.skipIf(!DB_READY)('D22: concurrency claims DISJOINT batches — no row is sent twice', async () => {
+  // Two claims issued at the same instant pick the same candidate ids and one
+  // of them skips every row it was looking at, so parallel claiming buys
+  // nothing. Claimed one after another they genuinely split, which this asserts
+  // by counting what reached the wire: 60 rows must appear exactly once each
+  // across every request in the tick.
+  const fake = await startFakeAggregator();
+  try {
+    await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 20, `exporter.int.test:${RUNTAG}`);
+    await setConfig(K.USAGE_EXPORT_CONCURRENCY, 3, `exporter.int.test:${RUNTAG}`);
+    const seeded = await Promise.all(Array.from({ length: 60 }, () => seedRow(pg!, { quantity: 1 })));
+    const ids = new Set(seeded.map((s) => s.id));
+
+    const res = await exportTick(makeDeps(fake), owner());
+    expect(res.delivered).toBe(60);
+
+    const onWire = fake.received().map((e: any) => e.id).filter((id: string) => ids.has(id));
+    expect(onWire.length).toBe(60);
+    expect(new Set(onWire).size).toBe(60);
+    // And the work really was split rather than carried by one big request.
+    const sizes = fake.bodies().map((b) => b.events.length).filter((n) => n > 0);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(20);
+  } finally {
+    await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 100, `exporter.int.test:${RUNTAG}`);
+    await setConfig(K.USAGE_EXPORT_CONCURRENCY, 1, `exporter.int.test:${RUNTAG}`);
+    await fake.close();
+  }
+}, 30_000);

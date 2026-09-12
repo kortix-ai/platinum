@@ -365,7 +365,16 @@ async function deliverGroup(ctx: Ctx, rows: OutboxRow[]): Promise<void> {
   const res = await sendBatch(deps, rows.map(r => r.payload));
   out.requests++;
 
-  if (res.kind === 'accepted') { out.delivered += await markDelivered(deps, owner, ids); return; }
+  if (res.kind === 'accepted') {
+    // `out.delivered += await ...` is NOT safe here. The compound assignment
+    // reads the left side BEFORE suspending, so with several groups in flight
+    // at once the later writes overwrite the earlier ones with a stale base and
+    // the tick under-reports what it delivered. Measured: three concurrent
+    // groups of 20 reported 20.
+    const n = await markDelivered(deps, owner, ids);
+    out.delivered += n;
+    return;
+  }
 
   if (res.kind === 'throttled') {
     await releaseUnknown(deps, owner, rows, 'throttled');
@@ -435,9 +444,26 @@ export async function exportTick(deps: ExporterDeps, owner: string): Promise<Tic
   const deadline = deps.now() + DRAIN_BUDGET_MS;
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const groups = await Promise.all(
-      Array.from({ length: concurrency }, () => claimBatch(deps, owner, limit)));
-    const claimed = groups.reduce((n, g) => n + g.length, 0);
+    // CLAIMED SEQUENTIALLY, SENT IN PARALLEL.
+    //
+    // Two claims issued at once do NOT split the queue between them. The inner
+    // `fair` subquery picks the same top-N candidate ids from the same snapshot
+    // and then SKIP LOCKEDs; whichever loses the race skips every row it was
+    // looking at and comes back with nothing, rather than with the next N. So
+    // parallel claiming would have bought no extra rows and one extra round
+    // trip. Claimed one after another, each claim has already moved its rows to
+    // `delivering` with a live lease, so the next claim's `due` set genuinely
+    // excludes them -- which is also exactly why two separate PROCESSES do
+    // spread correctly.
+    const groups: OutboxRow[][] = [];
+    let claimed = 0;
+    for (let i = 0; i < concurrency; i++) {
+      const g = await claimBatch(deps, owner, limit);
+      if (!g.length) break;
+      groups.push(g);
+      claimed += g.length;
+      if (g.length < limit) break;
+    }
     if (claimed === 0) { out.drained = true; return out; }
     out.claimed += claimed;
     out.rounds++;
