@@ -9,6 +9,45 @@
 // own exception, which is how a single infra event becomes a pager flood.
 //
 // Splitting it out means one definition, tested once, used everywhere.
+//
+// WHY EVERY PREDICATE WALKS `.cause`
+// These read `err.code`, and a SQLSTATE only sits on `code` while the error is
+// still the one postgres.js raised. The moment a library catches it and rethrows
+// its own error the code moves to `err.cause.code` — or disappears. Reading only
+// the outermost link is how an infrastructure failure gets classified as an
+// application fault one layer above where it happened. The walk is bounded and
+// cycle-safe; nothing else about the classification changes, and an error with
+// no cause classifies exactly as it did before.
+
+/** How far down a `.cause` chain to look. Deep enough for a library wrapping a
+ * driver error (observed depth: 1), shallow enough that a pathological chain
+ * cannot turn classification into work. */
+const MAX_CAUSE_DEPTH = 8;
+
+/**
+ * The error and its `.cause` ancestry, nearest link first.
+ *
+ * Cycle-safe: `a.cause = b; b.cause = a` is a shape a library can produce by
+ * accident, and a classifier that hangs on it is worse than one that misses.
+ */
+function* causeChain(err: unknown): Generator<unknown> {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && cur != null; depth++) {
+    if (typeof cur === 'object' || typeof cur === 'function') {
+      if (seen.has(cur)) return;
+      seen.add(cur);
+    }
+    yield cur;
+    cur = (cur as { cause?: unknown } | null)?.cause;
+  }
+}
+
+/** True when `pred` holds for the error or anywhere in its `.cause` ancestry. */
+function anyLink(err: unknown, pred: (link: unknown) => boolean): boolean {
+  for (const link of causeChain(err)) if (pred(link)) return true;
+  return false;
+}
 
 /**
  * The connected node refuses writes: a standby in recovery, or
@@ -23,6 +62,10 @@
  * "infrastructure, ignore".
  */
 export function isReadOnlyDbError(err: unknown): boolean {
+  return anyLink(err, isReadOnlyLink);
+}
+
+function isReadOnlyLink(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
   if (e?.code === '25006') return true;
   const m = String(e?.message ?? err ?? '').trim();
@@ -35,6 +78,10 @@ export function isReadOnlyDbError(err: unknown): boolean {
  * idle connections and pooler episodes, not bugs.
  */
 export function isTransientDbConnectionError(err: unknown): boolean {
+  return anyLink(err, isTransientConnectionLink);
+}
+
+function isTransientConnectionLink(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
   const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
   if (e?.code && codes.includes(e.code)) return true;
@@ -50,10 +97,36 @@ export function isTransientDbConnectionError(err: unknown): boolean {
  * of the infrastructure classes, which is the signal to leave grouping alone.
  */
 export function infraFingerprint(err: unknown): string | null {
-  if (isReadOnlyDbError(err)) return 'db-read-only';
-  if (isTransientDbConnectionError(err)) return 'db-connection-transient';
-  if (isDatabaseUnavailableError(err)) return 'db-unavailable';
+  // Nearest link wins. Walking the chain once — rather than running each
+  // predicate over the whole chain in turn — keeps the fingerprint describing
+  // the outermost infrastructure fault rather than the deepest one, so a
+  // connection drop wrapped by a read-only complaint still groups by the drop.
+  for (const link of causeChain(err)) {
+    if (isAuthAdapterUnavailable(link)) return 'db-unavailable';
+    if (isReadOnlyLink(link)) return 'db-read-only';
+    if (isTransientConnectionLink(link)) return 'db-connection-transient';
+    if (isDatabaseUnavailableLink(link)) return 'db-unavailable';
+  }
   return null;
+}
+
+/**
+ * The marker `auth/dbAdapterInfra.ts` puts on a Better Auth database failure.
+ *
+ * It lives here, in the ONE predicate, for the reason the module header gives:
+ * the request path, the auth path and the workers must not drift about what
+ * counts as infrastructure. Kept as a duck-type rather than an `instanceof` so
+ * this module stays free of any Better Auth import — it is loaded at boot and
+ * the auth library deliberately is not.
+ *
+ * Nothing a caller sends can produce this shape: it is minted inside our own
+ * adapter wrapper, only for a failure that wrapper already classified.
+ */
+export const DB_UNAVAILABLE_CODE = 'DATABASE_UNAVAILABLE';
+
+function isAuthAdapterUnavailable(err: unknown): boolean {
+  const e = err as { name?: string; body?: { code?: string } } | null | undefined;
+  return e?.name === 'APIError' && e?.body?.code === DB_UNAVAILABLE_CODE;
 }
 
 /**
@@ -76,6 +149,10 @@ export function infraFingerprint(err: unknown): string | null {
  * declining to finish the work — not a statement about who asked.
  */
 export function isDatabaseUnavailableError(err: unknown): boolean {
+  return anyLink(err, isDatabaseUnavailableLink);
+}
+
+function isDatabaseUnavailableLink(err: unknown): boolean {
   const e = err as { code?: string } | null | undefined;
   const code = typeof e?.code === 'string' ? e.code : '';
   if (!/^[0-9A-Z]{5}$/.test(code)) return false;

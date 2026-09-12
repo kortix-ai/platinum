@@ -639,6 +639,13 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     // dropped pooled connections (dbErrors.ts, the same predicate the request
     // path and the background workers use). Everything else still reads as "no
     // such credential", so a genuinely unauthenticated caller is unaffected.
+    //
+    // It only reaches here intact because of auth/dbAdapterInfra.ts: Better
+    // Auth's get-session catch replaces anything that is not an APIError with a
+    // bare FAILED_TO_GET_SESSION and keeps NO reference to what was thrown, so
+    // the SQLSTATE would be gone by this line. Read that file before changing
+    // either side — including why matching the library's wrapper directly is
+    // not the fix.
     if (isInfrastructureDbError(e)) {
       console.warn(`[bauth] session lookup failed on infrastructure (${e?.code ?? e?.message}) — 503, not 401`);
       throw new AuthUnavailableError(e);
