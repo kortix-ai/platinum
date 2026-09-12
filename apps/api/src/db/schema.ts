@@ -3137,7 +3137,15 @@ export const billingUsageOutbox = pgTable('billing_usage_outbox', {
   // The exact bytes to deliver, frozen at capture.
   payload:         jsonb('payload').notNull(),
   state:           text('state').notNull().default('pending'),
+  // Definitive per-row rejections. Only these may ever lead to quarantine: an
+  // aggregator outage is not any row's fault, however long it lasts.
   attempt:         integer('attempt').notNull().default(0),
+  // Transport deferrals -- the counter the retry backoff actually escalates on.
+  // It has to be separate from `attempt` precisely because `attempt` must not
+  // advance on an outage; computing the backoff from `attempt` meant the curve
+  // was never entered and a dead aggregator was retried at a flat ~1s. Reset to
+  // zero on delivery.
+  deferCount:      integer('defer_count').notNull().default(0),
   lastError:       text('last_error'),
   availableAt:     timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
   // Recoverable lease. A worker that dies mid-flight leaves an expired lease
@@ -3162,8 +3170,24 @@ export const billingUsageOutbox = pgTable('billing_usage_outbox', {
   leaseIdx:        index('billing_usage_outbox_lease_idx').on(t.state, t.leaseExpiresAt),
   // Reconciliation: native-vs-exported comparison by org and UTC period.
   reconcileIdx:    index('billing_usage_outbox_reconcile_idx').on(t.orgId, t.meter, t.usageTs),
+  // THE BACKLOG PROBE'S INDEX, and the reason the ceiling can be sampled at all.
+  //
+  // `state <> 'delivered'` is not a range on any of the indexes above, so the
+  // ceiling sample would have had to scan the whole table -- which, with
+  // delivered rows retained, grows without bound while the thing being measured
+  // does not. PARTIAL on exactly that predicate, so the sample reads only
+  // undelivered rows: in steady state that is a handful of index entries, and
+  // under a backlog it is bounded by the ceiling itself. Ordered by created_at
+  // so "how old is the oldest undelivered row" is one index seek rather than a
+  // scan.
+  undeliveredIdx:  index('billing_usage_outbox_undelivered_idx').on(t.createdAt).where(sql`state <> 'delivered'`),
+  // Retention's scan. Also partial, and on the complementary predicate: the
+  // pruner looks only at delivered rows, and must never pay for the undelivered
+  // ones it is forbidden to touch.
+  retentionIdx:    index('billing_usage_outbox_retention_idx').on(t.deliveredAt).where(sql`state = 'delivered'`),
   stateCk:         check('billing_usage_outbox_state_ck', sql`${t.state} in ('pending', 'delivering', 'delivered', 'quarantined')`),
   attemptCk:       check('billing_usage_outbox_attempt_ck', sql`${t.attempt} >= 0`),
+  deferCk:         check('billing_usage_outbox_defer_ck', sql`${t.deferCount} >= 0`),
   // The frozen payload must describe this row. jsonb does not preserve key
   // order, so "identical bytes" really means "identical event"; pin the two
   // fields a divergence would corrupt.
@@ -3200,4 +3224,34 @@ export const billingUsageExportGaps = pgTable('billing_usage_export_gaps', {
 }, (t) => ({
   pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
   quantityCk:      check('billing_usage_export_gaps_quantity_ck', sql`${t.shedQuantity} > 0 and ${t.shedSettlements} > 0`),
+}));
+
+
+/** What retention folded away, so pruning a delivered row does not destroy the
+ *  evidence that it was delivered.
+ *
+ * Reconciliation compares three quantities for a period: what native committed,
+ * what capture recorded, and what the aggregator reports. The middle one is read
+ * from the outbox, so deleting delivered rows on age alone would make every old
+ * period reconcile as a mismatch against its own history -- retention would have
+ * manufactured the discrepancy it exists to keep cheap to detect.
+ *
+ * One row per organization, meter and usage hour, the same grain as the gap
+ * table, and written in the SAME statement that removes the rows it summarises.
+ * A row here means "these deliveries happened and their individual rows are
+ * gone"; the ids are not kept, because an id list at this grain is the table
+ * being pruned. Pending, delivering and quarantined rows are never summarised
+ * and never pruned. */
+export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
+  orgId:            text('org_id').notNull(),
+  meter:            text('meter').notNull(),
+  usageTs:          timestamp('usage_ts', { withTimezone: true }).notNull(),
+  deliveredQuantity: bigint('delivered_quantity', { mode: 'number' }).notNull(),
+  deliveredEvents:  bigint('delivered_events', { mode: 'number' }).notNull(),
+  firstDeliveredAt: timestamp('first_delivered_at', { withTimezone: true }).notNull(),
+  lastDeliveredAt:  timestamp('last_delivered_at', { withTimezone: true }).notNull(),
+  prunedAt:         timestamp('pruned_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
+  quantityCk:      check('billing_usage_export_rollup_quantity_ck', sql`${t.deliveredQuantity} > 0 and ${t.deliveredEvents} > 0`),
 }));

@@ -105,9 +105,13 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       usageOutbox: boolean;
       usageOutboxColumns: number;
       usageOutboxIndexes: number;
+      usageOutboxPartialIndexes: number;
       usageOutboxChecks: number;
       usageExportGaps: boolean;
       usageExportGapsPk: number;
+      usageExportRollup: boolean;
+      usageExportRollupColumns: number;
+      usageExportRollupPk: number;
       segmentCompactColumns: number;
       segmentOpenPerResource: boolean;
       segmentLegacyOpenIndexGone: boolean;
@@ -287,9 +291,24 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
           where schemaname = 'public' and tablename = 'billing_usage_outbox') as "usageOutboxIndexes",
         (select count(*)::int from pg_constraint
           where conrelid = 'billing_usage_outbox'::regclass and contype = 'c') as "usageOutboxChecks",
+        -- The two PARTIAL indexes. Neither is decoration: the bounded backlog
+        -- probe that enforces the capture ceiling is an index-only scan over
+        -- the undelivered predicate, and retention scans the complementary one.
+        -- Lose them and both degrade to a scan of a table that grows
+        -- with delivered history -- silently, and on the settlement path's own
+        -- table. A plain index count would not notice, because the count is the
+        -- same either way.
+        (select count(*)::int from pg_indexes
+          where schemaname = 'public' and tablename = 'billing_usage_outbox'
+            and indexdef ilike '%WHERE%') as "usageOutboxPartialIndexes",
         to_regclass('public.billing_usage_export_gaps') is not null as "usageExportGaps",
         (select count(*)::int from pg_constraint
           where conrelid = 'billing_usage_export_gaps'::regclass and contype = 'p') as "usageExportGapsPk",
+        to_regclass('public.billing_usage_export_rollup') is not null as "usageExportRollup",
+        (select count(*)::int from information_schema.columns
+          where table_name = 'billing_usage_export_rollup') as "usageExportRollupColumns",
+        (select count(*)::int from pg_constraint
+          where conrelid = 'billing_usage_export_rollup'::regclass and contype = 'p') as "usageExportRollupPk",
         -- 0074: the compact usage representation. Columns, the per-resource open
         -- key, and BOTH new CHECKs -- the two writer invariants the windowed
         -- readers rest on (a segment ends where it last billed; billed_secs never
@@ -439,11 +458,17 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       // stop a cumulative watermark or a rewritten payload from being stored,
       // and dropping one would leave the table looking correct.
       usageOutbox: true,
-      usageOutboxColumns: 23,
-      usageOutboxIndexes: 5,
-      usageOutboxChecks: 5,
+      usageOutboxColumns: 24,
+      usageOutboxIndexes: 7,
+      usageOutboxPartialIndexes: 2,
+      usageOutboxChecks: 6,
       usageExportGaps: true,
       usageExportGapsPk: 1,
+      // The durable record of what retention folded away. Without it a pruned
+      // period reconciles as a mismatch against its own history.
+      usageExportRollup: true,
+      usageExportRollupColumns: 8,
+      usageExportRollupPk: 1,
       segmentCompactColumns: 3,
       segmentOpenPerResource: true,
       segmentLegacyOpenIndexGone: true,
@@ -484,7 +509,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Tripwire: this pins the CURRENT final migration timestamp while the schema
   // assertion below pins every object introduced by it. A new migration must
   // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1789180912781);
+  expect(finalMigration.folderMillis).toBe(1789181658858);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
