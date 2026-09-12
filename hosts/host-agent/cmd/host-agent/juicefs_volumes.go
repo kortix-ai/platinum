@@ -169,6 +169,7 @@ func juicefsCompletionError(operation, message string, uncertain bool) string {
 	}
 	return "JuiceFS command failed"
 }
+
 // juicefsHostFailureDiagnosis is what the root-only agent journal records for a
 // failed `volume.juicefs_*` command, before juicefsCompletionError() redacts
 // the copy the control plane is allowed to see.
@@ -5141,15 +5142,50 @@ func validateJuiceFSNamespace(c juicefsConfig, wanted string) error {
 	}
 	return nil
 }
+
+// errJuiceFSHostMountUnhealthy is a PRECONDITION refusal, not an outcome. It is
+// returned before a command touches the filesystem, so nothing was created,
+// resized, cloned, attached or deleted, and the very next attempt can succeed.
+//
+// It was reported to the control plane as an ordinary failure, and every
+// JuiceFS command carries maxAttempts=1 — so a root mount that was briefly
+// unhealthy under load permanently failed the creates and resizes that happened
+// to land in the blip. Observed on the two-host rig: two creates and one resize
+// went to state=failed with juicefs_host_command_failed and nothing ever
+// retried them. See the completion path in main.go, which now reports this as
+// `retryable` so the control plane replays the same operation identity.
+var errJuiceFSHostMountUnhealthy = errors.New("JuiceFS host mount is not healthy")
+
 func juicefsReady(c juicefsConfig, wanted string) error {
 	if err := validateJuiceFSNamespace(c, wanted); err != nil {
 		return err
 	}
 	if !juicefsRuntimeHealthy(c) {
-		return errors.New("JuiceFS host mount is not healthy")
+		return errJuiceFSHostMountUnhealthy
 	}
 	return nil
 }
+
+// juicefsTransientHostRefusal reports whether a failed JuiceFS command was
+// refused by a precondition that changed nothing on the filesystem and can be
+// satisfied on the next attempt.
+//
+// It reads BOTH the typed error and the gated message, because most handlers
+// set only the message (see juicefsHostFailureDiagnosis). A namespace
+// mismatch is deliberately NOT in this class: that host is wrong for this
+// volume until an operator changes something, and replaying it forever would
+// hide a real misconfiguration behind an infinite retry.
+func juicefsTransientHostRefusal(errMsg string, opErr error) bool {
+	if errors.Is(opErr, errJuiceFSHostMountUnhealthy) {
+		return true
+	}
+	return errMsg == errJuiceFSHostMountUnhealthy.Error()
+}
+
+// juicefsTransientRefusalError is all the control plane sees for the class
+// above. It names the class and the required action, and carries no path, URL,
+// bucket, tenant id or command output.
+const juicefsTransientRefusalError = "JuiceFS host storage was momentarily unavailable; replay the same operation"
 
 type juicefsBootstrapCommandState struct {
 	OperationID       string    `json:"operationId"`

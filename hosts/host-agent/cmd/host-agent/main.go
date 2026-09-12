@@ -2448,6 +2448,11 @@ func handle(ctx context.Context, c hostCommand) {
 		stateUpdate             map[string]any
 		juicefsOperationErr     error
 		juicefsReceiptUncertain bool
+		// A precondition refusal that changed nothing — see
+		// juicefsTransientHostRefusal. Reported as `retryable` so a brief root
+		// mount blip cannot terminalize a create, resize or delete that never
+		// reached the filesystem.
+		juicefsTransientRefusal bool
 	)
 	juicefsReplayed := false
 	// This exclusion covers intent, side effects, and completion together, so
@@ -5291,7 +5296,12 @@ commandCompletion:
 		// journal, which already carries mount paths and command lines, so an
 		// operator has one place to look before the CP boundary erases it.
 		log.Printf("[juicefs] %s failed on this host: %s", c.Op, juicefsHostFailureDiagnosis(errMsg, juicefsOperationErr))
-		errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
+		if !juicefsReceiptUncertain && juicefsTransientHostRefusal(errMsg, juicefsOperationErr) {
+			juicefsTransientRefusal = true
+			errMsg = juicefsTransientRefusalError
+		} else {
+			errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
+		}
 	}
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" && !juicefsReplayed && errMsg == "" {
 		if err := juicefsPersistCompletionReceipt(c.Op, c.Payload, result); err != nil {
@@ -5313,7 +5323,7 @@ commandCompletion:
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
-		if juicefsReceiptUncertain {
+		if juicefsReceiptUncertain || juicefsTransientRefusal {
 			status = "retryable"
 		}
 		// Surface command failures in error tracking (Better Stack). Until now a
@@ -5363,7 +5373,10 @@ commandCompletion:
 		// only for a refusal that would genuinely have paged: recording a page that
 		// another predicate then silenced would start a 6h silence nobody was told
 		// about.
-		if !juicefsReceiptUncertain && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
+		// AND the transient JuiceFS precondition refusal, on the same argument
+		// as the two above: the control plane replays it within seconds, so a
+		// page can only tell on-call about work the retry already does.
+		if !juicefsReceiptUncertain && !juicefsTransientRefusal && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
