@@ -37,7 +37,10 @@ import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
+  reconcileHostCapacity, newCapacityReconcileDeferral,
 } from '../scheduler';
+import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { brakeShed, shedRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
@@ -2728,8 +2731,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     let outcome!: SpawnOutcome;
 
+    // Slot for the inline capacity recompute the scheduler wanted but must not
+    // run from inside this transaction. schedule()/scheduleOnHost() hold the
+    // request-pool connection this transaction reserved AND the per-org spawn
+    // advisory lock; asking the same pool for the recompute's connection there
+    // consumed the entire pool (1 holder + N-1 waiters on the same lock, zero
+    // completions). The recompute runs below instead, after the transaction has
+    // ended, and the whole admission is retried ONCE — same zero-recovery-window
+    // behaviour for a leaked allocation, without the nested checkout.
+    let deferral = newCapacityReconcileDeferral();
+    // Exactly one extra attempt. A second leaked-allocation recompute cannot
+    // find anything the first did not, and an unbounded loop under a spawn flood
+    // is its own outage.
+    let reconcileRetriesLeft = 1;
+
     try {
-    await withRetry(() => db.transaction(async (tx) => {
+    while (true) {
+    // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
+    // Wraps the ENTIRE transaction, not a part of it: what has to be bounded is
+    // how many requests hold a pooled connection at once, and that begins at
+    // BEGIN. Deliberately inside the retry loop so a deferred-recompute retry
+    // re-admits rather than holding its slot across the recompute.
+    await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -2988,6 +3011,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
+            deferCapacityReconcile: deferral,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
@@ -2997,6 +3021,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
+            deferCapacityReconcile: deferral,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
@@ -3348,8 +3373,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
-    }), { alsoRetry: isVsockCidCollision });
+    }), { alsoRetry: isVsockCidCollision }));
+    // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
+    // so the advisory lock is released and this request holds no pooled
+    // connection. Retry the whole admission once — a leaked allocation dropped
+    // by the recompute is exactly the case the inline retry existed to serve.
+    if (outcome?.kind === 'no_capacity' && deferral.wanted && reconcileRetriesLeft > 0) {
+      reconcileRetriesLeft--;
+      await reconcileHostCapacity(null).catch(() => {});
+      deferral = newCapacityReconcileDeferral();
+      continue;
+    }
+    break;
+    }
     } catch (e: any) {
+      // Spawn admission shed. This control plane is already running as many
+      // spawn transactions as it can without starving the rest of its database
+      // pool. 503 (not 429): nothing about the CALLER is wrong and nothing was
+      // created — it is this process that is out of room, and the next attempt
+      // may well land on another instance. Braked and given a spread
+      // Retry-After so the refusal cannot become its own load. See
+      // spawnAdmission.ts and sheddingBrake.ts.
+      if (e instanceof SpawnBusyError) {
+        await brakeShed();
+        c.header('Retry-After', String(shedRetryAfterSeconds()));
+        return c.json({ error: e.message, code: 'spawn_busy', cap: e.cap }, 503);
+      }
       // The in-transaction secrets re-check refusing (see the binding INSERTs).
       // Answered with the SAME status and code the unlocked pre-check produces,
       // because to the caller they are the same refusal — the only difference is

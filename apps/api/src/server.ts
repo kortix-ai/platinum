@@ -14,6 +14,8 @@ import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { spawnAdmissionCounters } from './spawnAdmission';
+import { shedBrakeCounters } from './sheddingBrake';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -2509,6 +2511,34 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_ratelimit_denied_total counter`,
     ...Object.entries(rateLimitCounters()).map(([reason, n]) => `platinum_ratelimit_denied_total{reason="${reason}"} ${n}`),
     ...Object.entries(authSemaphoreCounters()).map(([lane, n]) => `platinum_ratelimit_denied_total{reason="authsem_${lane}"} ${n}`),
+    `platinum_ratelimit_denied_total{reason="spawn_tx_cap"} ${spawnAdmissionCounters().shed}`,
+    // Spawn-transaction admission. `cap` is derived from the REAL pool size, so
+    // it is the number to read when asking whether this control plane is
+    // refusing creates because of its own pool rather than because of capacity.
+    // A peak parked at the cap with a rising shed count is the signal to raise
+    // PT_DB_POOL_MAX (and re-check the server's connection budget), not to raise
+    // PT_SPAWN_TX_MAX — the cap exists to stay below the pool.
+    `# HELP platinum_spawn_tx_concurrency Sandbox-spawn transactions holding a pooled connection right now.`,
+    `# TYPE platinum_spawn_tx_concurrency gauge`,
+    `platinum_spawn_tx_concurrency ${spawnAdmissionCounters().inFlight}`,
+    `# HELP platinum_spawn_tx_cap Maximum concurrent spawn transactions, derived as (request pool - reserve).`,
+    `# TYPE platinum_spawn_tx_cap gauge`,
+    `platinum_spawn_tx_cap ${spawnAdmissionCounters().cap}`,
+    `# HELP platinum_spawn_tx_waiting Spawn requests waiting for an admission slot.`,
+    `# TYPE platinum_spawn_tx_waiting gauge`,
+    `platinum_spawn_tx_waiting ${spawnAdmissionCounters().waiting}`,
+    // The shed brake. `unbraked` climbing means the delayed set hit its bound
+    // and refusals are being answered at full speed again — the condition under
+    // which the shed was measured to amplify into an OOM.
+    `# HELP platinum_shed_braked_total Shed responses held on the brake before being answered.`,
+    `# TYPE platinum_shed_braked_total counter`,
+    `platinum_shed_braked_total ${shedBrakeCounters().braked}`,
+    `# HELP platinum_shed_unbraked_total Shed responses answered immediately because the brake was full or disabled.`,
+    `# TYPE platinum_shed_unbraked_total counter`,
+    `platinum_shed_unbraked_total ${shedBrakeCounters().unbraked}`,
+    `# HELP platinum_shed_delayed Shed responses waiting on the brake right now.`,
+    `# TYPE platinum_shed_delayed gauge`,
+    `platinum_shed_delayed ${shedBrakeCounters().delayed}`,
     ...hostLines,
     ...memLines,
     ...allocLines,
