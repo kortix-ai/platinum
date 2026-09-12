@@ -31,7 +31,7 @@ import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
-import { rateAllow } from '../rateLimit';
+import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
@@ -2025,14 +2025,29 @@ async function shareDispatch(
 
 // Per-IP spawn rate-limit knobs — the typical attack is one abusive script
 // burning a stolen token. Defaults are operator-loose: 5 spawns/s sustained,
-// 20-burst. Read at module load, so they need a restart to change.
+// 20-burst.
 // PT_SPAWN_RATE_PER_S=0 disables ONLY this per-IP bucket; the per-org bucket
 // (limits.spawn_org_rate_per_s, live config) keeps working, and vice versa.
 // That is on purpose: behind a NAT where every client shares one source IP an
 // operator zeroes the IP bucket and the org bucket is the only one still doing
 // useful work.
-const SPAWN_RATE_PER_S = parseFloat(process.env.PT_SPAWN_RATE_PER_S ?? '5');
-const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
+//
+// READ PER CALL, and through rateLimit.ts's own helpers rather than a local
+// parseFloat, because that module states the rule these two knobs were the sole
+// exception to: "Env knobs are read PER CALL, never cached at module load. Every
+// number here is an incident dial: an operator who has to restart the CP to
+// loosen a limiter that is mis-tuned during a flood has no escape hatch at all."
+// These were `const … = parseFloat(process.env… )` at module load, so the one
+// limiter most likely to be mis-tuned during a spawn flood was the one that
+// needed a restart — and restarting a control plane mid-flood is the thing an
+// operator is least able to afford. The org axis beside them was already live
+// config, which made the asymmetry invisible.
+//
+// The helpers also fix a second, quieter thing: a garbage value used to become
+// NaN, and `rateAllow(key, NaN, NaN)` refuses or admits according to arithmetic
+// nobody intended. envFloat/envInt fall back to the default instead.
+const spawnRatePerS = () => envFloat('PT_SPAWN_RATE_PER_S', 5);
+const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 
 // Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code): each
 // is a vsock RPC through the host-agent shared with co-tenants. 50/s sustained,
@@ -2059,7 +2074,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   const r = spawnAdmit(
     auth.orgId, ip,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
-    SPAWN_RATE_PER_S, SPAWN_BURST,
+    spawnRatePerS(), spawnBurst(),
   );
   if (r.ok) return null;
   const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;

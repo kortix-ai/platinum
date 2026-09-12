@@ -179,10 +179,25 @@ const isLoopbackPeer = (ip: string): boolean =>
  * an incident dial: an operator who has to restart the CP to loosen a limiter
  * that is mis-tuned during a flood has no escape hatch at all.
  */
-function envInt(name: string, dflt: number): number {
+export function envInt(name: string, dflt: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return dflt;
   const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
+/**
+ * The same rule for a rate, which is a float.
+ *
+ * Exported alongside envInt so a limiter knob defined in another file obeys the
+ * rule stated above rather than re-deriving it — the per-IP spawn bucket read
+ * its two knobs with a bare parseFloat/parseInt at module load, which is the
+ * exact "no escape hatch" this contract exists to forbid.
+ */
+export function envFloat(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = parseFloat(raw);
   return Number.isFinite(n) && n >= 0 ? n : dflt;
 }
 
