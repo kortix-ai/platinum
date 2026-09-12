@@ -83,6 +83,11 @@ var (
 	// It is never used for heartbeats, commands, or any other host route.
 	initialRegisterBootstrapToken = validInitialRegisterBootstrapToken(adminToken)
 	persistedHostKeyAtBoot        bool
+	// The control plane recorded alongside the persisted key, and whether it
+	// disagrees with CONTROL_PLANE_URL. Set once at boot; see
+	// hostKeyControlPlaneFile.
+	hostKeyMintedBy            string
+	hostKeyControlPlaneChanged bool
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -126,6 +131,85 @@ var (
 	// 401 on the first /commands/poll if we kept using it.
 	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
 )
+
+// A host key is minted BY one control plane and is meaningless to any other:
+// it is a row in that control plane's database, bound to a host id in the same
+// database. The key file survives every restart and is preferred over
+// ADMIN_TOKEN, so re-pointing CONTROL_PLANE_URL at a different control plane
+// left the agent presenting a credential the new one had never issued. It then
+// answered 403 "host credential not authorized for this host id" for ever, the
+// host never appeared in its fleet, and the only thing an operator saw was
+// {"error":"no capacity"} from creates.
+//
+// Recording which control plane minted the key is what makes that legible, and
+// it is also what makes a supported re-home possible: a key belonging to
+// somewhere else is not a credential to keep retrying, it is a credential to
+// set aside in favour of the bootstrap token the operator supplied.
+func hostKeyControlPlaneFile() string { return hostKeyFile + ".control-plane" }
+
+func loadHostKeyControlPlane() string {
+	b, err := os.ReadFile(hostKeyControlPlaneFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func saveHostKeyControlPlane(url string) {
+	if err := os.WriteFile(hostKeyControlPlaneFile(), []byte(url), 0600); err != nil {
+		log.Printf("[host-agent] could not record the control plane for the host key: %v", err)
+	}
+}
+
+// hostKeyBelongsToAnotherControlPlane is true only when we KNOW the key was
+// minted elsewhere. An absent record means the key predates this bookkeeping,
+// which must keep working exactly as before — a missing file is never evidence
+// of a re-home.
+func hostKeyBelongsToAnotherControlPlane(recorded, current string) bool {
+	recorded, current = strings.TrimRight(strings.TrimSpace(recorded), "/"), strings.TrimRight(strings.TrimSpace(current), "/")
+	return recorded != "" && current != "" && recorded != current
+}
+
+// hostCredentialRehomeAdvice is the one line an operator needs when a control
+// plane refuses this host's own credential. It names the file to remove, the
+// two control planes involved, and the action — nothing else about it is
+// discoverable from either side of the connection.
+// noteHostCredentialRefused turns a repeated 403 on a host-self route into one
+// actionable line a minute. Rate-limited for the same reason the heartbeat
+// failure log is: this loop runs twice a second and the condition persists
+// until an operator acts.
+var hostCredentialRefusedState struct {
+	sync.Mutex
+	last time.Time
+}
+
+func noteHostCredentialRefused(err error) {
+	if !isHTTPStatus(err, http.StatusForbidden) && !isHTTPStatus(err, http.StatusUnauthorized) {
+		return
+	}
+	hostCredentialRefusedState.Lock()
+	speak := time.Since(hostCredentialRefusedState.last) > time.Minute
+	if speak {
+		hostCredentialRefusedState.last = time.Now()
+	}
+	hostCredentialRefusedState.Unlock()
+	if !speak {
+		return
+	}
+	log.Printf("[host-agent] THIS CONTROL PLANE IS REFUSING THIS HOST'S CREDENTIAL — the host will receive no work and creates will report no capacity: %s",
+		hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+}
+
+func hostCredentialRehomeAdvice(recorded, current string) string {
+	from := recorded
+	if from == "" {
+		from = "an unrecorded control plane"
+	}
+	return fmt.Sprintf("this host's persisted key in %s was minted by %s but CONTROL_PLANE_URL is now %s; "+
+		"to re-home, set ADMIN_TOKEN to a fresh htok_ bootstrap token for the new control plane and restart the agent "+
+		"(or remove %s and %s to force a clean registration)",
+		hostKeyFile, from, current, hostKeyFile, hostKeyControlPlaneFile())
+}
 
 var initialRegisterBootstrapTokenShape = regexp.MustCompile(`^htok_[A-Za-z0-9]{8,128}$`)
 
@@ -174,7 +258,11 @@ func saveHostKey(token string) {
 	}
 	if err := os.WriteFile(hostKeyFile, []byte(token), 0600); err != nil {
 		log.Printf("[host-agent] could not persist host key: %v", err)
+		return
 	}
+	// Written second and only after the key itself, so the record can never
+	// claim a control plane for a key that was not stored.
+	saveHostKeyControlPlane(cpURL)
 }
 
 // In-memory registry of running VM processes (by sandbox id).
@@ -872,7 +960,16 @@ func main() {
 	if k := loadHostKey(); k != "" && hostKey == "" {
 		adminToken = k
 		persistedHostKeyAtBoot = true
-		log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+		hostKeyMintedBy = loadHostKeyControlPlane()
+		if hostKeyBelongsToAnotherControlPlane(hostKeyMintedBy, cpURL) {
+			hostKeyControlPlaneChanged = true
+			// LOUD, once, at boot — before the first 403 that would otherwise be
+			// the only symptom. A silent brick is the defect; a re-home that is
+			// simply not authorized must still say what it tried and what to do.
+			log.Printf("[host-agent] CONTROL PLANE CHANGED: %s", hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+		} else {
+			log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+		}
 	}
 	id, err := register()
 	if err != nil {
@@ -2257,6 +2354,12 @@ func pollLoop(ctx context.Context) {
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
 		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
+			// A 403 on our OWN command queue is not a transport problem and is
+			// never going to clear on its own: this control plane does not
+			// accept this host's credential. Left as a bare `status=403` it is
+			// indistinguishable from a blip, repeated twice a second for ever,
+			// while every create anywhere answers "no capacity".
+			noteHostCredentialRefused(err)
 			noteCPUnreachable(err)
 			time.Sleep(500 * time.Millisecond)
 			continue
@@ -7176,18 +7279,35 @@ func postJSON(path string, body, out any) error {
 // postInitialRegisterWithBootstrapFallback repairs one interrupted/reimaged
 // host state: a stale persisted host key may 401 while the root-only installer
 // still has a live one-time bootstrap htok_. Persisted credentials remain the
-// first choice; only that initial register, only a typed HTTP 401, and only one
-// exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
+// first choice; only that initial register, only a typed HTTP 401/403, and only
+// one exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
 // anti-hijack transaction remains the authority for whether it succeeds.
+//
+// 403 IS PART OF THE SAME REPAIR, and it is the RE-HOME case. A key minted by
+// control plane A can still resolve at control plane B — to a different host,
+// or to nothing bound to this host id — and B answers 403 "host credential not
+// authorized for this host id" rather than 401. Without this the agent retried
+// that credential for ever: /register never succeeded, the host never appeared
+// in B's fleet, and the only symptom anywhere was {"error":"no capacity"}.
+// Handing B the operator's fresh bootstrap token is the supported way across,
+// and B's own anti-hijack claim still decides whether the host may have the id.
 func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	err := postJSON("/internal/hosts/register", body, out)
-	if err == nil || !persistedHostKeyAtBoot || hostKey != "" || !isHTTPStatus(err, http.StatusUnauthorized) {
+	if err == nil || !persistedHostKeyAtBoot || hostKey != "" {
+		return err
+	}
+	if !isHTTPStatus(err, http.StatusUnauthorized) && !isHTTPStatus(err, http.StatusForbidden) {
 		return err
 	}
 	bootstrap := initialRegisterBootstrapToken
 	if bootstrap == "" {
+		// Nothing to fall back to. Say what happened in the one line an
+		// operator can act on rather than leaving a bare status=403.
+		log.Printf("[host-agent] register refused this host's persisted credential (%v) — %s",
+			err, hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
 		return err
 	}
+	log.Printf("[host-agent] register refused this host's persisted credential (%v); retrying once with the supplied bootstrap token", err)
 	prior := adminToken
 	adminToken = bootstrap
 	retryErr := postJSON("/internal/hosts/register", body, out)
@@ -7195,6 +7315,9 @@ func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	// the persisted credential on every outcome; register() installs the fresh
 	// response ApiKey after a successful bootstrap claim.
 	adminToken = prior
+	if retryErr != nil {
+		log.Printf("[host-agent] bootstrap retry also refused (%v) — %s", retryErr, hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+	}
 	return retryErr
 }
 
